@@ -23,11 +23,15 @@
 #include "rad_host_common.h"
 #include "rad_plugin.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
 
+/* Brilliance/MSVC 14.50: the avx kernels use std::max, std::min and std::fill_n (avx_pixtral,
+ * avx_norm, avx_sample, ...). MSVC 14.51's own headers pull <algorithm> in through one of the
+ * includes above; 14.50's do not, so name it here rather than in each of the nine sources. */
 /* Scalar transcendentals as libref evaluates them: in double, rounded once to float (abi/rad_host_common.h). */
 static inline float sc_exp(float x)   { return rad_host::exp(x); }
 static inline float sc_log(float x)   { return rad_host::log(x); }

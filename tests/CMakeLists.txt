@@ -881,7 +881,14 @@ if(TARGET arch_test)
 endif()
 if(TARGET deepseek41_hip_test)
   target_include_directories(deepseek41_hip_test PRIVATE ${CMAKE_SOURCE_DIR}/libquant)
-  add_dependencies(deepseek41_hip_test libr4d libref)
+  # Brilliance/gfx1100: every other libr4d dependency in this file is guarded by
+  # `if(TARGET libr4d)`; this one was not, and a build targeting gfx1100 (libr3d) has no
+  # libr4d, so CMake's generate step failed here. Depend on it only when it exists.
+  if(TARGET libr4d)
+    add_dependencies(deepseek41_hip_test libr4d libref)
+  elseif(TARGET libref)
+    add_dependencies(deepseek41_hip_test libref)
+  endif()
   set_tests_properties(deepseek41_hip_test PROPERTIES LABELS gpu)
 endif()
 foreach(t arch_test breeze_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test nemotronh_test)

@@ -4486,7 +4486,14 @@ static void check_rope_table_numerics() {
                     const float inv = 1.0f / powf(theta, (float)(2 * (i < half ? i : i - half)) /
                                                              (float)den);
                     float sn, cs;
+                    /* Brilliance/Windows: sincosf is a GNU/POSIX extension that MSVC's CRT does
+                     * not provide. Two calls give the same values. */
+#if defined(_WIN32)
+                    sn = sinf(p * inv);
+                    cs = cosf(p * inv);
+#else
                     sincosf(p * inv, &sn, &cs);
+#endif
                     const float ref = i < half ? cs : sn;
                     if (bf) {
                         uint16_t h; std::memcpy(&h, &got[at * 2], 2);

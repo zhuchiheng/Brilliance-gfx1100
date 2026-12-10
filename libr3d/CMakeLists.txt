@@ -236,19 +236,25 @@ target_compile_definitions(libr3d PRIVATE R3D_DENSE_IQR R3D_EXPERT_IQR HALO_QUAN
 # Catalogue dump: prints every row and, on a card, calls each launch with a minimal valid input, to
 # catch transcription errors in the constraint table. It dlopens the plugin so an undefined symbol
 # in the .so is caught too.
-add_executable(r3d_selftest ${CMAKE_CURRENT_SOURCE_DIR}/r3d_selftest.cpp)
-# Links the HIP runtime to allocate the device buffers it feeds the kernels.
-target_link_libraries(r3d_selftest PRIVATE radiance::abi ${CMAKE_DL_LIBS} ${RAD_HIP_RUNTIME})
-target_include_directories(r3d_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-# The by-value cases mirror libref's arithmetic on the host and compare bit for bit, so the mirrors
-# must round where libref rounds: no fused multiply-add from this compiler either.
-target_compile_options(r3d_selftest PRIVATE -ffp-contract=off)
-# The selftest's device phase (the per-row launch) needs the HIP runtime, which this build has.
-target_compile_definitions(r3d_selftest PRIVATE RAD_HAVE_HIP)
-set_target_properties(r3d_selftest PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
-# Installed beside the tools, so the image can run the rows' own card checks without a build tree:
-#   r3d_selftest <home>/kernels/libr3d.so [--case <row>]
-install(TARGETS r3d_selftest RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+#
+# Brilliance/Windows: r3d_selftest.cpp uses POSIX APIs MSVC has no equivalent for (sigaction at
+# line 8800, sincosf, dlfcn.h). It is a developer tool, not part of the plugin, so it is skipped on
+# Windows: libr3d.dll itself builds without it.
+if(NOT WIN32)
+  add_executable(r3d_selftest ${CMAKE_CURRENT_SOURCE_DIR}/r3d_selftest.cpp)
+  # Links the HIP runtime to allocate the device buffers it feeds the kernels.
+  target_link_libraries(r3d_selftest PRIVATE radiance::abi ${CMAKE_DL_LIBS} ${RAD_HIP_RUNTIME})
+  target_include_directories(r3d_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  # The by-value cases mirror libref's arithmetic on the host and compare bit for bit, so the mirrors
+  # must round where libref rounds: no fused multiply-add from this compiler either.
+  target_compile_options(r3d_selftest PRIVATE -ffp-contract=off)
+  # The selftest's device phase (the per-row launch) needs the HIP runtime, which this build has.
+  target_compile_definitions(r3d_selftest PRIVATE RAD_HAVE_HIP)
+  set_target_properties(r3d_selftest PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+  # Installed beside the tools, so the image can run the rows' own card checks without a build tree:
+  #   r3d_selftest <home>/kernels/libr3d.so [--case <row>]
+  install(TARGETS r3d_selftest RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
 
 # C++17, the standard all radiance plugins build device code with.
 set_target_properties(libr3d PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
