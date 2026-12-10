@@ -2,6 +2,12 @@
 
 # Brilliance
 
+> **This fork targets RDNA3 (gfx1100), not RDNA4.** It builds and serves on an RX 7900 XTX:
+> 409,600-token context, 4,692 tok/s prefill and 152.3 tok/s decode on a 63.6K prompt.
+> The seven changes that made that work, and the runtime settings this card needs, are in
+> [README-gfx1100.md](README-gfx1100.md). Everything below describes upstream, which is
+> written for the Radeon AI PRO R9700 (`gfx1201`).
+
 A native Windows 11 build of [Radiance](https://codeberg.org/StillDeadcode/radiance), the C++/HIP LLM
 inference engine, for AMD Radeon AI PRO R9700 cards (RDNA4, `gfx1201`): no WSL, no Linux, no Docker. It
 serves OpenAI-style Chat Completions and Responses and Anthropic-style Messages, so any client that lets you
