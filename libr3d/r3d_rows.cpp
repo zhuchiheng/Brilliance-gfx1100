@@ -3537,6 +3537,16 @@ extern "C" int rad_plugin_uses_generic(void) { return 1; }
  * open, so a container without /dev/kfd sees the CPU node alone; with no topology at all there is
  * no card, and the library declines too. */
 extern "C" int rad_plugin_open(void) {
+    /* Brilliance/Windows: this test reads the Linux KFD topology under /sys/class/kfd, which does
+     * not exist on Windows, so opendir() fails and the library declined every machine -- the reason
+     * Brilliance was built for gfx1201 (libr4d) only. Windows has no KFD topology to read: the
+     * engine has already enumerated the cards through HIP and only opens a kernel library whose
+     * code objects cover them (core/plugin/loader.cpp, target_covers). Accept here and let that
+     * check decide; a gfx12-only machine still never loads this library, because its device rows
+     * resolve to nothing. */
+#ifdef _WIN32
+    return RAD_OK;
+#else
     const char* root = "/sys/class/kfd/kfd/topology/nodes";
     DIR* d = opendir(root);
     if (!d) return RAD_E_UNSUPPORTED;
@@ -3555,4 +3565,5 @@ extern "C" int rad_plugin_open(void) {
     }
     closedir(d);
     return gfx11 ? RAD_OK : RAD_E_UNSUPPORTED;
+#endif
 }

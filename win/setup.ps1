@@ -57,7 +57,7 @@ $Manifest  = Join-Path $Toolchain 'toolchain.json'
 
 # ------------------------------------------------------------------------------------------ pins
 $RocmVersion = '10.2.0'
-$GpuTarget   = 'gfx1201'
+$GpuTarget   = 'gfx1100'
 # AMD's index moved under core/ (the old .../rocm/whl-next answers with a 301 to it). The index
 # publishes no SHA-256: the ROCm pins below were computed from the files as downloaded (2026-12-01).
 $AmdIndex    = 'https://stable.repo.amd.com/rocm/core/whl-next'
@@ -85,7 +85,7 @@ $Pins = @(
      sha='68371e193500750f3b6b5f441097457c15204dc6edccd6dc808e8aa40c9d0ca6' },
   @{ key='rocm-device'; file="rocm_sdk_device_$GpuTarget-$RocmVersion-py3-none-win_amd64.whl"
      url="$AmdIndex/rocm-sdk-device-$GpuTarget/rocm_sdk_device_$GpuTarget-$RocmVersion-py3-none-win_amd64.whl"
-     sha='1a002f3552287c49886f57afc8868db34603cd7189fd3431256dc7c724e57577' },
+     sha='3b7e70b6ac994570c3167efd1347501c05fdce81a0c1a52b5befd83a4cab13c7' },
   @{ key='rocm-devel'; file="rocm_sdk_devel-$RocmVersion-py3-none-win_amd64.whl"
      url="$AmdIndex/rocm-sdk-devel/rocm_sdk_devel-$RocmVersion-py3-none-win_amd64.whl"
      sha='96715919ce8089884c0e2c799f4934fefc80e41712a199fcfdd0fb4bc76f3566' },
@@ -105,7 +105,7 @@ $FfmpegInner = 'brilliance-ffmpeg-8.1.3-win64-lgpl-20261118'
 # 14.51 is the tested toolset and wins whenever it is installed. Without it, the newest installed
 # 14.x newer than it is used, with a warning: a fresh Build Tools 18.12 installs 14.52 only
 # (win\tools\msvc-toolset.ps1 chooses; win\tests\msvc_toolset_test.ps1 covers it).
-$MsvcToolset = '14.51'
+$MsvcToolset = '14.50'
 $SdkVersion  = '10.0.26100.0'
 # The AMD driver. 0.3.2 is tested on 32.0.32029.2010 (Adrenalin 26.11.2; 0.3.0 and 0.3.1 on
 # 32.0.32015.12012, Adrenalin 26.10.2) and needs it or later, as README.md and PREVIEW.md say; older
