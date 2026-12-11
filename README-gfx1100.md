@@ -370,11 +370,11 @@ call, `cache_n = 0` throughout, 0 serial fallbacks across 9,552 hand-overs):
 Correctness was proven before speed: outputs byte-identical at `temperature 0` on
 three 32K golden prompts (a mis-ordered stage list reads the previous layer's bytes
 and answers fluent garbage — identity is the ordering proof), plus NIAH 9/9 under the
-gate. Link utilization at 256K rose 48% → 61% of the measured 3.85 GB/s ceiling; the
+gate. Link utilization at 256K rose 48% → 65% of the measured 3.85 GB/s ceiling; the
 residual is the depth-1-per-Ctx pipe the upstream contract hardcodes (one in-flight
-list), and the wire lower bound itself (157 GiB ÷ 3.85 ≈ 41 s). Killing the quadratic
-*volume* — Strata's residency-map/resolve-on-demand design — remains the real
-second-phase fix, recorded in `docs-xp-shim-plan.md`.
+list), and the wire lower bound itself (157.2 GiB = 168.8 GB ÷ 3.85 ≈ 43.8 s). Killing
+the quadratic *volume* — Strata's residency-map/resolve-on-demand design — remains the
+real second-phase fix, recorded in `docs-xp-shim-plan.md`.
 
 The earlier bullets remain the history of the diagnosis; where this section says the
 fix belongs upstream, as of 2026-12-11 it lives here instead.
@@ -397,14 +397,17 @@ Adopted: **i4r** — one YAML line from i6r if prose ever argues. Cumulative aga
 the afternoon's serial-i8 baseline: 256K TTFT 87.4 → 51.2 s (**−41%**), pinned KV
 −2.1 GiB, VRAM 21.95 → 21.61.
 
-Where this leaves the physics: i4r's own wire floor is 79.2 GiB ÷ 3.85 ≈ 21 s against
-~41.5 s of device ops — **256K prefill has crossed from link-bound to compute-bound**.
-The dtype ladder is spent (fp8 buys nothing at equal width); remaining software items:
-the depth-2 pipe (the ~10 s sync tax at this size, fundable by the measured
-−3%-decode ring swap to 32768) and the phase-2 residency-map design. And the number
-worth saying out loud: at 256K this single Windows eGPU card now out-prefills the
-community's dual-card TP2 reference (t3769: 340K TTFT 71 s, internal slots, Linux) —
-87.4 s in the afternoon, 51.2 s before bed.
+Where this leaves the physics, measured straight after adoption (one clean 256K call,
+trace on): volume **77.9 GiB**, TTFT 47.9 s, mean 1.74 GB/s = 45% of the ceiling —
+and that 45% is the healthy kind. The floor is now max(compute 41.5 s, wire
+77.9 GiB = 83.6 GB ÷ 3.85 ≈ 21.7 s) plus sync tax ≈ 46 s, with 47.9 measured: the
+system crossed from **link-bound to compute-bound**, and the idle half of the link is
+headroom, not waste. The dtype ladder ends here (fp8 is equal-width, buys nothing);
+the remaining software items are the depth-2 pipe (the ~6 s residual sync tax,
+fundable by the measured −3%-decode ring swap to 32768) and the phase-2 residency-map
+design. And the number worth saying out loud: at 256K this single Windows eGPU card
+now out-prefills the community's dual-card TP2 reference (t3769: 340K TTFT 71 s,
+internal slots, Linux) — 87.4 s in the afternoon, 47.9 s before bed.
 
 Against the community's same-GPU references (theirs are Linux on internal PCIe slots;
 they generated 128 tokens where this box generated 256 — decode read high by a few
