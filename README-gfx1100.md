@@ -1,5 +1,7 @@
 # Brilliance for RDNA3 (gfx1100) on Windows
 
+English | [简体中文](README-gfx1100.zh-CN.md)
+
 A fork of [adamczhang/Brilliance](https://github.com/adamczhang/Brilliance) — the
 Windows-native port of [Radiance](https://codeberg.org/StillDeadcode/radiance) 2.8.0 —
 that builds and serves on an **AMD RX 7900 XTX (gfx1100)** instead of RDNA4 only.
