@@ -334,10 +334,28 @@ one discarded warm call, median of three, 256 generated with `ignore_eos`:
 | 385,296 | 181.5 s | 2,123 | **176.5** | 130.8–184.5 | 87/84/95% |
 
 The *shape* is the finding: prefill falls ~40% between 64K and 256K and then
-**flattens** (−2.7% across the last 15K tokens). A bandwidth wall, not the quadratic
-indexer kernel the community diagnosed on Linux ([t3654](https://lcz.me/topic/3654)
-rewrote `qsa_score` from 79.4 ms to 4.96 ms per call). A `RADIANCE_KV_STAGE_TRACE=1`
-run will say how much of the curve is KV staging over the Thunderbolt link.
+**flattens** (−2.7% across the last 15K tokens). Then came the follow-ups, and they
+narrowed the culprit hard:
+
+- `RADIANCE_KV_STAGE_TRACE=1`: one 250K request re-stages **157.2 GiB** of KV
+  (every 2048-token chunk pushes the whole prior history, ~10 KiB/token across the
+  ten attention groups) — quadratic in chunk count, the same shape t3654 saw on Linux.
+- `BRILLIANCE_SDMA=1` (SDMA copy engines back on): **zero effect** — TTFT 88.5 s both
+  ways, same bytes staged. The copies are not the wall.
+- `max-num-batched-tokens: 4096` (halving the quadratic term): **refused by VRAM** —
+  the larger arena pushes ~1 GiB of experts to disk and startup stops out of memory.
+  Not combinable with a 400K window on 24 GB.
+- `profile-ops: true` at 250K: device ops total 41.5 s of the ~98 s wall, and their
+  split is healthy — `gemm_nt_q` 8.9 s, `moe_gemm_q` 8.4 s, attention gate quant
+  5.4 s, `qsa_score` only **1.3 s (3.2%)**. The community's quadratic-indexer trap is
+  *not* what this build suffers from; libr3d 2.8.0 already ships a good QSA path.
+
+Verdict: **long-prompt prefill here is ~60% host-side** — per-chunk staging syncs,
+launch gaps and single-threaded step bookkeeping over a ~3.5 GB/s Thunderbolt link,
+not kernel math. Config has no knob left that changes it (ring and chunk budgets are
+VRAM-blocked, SDMA is neutral); the levers that remain are a native install (x16,
+Linux, real SDMA) or upstream work overlapping staging with compute. Everything the
+Windows port *could* fix cheaply is now fixed.
 
 Against the community's same-GPU references (theirs are Linux on internal PCIe slots;
 they generated 128 tokens where this box generated 256 — decode read high by a few
