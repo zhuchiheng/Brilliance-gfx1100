@@ -16,15 +16,20 @@ MSVC 14.50.35717.
 |---|---|
 | Model | `davetha/Qwen4-35B-A3B-Uncensored-Radiance-IQ4R-V4`, 42,733,756,416 B |
 | Context | **409,600 tokens** |
-| Load | 51.9 s |
-| VRAM | 20.17 GiB |
-| Pinned host memory | 6.88 GiB |
-| Prefill @63.6K prompt | **4,692 tok/s** (TTFT 13.88 s) |
-| Decode @63.6K prompt | **152.3 tok/s** |
-| Draft acceptance | 75–86% |
+| Load | **13.4 s** (51.9 s before the host-SIMD relayout kernels) |
+| VRAM | 21.95 GiB |
+| Pinned host memory | 6.88 GiB (1.94 GiB of it checkpoint slots) |
+| Prefill @63.6K prompt | **4,503–4,590 tok/s** (TTFT 13.9–15.1 s) |
+| Decode @63.6K prompt | **150.2 tok/s** |
+| Draft acceptance | 87% |
+| Repeated-prompt TTFT | **0.31 s** (cache_n 67,584) |
 
 Cold cache, `temperature 0`, one sequence. Prefill at other sizes: 5,956 tok/s @951,
 6,666 @3,801, 5,883 @5,553, 5,423 @30,826.
+
+Prefix caching is the largest single win for interactive use: the same 65K prompt sent
+twice gives TTFT 15.09 s and then 0.31 s, 48x. That comes from `checkpoint-slots: 32`,
+not from the DRAM tier — see the note on `prefix-cache-mib` below.
 
 For comparison, the same card on Linux with a 320K context measures 6,343 tok/s prefill
 and 167 tok/s decode. This build is at 74% / 91% of that; the gap is the PLE table
@@ -46,6 +51,32 @@ E no architecture plugin claims 'qwen4exp'
 It now returns `RAD_OK` on Windows and leaves the decision to the loader's
 `target_covers`, which already checks each library's code objects against the cards HIP
 enumerated — so a gfx12-only machine still never loads this library.
+
+### The load-time relayout kernels libr3d was missing
+
+Loading the 40 GB container took 51.9 s, and almost all of it was the load-time weight
+relayout running scalar. `kernelcommon/rad_iqr_layout.h` switches on
+`RAD_IQR_USE_HSIMD_PAR`: libr4d defines it as 1, libr3d as 0. So RDNA3 relaid weights
+out at ~0.3 GB/s while the same code vectorised does ~1.6 GB/s — not a capacity or link
+limit, just kernels upstream never ported to RDNA3.
+
+The fix is libr4d's `r4d_hsimd.{h,cpp}`, `r4d_hsimd_kernels.cpp` and `r4d_par.h` copied
+into libr3d as `r3dh_*`, the switch turned on, and `rad_simd_level_objects` wired into
+`libr3d/CMakeLists.txt` so the kernel file compiles once per CPU level as it already did
+for libr4d. Nothing about the algorithm changes: every level is exact and agrees with the
+scalar one bit for bit, which `tests/relayout_iqr_test.cpp` and
+`tests/relayout_parity_test.cpp` check by forcing each level.
+
+**51.9 s → 13.4 s**, VRAM unchanged, and 17*23 still answers 391, so the stored bytes
+match the scalar path. Of the remaining 13.4 s about 11 s is the ngram table's disk read.
+
+Two things from the same report were *not* ported, deliberately: the worker cap in
+`core/engine_load.cpp` (`min(16u, hw - 2)` → `min(34u, hw - 2)`), which on a 16-thread
+CPU yields 14 either way and only matters above 18 threads; and the SDMA lane change for
+`PinRing::send`, which that report records as no gain.
+
+One build note: `libr3d.dll` is held open while a server runs, so a rebuild fails at the
+link step with `failed to write output ... permission denied` until the engine is stopped.
 
 ### Portability for MSVC 14.50
 
@@ -131,6 +162,7 @@ models:
     embedding-placement: vram
     vision-tower-placement: vram
     max-num-seqs: 1
+    checkpoint-slots: 32
 ```
 
 ```powershell
@@ -140,6 +172,37 @@ $env:HIP_VISIBLE_DEVICES = '0'
 
 Then `http://127.0.0.1:8099/v1`. Tool calls, reasoning and grammar are real on this
 engine, unlike the two lighter local backends.
+
+### The two cache keys, and why one is absent
+
+`checkpoint-slots: 32` is what makes prefix caching work here, and it is worth the
+1.94 GiB of pinned memory it costs. Qwen4 is 30 linear-attention layers plus 10 full
+ones; a linear-attention state has no KV blocks to reuse, so without a snapshot a
+"hit" still re-prefills from token 0. Measured on this card: the same 65,137-token
+prompt sent twice gives TTFT **15.09 s then 0.31 s** (`cache_n 67,584`).
+
+Never leave it on `auto`. On Qwen4 auto can pick 320 slots / 19.8 GiB, which trips KFD
+evicting GPU queues and stalls decode for tens of seconds (reported on lcz.me/post/39429).
+
+`prefix-cache-mib` is deliberately **not set**. It is the DRAM tier that demoted prefix
+blocks fall back to, and a streamed KV group has no such tier: `kv-host-tokens: 411648`
+makes the KV rows their own pinned host mirror addressed by block id, so nothing can be
+demoted. The engine says so at startup and turns the tier off:
+
+```
+I a streamed KV group has no host cache: --prefix-cache-mib 6144 is off,
+  since no entry holding the group could be demoted
+I kv tiers: off (no --prefix-cache-mib)
+```
+
+Setting it is harmless but does nothing. The only way to give it meaning is to stop the
+KV streaming — set `kv-host-tokens` below `max-model-len` — which caps the context well
+under 400K. The trade is not worth it.
+
+Note the two placement keys above are not optional. Left unset they resolve to `auto`,
+which picks `ram` and pins 970 MiB of token embedding plus 852 MiB of vision towers in
+host memory, competing with the KV mirror for the 6.88 GiB pin budget. With them on
+`vram`, VRAM goes 20.17 → 21.95 GiB and the pin budget is freed.
 
 ## Upstream
 
