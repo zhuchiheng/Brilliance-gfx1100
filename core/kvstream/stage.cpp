@@ -97,6 +97,21 @@ bool trace_stage() {
     return on;
 }
 
+/* RADIANCE_KV_HASH: a digest of the bytes a layer's stage copy reads, per group/layer. Two runs of
+ * the same prompt must digest identically; when they do not, the mirror itself differs (write side),
+ * and when they do while the answer differs, the divergence is on the read side. Added for the i4r
+ * nondeterminism hunt: it is the only observation that separates the two without touching a kernel. */
+bool trace_hash() {
+    static const bool on = std::getenv("RADIANCE_KV_HASH") != nullptr;
+    return on;
+}
+
+uint64_t fnv1a(const uint8_t* p, int64_t n) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (int64_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001b3ull; }
+    return h;
+}
+
 /* Under RADIANCE_KV_STAGE_TRACE, one line per pass that staged: the bytes it moved against the
  * bytes of history it could read. */
 void report_pass(const PassStage& ps) {
@@ -315,6 +330,28 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
                      "%lld bytes): the stage drops what lies past it, and staged attention "
                      "reads stale bytes there (first of possibly many)",
                      group, (long long)end, (long long)st->host_layer_stride);
+    }
+    if (trace_hash() && o->bytes > 0) {
+        /* Digest the ranges this copy reads, in list order. Deterministic per prompt when the
+         * mirror is; the point is comparing two runs of the same request. */
+        uint64_t h = 0xcbf29ce484222325ull;
+        int64_t total = 0;
+        for (size_t i = 0; i < o->src.size(); ++i) {
+            const int64_t nb = (int64_t)o->len[i];
+            const uint64_t part = fnv1a((const uint8_t*)(uintptr_t)o->src[i], nb);
+            h ^= part + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+            total += nb;
+        }
+        RAD_INFO("kvhash group=%d layer=%d bytes=%lld ranges=%d first=+%lld last=+%lld digest=%016llx",
+                 group, layer, (long long)total, (int)o->src.size(),
+                 o->src.empty() ? 0LL : (long long)(intptr_t)0,
+                 o->src.empty() ? 0LL : (long long)(intptr_t)0,
+                 (unsigned long long)h);
+        /* The range geometry itself: which offsets of the layer row the copy covers. */
+        for (size_t i = 0; i < o->src.size() && i < 4; ++i)
+            RAD_INFO("kvhash   range[%d] off=%lld len=%lld", (int)i,
+                     (long long)((const uint8_t*)(uintptr_t)o->src[i] - row),
+                     (long long)o->len[i]);
     }
     return o->bytes > 0;
 }
