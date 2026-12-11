@@ -70,6 +70,7 @@ models:
     #
     # 另外：投机本身在本机值 +54%（关掉是 115.7，深度 1 是 177.8），别关。
     # prefill 不受影响（5,653-5,745，各深度一致），投机只影响 decode。
+    draft-hybrid: on
     num-speculative-tokens: 3
     draft-window: adaptive
 
@@ -98,6 +99,7 @@ models:
     # 32 slots 约 2 GiB pinned。本机 pin 预算 6.88 GiB，够。
     # 切勿用 auto：Qwen4 上 auto 可能给到 320 slots / 19.8 GiB，会触发 KFD 逐出
     # GPU queues，decode 停顿数十秒。
+    checkpoint-dtype: f16
     checkpoint-slots: 32
 
     # prefix-cache-mib 故意不设。
