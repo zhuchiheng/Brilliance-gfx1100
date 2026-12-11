@@ -206,3 +206,35 @@ capture 时 kernel 只记录不执行，所以「逐 chunk 录一次 + 放一次
 
 **下一步**：在 issue 路径加一个 capture 探针（env 门控，只录不放），
 确认真实 kernel 能否被捕获——空图已通，真实图未验证。
+### 9.5 round 5 续：Radiance 自带 tape，但它对 prefill 无效（原因找到了）
+
+`ctx.cpp:1580` 的 `pass_key(b)` 决定一张 tape 能否复用。第 1115 行：
+
+```cpp
+mix((uint64_t)b->max_ctx_len);   // 上下文长度进 key
+```
+
+prefill 的 122 个 chunk，ctx 从 0 涨到 390K，**key 全不相同**，所以每一段都重新录制。
+录制本身要逐 op 走一遍（记录参数），开销与直接 launch 同量级 —— **tape 对 prefill 等于没有**。
+decode 之所以受益，是因为它的几何恒定（1 token/步），key 稳定。
+
+这也解释了两件事：
+- 为什么 400K 有 24.4 s 的 GPU 空隙：每段都要重新「录制 + 提交」
+- 为什么 `staging_`（权重 stager）与 tape 的互斥是安全的：二者都依赖 key 稳定
+
+### 9.6 所以 graph 必须「参数化重放」，不能「重新捕获」
+
+```
+capture 一次（1710 个节点）
+  → 每 chunk 用 hipGraphExecKernelNodeSetParams 更新节点参数（指针/尺寸）
+  → hipGraphLaunch 一次提交
+```
+
+收益估算：参数更新约 1–2 µs/节点 × 20.9 万节点 ≈ 0.3 s，
+对比现在的 24.4 s 提交空隙 —— **理论净赚 ~24 s（400K 88.8 → ~65 s）**。
+
+**代价**：需要把每个节点的 operand 指针记下来并在每 chunk 更新。
+Radiance 的 issue 路径已经解析了全部 operand（`RadOperand*` → 设备指针），
+所以可行性高，但工作量 2–3 天，且改动落在 `issue.cpp` / `run_step` 的核心路径上。
+
+**这是二期之后唯一能吃掉剩余 24 s 的路径，且已被 API 探针证明可用。**
