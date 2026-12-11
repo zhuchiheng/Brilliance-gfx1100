@@ -159,3 +159,50 @@ Windows 上 HIP 的 capture 不可用（WDDM），但 `hipGraph` 的手动构建
 - `kStageGapBlocks/kStageMaxRuns` 已恢复 16/256
 
 **结论：二期的工程任务完成，收益目标未达成；且已证明该方向（减少搬运）不是收益所在。**
+## 九、round 5：graph 可用，二期的收益终于有了着落
+
+上一轮把瓶颈定量成「208,925 次 launch × 117 µs = 24.4 s」。这一轮验证了它的解法。
+
+### 9.1 Windows HIP 完整支持 hipGraph（推翻了旧判断）
+
+用 ctypes 直接调 `amdhip64_7.dll`：
+
+```
+hipStreamBeginCapture(ThreadLocal): 0 (no error)
+hipStreamEndCapture              : 0
+hipGraphInstantiate              : 0
+hipGraphLaunch                   : 0
+手动建图 hipGraphCreate/Instantiate/Launch: 全 0
+```
+
+符号表也齐全（`hipGraphAddKernelNode`、`hipGraphAddMemcpyNode`、`hipGraphAddDependencies` …）。
+**「Windows 没有 graph capture」是 CUDA 时代的经验，在这台机器上不成立。**
+
+### 9.2 这 24.4 s 的性质（决定了 graph 能不能吃它）
+
+`profile` 的两个数字相加恰好是墙钟：`total 65.2 + waited 24.4 = 89.6 ≈ TTFT 88.8`。
+说明 GPU 有 24.4 s 处于「执行完一个 op、等 host 提交下一个」的空隙。
+`core/device/aql.cpp` 的注释给出了旁证：Linux 用自研 AQL 包，**每次 dispatch 6 ns**；
+Windows 走真 `hipLaunchKernel`，**0.5–1.3 µs/次**，再叠加驱动侧排队就是实测的 117 µs 量级。
+
+**空隙是 host 提交造成的，不是 GPU 算不动 —— 这正是 graph 的射程。**
+
+### 9.3 与二期（stage 策略）的关系
+
+二期想省的是字节；真正的空隙来自提交次数。两者正交，所以：
+- **二期那套（union / stage 策略）永久关闭**，它省的是不存在的瓶颈
+- **graph 才是把 24.4 s 拿掉的工具**，预计 400K 88.8 → ~65 s（−27%）
+
+### 9.4 实现路径与难点
+
+capture 时 kernel 只记录不执行，所以「逐 chunk 录一次 + 放一次」不划算（记录开销≈原开销）。
+必须**复用**：
+
+1. **分桶重放**（首选）：按 chunk 几何分几档，每档录一张图，同档 chunk 重放。
+   几何近似需要 golden 把关（已有仪器）。
+2. 参数化重放：`hipGraphExecKernelNodeSetParams` 逐节点改指针/尺寸。
+   节点数 × 122 仍是十万量级，收益待测。
+3. capture 边界：stage 的拷贝与同步不进图（它们有 host 依赖），只录纯计算 op。
+
+**下一步**：在 issue 路径加一个 capture 探针（env 门控，只录不放），
+确认真实 kernel 能否被捕获——空图已通，真实图未验证。
