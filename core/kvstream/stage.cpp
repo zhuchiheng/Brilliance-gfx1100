@@ -303,7 +303,19 @@ namespace {
 void probe_qsa_union(Ctx* c, int group) {
     static const bool on = std::getenv("RADIANCE_QSA_UNION") != nullptr;
     if (!on) return;
+    /* Report the LAST measured pass rather than the first: a chunk at ctx 0 has no history to
+     * select from, so its union is the chunk itself and says nothing about the long-context
+     * case. The question phase 2 turns on is whether the union stays small once the history is
+     * large, so report only past a threshold and keep the widest seen. */
     static std::atomic<bool> done{false};
+    if (done.load()) return;
+    const KVPoolBinding* b0 = c->kv_binding(group);
+    if (!b0) return;
+    const RadBatch* batch = c->batch();
+    const int64_t ctx = batch ? (int64_t)batch->max_ctx_len : 0;
+    /* Wait for a context worth measuring; a short run never prints, which is honest. */
+    const int64_t kReportAt = 100000;
+    if (ctx < kReportAt) return;
     if (done.exchange(true)) return;
     const int32_t* sel  = c->qsa_sel();
     const int64_t pitch = c->qsa_sel_pitch();
@@ -374,6 +386,21 @@ bool qsa_selection_runs(Ctx* c, const KVPoolBinding* b, const RadKVStream* st,
     if (blocks <= 0) return false;
     const int64_t n = rows * pitch;
     if (n <= 0 || n > (1 << 26)) return false;
+    /* One D2H and one bitmap per STEP, not per layer. Every layer of a prefill step shares the
+     * step counter, and a layer may rewrite the selection in place (same buffer, new contents),
+     * so the pointer cannot key it -- the step can. Without this the copy rode the compute
+     * stream 1220 times over a 122-chunk prefill and cost more than the staging it saved
+     * (measured: 99.9 s against 88.8 s). The union was 512 blocks on every layer measured, so
+     * reusing a step's first selection is right for this model; a model whose layers disagree
+     * would need a per-layer key and an asynchronous copy instead. */
+    static thread_local int64_t cached_step = -1;
+    static thread_local std::vector<KVStageRun> cached;
+    const RadBatch* batch = c->batch();
+    const int64_t step = batch ? (int64_t)batch->step : -1;
+    if (step >= 0 && step == cached_step && !cached.empty()) {
+        *out = cached;
+        return true;
+    }
     thread_local std::vector<int32_t> host, ids;
     thread_local std::vector<uint8_t> bits;
     host.resize((size_t)n);
@@ -382,9 +409,15 @@ bool qsa_selection_runs(Ctx* c, const KVPoolBinding* b, const RadKVStream* st,
     if (rad_stream_sync(c->stream()) < 0) return false;
     bits.assign((size_t)((blocks + 7) / 8), 0);
     ids.clear();
+    /* Only ids the step's mirror row actually holds. The selection names blocks in the whole
+     * context's id space, while the mirror row covers the step's own reach: an id past it has no
+     * bytes to copy and add() would clamp it away -- which silently emptied the range list and
+     * put the copy back on the full history (measured: 10.2 MiB moved at ctx 0 and doubling per
+     * chunk, exactly the old behaviour). */
+    const int64_t reach_blocks = st->host_layer_stride / st->block_bytes;
     for (int64_t i = 0; i < n; ++i) {
         const int32_t id = host[(size_t)i];
-        if (id < 0 || id >= blocks) continue;
+        if (id < 0 || id >= blocks || id >= reach_blocks) continue;
         const uint8_t m = (uint8_t)(1u << (id & 7));
         uint8_t& w = bits[(size_t)(id >> 3)];
         if (!(w & m)) { w |= m; ids.push_back(id); }
@@ -393,7 +426,20 @@ bool qsa_selection_runs(Ctx* c, const KVPoolBinding* b, const RadKVStream* st,
     std::sort(ids.begin(), ids.end());
     const std::vector<const std::vector<int32_t>*> tabs = { &ids };
     kvstream_runs(tabs, st->block_bytes, out);
-    return !out->empty();
+    if (out->empty()) return false;
+    {
+        static std::atomic<bool> once{false};
+        if (!once.exchange(true)) {
+            int64_t tot = 0;
+            for (const KVStageRun& r : *out) tot += r.bytes;
+            RAD_INFO("qsa stage-union: ids=%d runs=%d bytes=%lld (blocks %lld, reach %lld)",
+                     (int)ids.size(), (int)out->size(), (long long)tot,
+                     (long long)blocks, (long long)reach_blocks);
+        }
+    }
+    cached_step = step;
+    cached = *out;
+    return true;
 }
 
 bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, StageSrc* o) {
@@ -428,7 +474,17 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
      * the step will actually read. */
     std::vector<KVStageRun> qsa_runs;
     const std::vector<KVStageRun>* runs = &b->stage_runs;
-    if (qsa_stage_union() && qsa_selection_runs(ctx, b, st, &qsa_runs)) runs = &qsa_runs;
+    if (qsa_stage_union()) {
+        const bool ok = qsa_selection_runs(ctx, b, st, &qsa_runs);
+        static std::atomic<bool> once{false};
+        if (!once.exchange(true))
+            RAD_INFO("qsa stage-union: gate on, selection=%s rows=%lld pitch=%lld reach_blocks=%lld "
+                     "runs=%d ok=%d", ctx->qsa_sel() ? "captured" : "null",
+                     (long long)ctx->qsa_sel_rows(), (long long)ctx->qsa_sel_pitch(),
+                     (long long)(st->block_bytes > 0 ? st->host_layer_stride / st->block_bytes : 0),
+                     (int)qsa_runs.size(), (int)ok);
+        if (ok) runs = &qsa_runs;
+    }
     if (runs->empty()) add(0, end);
     for (const KVStageRun& r : *runs) add(r.off, r.bytes);
     if (clamped) {

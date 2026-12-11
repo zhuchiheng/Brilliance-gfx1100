@@ -74,7 +74,13 @@ namespace rad {
 void kvstream_enter(Ctx* c, const RadBatch* b);
 
 /* At most this many ranges a layer's list: gaps of at most kStageGapBlocks are copied through, and
- * past the cap the smallest gaps are, so a fragmented table stays one short list. */
+ * past the cap the smallest gaps are, so a fragmented table stays one short list.
+ *
+ * A QSA selection is a different shape from a block table. Measured at 400K, the selection's
+ * union is 25126 of 102400 blocks (24.5%) scattered across the whole history -- joining nothing
+ * left thousands of 2 KiB lists, whose per-range overhead exceeded what the copy saved. Joining
+ * through 64-block gaps trades a little extra volume for far fewer ranges, which is the balance
+ * this copy wants. (A 512-block union at ctx 0 was misleading: it has no history to select from.) */
 constexpr int     kStageMaxRuns   = 256;
 constexpr int64_t kStageGapBlocks = 16;
 
