@@ -19,6 +19,11 @@ Before they run on another machine, five lines have to change — see below.
 | `split-novel.ps1` | Splits a long Chinese book into chapter files plus an `INDEX.md`. Detects GB18030 and falls back to fixed-size parts if no chapter headings match. |
 | `niah-test3.ps1` | Needle-in-a-haystack, the version that works: 27/27 at 32K–256K with probes at 10%/50%/90%. |
 | `niah-test.ps1` | The earlier attempt, kept as a counter-example. It plants the probe as a narrative sentence and the model continues the prose instead of answering. Its comments say why. |
+| `radiance-keepalive.ps1` | Pings the server with one completion every 5 minutes via a plain-user scheduled task. Works around driver VRAM parking (TheRock#7221) on drivers before Adrenalin 26.9.2 — idle parking ate ~7 GB of RAM per ~1.5 h here. Needs no admin; no-ops when the server is down. |
+| `verify-driver.ps1` | Five-part check after a driver update: both GPUs' versions, PCI enumeration, HIP init, service startup, memory baseline logged to driver-watch.log. |
+| `bench-aligned.ps1` | Prefill/decode sweep at 4K-128K in the lcz.me test shape: /tokenize-calibrated prompts, unique prefixes, 256 generated, median of N, reports `cache_n` so cache contamination is visible. |
+| `bench-spec-depth.ps1` | Controlled `num-speculative-tokens` sweep (one variable, restart per depth, engine-reported depth verified). |
+| `bench-queue.ps1` | Staged A/B runner (draft-hybrid, kv-resident, checkpoint-dtype): edits the YAML, restarts, reads back `/diagnostics` to confirm the switch landed, restores the shipped config in `finally` even on failure. |
 
 The three scripts are pure ASCII on purpose: Windows PowerShell 5.1 reads a `.ps1` with no
 BOM using the system ANSI code page, so CJK literals in a UTF-8 no-BOM script arrive
