@@ -156,6 +156,40 @@ constrain `block_size=4` while Qwen4 uses `RAD_KV_BLOCK=16`.
 copy-ordering race. A/B'd on this card: prefill 5,124 → 5,145 tok/s, decode 160.8 → 160.3
 — both inside the noise. `BRILLIANCE_SDMA=1` turns it off if you want to re-measure.
 
+### Windows memory accounting, and the idle-parking trap
+
+Serving this model on Windows costs far more *commit* than the server's own process
+shows, and an idle period costs more *RAM* than that. Both were measured, both are
+driver-side, and both can strand an unprepared machine:
+
+| state (service up) | Available RAM | system commit charge |
+|---|---:|---:|
+| right after load | 7.7 GB | 48.7 GB |
+| after ~1.5 h idle | **0.8 GB** | 49.2 GB |
+| service stopped | 14.8 GB | 18.9 GB |
+
+- **Commit.** Stopping the server releases ~30 GB of commit that never appeared in
+  any process's private bytes (radiance's own private total is ~7 GB). Each GB of VRAM
+  allocated through WDDM carries a host-side, page-file-backed shadow — unavoidable
+  on Windows, and especially on an eGPU where BAR remapping is limited. With 22 GB
+  of VRAM in use that is ~22 GB of commit on top of the pinned KV mirror, hence
+  ~49 GB against a 51.8 GB ceiling (27.8 GB RAM + 24 GB pagefile). **If the pagefile
+  is smaller than the VRAM the model needs, the service will not even start.**
+- **Parking.** Driver 32.0.23033.1002 copies idle VRAM contents into host RAM
+  ([TheRock#7221](https://github.com/ROCm/rocm-systems/issues/7221), fixed in
+  32.0.32015.2008 / Adrenalin 26.9.2). That is what turned 7.7 GB available into
+  0.8 GB: ~7 GB of real RAM holding a backup of an idle card, pagefile barely used
+  because the pages are resident and pinned in the working set. Two mitigations:
+  update the driver, or keep the card busy — a scheduled 1-token completion every few
+  minutes holds Available steady (see `radiance-keepalive.ps1` below).
+- **Benchmark discipline this implies:** measure back-to-back after a fresh load, and
+  warm the card before every timed run. A sweep that pauses an hour mid-way measures
+  the park, not the engine.
+
+`radiance-keepalive.ps1` in this folder is that mitigation: it pings the server with a
+1-token completion every 5 minutes via a plain user scheduled task (no admin needed),
+no-ops when the server is down, and appends its ping history to `keepalive.log`.
+
 ## Building
 
 ```powershell
