@@ -26,7 +26,8 @@ inline int64_t kv_ring_bytes(const KVGroupPlan& p, int64_t slots) {
 /* BRILLIANCE_KVDEPTH2: the staged view carries two stripes instead of one (double buffering), so
  * the copy of layer L+2 rides the region layer L just finished reading while L+1's copy crosses the
  * link. Off (the default), every site sees the shipped single-stripe geometry. Gate read once. */
-bool kvstream_depth2();
+constexpr int kMaxStageDepth = 4;
+int kvstream_depth();   /* 1..kMaxStageDepth, from BRILLIANCE_KVDEPTH or BRILLIANCE_KVDEPTH2 */
 
 /* Blocks the group's context addresses: `max_seqs` sequences of `max_ctx` tokens, each rounded up
  * to whole blocks. The one definition of the id space, for the mirror's size and the ring decision

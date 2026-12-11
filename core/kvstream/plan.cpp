@@ -6,9 +6,15 @@
 
 namespace rad {
 
-bool kvstream_depth2() {
-    static const bool on = std::getenv("BRILLIANCE_KVDEPTH2") != nullptr;
-    return on;
+int kvstream_depth() {
+    static const int d = []() -> int {
+        const char* e = std::getenv("BRILLIANCE_KVDEPTH");
+        int v = 1;
+        if (e && e[0]) { const int n = std::atoi(e); if (n >= 1 && n <= kMaxStageDepth) v = n; }
+        else if (std::getenv("BRILLIANCE_KVDEPTH2")) v = 2;   /* the older switch */
+        return v;
+    }();
+    return d;
 }
 
 int64_t kv_pool_bytes(const KVGroupPlan& p, int64_t slots, int64_t context_blocks) {
@@ -17,7 +23,7 @@ int64_t kv_pool_bytes(const KVGroupPlan& p, int64_t slots, int64_t context_block
     if (slots <= 0 || slots >= context_blocks) return ring;
     /* The stage view's stripes: one (shipped) or two under BRILLIANCE_KVDEPTH2. The allocation
      * stays max(ring, stripes x one-layer stage), never a sum with the ring. */
-    const int64_t stripes = kvstream_depth2() ? 2 : 1;
+    const int64_t stripes = kvstream_depth();
     return std::max(ring, context_blocks * p.layer_bytes_per_block() * stripes);
 }
 
