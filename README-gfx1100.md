@@ -200,12 +200,18 @@ with `ignore_eos` (2026-12-11 20:08):
 
 | prompt tok | TTFT | prefill tok/s | decode tok/s |
 |---:|---:|---:|---:|
-| 14,884 | 2.4 s | 6,153 | 222.6 |
-| 62,100 | 10.5 s | 5,897 | 219.5 |
-| 125,122 | 22.5 s | 5,563 | 197.8 |
-| 250,042 | 50.1 s | 4,997 | 162.9 |
-| 369,774 | 86.3 s | 4,287 | 189.9 |
-| 385,270 | 92.0 s | 4,190 | 159.0 |
+| 14,884 | 2.5 s | 6,045 | 223.1 |
+| 62,097 | 10.5 s | 5,891 | **226.7** |
+| 125,118 | 22.4 s | 5,599 | 198.8 |
+| 250,042 | 48.2 s | 5,193 | 168.7 |
+| 369,775 | 82.1 s | 4,508 | 154.5 |
+| 385,269 | 87.5 s | 4,404 | 150.2 |
+
+(The table above this one is the same protocol on i8 + shim + depth2, kept for the
+dtype comparison. The 370K cell reads 82.1 s here against 75.2 s when measured on a fresh
+engine: the ladder runs six tiers back to back, so by 370K sixteen requests have already
+shaped the KV pool. That is the same "engine history changes the number" effect the i4r
+investigation turned up, not a regression.)
 
 Against the afternoon's serial-i8 baseline on the same material: 250K 92.0 s → 50.1
 (**−46%**), 370K 169.6 → 86.3, 385K 181.5 → 92.0 (**−49%** each); prefill decay from
