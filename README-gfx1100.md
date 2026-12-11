@@ -214,6 +214,17 @@ corpus-density estimation drift, reported as measured. Decode sits lower at the 
 two sizes because the adaptive window dropped its ceiling to 2 on this mixed-content
 tail (acceptance 91/86/94) — the feature working, not a regression.
 
+**Why the compute graph sags mid-prefill** (observed live: Task-Manager Compute 0
+climbs to 90%+, then decays almost linearly to ~40% across one long prompt): the
+per-layer staging copy grows with context while per-layer compute does not, so the
+depth-1 pipe's wait becomes the period. The obvious lane fix — `BRILLIANCE_SDMA=1` —
+was A/B'd and **rejected**: −3% TTFT (47.1 s) but golden outputs diverged bit-wise on
+2 of 3 prompts, a copy-order hazard of the rocm-systems#12571 class that this backend
+turns out to share on gfx1100, not just gfx1201. `PAL_DISABLE_SDMA=1` stays, at the
+price of 3%. The real cure for the sag is the phase-2 volume kill (residency-map /
+resolve-on-selection), which makes the copy term vanish at the tail instead of
+scheduling it better.
+
 ## Building
 
 ```powershell
