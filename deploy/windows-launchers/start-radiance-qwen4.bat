@@ -22,7 +22,8 @@ rem
 rem  ---------------------------------------------------------------------------
 rem  This is the Windows-native build. Brilliance ships gfx1201 (RDNA4) only;
 rem  making it serve gfx1100 took seven source changes, recorded in
-rem  D:\software\radiance-qwen4\PORTING-NOTES.md. The two that matter at run time:
+rem  D:\software\_brilliance_probe\README-gfx1100.md (and its zh-CN twin, mirrored
+rem  on github.com/zhuchiheng/Brilliance-gfx1100). The two that matter at run time:
 rem
 rem    - libr3d's rad_plugin_open() read /sys/class/kfd/kfd/topology/nodes to
 rem      decide whether a gfx11 card exists. Windows has no KFD topology, so it
@@ -47,19 +48,33 @@ rem    - ngram-warm: false IS REQUIRED. The PLE n-gram table is 19.07 GiB; readi
 rem      it into the OS file cache at load exhausts this machine's 27.8 GB and
 rem      startup stops with "memory-low". The table stays on disk instead.
 rem
-rem    - num-speculative-tokens: 1, not 2. Depth 2 emits vocabulary-fragment
-rem      garbage on tool-call payloads (lcz.me/topic/3716 measured 6/10 broken);
-rem      depth 1 is 12/12 clean and no slower. Measured acceptance 75-86%.
+rem    - Speculation runs at ceiling 3 with draft-window adaptive: the YAML's
+rem      num-speculative-tokens 3 is a CEILING; the engine picks 1..3 per sequence
+rem      from measured acceptance (watch /stats draft_ceiling move). History:
+rem      depth 1 was the original advice because lcz.me/topic/3716 saw tool-call
+rem      garbage at depth 2 on 2.6.0 -- that does not reproduce on 2.8.0 (10/10
+rem      clean here) and a repeat-measured sweep put 3 ahead.
+rem
+rem    - draft-hybrid: on (YAML). Prompt-copy verification beside the MTP head;
+rem      every official qwen4 profile ships it and we lacked it until 2026-12-11.
+rem      Measured: code +5.4%, prose +15.4% decode at 16K prompts.
+rem
+rem    - checkpoint-dtype: f16 (YAML). Halves each linear-state snapshot
+rem      (62.04 -> 33.02 MiB): checkpoint pins 1.94 -> 1.03 GiB, total GPUpin
+rem      6.47 -> 5.54, decode +6% on top. Prefix hits unchanged (0.38 s).
 rem
 rem    - kv-cache-dtype: i8. bf16 caps the context near 125K on a 24 GB card, and
 rem      i4r/i6r constrain block_size=4 while Qwen4 uses RAD_KV_BLOCK=16.
+rem      kv-resident 65536 is the right ring: 131072 will not boot (the KV pool
+rem      starves the expert plane ~0.45 GiB), and the host-pool workaround came
+rem      back neutral-to-negative for 1 GiB more RAM. A/B table in README-gfx1100.md.
 rem
 rem    - checkpoint-slots: 32 (the YAML sets it). Qwen4 is 30 linear-attention
 rem      layers plus 10 full ones, so without a linear-state snapshot a prefix hit
 rem      still re-prefills from the start. Measured: the same 65K prompt twice
-rem      gives TTFT 15.09 s then 0.31 s (cache_n 67,584) -- 48x. Costs 1.94 GiB of
-rem      pinned host memory. Never leave it on auto: on Qwen4 auto can pick 320
-rem      slots / 19.8 GiB, which trips KFD evicting GPU queues and stalls decode.
+rem      gives TTFT 15.09 s then 0.31 s (cache_n 67,584) -- 48x. Costs 1.03 GiB of
+rem      pinned host memory (f16). Never leave it on auto: on Qwen4 auto can pick
+rem      320 slots / 19.8 GiB, which trips KFD evicting GPU queues and stalls decode.
 rem
 rem    - prefix-cache-mib is deliberately absent. It is the DRAM tier for demoted
 rem      prefix blocks, and a streamed KV group has no such tier: kv-host-tokens
@@ -67,11 +82,31 @@ rem      411648 makes the KV rows their own pinned host mirror addressed by bloc
 rem      id, so nothing can be demoted. The engine says so and turns it off:
 rem        "a streamed KV group has no host cache: --prefix-cache-mib ... is off"
 rem      Prefix caching itself still works -- that is checkpoint-slots' doing.
+rem      Also: host-pool-mib is a MODEL-level key; in the memory: block the engine
+rem      refuses to start.
 rem
-rem  Measured on this build (400K config, cold cache, temperature 0):
-rem    63.6K prompt -> prefill 4,503-4,590 tok/s, TTFT 13.9-15.1 s, decode 150.2
-rem    tok/s, draft acceptance 87%
-rem    load 13.4 s, VRAM 21.95 GiB, pinned 6.88 GiB (1.94 of it checkpoint slots)
+rem  ---------------------------------------------------------------------------
+rem  Two Windows-eGPU accounting facts (measured 2026-12-11), relevant whenever
+rem  this script restarts the server or runs something big beside it:
+rem
+rem    - COMMIT: every GB of VRAM carries ~1 GB of host-side commit through the
+rem      WDDM shadow -- invisible in process private bytes (radiance private ~7
+rem      GB; system commit 48.7 GB against the 51.8 GB ceiling = RAM 27.8 +
+rem      pagefile 24). A pagefile smaller than the model's ~22 GB of VRAM means
+rem      the service cannot start at all.
+rem
+rem    - PARKING: driver 32.0.23033.1002 (TheRock#7221) copies idle VRAM into
+rem      host RAM -- Available went 7.7 -> 0.8 GB after ~1.5 h idle with the
+rem      service up. Fixed in Adrenalin 26.9.2+; until updated, the scheduled
+rem      task "RadianceKeepAlive" (1-token request every 5 min) holds it off.
+rem      Benchmarks across an idle spell measure the park, not the engine: warm
+rem      first, run back to back.
+rem
+rem  Measured on this build (400K config, cold cache, temperature 0, final config):
+rem    load 13.1-13.4 s, VRAM 21.95 GiB, GPUpin 5.54 GiB
+rem    16K prompt decode: code 176.9 / prose 222.3 tok/s (median of three)
+rem    63.6K prompt: prefill 4,503-4,590 tok/s, TTFT 13.9-15.1 s, decode 150-164
+rem    (the 63.6K row predates draft-hybrid; the 16K rows are the current truth)
 rem ============================================================================
 setlocal EnableDelayedExpansion
 
@@ -165,6 +200,20 @@ if not exist "%CFG%" (
   exit /b 1
 )
 if not exist "%NGRAM%" mkdir "%NGRAM%" 2>nul
+
+rem ---------------------------------------------------------------------------
+rem  Memory guard. This box runs close to two ceilings at once: free RAM (the
+rem  KV mirror + checkpoints + the driver's park habit) and the commit ceiling
+rem  (every GB of VRAM arrives with a ~GB WDDM shadow). Warn, do not block:
+rem  the engine itself may still fit, and a hard stop here would be worse than
+rem  a startup that says why it failed. (wmic is gone from this Windows build;
+rem  the check goes through PowerShell/CIM.)
+rem ---------------------------------------------------------------------------
+for /f "usebackq tokens=2,3" %%a in (`powershell -NoProfile -Command "$o=Get-CimInstance Win32_OperatingSystem; $av=[math]::Round($o.FreePhysicalMemory/1MB,1); $cl=[math]::Round($o.TotalVirtualMemorySize/1MB,1); $cc=[math]::Round((Get-Counter '\Memory\Committed Bytes' -ErrorAction SilentlyContinue).CounterSamples[0].CookedValue/1GB,1); if ($av -lt 3 -or ($cl-$cc) -lt 4) { Write-Output ('low {0} {1}' -f $av, [math]::Round($cl-$cc,1)) }" 2^>nul`) do (
+  echo [warn] memory tight: %%a GB RAM free, %%b GB commit headroom.
+  echo        Close large apps before starting; if startup stops with
+  echo        "out of memory", free RAM or raise the pagefile.
+)
 
 rem Already serving?
 set "RUNPID="
