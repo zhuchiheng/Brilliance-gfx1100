@@ -1,6 +1,6 @@
 # Brilliance 的 RDNA3（gfx1100）Windows 移植
 
-[English](README-gfx1100.md) | 简体中文
+**语言：** [English](README-gfx1100.md) · 简体中文
 
 [adamczhang/Brilliance](https://github.com/adamczhang/Brilliance) 的 fork。Brilliance 是
 [Radiance](https://codeberg.org/StillDeadcode/radiance) 2.8.0 的 Windows 原生移植，上游只面向
