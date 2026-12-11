@@ -141,6 +141,13 @@ a card, but cannot load a model.
 
 ## Serving
 
+The three `.bat` files and the YAML this build was measured with are in
+[`deploy/windows-launchers/`](deploy/windows-launchers/) — start, stop, status, and the
+config with the measurements behind every setting. They carry the author's absolute paths
+and need five lines changed before they run elsewhere; that README lists them.
+
+The essential config, for reference:
+
 ```yaml
 server:
   host: 127.0.0.1
