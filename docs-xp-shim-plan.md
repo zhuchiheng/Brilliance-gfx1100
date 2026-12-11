@@ -129,3 +129,38 @@ stuck/hang 复现（Windows pin 超限会 hang 而非报错，MEMORY-MANAGEMENT.
 的 residency map + resolve-missing + CLOCK，825 MiB/请求的量级证明可行）——需要动
 prefill 注意力的块表语义，是另一个数量级的工程。一期 shim 落地后，链路利用率到
 75%，二期若再做，收益上限才是把 43.8s 的 wire 时间本身砍掉一个数量级。顺序不能反。
+
+## 8. 探针三连（2026-12-11 20:40，配置级，两否决一图纸）
+
+**P-A `max-num-batched-tokens: 4096`**（chunk 减半→平方迭代减半）：i4r 省的钱不够——
+`cache 762.00 MiB leaves experts 14.96 GiB, short of 15.59`，**差 0.63 GiB OOM**，比
+i8 时代（0.45）更糟：arena 随 chunk 的增长与 KV dtype 无关，省出的镜像被 arena 吃回。
+
+**P-B `prefill-span: 2`**：语义核实（geometry.cpp:228-244）——span 让一个 step 扛 N 个
+checkpoint 间隔，但 step 预算仍被 max-num-batched-tokens 封顶；max_tok=2048=interval 时
+引擎自己 WARN「does nothing」。提 span 必须先提 max_tok → 死回 P-A。**伪杠杆。**
+
+**P-C 全窗 ring**（体积消灭正门：ring≥ctx → `no mirror, no resolve and no stage`）：
+i4r 下 kv-resident 409600 → `cache 2.57 GiB leaves experts 14.31, short 1.28 GiB` OOM；
+carve.cpp:114 的 `depth = streamed ? 1 : 0` 是二元开关，半程 ring 不触发 no-stage。
+**配置级体积消灭在 24 GB 卡上彻底关闭。**
+
+**P-D 深度 2 图纸**（carve/bringup/bind/stage 四源对读）：
+- 费用：+1 stage 区 = 102400 块 × (22.34/11) KiB ≈ **200 MiB**（i4r@400K）
+- 经费（carve 报错文案自带的菜单）：ring 65536→32768（≈115 MiB，实测 −3% decode）
+  + headroom 512→256（256 MiB）= **371 ≥ 200 ✓ 可付**
+- 改动清单：bringup.cpp:133 stage_blocks×2；bind.cpp:29 别名偏移→双区路由；
+  stage.cpp StagePipe 单槽→2 槽环（每槽独立 event+mark+pass_id）；kvstage_wait 双候查；
+  stage.h 五条「What breaks it」逐条重验——排序契约是唯一雷区，golden 逐字节是唯一定罪工具
+- 预期：250K 50.1→~44s（−12%）、400K 92→~58s（−37%）、塌腰曲线尾部抬平
+- 工时 4-6h + 全量回归 2h；**安排清醒时段，不连夜动刀**
+
+## 9. 修订后的路线图
+
+```
+[done] shim 一期 + i6r/i4r 阶梯           250K 87.4 → 50.1s
+[next] 明早：新驱动 verify + 全栈定版复测
+[main] 深度 2（P-D 图纸 + 经费 + 探测器三件套齐备）
+[big ] 二期 residency-map（唯一杀 200-400K 尾巴的方案，周级，深度2落地后再评估）
+[dead] SDMA(竞态) / batched4096(OOM 0.63) / span(伪杠杆) / 全窗ring(OOM 1.28)
+```
