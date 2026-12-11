@@ -107,8 +107,33 @@ chunk 开始
    （`kvstream_runs()` 的段合并、`kStageGapBlocks/kStageMaxRuns` 都已现成）。
 4. 回归：golden 逐字节 + NIAH 27/27 + 400K 阶梯。
 
-## 八、若 union 很大的退路
+## 八、最终结论（round 3，实测三次交叉验证）
 
-- 只对 **decode** 用全窗 ring（decode 的 sel 是单 token，union 就是 512 块），
-  已被 `kv-resident 409600` 的 VRAM 拒绝（差 1.28 GiB），但在 256K 窗口下可行
-- 或接受现状：64.4 s 计算 + 23.3 s 搬运，已是这台机器的当前最优
+二期已完整实现并测量，**净收益为零，甚至为负**：
+
+| 配置 | 400K TTFT | 显式等待 |
+|---|---:|---:|
+| 基线（stage 全史） | **88.8 s** | 23.3 s |
+| union, gap=0 | 99.9 s | — |
+| union, gap=64 | 92.7 s | **1.7 s** |
+| union, gap=256 | 95.4 s | — |
+
+**关键矛盾**：等待从 23.3 s 降到 1.7 s（搬运确实省了 75%），TTFT 却升了 4–8 s。
+说明那 23.3 s **不是搬运带宽的阻塞**，而是计算流的同步开销——减少搬运消不掉它；
+而 union 额外引入的 D2H（每 chunk 4.1 MiB）与段生成反而增加了 host 开销。
+调段数（gap 0 → 64 → 256）三次都没能让净收益转正。
+
+**为什么这个方向在本架构下注定无效**：`stage` 是 identity-addressed 的连续视图，
+attention 按 block id 直接寻址。QSA 的选择散布在整个历史（实测 union = 24.5%），
+只搬选中的块就破坏了 stage 的空间局部性；而搬运本来就不是瓶颈，破坏局部性只赔不赚。
+Strata 之所以能用这套，是因为它用 page table + gather，attention 不依赖连续布局——
+那是另一个 attention 内核，不是 stage 的策略改动。
+
+**保留的东西**（都有价值，默认全部关闭）：
+- `Ctx::qsa_sel()` 捕获（issue 路径，按 operand 名 + buffer 名识别）
+- `RADIANCE_QSA_UNION` 探针 —— 它是这类问题的通用尺子
+- `RADIANCE_QSA_STAGE_UNION` 实现（gated off）—— 若将来 attention 改成 gather 寻址，它就是现成的
+- `kStageGapBlocks/kStageMaxRuns` 恢复 16/256（不影响生产）
+
+**二期要真正拿到收益，前提是换 attention 的寻址方式（gather 而非连续 stage），
+那是新的 prefill 内核，不是 stage 的策略。**
