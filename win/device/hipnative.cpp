@@ -1137,6 +1137,13 @@ void minute() {
  * destroyed stream lands in a slot another stream may hold, which reads as one reading of progress
  * at most. Past kSlots live streams, the rest have no beacon (said once). Cost: a lock and one
  * write every `every` ops; nothing on the ops between. */
+/* Set while a graph capture is open on this process streams. Host callbacks (hipStreamAddCallback,
+ * used by the expert-prefetch shim xp_behind accounting) and stream writes (the stall watch beacon,
+ * hipStreamWriteValue64) are refused inside a capture -- they made the first probes end with
+ * hipErrorStreamCaptureInvalidated (-15/-16) -- so both are skipped while one is open, which only
+ * loses progress bookkeeping a capture does not consume. */
+static std::atomic<int> g_capturing{0};
+
 namespace beacon {
 constexpr int    kSlots = 64;
 constexpr size_t kStride = 8;   /* uint64_t words: one slot a 64-byte line */
@@ -1211,6 +1218,10 @@ void detach(hipStream_t s) {
 
 /* An op the engine issued on `s` (hipnative_note_launch): a beacon behind every every()-th. */
 void on_launch(hipStream_t s) {
+    /* A graph capture records submissions; hipStreamWriteValue64 is not one of the calls a
+     * capture tolerates, and every 64th launch posts one. Skipping the beacon while a capture is
+     * open keeps the graph valid; the stall watch simply sees no progress mark for that stretch. */
+    if (g_capturing.load(std::memory_order_relaxed) != 0) return;
     static thread_local BeaconCadence cadence{ every(), 0 };
     if (!cadence.due()) return;
     volatile uint64_t* word = nullptr;
@@ -1449,11 +1460,7 @@ int n_stream_sync(RadStream s) {
     return RAD_OK;
 }
 
-/* Set while a graph capture is open on this process streams. Host callbacks (hipStreamAddCallback,
- * used by the expert-prefetch shim xp_behind accounting) are refused inside a capture -- that is
- * what made the first probe end with hipErrorStreamCaptureInvalidated (-15) -- so they are skipped
- * while a capture is open, which only loses a progress counter the capture does not consume. */
-static std::atomic<int> g_capturing{0};
+
 
 /* ------------------------------------------------------------------ graph replay
  *

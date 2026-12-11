@@ -1620,6 +1620,17 @@ void Ctx::capture_flush() {
                      "on the ordinary path", ce);
         return;
     }
+    /* BRILLIANCE_GRAPH_NOLAUNCH: capture and throw the graph away, never launch it. It separates
+     * "recording corrupts the engine" from "replaying does" -- the difference decides whether the
+     * submission path or the replay path is at fault. */
+    static const bool no_launch = std::getenv("BRILLIANCE_GRAPH_NOLAUNCH") != nullptr;
+    if (no_launch) {
+        rad_graph_destroy(g);
+        ++cap_segments_;
+        cap_ops_total_ += cap_ops_;
+        cap_ops_ = 0;
+        return;
+    }
     void* ex = nullptr;
     const int ci = rad_graph_instantiate(g, &ex);
     if (ci != RAD_OK) {
