@@ -70,7 +70,9 @@ struct StageState {
     int        last_group = -1;
     uint64_t   pass_id = 0;
     PassStage  pass;
-    StagePipe  pipe;
+    /* One pipe per stage stripe: the shipped layout has region 0; BRILLIANCE_KVDEPTH2 alternates
+     * layers between two, so a list for L+2 rides the region L just finished reading. */
+    StagePipe  pipe[2];
     StageSrc   src;
     bool       warned_ride = false;
 };
@@ -110,16 +112,20 @@ void report_pass(const PassStage& ps) {
 
 /* A list handed over by arm_and_submit() is normally waited for by the next kvstage_wait or
  * consumed by kvstage_next, but a pass can end with one in flight. On the transition back to the
- * ring such a list, still writing base + 0, would land on the ring's layer-0 slots after the
- * refill the map reset causes, and `res` would call another layer's bytes resident. */
-static void stage_pipe_drain(Ctx* c, StageState& st, bool sync_stream) {
-    if (st.pipe.inflight < 0) return;
-    if (c && c->stream() && st.pipe.done) {
-        (void)rad_event_wait(c->stream(), st.pipe.done);
+ * ring such a list, still writing its stripe's base + 0, would land on the ring's layer-0 slots
+ * after the refill the map reset causes, and `res` would call another layer's bytes resident. */
+static void drain_slot(Ctx* c, StagePipe& p, bool sync_stream) {
+    if (p.inflight < 0) return;
+    if (c && c->stream() && p.done) {
+        (void)rad_event_wait(c->stream(), p.done);
         if (sync_stream) (void)rad_stream_sync(c->stream());
     }
-    if (st.pipe.mark) rad_ride_release(st.pipe.mark, nullptr, 0);
-    st.pipe.clear();
+    if (p.mark) rad_ride_release(p.mark, nullptr, 0);
+    p.clear();
+}
+
+static void stage_pipe_drain(Ctx* c, StageState& st, bool sync_stream) {
+    for (StagePipe& p : st.pipe) drain_slot(c, p, sync_stream);
 }
 }  /* namespace */
 
@@ -148,7 +154,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
         if (!b->kv[i].stream) continue;
         KVPoolBinding* kb = c->kv_binding(b->kv[i].group);
         if (!kb || !kb->has_stage) continue;
-        const bool was_stage = kb->depth == 1;
+        const bool was_stage = kb->depth >= 1;
         kv_binding_enter(*kb, kv_pass_view(b->phase, b->n_tok, b->n_seq, b->n_spec));
         /* Back on the ring after a staged pass, the residency maps describe bytes the stage has
          * overwritten. A staged pass copies whole layers to the pool at block-id identity (block b
@@ -276,6 +282,9 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
     const int64_t li = ctx->kv_layer_index(group, layer);
     if (!st->host || st->block_bytes <= 0 || st->host_layer_stride <= 0 || li < 0) return false;
     const uint8_t* row = st->host + li * st->host_layer_stride;
+    /* The layer's stripe: offset 0 with one region, alternating regions with two. The kernels take
+     * the same offset from kv_binding_offset, so store, read and copy land on one stripe. */
+    const int64_t stripe = kv_binding_offset(*b, li);
     /* The stage holds one layer, and the mirror row is one layer of the same layout. */
     int64_t end = b->bytes;
     if (end <= 0 || end > st->host_layer_stride) end = st->host_layer_stride;
@@ -288,7 +297,7 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
         n = std::min(n, end - off);
         if (n <= 0) return;
         o->src.push_back((uint64_t)(uintptr_t)(row + off));
-        o->dst.push_back((uint64_t)(uintptr_t)((uint8_t*)b->base + off));
+        o->dst.push_back((uint64_t)(uintptr_t)((uint8_t*)b->base + stripe + off));
         o->len.push_back((uint64_t)n);
         o->bytes += n;
     };
@@ -318,16 +327,18 @@ bool dma_stage(Ctx* c) {
 /* Arm the completion word in stream order and hand the list over. The arm (a 1 written by the
  * weight table's patch dispatch, runtime/wtab.h) is also what completes the list's ride, so the
  * list cannot write its 0 before the 1 the wait looks for. */
-bool arm_and_submit(Ctx* c, StageState& st, int group, int layer, const StageSrc& s, void* mark) {
+bool arm_and_submit(Ctx* c, StageState& st, int group, int layer, const StageSrc& s, void* mark,
+                    int slot) {
+    StagePipe& pipe = st.pipe[slot];
     uint32_t* word = nullptr;
-    if (!st.pipe.done || rad_event_dma(st.pipe.done, c->stream(), &word) < 0) return false;
+    if (!pipe.done || rad_event_dma(pipe.done, c->stream(), &word) < 0) return false;
     WtabPatch arm;
     arm.n = 1;
     arm.dst[0] = (void**)(void*)word;
     arm.val[0] = (void*)(uintptr_t)1;
     /* The word reads pending from rad_event_dma on: a list that will not write its 0 leaves it
      * completed in stream order instead, or it would stay out of the signal pool for good. */
-    auto abandon = [&] { (void)rad_event_dma_complete(st.pipe.done, c->stream()); return false; };
+    auto abandon = [&] { (void)rad_event_dma_complete(pipe.done, c->stream()); return false; };
     if (wtab_patch(arm, c->stream()) < 0) return abandon();
     /* No yield: the compute stream waits on this copy, so yielding the link to a hold whose release
      * is behind that wait would deadlock (docs/KV-STREAMING.md §6.1). */
@@ -335,15 +346,15 @@ bool arm_and_submit(Ctx* c, StageState& st, int group, int layer, const StageSrc
                     word, 0, RAD_XP_NO_YIELD) != RAD_OK)
         fatal("kv streaming: the DMA queue failed a list part way (%s); exiting for restart",
               rad_dev_last_error());
-    st.pipe.inflight = layer;
-    st.pipe.group    = group;
-    st.pipe.mark     = mark;
-    st.pipe.bytes    = s.bytes;
-    st.pipe.ctx      = c;
-    st.pipe.pass_id  = st.pass_id;
+    pipe.inflight = layer;
+    pipe.group    = group;
+    pipe.mark     = mark;
+    pipe.bytes    = s.bytes;
+    pipe.ctx      = c;
+    pipe.pass_id  = st.pass_id;
     if (trace_stage())
-        RAD_INFO("kv streaming: handed over layer %d (%lld bytes), behind %lld", layer,
-                 (long long)s.bytes, (long long)rad_xp_behind(c->device()));
+        RAD_INFO("kv streaming: handed over layer %d (%lld bytes) stripe %d, behind %lld", layer,
+                 (long long)s.bytes, slot, (long long)rad_xp_behind(c->device()));
     return true;
 }
 
@@ -386,7 +397,7 @@ int stage_issue_host(Ctx* c, int group, int layer, bool after) {
 static int kvstage_wait(Ctx* c, int group, const RadKVGroupBatch* kvb, int layer) {
     if (!c || !kvb || !kvb->stream) return 0;
     const KVPoolBinding* b = c->kv_binding(group);
-    if (!b || !b->has_stage || b->depth != 1) return 0;
+    if (!b || !b->has_stage || b->depth < 1) return 0;
     if (const StageState* st = stage_state(c, false)) {
         if (layer == st->last_layer && group == st->last_group) return 1;
     }
@@ -399,7 +410,7 @@ static int kvstage_wait(Ctx* c, int group, const RadKVGroupBatch* kvb, int layer
 static int kvstage_next(Ctx* c, int group, int layer) {
     if (!c) return 0;
     const KVPoolBinding* b = c->kv_binding(group);
-    if (!b || !b->has_stage || b->depth != 1) return 0;
+    if (!b || !b->has_stage || b->depth < 1) return 0;
     return stage_issue_host(c, group, layer, true);
 }
 
@@ -412,32 +423,37 @@ int kvstage_run(Ctx* c, int group, int layer, bool after) {
             if ((int)b->kv[i].group == group) { kvb = &b->kv[i]; break; }
     if (!kvb || !kvb->stream) return 0;
     const KVPoolBinding* kb = c->kv_binding(group);
-    if (!kb || !kb->has_stage || kb->depth != 1) return 0;
+    if (!kb || !kb->has_stage || kb->depth < 1) return 0;
 
     StageState& st = *stage_state(c, true);
     if (!after) {
         /* Make `layer`'s row whole. A pipelined list was handed over at the layer before; its
-         * wait is a barrier on the compute stream. */
-        if (st.pipe.inflight >= 0 &&
-            (st.pipe.inflight != layer || st.pipe.group != group ||
-             st.pipe.ctx != c || st.pipe.pass_id != st.pass_id)) {
+         * wait is a barrier on the compute stream. With two stripes the layer's region is the
+         * parity of its slot index; single-stripe geometry keeps everything on pipe[0]. */
+        const int64_t li0 = c->kv_layer_index(group, layer);
+        const bool dual = kb->stage.depth >= 2;
+        const int slot = (dual && li0 >= 0) ? (int)(li0 & 1) : 0;
+        StagePipe& q = st.pipe[slot];
+        if (q.inflight >= 0 &&
+            (q.inflight != layer || q.group != group ||
+             q.ctx != c || q.pass_id != st.pass_id)) {
             /* A list for a layer this pass does not read (one an earlier pass started): it must
-             * land before anything rewrites the buffer. */
-            stage_pipe_drain(c, st, /*sync_stream=*/false);
+             * land before anything rewrites this stripe. */
+            drain_slot(c, q, /*sync_stream=*/false);
         }
-        if (st.pipe.inflight == layer && st.pipe.group == group &&
-            st.pipe.ctx == c && st.pipe.pass_id == st.pass_id) {
-            if (rad_event_wait(c->stream(), st.pipe.done) < 0) {
-                if (st.pipe.mark) rad_ride_release(st.pipe.mark, nullptr, 0);
-                st.pipe.clear();
+        if (q.inflight == layer && q.group == group &&
+            q.ctx == c && q.pass_id == st.pass_id) {
+            if (rad_event_wait(c->stream(), q.done) < 0) {
+                if (q.mark) rad_ride_release(q.mark, nullptr, 0);
+                q.clear();
                 rad_step_fail(c, "kv streaming: the compute stream could not wait for the stage copy "
                                  "the DMA engine is filling; the layer's attention would read the "
                                  "previous layer's bytes");
                 return 1;
             }
-            const int64_t moved = st.pipe.bytes;
-            if (st.pipe.mark) rad_ride_release(st.pipe.mark, nullptr, 0);
-            st.pipe.clear();
+            const int64_t moved = q.bytes;
+            if (q.mark) rad_ride_release(q.mark, nullptr, 0);
+            q.clear();
             count_stage(c, st, group, layer, moved);
             return 1;
         }
@@ -449,13 +465,13 @@ int kvstage_run(Ctx* c, int group, int layer, bool after) {
         }
         /* Nothing pipelined (the pass's first layer): copy now and wait, in the layer's prologue. */
         if (dma_stage(c)) {
-            if (!st.pipe.done && rad_event_create_local(&st.pipe.done) < 0) st.pipe.done = nullptr;
+            if (!q.done && rad_event_create_local(&q.done) < 0) q.done = nullptr;
             void* mark = nullptr;
-            if (st.pipe.done && rad_ride(c->stream(), &mark) == RAD_OK) {
-                if (arm_and_submit(c, st, group, layer, s, mark)) {
-                    const bool ok = rad_event_wait(c->stream(), st.pipe.done) >= 0;
-                    if (st.pipe.mark) rad_ride_release(st.pipe.mark, nullptr, 0);
-                    st.pipe.clear();
+            if (q.done && rad_ride(c->stream(), &mark) == RAD_OK) {
+                if (arm_and_submit(c, st, group, layer, s, mark, slot)) {
+                    const bool ok = rad_event_wait(c->stream(), q.done) >= 0;
+                    if (q.mark) rad_ride_release(q.mark, nullptr, 0);
+                    q.clear();
                     if (ok) {
                         count_stage(c, st, group, layer, s.bytes);
                         return 1;
@@ -478,33 +494,42 @@ int kvstage_run(Ctx* c, int group, int layer, bool after) {
         return 1;
     }
 
-    /* Do not overwrite an already in-flight stage list or leak its ride handle: if another
-     * streamed group or duplicate call already has a list in flight for this Ctx, leave the
-     * next layer to stage on demand at its kvstage_wait. */
-    if (st.pipe.inflight >= 0) return 0;
-    /* The group's next bound layer, if any. */
-    int next = -1;
+    /* Do not overwrite an already in-flight stage list or leak its ride handle. With one stripe
+     * that is the shipped rule: a list is pending, leave the next layer to stage on demand. With
+     * two, a layer hands over its successor AND its successor's successor -- the first rides the
+     * stripe the other just freed, and each rides on this layer's attention being issued, so no
+     * copy starts before its stripe's last reader is done with it (stage.h's ordering rule). */
+    if (!dma_stage(c)) return 0;
+    const bool dual = kb->stage.depth >= 2;
+    int issued = 0;
     const auto& ls = kb->layer_slot;
-    for (int l = layer + 1; l < (int)ls.size(); ++l)
-        if (c->kv_layer_index(group, l) >= 0) { next = l; break; }
-    if (next < 0 || !dma_stage(c)) return 0;
-    if (!st.pipe.done && rad_event_create_local(&st.pipe.done) < 0) st.pipe.done = nullptr;
-    if (!st.pipe.done) return 0;
-    StageSrc& s = st.src;
-    if (!stage_src(c, group, kvb, next, &s)) return 0;
-    /* No spare ride: the next layer's wait copies it on the compute stream. */
-    void* mark = nullptr;
-    if (rad_ride(c->stream(), &mark) != RAD_OK) {
-        if (!st.warned_ride) {
-            st.warned_ride = true;
-            RAD_INFO("rank %d: kv streaming: no spare ride for the stage's DMA list, so its layer "
-                     "copies serially", c->rank());
+    for (int l = layer + 1; l < (int)ls.size() && issued < (dual ? 2 : 1); ++l) {
+        const int64_t li = c->kv_layer_index(group, l);
+        if (li < 0) continue;
+        const int slot = dual ? (int)(li & 1) : 0;
+        StagePipe& q = st.pipe[slot];
+        if (q.inflight >= 0 && q.ctx == c && q.group == group && q.pass_id == st.pass_id)
+            continue;                                   /* this stripe already carries its layer */
+        if (q.inflight >= 0) drain_slot(c, q, false);    /* an earlier pass's list: it must land */
+        if (!q.done && rad_event_create_local(&q.done) < 0) q.done = nullptr;
+        if (!q.done) return issued ? 0 : 0;
+        StageSrc& s = st.src;
+        if (!stage_src(c, group, kvb, l, &s)) return issued ? 0 : 0;
+        /* No spare ride: this stripe's wait copies on the compute stream instead. */
+        void* mark = nullptr;
+        if (rad_ride(c->stream(), &mark) != RAD_OK) {
+            if (dual && issued == 0 && !st.warned_ride) {
+                st.warned_ride = true;
+                RAD_INFO("rank %d: kv streaming: no spare ride for the stage's DMA list, so its layer "
+                         "copies serially", c->rank());
+            }
+            return 0;
         }
-        return 0;
-    }
-    if (!arm_and_submit(c, st, group, next, s, mark)) {
-        rad_ride_release(mark, nullptr, 0);
-        return 0;
+        if (!arm_and_submit(c, st, group, l, s, mark, slot)) {
+            rad_ride_release(mark, nullptr, 0);
+            return 0;
+        }
+        ++issued;
     }
     return 0;
 }
@@ -527,9 +552,11 @@ void kvstage_shutdown(Ctx* c) {
     }
     if (!owned) return;
     stage_pipe_drain(c, *owned, /*sync_stream=*/true);
-    if (owned->pipe.done) {
-        rad_event_destroy(owned->pipe.done);
-        owned->pipe.done = nullptr;
+    for (StagePipe& p : owned->pipe) {
+        if (p.done) {
+            rad_event_destroy(p.done);
+            p.done = nullptr;
+        }
     }
 }
 

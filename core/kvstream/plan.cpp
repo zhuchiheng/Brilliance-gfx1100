@@ -2,14 +2,23 @@
 #include "kvstream/plan.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace rad {
+
+bool kvstream_depth2() {
+    static const bool on = std::getenv("BRILLIANCE_KVDEPTH2") != nullptr;
+    return on;
+}
 
 int64_t kv_pool_bytes(const KVGroupPlan& p, int64_t slots, int64_t context_blocks) {
     if (!p.paged()) return p.n_states * p.bytes_per_state;
     const int64_t ring = kv_ring_bytes(p, slots);
     if (slots <= 0 || slots >= context_blocks) return ring;
-    return std::max(ring, context_blocks * p.layer_bytes_per_block());
+    /* The stage view's stripes: one (shipped) or two under BRILLIANCE_KVDEPTH2. The allocation
+     * stays max(ring, stripes x one-layer stage), never a sum with the ring. */
+    const int64_t stripes = kvstream_depth2() ? 2 : 1;
+    return std::max(ring, context_blocks * p.layer_bytes_per_block() * stripes);
 }
 
 int64_t kv_pool_bytes(const KVGroupPlan& p) {
