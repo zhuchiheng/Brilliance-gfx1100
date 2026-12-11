@@ -75,10 +75,37 @@ chunk 开始
    收益变成「层内提前」而非「chunk 内提前」。
 3. **D2H 同步点**：每 chunk 一次 4.1 MiB 的拷回，若同步等待会引入新开销，需异步 + 双缓冲。
 
-## 六、下一步（按顺序）
+## 六、本轮（round 2）新增的三条硬结论
 
-1. **查 3.2 的 union 大小**（最高优先级，决定整个二期值不值得）：加诊断，D2H 拷 `qsa_sel`，
-   算 union / 全史的比值，打印。**半天。**
-2. 查 3.1 的可行性：`qsa_score` 的输入是否独立于前面层。
-3. 若 1 和 2 都通过，实现 3.1–3.3，**1-2 天**。
-4. 全量回归（golden + NIAH + 400K 阶梯）。
+1. **顺序天然正确，不需要重排调度**：
+   `rad_block_attn_gated_q.h` 里 `QsaIndexer::step()`（select）在 **844 行**，
+   `kv_stage_layer()`（stage）在 **1033 行**，attention 在 **1100 行**。
+   即「先选、再搬、后算」已经是现行顺序 —— 二期不需要把选择提前，只需要让 **stage 读到选择**。
+   这比上一轮的评估乐观：省掉了「重排 chunk 执行序」这个最大风险项。
+
+2. **stage 本来就是每层触发的**：`rad_arch.h:1643` 写明 `rad_kv_stage_layer`
+   「stages a layer once per pass」，且 `kvstage_wait` 每层调用。
+   所以二期不是把 chunk 级改成 layer 级，而是**改每层搬什么**（全量 → sel 的 union）。
+
+3. **唯一的真障碍是可见性**，不是算法：
+   - `RadKVGroupBatch`（`abi/rad_runtime.h:57`）只有 `block_table`，**没有 `qsa_sel`**
+   - `rad_buf` 是不透明句柄，`abi/rad_builder.h` 里**没有任何函数能把它解析成设备指针**
+   - `brow_slice()` 返回 `RadOperand`（buffer id + offset + rows），也拿不到指针
+   因此 core 无法读到 arch 的选择结果。**必须在 core 的 issue 路径上加一层**：
+   op 的 schema 已按名字标注了 `qsa_sel` 参数（`rad_op_schemas.h:1004`），
+   core 可以在 issue 时认出它、解析出设备 buffer，做 D2H 并算 union。
+
+## 七、修订后的实现顺序（round 3 起）
+
+1. **core 侧的 sel 可见性**（半天）：在 issue 路径上按 op 参数名认出 `qsa_sel`，
+   记录 `(buffer, pitch, rows)` 到 Ctx，供 kvstream 读。
+2. **union 探针**（半天）：每个 prefill chunk 做一次 D2H（4.1 MiB），算 union / 全史，
+   `RAD_INFO` 打印。**这一步决定二期值不值得做** —— 若 union 接近全史则收益归零。
+3. **stage 按 union 搬**（1 天）：`stage_src` 用 union 生成 runs（`kvstream_runs` 的段合并已现成）。
+4. 回归：golden 逐字节 + NIAH 27/27 + 400K 阶梯。
+
+## 八、若 union 很大的退路
+
+- 只对 **decode** 用全窗 ring（decode 的 sel 是单 token，union 就是 512 块），
+  已被 `kv-resident 409600` 的 VRAM 拒绝（差 1.28 GiB），但在 256K 窗口下可行
+- 或接受现状：64.4 s 计算 + 23.3 s 搬运，已是这台机器的当前最优
