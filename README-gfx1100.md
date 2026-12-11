@@ -351,7 +351,7 @@ narrowed the culprit hard:
   *not* what this build suffers from; libr3d 2.8.0 already ships a good QSA path.
 
 Verdict: **long-prompt prefill here is ~60% host-side** — per-chunk staging syncs,
-launch gaps and single-threaded step bookkeeping over a ~3.5 GB/s Thunderbolt link,
+launch gaps and single-threaded step bookkeeping over a USB4 v1 link (40 Gbps, ASMedia ASM246x router; ~3.5 GB/s effective PCIe when USB tunneling is quiet,
 not kernel math. Config has no knob left that changes it (ring and chunk budgets are
 VRAM-blocked, SDMA is neutral); the levers that remain are a native install (x16,
 Linux, real SDMA) or upstream work overlapping staging with compute. Everything the
@@ -371,7 +371,7 @@ percent as a result, uniformly):
 
 One Windows card beats every community decode reference — including a dual-card TP2
 carrying 40K less context — while long-context prefill is roughly half theirs. That
-pattern matches the link: an internal slot moves ~20 GB/s host↔device, this Thunderbolt
+pattern matches the link: an internal slot moves ~20 GB/s host↔device, this USB4
 eGPU ~3.5 GB/s, and every token past the 64K VRAM ring crosses it. The `max-num-seqs: 1`
 trade is also visible: t3769 reached 538 tok/s aggregate at 4 streams (t3654: ~480–500),
 which costs them 344K windows; this box keeps 409,600.
