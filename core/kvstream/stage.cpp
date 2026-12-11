@@ -3,6 +3,7 @@
 
 #include "device/device.h"
 #include "kvstream/bind.h"
+#include "kvstream/plan.h"   /* kMaxStageDepth, kvstream_depth */
 #include "runtime/wtab.h"
 
 #include <algorithm>
@@ -72,7 +73,7 @@ struct StageState {
     PassStage  pass;
     /* One pipe per stage stripe: the shipped layout has region 0; BRILLIANCE_KVDEPTH2 alternates
      * layers between two, so a list for L+2 rides the region L just finished reading. */
-    StagePipe  pipe[2];
+    StagePipe  pipe[kMaxStageDepth];
     StageSrc   src;
     bool       warned_ride = false;
 };
@@ -469,7 +470,7 @@ int kvstage_run(Ctx* c, int group, int layer, bool after) {
          * parity of its slot index; single-stripe geometry keeps everything on pipe[0]. */
         const int64_t li0 = c->kv_layer_index(group, layer);
         const bool dual = kb->stage.depth >= 2;
-        const int slot = (dual && li0 >= 0) ? (int)(li0 & 1) : 0;
+        const int slot = (dual && li0 >= 0) ? (int)(li0 % kb->stage.depth) : 0;
         StagePipe& q = st.pipe[slot];
         if (q.inflight >= 0 &&
             (q.inflight != layer || q.group != group ||
@@ -540,10 +541,11 @@ int kvstage_run(Ctx* c, int group, int layer, bool after) {
     const bool dual = kb->stage.depth >= 2;
     int issued = 0;
     const auto& ls = kb->layer_slot;
-    for (int l = layer + 1; l < (int)ls.size() && issued < (dual ? 2 : 1); ++l) {
+    const int want = dual ? (int)kb->stage.depth - 1 : 1;   /* look-ahead: one per stripe but the last */
+    for (int l = layer + 1; l < (int)ls.size() && issued < want; ++l) {
         const int64_t li = c->kv_layer_index(group, l);
         if (li < 0) continue;
-        const int slot = dual ? (int)(li & 1) : 0;
+        const int slot = dual ? (int)(li % kb->stage.depth) : 0;
         StagePipe& q = st.pipe[slot];
         if (q.inflight >= 0 && q.ctx == c && q.group == group && q.pass_id == st.pass_id)
             continue;                                   /* this stripe already carries its layer */
