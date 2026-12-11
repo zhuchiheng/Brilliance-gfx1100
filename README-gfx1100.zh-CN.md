@@ -1,0 +1,251 @@
+# Brilliance 的 RDNA3（gfx1100）Windows 移植
+
+[English](README-gfx1100.md) | 简体中文
+
+[adamczhang/Brilliance](https://github.com/adamczhang/Brilliance) 的 fork。Brilliance 是
+[Radiance](https://codeberg.org/StillDeadcode/radiance) 2.8.0 的 Windows 原生移植，上游只面向
+RDNA4；这个分支让它在 **AMD RX 7900 XTX（gfx1100）** 上编译并跑起来。
+
+上游发布的是 `gfx1201`（RDNA4）。这里包含在 RDNA3 上编译和运行所需的七处改动，以及一张 24 GB
+单卡用这些改动实际能跑到什么程度。
+
+## 本机实测
+
+RX 7900 XTX 24 GB（gfx1100）、Ryzen 7 8845H、27.8 GB 内存、Windows 11 26H2、ROCm 10.2.0、
+MSVC 14.50.35717。
+
+| 项 | 值 |
+|---|---|
+| 模型 | `davetha/Qwen4-35B-A3B-Uncensored-Radiance-IQ4R-V4`，42,733,756,416 字节 |
+| 上下文 | **409,600 token** |
+| 加载 | **13.4 秒**（移植 host-SIMD 重排内核前是 51.9 秒） |
+| 显存 | 21.95 GiB |
+| 主机端 pinned 内存 | 6.88 GiB（其中 1.94 GiB 是 checkpoint slots） |
+| 63.6K prompt 的 prefill | **4,503–4,590 tok/s**（TTFT 13.9–15.1 秒） |
+| 63.6K prompt 的 decode | **150.2 tok/s** |
+| 草稿接受率 | 87% |
+| 重复 prompt 的 TTFT | **0.31 秒**（cache_n 67,584） |
+
+冷缓存、`temperature 0`、单序列。其他长度的 prefill：951 token 时 5,956 tok/s、3,801 时 6,666、
+5,553 时 5,883、30,826 时 5,423。
+
+对交互式使用而言，prefix cache 是收益最大的一项：同一个 65K prompt 发两次，TTFT 分别是
+15.09 秒和 0.31 秒，差 48 倍。这一项来自 `checkpoint-slots: 32`，**不是**来自 DRAM 层 —— 见下文
+`prefix-cache-mib` 的说明。
+
+作为参照，同款卡在 Linux 上跑 320K 上下文是 prefill 6,343 tok/s、decode 167 tok/s。本构建是
+它的 74% / 91%，差距来自 PLE 表走磁盘、KV 翻页更频繁，以及 Windows 下的
+`PAL_DISABLE_SDMA=1`。
+
+## 改了什么
+
+### 最关键的那一处
+
+`libr3d/r3d_rows.cpp` 的 `rad_plugin_open()` 会读 `/sys/class/kfd/kfd/topology/nodes` 来判断
+有没有 gfx11 显卡。Windows 没有 KFD 拓扑，`opendir()` 直接失败，于是这个库**拒绝了每一台机器**。
+结果没有任何架构插件能认领 `qwen4exp`，启动停在这里：
+
+```
+E no architecture plugin claims 'qwen4exp'
+```
+
+现在它在 Windows 上直接返回 `RAD_OK`，把判断交给加载器的 `target_covers` —— 那个函数本来就会
+拿每个库的 code object 去比对 HIP 枚举到的卡，所以纯 gfx12 的机器仍然不会加载这个库。
+
+### libr3d 缺失的加载期重排内核
+
+加载那个 40 GB 容器原本要 51.9 秒，几乎全花在标量跑的加载期权重重排上。
+`kernelcommon/rad_iqr_layout.h` 由 `RAD_IQR_USE_HSIMD_PAR` 切换：libr4d 定义为 1，libr3d 定义为
+0。于是 RDNA3 的重排只有约 0.3 GB/s，而同样的代码向量化后是约 1.6 GB/s —— 这既不是容量限制
+也不是链路限制，只是上游从没把内核移植到 RDNA3。
+
+修法是把 libr4d 的 `r4d_hsimd.{h,cpp}`、`r4d_hsimd_kernels.cpp`、`r4d_par.h` 复制进 libr3d 并改名为
+`r3dh_*`，打开那个开关，再把 `rad_simd_level_objects` 接进 `libr3d/CMakeLists.txt`，让内核文件
+像 libr4d 那样按 CPU 特性分级编译。算法本身没有任何改变：每一级都是精确的，与标量级逐位一致，
+`tests/relayout_iqr_test.cpp` 和 `tests/relayout_parity_test.cpp` 会强制每一级来验证这一点。
+
+**51.9 秒 → 13.4 秒**，显存不变，17×23 仍然答 391，说明落盘的字节与标量路径一致。剩下的
+13.4 秒里约有 11 秒是 ngram 表的磁盘读取。
+
+同一份报告里还有两项**故意没移植**：一是 `core/engine_load.cpp` 的 worker 上限
+（`min(16u, hw - 2)` → `min(34u, hw - 2)`），在 16 线程的 CPU 上两种写法都得 14，只有超过 18
+线程才有意义；二是 `PinRing::send` 的 SDMA 车道改动，那份报告自己记录为无收益。
+
+一个编译注意点：服务运行期间 `libr3d.dll` 是被占用的，重新编译会在链接阶段失败并报
+`failed to write output ... permission denied`，必须先停掉引擎。
+
+### MSVC 14.50 的兼容性
+
+锁定的工具集是 14.51，本机装的是 14.50.35717。
+
+| 文件 | 改动 |
+|---|---|
+| `libavx/avx_common.h` | avx 内核用到 `std::max`、`std::min`、`std::fill_n`。14.50 的头文件不会间接引入 `<algorithm>`，导致九个源文件编译失败。在共享头里声明一次即可。 |
+| `libr3d/CMakeLists.txt` | `r3d_selftest.cpp` 用到 POSIX 的 `sigaction`、`sincosf`、`dlfcn.h`。它是开发者工具而非插件的一部分，所以在 Windows 上跳过；`libr3d.dll` 不需要它就能编译。 |
+| `libr3d/r3d_selftest.cpp` | `sincosf` 是 MSVC CRT 没有的 GNU 扩展；拆成两次调用结果相同。 |
+| `tests/CMakeLists.txt` | `deepseek41_hip_test` 无条件依赖 `libr4d`，但 gfx1100 构建里没有 `libr4d`（该文件里其他所有 `libr4d` 依赖都用 `if(TARGET libr4d)` 保护着）。CMake 的 generate 阶段因此失败。 |
+| `win/setup.ps1` | GPU 目标 `gfx1201` → `gfx1100`，以及 gfx1100 的 ROCm device wheel 的 SHA-256。 |
+
+## 这张卡上的运行时要求
+
+这些属于配置而非代码，但没有一项是显然的，而且漏掉任何一项都会直接启动失败。
+
+**必须设 `HIP_VISIBLE_DEVICES=0`。** HIP 会把 780M 核显和独显一起看到，而 Windows 把 pinned
+内存预算按它看到的每个设备去分：
+
+```
+this process may pin 4.58 GiB: the 13.15 GiB shared-memory budget / 2 device(s) - 2.00 GiB
+```
+
+两个设备都可见时 300K 上下文起不来 —— 光 KV 主机镜像就要 3.25 GiB（`kv-host-tokens` 必须覆盖
+`max-model-len` + `max-num-batched-tokens`，不能为了塞进去而缩小）。隐藏核显后上限变成
+**6.88 GiB**，400K 才能加载。桌面仍然跑在 780M 上：这个变量只改变 HIP 枚举到什么，不影响 WDDM。
+
+**`ngram-warm: false`。** PLE n-gram 表是 19.07 GiB。加载时把它读进系统文件缓存会耗尽一台
+27.8 GB 的机器，启动会停在 `memory-low`。
+
+**`num-speculative-tokens: 3` 配 `draft-window: adaptive`。** 在 `adaptive` 下这个数字是**上限**
+而不是固定深度：引擎按每条序列的实测接受率和当步的实测成本，自己选 1..3。
+
+这一点重要，因为最优深度取决于正在写的内容。引擎自己的设计说明写得很直接
+（`core/sched/draft.h`）：*"the best depth depends on the text (deep on code and JSON,
+shallow on prose)"* —— 深度该按文本变，代码和 JSON 要深，散文要浅。固定值只能照顾一半场景。
+
+用真实文件在本机实测，16K prompt、生成 256、热身一次后取三次中位数：
+
+| 样本 | fixed(3) | adaptive | 提升 |
+|---|---:|---:|---:|
+| 技术文档（858K 字符） | 183.6 | **188.5** | +2.7% |
+| C++ 源码（265K 字符） | 146.9 | **159.6** | +8.6% |
+| 平均 | 165.2 | **174.0** | **+5.3%** |
+
+代码样本提升最多，而这正是 adaptive 存在的意义。
+
+`/stats` 显示它确实在动，不只是嘴上说：那几轮里 `draft_ceiling` 从 3 降到了 2，
+`draft_positions` 给出的逐位置接受率在真实文本上是 95.2 / 72.1 / 69.9%，而在重复度高的合成
+文本上是 99.1 / 80.4 / 74.0%。接受率低时它就少起草稿，不浪费注定被拒的那些。
+
+投机本身在这台机器上很值：关掉是 115.7 tok/s，固定深度 1 是 177.8，提升 54%。prefill 不受
+影响（各深度都是 5,653–5,745 tok/s），因为投机只作用于 decode。
+
+关于工具调用，这里要说一句，因为流传很广：lcz.me/topic/3716 报告在 **2.6.0** 上深度 2 会让
+工具调用的载荷输出词表碎片乱码（6/10 崩），并建议用深度 1。**这一点在 2.8.0 上复现不出来** ——
+深度 3、两个工具、其中一个带 array 参数，`tool_calls` 10/10 正常，切到 adaptive 后 5/5 也正常。
+可能是 2.7/2.8 修掉了，也可能是失败场景不同。如果真遇到了，把 `draft-window` 改回 `fixed`
+并把深度降到 1 来确认。
+
+**`kv-cache-dtype: i8`。** bf16 在 24 GB 卡上把上下文限制在 125K 左右，而 i4r/i6r 把
+`block_size` 钉死在 4，Qwen4 用的却是 `RAD_KV_BLOCK=16`。
+
+**`PAL_DISABLE_SDMA=1`（默认值）没问题。** 这是 Brilliance 为了绕开
+[rocm-systems#12571](https://github.com/ROCm/rocm-systems/issues/12571)（一个 RDNA4 的拷贝顺序
+竞态）而设的。在本机 A/B 过：prefill 5,124 → 5,145 tok/s，decode 160.8 → 160.3，都在噪声内。
+想重新测的话，`BRILLIANCE_SDMA=1` 可以关掉它。
+
+## 编译
+
+```powershell
+cd <this repo>
+powershell -ExecutionPolicy Bypass -File .\win\setup.ps1
+powershell -ExecutionPolicy Bypass -File .\win\build.ps1 -Flavor hip
+```
+
+`setup.ps1` 会把锁定的工具链（Python、CMake、Ninja、带 gfx1100 device wheel 的 ROCm 10.2.0、
+FFmpeg）拉进 `.toolchain/`。走代理的话先导出 `https_proxy` —— 脚本是调用 `curl` 下载的，
+curl 认这个变量。
+
+`-Flavor hip` 构建会产出 `build-win\hip\radiance_home\kernels\libr3d.dll`（38.67 MB）和
+`architectures\qwen4exp_fp8.dll`，跑这个模型两个都需要。`-Flavor host`（`RAD_WITH_HIP=OFF`）
+适合在没显卡时抓编译错误，但加载不了模型。
+
+## 起服务
+
+本次实测用的三个 `.bat` 和那份 YAML 都在
+[`deploy/windows-launchers/`](deploy/windows-launchers/) —— 启动、停止、状态查询，以及每个设置
+背后都有实测依据的配置。它们带着作者的绝对路径，换机器要改五行；那份 README 里列了出来。
+
+核心配置，供参考：
+
+```yaml
+server:
+  host: 127.0.0.1
+  port: 8099
+  radiance-home: <repo>/build-win/hip/radiance_home
+memory:
+  gpu-headroom-mib: 512
+  host-headroom-mib: 2048
+models:
+  qwen4-unc:
+    model: <path>/qwen4-35b-a3b-uncensored-iq4r-v4.rad
+    kv-cache-dtype: i8
+    max-model-len: 409600
+    kv-host-tokens: 411648      # >= max-model-len + max-num-batched-tokens
+    kv-resident: 65536
+    num-speculative-tokens: 3
+    draft-window: adaptive
+    ngram-placement: disk=<path>/ngram
+    ngram-warm: false
+    embedding-placement: vram
+    vision-tower-placement: vram
+    max-num-seqs: 1
+    checkpoint-slots: 32
+```
+
+```powershell
+$env:HIP_VISIBLE_DEVICES = '0'
+.\build-win\hip\bin\radiance.exe --config <yaml>
+```
+
+然后访问 `http://127.0.0.1:8099/v1`。工具调用、reasoning 和 grammar 在这个引擎上都是真实可用的，
+不像另外两个更轻量的本机后端。
+
+### 两个缓存键，以及其中一个为什么不存在
+
+`checkpoint-slots: 32` 是让 prefix cache 在这里生效的关键，它值那 1.94 GiB 的 pinned 内存。
+Qwen4 是 30 层 linear attention 加 10 层 full attention；linear attention 的状态没有可复用的 KV
+块，所以没有快照的话，"命中"仍然要从第 0 个 token 重新 prefill。本机实测：同一个 65,137 token
+的 prompt 发两次，TTFT 是 **15.09 秒，然后 0.31 秒**（`cache_n 67,584`）。
+
+千万别留成 `auto`。在 Qwen4 上 auto 可能选 320 slots / 19.8 GiB，会触发 KFD 逐出 GPU 队列，
+让 decode 停顿几十秒（lcz.me/post/39429 有记录）。
+
+`prefix-cache-mib` 是**故意不设**的。它是被逐出的 prefix 块降级到的 DRAM 层，而流式 KV 组没有
+这么一层：`kv-host-tokens: 411648` 让 KV 的行本身就是主机端的 pinned 镜像、按 block id 寻址，
+没有任何东西可以被降级。引擎启动时会说明这一点并关掉该层：
+
+```
+I a streamed KV group has no host cache: --prefix-cache-mib 6144 is off,
+  since no entry holding the group could be demoted
+I kv tiers: off (no --prefix-cache-mib)
+```
+
+设了也无害，只是不起作用。想让它有意义只有一条路：停止 KV 流式 —— 把 `kv-host-tokens` 压到
+`max-model-len` 以下 —— 那会把上下文压到远低于 400K。这个交换不值得。
+
+注意上面那两个 placement 键不是可选项。不设的话会解析成 `auto`，也就是选 `ram`，把 970 MiB
+的词嵌入和 852 MiB 的视觉塔 pin 在主机内存里，跟 KV 镜像抢那 6.88 GiB 的 pin 预算。设成 `vram`
+之后，显存从 20.17 涨到 21.95 GiB，pin 预算就腾出来了。
+
+## 上游
+
+这个 fork 跟踪 `adamczhang/Brilliance`。克隆后 `git remote -v` 会看到 `origin`（这个 fork）和
+`upstream`（原仓库）。这里的改动是 `main` 上的本地提交，不是 PR —— 上游面向 RDNA4，没有条件
+测试 gfx1100。
+
+---
+
+## 附：关于中文长文本
+
+如果你打算用它处理中文长文档（比如百万字小说），有个硬约束值得先知道。
+
+本机实测中文的 token 化率是 **0.706 token/字符**（68 个汉字 → 48 token），英文是 0.228。所以：
+
+| 语言 | token/字符 | 409,600 token 能装多少 |
+|---|---:|---|
+| 中文 | 0.706 | **约 58 万字** |
+| 英文 | 0.228 | 约 180 万字符 |
+
+**100 万汉字约等于 706K token，超出 409,600 的上限约 72%。** 这不是 adaptive 能解决的问题，
+是上下文窗口的硬限制。要处理这个体量只能分块 + 摘要链，或者上 RAG 只把相关段落送进上下文。
+
+把上下文提到 512K 这条路在 Windows 上走不通：pin 上限是 6.88 GiB，实测 400K 已经是极限。
