@@ -110,8 +110,8 @@ int kvstream_apply(std::vector<KVGroupPlan>& plans, const KVStreamStore& st,
             p.n_blocks = st.context_blocks(p, max_ctx, max_seqs);
             p.n_slots  = st.resident_blocks(p);
             /* A ring that covers the context never reaches here (kvstream_ring), so the group has a
-             * stage. */
-            p.depth    = p.streamed() ? 1 : 0;
+             * stage: one stripe shipped, two under BRILLIANCE_KVDEPTH2. */
+            p.depth    = p.streamed() ? (kvstream_depth2() ? 2 : 1) : 0;
         } else {
             p.n_slots = p.n_blocks;
         }
