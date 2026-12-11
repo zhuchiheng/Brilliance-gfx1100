@@ -206,8 +206,7 @@ echo.
 
 rem ---------------------------------------------------------------------------
 rem  Start, following RustingStrata's launcher: hand the engine straight to
-rem  `start`, with no cmd wrapper and no redirection. That gives a process with
-rem  NO console window at all -- not a minimised one -- and it returns in ~40 ms.
+rem  `start`, with no cmd wrapper, so it gets its own console and returns at once.
 rem
 rem  The three earlier attempts and why each failed:
 rem
@@ -237,26 +236,31 @@ rem  NOTE: the engine takes no settings on the command line -- only --config.
 rem  Passing --reasoning-effort there makes it print "radiance takes its settings
 rem  from a YAML file" and exit. The effort is written into the YAML by this
 rem  script instead (see the effort block above).
+rem
+rem  ONE MORE THING, learned the hard way: the engine must not INHERIT this
+rem  script's handles. Every form of `start` passes the caller's handles down, so
+rem  when someone runs `start-radiance-qwen4.bat > out.txt` -- a benchmark harness
+rem  does exactly that -- the engine keeps out.txt open for as long as it serves,
+rem  and the caller's redirect does not complete until the server stops. `>nul`
+rem  inside does not help: it changes the child's stdout, but the inherited handle
+rem  is still in the process's handle table.
+rem
+rem  Measured: a sweep whose work finished in 32 s took 612 s to return, because
+rem  the harness waited 580 s for a handle the server was holding.
+rem
+rem  PowerShell's Start-Process creates the process without inheriting handles
+rem  (CreateProcess with bInheritHandles false), which detaches it properly.
+rem  -WindowStyle Hidden keeps the console out of sight. Note it must NOT be given
+rem  -RedirectStandardOutput/-RedirectStandardError: those make the call wait for
+rem  the child to exit, which is the trap the earlier attempt fell into.
 rem ---------------------------------------------------------------------------
 del "%PIDFILE%" 2>nul
-start "radiance-qwen4" "%ENGINE%" --config "%CFG%"
+for /f "usebackq delims=" %%p in (`powershell -NoProfile -Command ^
+  "$env:HIP_VISIBLE_DEVICES='0'; $p = Start-Process -FilePath '%ENGINE%' -ArgumentList '--config','\"%CFG%\"' -WindowStyle Hidden -PassThru; $p.Id"`) do set "NEWPID=%%p"
 
-rem Wait for the process to appear, then record its pid.
-rem powershell Start-Sleep rather than `timeout /t`: timeout refuses to run when
-rem stdin is redirected ("Input redirection is not supported"), which is the
-rem normal case when this script is called from another script or a CI step.
-set "WAITED=0"
-:waitproc
-powershell -NoProfile -Command "Start-Sleep -Milliseconds 500"
-set /a WAITED+=1
-set "NEWPID="
-for /f "tokens=2 delims=," %%p in ('tasklist /fi "imagename eq radiance.exe" /fo csv /nh 2^>nul') do set "NEWPID=%%~p"
 if not defined NEWPID (
-  if %WAITED% GEQ 20 (
-    echo [error] radiance.exe did not start.
-    exit /b 1
-  )
-  goto waitproc
+  echo [error] could not start the engine.
+  exit /b 1
 )
 > "%PIDFILE%" echo %NEWPID%
 echo [ok] radiance.exe started, PID %NEWPID% (no console window)
