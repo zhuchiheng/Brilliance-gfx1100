@@ -1599,6 +1599,12 @@ void Ctx::capture_note(int host_domain) {
         return;
     }
     ++cap_ops_;
+    /* Force the engine's own submission after every recorded op. The backend queues launches and
+     * hands them to the card on an explicit submit (rad_dev_submit, an event record); a capture
+     * only sees what has actually been submitted, so a queue that stays deferred leaves the graph
+     * incomplete and EndCapture answers hipErrorStreamCaptureUnsupported. */
+    static const bool submit_each = std::getenv("BRILLIANCE_GRAPH_SUBMIT_EACH") != nullptr;
+    if (submit_each) rad_dev_submit(stream_);
     /* A cap so a segment can be shrunk to one op (BRILLIANCE_GRAPH_MAXOPS): it separates "a graph
      * of any size corrupts something" from "one op inside a larger segment does". */
     static const int64_t max_ops = []() -> int64_t {
