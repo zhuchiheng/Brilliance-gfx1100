@@ -66,8 +66,13 @@ The desktop keeps running on the iGPU; the variable only changes what HIP enumer
 **`ngram-warm: false`** — the PLE table is 19.07 GiB. Reading it into the OS file cache at
 load exhausts a 27.8 GB machine and startup stops with `memory-low`.
 
-**`num-speculative-tokens: 1`** — depth 2 emits vocabulary-fragment garbage on tool-call
-payloads (measured 6/10 broken elsewhere). Depth 1 is clean and no slower.
+**`num-speculative-tokens: 3` with `draft-window: adaptive`** — under adaptive the
+number is a ceiling; the engine picks the depth per sequence from measured acceptance.
+Depth 2 is the official profile's fixed suggestion and worth an A/B; on this card
+adaptive-3 measured 218-226 tok/s decode. History: an earlier revision of this file
+said depth 1, based on a tool-call garbage report (lcz.me/topic/3716, 2.6.0) -- that
+does not reproduce on 2.8.0 (10/10 and 5/5 clean), and depth 1's speed edge over 2 was
+itself a bad measurement. See README-gfx1100.md for the corrected sweep.
 
 **`checkpoint-slots: 32`** — Qwen4 is 30 linear-attention layers plus 10 full ones, and a
 linear-attention state has no KV blocks to reuse, so without a snapshot a prefix "hit"
@@ -137,6 +142,8 @@ RX 7900 XTX 24 GB, Ryzen 7 8845H (16 threads), 27.8 GB RAM, Windows 11 26H2.
 | Repeated-prompt TTFT | 0.31 s |
 
 Compared with the same card on Linux at a 320K context (6,343–6,661 tok/s prefill,
-167–208 tok/s decode), this is 69–72% and 72–78%. The gap is `num-speculative-tokens: 1`
-instead of 2, i8 KV instead of bf16, the PLE table on disk rather than in RAM, and
-`PAL_DISABLE_SDMA=1` on Windows.
+167–208 tok/s decode), prefill is at 69–72%. Decode at this config's ceiling is roughly
+parity (218–226 tok/s adaptive here vs 208–215 there); the 150.2 row above is the older
+depth-1 measurement kept for reference. Remaining gap factors: i8 KV instead of bf16 (a
+context-vs-acceptance trade), the PLE table on disk rather than in RAM, and the Windows
+WDDM stack (`PAL_DISABLE_SDMA=1` A/B'd neutral; driver-side overheads unquantified).
