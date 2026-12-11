@@ -427,6 +427,29 @@ group is bs4, visible in the streaming trace). Each rung, same binary, gate on,
 | i6r | 33.34 KiB | 56.8 s | 178.8 | 3.26 GiB | NIAH 18/18 |
 | **i4r** | **22.34 KiB** | **51.2 s** | **179.1** | **2.19 GiB** | **NIAH 27/27 (32K/128K/256K, cache_n=0), tool-call clean, chat nuances fine, arithmetic pass** |
 
+### i4r was retracted for non-determinism, then fixed (2026-12-12)
+The retraction above was right to be cautious but wrong about the cause. The real defect:
+a token's K/V is not bit-identical between two prefill geometries (the attention tile
+partition differs), the Walsh-Hadamard rotation spreads one ulp across all 256 components,
+and the 4-bit code boundary turned it into a different code — 349 characters on a fresh
+engine, 393 after a long request had turned the pool. i8 never showed it because its 8-bit
+step swallows that ulp. Two fixes, both on the device path that actually runs (`libr3d`
+`r3d_i4r::quant`; the host reference got the same treatment so both write the same bytes):
+
+1. round the rotated head to bf16 before quantising — the head's own precision is far below
+   what four bits carry, so this costs the format nothing and stops a pre-transform ulp
+   from reaching a code edge;
+2. hysteresis on the scale search — a candidate must beat the incumbent by >0.5%, so a tie
+   cannot flip the scale and with it every code in the row.
+
+Verified on the condition that used to fail (same-prefix 250K churn, i.e. reuse of the front
+blocks): 10/10, 8/8, and 3×3 across 64K/128K/250K churn, all identical; NIAH 27/27 with
+`cache_n = 0` throughout; **256K TTFT 46.8 s vs i8+shim+depth2 61.8 s (+24.3%), 370K 75.2 s
+vs 117.8 s (+36.1%)**; VRAM 21.66 GiB (smaller than i8). **i4r is the production default.**
+A second lesson worth recording: `libr3d` had not been rebuilt by ninja since the morning
+(its header dependencies were not tracked), so an earlier "splits=1 does not help" result
+was measured on an unpatched binary.
+
 Adopted **i4r** that evening — and **retracted minutes later**: the same prompt, run
 back-to-back inside ONE engine at `temperature 0`, returned 349/393/349 chars under i4r
 and 392/393/392 under i6r (draft-hybrid off), while i8 held 393/393/393. **The rotated
