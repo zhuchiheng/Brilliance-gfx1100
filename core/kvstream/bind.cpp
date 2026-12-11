@@ -14,11 +14,11 @@ void kv_bind_views(const KVGroupPlan& p, KVPoolBinding* b) {
     b->ring.depth        = 0;
     b->ring.shape0       = p.pool_blocks();
 
-    b->has_stage = p.depth == 1;
+    b->has_stage = p.depth >= 1;
     if (b->has_stage) {
         b->stage.layer_stride = p.n_blocks * p.layer_bytes_per_block();
-        b->stage.bytes        = b->stage.layer_stride;
-        b->stage.depth        = 1;
+        b->stage.bytes        = b->stage.layer_stride * p.depth;
+        b->stage.depth        = p.depth;
         b->stage.shape0       = p.n_blocks;
     }
 
@@ -26,7 +26,9 @@ void kv_bind_views(const KVGroupPlan& p, KVPoolBinding* b) {
 }
 
 int64_t kv_binding_offset(const KVPoolBinding& b, int64_t layer) {
-    return b.depth == 1 ? 0 : layer * b.layer_stride;
+    if (b.depth == 1) return 0;                       /* the shipped stage: every layer aliases one */
+    if (b.depth > 1)  return (layer % b.depth) * b.layer_stride;  /* stripes rotate by parity */
+    return layer * b.layer_stride;                    /* the ring: every layer its own stripe */
 }
 
 KVView kv_pass_view(int phase, int64_t n_tok, int64_t n_seq, int n_spec) {

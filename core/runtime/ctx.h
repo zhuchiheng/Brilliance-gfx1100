@@ -171,7 +171,7 @@ struct RouteSlot {
 struct KVViewState {
     int64_t layer_stride = 0;
     int64_t bytes = 0;
-    int64_t depth = 0;             /* 0: n_layers; 1: every layer at offset 0 */
+    int64_t depth = 0;             /* 0: n_layers; 1: every layer at offset 0; 2: stripes by parity */
     int64_t shape0 = 0;            /* the operand's [blocks] extent for this view */
 };
 
