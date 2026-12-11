@@ -320,9 +320,13 @@ haystack 用约 59 万 token 的**互不重复**语料——技术 markdown（�
   有好货。
 
 结论：**本机的长 prompt prefill 约 60% 耗在主机侧**——每分块的 staging 同步、启动空隙、
-单线程步务账，全压在一根 USB4 v1 链路（40 Gbps，ASMedia ASM246x 路由器；USB 隧道闲置时 PCIe 有效约 3.5 GB/s，被并发挤占时可跌到 ~2.2）上，不是内核数学的问题。配置层面已无旋钮
-可拧（环和分块预算被显存锁死，SDMA 中性）；剩下的杠杆只有两个：原生安装（x16、Linux、
-真正的 SDMA），或上游把 staging 与计算重叠起来。Windows 移植能便宜修的东西，现在已经全修完了。
+单线程步务账，不是内核数学的问题。链路本身已经榨干：用同一运行时做 512 MiB 微基准（best
+of 3），**pinned H2D 3.85 GB/s / D2H 3.81**，约为 USB4 v1（ASMedia ASM246x，40 Gbps）
+PCIe 隧道实际上限 ~4.0 GB/s 的 96%（pageable 也有 3.77，AMD 的缺页暂存很成熟）。
+但 250K prefill 全程只维持 157.2 GiB / 88.5s ≈ **1.84 GB/s，用到上限的 48%**——
+引擎不是撞在墙上，是被每分块的同步 staging 拽着、在墙前面停停走走。解法在上游调度
+（staging 与计算重叠），不在配置：环和分块预算被显存锁死，SDMA 中性。本机侧剩下的
+杠杆只有换平台（x16、Linux、真正的 SDMA）。Windows 移植能便宜修的东西，现在已经全修完了。
 
 与社区同 GPU 参照对比（他们是 Linux 内置插槽；他们生成 128 token、本机 256，decode 口径
 统一地偏乐观几个百分点）：
@@ -337,7 +341,7 @@ haystack 用约 59 万 token 的**互不重复**语料——技术 markdown（�
 
 单卡 Windows 在 decode 上赢了所有社区参照——包括上下文还少 40K 的双卡 TP2；而长上下文
 prefill 大约只有对方一半。这个模式与链路一致：内置插槽主机↔显存约 20 GB/s，这台 USB4
-eGPU 约 3.5 GB/s，超过 64K 显存环后每个 token 都要过这座桥。`max-num-seqs: 1` 的取舍同样
+eGPU 实测 3.85 GB/s，超过 64K 显存环后每个 token 都要过这座桥。`max-num-seqs: 1` 的取舍同样
 可见：t3769 四路聚合 538 tok/s（t3654 约 480-500），代价是窗口封顶 344K；本机守住了
 409,600。
 
