@@ -127,8 +127,30 @@ TTFT 反而多 8.2 s（D2H + 段生成 + 提交的 host 开销）。**
 与拷贝字节数无关。
 
 **因此二期的方向（减少搬运）在本架构下不可能有收益**，无论怎样调 union 的粒度。
-真正能吃掉那 23 s 的是**减少 launch 次数**（op 融合）或**graph capture**（一次提交重放整段），
-而 Windows 上 HIP 没有 graph capture —— 这是平台限制，不是策略问题。
+
+### 那 23 s 到底是什么（round 4 定量）
+
+对完整 profile 的逐 op 求和：
+
+```
+算子种类 1291，总调用 208,925
+设备算子 total        65.2 s
+waited               24.4 s
+sum(wait us x calls) 24.42 s     <-- 与 waited 逐毫秒吻合
+```
+
+**24.4 s = 208,925 次 op 调用 x 平均 117 µs。** 每次 launch 的提交与等待约 117 µs，
+乘上二十万次调用，就是全部的显式等待。参考：一次 400K prefill 每层每 chunk 约 171 个 op，
+122 chunks x 10 层 = 1220 层次。
+
+**所以瓶颈是 launch 次数 x 单次提交开销，不是字节数。**
+减少它的两条路：
+1. **减少 launch 次数**（op 融合，把 171 个/层压到更少）
+2. **一次提交重放整段**（graph capture）
+
+Windows 上 HIP 的 capture 不可用（WDDM），但 `hipGraph` 的手动构建/实例化
+（不经 capture，逐节点建图）仍需确认可用性——那是下一步唯一值得试的方向，
+且它要改 issue 路径，不是 stage 的策略。
 
 **保留的东西**（默认全部关闭，生产路径零改动）：
 - `Ctx::qsa_sel()` 捕获（issue 路径，按 operand 名 + buffer 名）
