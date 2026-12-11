@@ -864,6 +864,24 @@ void r3dh_attn_prefill_kernel(const HaloArgs a)
 // partial buffer is the row's scratch, sized by its hook; without it (or with too little) the
 // launch runs unsplit, the kernel as before.
 
+/* BRILLIANCE_SPLIT_TRACE: name a launch that wanted a split and did not get one, so a config
+ * that silently runs unsplit (and so slower) can be seen. */
+inline bool trace_split() {
+    static const bool on = std::getenv("BRILLIANCE_SPLIT_TRACE") != nullptr;
+    return on;
+}
+
+/* BRILLIANCE_SPLIT_DETERMINISTIC: never split, whatever the pool has free. The split count is
+ * otherwise a function of whether the scratch allocation succeeded for this launch, which changes
+ * with pool fragmentation; the merge sums partials in split order, so the same prompt could decode
+ * differently on a fresh engine and after a long request (measured on i4r: 393 vs 349 chars at
+ * temperature 0). Pinning the count to 1 makes the output independent of pool state at the cost of
+ * the flash-decoding parallelism. */
+inline bool split_deterministic() {
+    static const bool on = std::getenv("BRILLIANCE_SPLIT_DETERMINISTIC") != nullptr;
+    return on;
+}
+
 // The count a launch of these args takes, before the scratch check.
 template <int BQ, int TILE>
 static inline int r3dh_prefill_splits_for(const HaloArgs& a) {
@@ -884,7 +902,20 @@ static inline void r3dh_prefill_split_setup(const RadArgs* ra, HaloArgs* r) {
     if (s <= 1 || !ra->scratch || ra->scratch_bytes <= 0) return;
     const long long per = r3dh_prefill_split_bytes(r3dh_q_total(*r), r->q_heads, HEAD_DIM);
     const long long fit = per > 0 ? ra->scratch_bytes / per : 0;
-    const int n = (int)std::min<long long>(s, fit);
+    /* n = min(s, fit) made the split count a function of whatever scratch happened to be free,
+     * and the merge sums partials in split order: the same prompt then decoded differently
+     * depending on how fragmented the KV pool was (measured: an identical 32K prompt answered
+     * 393 chars on a fresh engine and 349 after a 250K request, i4r; i8 never split, so it never
+     * showed it). The count is now all-or-nothing on the law's own `s`, which depends only on the
+     * launch geometry: either the scratch holds every partial and the split is s, or the launch
+     * runs unsplit. No intermediate count can appear, so no layout can change the summation
+     * order. */
+    const int n = split_deterministic() ? 1 : ((fit >= s) ? s : 1);
+    if (fit < s && ra->scratch && ra->scratch_bytes > 0 && trace_split()) {
+        RAD_WARN("prefill split: scratch %lld B holds %lld partial(s) of %lld B, the geometry asks "
+                 "for %d: running unsplit so the output cannot depend on pool layout",
+                 (long long)ra->scratch_bytes, (long long)fit, (long long)per, s);
+    }
     if (n > 1) { r->splits = n; r->scratch = ra->scratch; }
 }
 
