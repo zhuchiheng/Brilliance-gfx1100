@@ -2,10 +2,12 @@
 
 # Brilliance
 
-> **This fork targets RDNA3 (gfx1100), not RDNA4.** It builds and serves on an RX 7900 XTX:
-> 409,600-token context, 4,503–4,590 tok/s prefill and 150.2 tok/s decode on a 63.6K prompt,
-> loading in 13.4 s. The seven changes that made that work, and the runtime settings this
-> card needs, are in **[README-gfx1100.md](README-gfx1100.md)** ([简体中文](README-gfx1100.zh-CN.md)).
+> **This fork targets RDNA3 (gfx1100), not RDNA4.** Documentation:
+> **[English](README-gfx1100.md)** · **[简体中文](README-gfx1100.zh-CN.md)**
+>
+> It builds and serves on an RX 7900 XTX: 409,600-token context, 4,503–4,590 tok/s prefill
+> and 150.2 tok/s decode on a 63.6K prompt, loading in 13.4 s. Those two documents carry
+> the seven changes that made that work and the runtime settings this card needs.
 > Everything below describes upstream, which is written for the Radeon AI PRO R9700 (`gfx1201`).
 
 A native Windows 11 build of [Radiance](https://codeberg.org/StillDeadcode/radiance), the C++/HIP LLM
