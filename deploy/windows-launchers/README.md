@@ -16,6 +16,15 @@ Before they run on another machine, five lines have to change — see below.
 | `status-radiance-qwen4.bat` | Prints the pid, working set, card VRAM, the API's own model state, and the last lines of the record. |
 | `qwen4-unc.radiance.yaml` | Every server and model setting, with the measurements behind each choice. |
 | `_seteffort.ps1` | Writes `reasoning-effort` into the YAML. Called by the start script; not meant to be run by hand. |
+| `split-novel.ps1` | Splits a long Chinese book into chapter files plus an `INDEX.md`. Detects GB18030 and falls back to fixed-size parts if no chapter headings match. |
+| `niah-test3.ps1` | Needle-in-a-haystack, the version that works: 27/27 at 32K–256K with probes at 10%/50%/90%. |
+| `niah-test.ps1` | The earlier attempt, kept as a counter-example. It plants the probe as a narrative sentence and the model continues the prose instead of answering. Its comments say why. |
+
+The three scripts are pure ASCII on purpose: Windows PowerShell 5.1 reads a `.ps1` with no
+BOM using the system ANSI code page, so CJK literals in a UTF-8 no-BOM script arrive
+mangled and a regex built from them matches nothing — silently. `split-novel.ps1` writes
+its CJK as `\uXXXX` escapes for that reason, and `niah-test3.ps1` does the same for its
+probe and question.
 
 ## Change these five lines first
 
