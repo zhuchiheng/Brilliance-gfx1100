@@ -60,6 +60,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <unordered_map>
 #include <set>
 #include <mutex>
 #include <new>
@@ -1468,7 +1469,24 @@ struct NEv {
     /* Where it was last recorded: the stream and that stream's op number (slog below). */
     std::atomic<void*>    last_stream{nullptr};
     std::atomic<uint64_t> last_serial{0};
+    /* The xp shim's completion word (see rad_event_dma below): pinned host, 1 pending, the
+     * list writes done_val. Null unless rad_event_dma armed this event. */
+    uint32_t*             dma_word = nullptr;
 };
+
+/* ---- xp shim state, ahead of the event calls: the word of a DMA event finds its NEv here. */
+std::mutex                            g_dma_mu;
+std::unordered_map<uint32_t*, NEv*>   g_dma_words;
+
+void dma_forget(NEv* e) {
+    if (!e->dma_word) return;
+    {
+        std::lock_guard<std::mutex> lk(g_dma_mu);
+        g_dma_words.erase(e->dma_word);
+    }
+    HIP_NOTE(hipHostFree(e->dma_word));
+    e->dma_word = nullptr;
+}
 
 /* THE STREAM OP LOG, for a stall between streams: each stream's last records, waits and copies,
  * and for a wait, where its event had last been recorded when the wait was made. A stall where
@@ -1926,6 +1944,7 @@ int n_event_create(RadEvent* out, unsigned flags) {
 void n_event_destroy(RadEvent ev) {
     auto* e = (NEv*)ev;
     if (!e) return;
+    dma_forget(e);   /* the xp shim's completion word, if it ever armed one */
     slog::ev_del(e);
     HIP_NOTE(hipEventDestroy(e->ev));
     delete e;
@@ -2937,6 +2956,22 @@ void hipnative_submit(RadStream s) {
     if (hipEventRecord(e.ev, (hipStream_t)s) != hipSuccess) clear_sticky();
 }
 
+/* The xp shim (BRILLIANCE_KVPIPE), implemented under the AQL test hooks below: declared here so
+ * the table can name it. With the gate off, n_xp_supported answers 0 and every consumer keeps
+ * the serial backend it saw before; the entries being present changes nothing by itself. */
+int     n_xp_supported(int device);
+int     n_xp_stream_create(RadStream* out);
+int     n_ride(RadStream s, void** token);
+int     n_ride_wait(RadStream s, void* token);
+void    n_ride_release(void* token, RadStream after, int64_t packets);
+int     n_event_dma(RadEvent ev, RadStream s, uint32_t** word);
+int     n_event_dma_complete(RadEvent ev, RadStream s);
+int     n_xp_list(int device, void* mark, int n, const uint64_t* src, const uint64_t* dst,
+                  const uint64_t* bytes, uint32_t* done, uint32_t done_val, unsigned flags);
+int64_t n_xp_behind(int device);
+void*   n_alloc_uncached(int64_t bytes);
+void    n_free_uncached(void* p);
+
 /* The backend Windows runs in place of AQL (core/device/dispatch.cpp, select_backend). Null when
  * the machine shows no device, so a HIP build still runs the host backend there. */
 const DeviceBackend* hipnative_backend_if_present(void) {
@@ -3019,19 +3054,20 @@ const DeviceBackend* hipnative_backend_if_present(void) {
         g_nat.tape_set_overlap = nullptr;
         g_nat.link_hold = nullptr;
         g_nat.link_gate = nullptr;
-        g_nat.xp_supported = nullptr;
-        g_nat.xp_stream_create = nullptr;
-        g_nat.ride = nullptr;
-        g_nat.ride_wait = nullptr;
-        g_nat.ride_release = nullptr;
-        g_nat.xp_list = nullptr;
-        g_nat.xp_behind = nullptr;
-        g_nat.alloc_uncached = nullptr;
-        g_nat.free_uncached = nullptr;
+        g_nat.xp_supported = n_xp_supported;
+        g_nat.xp_stream_create = n_xp_stream_create;
+        g_nat.ride = n_ride;
+        g_nat.ride_wait = n_ride_wait;
+        g_nat.ride_release = n_ride_release;
+        g_nat.xp_list = n_xp_list;
+        g_nat.xp_behind = n_xp_behind;
+        g_nat.alloc_uncached = n_alloc_uncached;
+        g_nat.free_uncached = n_free_uncached;
         g_nat.stream_gate = nullptr;
         g_nat.gate_open = nullptr;
         g_nat.gate_room = nullptr;
-        g_nat.event_dma = nullptr;
+        g_nat.event_dma = n_event_dma;
+        g_nat.event_dma_complete = n_event_dma_complete;
         g_nat.map_file = n_map_file;   /* a file view registered with HIP, above */
         g_nat.map_shared = n_map_shared;   /* a named section registered with HIP, above */
         g_nat.stuck_ms = n_stuck_ms;   /* the stall watch, above: reported, never fatal here */
@@ -3051,6 +3087,216 @@ const DeviceBackend* hipnative_backend_if_present(void) {
     }();
     return made;
 }
+
+/* ------------------------------------------------------------------ the xp shim
+ *
+ * The expert-prefetch DMA contract (core/device/device.h, "expert prefetch device half") met
+ * with HIP objects: one non-blocking copy stream per device stands in for the DMA queue, a
+ * recorded hipEvent for a ride, and hipStreamWaitEvent's bind-at-call semantics for the
+ * ordering the AQL backend carries in signal packets. Armed by BRILLIANCE_KVPIPE=1; unset,
+ * xp_supported answers 0 and every consumer (the KV stage, the mover, xprefetch) sees exactly
+ * the serial backend it saw before. The KV stage's lists are this shim's first and only
+ * caller that matters here: the mover's prefetch ring stays off a fully-resident placement.
+ *
+ * Why events are enough. The contract's ride is "a signal completed by the next dispatch";
+ * the KV stage takes it after every attention launch of a layer and hands it to the list it
+ * submits after the same point's arm patch, so a record made at take time covers exactly the
+ * work the list must not outrun. A wait binds the record as of its call, so a token is
+ * reusable the moment its list took it, and the contract's recycle-behind-the-barrier dance
+ * is this backend's to skip. The completion word still exists because the caller arms it and
+ * reads it through the event's own calls; the copy stream zeroes it in list order, and the
+ * event the wait hangs on is recorded on that stream right behind the write. */
+
+bool kvpipe_on() {
+    static const bool on = env_on("BRILLIANCE_KVPIPE", false);
+    return on;
+}
+
+struct XpDev {
+    hipStream_t            stream = nullptr;
+    std::mutex             mu;
+    std::atomic<int64_t>   behind{0};
+};
+XpDev g_xp[64];
+
+/* The device's copy stream, made on first use. Non-blocking: it never syncs with the null
+ * stream, which is the whole point of handing it a list. */
+hipStream_t xp_stream(int dev) {
+    if (dev < 0 || dev >= 64) return nullptr;
+    XpDev& x = g_xp[dev];
+    std::lock_guard<std::mutex> lk(x.mu);
+    if (!x.stream && hipStreamCreateWithFlags(&x.stream, hipStreamNonBlocking) != hipSuccess) {
+        clear_sticky();
+        x.stream = nullptr;
+    }
+    return x.stream;
+}
+
+void __stdcall xp_cb(hipStream_t, hipError_t, void* user) {
+    ((std::atomic<int64_t>*)user)->fetch_sub(1, std::memory_order_relaxed);
+}
+
+/* Ride tokens: a small pool of bare events, each recorded on the compute stream at take. */
+struct Ride { hipEvent_t ev = nullptr; Ride* next = nullptr; };
+std::mutex g_ride_mu;
+Ride*      g_rides_free = nullptr;
+int        g_rides_made = 0;
+constexpr int kRidesMax = 256;
+
+Ride* ride_take() {
+    std::lock_guard<std::mutex> lk(g_ride_mu);
+    if (Ride* r = g_rides_free) { g_rides_free = r->next; return r; }
+    if (g_rides_made >= kRidesMax) return nullptr;
+    auto* r = new (std::nothrow) Ride();
+    if (!r) return nullptr;
+    if (hipEventCreateWithFlags(&r->ev, hipEventDisableTiming) != hipSuccess) {
+        clear_sticky();
+        delete r;
+        return nullptr;
+    }
+    ++g_rides_made;
+    return r;
+}
+void ride_give(Ride* r) {
+    std::lock_guard<std::mutex> lk(g_ride_mu);
+    r->next = g_rides_free;
+    g_rides_free = r;
+}
+
+int n_xp_supported(int device) {
+    if (!kvpipe_on() || device < 0 || device >= 64) return 0;
+    return xp_stream(device) ? 1 : 0;
+}
+
+int n_xp_stream_create(RadStream* out) {
+    if (!out) return RAD_E_INVAL;
+    if (!kvpipe_on()) {
+        device_set_error("rad_xp_stream_create: BRILLIANCE_KVPIPE is off");
+        return RAD_E_UNSUPPORTED;
+    }
+    int dev = -1;
+    if (hipGetDevice(&dev) != hipSuccess) { clear_sticky(); return RAD_E_INVAL; }
+    hipStream_t s = xp_stream(dev);
+    if (!s) return RAD_E_IO;
+    *out = (RadStream)s;
+    return RAD_OK;
+}
+
+int n_ride(RadStream s, void** token) {
+    if (!s || !token) { device_set_error("rad_ride: null stream or token"); return RAD_E_INVAL; }
+    Ride* r = ride_take();
+    if (!r) { device_set_error("rad_ride: no spare ride token"); return RAD_E_NOMEM; }
+    if (hipEventRecord(r->ev, (hipStream_t)s) != hipSuccess) {
+        clear_sticky();
+        ride_give(r);
+        return hip_fail(hipErrorUnknown, "rad_ride: hipEventRecord");
+    }
+    *token = r;
+    return RAD_OK;
+}
+
+int n_ride_wait(RadStream s, void* token) {
+    auto* r = (Ride*)token;
+    if (!s || !r) { device_set_error("rad_ride_wait: null stream or token"); return RAD_E_INVAL; }
+    HIP_TRY(hipStreamWaitEvent((hipStream_t)s, r->ev, 0));
+    return RAD_OK;
+}
+
+void n_ride_release(void* token, RadStream, int64_t) {
+    if (Ride* r = (Ride*)token) ride_give(r);
+}
+
+int n_event_dma(RadEvent ev, RadStream, uint32_t** word) {
+    auto* e = (NEv*)ev;
+    if (!e || !word) { device_set_error("rad_event_dma: null event"); return RAD_E_INVAL; }
+    if (!kvpipe_on()) {
+        device_set_error("rad_event_dma: BRILLIANCE_KVPIPE is off");
+        return RAD_E_UNSUPPORTED;
+    }
+    if (!e->dma_word) {
+        void* p = nullptr;
+        if (hipHostMalloc(&p, sizeof(uint32_t), hipHostMallocMapped) != hipSuccess) {
+            clear_sticky();
+            return hip_fail(hipErrorOutOfMemory, "rad_event_dma: the completion word");
+        }
+        e->dma_word = (uint32_t*)p;
+    }
+    *e->dma_word = 1u;   /* pending until a list writes done_val (the caller re-arms in stream order) */
+    {
+        std::lock_guard<std::mutex> lk(g_dma_mu);
+        g_dma_words[e->dma_word] = e;
+    }
+    *word = e->dma_word;
+    return RAD_OK;
+}
+
+int n_event_dma_complete(RadEvent ev, RadStream s) {
+    auto* e = (NEv*)ev;
+    if (!e) return RAD_E_INVAL;
+    if (!e->dma_word) {
+        device_set_error("rad_event_dma_complete: no DMA word is outstanding");
+        return RAD_E_STATE;
+    }
+    /* A copy that went elsewhere (no list took the word): complete in this stream's order. */
+    if (s && hipEventRecord(e->ev, (hipStream_t)s) != hipSuccess) clear_sticky();
+    *e->dma_word = 0u;
+    return RAD_OK;
+}
+
+int n_xp_list(int device, void* mark, int n, const uint64_t* src, const uint64_t* dst,
+              const uint64_t* bytes, uint32_t* done, uint32_t done_val, unsigned flags) {
+    if (device < 0 || device >= 64 || n < 0 || (n > 0 && (!src || !dst || !bytes))) {
+        device_set_error("rad_xp_list: bad device, count, or range arrays");
+        return RAD_E_INVAL;
+    }
+    hipStream_t cs = xp_stream(device);
+    if (!cs) return RAD_E_IO;
+    if (mark) {
+        auto* r = (Ride*)mark;
+        HIP_TRY(hipStreamWaitEvent(cs, r->ev, 0));   /* start behind the layer that made the ride */
+    }
+    for (int i = 0; i < n; ++i) {
+        const int rc = n_memcpy_async((void*)(uintptr_t)dst[i], (const void*)(uintptr_t)src[i],
+                                      (int64_t)bytes[i], (RadStream)cs);
+        if (rc < 0) return rc;   /* the caller fails the step; a half-list is no worse than a dropped one */
+    }
+    if (done) {
+        if (hipMemsetD32Async(done, done_val, 1, cs) != hipSuccess) clear_sticky();
+        std::lock_guard<std::mutex> lk(g_dma_mu);
+        auto it = g_dma_words.find(done);
+        if (it != g_dma_words.end())
+            n_event_record((RadEvent)it->second, (RadStream)cs);   /* what the compute stream's wait hangs on */
+    }
+    /* RAD_XP_NO_YIELD needs nothing here: a stream is never held back by another's link hold
+     * this backend does not keep. RAD_XP_NO_WAIT never blocks either: a list enters the stream
+     * at once, so this backend has no full state to report. */
+    (void)flags;
+    g_xp[device].behind.fetch_add(1, std::memory_order_relaxed);
+    if (hipStreamAddCallback(cs, xp_cb, &g_xp[device].behind, 0) != hipSuccess) {
+        clear_sticky();
+        g_xp[device].behind.fetch_sub(1, std::memory_order_relaxed);
+    }
+    return RAD_OK;
+}
+
+int64_t n_xp_behind(int device) {
+    if (device < 0 || device >= 64) return 0;
+    return g_xp[device].behind.load(std::memory_order_relaxed);
+}
+
+/* The prefetch ring's "uncached" asks that no host cache hold a slot's previous bytes. HIP on
+ * Windows owns dGPU memory coherently for copies and kernels, so an ordinary device
+ * allocation is this backend's honest equivalent; a host-mapped read of it is not a thing the
+ * KV stage does. */
+void* n_alloc_uncached(int64_t bytes) {
+    void* p = nullptr;
+    if (bytes <= 0 || hipMalloc(&p, (size_t)bytes) != hipSuccess) {
+        clear_sticky();
+        return nullptr;
+    }
+    return p;
+}
+void n_free_uncached(void* p) { if (p) HIP_NOTE(hipFree(p)); }
 
 /* ------------------------------------------------------------------ the AQL test hooks
  *
