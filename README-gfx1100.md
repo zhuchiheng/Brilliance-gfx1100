@@ -377,10 +377,34 @@ list), and the wire lower bound itself (157 GiB ÷ 3.85 ≈ 41 s). Killing the q
 second-phase fix, recorded in `docs-xp-shim-plan.md`.
 
 The earlier bullets remain the history of the diagnosis; where this section says the
-fix belongs upstream, as of 2026-12-11 it lives here instead. What remains on this
-machine's side is a different platform (x16,
-Linux, real SDMA). Everything the
-Windows port *could* fix cheaply is now fixed.
+fix belongs upstream, as of 2026-12-11 it lives here instead.
+
+### Sequel the same night: the KV dtype ladder (67 → 51 s at 256K)
+
+The wire floor is volume, and volume is bytes-per-token, so the ladder went further
+than overlap alone: `i8 → i6r → i4r` all boot at 409,600 on this card (the pre-2.7
+lore "i4r/i6r need block_size=4, Qwen4 uses 16" is stale — in 2.8.0 the attention
+group is bs4, visible in the streaming trace). Each rung, same binary, gate on,
+1 warm + median of 3, fresh nonces:
+
+| KV dtype | page (4 tok) | 256K TTFT | decode | pinned mirror | quality gate |
+|---|---:|---:|---:|---:|---|
+| i8 | 44.34 KiB | 67.0 s | 179 | 4.33 GiB | golden byte-identity |
+| i6r | 33.34 KiB | 56.8 s | 178.8 | 3.26 GiB | NIAH 18/18 |
+| **i4r** | **22.34 KiB** | **51.2 s** | **179.1** | **2.19 GiB** | **NIAH 27/27 (32K/128K/256K, cache_n=0), tool-call clean, chat nuances fine, arithmetic pass** |
+
+Adopted: **i4r** — one YAML line from i6r if prose ever argues. Cumulative against
+the afternoon's serial-i8 baseline: 256K TTFT 87.4 → 51.2 s (**−41%**), pinned KV
+−2.1 GiB, VRAM 21.95 → 21.61.
+
+Where this leaves the physics: i4r's own wire floor is 79.2 GiB ÷ 3.85 ≈ 21 s against
+~41.5 s of device ops — **256K prefill has crossed from link-bound to compute-bound**.
+The dtype ladder is spent (fp8 buys nothing at equal width); remaining software items:
+the depth-2 pipe (the ~10 s sync tax at this size, fundable by the measured
+−3%-decode ring swap to 32768) and the phase-2 residency-map design. And the number
+worth saying out loud: at 256K this single Windows eGPU card now out-prefills the
+community's dual-card TP2 reference (t3769: 340K TTFT 71 s, internal slots, Linux) —
+87.4 s in the afternoon, 51.2 s before bed.
 
 Against the community's same-GPU references (theirs are Linux on internal PCIe slots;
 they generated 128 tokens where this box generated 256 — decode read high by a few
