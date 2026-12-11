@@ -206,6 +206,39 @@ static inline int rad_kvr_code_at(const uint8_t* lo, const uint8_t* hi, int bits
     return u >= 8 ? u - 16 : u;
 }
 
+/* The scale search's hysteresis, and why it exists. The sixteen candidates sit a few percent
+ * apart, and two of them can carry almost the same squared error on a given head. With a strict
+ * `lane[0] < berr` comparison, a one-ulp difference in a head's values -- which the engine does
+ * produce, because a token's K/V computed in one prefill's chunk geometry and in another's front
+ * section are not bit-identical (the attention tile partition differs) -- can flip the choice,
+ * and with it every code in the row. Measured on i4r: the same prompt answered 349 characters on
+ * a fresh engine and 393 after a long request had turned the KV pool; i8 never showed it because
+ * its 8-bit step swallows the ulp before the compare. A candidate must therefore beat the
+ * incumbent by this fraction of the error to replace it, which pins the choice wherever the two
+ * are within rounding of each other. Quality cost is bounded by the slack itself (the error it
+ * may give up), and it is spent only near ties. RADIANCE_KV_I4R_STRICT=1 removes the slack for
+ * an A/B. */
+static inline float rad_kvr_tie_slack(void) {
+    static const float s = []() -> float {
+        const char* e = getenv("RADIANCE_KV_I4R_STRICT");
+        return (e && e[0] && e[0] != '0') ? 0.0f : 0.995f;
+    }();
+    return s;
+}
+
+/* The same bf16 rounding of the rotated head that libr3d/r3d_kv_i4r.h's device quantiser applies,
+ * so a cache written by a kernel and one written by this reference are the same bytes when the
+ * heads agree to within a few ulp. Without it the two paths disagree on inputs that differ by an
+ * ulp, which is exactly the case a re-prefill of a cached prefix produces. */
+static inline void rad_kvr_round_bf16(float* y, int n) {
+    for (int i = 0; i < n; ++i) {
+        uint32_t u;
+        memcpy(&u, &y[i], 4);
+        u = (u + 0x8000u) & 0xFFFF0000u;
+        memcpy(&y[i], &u, 4);
+    }
+}
+
 /* Quantise a rotated head y[0..n): n/2 nibble bytes at `lo`, at 6 bits n/4 high-pair bytes at `hi`
  * (unused at 4, may be null), the f16 scale returned. */
 static inline uint16_t rad_kvr_quant(const float* y, int n, int bits, uint8_t* lo, uint8_t* hi) {
@@ -214,6 +247,7 @@ static inline uint16_t rad_kvr_quant(const float* y, int n, int bits, uint8_t* l
     for (int i = 0; i < n; ++i) am = fmaxf(am, fabsf(y[i]));
     uint16_t best = 0;
     float berr = 0.0f;
+    const float slack = rad_kvr_tie_slack();
     for (int j = 0; j < RAD_KV_I4R_CANDS; ++j) {
         const uint16_t sh = rad_kvr_scale_of(am, bits, j);
         const float s = rad_f16_to_f32(sh), inv = s > 0.0f ? 1.0f / s : 0.0f;
@@ -233,7 +267,8 @@ static inline uint16_t rad_kvr_quant(const float* y, int n, int bits, uint8_t* l
             for (int l = 0; l < RAD_KV_I4R_LANES; ++l) nx[l] = lane[l] + lane[l ^ m];
             memcpy(lane, nx, sizeof lane);
         }
-        if (j == 0 || lane[0] < berr) { berr = lane[0]; best = sh; }
+        /* The slack keeps a tie from flipping with the last ulp (see rad_kvr_tie_slack). */
+        if (j == 0 || lane[0] < berr * slack) { berr = lane[0]; best = sh; }
     }
     const float s = rad_f16_to_f32(best), inv = s > 0.0f ? 1.0f / s : 0.0f;
     if (bits == 6) memset(hi, 0, (size_t)n / 4);
@@ -253,7 +288,7 @@ static inline uint16_t rad_kvr_quant(const float* y, int n, int bits, uint8_t* l
 static inline void rad_kvr_put_rot(uint8_t* row, int n, int bits, int half, const float* x, int rot) {
     float y[RAD_KV_I4R_MAX_HD];
     memcpy(y, x, (size_t)n * sizeof(float));
-    if (rot) rad_kv_i4r_fwd(y, n);
+    if (rot) { rad_kv_i4r_fwd(y, n); rad_kvr_round_bf16(y, n); }
     const uint16_t sh = rad_kvr_quant(y, n, bits, row + rad_kvr_lo_off(n, half),
                                       bits == 6 ? row + rad_kvr_hi_off(n, half) : (uint8_t*)0);
     memcpy(row + rad_kvr_scale_off(n, bits, half), &sh, 2);
