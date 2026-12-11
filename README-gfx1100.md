@@ -27,7 +27,9 @@ MSVC 14.50.35717.
 | Repeated-prompt TTFT | **0.31 s** (cache_n 67,584) |
 
 Cold cache, `temperature 0`, one sequence. Prefill at other sizes: 5,956 tok/s @951,
-6,666 @3,801, 5,883 @5,553, 5,423 @30,826.
+6,666 @3,801, 5,883 @5,553, 5,423 @30,826. (The decode row predates `draft-hybrid` and
+`checkpoint-dtype: f16`; with today's final config, 16K decode runs 176.9 on code and
+222.3 on prose — see "Config A/Bs adopted".)
 
 Prefix caching is the largest single win for interactive use: the same 65K prompt sent
 twice gives TTFT 15.09 s and then 0.31 s, 48x. That comes from `checkpoint-slots: 32`,
@@ -287,6 +289,35 @@ the opposite setup, with no separator and the text left in its natural voice.
 
 TTFT is the real constraint, not accuracy: 95.5 s to the first token at 256K. Chunking is
 still worth doing, but for latency rather than for recall.
+
+### Config A/Bs adopted after the first pass (2026-12-11)
+
+One variable at a time, ~16K-token real-file prompts (C++ source, technical markdown),
+one warm call then the median of three, engine timings:
+
+| change | code decode | prose decode | verdict |
+|---|---:|---:|---|
+| baseline (depth 3 + adaptive) | 167.8 | 181.7 | — |
+| **+ `draft-hybrid: on`** | **176.9 (+5.4%)** | **209.6 (+15.4%)** | adopted |
+| **+ `checkpoint-dtype: f16`** (on top) | — | **222.3 (+6.0%)** | adopted |
+
+`draft-hybrid` verifies prompt-lookup copies beside the MTP head where the last 8+
+tokens occurred earlier in the context. The official qwen4 profiles all ship it; the
+first version of this README missed it. On prose-heavy sessions the gain is large.
+
+`checkpoint-dtype: f16` stores linear-state snapshots as f16 instead of f32: a
+snapshot drops 62.04 → 33.02 MiB, checkpoint pins 1.94 → 1.03 GiB, total GPUpin
+6.47 → 5.54 GB — and decode got *faster*, with prefix hits unchanged (0.38 s).
+
+Rejected: **`kv-resident: 131072`**. Without a host pool the engine refuses to start
+(the 1.78 GiB cache leaves experts 0.45 GiB short — measured, `out of memory` at
+startup). With `host-pool-mib: 1024` (a model-level key) it boots, costs 1.03 GiB more
+host RAM and 0.3 GiB more VRAM, and decodes came back neutral-to-negative (prose 174.3
+vs 181.7 baseline; 128K 148.3 vs ~154). 65536 is the right ring for a 24 GB card here.
+
+Two notes found while testing: `host-pool-mib` is a per-model key (a `memory:`-section
+placement is a startup error), and this README's earlier "depth 1" guidance has been
+corrected above.
 
 ### The two cache keys, and why one is absent
 
