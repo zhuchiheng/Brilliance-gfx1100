@@ -1,0 +1,127 @@
+# Qwen4-35B-A3B Uncensored IQ4R-V4 · Radiance (Brilliance) · RX 7900 XTX gfx1100
+#
+# 由 D:\software\radiance-qwen4\start-radiance-qwen4.bat 读取。
+# 测得的数字与约束见 start 脚本头部的注释。
+
+server:
+  log: info
+  host: 127.0.0.1
+  port: 8099
+  # kernels/ architectures/ quantizers/ 所在目录（本次编译的产物）
+  radiance-home: D:/software/_brilliance_probe/build-win/hip/radiance_home
+  # api-key: "改成你自己的"        # 局域网暴露时务必设
+
+memory:
+  # 实测 XTX 空闲 23.84 GiB；512 MiB 足够，不要放大，否则吃掉 KV
+  gpu-headroom-mib: 512
+  host-headroom-mib: 2048
+
+models:
+  qwen4-unc:
+    reasoning-effort: low
+    model: D:/software/models/qwen4-unc/qwen4-35b-a3b-uncensored-iq4r-v4.rad
+    aliases: [qwen4]
+
+    tp: 1
+
+    # ---- KV ----
+    # i8 是唯一实用档：bf16 在 24G 卡上上下文上限仅约 125K；
+    # i4r/i6r 的约束钉死 block_size=4，与 Qwen4 的 RAD_KV_BLOCK=16 不匹配。
+    kv-cache-dtype: i8
+
+    # 400K 上下文。已实测加载成功（20.17 GiB 显存 / pin 6.88 GiB）。
+    # 前提：启动时必须 HIP_VISIBLE_DEVICES=0 隐藏 780M 核显，
+    #       否则 pin 上限只有 3.58 GiB，300K 都起不来。
+    max-model-len: 409600
+
+    # 必须 >= max-model-len + max-num-batched-tokens（默认 2048）
+    kv-host-tokens: 411648
+    # 显存常驻 64K token，其余翻页到主机页池
+    kv-resident: 65536
+
+    # ---- 投机解码 ----
+    # 1：工具调用必须用 1。设 2 在 agent 场景会输出词表碎片乱码
+    #    （lcz topic/3716 实测 6/10 崩溃），设 1 后 12/12 稳定且速度不掉。
+    # 实测接受率 75-86%，64K prompt 下 decode 152 tok/s。
+    num-speculative-tokens: 1
+
+    # ---- PLE n-gram 表（19.07 GiB）----
+    # 必须落盘，否则显存/内存直接爆。
+    ngram-placement: disk=D:/software/models/qwen4-unc/ngram
+    # 关掉：把 19 GiB 表读进文件缓存会挤爆 27.8 GB 物理内存（实测 OOM）。
+    ngram-warm: false
+
+    # ---- 放置策略 ----
+    # 必须显式写 vram：默认 auto 会选 ram，把 970 MiB 词嵌入 + 852 MiB 视觉塔
+    # 都 pin 到主机内存，而 Windows 只给 6.88 GiB 的 pin 预算，会和 KV 主机镜像
+    # 抢空间。放显存后 400K 才起得来。
+    embedding-placement: vram
+    vision-tower-placement: vram
+
+    # ---- 并发 ----
+    # 400K 上下文 + 24G 卡，1 路是唯一稳妥值。
+    # 想要 2 路并发请把 max-model-len 降到 196608 左右。
+    max-num-seqs: 1
+
+    # ---- 缓存 ----
+    # checkpoint-slots: 混合模型（Qwen4 有 30 层 linear attention + 10 层 full）
+    # 必须给够，否则 linear-attention 状态没有快照，prefix 命中也从头重 prefill。
+    # 社区实测（lcz post/39429）：29K prefix 命中，0 slots 要 3.4 s，32 slots 只要 0.07 s。
+    # 32 slots 约 2 GiB pinned。本机 pin 预算 6.88 GiB，够。
+    # 切勿用 auto：Qwen4 上 auto 可能给到 320 slots / 19.8 GiB，会触发 KFD 逐出
+    # GPU queues，decode 停顿数十秒。
+    checkpoint-slots: 32
+
+    # prefix-cache-mib 故意不设。
+    #
+    # 它给的是 prefix cache 的 DRAM 层预算（被逐出的 prefix blocks 降级到主机内存）。
+    # 本机这个 tier 起不来，引擎启动时会说：
+    #
+    #   I a streamed KV group has no host cache: --prefix-cache-mib 6144 is off,
+    #     since no entry holding the group could be demoted
+    #   I kv tiers: off (no --prefix-cache-mib)
+    #
+    # 原因是 KV 走了流式路径：kv-host-tokens 411648 让 KV 的行本身就是主机端的
+    # pinned 镜像，按 block id 寻址。既然已经在主机内存里，就没有"再降级到主机层"
+    # 这回事，DRAM tier 无事可做，引擎直接关掉它。
+    #
+    # 这不影响 prefix cache 本身：同一个 prompt 连发两次，第二次 TTFT 0.31 s
+    # 对第一次 15.10 s，cache_n 67,584 —— 命中是生效的，靠的是 checkpoint-slots
+    # 的快照，不是这个 tier。
+    #
+    # 想让它生效只有一条路：让 KV 不再流式（把 kv-host-tokens 压到 max-model-len
+    # 以下），但那样上下文就上不了 400K。取舍很清楚，保持 400K。
+
+# ============================================================================
+# 实测数据（2026-12-11，本机）
+# ============================================================================
+#   加载时间        13.4 s（移植 libr3d 的 host-SIMD 重排内核后；之前 51.9 s）
+#   显存占用        21.95 GiB（embedding/vision 显式放 vram 后；默认 ram 时 20.17）
+#   pinned 内存     6.88 GiB（隐藏核显后；不隐藏只有 3.58 GiB，300K 起不来）
+#                   其中 checkpoint-slots 32 占 1.94 GiB
+#
+#   63.6K prompt（65,137 token，冷缓存，temperature=0）：
+#     prefill       4,503-4,590 tok/s
+#     TTFT          13.88-15.10 s
+#     decode        150.2 tok/s
+#     投机接受率    87%
+#
+#   对照 lcz.me 同卡 Linux 数据（topic/3654、3736、3758，320K 配置）：
+#     prefill 6,343-6,661 / decode 167.0-207.9
+#     本机为 69-72% / 72-78%，差距来自：
+#       - num-speculative-tokens 1 而非 2（稳定性取舍，深度 2 工具调用会崩）
+#       - kv-cache-dtype i8 而非 bf16（上下文取舍，bf16 只能到 125K）
+#       - PLE 表走磁盘（27.8 GB 内存不足以预读 19 GB）
+#       - Windows 下 PAL_DISABLE_SDMA=1，拷贝走 blit kernel
+#
+#   2026-12-11 调参记录：
+#     checkpoint-slots 8 -> 32      生效。diagnostics 确认，占用 1.94 GiB pinned。
+#                                   同一 prompt 连发两次：TTFT 15.10 s -> 0.31 s，
+#                                   第二次 cache_n 67,584。这个参数是命中的关键：
+#                                   Qwen4 有 30 层 linear attention，没有快照就只能
+#                                   从头重算，给多少 DRAM 都没用。
+#     prefix-cache-mib 512 -> 6144  无效，已删除。KV 走流式路径时该 tier 不适用，
+#                                   引擎启动即关闭它（原因见上方注释）。
+#     embedding-placement           bug 修复：之前配置里丢了这两个键，回落 auto -> ram，
+#     vision-tower-placement        把 970 MiB 词嵌入 + 852 MiB 视觉塔 pin 在主机内存，
+#                                   和 KV 镜像抢 pin 预算。显式写 vram 后显存 20.17 -> 21.95。

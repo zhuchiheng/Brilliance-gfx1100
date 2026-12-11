@@ -1,0 +1,133 @@
+# Windows launchers for Qwen4-35B-A3B on a single gfx1100
+
+Three `.bat` files and a YAML config that start, stop and inspect a Radiance server on
+Windows, as used to produce the numbers in [../../README-gfx1100.md](../../README-gfx1100.md).
+They are here as a worked example, not as a turnkey install.
+
+**These are the author's files with the author's paths.** Nothing here is parameterised.
+Before they run on another machine, five lines have to change — see below.
+
+## What is here
+
+| File | Role |
+|---|---|
+| `start-radiance-qwen4.bat` | Starts the engine with no console window, waits for `/v1/models`, writes a short record. Takes `[port] [effort]`. |
+| `stop-radiance-qwen4.bat` | Stops it: 5 s grace, then force. `/force` skips the grace period. |
+| `status-radiance-qwen4.bat` | Prints the pid, working set, card VRAM, the API's own model state, and the last lines of the record. |
+| `qwen4-unc.radiance.yaml` | Every server and model setting, with the measurements behind each choice. |
+| `_seteffort.ps1` | Writes `reasoning-effort` into the YAML. Called by the start script; not meant to be run by hand. |
+
+## Change these five lines first
+
+`start-radiance-qwen4.bat`, near the top:
+
+```batch
+set "ENGINE=D:\software\_brilliance_probe\build-win\hip\bin\radiance.exe"
+set "RAD_HOME=D:\software\_brilliance_probe\build-win\hip\radiance_home"
+set "MODEL=D:\software\models\qwen4-unc\qwen4-35b-a3b-uncensored-iq4r-v4.rad"
+set "NGRAM=D:\software\models\qwen4-unc\ngram"
+```
+
+`ENGINE` and `RAD_HOME` come from a `-Flavor hip` build of this repository; `MODEL` is
+the 42.7 GB `.rad` container (not in this repository), and `NGRAM` is a directory the
+engine fills with the PLE table's spill files.
+
+Then in `qwen4-unc.radiance.yaml`:
+
+```yaml
+  radiance-home: D:/software/_brilliance_probe/build-win/hip/radiance_home
+  model: D:/software/models/qwen4-unc/qwen4-35b-a3b-uncensored-iq4r-v4.rad
+  ngram-placement: disk=D:/software/models/qwen4-unc/ngram
+```
+
+Note the YAML uses forward slashes and the .bat uses backslashes. Both forms work; keep
+them as they are so a diff against this copy stays readable.
+
+## The settings that are not optional
+
+Each of these stops startup outright if it is wrong, and none of them are obvious. The
+reasoning is in the file comments; this is the short list.
+
+**`HIP_VISIBLE_DEVICES=0`** — set by the start script. HIP sees the integrated GPU beside
+the discrete card, and Windows divides its pinned-memory budget across every device it
+sees. With both visible the process may pin 3.58 GiB, and a 300K context will not start
+because the KV host mirror alone wants 3.25 GiB. Hiding the iGPU raises it to 6.88 GiB.
+The desktop keeps running on the iGPU; the variable only changes what HIP enumerates.
+
+**`ngram-warm: false`** — the PLE table is 19.07 GiB. Reading it into the OS file cache at
+load exhausts a 27.8 GB machine and startup stops with `memory-low`.
+
+**`num-speculative-tokens: 1`** — depth 2 emits vocabulary-fragment garbage on tool-call
+payloads (measured 6/10 broken elsewhere). Depth 1 is clean and no slower.
+
+**`checkpoint-slots: 32`** — Qwen4 is 30 linear-attention layers plus 10 full ones, and a
+linear-attention state has no KV blocks to reuse, so without a snapshot a prefix "hit"
+still re-prefills from token 0. Same 65K prompt twice: TTFT 15.09 s then 0.31 s. Costs
+1.94 GiB of pinned memory. Never leave it on `auto`.
+
+**`embedding-placement` / `vision-tower-placement`: `vram`** — unset they resolve to
+`auto`, which picks `ram` and pins 970 MiB + 852 MiB in host memory against the same
+budget the KV mirror needs.
+
+**`prefix-cache-mib` is absent on purpose** — it is the DRAM tier for demoted prefix
+blocks, and a streamed KV group has no such tier. Setting it does nothing; the engine says
+so at startup and turns the tier off. See the YAML comment.
+
+## Usage
+
+```batch
+start-radiance-qwen4.bat                 :: port 8099, thinking level low
+start-radiance-qwen4.bat 8099 none       :: no thinking
+start-radiance-qwen4.bat 8099 xhigh      :: the container's own default
+status-radiance-qwen4.bat
+stop-radiance-qwen4.bat
+stop-radiance-qwen4.bat /force
+```
+
+The thinking level must be one this container has: `none minimal low high xhigh`. There is
+no `medium` — the value goes to the chat template verbatim and that template has no such
+level, so the server answers 400. The script rejects it before starting.
+
+## Two things the start script deliberately does not do
+
+**No console window.** It uses `start "title" engine.exe` with no `cmd /c` wrapper and no
+redirection, which is the only form that both returns immediately and leaves a process
+that outlives the script. Three other forms were tried and each failed; they are listed in
+the script's comments. The cost is that the engine's stdout has nowhere to go and Radiance
+has no `--log-file`, so there is no startup log. The server's own state replaces it:
+
+```bash
+curl http://127.0.0.1:8099/v1/models      # state, VRAM, load seconds
+curl http://127.0.0.1:8099/diagnostics    # every option, every finding
+```
+
+To read the engine's own output, run it in a console instead:
+
+```batch
+set HIP_VISIBLE_DEVICES=0
+"%ENGINE%" --config "%CFG%"
+```
+
+**No settings on the command line.** Radiance takes `--config` and nothing else; passing
+`--reasoning-effort` makes it print `radiance takes its settings from a YAML file` and
+exit. That is why `_seteffort.ps1` exists — it writes the effort into the YAML. It runs as
+a separate script rather than an inline PowerShell one-liner because the YAML carries UTF-8
+Chinese comments and a nested one-liner inside `cmd` mangles them.
+
+## Measured on the author's machine
+
+RX 7900 XTX 24 GB, Ryzen 7 8845H (16 threads), 27.8 GB RAM, Windows 11 26H2.
+
+| | |
+|---|---|
+| Load | 13.4 s (about 11 s of it the ngram table's disk read) |
+| VRAM | 21.95 GiB |
+| Pinned host memory | 6.88 GiB, of which 1.94 GiB is checkpoint slots |
+| Prefill @63.6K prompt | 4,503–4,590 tok/s, TTFT 13.9–15.1 s |
+| Decode @63.6K prompt | 150.2 tok/s, draft acceptance 87% |
+| Repeated-prompt TTFT | 0.31 s |
+
+Compared with the same card on Linux at a 320K context (6,343–6,661 tok/s prefill,
+167–208 tok/s decode), this is 69–72% and 72–78%. The gap is `num-speculative-tokens: 1`
+instead of 2, i8 KV instead of bf16, the PLE table on disk rather than in RAM, and
+`PAL_DISABLE_SDMA=1` on Windows.
