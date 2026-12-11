@@ -110,30 +110,41 @@ desktop keeps running on the 780M: the variable only changes what HIP enumerates
 **`ngram-warm: false`.** The PLE n-gram table is 19.07 GiB. Reading it into the OS file
 cache at load exhausts a 27.8 GB machine and startup stops with `memory-low`.
 
-**`num-speculative-tokens: 1`, not 2.** Depth 2 emits vocabulary-fragment garbage on
-tool-call payloads (measured 6/10 broken elsewhere). Depth 1 is not a compromise for
-that stability — it is also as fast or faster. A controlled sweep on this card, one
-variable at a time, ~15,740-token prompt, 256 generated, cold cache each run:
+**`num-speculative-tokens: 3` with `draft-window: adaptive`.** Under `adaptive` the
+number is a ceiling, not a fixed depth: the engine picks 1..3 per sequence from its
+measured acceptance and the step's measured cost.
 
-| depth | decode tok/s | drafts/step | accepted | acceptance |
-|---:|---:|---:|---:|---:|
-| 0 (off) | 115.7 | — | — | — |
-| **1** | **177.8** | 128 | 128 | **100%** |
-| 2 | 178.9 | 206 | 153 | 74% |
-| 3 | 169.6 | 294 | 159 | 54% |
+That matters because the best depth depends on what is being written. The engine's own
+design note says so plainly (`core/sched/draft.h`): *"the best depth depends on the text
+(deep on code and JSON, shallow on prose)"*. A fixed value can only suit one half.
 
-Prefill stayed 5,653–5,745 tok/s across all four, as expected: speculation only touches
-decode. Depth 1 and 2 are 0.6% apart, inside the noise, so depth 2 buys nothing while
-losing tool calls. The reason is visible in the acceptance column — at depth 1 every
-draft verifies, so there is nothing left for a deeper drafter to win; depth 2 spends 78
-more drafts a step to gain 25 accepted tokens, and depth 3 spends 166 more to gain 31,
-which is why 3 is slower than 2.
+Measured on this card with real files, 16K prompt, 256 generated, one warm-up then the
+median of three:
 
-The same ordering was measured independently on Linux (lcz.me/topic/3716: depth 0 ≈ 90,
-1 ≈ 176, 2 ≈ 170 tok/s), so this is the model's behaviour rather than a Windows quirk.
+| sample | fixed(3) | adaptive | gain |
+|---|---:|---:|---:|
+| technical doc (858K chars) | 183.6 | **188.5** | +2.7% |
+| C++ source (265K chars) | 146.9 | **159.6** | +8.6% |
+| mean | 165.2 | **174.0** | **+5.3%** |
 
-Speculation itself is worth a lot here: depth 0 is 115.7 tok/s against 177.8 at depth 1,
-a 54% gain.
+The code sample gains most, which is the case adaptive exists for.
+
+`/stats` shows it actually moving rather than just claiming to: `draft_ceiling` fell from
+3 to 2 across those runs, and `draft_positions` reports per-position acceptance of
+95.2 / 72.1 / 69.9% on real text against 99.1 / 80.4 / 74.0% on repetitive synthetic
+text. Lower acceptance makes it draft shallower instead of spending drafts that will be
+rejected.
+
+Speculation itself is worth a lot here: off is 115.7 tok/s against 177.8 at a fixed
+depth 1, a 54% gain. Prefill is unaffected (5,653–5,745 tok/s at every depth), because
+speculation only touches decode.
+
+A note on tool calls, since it is widely repeated: lcz.me/topic/3716 reported that depth 2
+produced vocabulary-fragment garbage on tool-call payloads on 2.6.0 (6/10 broken) and
+recommended depth 1. **That does not reproduce here on 2.8.0** — depth 3 with two tools,
+one of them taking an array parameter, returned `tool_calls` 10/10, and 5/5 again under
+adaptive. It may have been fixed in 2.7/2.8, or the failing case may be different. If it
+does appear, set `draft-window: fixed` and drop the depth to 1 to confirm.
 
 **`kv-cache-dtype: i8`.** bf16 caps the context near 125K on a 24 GB card, and i4r/i6r
 constrain `block_size=4` while Qwen4 uses `RAD_KV_BLOCK=16`.
@@ -184,7 +195,8 @@ models:
     max-model-len: 409600
     kv-host-tokens: 411648      # >= max-model-len + max-num-batched-tokens
     kv-resident: 65536
-    num-speculative-tokens: 1
+    num-speculative-tokens: 3
+    draft-window: adaptive
     ngram-placement: disk=<path>/ngram
     ngram-warm: false
     embedding-placement: vram
