@@ -216,7 +216,16 @@ list(APPEND R3D_SRC ${CMAKE_CURRENT_SOURCE_DIR}/r3d_gemm_iqr.hip)
 list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_moe_iqr.hip")
 list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_moe_gemm_iqr.hip")
 list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_gemm_iqr.hip")
-list(APPEND R3D_DECLARATION r3d_iqr_layout.cpp r3dh_moe_iqr_layout.cpp r3dh_iqr_layout.cpp)
+list(APPEND R3D_DECLARATION r3d_iqr_layout.cpp r3dh_moe_iqr_layout.cpp r3dh_iqr_layout.cpp
+        r3dh_hsimd.cpp)
+# Brilliance: the load-time relayouts' hot loops, once per CPU level (r3dh_hsimd.h);
+# r3dh_hsimd.cpp picks one at runtime. Ported from libr4d, which had these while libr3d fell back
+# to the scalar path in kernelcommon/rad_iqr_layout.h: the 40 GB container's relayout ran at
+# ~0.3 GB/s scalar against 1.6 GB/s vectorised, i.e. 70 s of a load spent there instead of 13 s.
+include(${CMAKE_CURRENT_LIST_DIR}/../cmake/RadSimdLevels.cmake)
+rad_simd_level_objects(r3dh_hsimd ${CMAKE_CURRENT_SOURCE_DIR}/r3dh_hsimd_kernels.cpp R3DH_HSIMD_OBJS
+                       DEFINE R3DH_HSIMD_LEVEL INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
+list(APPEND R3D_DECLARATION ${R3DH_HSIMD_OBJS})
 list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_logits_vocab.hip")
 
 rad_add_plugin(libr3d kernels
