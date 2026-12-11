@@ -350,16 +350,35 @@ narrowed the culprit hard:
   5.4 s, `qsa_score` only **1.3 s (3.2%)**. The community's quadratic-indexer trap is
   *not* what this build suffers from; libr3d 2.8.0 already ships a good QSA path.
 
-Verdict: **long-prompt prefill here is ~60% host-side** — per-chunk staging syncs,
-launch gaps and single-threaded step bookkeeping, not kernel math. The link itself is
-already spent: a microbenchmark on the same runtime (512 MiB, best of three) measures
-**pinned H2D 3.85 GB/s / D2H 3.81** — ~96% of the ~4.0 GB/s practical PCIe-tunnel
-ceiling of a USB4 v1 40 Gbps link (ASMedia ASM246x router; pageable H2D nearly the
-same, 3.77). Yet the 250K prefill sustains only 157.2 GiB / 88.5 s ≈ **1.84 GB/s,
-48% of the ceiling** — the engine is not hitting the wall; it stops in front of it
-waiting on synchronous per-chunk staging. The fix is upstream scheduling (overlap
-staging with compute), not config: ring and chunk budgets are VRAM-blocked and SDMA
-is neutral. What remains on this machine's side is a different platform (x16,
+Verdict: **long-prompt prefill here was ~60% host-side** — and the same evening, that
+got fixed in the port rather than waited on: `win/device/hipnative.cpp` now implements
+the xp/ride/event-DMA contract over plain HIP (one non-blocking copy stream per device
+as the queue, `hipEventRecord` as a ride, `hipStreamWaitEvent`'s bind-at-call as the
+ordering), armed by `BRILLIANCE_KVPIPE` and on by default in the launch script. The
+gate off, `rad_xp_supported` answers 0 and every consumer sees the old backend.
+
+Same binary, same corpus, back-to-back phases (1 warm + median of 3, fresh nonce every
+call, `cache_n = 0` throughout, 0 serial fallbacks across 9,552 hand-overs):
+
+| size | TTFT off → on | prefill off → on | decode |
+|---|---|---|---|
+| 16K code | 2.6 → 2.5 s | 5,643 → 5,883 (+4%) | 174.8 → 175.5 |
+| 16K md | 2.7 → 2.6 s | 5,638 → 5,902 (+5%) | 258.8 → 254.3 |
+| 128K md | 35.3 → **26.5 s (−25%)** | 3,672 → **4,884 (+33%)** | 194.6 → 189.7 |
+| 256K mixed | 87.4 → **67.0 s (−23%)** | 2,784 → **3,634 (+31%)** | 180.0 → 179.0 |
+
+Correctness was proven before speed: outputs byte-identical at `temperature 0` on
+three 32K golden prompts (a mis-ordered stage list reads the previous layer's bytes
+and answers fluent garbage — identity is the ordering proof), plus NIAH 9/9 under the
+gate. Link utilization at 256K rose 48% → 61% of the measured 3.85 GB/s ceiling; the
+residual is the depth-1-per-Ctx pipe the upstream contract hardcodes (one in-flight
+list), and the wire lower bound itself (157 GiB ÷ 3.85 ≈ 41 s). Killing the quadratic
+*volume* — Strata's residency-map/resolve-on-demand design — remains the real
+second-phase fix, recorded in `docs-xp-shim-plan.md`.
+
+The earlier bullets remain the history of the diagnosis; where this section says the
+fix belongs upstream, as of 2026-12-11 it lives here instead. What remains on this
+machine's side is a different platform (x16,
 Linux, real SDMA). Everything the
 Windows port *could* fix cheaply is now fixed.
 

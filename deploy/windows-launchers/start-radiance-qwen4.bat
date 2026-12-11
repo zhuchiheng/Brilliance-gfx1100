@@ -238,6 +238,8 @@ rem  this cmd's environment.
 rem ---------------------------------------------------------------------------
 rem Hide the 780M iGPU: it halves the pinned-memory budget (see the header).
 set "HIP_VISIBLE_DEVICES=0"
+rem xp shim (docs-xp-shim-plan.md): KV staging overlaps compute. 256K TTFT 87.4 -> 67.0 s, 128K 35.3 -> 26.5 s, byte-identical outputs. Set to 0 to disable.
+set "BRILLIANCE_KVPIPE=1"
 
 echo ============================================================================
 echo  Radiance + Qwen4-35B-A3B Uncensored IQ4R-V4
