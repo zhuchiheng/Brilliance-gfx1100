@@ -27,7 +27,7 @@ models:
     # ---- KV ----
     # i8 是唯一实用档：bf16 在 24G 卡上上下文上限仅约 125K；
     # i4r/i6r 的约束钉死 block_size=4，与 Qwen4 的 RAD_KV_BLOCK=16 不匹配。
-    kv-cache-dtype: i4r   # 2026-12-11 A/B 阶梯（NIAH 27/27 + 工具调用 + chat 全过；回退线 i6r=56.8s，保守线 i8=67.0s）
+    kv-cache-dtype: i8   # 2026-12-11 深夜：i4r/i6r 同引擎三连发即分歧（349/393/349），旋转量化内核非确定，撤回采纳；i8 三连全同
 
     # 400K 上下文。已实测加载成功（20.17 GiB 显存 / pin 6.88 GiB）。
     # 前提：启动时必须 HIP_VISIBLE_DEVICES=0 隐藏 780M 核显，

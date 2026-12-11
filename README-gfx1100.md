@@ -218,10 +218,11 @@ tail (acceptance 91/86/94) — the feature working, not a regression.
 climbs to 90%+, then decays almost linearly to ~40% across one long prompt): the
 per-layer staging copy grows with context while per-layer compute does not, so the
 depth-1 pipe's wait becomes the period. The obvious lane fix — `BRILLIANCE_SDMA=1` —
-was A/B'd and **rejected**: −3% TTFT (47.1 s) but golden outputs diverged bit-wise on
-2 of 3 prompts, a copy-order hazard of the rocm-systems#12571 class that this backend
-turns out to share on gfx1100, not just gfx1201. `PAL_DISABLE_SDMA=1` stays, at the
-price of 3%. The real cure for the sag is the phase-2 volume kill (residency-map /
+was A/B'd and **re-opened, not settled**: TTFT −3% (47.1 s) with golden divergence
+observed, but that test ran under i4r, whose kernels are now known to be
+run-to-run nondeterministic — the divergence may have been dtype noise, not the
+12571-class hazard (an independent probe on the same stack found nothing). Verdict
+awaits an i8 re-test. `PAL_DISABLE_SDMA=1` stays meanwhile. The real cure for the sag is the phase-2 volume kill (residency-map /
 resolve-on-selection), which makes the copy term vanish at the tail instead of
 scheduling it better.
 
@@ -426,9 +427,19 @@ group is bs4, visible in the streaming trace). Each rung, same binary, gate on,
 | i6r | 33.34 KiB | 56.8 s | 178.8 | 3.26 GiB | NIAH 18/18 |
 | **i4r** | **22.34 KiB** | **51.2 s** | **179.1** | **2.19 GiB** | **NIAH 27/27 (32K/128K/256K, cache_n=0), tool-call clean, chat nuances fine, arithmetic pass** |
 
-Adopted: **i4r** — one YAML line from i6r if prose ever argues. Cumulative against
-the afternoon's serial-i8 baseline: 256K TTFT 87.4 → 51.2 s (**−41%**), pinned KV
-−2.1 GiB, VRAM 21.95 → 21.61.
+Adopted **i4r** that evening — and **retracted minutes later**: the same prompt, run
+back-to-back inside ONE engine at `temperature 0`, returned 349/393/349 chars under i4r
+and 392/393/392 under i6r (draft-hybrid off), while i8 held 393/393/393. **The rotated
+quantization kernels are not run-to-run deterministic** — disqualifying for anything
+agentic (same request, different file writes). Production stays i8; the dtype ladder is
+frozen until libr3d's rotated-quant determinism is fixed. Two knock-on corrections,
+flagged where they appear: the SDMA verdict below was made under i4r noise and is
+re-opened, and the golden discipline itself — cross-session/cross-driver byte shifts are
+legal batch-geometry drift, so gates must be same-session repetition + semantic parity,
+never a remembered byte string. The speed numbers above stand (they were measured under
+i4r; i8+shim lands 67.0 s at 256K); cumulative vs the afternoon's serial i8 at i8:
+−23%. The physics paragraph below remains valid for i4r's volume; at i8 the wire floor
+is 43.8 s and the regime is link-bound again.
 
 Where this leaves the physics, measured straight after adoption (one clean 256K call,
 trace on): volume **77.9 GiB**, TTFT 47.9 s, mean 1.74 GB/s = 45% of the ceiling —
