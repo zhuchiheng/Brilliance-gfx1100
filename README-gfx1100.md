@@ -111,8 +111,29 @@ desktop keeps running on the 780M: the variable only changes what HIP enumerates
 cache at load exhausts a 27.8 GB machine and startup stops with `memory-low`.
 
 **`num-speculative-tokens: 1`, not 2.** Depth 2 emits vocabulary-fragment garbage on
-tool-call payloads (measured 6/10 broken elsewhere); depth 1 is clean and no slower.
-Measured acceptance 75–86%.
+tool-call payloads (measured 6/10 broken elsewhere). Depth 1 is not a compromise for
+that stability — it is also as fast or faster. A controlled sweep on this card, one
+variable at a time, ~15,740-token prompt, 256 generated, cold cache each run:
+
+| depth | decode tok/s | drafts/step | accepted | acceptance |
+|---:|---:|---:|---:|---:|
+| 0 (off) | 115.7 | — | — | — |
+| **1** | **177.8** | 128 | 128 | **100%** |
+| 2 | 178.9 | 206 | 153 | 74% |
+| 3 | 169.6 | 294 | 159 | 54% |
+
+Prefill stayed 5,653–5,745 tok/s across all four, as expected: speculation only touches
+decode. Depth 1 and 2 are 0.6% apart, inside the noise, so depth 2 buys nothing while
+losing tool calls. The reason is visible in the acceptance column — at depth 1 every
+draft verifies, so there is nothing left for a deeper drafter to win; depth 2 spends 78
+more drafts a step to gain 25 accepted tokens, and depth 3 spends 166 more to gain 31,
+which is why 3 is slower than 2.
+
+The same ordering was measured independently on Linux (lcz.me/topic/3716: depth 0 ≈ 90,
+1 ≈ 176, 2 ≈ 170 tok/s), so this is the model's behaviour rather than a Windows quirk.
+
+Speculation itself is worth a lot here: depth 0 is 115.7 tok/s against 177.8 at depth 1,
+a 54% gain.
 
 **`kv-cache-dtype: i8`.** bf16 caps the context near 125K on a 24 GB card, and i4r/i6r
 constrain `block_size=4` while Qwen4 uses `RAD_KV_BLOCK=16`.
