@@ -80,6 +80,22 @@ __device__ __forceinline__ uint16_t quant(float (&v)[HD / 32], int lane, float n
         r3dh_fwht_wave<HD>(v, lane);
 #pragma unroll
         for (int j = 0; j < VPL; ++j) v[j] = v[j] * nrm;
+        /* Round the rotated head to bf16 before quantising. A token's K/V is not bit-identical
+         * between two prefill geometries -- the attention tile partition differs, so the same
+         * vector can arrive a few ulp apart -- and the Walsh-Hadamard transform spreads a single
+         * ulp over all HD components, where a 4-bit code boundary turns it into a different code
+         * (measured: an identical prompt answered 349 chars on a fresh engine and 393 after a long
+         * request had turned the pool; i8 never showed it, its 8-bit step swallowing the ulp). The
+         * rotated head's own precision is far below what four bits can carry, so rounding it to
+         * bf16 costs the format nothing and stops a pre-transform ulp from reaching a code edge.
+         * Unconditional: this is a correctness property, and the fallback if it ever costs quality
+         * is the dtype itself, not a flag. */
+#pragma unroll
+        for (int j = 0; j < VPL; ++j) {
+            uint32_t u = __builtin_bit_cast(uint32_t, v[j]);
+            u = (u + 0x8000u) & 0xFFFF0000u;   /* round to nearest bf16 */
+            v[j] = __builtin_bit_cast(float, u);
+        }
     }
     float am = 0.0f;
 #pragma unroll
@@ -107,7 +123,10 @@ __device__ __forceinline__ uint16_t quant(float (&v)[HD / 32], int lane, float n
         e = e + r3dh_xor_lane<4>(e);
         e = e + r3dh_xor_lane<8>(e);
         e = e + r3dh_xor_lane<16>(e);
-        if (c == 0 || e < best_e) { best_e = e; best_s = s; best_h = __builtin_bit_cast(uint16_t, sh); }
+        /* Hysteresis: a later candidate must beat the incumbent by more than half a percent of its
+         * error to replace it, so a tie within rounding cannot flip the scale (and with it every
+         * code in the row) on the last ulp. Same rule as the host's rad_kvr_quant. */
+        if (c == 0 || e < best_e * 0.995f) { best_e = e; best_s = s; best_h = __builtin_bit_cast(uint16_t, sh); }
     }
     const float inv = best_s > 0.0f ? 1.0f / best_s : 0.0f;
     uint32_t w = 0, wh = 0;

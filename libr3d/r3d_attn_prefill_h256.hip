@@ -912,9 +912,10 @@ static inline void r3dh_prefill_split_setup(const RadArgs* ra, HaloArgs* r) {
      * order. */
     const int n = split_deterministic() ? 1 : ((fit >= s) ? s : 1);
     if (fit < s && ra->scratch && ra->scratch_bytes > 0 && trace_split()) {
-        RAD_WARN("prefill split: scratch %lld B holds %lld partial(s) of %lld B, the geometry asks "
-                 "for %d: running unsplit so the output cannot depend on pool layout",
-                 (long long)ra->scratch_bytes, (long long)fit, (long long)per, s);
+        /* libr3d has no RAD_WARN here; a plain line is enough for a diagnostic. */
+        fprintf(stderr, "prefill split: scratch %lld B holds %lld partial(s) of %lld B, the geometry "
+                        "asks for %d: running unsplit so the output cannot depend on pool layout\n",
+                (long long)ra->scratch_bytes, (long long)fit, (long long)per, s);
     }
     if (n > 1) { r->splits = n; r->scratch = ra->scratch; }
 }
