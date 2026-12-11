@@ -337,6 +337,25 @@ public:
     int64_t qsa_sel_pitch() const { return qsa_sel_pitch_; }
     int64_t qsa_sel_rows() const { return qsa_sel_rows_; }
     void clear_qsa_sel() { qsa_sel_ = nullptr; qsa_sel_pitch_ = 0; qsa_sel_rows_ = 0; }
+
+    /* ------------------------------------------------------- graph replay (BRILLIANCE)
+     *
+     * A prefill issues 208,925 kernels and the GPU idles 24.4 s of an 88.8 s step waiting for the
+     * host between them. A graph replays a recorded stretch in one submission. The pass cannot be
+     * captured whole, because it mixes host-site ops (embed_lookup_q and nine others run on the
+     * CPU) with device submissions, and a host op invalidates a capture. So the issue path opens a
+     * capture at the first device op, flushes it around every host op, and opens another: each
+     * flush is one submission instead of the hundreds it covered.
+     *
+     * `capture_note(kind)` is called per issued op (0 device, 1 host) and
+     * `capture_flush()` at the end of the pass. Both are no-ops unless BRILLIANCE_GRAPH_REPLAY. */
+    void capture_note(int host_domain);
+    void capture_flush();
+    /* Frees the graphs kept alive across a pass (capture_flush keeps them because a launch is
+     * asynchronous and destroying the exec too early corrupted a downstream buffer). */
+    void capture_release();
+    bool capture_on() const { return graph_replay_; }
+    struct CapSegment { void* graph = nullptr; void* exec = nullptr; };
     /* The group-local position of model layer `layer` in the binding's layer_slot, or -1: the
      * index of its host mirror row (rad_kv_layer_index). */
     int64_t kv_layer_index(rad_kvgroup g, int layer) const;
@@ -854,6 +873,14 @@ private:
     const int32_t*  qsa_sel_       = nullptr;
     int64_t         qsa_sel_pitch_ = 0;
     int64_t         qsa_sel_rows_  = 0;
+    /* Graph replay state (capture_note/capture_flush above). */
+    bool            graph_replay_ = false;   /* BRILLIANCE_GRAPH_REPLAY */
+    bool            cap_active_   = false;   /* a capture is open on stream_ */
+    int64_t         cap_ops_      = 0;       /* ops recorded in the open capture */
+    int64_t         cap_segments_ = 0;       /* captures flushed this pass */
+    int64_t         cap_ops_total_ = 0;      /* ops covered by grained segments this pass */
+    std::mutex      cap_mu_;
+    std::vector<CapSegment> cap_live_;       /* segments whose launch may still be in flight */
     /* set_ckpt_snap */
     void*                snap_stage_ = nullptr;
     std::vector<int32_t> snap_slot_;
