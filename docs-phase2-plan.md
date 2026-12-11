@@ -75,33 +75,36 @@ chunk 开始
    收益变成「层内提前」而非「chunk 内提前」。
 3. **D2H 同步点**：每 chunk 一次 4.1 MiB 的拷回，若同步等待会引入新开销，需异步 + 双缓冲。
 
-## 六、本轮（round 2）新增的三条硬结论
+## 六、本轮（round 2）新增的硬结论
 
 1. **顺序天然正确，不需要重排调度**：
    `rad_block_attn_gated_q.h` 里 `QsaIndexer::step()`（select）在 **844 行**，
    `kv_stage_layer()`（stage）在 **1033 行**，attention 在 **1100 行**。
    即「先选、再搬、后算」已经是现行顺序 —— 二期不需要把选择提前，只需要让 **stage 读到选择**。
-   这比上一轮的评估乐观：省掉了「重排 chunk 执行序」这个最大风险项。
 
 2. **stage 本来就是每层触发的**：`rad_arch.h:1643` 写明 `rad_kv_stage_layer`
    「stages a layer once per pass」，且 `kvstage_wait` 每层调用。
    所以二期不是把 chunk 级改成 layer 级，而是**改每层搬什么**（全量 → sel 的 union）。
 
-3. **唯一的真障碍是可见性**，不是算法：
-   - `RadKVGroupBatch`（`abi/rad_runtime.h:57`）只有 `block_table`，**没有 `qsa_sel`**
-   - `rad_buf` 是不透明句柄，`abi/rad_builder.h` 里**没有任何函数能把它解析成设备指针**
-   - `brow_slice()` 返回 `RadOperand`（buffer id + offset + rows），也拿不到指针
-   因此 core 无法读到 arch 的选择结果。**必须在 core 的 issue 路径上加一层**：
-   op 的 schema 已按名字标注了 `qsa_sel` 参数（`rad_op_schemas.h:1004`），
-   core 可以在 issue 时认出它、解析出设备 buffer，做 D2H 并算 union。
+3. **可见性问题已解开，且不需要改 ABI**（这是本轮最重要的发现）：
+   - attention op `attn_paged_gate_had_quant` 的 operand schema 是
+     `kRadSo_19 = ['q', 'kv_cache', 'block_table', 'seqused', ...]` —— **名字是 `block_table`**
+   - 而 arch 在稀疏步上把它填成 `sel_rows(off, rows)`（即 `qsa_sel` 的 view）
+     （`rad_block_attn_gated_q.h:1043-1046`：`by_table` 时用真 block table，否则用 `qsa_sel`）
+   - **所以 QSA 的选择就是以 `block_table` operand 的身份进 launch 的，core 在 issue 时
+     完全看得见它**，不需要新增 ABI 函数，也不需要 `RadKVGroupBatch` 加字段
+   - 辨别方法：buffer 有名字（`prog_.buffers[i].name`），稀疏步的那个叫 `qsa_sel`，
+     或按 pitch 区分（sel 的 pitch 是 `qsa_topk + 1 = 513`，真 table 的 pitch 是 `max_blocks`）
 
-## 七、修订后的实现顺序（round 3 起）
+## 七、实现顺序（round 3 起）
 
-1. **core 侧的 sel 可见性**（半天）：在 issue 路径上按 op 参数名认出 `qsa_sel`，
-   记录 `(buffer, pitch, rows)` 到 Ctx，供 kvstream 读。
-2. **union 探针**（半天）：每个 prefill chunk 做一次 D2H（4.1 MiB），算 union / 全史，
-   `RAD_INFO` 打印。**这一步决定二期值不值得做** —— 若 union 接近全史则收益归零。
-3. **stage 按 union 搬**（1 天）：`stage_src` 用 union 生成 runs（`kvstream_runs` 的段合并已现成）。
+1. **core 侧捕获**（半天）：在 issue 路径解析 attention 的 `block_table` operand 时，
+   若该 buffer 是 `qsa_sel`（按名字或 pitch=513 判断），把 `(device ptr, pitch, rows)`
+   记进 `Ctx`（`buf_ptr()` 已在 `ctx.h:323`，可直接取指针）。
+2. **union 探针**（半天）：每 chunk 一次 D2H（2048×513×4 ≈ 4.1 MiB），算
+   union / 历史块数，`RAD_INFO` 打印。**这一步决定二期值不值** —— 若 union 接近全史则收益归零。
+3. **stage 按 union 搬**（1 天）：`stage_src` 用 union 生成 runs
+   （`kvstream_runs()` 的段合并、`kStageGapBlocks/kStageMaxRuns` 都已现成）。
 4. 回归：golden 逐字节 + NIAH 27/27 + 400K 阶梯。
 
 ## 八、若 union 很大的退路
