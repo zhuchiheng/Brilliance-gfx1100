@@ -123,6 +123,28 @@ stuck/hang 复现（Windows pin 超限会 hang 而非报错，MEMORY-MANAGEMENT.
 | 收益假设（48%→75%）不成立 | 低 | 最坏情形=多一次干净的证伪实验；本机不受影响（门控回退），仍可作为知识回贡上游 |
 | （无此项）外部验收风险 | — | 我们就是上游，无 PR-merge 依赖；回贡 Codeberg 是锦上添花 |
 
+## 10. 深度 2 手术（开工 2026-12-11 21:25）
+
+**目标**：在 `kv-resident 32768 + gpu-headroom-mib 256` 经费下（371 MiB ≥ 200 MiB），
+把 stage 从单区/单在途升级为 **双区两槽流水**，让每层的拷贝提前一整层启动——
+预期 250K 50.3→~44s、400K 92.9→~58s，并消除你观察到的「Compute 0 塌腰」尾部。
+
+**手术台纪律（不可妥协）**：
+1. **独立分支**，不碰 main；main 始终是今晚的已验证全栈（250K 50.1/50.3s）
+2. **独立门控** `BRILLIANCE_KVDEPTH2`，关 = 走现有单槽路径逐字节不变
+3. **先证正确再谈速度**：三组 32K golden（temp=0）+ NIAH 27 格必须全绿
+4. 排序契约以 `core/kvstream/stage.h` 五条「What breaks it」为准逐条核对，
+   尤其**第一条前提「L 的拷贝先落地，L 的 store 才能写」**和
+   **「不能在全部 attention 发射前拿 ride」**——双区各持一套 event/ride，
+   严禁两槽共用同一个 completion word 或同一条 ride
+5. 任何指标不达标或 golden 分歧 → 回退门控、保留分支取证，不带病合入
+6. **单实例铁律**（2026-12-11 用户警告后固化）：一切起服必须走 `engine1.ps1`——检测到 >1 个 radiance 直接拒绝；`-Env` 注入实验开关；非生产 config 走换入换出。双引擎 = 显存 OOM/719-hang + 27.8GB RAM 击穿 + 42.7GB 容器的双份 SSD 读与页缓存踩踏，一个都不能发生
+
+**先做的静态核对**（本步只读，为设计定型）：双区下 `b.depth==1 ? 0 : layer*stride`
+这条别名公式的既有语义（bind.cpp:29）、stage_blocks 的分配路径、
+以及 kvstage_wait 里 `inflight != layer` 时的 drain 分支——它们共同决定
+第二区的实现形态是「复用 depth 字段」还是「新增独立槽」。
+
 ## 7. 二期展望（本方案不做，但证据链已备好）
 
 把 staging 字节数从 157 GiB 打到 ~GiB 级的「读点名」方案（Strata `kv_stream.hpp`
