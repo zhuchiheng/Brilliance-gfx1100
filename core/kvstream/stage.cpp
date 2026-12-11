@@ -291,7 +291,63 @@ void kvstream_bound_live(Ctx* c, const std::vector<std::vector<KVStageRun>>& run
 
 namespace {
 
+/* RADIANCE_QSA_UNION: what share of the context a step's indexer selection actually names.
+ *
+ * This is the number the phase-2 decision rests on. A 400K prefill stages ~90 GiB because the
+ * copy covers the whole history; the attention reads only the blocks its selection names
+ * (observed: 5.2 ms per 2048-token launch, which is ~513 blocks, not 100,000). Copying only the
+ * union would save the rest -- but only if the union of a chunk's 2048 rows is well under the
+ * whole history. If it is near 100% there is nothing to save and the phase-2 work is void.
+ *
+ * Runs once per process, on the first staged layer, and costs one D2H (rows x pitch x 4 B). */
+void probe_qsa_union(Ctx* c, int group) {
+    static const bool on = std::getenv("RADIANCE_QSA_UNION") != nullptr;
+    if (!on) return;
+    static std::atomic<bool> done{false};
+    if (done.exchange(true)) return;
+    const int32_t* sel  = c->qsa_sel();
+    const int64_t pitch = c->qsa_sel_pitch();
+    const int64_t rows  = c->qsa_sel_rows();
+    const KVPoolBinding* b = c->kv_binding(group);
+    if (!sel || pitch <= 0 || rows <= 0 || !b) {
+        RAD_INFO("qsa union: no selection captured (dense step, or the operand was not qsa_sel)");
+        return;
+    }
+    const int64_t blocks = b->shape[0];
+    if (blocks <= 0 || blocks > (1 << 24)) {
+        RAD_INFO("qsa union: block count %lld out of range", (long long)blocks);
+        return;
+    }
+    const int64_t n = rows * pitch;
+    if (n <= 0 || n > (1 << 26)) {
+        RAD_INFO("qsa union: %lld rows x %lld pitch is not a sane selection", (long long)rows,
+                 (long long)pitch);
+        return;
+    }
+    std::vector<int32_t> host((size_t)n);
+    if (rad_memcpy_async(host.data(), sel, n * (int64_t)sizeof(int32_t), c->stream()) < 0) {
+        RAD_INFO("qsa union: the selection could not be copied back");
+        return;
+    }
+    if (rad_stream_sync(c->stream()) < 0) return;
+    std::vector<uint8_t> bits((size_t)((blocks + 7) / 8), 0);
+    int64_t hit = 0, valid = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        const int32_t id = host[(size_t)i];
+        if (id < 0 || id >= blocks) continue;
+        ++valid;
+        const uint8_t m = (uint8_t)(1u << (id & 7));
+        uint8_t& w = bits[(size_t)(id >> 3)];
+        if (!(w & m)) { w |= m; ++hit; }
+    }
+    RAD_INFO("qsa union: %lld of %lld blocks (%.2f%% of the context) | rows %lld pitch %lld "
+             "valid %lld", (long long)hit, (long long)blocks,
+             blocks > 0 ? 100.0 * (double)hit / (double)blocks : 0.0,
+             (long long)rows, (long long)pitch, (long long)valid);
+}
+
 bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, StageSrc* o) {
+    probe_qsa_union(ctx, group);
     const KVPoolBinding* b = ctx->kv_binding(group);
     const RadKVStream* st = kvb ? kvb->stream : nullptr;
     if (!b || !st) return false;

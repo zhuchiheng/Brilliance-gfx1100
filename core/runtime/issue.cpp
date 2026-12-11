@@ -781,6 +781,40 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
 
     OpPlan& p = plans_[h];
 
+    /* Phase 2 (residency map): a sparse prefill step's attention reads only the blocks its
+     * indexer selected, and arch passes that selection as the attention op's `block_table`
+     * operand (a view of the model's `qsa_sel` buffer). Recognise it here -- by the operand's
+     * schema name plus the buffer's own name, so a dense step's real table is not mistaken
+     * for one -- and record where it lives. The KV stage then copies the blocks the step will
+     * read instead of the whole history. Silent when the op has no such operand or the buffer
+     * is not the selection: a model without an indexer never enters this branch. */
+    if (p.info && p.info->schema && opd && program_) {
+        for (int i = 0; i < p.info->schema->n_operands && i < n_opd; ++i) {
+            const RadOperandSpec& os = p.info->schema->operands[i];
+            /* The selection surfaces two ways and both are captured here: as `sel` on the
+             * indexer's own qsa_select (the op that WRITES it, issued by arch's step() before
+             * any stage runs), and as `block_table` on the attention that reads it. The
+             * buffer's own name decides whether it is really the selection, so a dense step's
+             * real block table is never taken for one. */
+            if (!os.name) continue;
+            const char* nm = os.name;
+            if (std::strcmp(nm, "block_table") != 0 && std::strcmp(nm, "sel") != 0) continue;
+            const RadOperand& o = opd[i];
+            if (o.kind != RAD_OPK_BUF || o.handle == 0) break;
+            if ((size_t)o.handle >= program_->buffers.size()) break;
+            const auto& rec = program_->buffers[o.handle];
+            if (rec.name.find("qsa_sel") == std::string::npos) break;
+            void* base = buf_ptr(o.handle);
+            if (!base) break;
+            qsa_sel_ = (const int32_t*)((const char*)base +
+                                        o.offset * (int64_t)sizeof(int32_t));
+            qsa_sel_pitch_ = rec.decl.rank >= 2 ? rec.decl.shape[1] : 0;
+            qsa_sel_rows_  = o.rows > 0 ? o.rows
+                                        : (rec.decl.rank >= 1 ? rec.decl.shape[0] : 0);
+            break;
+        }
+    }
+
     /* RAD_N_BATCH: the ranged parameter is the step's token count. */
     if (n == RAD_N_BATCH) n = batch_ ? batch_->n_tok : 0;
 

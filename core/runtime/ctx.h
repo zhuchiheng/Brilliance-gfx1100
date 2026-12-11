@@ -321,6 +321,22 @@ public:
 
     void* weight_ptr(rad_weight w);
     void* buf_ptr(rad_buf b);
+
+    /* ------------------------------------------------------------- the step's QSA selection
+     *
+     * A sparse prefill step's attention reads only the blocks its indexer selected: arch passes
+     * `sel_rows()` (a view of the model's `qsa_sel` buffer) as the attention op's `block_table`
+     * operand (arch/common/rad_block_attn_gated_q.h, the sparse branch). Issue recognises that
+     * operand and records it here, so the KV stage can copy the blocks the step will read
+     * instead of the whole history -- which at 400K is 90 GiB against the 0.5% the attention
+     * actually touches.
+     *
+     * Null on a dense step (the operand is then the real block table), which is also what a
+     * model without an indexer gives. `pitch` is qsa_topk + 1; `rows` the step's row count. */
+    const int32_t* qsa_sel() const { return qsa_sel_; }
+    int64_t qsa_sel_pitch() const { return qsa_sel_pitch_; }
+    int64_t qsa_sel_rows() const { return qsa_sel_rows_; }
+    void clear_qsa_sel() { qsa_sel_ = nullptr; qsa_sel_pitch_ = 0; qsa_sel_rows_ = 0; }
     /* The group-local position of model layer `layer` in the binding's layer_slot, or -1: the
      * index of its host mirror row (rad_kv_layer_index). */
     int64_t kv_layer_index(rad_kvgroup g, int layer) const;
@@ -834,6 +850,10 @@ private:
     Program*        program_   = nullptr;
     Registry*       registry_  = nullptr;   /* CtxDesc::registry */
     std::vector<KVPoolBinding> kv_;   /* by rad_kvgroup; RAD_OPK_KV resolves through it */
+    /* The step's QSA selection, captured at issue (qsa_sel() above). */
+    const int32_t*  qsa_sel_       = nullptr;
+    int64_t         qsa_sel_pitch_ = 0;
+    int64_t         qsa_sel_rows_  = 0;
     /* set_ckpt_snap */
     void*                snap_stage_ = nullptr;
     std::vector<int32_t> snap_slot_;
