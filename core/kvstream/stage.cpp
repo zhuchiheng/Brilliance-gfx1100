@@ -346,6 +346,56 @@ void probe_qsa_union(Ctx* c, int group) {
              (long long)rows, (long long)pitch, (long long)valid);
 }
 
+/* BRILLIANCE_QSA_STAGE_UNION: stage only the blocks the step's indexer selected.
+ *
+ * Measured at 400K with RADIANCE_QSA_UNION: a 2048-row chunk selects 512 of the 102400 blocks
+ * in the history (0.50%), the union being exactly topk because the chunk's queries agree on one
+ * set. Staging all 102400 is therefore a 99.5% waste -- ~90 GiB against ~450 MiB. This gate
+ * makes the copy follow the selection.
+ *
+ * Correctness rests on the attention reading exactly the selection: arch passes sel_rows() as
+ * the attention's block_table on a sparse step, so a block outside the union is never read. A
+ * dense step captures no selection (qsa_sel() null) and falls through to the whole-history
+ * behaviour unchanged. */
+bool qsa_stage_union() {
+    static const bool on = std::getenv("RADIANCE_QSA_STAGE_UNION") != nullptr;
+    return on;
+}
+
+/* The stage ranges the step's selection names; false when there is no selection to follow. */
+bool qsa_selection_runs(Ctx* c, const KVPoolBinding* b, const RadKVStream* st,
+                        std::vector<KVStageRun>* out) {
+    out->clear();
+    const int32_t* sel  = c->qsa_sel();
+    const int64_t pitch = c->qsa_sel_pitch();
+    const int64_t rows  = c->qsa_sel_rows();
+    if (!sel || pitch <= 0 || rows <= 0 || !b || !st || st->block_bytes <= 0) return false;
+    const int64_t blocks = b->shape[0];
+    if (blocks <= 0) return false;
+    const int64_t n = rows * pitch;
+    if (n <= 0 || n > (1 << 26)) return false;
+    thread_local std::vector<int32_t> host, ids;
+    thread_local std::vector<uint8_t> bits;
+    host.resize((size_t)n);
+    if (rad_memcpy_async(host.data(), sel, n * (int64_t)sizeof(int32_t), c->stream()) < 0)
+        return false;
+    if (rad_stream_sync(c->stream()) < 0) return false;
+    bits.assign((size_t)((blocks + 7) / 8), 0);
+    ids.clear();
+    for (int64_t i = 0; i < n; ++i) {
+        const int32_t id = host[(size_t)i];
+        if (id < 0 || id >= blocks) continue;
+        const uint8_t m = (uint8_t)(1u << (id & 7));
+        uint8_t& w = bits[(size_t)(id >> 3)];
+        if (!(w & m)) { w |= m; ids.push_back(id); }
+    }
+    if (ids.empty()) return false;
+    std::sort(ids.begin(), ids.end());
+    const std::vector<const std::vector<int32_t>*> tabs = { &ids };
+    kvstream_runs(tabs, st->block_bytes, out);
+    return !out->empty();
+}
+
 bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, StageSrc* o) {
     probe_qsa_union(ctx, group);
     const KVPoolBinding* b = ctx->kv_binding(group);
@@ -373,9 +423,14 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
         o->len.push_back((uint64_t)n);
         o->bytes += n;
     };
-    /* Only the step's ranges (stage.h, "Volume"); none set copies the row. */
-    if (b->stage_runs.empty()) add(0, end);
-    for (const KVStageRun& r : b->stage_runs) add(r.off, r.bytes);
+    /* Only the step's ranges (stage.h, "Volume"); none set copies the row. With the union gate
+     * on and a captured selection, the ranges are the selection's union instead -- the blocks
+     * the step will actually read. */
+    std::vector<KVStageRun> qsa_runs;
+    const std::vector<KVStageRun>* runs = &b->stage_runs;
+    if (qsa_stage_union() && qsa_selection_runs(ctx, b, st, &qsa_runs)) runs = &qsa_runs;
+    if (runs->empty()) add(0, end);
+    for (const KVStageRun& r : *runs) add(r.off, r.bytes);
     if (clamped) {
         /* Once, not per step: a run naming a block past the mirror row means pool and host
          * layer disagree on the layout, and the bytes past the clamp silently never stage --
