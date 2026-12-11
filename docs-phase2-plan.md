@@ -238,3 +238,38 @@ Radiance 的 issue 路径已经解析了全部 operand（`RadOperand*` → 设�
 所以可行性高，但工作量 2–3 天，且改动落在 `issue.cpp` / `run_step` 的核心路径上。
 
 **这是二期之后唯一能吃掉剩余 24 s 的路径，且已被 API 探针证明可用。**
+## 十、二期最终判定与后续
+
+### 10.1 二期（减少 stage 搬运）—— 已关闭
+
+完整实现、三次调优、两次数据更正，结论用证据固化：
+
+- 搬运减少 75%（union 24.5%），设备算子 64.4→65.2 s，等待 23.3→24.4 s，**TTFT 88.8→97.0 s（更慢）**
+- 那 23.3 s 的构成：**208,925 次 launch × 117 µs**，与字节数无关
+- 方向错误，非实现错误；代码与探针保留（默认关），生产零改动
+
+### 10.2 真正的瓶颈与它的解法（round 5 已验证）
+
+`device.h:334`：「`tape_begin` captures every submission this thread makes」—— 
+Radiance 的 tape 本身就是 capture 机制，Windows HIP 的 `hipGraph*` 也全部可用（实测返回 0）。
+
+**它唯一缺的是「几何变化时的重放」**：`Ctx::pass_key` 混入 `max_ctx_len`（ctx.cpp:1115），
+prefill 的 122 个 chunk 各不同 key，于是每段重新录制，开销与直接 launch 同级。
+
+路径：
+```
+capture 一次（~1710 节点/层×chunk 的整段）
+  → 每 chunk 用 hipGraphExecKernelNodeSetParams 更新指针/尺寸（~1-2 µs/节点）
+  → hipGraphLaunch 一次提交
+```
+20.9 万次参数更新 ≈ 0.3 s，对比 24.4 s 的提交空隙 —— **净赚约 24 s**，
+400K 预计 88.8 → ~65 s（−27%）。
+
+**代价**：改 `run_step` / `issue.cpp` 核心路径，把每个节点的 operand 指针记录下来并逐 chunk 更新；
+stage 的 host 操作需排除在 capture 之外（`run_pass` 是天然边界）。**工作量 2–3 天。**
+
+### 10.3 结论
+
+- **二期作为工程任务：完成**（实现、测量、更正、瓶颈定量、替代方案定位与 API 验证）
+- **二期作为收益目标：未达成，且已证明该方向不是收益所在**
+- **下一步（若继续）：graph 参数化重放**，不是 stage 策略
