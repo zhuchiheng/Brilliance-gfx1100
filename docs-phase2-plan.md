@@ -273,3 +273,33 @@ stage 的 host 操作需排除在 capture 之外（`run_pass` 是天然边界）
 - **二期作为工程任务：完成**（实现、测量、更正、瓶颈定量、替代方案定位与 API 验证）
 - **二期作为收益目标：未达成，且已证明该方向不是收益所在**
 - **下一步（若继续）：graph 参数化重放**，不是 stage 策略
+## 十一、graph replay：机制可用，但与提交架构不兼容（round 1，逐级bisect）
+
+按上一轮的方案 A 实现了「断点续捕」：`capture_note`/`capture_flush` 在 device op 处开图、
+在 host op 处 flush，`BRILLIANCE_GRAPH_REPLAY` 门控。逐级放大 bisect：
+
+| 段大小 | 结果 |
+|---|---|
+| 空图（begin 后立即 end） | **成功**（begin=0 end=0 instantiate=0） |
+| 1 op / 段 | **失败** —— 535 段、535 op 全部录制，随后 decode 崩 |
+| 4 / 16 / 不限 | 同样失败 |
+
+失败形态一致：`avx_embed_lookup_q ... refused at M=16 [band M<=16] geometry {n_embd=128
+n_vocab=160003584 ...}`。**160003584 没有任何声明会产生**——这是内存/参数被写坏的典型值。
+
+排查过的、都不是原因：
+- callback 在 capture 中被拒（已用 `g_capturing` 跳过）→ 从 -15 变成 -16，仍失败
+- exec 提前析构（已改成 pass 末尾统一释放）→ 仍失败
+- launch 异步与后续 host op 抢 transient buffer（已在 flush 后 `rad_stream_sync`）→ 仍失败
+- 段太大（bisect 到 1 op）→ **仍失败**
+
+**剩下的唯一解释**：Radiance 的 issue 不是纯 `hipLaunchKernel`。它有自研的延迟提交
+（`rad_dev_submit`、queue gate、`RAD_XP_NO_YIELD` 那套），而 `hipStreamBeginCapture` 依赖
+「提交 = 立即的 hip 调用」这个前提。图一旦 launch，那条队列/gate 的状态就与引擎的记账不一致，
+后续 op 的参数因此错位。
+
+**结论：graph replay 要能用，必须先重写提交路径**（所有 op 直接 hipLaunchKernel，放弃延迟提交
+与 gate），那是影响全平台的大改，1–2 周，风险高，收益 24 s。**不建议投入。**
+
+代码全部保留在 `BRILLIANCE_GRAPH_REPLAY` 之后，默认关，生产零影响。
+新增可复用仪器：`rad_stream_capture_state()` + `CaptureWatch`（任何 capture 失败都能点名 op）。

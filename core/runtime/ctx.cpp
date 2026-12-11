@@ -1572,6 +1572,105 @@ int Ctx::play_pass(PassTape& t) {
 }
 
 /* Runs one pass: played from its tape, or issued live (and possibly recorded or audited). */
+/* BRILLIANCE_GRAPH_REPLAY: replay a pass as a few graph submissions instead of thousands of kernel
+ * launches. Measured motive: a 400K prefill issues 208,925 launches and the GPU idles 24.4 s of an
+ * 88.8 s step waiting for the host between them.
+ *
+ * The pass cannot be captured whole. Its first op, embed_lookup_q, is host-site (the embedding
+ * table is pinned host memory and libavx looks it up on the CPU), and a host op invalidates a
+ * capture -- the probe named it exactly. So the issue path opens a capture at the first device op
+ * after each host op and flushes it when the next host op arrives: the pass becomes a handful of
+ * graph submissions around the host sites, instead of one per kernel.
+ *
+ * A flushed segment is instantiated and launched on the same stream the kernels would have gone
+ * to, so ordering against the host ops and the stage copies is unchanged -- the graph is a
+ * submission, not a schedule. */
+void Ctx::capture_note(int host_domain) {
+    if (!graph_replay_ || !stream_) return;
+    if (host_domain) {
+        capture_flush();
+        return;
+    }
+    if (!cap_active_) {
+        if (rad_stream_capture_begin(stream_) == RAD_OK) {
+            cap_active_ = true;
+            cap_ops_ = 0;
+        }
+        return;
+    }
+    ++cap_ops_;
+    /* A cap so a segment can be shrunk to one op (BRILLIANCE_GRAPH_MAXOPS): it separates "a graph
+     * of any size corrupts something" from "one op inside a larger segment does". */
+    static const int64_t max_ops = []() -> int64_t {
+        const char* e = std::getenv("BRILLIANCE_GRAPH_MAXOPS");
+        return (e && e[0]) ? (int64_t)std::atoll(e) : 0;
+    }();
+    if (max_ops > 0 && cap_ops_ >= max_ops) capture_flush();
+}
+
+void Ctx::capture_flush() {
+    if (!cap_active_) return;
+    cap_active_ = false;
+    void* g = nullptr;
+    const int ce = rad_stream_capture_end(stream_, &g);
+    if (ce != RAD_OK) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            RAD_WARN("graph replay: a segment's capture could not be ended (%d); that segment stays "
+                     "on the ordinary path", ce);
+        return;
+    }
+    void* ex = nullptr;
+    const int ci = rad_graph_instantiate(g, &ex);
+    if (ci != RAD_OK) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            RAD_WARN("graph replay: a segment could not be instantiated (%d); falling back", ci);
+        rad_graph_destroy(g);
+        return;
+    }
+    const int cl = rad_graph_launch(ex, stream_);
+    if (cl != RAD_OK) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) RAD_WARN("graph replay: launch failed (%d)", cl);
+    }
+    /* Wait for the segment before the caller goes on. A launch is asynchronous, and whatever issues
+     * next -- a host-site op, the KV stage, another segment -- reuses the transient buffers the
+     * recorded kernels point at. Without this join the overlap corrupted one of them: the next
+     * pass's embed_lookup_q refused with n_vocab=160003584, a value no declaration produces.
+     *
+     * The join is the price of replaying a pass whose buffers are recycled. It still pays: the
+     * segment covers tens of kernels in one submission, so the cost is one drain per segment
+     * against the submission of every kernel it covered. */
+    (void)rad_stream_sync(stream_);
+    /* Keep the executable and its graph alive: a launch is asynchronous, and destroying the exec
+     * while the device is still reading it corrupted a buffer downstream -- embed_lookup_q then
+     * refused with n_vocab=160003584, a number nothing in the model produces. They are released
+     * when the pass ends (run_step), after the stream has been joined, so the storage is bounded
+     * by the number of segments in one pass rather than growing without limit. */
+    {
+        std::lock_guard<std::mutex> lk(cap_mu_);
+        cap_live_.push_back({g, ex});
+    }
+    ++cap_segments_;
+    cap_ops_total_ += cap_ops_;
+    cap_ops_ = 0;
+}
+
+/* Release every segment kept alive by capture_flush. Called after the pass, so each launch has
+ * been joined by the ordinary end-of-step drain before its storage goes away. */
+void Ctx::capture_release() {
+    std::vector<Ctx::CapSegment> live;
+    {
+        std::lock_guard<std::mutex> lk(cap_mu_);
+        live.swap(cap_live_);
+    }
+    for (const CapSegment& s : live) {
+        if (s.exec) rad_graph_exec_destroy(s.exec);
+        if (s.graph) rad_graph_destroy(s.graph);
+    }
+}
+
 int Ctx::run_pass(const RadBatch* b) {
     const auto bump = [](std::atomic<int64_t>& c) { c.fetch_add(1, std::memory_order_relaxed); };
     scratch_cur_[0] = scratch_cur_[1] = 0;
@@ -1669,6 +1768,12 @@ int Ctx::run_step(const RadBatch* b) {
 
     batch_       = b;
     step_status_ = RAD_OK;
+    /* Graph replay is a run-time choice, read per step so an A/B does not need two builds. */
+    graph_replay_ = std::getenv("BRILLIANCE_GRAPH_REPLAY") != nullptr;
+    cap_active_   = false;
+    cap_segments_ = 0;
+    cap_ops_total_ = 0;
+    cap_ops_      = 0;
     step_fail_.clear();
     prof_n_      = 0;
     kvstream_enter(this, b);
@@ -1739,6 +1844,16 @@ int Ctx::run_step(const RadBatch* b) {
         if (rc < 0 && step_status_ >= 0) step_status_ = rc;
     }
 
+    /* Close the last graph segment of the pass before anything joins or drains behind it, then
+     * release every segment once the step's own drain has joined them. */
+    if (graph_replay_) {
+        capture_flush();
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            RAD_INFO("graph replay: %lld segment(s), %lld ops covered in the first pass",
+                     (long long)cap_segments_, (long long)cap_ops_total_);
+    }
+
     /* Join lane 1 back into lane 0 before the step ends when lane 1 has unjoined work or when the
      * pass errored mid-way (e.g. a recorded play_pass() failing before setting lane1_used_), so
      * lane 1 never outlives staged weights or step teardown. */
@@ -1757,6 +1872,7 @@ int Ctx::run_step(const RadBatch* b) {
     /* Drain any trailing pipelined KV stage list onto the compute stream (including on step
      * error), so no SDMA copy outlives the step or races teardown. */
     kvstage_drain(this);
+    if (graph_replay_) capture_release();
     {
         const int rf = route_flush();
         if (rf < 0 && step_status_ >= 0) step_status_ = rf;

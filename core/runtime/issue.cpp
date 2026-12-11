@@ -852,6 +852,9 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                           "range does not cover the value the run phase issued at");
 
     const int dom = (int)op_domain_[h].load(std::memory_order_relaxed);
+    /* Graph replay: a device op joins the open capture, a host-site op flushes it first (a host op
+     * inside a capture invalidates the graph -- embed_lookup_q was the one that named itself). */
+    capture_note(dom == RAD_DOMAIN_HOST ? 1 : 0);
     IssuePlan& ip = issue_table_[(size_t)p.plan_off + (size_t)b * RAD_N_DOMAINS + (size_t)dom];
     if (!ip.launch)
         fatal_issue(h, n, dom == RAD_DOMAIN_HOST
