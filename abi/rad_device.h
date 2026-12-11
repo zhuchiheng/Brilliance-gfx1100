@@ -73,6 +73,27 @@ int  rad_stream_create(RadStream* out, int high_priority);
 void rad_stream_destroy(RadStream s);
 int  rad_stream_sync(RadStream s);
 
+/* BRILLIANCE (graph replay): record the submissions made on `s` into a graph, then instantiate and
+ * launch it so a stretch that issues thousands of kernels costs one submission instead of
+ * thousands. Additive: RAD_ABI_VERSION does not move, and a backend without graphs answers
+ * RAD_E_UNSUPPORTED (the host backend, the AQL queue).
+ *
+ * `capture_end` fills `*graph` on success and the caller owns it until rad_graph_destroy.
+ * `rad_graph_launch` does not wait; the graph runs on `s` like any other submission.
+ *
+ * Measured motive: a 400K prefill issues 208,925 launches, and the GPU sits idle 24.4 s of the
+ * 88.8 s step waiting for the host between them. */
+int  rad_stream_capture_begin(RadStream s);
+int  rad_stream_capture_end(RadStream s, void** graph);
+int  rad_graph_instantiate(void* graph, void** exec);
+int  rad_graph_launch(void* exec, RadStream s);
+void rad_graph_destroy(void* graph);
+void rad_graph_exec_destroy(void* exec);
+
+/* 0 none, 1 active, 2 invalidated (hipStreamCaptureStatus). Reading it does not invalidate the
+ * capture, so an issue path can ask after every submission which op broke it. */
+int  rad_stream_capture_state(RadStream s);
+
 int  rad_event_create(RadEvent* out);
 void rad_event_destroy(RadEvent e);
 int  rad_event_record(RadEvent e, RadStream s);

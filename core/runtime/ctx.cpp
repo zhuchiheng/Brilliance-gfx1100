@@ -1673,7 +1673,69 @@ int Ctx::run_step(const RadBatch* b) {
     prof_n_      = 0;
     kvstream_enter(this, b);
     {
-        const int rc = run_pass(b);
+        /* BRILLIANCE_GRAPH_PROBE: capture this pass instead of submitting it kernel by kernel, then
+         * instantiate and launch the graph. The pass is the natural capture boundary -- the stager
+         * and the trailing KV drain sit outside it, and their host work cannot be recorded. What
+         * this answers is whether a real pass (stage copies, events, fused launches) records at
+         * all; a capture that cannot be ended falls back to the ordinary path with the reason
+         * logged, so a probe run is never a lost run. */
+        static const bool probe = std::getenv("BRILLIANCE_GRAPH_PROBE") != nullptr;
+        /* An empty capture first: begin and end with nothing in between. It separates "this stream
+         * cannot be captured at all" from "something inside the pass cannot be recorded", which is
+         * the difference between a dead end and a list of ops to exclude. */
+        static const bool empty_probe = std::getenv("BRILLIANCE_GRAPH_PROBE_EMPTY") != nullptr;
+        static bool empty_done = false;
+        if (empty_probe && !empty_done && stream_) {
+            empty_done = true;
+            const int b0 = rad_stream_capture_begin(stream_);
+            void* g0 = nullptr;
+            const int e0 = b0 == RAD_OK ? rad_stream_capture_end(stream_, &g0) : -999;
+            void* x0 = nullptr;
+            const int i0 = e0 == RAD_OK ? rad_graph_instantiate(g0, &x0) : -999;
+            RAD_INFO("graph probe EMPTY: begin=%d end=%d instantiate=%d", b0, e0, i0);
+            if (x0) rad_graph_exec_destroy(x0);
+            if (g0) rad_graph_destroy(g0);
+        }
+        /* A prefill pass mixes three things a graph cannot hold as one stretch: host-site ops
+         * (embed_lookup_q runs on libavx), the KV stage's cross-stream copies, and the callbacks
+         * the prefetch shim posts. Decode has none of them -- it reads the resident ring and
+         * issues only device ops -- so it is where the mechanism itself can be judged. The prefix
+         * "decode" in the variable captures only those passes. */
+        static const bool decode_only = std::getenv("BRILLIANCE_GRAPH_PROBE_DECODE") != nullptr;
+        int rc = RAD_OK;
+        const bool want = probe && stream_ &&
+                          (!decode_only || b->phase == RAD_PHASE_DECODE);
+        if (want) {
+            const int cb = rad_stream_capture_begin(stream_);
+            if (cb == RAD_OK) {
+                rc = run_pass(b);
+                void* g = nullptr;
+                const int ce = rad_stream_capture_end(stream_, &g);
+                if (ce == RAD_OK) {
+                    void* ex = nullptr;
+                    const int ci = rad_graph_instantiate(g, &ex);
+                    if (ci == RAD_OK) {
+                        RAD_INFO("graph probe: captured and instantiated this pass (%p), launching",
+                                 ex);
+                        const int cl = rad_graph_launch(ex, stream_);
+                        RAD_INFO("graph probe: launch %s (%d)", cl == RAD_OK ? "ok" : "FAILED", cl);
+                        rad_graph_exec_destroy(ex);
+                    } else {
+                        RAD_WARN("graph probe: instantiate failed (%d); the pass already ran under "
+                                 "capture, so the ordinary path is skipped", ci);
+                    }
+                    rad_graph_destroy(g);
+                } else {
+                    RAD_WARN("graph probe: capture could not be ended (%d) -- the pass issued "
+                             "under it, continuing on the ordinary path", ce);
+                }
+            } else {
+                RAD_WARN("graph probe: capture could not begin (%d)", cb);
+                rc = run_pass(b);
+            }
+        } else {
+            rc = run_pass(b);
+        }
         if (rc < 0 && step_status_ >= 0) step_status_ = rc;
     }
 

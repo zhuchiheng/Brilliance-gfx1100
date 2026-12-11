@@ -1449,6 +1449,88 @@ int n_stream_sync(RadStream s) {
     return RAD_OK;
 }
 
+/* Set while a graph capture is open on this process streams. Host callbacks (hipStreamAddCallback,
+ * used by the expert-prefetch shim xp_behind accounting) are refused inside a capture -- that is
+ * what made the first probe end with hipErrorStreamCaptureInvalidated (-15) -- so they are skipped
+ * while a capture is open, which only loses a progress counter the capture does not consume. */
+static std::atomic<int> g_capturing{0};
+
+/* ------------------------------------------------------------------ graph replay
+ *
+ * BRILLIANCE (graph replay, rad_device.h). Windows HIP does implement hipGraph -- verified against
+ * amdhip64_7.dll: BeginCapture, EndCapture, Instantiate and Launch all return hipSuccess, and the
+ * export table carries the whole hipGraphAdd* family. The engine's motive is measured: a 400K
+ * prefill issues 208,925 launches and the GPU idles 24.4 s of an 88.8 s step waiting for the host
+ * between them, because Windows takes the real hipLaunchKernel (~1 us) where Linux uses the AQL
+ * packet path (6 ns).
+ *
+ * Capture is THREAD_LOCAL so a second lane's submissions are not recorded into this graph, and
+ * RELAXED so an operation that touches memory recorded earlier is not refused outright -- the
+ * engine issues a pass from one thread and the tape already knows its ordering. */
+
+extern "C" int rad_stream_capture_begin(RadStream s) {
+    if (!s) {
+        device_set_error("rad_stream_capture_begin: the null stream");
+        return RAD_E_INVAL;
+    }
+    HIP_TRY(hipStreamBeginCapture((hipStream_t)s, hipStreamCaptureModeRelaxed));
+    g_capturing.fetch_add(1, std::memory_order_relaxed);
+    return RAD_OK;
+}
+
+extern "C" int rad_stream_capture_end(RadStream s, void** graph) {
+    if (!s || !graph) {
+        device_set_error("rad_stream_capture_end: null stream or output");
+        return RAD_E_INVAL;
+    }
+    *graph = nullptr;
+    hipGraph_t g = nullptr;
+    const int rc = hipStreamEndCapture((hipStream_t)s, &g);
+    g_capturing.fetch_sub(1, std::memory_order_relaxed);
+    if (rc != hipSuccess) { clear_sticky(); return RAD_E_STATE; }
+    *graph = (void*)g;
+    return RAD_OK;
+}
+
+extern "C" int rad_graph_instantiate(void* graph, void** exec) {
+    if (!graph || !exec) {
+        device_set_error("rad_graph_instantiate: null graph or output");
+        return RAD_E_INVAL;
+    }
+    *exec = nullptr;
+    hipGraphExec_t e = nullptr;
+    HIP_TRY(hipGraphInstantiate(&e, (hipGraph_t)graph, nullptr, nullptr, 0));
+    *exec = (void*)e;
+    return RAD_OK;
+}
+
+extern "C" int rad_graph_launch(void* exec, RadStream s) {
+    if (!exec || !s) {
+        device_set_error("rad_graph_launch: null exec or stream");
+        return RAD_E_INVAL;
+    }
+    HIP_TRY(hipGraphLaunch((hipGraphExec_t)exec, (hipStream_t)s));
+    return RAD_OK;
+}
+
+extern "C" void rad_graph_destroy(void* graph) {
+    if (graph) hipGraphDestroy((hipGraph_t)graph);
+}
+
+extern "C" void rad_graph_exec_destroy(void* exec) {
+    if (exec) hipGraphExecDestroy((hipGraphExec_t)exec);
+}
+
+extern "C" int rad_stream_capture_state(RadStream s) {
+    if (!s) return 0;
+    hipStreamCaptureStatus st = hipStreamCaptureStatusNone;
+    unsigned long long id = 0;
+    if (hipStreamGetCaptureInfo((hipStream_t)s, &st, &id) != hipSuccess) return 0;
+    if (st == hipStreamCaptureStatusActive) return 1;
+    if (st == hipStreamCaptureStatusInvalidated) return 2;
+    return 0;
+}
+
 /* ------------------------------------------------------------------ events
  *
  * A host-wait event blocks the waiting thread in the driver (hipEventBlockingSync), as the AQL
@@ -3272,8 +3354,14 @@ int n_xp_list(int device, void* mark, int n, const uint64_t* src, const uint64_t
      * at once, so this backend has no full state to report. */
     (void)flags;
     g_xp[device].behind.fetch_add(1, std::memory_order_relaxed);
-    if (hipStreamAddCallback(cs, xp_cb, &g_xp[device].behind, 0) != hipSuccess) {
-        clear_sticky();
+    /* A host callback is not allowed inside a graph capture (it invalidates the graph), so while
+     * one is open the progress counter simply stays ahead -- nothing the capture replays reads it. */
+    if (g_capturing.load(std::memory_order_relaxed) == 0) {
+        if (hipStreamAddCallback(cs, xp_cb, &g_xp[device].behind, 0) != hipSuccess) {
+            clear_sticky();
+            g_xp[device].behind.fetch_sub(1, std::memory_order_relaxed);
+        }
+    } else {
         g_xp[device].behind.fetch_sub(1, std::memory_order_relaxed);
     }
     return RAD_OK;
