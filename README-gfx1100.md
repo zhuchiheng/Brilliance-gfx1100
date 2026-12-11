@@ -319,6 +319,45 @@ Two notes found while testing: `host-pool-mib` is a per-model key (a `memory:`-s
 placement is a startup error), and this README's earlier "depth 1" guidance has been
 corrected above.
 
+### Long-context scaling, final config (measured 2026-12-11)
+
+The 400K window under the shipped stack (draft-hybrid + f16 snapshots + adaptive
+ceiling 3). To keep speculative acceptance honest the haystack is ~590K tokens of
+*distinct* material — technical markdown (English), a Chinese biography, C++ source —
+cut per size, never repeated. Fresh nonce prefix per call, every row `cache_n = 0`,
+one discarded warm call, median of three, 256 generated with `ignore_eos`:
+
+| prompt tokens | TTFT | prefill tok/s | decode tok/s | decode spread | pos-accept |
+|---:|---:|---:|---:|---|---|
+| 250,050 | 92.0 s | 2,720 | **170.9** | 169.8–174.3 | 97/92/94% |
+| 369,809 | 169.6 s | 2,181 | **159.3** | 140.6–163.6 | 87/81/95% |
+| 385,296 | 181.5 s | 2,123 | **176.5** | 130.8–184.5 | 87/84/95% |
+
+The *shape* is the finding: prefill falls ~40% between 64K and 256K and then
+**flattens** (−2.7% across the last 15K tokens). A bandwidth wall, not the quadratic
+indexer kernel the community diagnosed on Linux ([t3654](https://lcz.me/topic/3654)
+rewrote `qsa_score` from 79.4 ms to 4.96 ms per call). A `RADIANCE_KV_STAGE_TRACE=1`
+run will say how much of the curve is KV staging over the Thunderbolt link.
+
+Against the community's same-GPU references (theirs are Linux on internal PCIe slots;
+they generated 128 tokens where this box generated 256 — decode read high by a few
+percent as a result, uniformly):
+
+| | this machine (Win, eGPU, 1 card) | t3654 single (Linux 2.7.0) | t3769 (Linux TP2, same uncensored weights) |
+|---|---:|---:|---:|
+| prefill, long | 2,123 @385K | 5,765 @301K | 4,744 @344K |
+| TTFT, full window | 181.5 s | — | 71 s @340K |
+| decode, 300K+ | **176.5 @385K** | 158.9 @301K | 150.6 @344K |
+| short decode | **222 @16K prose** | 197–204 @4–13K | 197.6 @8K |
+| load | **13.1 s** | — | 72–110 s |
+
+One Windows card beats every community decode reference — including a dual-card TP2
+carrying 40K less context — while long-context prefill is roughly half theirs. That
+pattern matches the link: an internal slot moves ~20 GB/s host↔device, this Thunderbolt
+eGPU ~3.5 GB/s, and every token past the 64K VRAM ring crosses it. The `max-num-seqs: 1`
+trade is also visible: t3769 reached 538 tok/s aggregate at 4 streams (t3654: ~480–500),
+which costs them 344K windows; this box keeps 409,600.
+
 ### The two cache keys, and why one is absent
 
 `checkpoint-slots: 32` is what makes prefix caching work here, and it is worth the
