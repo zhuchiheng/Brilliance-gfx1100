@@ -768,6 +768,24 @@ int Ctx::issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
 static thread_local rad_op g_last_issued_op = 0;
 
 int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
+    /* Graph probe: reading the capture status does not invalidate it, so asking after every
+     * submission names the op that broke the graph instead of leaving a bare -16. Active -> active
+     * is the normal case and costs one cheap call; active -> invalidated is reported once with the
+     * handle that caused it. */
+    struct CaptureWatch {
+        Ctx* c; rad_op h;
+        ~CaptureWatch() {
+            static int last = 0;
+            const int st = rad_stream_capture_state(c->stream());
+            if (last == 1 && st == 2) {
+                const OpInfo* info = (h < c->plans_.size()) ? c->plans_[h].info : nullptr;
+                RAD_WARN("graph probe: op '%s' (handle %u, n=%lld) invalidated the capture",
+                         info ? info->op.c_str() : "?", (unsigned)h,
+                         (long long)c->batch_ ? 0 : 0);
+            }
+            last = st;
+        }
+    } watch{this, h};
     const auto t_iss0 = g_dbg_issue ? std::chrono::steady_clock::now()
                                     : std::chrono::steady_clock::time_point{};
     /* Step already aborted. rad_arch_step is void and keeps issuing; skip the rest so the first
