@@ -192,6 +192,28 @@ driver-side, and both can strand an unprepared machine:
 1-token completion every 5 minutes via a plain user scheduled task (no admin needed),
 no-ops when the server is down, and appends its ping history to `keepalive.log`.
 
+### The whole stack, one session, one protocol (end-to-end reference)
+
+i4r KV + xp shim + draft-hybrid + f16 snapshots. Same corpus builder as the i8-serial
+curve above, fresh nonces, every run `cache_n = 0`, 1 warm + median of 3, 256 tokens
+with `ignore_eos` (2026-12-11 20:08):
+
+| prompt tok | TTFT | prefill tok/s | decode tok/s |
+|---:|---:|---:|---:|
+| 14,884 | 2.4 s | 6,153 | 222.6 |
+| 62,100 | 10.5 s | 5,897 | 219.5 |
+| 125,122 | 22.5 s | 5,563 | 197.8 |
+| 250,042 | 50.1 s | 4,997 | 162.9 |
+| 369,774 | 86.3 s | 4,287 | 189.9 |
+| 385,270 | 92.0 s | 4,190 | 159.0 |
+
+Against the afternoon's serial-i8 baseline on the same material: 250K 92.0 s → 50.1
+(**−46%**), 370K 169.6 → 86.3, 385K 181.5 → 92.0 (**−49%** each); prefill decay from
+16K to 385K shrank from −56% to −32%. The 400K target landing at 385K actual is
+corpus-density estimation drift, reported as measured. Decode sits lower at the last
+two sizes because the adaptive window dropped its ceiling to 2 on this mixed-content
+tail (acceptance 91/86/94) — the feature working, not a regression.
+
 ## Building
 
 ```powershell
