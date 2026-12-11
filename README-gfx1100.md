@@ -215,6 +215,45 @@ $env:HIP_VISIBLE_DEVICES = '0'
 Then `http://127.0.0.1:8099/v1`. Tool calls, reasoning and grammar are real on this
 engine, unlike the two lighter local backends.
 
+### Needle-in-a-haystack: 27/27 at 32K–256K
+
+A fact planted at 10% / 50% / 90% of a real Chinese book, three runs per cell, with a
+unique nonce at the head of every prompt so the prefix cache cannot serve it:
+
+| context | actual tokens | 10% | 50% | 90% | TTFT |
+|---|---:|---|---|---|---:|
+| 32K | 31,759 | 3/3 | 3/3 | 3/3 | 6.1 s |
+| 128K | 128,190 | 3/3 | 3/3 | 3/3 | 34.9 s |
+| 256K | 256,696 | 3/3 | 3/3 | 3/3 | 95.5 s |
+
+Every run reported `cache_n = 0`, so each one really did read the whole context. The 90%
+position recalls as reliably as the 10% one — no lost-in-the-middle effect at this size.
+
+**Getting there took three attempts, and the failures are the useful part.** The first
+two planted the fact as a narrative sentence in the book's own register
+(*"the inventory ledger records that the vermilion cabinet bears a plate stamped …"*) and
+asked with a long instruction. Both produced prose continuations instead of answers:
+
+```
+prompt ends:  …any fluctuation in the mainland's politics would
+completion:   inevitably affect investor confidence in Hong Kong…
+```
+
+The model was completing the sentence, not reading the question. What works is a probe
+shaped like a data line and a question of two characters:
+
+```
+编号：ZK-4827-QM。          +          编号？
+```
+
+So the rule for extraction on this engine: **write the fact as a record, not as prose, and
+end the haystack on a paragraph boundary.** The same behaviour that makes it fail at
+question-answering is what makes it good at continuation — for creative writing you want
+the opposite setup, with no separator and the text left in its natural voice.
+
+TTFT is the real constraint, not accuracy: 95.5 s to the first token at 256K. Chunking is
+still worth doing, but for latency rather than for recall.
+
 ### The two cache keys, and why one is absent
 
 `checkpoint-slots: 32` is what makes prefix caching work here, and it is worth the
