@@ -240,8 +240,9 @@ rem Hide the 780M iGPU: it halves the pinned-memory budget (see the header).
 set "HIP_VISIBLE_DEVICES=0"
 rem xp shim (docs-xp-shim-plan.md): KV staging overlaps compute. 256K TTFT 87.4 -> 67.0 s, 128K 35.3 -> 26.5 s, byte-identical outputs. Set to 0 to disable.
 set "BRILLIANCE_KVPIPE=1"
-rem depth-2 stage stripes (docs-xp-shim-plan.md): 250K TTFT 67.0 -> 61.8 s, decode +4.7%. Set to 0 to fall back to one stripe.
-set "BRILLIANCE_KVDEPTH2=1"
+rem depth-2 stage stripes: i8 250K 67.0->61.8s (+7.3%), 370K 125.3->117.8s (+6.0%). i4r
+rem (half-size stage) pays ~half that VRAM and should gain more -- enable after the i4r fix.
+set "BRILLIANCE_KVDEPTH=4"
 
 echo ============================================================================
 echo  Radiance + Qwen4-35B-A3B Uncensored IQ4R-V4
