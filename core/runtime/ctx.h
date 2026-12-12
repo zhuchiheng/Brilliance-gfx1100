@@ -876,6 +876,7 @@ private:
     /* Graph replay state (capture_note/capture_flush above). */
     bool            graph_replay_ = false;   /* BRILLIANCE_GRAPH_REPLAY */
     bool            cap_active_   = false;   /* a capture is open on stream_ */
+    bool            cap_done_     = false;   /* FIRST_ONLY: the one graphed op has been flushed */
     int64_t         cap_ops_      = 0;       /* ops recorded in the open capture */
     int64_t         cap_segments_ = 0;       /* captures flushed this pass */
     int64_t         cap_ops_total_ = 0;      /* ops covered by grained segments this pass */
