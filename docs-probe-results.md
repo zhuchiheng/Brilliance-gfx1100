@@ -905,3 +905,61 @@ constexpr long long kAlignRows = 64;
 NIAH 27 格跑完后引擎 working set 涨到 5 GB，系统可用 RAM 从 11.7 GB 掉到 2.9 GB，
 导致 `final-stack.ps1` 的 RAM 守卫（<8 GB）直接中止。重启引擎后恢复。
 **跑长测试前先重启引擎，或接受阶梯需要重启的代价。**
+## 二十七、更正：不是「引擎内存增长」，是 Windows Standby 缓存 + 提交内存上限
+
+我在第二十六节写过「跑完 NIAH 后引擎 working set 涨到 5 GB，可用 RAM 从 11.7 掉到 2.9 GB」，
+并把它当成了引擎的问题。**实测推翻了这个说法。**
+
+### 实测（12 个 64K 请求，逐次采样）
+
+| 时刻 | WorkingSet | Private | 系统可用 |
+|---|---:|---:|---:|
+| 基线 | 34 MB | 4,047 MB | 7.8 GB |
+| #3 | 459 MB | 4,197 MB | 7.4 GB |
+| #6 | 479 MB | 4,210 MB | 7.3 GB |
+| #9 | 487 MB | 4,214 MB | 7.4 GB |
+| #12 | 491 MB | 4,215 MB | 7.3 GB |
+
+**WorkingSet 从 34 爬到 491 MB 就停了（#6→#12 只涨 12 MB），Private 同样稳定。**
+
+**引擎没有泄漏。** 所谓「5 GB」是 WorkingSet 的一次性爬升。
+
+### 真正吃掉「可用内存」的是什么
+
+```
+Standby（Windows 文件缓存）  7,325 MB   ← 可随时丢弃
+Commit（提交内存）          50.4 / 51.8 GB = 97%   ← 这才是瓶颈
+```
+
+`final-stack.ps1` 的守卫读的是 `FreePhysicalMemory`，**把可丢弃的 Standby 也算了进去**，
+于是「只剩 3 GB」并中止。重启引擎之所以「有效」，是因为新进程建档触发内存压力，
+Standby 被挤出，`FreePhysicalMemory` 回升。
+
+### 顺带查清的另一件事：19 GB n-gram 表的隐藏成本
+
+profile 里 `embed_lookup_q` 的 site 是 **host**：
+
+```
+embed_lookup_q   host   485 calls   1,173 MB   ≈ 2.2 ms/call（wait 恒定 2,131~2,311 µs）
+ngram_ids        dev    485 calls     946 MB
+```
+
+表是 `n_vocab=160,003,584 × n_embd=128`，disk placement 下 19.07 GiB 在 SSD 上。
+**2.2 ms 是 SSD 随机读的延迟**，但被 OS 页面缓存缓解（wait 恒定而非波动）。
+
+**`ngram-warm: true` 对它无效**，引擎明确回答：
+
+```
+I placement: --ngram-warm skipped: the table is read from its own file
+             (ngram-placement: disk=DIR), which the warm does not read
+```
+
+把表驻留内存能省这 350 ms（prefill 的 0.5%），但需要 19 GB —— 我们物理内存 27.8 GB、
+Commit 已达 97%，装不下。**当前取舍是对的。**
+
+### 可操作的结论
+
+1. 引擎内存健康，不需要为了「内存增长」重启
+2. 长测试前若要跑 `final-stack.ps1`，守卫条件应看 Commit 而不是 FreePhysicalMemory；
+   做不到就直接重启引擎（代价约 15 s）
+3. `ngram-warm` 在 disk placement 下是空操作，不要指望它
