@@ -40,7 +40,14 @@ models:
     kv-resident: 65536
 
     # ---- 投机解码 ----
-    # num-speculative-tokens 在 adaptive 下是【上限】，不是固定值。
+    # 2026-12-12: draft-window fixed + draft-depth adaptive + draft-suffix on。
+#   suffix 要求 draft-window fixed（engine_bringup.cpp:2382），但它只锁窗口尺寸，
+#   深度仍由 draft-depth adaptive 按接受率选。实测 decode 64K +38%、250K +22%、370K +28%，
+#   prefill 持平，TTFT 370K 81.9->74.7s，golden 393 / NIAH 27/27。
+# num-speculative-tokens 在 adaptive 下是【上限】，不是固定值。
+# 2026-12-12: 3 -> 7。严格验证通过：golden 393/393/393、NIAH 27/27、工具调用正常；
+#   decode 阶梯 +18~60%（64K 219->352），prefill 持平或略升。来源：论坛 iamgao 的 Radiance 2.8.0 实测用 spec=7。
+#   385K 档 -1.6%，该档 draft 接受率中间段只有 74%，深度优势未发挥。
     # 设 3 给它空间；引擎按每序列的实测接受率和每步实测成本自己选 1..3。
     #
     # 为什么用 adaptive 而不是 fixed：最优深度取决于文本类型。引擎自己的
@@ -71,8 +78,10 @@ models:
     # 另外：投机本身在本机值 +54%（关掉是 115.7，深度 1 是 177.8），别关。
     # prefill 不受影响（5,653-5,745，各深度一致），投机只影响 decode。
     draft-hybrid: on
-    num-speculative-tokens: 3
-    draft-window: adaptive
+    num-speculative-tokens: 7
+    draft-depth: adaptive
+    draft-suffix: 'on'
+    draft-window: fixed
 
     # ---- PLE n-gram 表（19.07 GiB）----
     # 必须落盘，否则显存/内存直接爆。
