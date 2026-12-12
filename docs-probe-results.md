@@ -507,3 +507,61 @@ layer handle   wait us/call   累计
 
 **规则：任何单测必须热身一发，然后测 3 发取中位；跨配置比较必须在同一冷热状态下。**
 阶梯脚本自带热态（每档 warm + 3 发），所以阶梯数字是可靠的。
+## 十七、第六、七步：等待的性质 + QSA score 增大 query tile —— 均无效
+
+### 第六步：那 3.0 s 等待的性质 —— 分散，无可修的单点
+
+按「累计等待」排序后，几乎全部集中在两个已确认的物理下限上：
+
+```
+kv_store_streamed #1387    8,376 ms   物理下限（已验证）
+kv_store_streamed #120     8,296 ms   物理下限（已验证）
+cast #39                     419 ms   bf16->bf16 转换，每次 2.3 ms
+gemm_nt_q blk.3.attn_output  364 ms   GDN 之后第 1 个 QSA 层
+gemm_nt_q blk.7.attn_output  206 ms
+其余全部                    < 400 ms
+```
+
+`blk.3` 与 `blk.7` 的等待是其它 QSA 层（约 300 µs）的 1.7~2.6 倍，指向
+「GDN→QSA 执行路径切换处有额外开销」，但两者合计 570 ms（0.8%）。
+**再加上 cast 的 419 ms，总共约 1 s（1.4%），且都不在热点路径上。关闭。**
+
+### 第七步：QSA score 增大 query tile（kQT 4 → 16）—— 无收益
+
+`libhalo/halo_qsa_score_bf16.hip` 的几何：
+
+```
+kQT  = 4    // 一个 workgroup 处理 4 行 query，key 读一次
+kBPW = 4    // 一个 wave 4 个块，一组 32 块
+```
+
+370K 时：query tile 512 个 × 块组 3,044 = **1,558,656 个 workgroup**，
+每个只做 4 行 × 32 块 × 4 head = 512 次点积。**看起来是典型的「workgroup 太小」。**
+
+把 `kQT` 改成 16（workgroup 数降到 39 万，key 读取次数降 4 倍）：
+
+| | 370K 热态 TTFT |
+|---|---:|
+| kQT = 4（原值） | **74.7 s** |
+| kQT = 16 | **74.7 s** |
+
+**完全没有变化。** golden 393/393/393 正确，说明改动是安全的但无收益。
+
+**结论：score 不是 workgroup 粒度受限。** 2.2 ms/call 的成本在别处——
+最可能是 key 的读取本身（95 MB × 每个 query tile 一遍）已经接近 L2 能提供的带宽，
+增大 tile 只是把同样的总流量分给更少的 workgroup。
+
+### 编译系统的一个坑（必须记住）
+
+`ninja radiance` **不会重编** `libhalo/*.hip`——这些源码被编译进 `libr3d.dir`，
+而 ninja 认为 `radiance` 目标不依赖该 obj 的更新。表现是：
+
+- 源码改了，`libr3d.dll` 的时间戳不变
+- `ninja -t clean <obj>` 报「Cleaning... 0 files」
+- 必须显式构建目标：`ninja radiance_home/kernels/libr3d.dll`
+
+**本轮因为没注意这一点，先测了一次「未重编」的二进制（结果当然无变化）。**
+更糟的是我删过 `libr3d.dll` 试图强制重编，导致引擎一度无法启动——已通过显式构建目标恢复。
+
+**规则：改 libhalo/libr3d 的 kernel 后，必须用 `ninja radiance_home/kernels/libr3d.dll`
+并核对 dll 时间戳晚于源码，再测。**
