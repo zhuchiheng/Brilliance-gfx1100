@@ -3041,6 +3041,12 @@ void hipnative_note_launch(RadStream s, const char* op, const char* kernel) {
 }
 
 void hipnative_submit(RadStream s) {
+    /* Inside a graph capture nothing is submitted eagerly: the launch is recorded into the graph
+     * and the graph itself is submitted later. Recording this event instead would put a node in
+     * the graph for it and leave the engine believing the queue was handed to the card -- which is
+     * exactly the bookkeeping that broke every pass after a capture. The submit is therefore a
+     * no-op while a capture is open. */
+    if (g_capturing.load(std::memory_order_relaxed) != 0) return;
     struct Ev {
         hipEvent_t ev = nullptr;
         ~Ev() { if (ev) (void)hipEventDestroy(ev); }
