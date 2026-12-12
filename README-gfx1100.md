@@ -28,7 +28,7 @@ MSVC 14.50.35717.
 
 Cold cache, `temperature 0`, one sequence. Prefill at other sizes: 5,956 tok/s @951,
 6,666 @3,801, 5,883 @5,553, 5,423 @30,826. (The decode row predates `draft-hybrid` and
-`checkpoint-dtype: f16`; with today's final config, 16K decode runs 176.9 on code and
+`checkpoint-dtype: f16`; with the 2026-12-11 config, 16K decode ran 176.9 on code and
 222.3 on prose — see "Config A/Bs adopted".)
 
 Prefix caching is the largest single win for interactive use: the same 65K prompt sent
@@ -386,9 +386,38 @@ Two notes found while testing: `host-pool-mib` is a per-model key (a `memory:`-s
 placement is a startup error), and this README's earlier "depth 1" guidance has been
 corrected above.
 
-### Long-context scaling, final config (measured 2026-12-11)
+### Long-context scaling: where it stands now
 
-The 400K window under the shipped stack (draft-hybrid + f16 snapshots + adaptive
+Current shipped configuration (`draft-window: fixed`, `draft-depth: adaptive`,
+`draft-suffix: on`, ceiling 7; 409,600-token window, chunk 2048, every expert resident). Five
+runs a tier on this machine's long-document corpus, engine timings:
+
+| prompt tokens | TTFT | prefill tok/s | decode tok/s |
+|---:|---:|---:|---:|
+| 62,099 | 10.5 s | 5,900 | **364.1** |
+| 125,121 | 22.3 s | 5,605 | **300.0** |
+| 250,040 | 48.1 s | 5,198 | **295.2** |
+| 369,773 | 81.9 s | 4,517 | **260.0** |
+
+`golden` 393/393/393, NIAH 27/27, VRAM 22.05 GiB.
+
+`draft-suffix` needs the verify window fixed, which reads like it forbids adaptive depth -- it does
+not: `draft-window` and `draft-depth` are separate, and only the first is refused. That distinction
+is worth about 38% of decode at 64K.
+
+### Diagnosis, 2026-12-11: what the numbers looked like with ceiling 3
+
+*Kept as history: this is the state of measurement before `draft-suffix`, the KV dtype ladder and
+the chunk-4096 work. Its absolute numbers are roughly double the wall times above; the diagnosis it
+records still holds.*
+
+The 400K window under that day's stack (draft-hybrid + f16 snapshots + adaptive ceiling 3). To keep
+speculative acceptance honest the haystack is ~590K tokens of *distinct* material -- technical
+markdown (English), a Chinese biography, C++ source -- cut per size, never repeated. Fresh nonce
+prefix per call, every row `cache_n = 0`, one discarded warm call, median of three, 256 generated
+with `ignore_eos`:
+
+The 400K window under that day's stack (draft-hybrid + f16 snapshots + adaptive
 ceiling 3). To keep speculative acceptance honest the haystack is ~590K tokens of
 *distinct* material — technical markdown (English), a Chinese biography, C++ source —
 cut per size, never repeated. Fresh nonce prefix per call, every row `cache_n = 0`,
@@ -411,7 +440,10 @@ narrowed the culprit hard:
   ways, same bytes staged. The copies are not the wall.
 - `max-num-batched-tokens: 4096` (halving the quadratic term): **refused by VRAM** —
   the larger arena pushes ~1 GiB of experts to disk and startup stops out of memory.
-  Not combinable with a 400K window on 24 GB.
+  Not combinable with a 400K window on 24 GB. *Reopened 2026-12-12 and settled: it can be made to
+  start (`checkpoint-interval: 4096` is the real chunk ceiling, not the buffer; plus a small
+  `host-pool-mib` and a larger pagefile), but it measures **slower** — the experts it pushes off
+  the card cost more than the wider chunk buys, 64K decode 372 → 167. Production stayed at 2048.*
 - `profile-ops: true` at 250K: device ops total 41.5 s of the ~98 s wall, and their
   split is healthy — `gemm_nt_q` 8.9 s, `moe_gemm_q` 8.4 s, attention gate quant
   5.4 s, `qsa_score` only **1.3 s (3.2%)**. The community's quadratic-indexer trap is
