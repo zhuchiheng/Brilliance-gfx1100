@@ -1525,3 +1525,68 @@ suffix 的收益取决于文本重复率：64K 语料的重复短语密集，suf
 | `--draft-coupling` | a **linear MTP** drafter | ✓ 但只对 **sampled** 请求有效，我们用 temp=0 |
 | `--draft-min-accept` | a **block** drafter | ✗ 实测无效 |
 | `--spec-ngram` | — | ✗ 与 `num-speculative-tokens` 互斥，引擎拒绝 |
+## 三十六、draft-window 与 draft-depth 是两个参数：组合后 decode 全线提升（2026-12-12）
+
+第三十五节否掉了 `draft-suffix`，理由是「它要求 fixed 窗口，那就要放弃 adaptive 的自适应」。
+**那个理由是错的** —— 我把两个独立的参数当成了一个。
+
+### 两个参数各管什么
+
+| 参数 | 管什么 | 能否 adaptive |
+|---|---|---|
+| `--draft-window` | **验证窗口的物理尺寸**（kernel buffer 按它声明） | ✗ suffix 要求固定 |
+| `--draft-depth` | **每次投几个草稿**（运行时策略） | ✓ 保留 |
+
+源码 `core/engine_bringup.cpp:2382` 只检查 `cfg_.draft_window == DraftWindow::Adaptive`：
+
+```cpp
+else if (cfg_.draft_window == DraftWindow::Adaptive)
+    bad = "it needs the fixed window (--draft-window fixed)";
+```
+
+而原因在 L2390-2406：suffix 生效时要把 `n_spec` 改成 `max(n_spec, suffix_max)`，
+因为 suffix 步要一次验证最多 7 行 —— **`n_spec` 是 kernel buffer 的声明尺寸，不能运行时变**。
+`draft-depth` 不碰这个尺寸，所以它可以继续自适应。
+
+**帮助文档写的 "works beside ... `--draft-depth adaptive`" 是准确的**，是我读错了对象。
+
+### 三组对照（五次取中位）
+
+| 配置 | 64K decode | 128K decode |
+|---|---:|---:|
+| 生产（window adaptive，depth fixed） | 239.1（234-257） | 300.0（285-309） |
+| window fixed + suffix，depth fixed | 289.8（285-290） | 271.4（269-276） |
+| **window fixed + suffix + depth adaptive** | **330.8（319-337）** | **314.7（300-320）** |
+
+**第三组才是完整形态：`draft-depth: adaptive` 让 suffix 的增益释放出来（+14%）。**
+
+### 长上下文同样受益
+
+| 档位 | 生产 decode | 新配置 | 变化 |
+|---|---:|---:|---:|
+| 64K | 239.1 | **330.8** | **+38%** |
+| 128K | 300.0 | **314.7** | **+5%** |
+| 250K | 241 | **295.2** | **+22%** |
+| 370K | 203 | **260.0** | **+28%** |
+| 370K TTFT | 81.9 s | **74.7 s** | −8.8% |
+
+**prefill 各档持平（5,902 / 5,649 / 5,248 / 4,642）。**
+
+### 验证
+
+`golden 393/393/393`、`NIAH 27/27`、prefill 无退化。
+
+### 已进生产
+
+```yaml
+draft-window: fixed        # suffix 的硬性前提
+draft-depth: adaptive      # 深度仍按接受率自适应
+draft-suffix: 'on'         # SuffixDecoding，无损
+num-speculative-tokens: 7
+```
+
+### 教训
+
+**第三十五节我否定这个方向时，依据是「帮助文档与实现不一致」。实际是我的参数理解错了。**
+`--draft-window` 与 `--draft-depth` 名字相近但作用完全不同：一个是 buffer 尺寸，一个是运行时策略。
+**看到「XX adaptve 被拒」时，要先确认被拒的是哪一个 adaptive。**
