@@ -135,3 +135,32 @@ microbenchmark 之后做了真实 A/B，因为简化 GEMM 的 tile 语义与引�
 
 **教训**：microbenchmark 只能证伪/证实「某个量是杠杆」，不能替代引擎内的真实 A/B。
 这一条已记入上面的方向 2 结论里。
+## 七、i4r 版 tile-union 探针：**2.99×，checksum 一致**（方向 1 的关键补证）
+
+float 版的 2.83× 不可直接采信：引擎用的是 **i4r** 缓存，行是 `head_dim + 4 = 260` 字节，
+读一行要 nibble 解包 + scale + **256 点反向 Walsh-Hadamard**（1024 次加法，比它喂的
+256 次乘加还贵）。所以 decode 可能才是主成本，而它能否被共享决定了收益。
+
+源码 `probe/union_i4r_bench.cpp`（float 版是 `union_bench.cpp`）。
+
+| 实现 | ms/iter | checksum |
+|---|---:|---:|
+| A：每 query 一行，自己解码 | 23.816 | **0.5086** |
+| **B：8 row 共享，整块解码一次进 LDS** | **7.972** | **0.5086** |
+| **A/B** | **2.99×** | 完全一致 |
+
+**比 float 版的 2.83× 更高**，符合预期：i4r 把「读 + 解包 + WHT」变成了比 dot 更重的活，
+而 B 把整块的解码做一次给 8 行复用（`kBlockTok` 个 token 的 K 和 V 各解一次）。
+
+### 又一个 81 倍的实现陷阱
+
+第一版 `inv_wht` 让 **256 个线程各自跑完整 WHT**（同一块 LDS，数据竞争 + 256 倍重复）：
+**1936 ms/iter**。改成协作式（32 lane 各管若干蝶形、每 pass 一次 barrier）后 **23.8 ms/iter**。
+**如果只看第一版的数字，这个方向会被误判为「不可行」。**
+
+### 对 E2E 的影响
+
+- attention 占 400K prefill 的 22.6%，2.99× → **省 15.2%**
+- 400K: 88.8 s → **~75.3 s**
+- 关键剩余风险：真实 kernel 还有 **QSA 的 indexer 选择、rotary、gate、split-KV merge**，
+  探针只建模了「块 gather + 解码 + dot/V 累加」这一段
