@@ -352,10 +352,45 @@ void probe_qsa_union(Ctx* c, int group) {
         uint8_t& w = bits[(size_t)(id >> 3)];
         if (!(w & m)) { w |= m; ++hit; }
     }
-    RAD_INFO("qsa union: %lld of %lld blocks (%.2f%% of the context) | rows %lld pitch %lld "
-             "valid %lld", (long long)hit, (long long)blocks,
+    RAD_INFO("qsa union: whole chunk = %lld of %lld blocks (%.2f%%) | rows %lld pitch %lld valid %lld",
+             (long long)hit, (long long)blocks,
              blocks > 0 ? 100.0 * (double)hit / (double)blocks : 0.0,
              (long long)rows, (long long)pitch, (long long)valid);
+    /* tile-union only pays when the union of a TILE of rows is much smaller than the sum of the
+     * rows' own selections. The whole-chunk number above is the wrong one to reason from (25k
+     * blocks over 2048 rows), so measure the per-tile union the way a tiled kernel would build
+     * it: rows grouped in tiles of 8, each tile's own bitmap, and the mean tile union reported
+     * against the per-tile sum (8 x topk). */
+    {
+        const int64_t tile = 8;
+        int64_t tiles = 0, sum_tile_hit = 0, sum_tile_sel = 0;
+        int64_t min_hit = INT64_MAX, max_hit = 0;
+        std::vector<uint8_t> tb((size_t)((blocks + 7) / 8));
+        for (int64_t r0 = 0; r0 + tile <= rows; r0 += tile) {
+            std::fill(tb.begin(), tb.end(), 0);
+            int64_t h = 0, sel = 0;
+            for (int64_t r = r0; r < r0 + tile; ++r) {
+                const int32_t* row = host.data() + (size_t)r * (size_t)pitch;
+                for (int64_t c = 0; c < pitch; ++c) {
+                    const int32_t id = row[c];
+                    if (id < 0 || id >= blocks) continue;
+                    ++sel;
+                    const uint8_t m = (uint8_t)(1u << (id & 7));
+                    uint8_t& w = tb[(size_t)(id >> 3)];
+                    if (!(w & m)) { w |= m; ++h; }
+                }
+            }
+            ++tiles; sum_tile_hit += h; sum_tile_sel += sel;
+            if (h < min_hit) min_hit = h;
+            if (h > max_hit) max_hit = h;
+        }
+        if (tiles > 0)
+            RAD_INFO("qsa tile-union (8 rows a tile): mean %.1f blocks of %.1f selected "
+                     "(%.1f%% union), min %lld max %lld, %lld tiles",
+                     (double)sum_tile_hit / (double)tiles, (double)sum_tile_sel / (double)tiles,
+                     sum_tile_sel > 0 ? 100.0 * (double)sum_tile_hit / (double)sum_tile_sel : 0.0,
+                     (long long)min_hit, (long long)max_hit, (long long)tiles);
+    }
 }
 
 /* BRILLIANCE_QSA_STAGE_UNION: stage only the blocks the step's indexer selected.
