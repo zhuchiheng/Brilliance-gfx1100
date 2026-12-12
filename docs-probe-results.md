@@ -1473,3 +1473,55 @@ draft positions acc: 89/71/85/98/100/98/99  ceiling: 4
 配置：`max-model-len 409600`、`max-num-batched-tokens 2048`、`checkpoint-interval 2048`、
 `host-pool-mib 0`（专家全驻留）、`num-speculative-tokens 7`、`kv-cache-dtype i4r`、
 `gpu-headroom-mib 512`。VRAM 22.05 GiB，golden 393/393/393。
+## 三十五、draft-suffix：64K 快 21%，128K 慢 10%（2026-12-12）
+
+在第三十四节之后，检查了 draft 参数里真正适用于我们的两个（其余都要求 block drafter /
+多序列 / fixed 窗口，与我们不符）。`--draft-suffix` 是其中之一 —— SuffixDecoding 作为
+串行链上的一步选择器：序列最后 6 个 token 若在 prompt++output 里出现过，就用当时的后续内容
+当草稿，而不是用 MTP 猜。引擎标注 Lossless。
+
+### 一个文档与实现不一致的地方
+
+帮助里写 *"works beside ... --draft-depth adaptive"*，但实测起服被拒：
+
+```
+E --draft-suffix on: it needs the fixed window (--draft-window fixed)
+```
+
+**以引擎行为为准：suffix 必须配 `draft-window: fixed`。** 这就意味着它要和「放弃 adaptive
+自适应」的代价一起算账。
+
+### 五次取中位（长文语料，128 token 生成）
+
+| 配置 | 64K decode | 128K decode |
+|---|---:|---:|
+| **adaptive（生产）** | 239.1（234-257） | **300.0**（285-309） |
+| **fixed + suffix** | **289.8**（285-290） | 271.4（269-276） |
+| 变化 | **+21%** | **−10%** |
+
+`fixed+suffix` 的稳定性明显更好（285-290 对 234-257）。
+
+### 交叉的原因
+
+suffix 的收益取决于文本重复率：64K 语料的重复短语密集，suffix 命中率高；到 128K 语料被稀释，
+同样 6-gram 再次出现的概率下降，suffix 的优势减弱，而 fixed 窗口失去 adaptive 的代价反而暴露。
+
+**这是一个真实的权衡，不是单方面更优。**
+
+### 决定
+
+**不切换。** 我们的主用途是长文档（409K、整本书、大型代码库），在 128K+ 上 adaptive 快 10%。
+若用法偏向 ≤64K 的中等文档，`fixed + suffix` 值得切 —— 快 21% 且更稳。
+
+### 其余 draft 参数为何没试
+
+| 参数 | 前提 | 是否适用 |
+|---|---|---|
+| `--draft-depth-lawless` | a coupled **block** drafter | ✗ 我们用 MTP |
+| `--draft-max-lanes` | a **block** drafter | ✗ |
+| `--draft-hybrid-max` | needs `--draft-window fixed` | ✗ 用 adaptive |
+| `--draft-depth-load` | **several sequences** in a step | ✗ `max-num-seqs: 1` |
+| `--draft-depth0` | 配合 `--draft-probe` | 未读 |
+| `--draft-coupling` | a **linear MTP** drafter | ✓ 但只对 **sampled** 请求有效，我们用 temp=0 |
+| `--draft-min-accept` | a **block** drafter | ✗ 实测无效 |
+| `--spec-ngram` | — | ✗ 与 `num-speculative-tokens` 互斥，引擎拒绝 |
