@@ -2,6 +2,8 @@
  * routing handoff and opt-in per-op timing. The hot path is issue.cpp.
  */
 #include <vector>
+#include <set>
+#include <string>
 #include "ctx.h"
 #include "kvstream/bind.h"
 #include "kvstream/stage.h"
@@ -1595,6 +1597,7 @@ void Ctx::capture_note(int host_domain) {
         if (rad_stream_capture_begin(stream_) == RAD_OK) {
             cap_active_ = true;
             cap_ops_ = 0;
+            first_op_ = last_op_;
         }
         return;
     }
@@ -1620,10 +1623,21 @@ void Ctx::capture_flush() {
     void* g = nullptr;
     const int ce = rad_stream_capture_end(stream_, &g);
     if (ce != RAD_OK) {
-        static std::atomic<bool> said{false};
-        if (!said.exchange(true))
-            RAD_WARN("graph replay: a segment's capture could not be ended (%d); that segment stays "
-                     "on the ordinary path", ce);
+        /* Report each distinct op once. With a one-op segment size the engine issues hundreds of
+         * segments per pass and only some refuse to close; the distinct set is the list of ops a
+         * capture cannot hold. */
+        static std::mutex mu;
+        static std::set<std::string> seen;
+        const char* nm = (first_op_ < plans_.size() && plans_[first_op_].info)
+                             ? plans_[first_op_].info->op.c_str() : "?";
+        bool fresh = false;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            fresh = seen.insert(nm).second;
+        }
+        if (fresh)
+            RAD_WARN("graph replay: op '%s' cannot be captured (-%d, %lld op(s) in the segment); "
+                     "it will be excluded", nm, -ce, (long long)cap_ops_);
         return;
     }
     /* BRILLIANCE_GRAPH_NOLAUNCH: capture and throw the graph away, never launch it. It separates

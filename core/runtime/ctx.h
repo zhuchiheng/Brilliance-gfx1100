@@ -879,6 +879,8 @@ private:
     int64_t         cap_ops_      = 0;       /* ops recorded in the open capture */
     int64_t         cap_segments_ = 0;       /* captures flushed this pass */
     int64_t         cap_ops_total_ = 0;      /* ops covered by grained segments this pass */
+    rad_op          last_op_ = 0;            /* the last op issue dispatched (capture diagnostics) */
+    rad_op          first_op_ = 0;           /* the first op recorded in the open capture */
     std::mutex      cap_mu_;
     std::vector<CapSegment> cap_live_;       /* segments whose launch may still be in flight */
     /* set_ckpt_snap */
