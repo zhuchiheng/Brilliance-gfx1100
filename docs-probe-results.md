@@ -1052,3 +1052,95 @@ kv-host-tokens: 411648     # 固定的 host mirror
 Strata 的 README 自己写着，单卡超过约 500K 有一个未复现的 `Bad page state` 问题，
 **建议单卡提示词保持在 ~500K 以下**。我们的 409K 正好在安全区内 ——
 说明当前配置不是妥协，而是落在一个已验证的区间里。
+## 二十九、关于 KV 增长的调查：功能早已存在，不需移植（2026-12-12）
+
+我在第二十八节提议「移植 Strata 的 `--kv-grow`」。**调查后确认这是错的 —— Radiance 早就有了，
+而且开着。** 这里记录原因，免得以后重走。
+
+### 实际的开关链
+
+```
+core/mem/pools.h       class VMem { reserve / commit / decommit / is_committed }
+                       Pool::init_elastic() —— 「reserve 整个地址范围，只兑现已提交的部分」
+core/device/paging.cpp VMem 的实现
+win/device/hipnative.cpp n_vmem_reserve / n_vmem_commit / n_vmem_decommit
+                       "HIP's virtual memory API has every piece of the contract"
+core/mem/pools.cpp:254 kv_.init_elastic("vram_kv", ...)   ← KV 池用的就是它
+```
+
+启用条件（`hipnative.cpp` 的 vm_enabled）：
+
+```
+ON  when the card supports it and exactly one device is visible
+OFF with more than one device visible: hipMemMap commits the whole reservation on this
+    runtime (rocm-systems#13232)
+BRILLIANCE_VMM=0 forces it off, =1 forces it on; unset/"auto" follows the device count
+```
+
+**我们单卡 + `HIP_VISIBLE_DEVICES=0`，所以它自动开着。** 启动日志逐字确认：
+
+```
+I device: HIP virtual memory is on (one device visible)
+```
+
+### 于是「预分配 2.13 GiB」这个前提不成立
+
+我之前用 `kv_pool_bytes()` 的逻辑上界（`max(ring, stage)`）算成 2.13 GiB，
+但那是**地址空间的上界**，不是提交量。实际：
+
+```
+vram_kv     1.19 GiB   the cache's share
+kv: the pool backs 100% of the worst case (1 sequences all at 409600 tokens)
+```
+
+### 顺带确认：我们确实是流式 KV
+
+```
+I kv streaming: 1 group(s) stream (kv_attn): up to 2.18 GiB of pinned host mirror a rank,
+    6.36 MiB of ring maps in the KV pools
+I kv streaming: prefill staging, group 'kv_attn' ring 16384 blocks,
+    one-layer stage 102400 blocks; decode passes use the ring
+```
+
+| 视图 | 位置 | 大小 |
+|---|---|---|
+| ring（decode） | VRAM | 812.50 MiB（16384 块） |
+| stage（prefill） | VRAM | 一层完整上下文，按需提交 |
+| mirror（全部 KV） | **pinned 主机内存** | 2.18 GiB |
+
+所以三个概念我们都不缺：
+
+| | 我们 | Strata |
+|---|---|---|
+| 流式（KV 在 host，按层搬入） | 是 | 是（超 64K 后） |
+| 按需增长（VMM 预留地址、按需提交物理页） | 是 | 是（`--kv-grow`） |
+| 常驻（全部 KV 在 VRAM） | 只有 812 MiB 的 ring | — |
+
+### 4096 chunk OOM 的真实原因：激活缓冲，不是 KV
+
+```
+one --max-model-len sequence's cache (1.19 GiB) leaves the experts 14.52 GiB,
+short of the 15.59 GiB the pinned host pool needs
+```
+
+KV 只占 1.19 GiB，不是瓶颈。`activation arena` 随 chunk 线性增长：
+
+```
+256 tokens  ->  256.37 MiB
+1024 tokens ->  723.49 MiB
+=> 每 token 约 0.608 MiB
+2048 tokens ->  1.31 GiB   （当前，日志确认）
+4096 tokens ->  2.53 GiB   （推断）
+                        差 1.22 GiB —— 与 OOM 缺口 1.07 GiB 同量级
+```
+
+**要开 4096，得从别处腾出约 1.2 GiB，与 KV 无关。**
+
+### 保留的东西
+
+`deploy/windows-launchers/probe/vmm_probe.cpp` 留了下来：它在 gfx1100 + Windows 上验证了
+VMM 全套原语（预留 / 创建 / 映射 / 设权限 / kernel 读写 / 追加块 / 释放），
+并复现了 Strata 记录的「事后预留可能落在已释放 pageable 缓冲上」的场景。
+**实测 granularity 是 64 KiB，不是 CUDA 的 2 MiB。**
+
+设计文档 `docs-kv-grow.md` 与 `kv-grow` 分支已删除 —— 结论作废，留着会误导。
