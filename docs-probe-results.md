@@ -319,3 +319,51 @@ prefill 吞吐：250K 4,969→5,151（+3.7%）、370K 4,233→4,503（+6.4%）�
 阶梯脚本有 RAM 守卫（< 8 GB 直接 FATAL 退出）。一次实验后机器 RAM 掉到 3.3 GB
 （停掉的 probe 进程未释放 + Memory Compression 2.1 GB），脚本 3 秒退出，而我没有检查
 退出码就空等了 10 分钟。**以后启动长任务后应主动检查日志确认在跑。**
+## 十二、第二、三步验证（均关闭，0 代码改动）
+
+### 第二步：WMMA 改造 —— 关闭，我们已经在用
+
+vLLM PR #72089 在 gfx1100 上拿到 2.97× 的前提是把 **fdot2 标量点积**换成 **WMMA**。
+源码侦察（比 rocprof 快，且是决定性的）：
+
+```
+libr3d/r3dh_moe_gemm_q.hip : "one v_wmma_f32_16x16x16_fp8_fp8 consumes them"   ← WMMA
+libr3d/r3dh_gemm_i8a8.hip  : "the iu8 WMMA accumulating in int32"             ← WMMA
+libr3d/r3dh_wmma.h, r3dh_fp8_wmma.h, r3dh_gdn_wmma.h                          ← 三个 WMMA 头
+libr3d/r3d_vocab_bf16_wmma.hip, r3d_gemm_inta8_wmma.hip                       ← 专用 WMMA 内核
+```
+
+**我们早就是 WMMA。** 这也解释了为什么之前的 MoE tile 调优毫无收益——瓶颈不在指令选择。
+**关闭，省掉数周的移植工作。**
+
+### 第三步：117 µs 是不是测量伪影 —— 不是，是真实的 stage 等待
+
+`ctx.cpp:946` 用两个 GPU 事件量 gap：
+
+```cpp
+rad_event_elapsed_ms(p->b, s.a, &gap)   // 上一 op 结束 → 本 op 开始
+prof_wait_ms_[op] += gap
+```
+
+两个事件都在 GPU 侧，量的是**真实空档**。probe-amd 提到的 TheRock#9383（Windows 上
+`hipEventElapsedTime` 有 bug）影响的是**单个 event pair 的绝对时长**，不是两个 event 之间的 gap；
+且 `total 65.2 + waited 24.4 ≈ 89.6 ≈ TTFT 88.8` 与墙钟吻合，量级可信。
+
+**空档的来源是 `kv_store_streamed` 等 stage 拷贝落地**（不是 launch 开销，launch 只要 2.29 µs）。
+这一点已被 depth 4 直接证实。
+
+### depth 4 前后对比（同为 370K 级 profiled 运行）
+
+| | depth 2 | **depth 4** | 变化 |
+|---|---:|---:|---:|
+| 等待总计 | 24.4 s | **16.3 s** | **−33%** |
+| `kv_store_streamed` 前两层 | 26–29 ms/call | 23.2–23.4 ms/call | −11% |
+| 其他层 | ~2 ms/call | **0.9 ms/call** | **−55%** |
+
+### 剩余的结构性限制
+
+**最后一层（#1387）的 `kv_store_streamed` 仍要等 23 ms**——没有后继层能帮它预热 stage。
+这是「last layer has no successor to prefetch for」的结构性问题，加深 depth 也解决不了。
+
+要动它只有改执行序（例如把最后一层的 store 提前、或让它与下一 chunk 的 stage 重叠），
+那是 stage.h 契约层的改动，风险明显高于收益（剩余约 3.7 s × 2 层）。
