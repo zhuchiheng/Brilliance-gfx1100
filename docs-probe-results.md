@@ -565,3 +565,67 @@ kBPW = 4    // 一个 wave 4 个块，一组 32 块
 
 **规则：改 libhalo/libr3d 的 kernel 后，必须用 `ninja radiance_home/kernels/libr3d.dll`
 并核对 dll 时间戳晚于源码，再测。**
+## 十八、第八步：QSA score 的 wave 共享 block range —— 无收益，关闭
+
+### 上一轮的错误算法
+
+我算「key 总量 100 MB × 128 个 query tile = 12.8 GB / 36.8 ms = **348 GB/s**」，
+据此判断 score 是带宽受限、key 被读了 128 遍，有 3 倍空间。
+
+**这个算法错在假设 128 遍全部落到 HBM。** 实际 L2（32 MiB）会跨 workgroup 合并大部分重复读取。
+真正的流量远低于 12.8 GB。
+
+### 实验（唯一有效的验证方式）
+
+把 `qsa_score_mx_kernel` 的 wave 映射从
+
+```cpp
+m0  = blockIdx.y * kMxQ;                      // 4 个 wave 共享一个 query tile
+wb0 = (blockIdx.x * kMxWaves + wave) * tpw*16; // 各扫不同的 block range
+```
+
+改成
+
+```cpp
+m0  = (blockIdx.y * kMxWaves + wave) * kMxQ;   // 4 个 wave 各取一个 query tile
+wb0 = blockIdx.x * tpw * 16;                   // 共享同一段 block range
+```
+
+如果 key 重复读取真是瓶颈，这能把 HBM 流量降到 1/4。
+
+**实测：**
+
+| | 370K 热态 |
+|---|---:|
+| 原映射 | **74.7 s** |
+| wave 共享 block range | **74.7 s** |
+
+golden 393/393/393 正确，dll 时间戳确认重编（13:48 > 13:47）。**无任何变化，已回滚。**
+
+### 结论：score 的 4.7 TFLOP/s 不是 memory-bound
+
+同 workgroup 的 4 个 wave 本来就在同一 CU 的 L1/L2 上，**重复读取早已被缓存吸收**。
+348 GB/s 是我把「未命中假设」当成了实际流量。
+
+那 4.7 TFLOP/s（GEMM 的 24%）来自哪里，本轮没有查明。剩下的可能：
+- WMMA 的 16×16×16 tile 对这个形状的利用率（k=128 只有 8 步，m=16, n=16 都很小）
+- `bt`（block table）的间接寻址开销
+- 4 个 head 各自一次 WMMA 的寄存器压力导致占用率低
+
+**继续查需要 ncu/rocprof 的细粒度计数器**，本机没有装。**关闭。**
+
+### 已尝试且无效的方向累计（8 个）
+
+| # | 方向 | 结果 |
+|---|---|---|
+| 1 | KV stage depth 4 | **✓ −5.9%（进生产）** |
+| 2 | WMMA 改造 | ✗ 已是 WMMA |
+| 3 | 117 µs 伪影 | ✗ 真实 stage 等待 |
+| 4 | hc_read/write | ✗ 已 9 轮调优 |
+| 5 | 首尾 stage 等待 | ✗ 物理下限 |
+| 6 | 残余 3.0 s 等待 | ✗ 分散零头 |
+| 7 | QSA score 增大 query tile | ✗ 无变化 |
+| 8 | QSA score wave 共享 block | ✗ 无变化 |
+
+**八个方向里只有一个拿到收益。** 这本身是重要信息：这个引擎在 prefill 路径上的主要开销
+（MoE GEMM、稠密 GEMM、attention、hc）都已经接近当前实现的极限。
