@@ -963,3 +963,92 @@ Commit 已达 97%，装不下。**当前取舍是对的。**
 2. 长测试前若要跑 `final-stack.ps1`，守卫条件应看 Commit 而不是 FreePhysicalMemory；
    做不到就直接重启引擎（代价约 15 s）
 3. `ngram-warm` 在 disk placement 下是空操作，不要指望它
+## 二十八、为什么 Strata 单卡能跑 1M 而我们 409K 就吃紧：VMM 式按需 KV
+
+### 对照
+
+| | Strata（2026-12-11 main） | 我们（Radiance 2.8.0） |
+|---|---|---|
+| 单卡上下文 | **1,048,576** | 409,600 |
+| KV 方式 | `--kv-grow`（VMM 按需提交） | `kv-resident: 65536`（固定预分配） |
+| 单卡 1M 时的 host RAM 峰值 | **~12 GiB** | — |
+| prefill 64K / 256K | 7,017 / 6,269 | 5,894 / 5,191 |
+| decode 英 4K / 256K | 237.3 / 211.6 | 279.6 / 230.7 |
+
+数字来自 Strata `main` 2026-12-11 的 README 表格（1 GPUs，UD-Q4_K_M，3 发中位）
+与我们同日的阶梯（Qwen4 IQ4R-V4，spec 7，n=3）。
+
+**prefill 我们慢 15~21%，decode 我们快 9~18%。** 差距的根源在 KV 的分配方式，不在 kernel。
+
+### Strata 怎么做的
+
+```
+include/strata/core/vmm.hpp
+  // CUDA virtual memory (the elastic K/V, --kv-grow):
+  // an address range reserved once, whose physical memory ...
+
+include/strata/core/expert_cache.hpp
+  /// The elastic K/V (--kv-grow): the arena in a VMM range (vmm.hpp)
+  /// instead of one cudaMalloc
+
+src/program/generate.cpp:1222
+  --kv-grow   the K/V takes VRAM only for the cells the requests reach
+```
+
+**核心是驱动级虚拟内存管理：预留一大段虚拟地址，物理页按需提交。**
+Strata 的 `vmm.cpp` 还写了条件：`only where the device reports virtual memory management
+support (STRATA_HIP_VMM=0 turns it off)` —— **gfx1100 支持，4 卡也能用。**
+
+### 这不是 Strata 独有的做法
+
+vLLM 在做同一件事：
+
+> **PR #50779 用驱动级 VMM 把 KV Cache 变成可增长的——先预留虚拟地址空间，
+> warmup 后实测真实内存占用，再一次性补齐物理页。**
+> 合入后 `gpu_memory_utilization` 的默认值将从 0.92 变为 1.0。
+
+[vllm.v1.worker.extensible_kv_cache](https://docs.vllm.ai/en/v0.34.0/api/vllm/v1/worker/extensible_kv_cache/) 的文档写明了约束：
+
+> *"Blocks keep fixed offsets, so views over the reservation and captured CUDA graphs stay
+> valid as more are committed."*
+
+vLLM 论坛上有人抱怨的正是我们遇到的同一个问题：
+
+> *"vLLM v1 requires pre-allocating a GPU KV pool sized for max_model_len via
+> gpu_memory_utilization, and once reserved, that memory is never released."*
+
+### 生态现状
+
+| 引擎 | 机制 | 状态 |
+|---|---|---|
+| Strata | `--kv-grow` + `vmm.hpp`，HIP VMM，2 MiB 块 | 已用 |
+| vLLM | `extensible_kv_cache`，VMM 分块提交 | PR #50779，0.34 起 |
+| llama.cpp | 固定 `--ctx-size` 预分配 | 无 |
+
+### 对我们的意义
+
+Radiance 的三处都是固定分配：
+
+```yaml
+max-model-len: 409600      # 激活 arena 的上限
+kv-resident: 65536         # VRAM 里固定的 KV 块数
+kv-host-tokens: 411648     # 固定的 host mirror
+```
+
+**所以 400K 上下文必须一次性把这三块都留出来**，即使实际只用到 64K。
+这也是为什么 4096 chunk 会 OOM（缺口 1.07 GiB）、为什么把视觉塔放主机内存会失败
+（Windows 的 pin 预算只有 6.88 GiB，要和 KV mirror 抢）。
+
+**改成按需增长要做的事（引擎级，非配置）：**
+
+1. 用 HIP VMM（`hipMemAddressReserve` / `hipMemCreate` / `hipMemMap`）预留地址范围
+2. 把 KV 池的 `cudaMalloc`/`hipMalloc` 换成 VMM 范围
+3. 按需提交物理页，并按 chunk 边界对齐（Strata 用 2 MiB）
+
+**这不改变数值路径**，所以不破坏 golden 与 NIAH 的前提依然成立。
+
+### 一条来自对方文档的警告
+
+Strata 的 README 自己写着，单卡超过约 500K 有一个未复现的 `Bad page state` 问题，
+**建议单卡提示词保持在 ~500K 以下**。我们的 409K 正好在安全区内 ——
+说明当前配置不是妥协，而是落在一个已验证的区间里。
