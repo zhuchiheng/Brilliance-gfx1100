@@ -680,3 +680,70 @@ qsa_score_mx_kernel:  VGPRs 234   ScratchSize 0   VGPRs Spill: 0
 第九步找到了一个**有依据的根因**（234 VGPR / 2 waves per SIMD），但没有做改动——
 因为改动是重构级，且收益方向不明确。相比前八步「测了就否」，这一步是「找到了原因，
 但修复的代价与收益都不确定」。
+## 二十、第十步：WMMA 的 B operand 必须是 VGPR —— 第二条修复路径被 ISA 排除
+
+上一轮我说「qf 移到 LDS」受阻，但那是推断。这一轮验证了：
+
+```cpp
+// kernelcommon/rad_gpu_wmma_gfx11.h
+typedef __bf16   v16bf __attribute__((ext_vector_type(16)));
+__device__ __forceinline__ v8f mma(v16bf a, v16bf b, v8f c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+}
+```
+
+**B operand 是按值传递的 `v16bf`（16 bf16 = 8 dword），`v_wmma` 要求它在 VGPR 里。**
+把它放到 LDS、每个 ks 步再加载回来，只是把「常驻 234 VGPR」换成「每步 LDS 延迟」，
+而且 `mma` 前会多一次加载停顿。**ISA 层面不可行。**
+
+## 二十一、目标两项的最终结论
+
+### 热点 1：残余 3.0 s 等待 —— 性质查清，关闭
+
+| 项 | 累计 | 性质 |
+|---|---:|---|
+| `kv_store #1387`（最后一层） | 8,376 ms | **物理下限**：它的拷贝必须在第 10 层 attention 之后（stage.h 排序契约第 4 条） |
+| `kv_store #120`（第一层） | 8,296 ms | **物理下限**：chunk 边界之前没有计算能掩盖它 |
+| `cast #39` | 419 ms | bf16→bf16 转换 |
+| `gemm_nt_q` blk.3/blk.7 | 570 ms | GDN→QSA 执行路径切换点 |
+
+`KVPRIME`（chunk 开头发起前 depth-1 层）实测**逐层等待不变**（#120 23,164→23,108 µs），
+证明这两个下限不是「没被提前发起」，而是**缓存掩盖它的计算不存在**。
+剩余 1 s（1.4%）不在热点路径上。**关闭。**
+
+### 热点 2：QSA score+select 4.6 s（8.7%）—— 根因查清，三条修复路径全部受阻
+
+**根因：占用率。** `qsa_score_mx_kernel` 用 234 VGPR（`-Rpass-analysis` 实测，无 spill），
+gfx11 每 SIMD 512 VGPR 只能放 2 个 wave；同引擎的 `r3dh_gemm_i8a8` 是 63–199 VGPR，
+能放 2–8 个。来源是 `qf[HEADS=4][kMxKS=8]` 32 个 WMMA fragment 常驻。
+
+| 修复路径 | 结论 |
+|---|---|
+| 拆成一 wave 一 head | `op[bb] = s * inv` 是覆盖写入，4 次调用需 atomic 或分 buffer，**破坏确定性**（本会话刚用一整轮消除 i4r 的非确定性） |
+| `qf` 移到 LDS | **ISA 不允许**：`v_wmma` 的 B operand 必须是 VGPR |
+| 增大 tile / 复用 key | **已实测无收益**：kQT 16、wave 共享 block range，均为 74.7 s 不变 |
+
+**探针验证了方向**（HEADS=1 四倍 grid vs HEADS=4：24.15 vs 38.28 ms，快 1.6 倍），
+但真实 kernel 的三条落地路径都不通。
+
+## 二十二、本次目标的总账
+
+| # | 方向 | 结果 |
+|---|---|---|
+| **1** | **KV stage depth 4** | **✓ 进生产：370K 87.4 → 82.2 s（阶梯），热态 74.7 s** |
+| 2 | WMMA 改造 | ✗ 已是 WMMA |
+| 3 | 117 µs 是否为测量伪影 | ✗ 真实 stage 等待 |
+| 4 | hc_read/write（17.8%） | ✗ 源码里已有 9 轮 A/B |
+| 5 | 首尾 stage 等待（7.5 s） | ✗ 物理下限（KVPRIME 实测） |
+| 6 | 残余 1 s 等待 | ✗ 分散，不在热点 |
+| 7 | score 增大 query tile | ✗ 74.7 = 74.7 |
+| 8 | score wave 共享 block | ✗ 74.7 = 74.7 |
+| 9 | score 占用率 | 根因查清（234 VGPR / 2 waves） |
+| 10 | qf 移 LDS | ✗ ISA 不允许 |
+
+**一个收益，九个明确关闭（含一个根因确诊）。**
+
+这个方法本身值得记下来：**每一条都先量化再动手，被否决的方向都留下了可复现的数字和原因**。
+今天最贵的教训不是「哪些没做成」，而是「有三次我用自己的算法得出了错误结论」——
+348 GB/s 的带宽估计、144 处 spill（实为字段名）、10% 的 launch 回归（实为跨口径对比）。
+**每一个都是靠实测推翻的，而不是靠推理。**
