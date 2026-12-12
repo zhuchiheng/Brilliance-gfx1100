@@ -1,0 +1,110 @@
+# 三个候选优化的最小系统实测（2026-12-12）
+
+> 目的：在动 E2E 之前，用独立 microbenchmark 判断每个方向值不值得做。
+> 源码：`D:\software\radiance-qwen4\probe\{union_bench,moe_bench,launch_bench}.cpp`
+> 编译：`hipcc --offload-arch=gfx1100 -O3`（ROCm 6.4.50101，clang 20）
+> 硬件：RX 7900 XTX / gfx1100 / 48 CU / USB4 外接
+
+## 被测形态（Qwen4-35B-A3B 的真实形状）
+
+| 量 | 值 | 出处 |
+|---|---|---|
+| 层结构 | 40 层 = 30 GDN + 10 QSA | [模型说明](https://github.com/flitai-io/gpuworks) |
+| 专家 | 256 选 8（含 1 共享） | 同上 |
+| QSA head_dim | 256，G=8 | 同上 + `rad_arch.h` |
+| QSA page | 4 token/block | `docs/QSA.md` |
+| chunk | 2048 token | `max-num-batched-tokens` |
+| chunk 的 selection union | **512 块**（= topk） | 本轮 `RADIANCE_KSA_UNION` 实测 |
+| 每专家 token 数 | 2048 × 8 / 256 ≈ 64 | 推导 |
+| 专家宽度 I | 128 | 模型配置 |
+
+## 一、tile-union attention：**2.83×**（值得做）
+
+当前实现是「每 token 一行、各自 gather 选中的块」（`op_attn_gq` 的 `q_len=1`）。
+SGLang [PR #56426](https://github.com/sgl-project/sglang/pull/56426) 把这种形态称为
+**single-query-per-CTA bandwidth wall**，改为同一 tile 的多个 query 共享一次 gather。
+
+| 实现 | ms/iter | checksum |
+|---|---:|---:|
+| A：每 query 一行独立 gather（当前） | 12.105 | -2365.7683 |
+| **B：8 row 共享 gather（warp-per-row）** | **4.278** | -2365.7682 |
+| **A/B** | **2.83×** | 一致（浮点误差内） |
+
+**比 SGLang 在 SM120 上的 2.3× 更高**，因为我们的 union 只有 512 块（他们 topk 2051），
+共享率更高。
+
+### 一个必须记住的失败版本
+
+第一版 B 把 8 个 row 放在 256 线程里**串行循环**，结果 **比 A 慢 18%**（14.6 vs 12.5 ms）：
+每次 reduce 都让 8 个 row 一起等同一个 block barrier，串行化把共享的收益吃光。
+**改成 warp-per-row（8 warp 并行 + `__shfl_down` 级 reduce）才有 2.83×。**
+
+### 折算 E2E
+
+attention 占 400K prefill 的 22.6%（`attn_paged_gate_had_quant` 15.3% + `qsa_score` 7.3%）：
+
+```
+节省 = 22.6% × (1 - 1/2.83) = 14.6%
+400K: 88.8 s → ~75.8 s
+```
+
+## 二、MoE GEMM tile 大小：**32-row 次优 12~21%**（值得改，但需更真实的内核验证）
+
+| M（每专家 token） | MT=4 | MT=8 | MT=16 | **MT=32（当前）** | 32 的劣势 |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 0.122 | 0.086 | **0.051** | 0.052 | +2% |
+| 32 | 0.050 | 0.050 | **0.048** | 0.054 | **+12.5%** |
+| 64 | 0.049 | **0.047** | 0.048 | 0.055 | **+17%** |
+| 128 | **0.054** | 0.058 | 0.059 | 0.058 | +7% |
+| 256 | **0.072** | 0.072 | 0.072 | 0.087 | **+21%** |
+| 512 | 0.114 | **0.113** | 0.122 | 0.123 | +8.8% |
+
+（单位 ms；K=H=2048，N=I=128，float）
+
+**MT=32 在每一个 M 下都不是最优。** 我们实际是 M≈64，MT=8 比 MT=32 快 17%。
+
+**保留意见**：这是「每线程 16 输出、无 LDS、无 WMMA」的简化 GEMM，**不能直接等同于
+`r3dh_moe_gemm_q.hip` 的 32-row 实现**（后者有 WMMA + LDS + run map + 跳过未覆盖 tile）。
+它证明的是**tile 大小是杠杆**，不是「改成 8 就一定快 17%」。进 E2E 前需要在该内核上做真实 A/B。
+
+折算 E2E 约 **−3.5%**（MoE 占 23.4%）。
+
+## 三、launch 持久化：**上限 0.48 s（0.5%），放弃**
+
+| 测量 | 结果 |
+|---|---:|
+| 2000 次 tiny launch | 4.779 ms |
+| 一次 launch + 内部循环 | 0.203 ms |
+| **提交开销** | **2.288 µs/launch** |
+| 外推到 208,925 次 launch | **0.48 s** |
+
+**这推翻了我们之前的判断**：那个 24.4 s 的 `waited` **不是 launch 提交开销**。
+launch 只要 2.3 µs，208,925 次合计 0.48 s。
+
+所以 AMD 在 MI350 上「12 个持久 launch 换 30% decode」那条路（monokernel），
+在我们这里的上限是 **0.5%**——**不做。**
+
+## 四、由此产生的悬案：24.4 s 是什么
+
+现在的排除清单：
+
+- 不是 launch 提交：**0.48 s**（本轮实测）
+- 不是搬运带宽：搬运减 75%（union staging）后 TTFT **无变化**，甚至 +8%（早期轮次）
+- 不是 capture 相关（全部代码默认关）
+
+而 profile 里 `sum(wait_us × calls) = 24.42 s` 与 `waited 24.4 s` **精确吻合**，
+平均每次调用 117 µs —— **是 launch 开销（2.3 µs）的 50 倍**。
+
+最大可能：**那是 kernel 执行时间被 profile 记进了 wait**（profile 在每次 op 后同步计时），
+即与 `total 65.2 s` 重复。要定论需要一次不带 `profile-ops` 的细粒度 wall-clock 测量。
+
+**这个悬案不影响上面三个结论**，但它意味着「prefill 的 88.8 s 里有 24.4 s 是浪费」这个
+前提可能本身是错的——如果那 24.4 s 是真在算，那 prefill 的算力利用率其实接近满。
+
+## 五、结论与优先级
+
+| 方向 | 实测收益 | E2E 预期 | 工作量 | 决定 |
+|---|---|---:|---|---|
+| **tile-union attention** | **2.83×** 算子 | **−14.6%** | 数周 | **做** |
+| **MoE tile 调优** | 12–21% 内核 | −3.5% | 天级 | **先做**（便宜） |
+| launch 持久化 | 0.48 s 总量 | −0.5% | 数周 | **放弃** |
