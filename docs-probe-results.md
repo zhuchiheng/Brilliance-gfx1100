@@ -108,3 +108,30 @@ launch 只要 2.3 µs，208,925 次合计 0.48 s。
 | **tile-union attention** | **2.83×** 算子 | **−14.6%** | 数周 | **做** |
 | **MoE tile 调优** | 12–21% 内核 | −3.5% | 天级 | **先做**（便宜） |
 | launch 持久化 | 0.48 s 总量 | −0.5% | 数周 | **放弃** |
+## 六、E2E 实测：MoE tile 改动（方向 2）——**无收益，已回滚**
+
+microbenchmark 之后做了真实 A/B，因为简化 GEMM 的 tile 语义与引擎不符：
+
+- 改动：`libr3d/r3dh_moe_gemm_q.hip` 的 `constexpr long long kPrefillRows = 32` → `16`
+- 编译：通过；起服：正常；**golden 393/393/393（正确）**
+- E2E（370K 单测，346,443 tok，n=3）：
+
+| kPrefillRows | TTFT 中位 | prefill tok/s |
+|---:|---:|---:|
+| **32（原值）** | **79.3 s** | 4,366 |
+| 16 | 79.7 s | 4,350 |
+| 差异 | **+0.5%（更慢）** | −0.4% |
+
+**结论：MoE tile 不是瓶颈，已恢复 32。**
+
+### 为什么 microbenchmark 的结论没有兑现
+
+微基准里 MT=8 比 MT=32 快 17%，但引擎的实现与微基准不是同一回事：
+
+1. **`kAlignRows = 64`** 已经是针对我们的 M≈64 做的优化（注释写明：2048 chunk 的 run 平均 40 行，
+   32 时多数 run 跨两个 block 且尾部填死行，64 时多数一个 block、wave 跳过死 tile）
+2. 真实内核有 **WMMA + 双缓冲 LDS + run map + 逐 wave 跳过未覆盖 tile**
+3. `kPrefillRows` 只控制「对齐 prefill grid」的行数，不是微基准里那个「block 覆盖多少行」
+
+**教训**：microbenchmark 只能证伪/证实「某个量是杠杆」，不能替代引擎内的真实 A/B。
+这一条已记入上面的方向 2 结论里。
