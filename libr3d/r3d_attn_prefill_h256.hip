@@ -1009,19 +1009,15 @@ static int r3dh_prefill_launch(const HaloArgs* a, hipStream_t s) {
     HaloArgs r = *a;
     if (!(r.splits > 1 && r.scratch)) r.splits = 1;
     dim3 grid((r.q_len + BQ - 1) / BQ, r.kv_heads, r.num_seqs * r.splits);
-    /* <<<>>> rather than hipLaunchKernelGGL: the two expand differently (this one passes the
-     * argument struct directly, the macro builds a void** array), and only this form can be
-     * recorded by hipStreamBeginCapture -- the graph probe found attn_paged to be the single op
-     * of 1291 that a capture refuses with -16. Same launch, same arguments. */
-    r3dh_attn_prefill_kernel<NWARPS, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN>
-        <<<grid, dim3(NWARPS * 32), 0, s>>>(r);
+    hipLaunchKernelGGL((r3dh_attn_prefill_kernel<NWARPS, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN>),
+                       grid, dim3(NWARPS * 32), 0, s, r);
     hipError_t e = hipGetLastError();
     if (e != hipSuccess) return -100 - (int)e;
     if (r.splits > 1) {
         const int rows = r3dh_q_total(r) * r.q_heads;
-        r3dh_attn_prefill_merge<HEAD_DIM><<<dim3((rows + 7) / 8), dim3(256), 0, s>>>(
-            (const float*)r.scratch, (uint16_t*)r.out, rows, r.splits,
-            r.cu_q, r.num_seqs, r.q_heads);
+        hipLaunchKernelGGL((r3dh_attn_prefill_merge<HEAD_DIM>), dim3((rows + 7) / 8), dim3(256),
+                           0, s, (const float*)r.scratch, (uint16_t*)r.out, rows, r.splits,
+                           r.cu_q, r.num_seqs, r.q_heads);
         e = hipGetLastError();
         if (e != hipSuccess) return -100 - (int)e;
     }
