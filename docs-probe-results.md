@@ -1225,7 +1225,7 @@ decode 每一步都要读路由到的专家，而这些专家现在要走 USB4�
 ### 为什么 Strata 可以，我们不行
 
 他们的 8192 chunk + `expert-cache auto` 建在 **PCIe 4.0 x16（约 25 GB/s）** 上。
-我们的外接卡在 **USB4（实测 3.85 GB/s），慢 6.5 倍**。
+我们的外接卡在 **USB4（pinned 3.85 GB/s，见第三十一节的复测），慢 6.5 倍**。
 
 **同一套策略，换到慢 6.5 倍的链路上，就是负收益。**
 
@@ -1243,3 +1243,64 @@ decode 每一步都要读路由到的专家，而这些专家现在要走 USB4�
 4. pagefile 从 24 → 36 GB 后，chunk 4096 能跑，但不必跑
 
 生产仍是 chunk 2048 / 专家全驻留 / spec 7 / 409K，22.05 GiB，golden 393/393/393。
+## 三十一、USB4 链路带宽：复测确认，并补上 pageable 的小传输塌陷（2026-12-12）
+
+### 先说这个数字从哪来
+
+本文件第三十节写「我们的外接卡在 USB4（实测 3.85 GB/s）」。**那个 3.85 不是我这一轮测的**，
+是从 `README-gfx1100.zh-CN.md:356` 引来的既有实测：
+
+```
+pinned H2D 3.85 GB/s / D2H 3.81 / pageable 3.77
+```
+
+**本轮用 `probe/link_bench.cpp` 重新测了一遍，确认它是对的**，同时补出一个之前没记录的现象。
+
+### 复测结果（512 MiB，8 次，pinned）
+
+```
+H2D 3.85 GB/s, D2H 3.85 GB/s
+```
+
+与 README 记录一致。
+
+### 新发现：pageable 在小传输时只有 pinned 的 1/4
+
+| 传输大小 | pinned H2D | pinned D2H | pageable H2D | pageable D2H |
+|---|---:|---:|---:|---:|
+| 16 MiB | 3.67 | 3.71 | **0.98** | **0.96** |
+| 64 MiB | 3.80 | 3.75 | **0.99** | **0.99** |
+| 256 MiB | 3.84 | 3.84 | 3.69 | 3.69 |
+| 512 MiB | 3.85 | 3.85 | 3.76 | 3.77 |
+
+**pageable 在 64 MiB 以下约 1 GB/s，到 256 MiB 才追平 pinned。**
+原因是小传输每次都要「锁页 + 拷 + 解锁」，固定开销摊不开。
+
+README 里只记了 pageable 3.77 —— 那是大传输的数字，**小传输的真实代价是 4 倍损失**。
+
+### 对我们意味着什么
+
+**我们的 KV stage 每 chunk 每层搬约 31 MB** —— 正好落在 pageable 的坏区间。
+软件上确认走的是 pinned：
+
+```
+I kv streaming: 2.18 GiB of pinned host mirror a rank
+core/kvstream/mirror.cpp:118
+  m.host = static_cast<uint8_t*>(host_alloc.alloc(m.host_bytes, RAD_MEM_HOST_MAPPED));
+```
+
+**`RAD_MEM_HOST_MAPPED` 走 `hipHostMalloc`，所以吃到的是 3.85 GB/s 而不是 1 GB/s。**
+如果哪一天 mirror 退回 pageable，这部分会直接掉到四分之一。
+
+### 已核实的链路账（128K 档）
+
+```
+链路上限        3.85 GB/s（本轮实测，pinned）
+stage 每层每次  31 MB
+128K 总搬运     21.77 GB
+理论传输时间    5.66 s
+占 prefill      26.1%（prefill 21.7 s）
+```
+
+**结论：链路占 26%，不是主要瓶颈。** 我们和 Strata 在 64K 档 1.22 倍的差距，
+来自 chunk 大小（2048 对 8192），而 chunk 受显存约束 —— 见第三十节。
