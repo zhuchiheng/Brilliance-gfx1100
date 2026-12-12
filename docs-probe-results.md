@@ -784,3 +784,77 @@ gfx11 每 SIMD 512 VGPR 只能放 2 个 wave；同引擎的 `r3dh_gemm_i8a8` 是
 | `BRILLIANCE_GRAPH_REPLAY` | **有意保留**，`getenv != nullptr` 默认关 |
 | `RADIANCE_QSA_STAGE_UNION` | **有意保留**，同上 |
 | 工作区 | 干净 |
+## 二十四、SOTA 调研后的三个假设验证（全部关闭）
+
+四份子代理调研（长上下文 / MoE+GDN / AMD 系统级 / KV cache）给出了三个可直接验证的假设。
+**三个都用现有数据或源码判定，全部关闭。**
+
+### 假设 1：GDN 30 层的投影 GEMM 能否批量合并 —— 不可行
+
+**先确认事实**（从 profile 按层聚合，取完整 chunk 循环那一批）：
+
+| op | 合计 | GDN 层(30) | QSA 层(10) |
+|---|---:|---:|---:|
+| `gemm_nt_q` | 12,268 ms | **9,667 ms (78.8%)** | 2,601 ms (21.2%) |
+| `moe_gemm_q` | 12,778 ms | **9,373 ms (73.4%)** | 3,405 ms (26.6%) |
+
+**GDN 30 层占 GEMM 时间的 73~79%**，与 sota-moe 的推测一致。
+
+但合并不可行，两个理由：
+
+1. **`ssm_inz` 已经是合并过的**：N=12288 = 2048×6，q/k/v/z/a/b 六个投影已合成一个 GEMM。
+   sota-moe 提到的 `GDN_MERGE_QKV` 我们早就做了。
+2. **30 层之间串行**：第 N 层的输入依赖第 N-1 层的输出，不可能把 30 层的投影一起算。
+   跨 chunk 同理（chunk 也串行）。
+
+**关闭。**
+
+### 假设 2：只写被 QSA 选中的 KV —— 不可行
+
+sota-kv 指出 HySparse 是这类做法的先例，其前提是「选择跨 token/跨层稳定」。
+我们已有数据可以判定：
+
+| | 观测 | 独立随机选取的理论 |
+|---|---:|---:|
+| 8 行 query 的平均重叠 | **2.46 行/块** | 0.16 行/块 |
+| 两行之间的 Jaccard | **约 0.31** | 0.0103 |
+
+**实际重叠是独立随机的 15 倍**（说明选择确实有相关性），但 **Jaccard 只有 0.31**，
+远达不到「跨 token 共享」所需的水平。
+
+更直接的反证：**实测 8 行共享 union（1666 块）比各自读 513 块慢 12~19%**
+（见第十八节）。如果选择真稳定到可以共享，共享应该是快的。
+
+**关闭。**
+
+### 假设 3：MoE 的 pad ratio 是否有 30% 白算 —— 作者已优化
+
+sota-moe 引用第三方数据称 pad ratio 约 1.567，约 57% 的 GEMM FLOPs 被浪费。
+检查 `r3dh_moe_gemm_q.hip` 的设计：
+
+```cpp
+/* The run-aligned form's rows a block: one block a run of up to 64 rows. A prefill chunk's
+ * runs average T / n_expert rows (40 at a 2048-token chunk), so at 32 most runs took two blocks,
+ * each expanding the run's whole weight tile and filling its last 16-row tiles with dead rows;
+ * at 64 most take one, and the waves skip the dead tiles. */
+constexpr long long kAlignRows = 64;
+```
+
+**作者不仅知道 pad 问题，还专门把 `kAlignRows` 从 32 提到 64，并让 wave 跳过死 tile。**
+这不是白算 —— 死 tile 不被执行。
+
+间接印证：本轮实测 `kPrefillRows` 32→16 **更慢 0.5%**（见第六节），说明现有配置已在该设计的甜点上。
+
+**关闭。**
+
+## 二十五、SOTA 调研的净收获
+
+四份报告共提到十余个方案，**在验证后没有一条转化为可做的优化**，但产出了两样东西：
+
+1. **一个确凿的新事实**：GDN 30 层占 GEMM 时间的 **73~79%**（此前只知道 `gemm_nt_q` 占 23.2%，
+   不知道它的四分之三在 GDN 层）。这解释了为什么 `gdn_chunk_scan` 只有 2.3% 却不是瓶颈——
+   GDN 的开销在**投影 GEMM**里，不在 scan 里。
+2. **三个假设的明确否证**，每个都有数据或源码依据。
+
+**仍然开放、但需要新工具的**：`qsa_score_mx_kernel` 的 234 VGPR / 2 waves per SIMD
+（第九节），修复路径被 ISA 和确定性双重封锁。这不是调研能解决的，需要重构或接受不确定性。
