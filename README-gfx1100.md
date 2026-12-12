@@ -114,9 +114,17 @@ desktop keeps running on the 780M: the variable only changes what HIP enumerates
 **`ngram-warm: false`.** The PLE n-gram table is 19.07 GiB. Reading it into the OS file
 cache at load exhausts a 27.8 GB machine and startup stops with `memory-low`.
 
-**`num-speculative-tokens: 3` with `draft-window: adaptive`.** Under `adaptive` the
-number is a ceiling, not a fixed depth: the engine picks 1..3 per sequence from its
-measured acceptance and the step's measured cost.
+**`num-speculative-tokens: 7` with `draft-window: fixed`, `draft-depth: adaptive` and
+`draft-suffix: on`.** These are two different knobs and it is worth keeping them apart:
+`draft-window` sizes the verify window the kernels declare, `draft-depth` decides how many
+drafts a step proposes. SuffixDecoding needs the former fixed (it turns `n_spec` into
+`max(n_spec, suffix_max)`, a buffer declaration); it does not touch the latter, so the depth
+stays adaptive. Read as one knob this combination looks forbidden — the engine refuses only
+`draft-window: adaptive`.
+
+`draft-suffix: on` is a host-built step: when the sequence's last 6 tokens recur earlier in
+its own prompt-plus-output, the earlier continuation is verified instead of the head's guess.
+The engine calls it lossless, and the gates here agree.
 
 That matters because the best depth depends on what is being written. The engine's own
 design note says so plainly (`core/sched/draft.h`): *"the best depth depends on the text
@@ -132,6 +140,22 @@ median of three:
 | mean | 165.2 | **174.0** | **+5.3%** |
 
 The code sample gains most, which is the case adaptive exists for.
+
+That table predates `draft-suffix`; it compares the two depths with suffix off. With
+`draft-suffix: on` beside `draft-depth: adaptive` (five runs, median, this machine's long-document
+corpus), decode against the earlier `draft-window: adaptive` production setting:
+
+| context | before | **after** | gain |
+|---|---:|---:|---:|
+| 64K | 239.1 | **330.8** | **+38%** |
+| 128K | 300.0 | **314.7** | +5% |
+| 250K | 241 | **295.2** | +22% |
+| 370K | 203 | **260.0** | **+28%** |
+| 370K TTFT | 81.9 s | **74.7 s** | −8.8% |
+
+Prefill is unchanged at every tier, `golden` is 393/393/393 and NIAH is 27/27. The suffix step pays
+where the text repeats itself, which prose and code both do; the verify window being fixed costs
+nothing because `draft-depth` still adapts.
 
 `/stats` shows it actually moving rather than just claiming to: `draft_ceiling` fell from
 3 to 2 across those runs, and `draft_positions` reports per-position acceptance of
@@ -273,8 +297,10 @@ models:
     max-model-len: 409600
     kv-host-tokens: 411648      # >= max-model-len + max-num-batched-tokens
     kv-resident: 65536
-    num-speculative-tokens: 3
-    draft-window: adaptive
+    num-speculative-tokens: 7
+    draft-window: fixed
+    draft-depth: adaptive
+    draft-suffix: on
     ngram-placement: disk=<path>/ngram
     ngram-warm: false
     embedding-placement: vram
