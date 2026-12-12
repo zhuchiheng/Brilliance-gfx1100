@@ -1144,3 +1144,102 @@ VMM 全套原语（预留 / 创建 / 映射 / 设权限 / kernel 读写 / 追加
 **实测 granularity 是 64 KiB，不是 CUDA 的 2 MiB。**
 
 设计文档 `docs-kv-grow.md` 与 `kv-grow` 分支已删除 —— 结论作废，留着会误导。
+## 三十、chunk 4096 的完整调查：能跑，但更慢（2026-12-12）
+
+目标是解决 `host-pool-mib` + chunk 4096 的崩溃。崩溃解决了，但结果是**负收益**。全过程如下。
+
+### 崩溃的真实根因：不是 UCRT，是 Windows 的 commit
+
+最初的症状是 `ucrtbase.dll` 的 `0xc0000409`（BEX64，C 运行库 abort），换了启动方式后又变成
+一条明确的 OOM。逐层剥开后，`rad_dev_alloc` 的失败原因写在它自己的错误里：
+
+```
+E arena: device allocation of 2.63 GiB failed: rad_dev_alloc(2.63 GiB): out of memory,
+  though the card had room for it. Now 1.10 GiB of commit is available (RAM + page file, 51.81 GB)
+```
+
+**`card_has_room` 检查的是 DXGI 预算，真正的拒绝来自 commit。** 而 commit 是这样耗尽的：
+
+```
+Commit Limit 51.81 GB  (物理 27.8 + pagefile 24，固定)
+  − 系统其他进程  ~23 GB
+  = 引擎可用      ~28 GB
+引擎加载时自己占  ~27 GB（权重映射 + elastic 池 + host pool）
+  = 剩 1~2 GB，装不下 arena 的 2.63 GiB
+```
+
+**注意：`pagefile` 是 `AutomaticManagedPagefile: False` 且固定 24 GB，不会自动增长。**
+所以这个上限是硬的。
+
+### 解决路径（全部实测）
+
+| 改动 | 效果 |
+|---|---|
+| `flex: {experts: {max-mib: 14540}}` | **无效** —— flex 只约束「增长」，`cap - xflex_claimed_` 减完是 0，初始驻留一点没少 |
+| `gpu-headroom-mib` 512 → 128 | 有帮助，但不够 |
+| `host-pool-mib: 1024`（专家 489 个外置） | **关键** —— 省下 2 GB commit |
+| **`checkpoint-interval: 4096`** | **决定性** —— chunk 上限由它决定，不是缓冲区大小 |
+| pagefile 24 → 36 GB | 让整套配置有 20 GB 余量，而不是 1 GB |
+
+第 4 条是引擎自己说破的：
+
+```
+I chunk geometry: checkpoint interval 2048, max_tok 4096
+    -> prefill chunks of at most 2048 (the checkpoint interval, not the buffer)
+```
+
+**`checkpoint-interval` 是 GDN 线性状态的快照间隔，同时也是 prefill chunk 的上限。**
+
+### 成功启动的样子
+
+```yaml
+gpu-headroom-mib: 128
+host-headroom-mib: 512
+host-pool-mib: 1024
+max-num-batched-tokens: 4096
+checkpoint-interval: 4096
+```
+
+```
+activation arena     2.41 GiB
+experts             14.86 GiB  (92%), pinned pool 739.95 MiB (489 外置)
+chunk geometry       checkpoint interval 4096, max_tok 4096 -> at most 4096
+VRAM                22.59 GiB
+golden              393/393/393  ✓
+```
+
+### 但是：性能全线退化
+
+| | chunk 2048 | **chunk 4096** | 变化 |
+|---|---:|---:|---:|
+| 64K prefill | 5,894 | 4,876 | **−17%** |
+| 128K prefill | 5,634 | 4,603 | **−18%** |
+| 64K decode | 352 | 166.7 | **−53%** |
+| 128K decode | 311 | 124.5 | **−60%** |
+
+**原因：为了给 2.41 GiB 的 arena 腾地方，489 个专家被外置到 pinned host pool。**
+decode 每一步都要读路由到的专家，而这些专家现在要走 USB4。
+
+**这正是第二十九节的账的另一面**：专家全驻留换来 decode 快，代价是 chunk 只能 2048。
+
+### 为什么 Strata 可以，我们不行
+
+他们的 8192 chunk + `expert-cache auto` 建在 **PCIe 4.0 x16（约 25 GB/s）** 上。
+我们的外接卡在 **USB4（实测 3.85 GB/s），慢 6.5 倍**。
+
+**同一套策略，换到慢 6.5 倍的链路上，就是负收益。**
+
+### 结论
+
+**chunk 4096 在这套硬件（24 GB 卡 / USB4 / 27.8 GB 内存）上是负收益，不是 bug。**
+崩溃的根因是 Windows 的固定 pagefile 把 commit 卡死了，已由 pagefile 36 GB 解决；
+但即使跑通，专家外置的代价也吃掉了 chunk 变大的收益。
+
+**保留的收获：**
+
+1. `checkpoint-interval` 是 prefill chunk 的真正上限 —— 这条以前不知道
+2. `flex.experts.max-mib` 不管初始驻留，只管增长
+3. Windows 上 `pagefile` 固定时，commit 是硬上限，`hipMalloc` 会被它拒绝
+4. pagefile 从 24 → 36 GB 后，chunk 4096 能跑，但不必跑
+
+生产仍是 chunk 2048 / 专家全驻留 / spec 7 / 409K，22.05 GiB，golden 393/393/393。
