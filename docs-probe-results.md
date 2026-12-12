@@ -164,3 +164,46 @@ float 版的 2.83× 不可直接采信：引擎用的是 **i4r** 缓存，行是
 - 400K: 88.8 s → **~75.3 s**
 - 关键剩余风险：真实 kernel 还有 **QSA 的 indexer 选择、rotary、gate、split-KV merge**，
   探针只建模了「块 gather + 解码 + dot/V 累加」这一段
+## 八、为什么我们的 prefill 会退化成「每行一个 query」——tile-union 要修的正是这个
+
+这一条解释了方向 ① 的收益为什么成立，也说明了它的实现落点。
+
+### 事实
+
+| 项 | 值 | 出处 |
+|---|---|---|
+| 存在 prefill 的 i4r 内核 | `cAttnPrefillH256G8Bs4I4r` | `libr3d/r3d_rows.cpp:1107` |
+| 它按 BQ 个 query 共享 K/V | `BQ = (NWARPS * 16) / GQA` | `r3d_attn_prefill_h256.hip:1008` |
+| **但运行时的 prefill 用的是 decode 内核** | `attn_paged_gate_had_quant -> attn_decode_ghq_h256_gqa8_bs4_i4r` | profile 实测 |
+
+### 原因
+
+`arch/common/rad_block_attn_gated_q.h` 里，稀疏步（`sparse` 为真）走的是融合 op
+`op_attn_gq`（`attn_paged_gate_had_quant`），而它的 `q_len` **硬编码为 1**：
+
+```
+RAD_PARAMS(RAD_INT("q_len", 1), ...)     // 每行一个 (token, head)
+```
+
+**为什么不能用 prefill 内核的 BQ 共享**：prefill 内核的共享前提是「同一个 workgroup 的
+BQ 个 query 读**同一段** K/V」。QSA 稀疏化之后，**每行选中的块集合不同**，共享前提消失，
+于是 arch 只能退到「每行一个 token」的形态。
+
+**这就是 SGLang 说的 `single-query-per-CTA bandwidth wall` 的成因**，在他们那里是
+「每 CTA 1 个 query token，各自 gather topk=2051」。
+
+### 因此 tile-union 的收益比探针估计的更高
+
+探针只测了「共享 gather + 解码」。真实情况还多一层：**它同时恢复了 prefill 内核本来就有、
+但在 QSA 稀疏下失效的 BQ 共享。**
+
+### 实现落点
+
+两条路，工作量差别很大：
+
+1. **给 `op_attn_gq` 加 tile-union**（改动面在 libr3d 的 decode-ghq 内核 + arch 的 launch 形状）
+   —— 探针验证的就是这条路的算法
+2. 让 prefill 回到 `attn_paged`（BQ 共享）+ 把 gate 拆成独立 op
+   —— 但 QSA 的「每行块不同」仍在，BQ 共享的前提还是缺，必须先把块并集做出来
+
+两条路最终都要「**块并集 + 多 query 分块共享**」，区别只是从哪个内核长出来。
