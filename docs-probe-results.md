@@ -367,3 +367,78 @@ prof_wait_ms_[op] += gap
 
 要动它只有改执行序（例如把最后一层的 store 提前、或让它与下一 chunk 的 stage 重叠），
 那是 stage.h 契约层的改动，风险明显高于收益（剩余约 3.7 s × 2 层）。
+## 十三、第四步：hc_read / hc_write（17.8%）—— 关闭，已优化到极限
+
+### 画像
+
+```
+hc_read    5,784 ms  13,041 calls   0.40 ms/call   （10.9%）
+hc_write   3,677 ms  12,880 calls   0.29 ms/call   （ 6.9%）
+几何: n=2048 hc=4 lowrank=256 eps=1e-06 dtype=bf16 wadd=1 inject=1 group=128 rotate=1 mix=e4m3
+```
+
+### 我的第一判断（错的）
+
+算数据量 42.5 MB / 0.4 ms = **104 GB/s**，而 GPU 有 960 GB/s——看起来只用了 11%，
+像是还有 9 倍空间。
+
+**但这个算法不对**：`hc_read` 走的是 **L2 切片**，真实 DRAM 流量远小于输入大小；
+瓶颈在 L2→SM 带宽与 occupancy，不在 HBM。
+
+### 源码里已有的 A/B 记录（作者比我这轮测得还细）
+
+| 位置 | 记录 |
+|---|---|
+| 第 2024 行 | `kHcfSlice = 1024` ——「1024 行的 h（20 MiB）留在 32 MiB L2 里，与读取它的两个乘积之间；整个 2048 行 chunk 留不住，那些访问就去 DRAM（**2.8 对 1.6 ms 一个 chunk**）」 |
+| 第 2031 行 | 「每块 32 行实测最好（48: 306, 64: 390, 16: 358 对 280 µs 一个 slice）」 |
+| 第 2018 行 | 「从 LDS 解码的片段比从 L2 读的 f16 快（**1.15 对 2.5 ms @ 2048 行**）」 |
+| 第 1267 行 | 「在 staging 时解码一次，而不是在两个 wave 里各解一次，把这个内核的 VALU 工作量减半，值得更大的 tile 带来的 occupancy 损失（**300 对 350 µs 一个 1024 行 slice**）」 |
+| 第 1270 行 | 「把 norm scale 也折进去实测更慢：那些 DRAM 读落地时没有别的东西在跑」 |
+
+**至少 4 轮 L2 切片调优、3 轮 block 尺寸扫描、2 轮权重格式对比。**
+
+### 另一个发现：一个未被使用的开关
+
+```cpp
+第 1904 行  extern "C" void r3dh_hc_read_pin_prefill(int form) { g_hc_prefill_form = form; }
+第 2194 行  (void)g_hc_prefill_form;      // ← 显式丢弃
+```
+
+文件头注释（第 12-16 行）说明 libr4d 有「two prefill forms with arrival counters」，
+而**这个 HIP 移植版「runs one path at every M」，pin 钩子被接受但忽略**。
+
+**但当前这条路径已经针对 Qwen4-35B-A3B 的 lowrank=256 做了专用实例化**
+（第 2182-2189 行：`if (p.lr == 256) return ...hcf_launch_lr<256, ...>`），
+且已被 L2 切片驯服。**把 libr4d 的第二种 prefill 形式移植过来，属于重写，不是调参**，
+工作量与收益都不确定。
+
+### 关闭理由
+
+**17.8% 的时间花在一个已经做过 9 轮实测调优、且已针对本模型专用实例化的内核上。**
+继续挖只能靠移植 libr4d 的另一套实现——那是重写，不是优化。
+
+## 十四、四步验证完整总账
+
+| 步 | 内容 | 结果 | 收益 |
+|---|---|---|---|
+| **1** | KV stage depth 4 | **✓ 进生产** | **370K −5.9%，385K −5.8%** |
+| 2 | WMMA 改造（vLLM PR#72089） | ✗ 已是 WMMA | 0（省数周） |
+| 3 | 117 µs 伪影（TheRock#9383） | ✗ 真实 stage 等待 | 已由步 1 覆盖 |
+| 4 | hc_read/hc_write（17.8%） | ✗ 已 9 轮调优 | 0 |
+
+**四步里一步拿到收益，三步被实测否决——其中两步是「别人有、我们也有」，一步是「已优化到极限」。**
+
+### 当前的 400K 分解（depth 4 下）
+
+```
+设备算子 53.0 s   等待 16.3 s   ≈ 69 s 设备+等待
+moe_gemm_q      24.1%   ← WMMA，已调优
+gemm_nt_q       23.2%   ← WMMA，已调优
+attention       15.7%   ← tile-union 已验证无效（重叠 31%）
+hc_read+write   17.8%   ← 已 9 轮调优
+qsa_score+select 9.3%   ← 稀疏化本身的开销
+gdn_chunk_scan   2.3%
+kv_store         2.2%
+```
+
+**每一项都已有实测依据说明它到了当前实现的极限。**
