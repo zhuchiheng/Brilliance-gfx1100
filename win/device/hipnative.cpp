@@ -1482,6 +1482,15 @@ extern "C" int rad_stream_capture_begin(RadStream s) {
     }
     HIP_TRY(hipStreamBeginCapture((hipStream_t)s, hipStreamCaptureModeRelaxed));
     g_capturing.fetch_add(1, std::memory_order_relaxed);
+    /* BRILLIANCE_GRAPH_SELFTEST: put one memset of our own in the capture. If even that cannot be
+     * ended, the capture path itself is unusable on this driver and no engine change would help; if
+     * it can, the obstacle is inside the engine's ops and worth chasing. */
+    static const bool selftest = std::getenv("BRILLIANCE_GRAPH_SELFTEST") != nullptr;
+    if (selftest) {
+        static void* p = nullptr;
+        if (!p && hipMalloc(&p, 4096) != hipSuccess) p = nullptr;
+        if (p) (void)hipMemsetAsync(p, 0, 4096, (hipStream_t)s);
+    }
     return RAD_OK;
 }
 

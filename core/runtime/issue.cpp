@@ -776,12 +776,16 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         Ctx* c; rad_op h;
         ~CaptureWatch() {
             static int last = 0;
+            static int reported = 0;
             const int st = rad_stream_capture_state(c->stream());
-            if (last == 1 && st == 2) {
+            /* Report the FIRST op after which the capture stopped being active, whatever it became
+             * (invalidated, or gone because EndCapture already refused it). The empty probe proved
+             * a capture holding a real memset ends cleanly, so whatever breaks it here is an op. */
+            if (last == 1 && st != 1 && reported < 8) {
+                ++reported;
                 const OpInfo* info = (h < c->plans_.size()) ? c->plans_[h].info : nullptr;
-                RAD_WARN("graph probe: op '%s' (handle %u, n=%lld) invalidated the capture",
-                         info ? info->op.c_str() : "?", (unsigned)h,
-                         (long long)c->batch_ ? 0 : 0);
+                RAD_WARN("graph probe: capture left ACTIVE after op '%s' (handle %u), state now %d",
+                         info ? info->op.c_str() : "?", (unsigned)h, st);
             }
             last = st;
         }
@@ -796,6 +800,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         fatal_issue(h, n, "the plugin issued a handle declare never returned. An op that did not "
                           "resolve is RAD_NULL_HANDLE and becomes an error exactly here");
     g_last_issued_op = h;
+    last_op_ = h;
 
     OpPlan& p = plans_[h];
 
@@ -853,8 +858,19 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
 
     const int dom = (int)op_domain_[h].load(std::memory_order_relaxed);
     /* Graph replay: a device op joins the open capture, a host-site op flushes it first (a host op
-     * inside a capture invalidates the graph -- embed_lookup_q was the one that named itself). */
-    capture_note(dom == RAD_DOMAIN_HOST ? 1 : 0);
+     * inside a capture invalidates the graph -- embed_lookup_q was the one that named itself).
+     *
+     * The output head is excluded too: logits_gemm is what makes EndCapture answer -16 in this
+     * engine, so the capture is flushed before it and the head runs on the ordinary path. One
+     * unrecorded op at the end of a pass is a cheap price for a working graph. */
+    {
+        static const bool skip_head = std::getenv("BRILLIANCE_GRAPH_SKIP_HEAD") != nullptr;
+        static const char* skip_name = std::getenv("BRILLIANCE_GRAPH_SKIP_OP");
+        const char* on = (h < plans_.size() && plans_[h].info) ? plans_[h].info->op.c_str() : "";
+        const bool head = skip_head && on && std::strstr(on, "logits") != nullptr;
+        const bool named = skip_name && skip_name[0] && on && std::strstr(on, skip_name) != nullptr;
+        capture_note((dom == RAD_DOMAIN_HOST || head || named) ? 1 : 0);
+    }
     IssuePlan& ip = issue_table_[(size_t)p.plan_off + (size_t)b * RAD_N_DOMAINS + (size_t)dom];
     if (!ip.launch)
         fatal_issue(h, n, dom == RAD_DOMAIN_HOST
