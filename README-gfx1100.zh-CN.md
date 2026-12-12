@@ -105,21 +105,19 @@ this process may pin 4.58 GiB: the 13.15 GiB shared-memory budget / 2 device(s) 
 **`ngram-warm: false`。** PLE n-gram 表是 19.07 GiB。加载时把它读进系统文件缓存会耗尽一台
 27.8 GB 的机器，启动会停在 `memory-low`。
 
-**`num-speculative-tokens: 7` 配 `draft-window: fixed`、`draft-depth: adaptive` 与
-`draft-suffix: on`。** 这是两个不同的旋钮，值得分清：`draft-window` 决定 kernel 声明的验证窗口
-尺寸，`draft-depth` 决定每一步投几个草稿。SuffixDecoding 要求前者固定（它把 `n_spec` 改成
-`max(n_spec, suffix_max)`，那是 buffer 声明），但它不碰后者，所以深度仍自适应。当成一个旋钮看，
-这个组合像是被禁止的 —— 引擎拒绝的只是 `draft-window: adaptive`。
+**`draft-depth: adaptive`，配 `num-speculative-tokens: 7`。** 这个数字是**上限**，不是固定深度：
+引擎按每条序列的实测接受率和当步的实测成本，自己选得比它少。这一点重要，因为最优深度取决于
+正在写的内容。引擎自己的设计说明写得很直接（`core/sched/draft.h`）：*"the best depth depends
+on the text (deep on code and JSON, shallow on prose)"* —— 深度该按文本变，代码和 JSON 要深，
+散文要浅。固定值只能照顾一半场景。
 
-`draft-suffix: on` 是主机侧构造的一步：序列最后 6 个 token 若在它自己的 prompt+输出里出现过，
+**`draft-suffix: on`，以及它要求的 `draft-window: fixed`。** 这里有**两个都叫 adaptive 的设置，
+而引擎只拒绝其中一个**：`draft-window` 决定 kernel 声明的验证窗口尺寸，suffix 要求它固定
+（suffix 把 `n_spec` 改成 `max(n_spec, suffix_max)`）；`draft-depth` 决定每一步投几个草稿，
+仍然自适应。当成一个旋钮看，这个组合像是被禁止的 —— 引擎拒绝的只是 `draft-window: adaptive`。
+
+`draft-suffix` 是主机侧构造的一步：序列最后 6 个 token 若在它自己的 prompt+输出里出现过，
 就验证当时的后续内容，而不是用 draft head 猜。引擎标注它无损，本机各道门也同意。
-
-原来的说明仍适用于 `draft-window: adaptive` 单用时的情形：在 `adaptive` 下这个数字是**上限**
-而不是固定深度：引擎按每条序列的实测接受率和当步的实测成本，自己选 1..3。
-
-这一点重要，因为最优深度取决于正在写的内容。引擎自己的设计说明写得很直接
-（`core/sched/draft.h`）：*"the best depth depends on the text (deep on code and JSON,
-shallow on prose)"* —— 深度该按文本变，代码和 JSON 要深，散文要浅。固定值只能照顾一半场景。
 
 用真实文件在本机实测，16K prompt、生成 256、热身一次后取三次中位数：
 
@@ -156,8 +154,8 @@ decode 相对原来的 `draft-window: adaptive`：
 关于工具调用，这里要说一句，因为流传很广：lcz.me/topic/3716 报告在 **2.6.0** 上深度 2 会让
 工具调用的载荷输出词表碎片乱码（6/10 崩），并建议用深度 1。**这一点在 2.8.0 上复现不出来** ——
 深度 3、两个工具、其中一个带 array 参数，`tool_calls` 10/10 正常，切到 adaptive 后 5/5 也正常。
-可能是 2.7/2.8 修掉了，也可能是失败场景不同。如果真遇到了，把 `draft-window` 改回 `fixed`
-并把深度降到 1 来确认。
+可能是 2.7/2.8 修掉了，也可能是失败场景不同。如果这里真遇到了，先把 `draft-suffix` 关掉、
+把深度降到 1 来隔离原因 —— 窗口现在本来就是 fixed，那个已经不是可动的旋钮了。
 
 **`kv-cache-dtype: i8`。** bf16 在 24 GB 卡上把上下文限制在 125K 左右，而 i4r/i6r 把
 `block_size` 钉死在 4，Qwen4 用的却是 `RAD_KV_BLOCK=16`。

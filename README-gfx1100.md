@@ -114,21 +114,21 @@ desktop keeps running on the 780M: the variable only changes what HIP enumerates
 **`ngram-warm: false`.** The PLE n-gram table is 19.07 GiB. Reading it into the OS file
 cache at load exhausts a 27.8 GB machine and startup stops with `memory-low`.
 
-**`num-speculative-tokens: 7` with `draft-window: fixed`, `draft-depth: adaptive` and
-`draft-suffix: on`.** These are two different knobs and it is worth keeping them apart:
-`draft-window` sizes the verify window the kernels declare, `draft-depth` decides how many
-drafts a step proposes. SuffixDecoding needs the former fixed (it turns `n_spec` into
-`max(n_spec, suffix_max)`, a buffer declaration); it does not touch the latter, so the depth
-stays adaptive. Read as one knob this combination looks forbidden — the engine refuses only
-`draft-window: adaptive`.
+**`draft-depth: adaptive` after `num-speculative-tokens: 7`.** The number is a ceiling, not a
+fixed depth: the engine picks fewer per sequence from its measured acceptance and the step's
+measured cost. That matters because the best depth depends on what is being written. The
+engine's own design note says so plainly (`core/sched/draft.h`): *"the best depth depends on
+the text (deep on code and JSON, shallow on prose)"*. A fixed value can only suit one half.
 
-`draft-suffix: on` is a host-built step: when the sequence's last 6 tokens recur earlier in
-its own prompt-plus-output, the earlier continuation is verified instead of the head's guess.
-The engine calls it lossless, and the gates here agree.
+**`draft-suffix: on`, and `draft-window: fixed` because of it.** Two settings named "adaptive"
+live here and only one of them is refused: `draft-window` sizes the verify window the kernels
+declare, which suffix must hold fixed (it turns `n_spec` into `max(n_spec, suffix_max)`), while
+`draft-depth` decides how many drafts a step proposes and stays adaptive. Read as one knob the
+combination looks forbidden; the engine rejects only `draft-window: adaptive`.
 
-That matters because the best depth depends on what is being written. The engine's own
-design note says so plainly (`core/sched/draft.h`): *"the best depth depends on the text
-(deep on code and JSON, shallow on prose)"*. A fixed value can only suit one half.
+`draft-suffix` is a host-built step: when the sequence's last 6 tokens recur earlier in its own
+prompt-plus-output, the earlier continuation is verified instead of the head's guess. The engine
+calls it lossless, and the gates here agree.
 
 Measured on this card with real files, 16K prompt, 256 generated, one warm-up then the
 median of three:
@@ -171,8 +171,9 @@ A note on tool calls, since it is widely repeated: lcz.me/topic/3716 reported th
 produced vocabulary-fragment garbage on tool-call payloads on 2.6.0 (6/10 broken) and
 recommended depth 1. **That does not reproduce here on 2.8.0** — depth 3 with two tools,
 one of them taking an array parameter, returned `tool_calls` 10/10, and 5/5 again under
-adaptive. It may have been fixed in 2.7/2.8, or the failing case may be different. If it
-does appear, set `draft-window: fixed` and drop the depth to 1 to confirm.
+adaptive. It may have been fixed in 2.7/2.8, or the failing case may be different. If it ever
+appears here, turn `draft-suffix` off and drop the depth to 1 to isolate the cause -- the
+window is already fixed, so that is no longer the lever.
 
 **`kv-cache-dtype: i8`.** bf16 caps the context near 125K on a 24 GB card, and i4r/i6r
 constrain `block_size=4` while Qwen4 uses `RAD_KV_BLOCK=16`.
