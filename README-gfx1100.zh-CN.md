@@ -105,7 +105,16 @@ this process may pin 4.58 GiB: the 13.15 GiB shared-memory budget / 2 device(s) 
 **`ngram-warm: false`。** PLE n-gram 表是 19.07 GiB。加载时把它读进系统文件缓存会耗尽一台
 27.8 GB 的机器，启动会停在 `memory-low`。
 
-**`num-speculative-tokens: 3` 配 `draft-window: adaptive`。** 在 `adaptive` 下这个数字是**上限**
+**`num-speculative-tokens: 7` 配 `draft-window: fixed`、`draft-depth: adaptive` 与
+`draft-suffix: on`。** 这是两个不同的旋钮，值得分清：`draft-window` 决定 kernel 声明的验证窗口
+尺寸，`draft-depth` 决定每一步投几个草稿。SuffixDecoding 要求前者固定（它把 `n_spec` 改成
+`max(n_spec, suffix_max)`，那是 buffer 声明），但它不碰后者，所以深度仍自适应。当成一个旋钮看，
+这个组合像是被禁止的 —— 引擎拒绝的只是 `draft-window: adaptive`。
+
+`draft-suffix: on` 是主机侧构造的一步：序列最后 6 个 token 若在它自己的 prompt+输出里出现过，
+就验证当时的后续内容，而不是用 draft head 猜。引擎标注它无损，本机各道门也同意。
+
+原来的说明仍适用于 `draft-window: adaptive` 单用时的情形：在 `adaptive` 下这个数字是**上限**
 而不是固定深度：引擎按每条序列的实测接受率和当步的实测成本，自己选 1..3。
 
 这一点重要，因为最优深度取决于正在写的内容。引擎自己的设计说明写得很直接
@@ -121,6 +130,21 @@ shallow on prose)"* —— 深度该按文本变，代码和 JSON 要深，散�
 | 平均 | 165.2 | **174.0** | **+5.3%** |
 
 代码样本提升最多，而这正是 adaptive 存在的意义。
+
+上表是 `draft-suffix` 之前测的，比较的是两种深度、suffix 关着。加上
+`draft-suffix: on` 与 `draft-depth: adaptive` 之后（五次取中位，本机长文档语料），
+decode 相对原来的 `draft-window: adaptive`：
+
+| 上下文 | 之前 | **之后** | 提升 |
+|---|---:|---:|---:|
+| 64K | 239.1 | **330.8** | **+38%** |
+| 128K | 300.0 | **314.7** | +5% |
+| 250K | 241 | **295.2** | +22% |
+| 370K | 203 | **260.0** | **+28%** |
+| 370K TTFT | 81.9 s | **74.7 s** | −8.8% |
+
+各档 prefill 不变，`golden` 393/393/393，NIAH 27/27。suffix 步在文本自我重复处收益——
+散文和代码都会重复；窗口固定不花代价，因为 `draft-depth` 仍在自适应。
 
 `/stats` 显示它确实在动，不只是嘴上说：那几轮里 `draft_ceiling` 从 3 降到了 2，
 `draft_positions` 给出的逐位置接受率在真实文本上是 95.2 / 72.1 / 69.9%，而在重复度高的合成
@@ -242,8 +266,10 @@ models:
     max-model-len: 409600
     kv-host-tokens: 411648      # >= max-model-len + max-num-batched-tokens
     kv-resident: 65536
-    num-speculative-tokens: 3
-    draft-window: adaptive
+    num-speculative-tokens: 7
+    draft-window: fixed
+    draft-depth: adaptive
+    draft-suffix: on
     ngram-placement: disk=<path>/ngram
     ngram-warm: false
     embedding-placement: vram
