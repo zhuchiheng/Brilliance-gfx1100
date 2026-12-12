@@ -1587,12 +1587,43 @@ int Ctx::play_pass(PassTape& t) {
  * A flushed segment is instantiated and launched on the same stream the kernels would have gone
  * to, so ordering against the host ops and the stage copies is unchanged -- the graph is a
  * submission, not a schedule. */
+/* Segments that actually went through a graph, process-wide (BRILLIANCE_GRAPH_MAXSEGS). */
+static std::atomic<int64_t> cap_graphed{0};
+
 void Ctx::capture_note(int host_domain) {
     if (!graph_replay_ || !stream_) return;
     if (host_domain) {
         capture_flush();
         return;
     }
+    /* BRILLIANCE_GRAPH_PREFILL_ONLY: graph the prefill passes and leave decode on the ordinary
+     * path. Measured reason: with attn_paged excluded, the whole prefill graphs correctly (12
+     * segments, golden 393), while a decode pass through a graph corrupts the next op's arguments
+     * -- decode's launches are shaped by the speculative width and its embed_lookup runs on the
+     * host, neither of which survives a segment. Prefill is where the 24 s of submission gap
+     * lives anyway; decode's steps are short. */
+    static const bool prefill_only = std::getenv("BRILLIANCE_GRAPH_PREFILL_ONLY") != nullptr;
+    if (prefill_only && batch_ && batch_->phase != RAD_PHASE_PREFILL) {
+        capture_flush();
+        return;
+    }
+    /* BRILLIANCE_GRAPH_FIRST_ONLY: graph exactly one device op and let every other op run the
+     * ordinary way. It is the split that decides whether a capture can carry this engine's ops at
+     * all: if even one op comes out wrong, the incompatibility is at the argument level; if it is
+     * right, the problem only appears when ops are batched into a segment. */
+    static const bool first_only = std::getenv("BRILLIANCE_GRAPH_FIRST_ONLY") != nullptr;
+    if (first_only && cap_done_) return;
+    /* BRILLIANCE_GRAPH_MAXSEGS=N: only the first N segments of a pass go through a graph; the rest
+     * run the ordinary way. One segment of 862 ops was verified correct, so the fault must be in
+     * how segments interact -- this finds the first N where it breaks. */
+    static const int64_t max_segs = []() -> int64_t {
+        const char* e = std::getenv("BRILLIANCE_GRAPH_MAXSEGS");
+        return (e && e[0]) ? (int64_t)std::atoll(e) : 0;
+    }();
+    /* Process-wide, not per pass: cap_segments_ resets every step (run_step), so a cap on it
+     * would graph the first segment of EVERY pass rather than the first N overall -- which is why
+     * MAXSEGS=1 failed where FIRST_ONLY (a non-resetting flag) succeeded. */
+    if (max_segs > 0 && cap_graphed.load(std::memory_order_relaxed) >= max_segs) return;
     if (!cap_active_) {
         if (rad_stream_capture_begin(stream_) == RAD_OK) {
             cap_active_ = true;
@@ -1686,6 +1717,8 @@ void Ctx::capture_flush() {
     ++cap_segments_;
     cap_ops_total_ += cap_ops_;
     cap_ops_ = 0;
+    cap_done_ = true;
+    cap_graphed.fetch_add(1, std::memory_order_relaxed);
 }
 
 /* Release every segment kept alive by capture_flush. Called after the pass, so each launch has
