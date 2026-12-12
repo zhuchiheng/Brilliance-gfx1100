@@ -1470,19 +1470,13 @@ static int decode_launch(const HaloArgs* a, hipStream_t s, const HaloGateQuant* 
     const int nw = (rows + 15) / 16;            // gqa-aligned height (split-D rounds it below)
     const int splits = WIN ? r3dh_decode_splits_win(a, TILE) : r3dh_decode_splits(a, TILE);
 
-/* <<<>>> rather than hipLaunchKernelGGL: the macro builds a void** argument array while the
- * chevron form passes the argument struct directly, and only the latter can be recorded by
- * hipStreamBeginCapture -- attn_paged was the single op of 1291 that a capture refused (-16).
- * Same grid, block, shared memory and arguments. */
 #define R3DH_D_LAUNCH(NW)                                                                           \
     if (a->chain)                                                                                   \
-        r3dh_r4dchain_attn_decode<NW, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN>                       \
-            <<<dim3(splits, a->kv_heads, a->num_seqs),                                              \
-               dim3(NW * r3dh_dec_ds(HEAD_DIM) * 32), 0, s>>>(*a, splits);                          \
+        hipLaunchKernelGGL((r3dh_r4dchain_attn_decode<NW, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN>),     \
+                           dim3(splits, a->kv_heads, a->num_seqs), dim3(NW * r3dh_dec_ds(HEAD_DIM) * 32), 0, s, *a, splits); \
     else                                                                                            \
-        r3dh_attn_decode_kernel<NW, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN>                         \
-            <<<dim3(splits, a->kv_heads, a->num_seqs),                                              \
-               dim3(NW * r3dh_dec_ds(HEAD_DIM) * 32), 0, s>>>(*a, splits)
+        hipLaunchKernelGGL((r3dh_attn_decode_kernel<NW, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN>),   \
+                           dim3(splits, a->kv_heads, a->num_seqs), dim3(NW * r3dh_dec_ds(HEAD_DIM) * 32), 0, s, *a, splits)
     // Split-D (head 256) launches only the two- and four-tile kernels: one row tile takes two, three
     // take four, the extra tile's rows clamped to the last query and never stored. A one-tile
     // workgroup is two waves staging a whole K and V tile, eight uint4 a thread, too many for the V
