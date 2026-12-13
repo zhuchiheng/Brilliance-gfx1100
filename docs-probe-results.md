@@ -1954,3 +1954,81 @@ split-K 是 decode 最大单项（`gemm_nt_q` 占 22.2%，其中 `ssm_inz` 最�
 **五条全部关闭，没有一条值得实施。** 这一轮的净收获是两个之前不知道的硬约束：
 `draft-window adaptive` 与 `draft-depth adaptive` 互斥，以及 i8a8 的 bit-exact 契约把
 decode 的 GEMM 提速锁死在当前占用率上。
+## 四十一、`moe_gemm_q` 与 `hc_write_read`：8K decode 的两个大项，都关掉了（2026-12-13）
+
+8K decode 的画像（374 步，6185 ms）：
+
+    moe_gemm_q                 1431 ms  23.1%
+    gemm_nt_q                  1355 ms  21.9%
+    hc_write_read               640 ms  10.4%
+    gdn_conv_recurrent_update   355 ms   5.7%
+    gated_had_quant_i8g         265 ms   4.3%
+    attn_paged_gate_had_quant   241 ms   3.9%
+    hc_read                     238 ms   3.9%
+
+前两项合计 45%，都是「小 M + 固定权重读取」的形状；第三项是超连接的融合路径。三个都查完了。
+
+### `moe_gemm_q`：M 不进成本函数
+
+同一个 8K prompt，`draft-depth: fixed`，spec 深度 1 对 7（M=2 对 M=8，行数与激活量都是四倍）：
+
+    spec=1   N=1024 K=2048  280 us/call     N=2048 K=512  178 us/call
+    spec=7   N=1024 K=2048  261 us/call     N=2048 K=512  169 us/call
+
+四倍的工作量，时间反而少 5-7%。它读固定量的专家权重、付固定的每 block 开销，两者都与
+M 无关。16 MB 权重（8 专家 × W_gate + W_up，4-bit）在 261 us 里读完是 61 GB/s。
+
+32 列 tile —— `W4 == 0` 分支已经随货发出的那个改动，其注释写着「four to thirty-two tokens
+下 3-5%，因为 decode 那点 run 会让 grid 太短，喂不满 CU」—— 对 `W4` 1-4（我们用的
+`i8a8h` 走默认 `W4=1`）没有作用：
+
+    64 列（现状）      399.3 / 402.6 / 402.7   中位 402.55
+    32 列（NT32=1）    401.0 / 404.9 / 400.4   中位 401.01
+
+0.4%，噪声内，全程 bit-exact。留在 `R3D_MOE_NT32` 开关后（默认 0）。
+
+这个文件已经做过的事，每项都有作者自己的实测注释：K 旋转（锁步 69 GB/s 对错开 209）、
+整行合并读（多 7-8% DRAM）、三种 LDS pitch 互相权衡、六种启动形式按形状选、一轮往返的
+专家扫描。decode grid 里超出活 run 的 block 写零就退出，成本极低。
+
+### `hc_write_read`：两个 launch，主体是计算不是开销
+
+8K decode 里它占 hc 系列的 64%（640 ms / 7254 次 = 88 us，384 KB/call = 4.5 GB/s）。
+400K 时反过来（`hc_write` 2640 次对 `hc_write_read` 234 次），因为 `wread_takes` 要求
+`T <= 16`，8K decode 的 T=8 落在里面，400K 的 T=2048 不在。
+
+它只有**两个** launch，不是三个 —— write 不是独立 kernel，`HcfWriteScope` 是个
+thread-local 标志，写回内嵌在 `hcf_normdec_kernel` 里：
+
+    hcf_normdec_kernel   <<<dim3(rows=8), 1024>>>
+    hcf_down_dec1_kernel <<<dim3(S=4, lr/16=16), 256>>>   = 64 blocks
+
+`normdec` 只有 8 个 block（96 CU 里 88 个空着），但它只是 65536 个元素的归约；
+`down_dec1` 是 4.2 M MAC 的 WMMA，才是主体。拆开 `normdec` 的 8 个 block 最多省
+10-15 us（整体 1.5%），而跨 block 归约 `red[HC][8]` / `ired[HC][HC][8]` 的代价会吃掉一部分。
+
+作者也已经调过这个 kernel：`W_down` 保持编码态（LDS 解码比 L2 里读 f16 平面快，
+1.15 对 2.5 ms at 2048 行），`h` 按 `kHcfSlice = 1024` 行切片以留在 32 MiB LLC 里
+（2.8 对 1.6 ms 一 chunk）。
+
+**跳过 down 的测量失败了**：tok/s 从 368 掉到 149，输出全错，模型在生成垃圾 token，
+投机全落空，时间不可比。这印证了第三十九节的结论 —— 这个 op 的 write 和 read 咬得太紧，
+拆开就测不了。
+
+### 一个被纠正的数字
+
+先前写「`N=248320` 到 753 GB/s，是 HBM 的 78%」。那是按 int8 算的；这个形状是
+`mtp.draft_head.weight`，dtype `w2a8`，**2-bit**。121 MB / 675 us = **188 GB/s**。
+
+所以没有「78%」这回事。8K decode 里所有 `gemm_nt_q` 形状都在 60-190 GB/s，
+HBM 的 6-20%，没有一个接近峰值。
+
+### 总账
+
+| 项 | 占比 | 结论 |
+|---|---|---|
+| `moe_gemm_q` | 23.1% | M 不进成本；32 列实测 0.4%；作者五项优化均有实测 |
+| `gemm_nt_q` | 21.9% | 前一节：SWAP/NT/WWAVES 三个调度开关全部无收益 |
+| `hc_write_read` | 10.4% | 两个 launch；主体是 4.2 M MAC；拆 normdec 上限 1.5% |
+
+**三个大项合计 55.4%，没有一项留出可提取的空间。**
