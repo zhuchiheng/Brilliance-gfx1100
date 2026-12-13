@@ -2032,3 +2032,67 @@ HBM 的 6-20%，没有一个接近峰值。
 | `hc_write_read` | 10.4% | 两个 launch；主体是 4.2 M MAC；拆 normdec 上限 1.5% |
 
 **三个大项合计 55.4%，没有一项留出可提取的空间。**
+## 四十二、HBM 能到 887 GB/s，GEMM 只有 170：差距定位不到（2026-12-13）
+
+问题起于一个被纠正的数字。先前写「`N=248320` 到 753 GB/s，HBM 的 78%」，那是按 int8 算的；
+该形状是 `mtp.draft_head.weight`，dtype `w2a8`，2-bit，121 MB / 675 us = **188 GB/s**。所以
+8K decode 里所有 `gemm_nt_q` 形状都在 60-190 GB/s，HBM 的 6-20%，一个都不接近峰值。
+
+那到底是「利用率低」还是「这些形状用不上」？两个新写的探针回答了前半，后半没有。
+
+### 探针一：`probe/hbm_peak.hip`
+
+纯流式读，无 LDS、无 barrier、无依赖，一个线程 16 字节一跨，缓冲区 1 MiB 到 1 GiB：
+
+    1024 MiB, 96 blocks x 256 = 768 waves   887 GB/s
+    1024 MiB, 192 blocks                    889
+    1024 MiB, 24576 blocks                  911
+    256 MiB, 96 blocks                      859
+
+**96 个 block（768 waves）就够喂满，887 GB/s 是 960 规格的 92%。**
+
+顺带两处修正：`hipDeviceProp.memoryClockRate` 报 1250 MHz、`busWidth` 384，直接相乘只得
+120 GB/s —— GDDR6 要乘等效倍数才是 960。`l2CacheSize` 报 6 MiB，不是 Infinity Cache 的 96 MB。
+
+### 探针二：`probe/read_patterns.hip`
+
+同一个 24 MB 缓冲区（N=12288 K=2048，正是 `ssm_inz` 的形状），同样 96 blocks / 768 waves，
+只换 lane 到行的映射。三次运行：
+
+    pattern         run1  run2  run3   中位
+    coalesced        481   788   489    489     8 条满行
+    one-lane-row     435   465   431    435    16 条各 25%   <- GEMM 的模式
+    row-pair         563   575   566    566     8 条各 50%
+    row-four         797   746   734    746     8 条各 50%
+    row-eight        755   696   755    755     4 条满行
+    row-sixteen      827   955   810    827     2 条满行
+
+**合并读确实有效：one-lane-row 435 对 row-sixteen 827，+90%。**
+
+### 但真实 GEMM 是 170，不是 435
+
+同样的 768 waves、同样的 24 MB、同样的 one-lane-row 模式：探针 435，引擎 170，**差 2.6 倍**。
+而合并读在探针里值 +90%，在引擎里试了两次都是 0%。
+
+所以访问模式不是引擎那 2.6 倍的来源。这一轮又试了七种改法，全部无效：
+
+    LDS staging（合并读）        0%      （上一轮）
+    权重寄存器预取              -5.2%    （上一轮）
+    NT 交织（8 条独立链）        0%      （上一轮）
+    WWAVES 1/2/4/8              0%      （上一轮）
+    A/B 交换                    -1.1%    （上一轮）
+    scale 预加载（去掉 vmcnt）   -2.6%    （这一轮）
+    32 列 tile                  0.4%     （moe，上一轮）
+
+scale 预加载那次值得记一句：它把 group 循环里 `s_waitcnt vmcnt(0)` 从 MAC 路径上拿掉
+（那个等待会连该 group 的八次权重读一起等），结果反而慢 2.6% —— 16-32 个 VGPR 的压力
+比省下的等待更贵。
+
+### 结论
+
+**HBM 不是上限，170 GB/s 也不是访问模式的下限。** 探针证明同样的形状、同样的 wave 数、同样
+的读模式能到 435-827 GB/s。引擎那 2.6 倍的差距定位不到：七个针对性实验，没有一个动得了它。
+
+诚实地说，这一轮的价值是**排除了七个方向并把两个探针留在了仓库里**，不是找到了优化。
+下一步如果还要碰这个 kernel，需要的是 profiler 的硬件计数器（wave 占用、LDS bank conflict、
+vmcnt 停顿的实测分布），而这台机器没有 rocprof。
