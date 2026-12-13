@@ -1691,3 +1691,66 @@ L172 `const bool cached = n <= cap;` —— 上下文一长 `n` 远超 8192，ca
 `qsa_score` 的成本指数 0.52 而不是 1.0，本身值得追：如果能让它线性，或者找到偏离线性的
 原因（L2 命中率、occupancy、chunk 内 query 位置分布），还有空间。但那需要 profiler
 （本机没有 rocprof），或者一个能分离「算」与「写」的实验，不是这一轮的事。
+## 三十八、0.52 指数追到底：不是浪费，是「固定 + 变动」的算术（2026-12-13）
+
+三十七节留了一个问题：`qsa_score` 的成本随上下文涨得比线性慢（指数 0.52），如果能让它线性，
+或者找到偏离的原因，还有空间。本机没有 rocprof（ROCm 6.4 只装了 hipInfo，rocprof/rocprofv3/
+omniperf 都没有），于是直接读 kernel 找。
+
+### 找到的机制
+
+`libhalo/halo_qsa_score_bf16.hip` 的矩阵形式（我们 n=128、heads=4，正好走这条）：
+
+    L258: const int wb0 = ((int)blockIdx.x * kMxWaves + wave) * tpw * 16;
+    L259: if (m0 >= M || wb0 >= nb) return;          // nb 是声明宽度
+    L291: const int nbs  = nc[seq] < nb ? nc[seq] : nb;   // nbs 才是实际块数
+    L292: const int bend = wb0 + tpw * 16 < nbs ? wb0 + tpw * 16 : nbs;
+
+grid 在 host 上按 **声明宽度** `nb` 算（L390-393，`tiles = (nb + 15) / 16`），而真实块数 `nbs`
+是 device 数据（`nc[seq]`）。于是一个 wave 有没有活干，要等它被调度起来读到 `nc` 才知道。
+
+我们的形状下 `M=2048, nb=102400`：`qt=128`、`tiles=6400`、`tpw=200`、`gx=9`，
+**grid = 1152 个 workgroup × 128 线程 = 147,456 个线程**。
+
+按 `nbs` 反算每个上下文的实际利用率：
+
+    ctx=1.8K    nbs=   461   实际 tiles=  29 / 6400   利用率  0.5%
+    ctx=39.7K   nbs= 9,933   实际 tiles= 621 / 6400   利用率  9.7%
+    ctx=409K    nbs=102,400  实际 tiles=6400 / 6400   利用率 100.0%
+
+**这看起来像是个大浪费：短上下文 99.5% 的 workgroup 第一行就 return。**
+
+### 于是改一版试
+
+把 `kMxWavesTarget`（决定 `tpw`，也就是每个 wave 干多少 tiles）做成环境变量 `RAD_QSA_WAVES`，
+缩小它就把 grid 缩下来。400K 上下文、同一份 prompt、三次实测：
+
+    默认 4096:   TTFT 94.97 s
+         512:   TTFT 96.07 s   (+1.2%)
+         256:   TTFT 97.31 s   (+2.5%)
+
+**缩小 grid 反而更慢。**
+
+### 为什么
+
+400K 时 `nbs = 102400`，grid 本来就 100% 跑满，缩小它只是让每个 wave 串更多 tiles，
+并行度掉下来。
+
+**而空转只发生在短上下文，短上下文本来就不是瓶颈**：ctx=1.8K 那一档，`qsa_score` 一共
+4.4 ms，占整次 95 s 的 0.005%。**优化一个占万分之零点五的档位，没有任何意义。**
+
+所以 0.52 这个指数不是「浪费」，是「固定的 grid 启动与调度成本 + 变动的真实计算」两者相加的
+算术结果。上下文短时前者主导（成本近似平），上下文长时后者主导（趋向线性），中间就是 0.52。
+
+### 结论
+
+**这一条到此为止，不值得改。** 想再快只能动算法（比如三十七节否掉的 LSA 零物化，前提也不成立），
+不是动 grid。
+
+### 方法记录
+
+本机没有 rocprof，这次的替代手段是：读 kernel 源码 → 复现 host 侧的 grid 计算 → 用
+`nc`/`nbs` 反算利用率 → 加一个环境变量开关做 A/B。**这条路能回答「改这个值会不会更快」，
+但不能回答「时间花在算还是花在访存」** —— 后者需要 profiler 的计数器，本机确实没有。
+
+探针与开关均已还原，`libr3d.dll` 重建并确认不含 `RAD_QSA_WAVES` / `BRILLIANCE-QSA` 字符串。
