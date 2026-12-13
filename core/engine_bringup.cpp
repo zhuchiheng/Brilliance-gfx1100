@@ -4463,6 +4463,45 @@ int Engine::start() {
                rows.empty() ? std::string() : "attention:\n" + rows);
     }
     {
+        /* BRILLIANCE (KERNEL_WHICH): the block above prints only family "attn", so a gemm or moe
+         * row is invisible in the startup log -- which is why five attempts at gemm_nt_q read the
+         * source registry and guessed. This prints the row every band of a named op actually took,
+         * with its library and priority, so the question is answered by the engine instead of by
+         * inference. RADIANCE_KERNEL_WHICH=gemm_nt_q (comma separated for more than one). */
+        if (const char* want = std::getenv("RADIANCE_KERNEL_WHICH")) {
+            std::string all;
+                        std::vector<std::string> ops;
+            {
+                std::string cur;
+                for (const char* p = want; *p; ++p) {
+                    if (*p == ',' || *p == ':') { if (!cur.empty()) ops.push_back(cur); cur.clear(); }
+                    else cur.push_back(*p);
+                }
+                if (!cur.empty()) ops.push_back(cur);
+            }
+            for (std::string op : ops) {
+                if (op.empty()) continue;
+                for (const OpInfo& o : ranks_[0]->program.ops) {
+                    if (o.op != op) continue;
+                    for (const Band& b : o.bands) {
+                        const KernelRow* row = b.dom[RAD_DOMAIN_DEVICE].row;
+                        all += fmt("%s%s %s (op #%d) dev -> %s", all.empty() ? "" : "\n",
+                                   op.c_str(), b.span.c_str(), (int)o.index,
+                                   row && row->info
+                                       ? fmt("%s (%s, prio %d)", row->info->name,
+                                             row->plugin.c_str(), row->info->priority).c_str()
+                                       : "none");
+                        const KernelRow* hrow = b.dom[RAD_DOMAIN_HOST].row;
+                        if (hrow && hrow->info)
+                            all += fmt("  | host -> %s (prio %d)", hrow->info->name,
+                                       hrow->info->priority);
+                    }
+                }
+            }
+            if (!all.empty()) decide("kernel which", "RADIANCE_KERNEL_WHICH", all);
+        }
+    }
+    {
         /* The vocab projection's row per M band (device domain), and the rows registered for it
          * that no band selected, so an opt-in row that is registered but inactive (the WMMA row's
          * priority sits below the scalar row's by default) is visible rather than implied. */
