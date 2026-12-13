@@ -7,6 +7,41 @@ Radiance 2.8.0（Brilliance gfx1100 fork）+ Qwen4-35B-A3B，单卡 RX 7900 XTX 
 **400K 上下文下 chat decode 超过 200 tps，不设上限。**
 这张卡、这套硬件不能有任何浪费。
 
+## 铁律零：先查电源计划（2.47 倍）
+
+**这是第一个要检查的东西，比任何 kernel 优化都重要。**
+
+```powershell
+powercfg /getactivescheme          # 必须是「高性能」
+powercfg /setactive SCHEME_MIN
+```
+
+**400K chat decode 实测：平衡 100.82 中位（方差 1.7x）→ 高性能 260.68 中位（方差 1.05x）。**
+
+**原因：2129 个 op 在 `libavx`（CPU 实现）。`kv_resolve` 占 400K decode 16.6%，走
+`avx_kv_resolve`，其入口有与 miss 数无关的全量校验扫描（475 KiB i32 每层每步），单线程，
+跟着 CPU 频率走。平衡计划把 PROCTHROTTLEMIN 直流档压到 5%。**
+
+**引擎启动日志里就写着 `note cpu-governor: ... fix: powercfg /setactive SCHEME_MIN`。**
+
+## 400K 与 8K 是两套画像
+
+**不要用 8K 的 profile 推 400K 的瓶颈。必须用 profile 快照差分拿 decode 段。**
+
+```
+8K decode                    400K decode 最后 12 步
+moe_gemm_q        23.1%      moe_gemm_q                 20.5%
+gemm_nt_q         21.9%      gemm_nt_q                  17.8%
+hc_write_read     10.4%      kv_resolve                 16.6%  ← 8K 时 0.6%
+gdn_conv_recur     5.7%      qsa_score                   6.3%
+gated_had_quant    4.3%      hc_write_read               5.8%
+```
+
+## device printf 会死锁
+
+**GPU kernel 里的 `printf`，400K prefill 会卡死**（几千次 launch，每次都要 host 刷新）。要统计
+就写全局计数器再从 host 读。
+
 ## 铁律一：先测，再算
 
 任何性能判断必须先有 profile 或 probe 的数字。**不许用「应该」「大概」「按理说」推。**
@@ -74,7 +109,7 @@ cmd /c "call `"$vcvars`" >nul 2>&1 && D:\software\ninja-win\ninja.exe -j 4 -C D:
 libr3d/                   gfx11 kernel（r3d_gemm_i8a8.hip 是 GEMM 主战场）
 libr4d/                   gfx12 参考实现（移植来源）
 deploy/windows-launchers/probe/   探针：hbm_peak / read_patterns / gemm_stages / tile_stages
-docs-probe-results.md     44 节实测记录（改任何东西前先读相关章节）
+docs-probe-results.md     45 节实测记录（改任何东西前先读相关章节）
 D:\software\radiance-qwen4\        运行目录（配置、日志、缓存 prompt）
 ```
 
@@ -83,6 +118,10 @@ D:\software\radiance-qwen4\        运行目录（配置、日志、缓存 promp
 ```
 HBM 纯流式读        887 GB/s（96 blocks 就够喂满，规格 960）
 decode GEMM 访问模式 435 GB/s（one-lane-row），合并后 827 GB/s
+
+400K chat decode（399K prompt，200 token 生成，高性能电源）
+  249.60 - 260.68 tok/s，方差 1.05x
+
 8K decode 总时长     6185 ms / 374 步
   moe_gemm_q        23.1%   M 不进成本函数
   gemm_nt_q         21.9%   decode 是 barrier 等待 2.4x，prefill 是带宽 527 GB/s
