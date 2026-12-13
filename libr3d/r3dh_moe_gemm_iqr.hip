@@ -775,6 +775,18 @@ int64_t moe_iqr_scratch(const RadArgs* a) {
 }  // namespace
 
 extern "C" int r3dh_rad_moe_gemm_iqr(const RadArgs* a, RadStream s) {
+    /* BRILLIANCE (MOE_WHICH): moe_gemm_q carries seven kernels and the startup log lists none of
+     * them, so which one dtype=i8a8h takes has to be observed rather than inferred. One line on the
+     * first call says so. */
+    {
+        static int once = 0;
+        if (!once) {
+            once = 1;
+            fprintf(stderr, "[moe which] moe_gemm_iqr ENTERED (dtype=%s)\n",
+                    r3dh_gets(a, "dtype") ? r3dh_gets(a, "dtype") : "?");
+            fflush(stderr);
+        }
+    }
     return moe_iqr_launch(a, s, 2);
 }
 extern "C" int r3dh_rad_moe_gemm_iqr_mod4(const RadArgs* a, RadStream s) {

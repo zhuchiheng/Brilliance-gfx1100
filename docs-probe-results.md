@@ -2462,3 +2462,48 @@ token，0.13 时只出 1.9 个，同样的 forward 时间下速度差 2.4 倍。
 
 **这一节的价值是把上一节的错误结论撤回。`moe_gemm_q` 的可优化空间不在带宽，只在解码本身的
 指令数 —— 而那是 IQR 格式的代价，除非换格式（模型的权重已经是这个格式，改不了）。**
+## 五十、moe_gemm_q 走 dot_run，无同步，成本是 IQR 解码本身（2026-12-14）
+
+第四节九确认了 `dtype=i8a8h` 走 `r3dh_moe_gemm_iqr.hip`，但那是靠读注册表推断的。这一节把它
+测死了：在 `r3dh_rad_moe_gemm_iqr` 入口放一行无条件标记，8K 跑一次，日志里出现
+
+    [moe which] moe_gemm_iqr ENTERED (dtype=i8a8h)
+
+### decode 走哪个形式
+
+`launch_form` 有四种形式（L611-614），decode 时 `g.map` 为 null：
+
+    wide_k = nkb >= 8 && (T < kOneWaveMinRows || (N/16) % 4)
+    two    = !wide_k && nkb < 8 && N % 128 == 0 && T in [24, 256]
+
+N=1024 K=2048 时 `nkb = 16 >= 8`、`N/16 = 64`、`64 % 4 = 0`、`T = 8*8 = 64 >= 20`，于是
+`wide_k = false`，而 `two` 要求 `nkb < 8` 也不成立。所以走 L613：
+
+    R3DH_MOEIQR_GO(1u, 4u, false, 1u, 1u)   /* KW=1, RTB=4, NT=1, TPW=1 */
+
+**`KW = 1`，所以 `dot_run` 尾部那个 `if constexpr (KW > 1u) { ... __syncthreads(); ... }` 根本不
+编译进来。decode 路径没有任何 block 级同步。**
+
+### 成本是解码，逐条数得出来
+
+`dot_run` 每 128-K unit（L167-217）：
+
+    16 (q) x 4 (e) = 64 次 D::state() 位运算 + __umul24 + 掩码
+    64 x NR 次 __builtin_amdgcn_sudot4
+    16 x NR 次 fmaf（累加）
+    加 fetch、4 次 perm、row_scale
+
+NR 是 run 的行数（1 或 2）。加起来约 208 条（NR=1），与作者在文件头写的
+「about 300 vector instructions a unit and lane」对得上。
+
+**所以 224 us 就是「8 个专家 x 1024 列 x 16 个 unit 的解码」这件事本身的时间。** 作者已经把
+能压的都压了：`sudot4` 把「求和 + 乘」合成一条指令，`__umul24` 加掩码推进状态，每 unit 只解码
+一次，`KW=1` 时没有同步。
+
+### 这条线关闭
+
+`moe_gemm_q` 占 400K decode 的 20.5%，但它的成本是 IQR 格式的解码代价，不是浪费。要动它只有
+换码宽（unit 数变少），而模型的权重已经是这个格式，改不了。
+
+**这也是第四节十八那次错误对比的最终答案：探针 561 GB/s 是「把字节读进来」，引擎是「把字节
+解码成数再乘加」，两者之间隔着每 unit 约 208 条指令。**
