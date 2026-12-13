@@ -2563,3 +2563,53 @@ gemm 和 moe 的行从来没被打印过，所以只能去读源码注册表 —
 
 **剩下真正值得看的是走 `gemm_nt_q_i8a8_halo_m16` 的那批 op（prio 70），以及 M > 64 时的
 `*_tiled` 行 —— 它们解码的是普通 i8 块，没有 IQR 那层开销。**
+## 五十二、400K decode 的权威画像：profile 实测，修正了三个数（2026-12-14）
+
+第五十一节之前的所有 400K 数字都来自 `p400k.log` 的一次运行。这一节用 `--profile-ops`（必须写在
+YAML 里，命令行参数会被引擎拒绝：「radiance takes its settings from a YAML file」）重测，
+取最后两个快照的差分，总计 2487 ms：
+
+    moe_gemm_q                    488.7 ms  19.7%   2746 calls  178.0 us
+    gemm_nt_q                     448.5 ms  18.0%   6577 calls   68.2 us
+    kv_resolve                    335.7 ms  13.5%    381 calls  881.1 us
+    qsa_score                     198.5 ms   8.0%    413 calls  480.6 us
+    attn_paged_gate_had_quant     175.4 ms   7.1%    413 calls  424.8 us
+    hc_write_read                 139.8 ms   5.6%   2262 calls   61.8 us
+    hc_read                       128.2 ms   5.2%    609 calls  210.6 us
+    gdn_conv_recurrent_update_had 103.0 ms   4.1%    870 calls  118.4 us
+    qsa_select                     88.2 ms   3.5%    413 calls  213.5 us
+    hc_write                       68.3 ms   2.7%    484 calls  141.0 us
+    gated_had_quant_i8g            34.7 ms   1.4%   2653 calls   13.1 us
+    logits_gemm                    30.9 ms   1.2%     31 calls  996.5 us
+
+### 三个数被修正
+
+    qsa_score                  6.3% (390 us)  ->  8.0% (480.6 us)
+    attn_paged_gate_had_quant  4.5% (275 us)  ->  7.1% (424.8 us)
+    hc_read                    3.9% (188 us)  ->  5.2% (210.6 us)
+
+**`qsa_score` + `attn_paged_gate_had_quant` 合计 15.1%，比我先前以为的高一半。** 先前那次的
+390 us 是在一次混合了 prefill 的快照上算的。
+
+### profile 的代价
+
+开着 `--profile-ops` 跑 400K 只有 79-87 tok/s（关掉是 244-250）。所以它只能用来定位，不能用来
+比较改动 —— 测速一律关掉。
+
+### 8K 的画像（同一工具，另一份配置）
+
+    moe_gemm_q                    400 ms  27.5%  2672 calls  149.9 us
+    gemm_nt_q                     360 ms  24.7%  6218 calls   57.8 us
+    hc_write_read                 138 ms   9.5%  2340 calls   58.9 us
+    gdn_conv_recurrent_update_had  96 ms   6.6%   900 calls  107.1 us
+    kv_resolve                     66 ms   4.5%   395 calls  167.1 us
+    attn_paged_gate_had_quant      57 ms   3.9%   406 calls  141.4 us
+    hc_read                        48 ms   3.3%   459 calls  103.8 us
+
+`gdn_conv_recurrent_update_had` 在 8K 是 6.6%、107 us 一次，此前从未看过 —— 它每步 900 次调用，
+比 `hc_write_read` 的 2340 次少，但单次更贵。
+
+### 这一节没有做的
+
+没有任何优化。三次测量方法失败（hipEvent 得负数、跳过 kernel 让 tok/s 失真、命令行
+`--profile-ops` 被拒），最后回到 YAML 里的 `profile-ops: true` 才拿到上面这张表。
