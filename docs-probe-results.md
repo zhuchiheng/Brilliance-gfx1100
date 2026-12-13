@@ -2096,3 +2096,66 @@ scale 预加载那次值得记一句：它把 group 循环里 `s_waitcnt vmcnt(0
 诚实地说，这一轮的价值是**排除了七个方向并把两个探针留在了仓库里**，不是找到了优化。
 下一步如果还要碰这个 kernel，需要的是 profiler 的硬件计数器（wave 占用、LDS bank conflict、
 vmcnt 停顿的实测分布），而这台机器没有 rocprof。
+## 四十三、`__clock64` 插桩：barrier 值 2.4 倍，但去掉它在 decode 上拿不到（2026-12-13）
+
+rocprof 在这台机器上没有，`rocprofiler-sdk` 的 Windows 版只存在于未合入的 PR（`counters/`
+仍是 stub，硬件计数器拿不到）。所以改用 kernel 内插桩：`__clock64()` 在 gfx1100 上可用
+（`s_memtime` 不行，LLVM 直接报 "Cannot select"）。
+
+`probe/gemm_stages.hip` 逐字复刻了引擎的 group 循环——u32 激活 staging、barrier、八次权重
+读与它们的 WMMA、fold——并在四个边界读时钟。同一份代码编出七个变体。
+
+### 时钟分布（block 0 wave 0，一个 group）
+
+    stage_a (激活 staging)    780 clk   26.9%
+    barrier                   100 clk    3.5%
+    weights + WMMA           1671 clk   57.7%
+    fold                      346 clk   11.9%
+
+### 七个变体（多次运行，注意方差）
+
+    variant      run1   run2   run3     稳定?
+    full         88.8  171.4  165.8     2 倍波动
+    no_mma       72.7  139.8  146.7     2 倍波动
+    no_weight    37.9   52.8   46.5     1.4 倍
+    no_stage     70.2   71.8   71.3     ✓ 稳定
+    no_barrier   69.0   92.4   66.4     1.4 倍
+    per_wave     74.5   69.3   75.4     ✓ 稳定
+    no_fold      80.3   82.3   89.9     ✓ 稳定
+
+**波动的三个变体（full / no_mma / no_barrier）都有 `__syncthreads()`；稳定的三个都没有。**
+这就是 2 倍方差的来源：barrier 的等待取决于 wave 的调度时序，有时撞上最慢的那个，有时不。
+
+**`per_wave`（每个 wave stage 自己的一份，无 barrier）稳定在 69-77 us，约 330 GB/s，
+比 `full` 的 157-171 us 快 2.2 倍。**
+
+### 但它在引擎里只有 +0.9%
+
+把 per-wave staging 实现进 `r3d_gemm_i8a8.hip`（`R3D_PWSTAGE`，s_a 从 2.1 KB 扩到 16.5 KB，
+两个 barrier 都跳过），交替各五次：
+
+    off_a  420.24    on_a  413.29
+    off_b  421.71    on_b  422.52
+
+交叉重叠，没有差异。原因在形状：`r = lane & 15`，`wave` 不进 `r`，所以 **8 个 wave 读的是
+同一批 16 行激活**。让每个 wave 自己 stage，就是八份冗余读。探针快 2.2 倍是因为它去掉了
+barrier；它同时引入了这八倍冗余，两者在引擎里正好相抵。
+
+**要真正拿到那 2.4 倍，得让八个 wave 各写各不相同的部分、各读自己写的——而 decode 的
+M=8 只填得满一个 16 行 tile，八个 wave 分不过来。这在数学上不可行。**
+
+### 这一轮确认的事
+
+| 事实 | 数据 |
+|---|---|
+| 引擎 GEMM（ssm_inz 形状） | 148 us / 170 GB/s |
+| 探针复刻（结构与引擎对齐后） | 157-171 us / 147-160 GB/s |
+| 探针去 barrier | 68-92 us |
+| 探针 per-wave（八份冗余） | 69-77 us / 约 330 GB/s |
+| 纯流式读 | 887 GB/s |
+
+**探针与引擎终于对齐了（157-171 对 148），所以「探针 435 vs 引擎 170」那个 2.6 倍的疑问
+有了答案：探针早先的 435 是没有 barrier、没有 fold、没有八份冗余的数字，不是一个可比对象。**
+
+`__clock64` 插桩这条路是通的，探针留在仓库里（`probe/gemm_stages.hip`）。它测不了硬件
+计数器，但能测阶段占比和方差——而方差本身这一次就是答案的一半。
