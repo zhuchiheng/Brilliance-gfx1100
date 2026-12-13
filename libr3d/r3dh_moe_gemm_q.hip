@@ -128,6 +128,10 @@ namespace {
 
 constexpr uint32_t kWave  = 32;
 constexpr uint32_t kBlock = 128;   /* the fp8 scale block, along K and along N */
+
+#ifndef R3D_MOE_NT32
+#define R3D_MOE_NT32 0
+#endif
 constexpr uint32_t kFK    = 128;   /* K elements staged per pass: exactly one scale block */
 
 /* 2^16: what e4m3x4 leaves out of the two operands' product (2^-8 each; see the file header).
@@ -1495,10 +1499,24 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
             rc = go(&moe_gemm_q_kernel<W4, true, 2, 2, 1, kFK>,
                     dim3(tiles * 16u, ny * 2u), dim3(2 * kWave), nullptr);
         } else {
-            rc = chain ? go(&moe_gemm_q_kernel<W4, true, 4, 4, 1, kFK, 2, 1, r4dchain>,
-                            dim3(tiles * 16u, ny), dim3(4 * kWave), nullptr)
-                       : go(&moe_gemm_q_kernel<W4, true, 4, 4, 1, kFK>,
-                            dim3(tiles * 16u, ny), dim3(4 * kWave), nullptr);
+            /* BRILLIANCE (R3D_MOE_NT32): the 32-column tile, twice the blocks, as the W4 == 0 arm
+             * above already does -- its note there measures 3-5% at four to thirty-two tokens on
+             * the grounds that "a decode step's few runs otherwise leave the grid too short to
+             * keep every CU streaming". This is the same change for the W4 1-4 arm, behind a
+             * switch so it can be measured rather than assumed. The chain per element is
+             * identical, so the bytes are the same. */
+            constexpr bool nt32 = R3D_MOE_NT32 != 0;
+            if (nt32) {
+                rc = chain ? go(&moe_gemm_q_kernel<W4, true, 2, 2, 1, kFK, 2, 1, r4dchain>,
+                                dim3(tiles * 16u, ny * 2u), dim3(2 * kWave), nullptr)
+                           : go(&moe_gemm_q_kernel<W4, true, 2, 2, 1, kFK>,
+                                dim3(tiles * 16u, ny * 2u), dim3(2 * kWave), nullptr);
+            } else {
+                rc = chain ? go(&moe_gemm_q_kernel<W4, true, 4, 4, 1, kFK, 2, 1, r4dchain>,
+                                dim3(tiles * 16u, ny), dim3(4 * kWave), nullptr)
+                           : go(&moe_gemm_q_kernel<W4, true, 4, 4, 1, kFK>,
+                                dim3(tiles * 16u, ny), dim3(4 * kWave), nullptr);
+            }
         }
     } else {
         /* The prefill form is run-aligned when map scratch is present, uniform otherwise (e.g. a
