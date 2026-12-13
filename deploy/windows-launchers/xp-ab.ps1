@@ -93,7 +93,7 @@ foreach ($gateOn in $false, $true) {
 }
 
 # restore production (gate off, no trace)
-cmd /c "$Dir\start-radiance-qwen4.bat > $env:TEMP\xp-ab-start.txt 2>&1"
+cmd /c "$Dir\start-radiance-qwen4.bat detach > $env:TEMP\xp-ab-start.txt 2>&1"
 Log ("production back rc=" + $LASTEXITCODE)
 try { schtasks /change /tn RadianceKeepAlive /enable 2>&1 | Out-Null } catch {}
 Log '=== SUMMARY'

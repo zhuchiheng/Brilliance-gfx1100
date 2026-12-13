@@ -73,6 +73,6 @@ foreach ($ph in $phases) {
 }
 
 Remove-Item "$Cfg.b4096" -Force -ErrorAction SilentlyContinue
-cmd /c "$Dir\start-radiance-qwen4.bat > $env:TEMP\pf_start.txt 2>&1"
+cmd /c "$Dir\start-radiance-qwen4.bat detach > $env:TEMP\pf_start.txt 2>&1"
 Log ("production back: rc=" + $LASTEXITCODE)
 Log 'PREFILL-FIX DONE'

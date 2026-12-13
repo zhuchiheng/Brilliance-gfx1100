@@ -56,7 +56,7 @@ function Edit-Yaml {
 function Restart-Service {
     cmd /c "$Dir\stop-radiance-qwen4.bat > $env:TEMP\bq_stop.txt 2>&1" | Out-Null
     Start-Sleep -Seconds 8
-    cmd /c "$Dir\start-radiance-qwen4.bat > $env:TEMP\bq_start.txt 2>&1" | Out-Null
+    cmd /c "$Dir\start-radiance-qwen4.bat detach > $env:TEMP\bq_start.txt 2>&1" | Out-Null
     # poll readiness up to 150 s
     $dead = (Get-Date).AddSeconds(150); $up = $false
     while ((Get-Date) -lt $dead) { try { $null = Get-Json "$Base/v1/models" 5; $up = $true; break } catch { Start-Sleep -Seconds 4 } }

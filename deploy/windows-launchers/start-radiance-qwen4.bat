@@ -5,11 +5,13 @@ rem  IQ4R-V4 on the RX 7900 XTX, gfx1100, Windows 11
 rem
 rem  Serves an OpenAI-compatible API on http://127.0.0.1:8099/v1
 rem
-rem  Usage:  start-radiance-qwen4.bat [port] [effort]
+rem  Usage:  start-radiance-qwen4.bat [port] [effort] [detach]
 rem            port    8099 by default
 rem            effort  none|minimal|low|high|xhigh, low by default
 rem                    (not medium: the chat template has no such level)
-rem  Stop:   stop-radiance-qwen4.bat
+rem            detach  start with no console window and return at once
+rem                    (for scripts; the default keeps this window)
+rem  Stop:   Ctrl+C in this window, or stop-radiance-qwen4.bat
 rem  Status: status-radiance-qwen4.bat
 rem
 rem  Examples:
@@ -17,7 +19,9 @@ rem    start-radiance-qwen4.bat                8099, low
 rem    start-radiance-qwen4.bat 8099 none      no thinking at all
 rem    start-radiance-qwen4.bat 8099 xhigh     the container's own default
 rem
-rem  The server runs with NO console window (see the start section below).
+rem  The default keeps the engine in this window (Ctrl+C stops it). Pass `detach`
+rem  for the old no-console start; see the start section below for why scripts
+rem  must use it.
 rem
 rem  ---------------------------------------------------------------------------
 rem  This is the Windows-native build. Brilliance ships gfx1201 (RDNA4) only;
@@ -126,6 +130,20 @@ rem Port: argument wins, else 8099. The YAML carries 8099; overriding here
 rem rewrites it so the two never disagree.
 set "PORT=%~1"
 if not defined PORT set "PORT=8099"
+
+rem Foreground by default: the engine runs as this script's child, its log
+rem streams into this window, and Ctrl+C stops it. A window opened by
+rem double-click therefore stays put until the server does.
+rem
+rem `detach` as the third argument (or RADIANCE_DETACH=1) asks for the old
+rem detached start instead. The benchmark scripts pass it, because they
+rem redirect this script's output and a detached engine must not inherit
+rem those handles -- see the start section for the 612 s measurement.
+set "FG=1"
+if /i "%~3"=="detach" set "FG="
+if /i "%~3"=="fg" set "FG=1"
+if defined RADIANCE_DETACH set "FG="
+if defined RADIANCE_FG set "FG=1"
 
 rem ---------------------------------------------------------------------------
 rem  Thinking depth. Second argument, or RADIANCE_EFFORT in the environment.
@@ -309,6 +327,29 @@ rem  -RedirectStandardOutput/-RedirectStandardError: those make the call wait fo
 rem  the child to exit, which is the trap the earlier attempt fell into.
 rem ---------------------------------------------------------------------------
 del "%PIDFILE%" 2>nul
+
+rem  Foreground: the engine IS this process, so its log streams into this window
+rem  and Ctrl+C stops it. The benchmark scripts ask for `detach` instead, since
+rem  they redirect this output -- see the note above about inherited handles.
+if defined FG (
+  echo [fg] running in this window -- Ctrl+C stops the server.
+  echo.
+  rem The pid file still names the engine, so status/stop keep working.
+  rem %ENGINE% runs under this cmd, so its pid is the child cmd finds; write
+  rem nothing here and let stop-radiance-qwen4.bat fall back to its tasklist scan.
+  set "HIP_VISIBLE_DEVICES=0"
+  "%ENGINE%" --config "%CFG%"
+  set "RC=!ERRORLEVEL!"
+  echo.
+  echo [fg] the engine exited with code !RC!.
+  del "%PIDFILE%" 2>nul
+  rem Keep a double-clicked window open so the message above can be read.
+  echo.
+  pause
+  endlocal
+  exit /b !RC!
+)
+
 for /f "usebackq delims=" %%p in (`powershell -NoProfile -Command ^
   "$env:HIP_VISIBLE_DEVICES='0'; $p = Start-Process -FilePath '%ENGINE%' -ArgumentList '--config','\"%CFG%\"' -WindowStyle Hidden -PassThru; $p.Id"`) do set "NEWPID=%%p"
 
@@ -373,4 +414,7 @@ echo  State:      curl http://127.0.0.1:%PORT%/v1/models
 echo  Details:    curl http://127.0.0.1:%PORT%/diagnostics
 echo.
 endlocal
+rem No pause here: only the detached path reaches this point, and it is the one
+rem scripts use -- a keypress prompt would hang them. The foreground branch
+rem above keeps its own window open.
 exit /b 0

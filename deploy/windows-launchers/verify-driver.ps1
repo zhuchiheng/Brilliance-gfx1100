@@ -38,7 +38,7 @@ if (Test-Path 'D:\_gpumem_probe\probe.exe') {
 Write-Output ''
 Write-Output '=== 4. radiance 服务与 park 警告'
 if ($StartService) {
-  cmd /c "D:\software\radiance-qwen4\start-radiance-qwen4.bat > $env:TEMP\_vdrv_start.txt 2>&1"
+  cmd /c "D:\software\radiance-qwen4\start-radiance-qwen4.bat detach > $env:TEMP\_vdrv_start.txt 2>&1"
   Get-Content "$env:TEMP\_vdrv_start.txt" | Select-String 'loaded|VRAM|error'
 }
 try {

@@ -19,7 +19,9 @@ if ($PidFile -and (Test-Path -LiteralPath $PidFile)) {
     $t = (Get-Content -LiteralPath $PidFile -First 1).Trim()
     if ($t -match '^\d+$') { $serverPid = [int]$t }
 }
-$p = if ($serverPid) { Get-Process -Id $serverPid } else { Get-Process -Name radiance -First 1 }
+# Get-Process has no -First, and the foreground start writes no pid file, so the
+# fallback must be a pipe. Written this way it also works when several engines run.
+$p = if ($serverPid) { Get-Process -Id $serverPid } else { Get-Process -Name radiance | Select-Object -First 1 }
 
 # The API view: state, context, VRAM, capabilities.
 $api = $null

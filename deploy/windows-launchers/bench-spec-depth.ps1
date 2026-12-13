@@ -51,7 +51,7 @@ function Restart-Server {
     Get-Process -Name radiance -ErrorAction SilentlyContinue | Stop-Process -Force
     Start-Sleep -Seconds 8
     $out = "$env:TEMP\_depth_restart.txt"
-    cmd /c "`"$Starter`" > `"$out`" 2>&1"
+    cmd /c "`"$Starter`" detach > `"$out`" 2>&1"
     if ($LASTEXITCODE -ne 0) {
         Write-Host "  [warn] starter returned $LASTEXITCODE"
         Get-Content $out -Tail 10 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "    $_" }
