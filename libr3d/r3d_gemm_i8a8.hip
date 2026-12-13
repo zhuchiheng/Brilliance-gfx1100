@@ -57,8 +57,32 @@ constexpr int kWaves        = 8;
 #define R3D_INTERLEAVE_K 1
 #endif
 constexpr int kBlockThreads = kWaves * kWave;
+
+/* BRILLIANCE (R3D_WWAVES): libr4d's narrow tile launches one wave a block over N/16 blocks
+ * (768 of them at N=12288); this kernel packs eight waves into each of 96. Same wave count,
+ * eight times fewer blocks to schedule -- and at M=16 libr4d's own NT is 1, so reuse is not
+ * where its 552 GB/s comes from. This makes the block granularity the variable, with the
+ * arithmetic untouched (n0 = blockIdx.x*W*16 + wave*16 + r covers N either way). */
+#ifndef R3D_WWAVES
+#define R3D_WWAVES 8
+#endif
+constexpr int kWmmaWaves     = R3D_WWAVES;
+constexpr int kWmmaThreads   = kWmmaWaves * kWave;
+
+/* BRILLIANCE (R3D_NT): one wave serves R3D_NT 16-column tiles instead of one. Each tile keeps
+ * its own accumulator, so consecutive WMMAs write different registers and the issue overlaps
+ * -- the chain was one long dependent run at MT=1, which is what decode sees. The weight each
+ * tile reads is its own (N side), so the byte count is unchanged; what changes is how many
+ * independent MACs are in flight. n0 and the store walk the tiles the same way. */
+#ifndef R3D_NT
+#define R3D_NT 1
+#endif
+constexpr int kNT = R3D_NT;
 constexpr int kGroup        = 128;            /* the scale group: one k tile, eight wmma steps */
 constexpr int kPitch        = 33;             /* dwords a staged a row: 33 mod 32 = 1, bank-free */
+#ifndef R3D_SWAP_AB
+#define R3D_SWAP_AB 0
+#endif
 
 
 /* Signed i8 in, signed i32 out: the builtin's sign selectors take the operands' signedness as
@@ -75,7 +99,7 @@ __device__ __forceinline__ r3d_u32x4 ldw(const uint8_t* p)
  * group a k tile. The dot2 arm's contract: K a multiple of the group, the group term the
  * reference's, in ascending group order. */
 template <bool NT, int MT, int SB>
-__global__ __launch_bounds__(kBlockThreads) R3D_WAVES(8) void gemm_i8a8_wmma_kernel(
+__global__ __launch_bounds__(kWmmaThreads) R3D_WAVES(8) void gemm_i8a8_wmma_kernel(
     const int8_t* __restrict__ a, const float* __restrict__ sa, int sa_rb,
     const uint8_t* __restrict__ B, int b_rb, const uint16_t* __restrict__ sb,
     int sb_rb, uint16_t* __restrict__ Y,
@@ -88,21 +112,31 @@ __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(8) void gemm_i8a8_wmma_ker
     const uint32_t wave = tid / kWave;
     const uint32_t r = lane & 15;                   // the replicated row/column index
 
-    const uint32_t n0 = (uint32_t)blockIdx.x * kWaves * 16 + wave * 16 + r;
+    const uint32_t n0 = (uint32_t)blockIdx.x * kWmmaWaves * kNT * 16 + wave * kNT * 16 + r;
     const int n_real = (int)(n0 < (uint32_t)N ? n0 : (uint32_t)(N - 1));
     const int mbase = (int)blockIdx.y * MT * 16;    // this block's first row
 
-    const uint8_t* w = B + (size_t)n_real * b_rb;   // the row base: NO group offset
-    v8float acc[MT];
+    /* Each of the kNT tiles has its own weight row; `wj[j]` is that row's base. */
+    const uint8_t* wj[kNT];
     #pragma unroll
-    for (int i = 0; i < MT; ++i) acc[i] = v8float{ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+    for (int j = 0; j < kNT; ++j) {
+        const uint32_t nj = n0 + (uint32_t)(j * 16);
+        const int nrj = (int)(nj < (uint32_t)N ? nj : (uint32_t)(N - 1));
+        wj[j] = B + (size_t)nrj * b_rb;
+    }
+    const uint8_t* w = B + (size_t)n_real * b_rb;   // the row base: NO group offset
+    v8float acc[MT][kNT];
+    #pragma unroll
+    for (int i = 0; i < MT; ++i)
+        #pragma unroll
+        for (int j = 0; j < kNT; ++j) acc[i][j] = v8float{ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
 
     for (int g = 0; g < K / SB; ++g) {
         const int kt = g * SB;
 
         /* Stage MT*16 rows x 128 i8, row-major as the quantiser stored them. A row past M
          * re-reads the last real row, whose products the store drops. */
-        for (int i = (int)tid; i < MT * 16 * (SB / 4); i += kBlockThreads) {
+        for (int i = (int)tid; i < MT * 16 * (SB / 4); i += kWmmaThreads) {
             const int row = i / (SB / 4), d = i % (SB / 4);
             const int rr = mbase + row;
             const uint32_t src =
@@ -114,13 +148,29 @@ __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(8) void gemm_i8a8_wmma_ker
         #pragma unroll
         for (int i = 0; i < MT; ++i) {
             const uint32_t* ap = s_a + (size_t)(i * 16 + r) * (SB / 4 + 1);
-            v8int sub = v8int{ 0, 0, 0, 0, 0, 0, 0, 0 };
+            v8int sub[kNT];
+            #pragma unroll
+            for (int j = 0; j < kNT; ++j) sub[j] = v8int{ 0, 0, 0, 0, 0, 0, 0, 0 };
             for (int k = 0; k < SB; k += 16) {
                 const r3d_u32x4 aq = *(const r3d_u32x4*)(ap + k / 4);
-                // The group's k-base enters once (kt); the row base carries none.
-                const r3d_u32x4 bq = ldw<NT>(w + kt + k);
-                sub = wmma_i8(v4int{ (int)aq.x, (int)aq.y, (int)aq.z, (int)aq.w },
-                              v4int{ (int)bq.x, (int)bq.y, (int)bq.z, (int)bq.w }, sub);
+                #pragma unroll
+                for (int j = 0; j < kNT; ++j) {
+                const r3d_u32x4 bq = ldw<NT>(wj[j] + kt + k);
+                /* BRILLIANCE (R3D_SWAP_AB): the weight sits on the B side here, so every 16-column
+                 * tile reads its own copy -- libr4d keeps it on the A side, where one read serves
+                 * NT tiles (its narrow body: "a wave owns one 16-row weight tile, so its A operand
+                 * for 64 k is this lane's 32 bytes"). Swapping the operands puts the weight on A;
+                 * the product is then the transpose of what the store expects, which the store
+                 * undoes. The MACs still walk k ascending, so each accumulator sums in the same
+                 * order and the values are unchanged. */
+                if constexpr (R3D_SWAP_AB) {
+                    sub[j] = wmma_i8(v4int{ (int)bq.x, (int)bq.y, (int)bq.z, (int)bq.w },
+                                  v4int{ (int)aq.x, (int)aq.y, (int)aq.z, (int)aq.w }, sub[j]);
+                } else {
+                    sub[j] = wmma_i8(v4int{ (int)aq.x, (int)aq.y, (int)aq.z, (int)aq.w },
+                                  v4int{ (int)bq.x, (int)bq.y, (int)bq.z, (int)bq.w }, sub[j]);
+                }
+                }   /* j */
             }
             /* The group term, the reference's parentheses and the reference's roundings: the
              * product (sub * a_scale) * b_scale is rounded to f32 and then added, a v_mul and a
@@ -136,14 +186,18 @@ __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(8) void gemm_i8a8_wmma_ker
              * t/acc/sub register out of both across the block. The weight's scale is bf16: its
              * f32 is the word shifted up 16. The activation's scale is this group's, one per
              * (row, group). */
+            #pragma unroll
+            for (int j = 0; j < kNT; ++j) {
             float t[8];
             #pragma unroll
             for (int g2 = 0; g2 < 8; ++g2) {
                 const int m = mbase + i * 16 + g2 * 2 + (int)(lane >> 4);
-                t[g2] = (float)sub[g2] * sa[(size_t)(m < M ? m : M - 1) * sa_rb + g];
+                t[g2] = (float)sub[j][g2] * sa[(size_t)(m < M ? m : M - 1) * sa_rb + g];
             }
             {
-                const uint64_t ga = (uint64_t)(sb + (size_t)n_real * sb_rb + g);
+                const uint32_t nj = n0 + (uint32_t)(j * 16);
+                const int n_real_j = (int)(nj < (uint32_t)N ? nj : (uint32_t)(N - 1));
+                const uint64_t ga = (uint64_t)(sb + (size_t)n_real_j * sb_rb + g);
                 asm volatile(
                     "global_load_u16 v20, %[ga], off\n\t"
                     "s_waitcnt vmcnt(0)\n\t"
@@ -164,15 +218,16 @@ __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(8) void gemm_i8a8_wmma_ker
                     "v_add_f32_e32 %[a6], %[a6], v21\n\t"
                     "v_mul_f32_e32 v21, %[t7], v20\n\t"
                     "v_add_f32_e32 %[a7], %[a7], v21"
-                    : [a0] "+v"(acc[i][0]), [a1] "+v"(acc[i][1]), [a2] "+v"(acc[i][2]),
-                      [a3] "+v"(acc[i][3]), [a4] "+v"(acc[i][4]), [a5] "+v"(acc[i][5]),
-                      [a6] "+v"(acc[i][6]), [a7] "+v"(acc[i][7])
+                    : [a0] "+v"(acc[i][j][0]), [a1] "+v"(acc[i][j][1]), [a2] "+v"(acc[i][j][2]),
+                      [a3] "+v"(acc[i][j][3]), [a4] "+v"(acc[i][j][4]), [a5] "+v"(acc[i][j][5]),
+                      [a6] "+v"(acc[i][j][6]), [a7] "+v"(acc[i][j][7])
                     : [ga] "v"(ga),
                       [t0] "v"(t[0]), [t1] "v"(t[1]), [t2] "v"(t[2]), [t3] "v"(t[3]),
                       [t4] "v"(t[4]), [t5] "v"(t[5]), [t6] "v"(t[6]), [t7] "v"(t[7])
                     : "v20", "v21");
             }
-        }
+            }   /* j */
+            }
         group_barrier();                      // the next tile's stage must not race this one's reads
     }
 
@@ -181,9 +236,17 @@ __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(8) void gemm_i8a8_wmma_ker
     #pragma unroll
     for (int i = 0; i < MT; ++i)
     #pragma unroll
+        for (int j = 0; j < kNT; ++j)
+    #pragma unroll
         for (int g2 = 0; g2 < 8; ++g2) {
-            const int m = mbase + i * 16 + g2 * 2 + (int)(lane >> 4);
-            if (m < M) Y[(size_t)m * y_ld + n0] = f32_to_bf16(acc[i][g2]);
+            /* With the operands swapped the accumulator holds y^T, so its row index is the
+             * column's and vice versa: g2 now walks the M side and the lane half the N side. */
+            const int m = R3D_SWAP_AB
+                ? (mbase + i * 16 + (int)(lane >> 4) * 8 + g2)
+                : (mbase + i * 16 + g2 * 2 + (int)(lane >> 4));
+            const int nn = R3D_SWAP_AB ? (int)(n0 - (uint32_t)r + (uint32_t)(g2 & 0)) : (int)n0 + j * 16;
+            const int nnc = R3D_SWAP_AB ? nn : ((nn < N) ? nn : (N - 1));
+            if (m < M) Y[(size_t)m * y_ld + nnc] = f32_to_bf16(acc[i][j][g2]);
         }
 }
 
@@ -475,10 +538,11 @@ extern "C" int r3d_rad_gemm_nt_q_i8a8(const RadArgs* a, RadStream s)
         return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
     }
     const int mt = M <= 16 ? 1 : 2;
-    const dim3 grid((unsigned)((N + kWaves * 16 - 1) / (kWaves * 16)),
+    const dim3 wblock(kWmmaThreads);
+    const dim3 grid((unsigned)((N + kWmmaWaves * kNT * 16 - 1) / (kWmmaWaves * kNT * 16)),
                     (unsigned)((M + mt * 16 - 1) / (mt * 16)));
 #define R3D_I8A8(NTV, MTV, SBV)                                                                   \
-    R3D_KLAUNCH((gemm_i8a8_wmma_kernel<NTV, MTV, SBV>), grid, block, (hipStream_t)s,              \
+    R3D_KLAUNCH((gemm_i8a8_wmma_kernel<NTV, MTV, SBV>), grid, wblock, (hipStream_t)s,              \
                 (const int8_t*)r3d_p(A), (const float*)r3d_p(AS), (int)asp,                       \
                 (const uint8_t*)r3d_p(B), (int)bp, (const uint16_t*)r3d_p(BS), (int)bsp,          \
                 (uint16_t*)r3d_wp(Y), (int)M, (int)N, (int)K, (int)ap, (int)yp)
