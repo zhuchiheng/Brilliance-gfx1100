@@ -2159,3 +2159,49 @@ M=8 只填得满一个 16 行 tile，八个 wave 分不过来。这在数学上�
 
 `__clock64` 插桩这条路是通的，探针留在仓库里（`probe/gemm_stages.hip`）。它测不了硬件
 计数器，但能测阶段占比和方差——而方差本身这一次就是答案的一半。
+## 四十四、prefill 的 tile_kernel：barrier 只值 1.15 倍，形状不同（2026-12-13）
+
+decode 的 `wmma_kernel` 里 barrier 值 2.4 倍，但那个形状填不满八个 wave 的分工（八个 wave 读同
+一批 16 行）。prefill 的 `tile_kernel` 是另一个形状：一个 block 128 行 × 128 列，四个 wave，
+每个 wave 八个累加器。同样的 16 KiB 权重喂八倍的 WMMA 工作，barrier 应该被摊薄——`probe/
+tile_stages.hip` 测了是不是。
+
+### 实测（M=1024 N=12288 K=2048，grid (96,8) = 768 blocks × 128 线程，跑两次）
+
+    variant        run1       run2
+    full         10827.0    10689.3
+    no_barrier    9235.9     9309.4    1.15x
+    one_barrier   9959.9     9920.2    1.08x
+    no_stage      6071.2     5932.7    1.80x
+
+**barrier 只值 1.15 倍（约 13%），而 staging 值 1.80 倍。**
+
+这和 decode 正好相反：那边 staging 数据少（2 KB/group），barrier 主导；这边 staging 数据多
+（32 KB/group：16 KB 激活 + 16 KB 权重），staging 主导。`no_stage` 那 1.80 倍不是可优化空间
+——它删掉的是必要的流量，WMMA 读的是垃圾。
+
+### prefill 已经在带宽上
+
+`pf_noscale.log` 里 `gemm_nt_q N=12288 K=2048` 占 14.1%（2844 ms / 20171 ms，1950 次，
+1458 us 一次）。`tile_kernel` 的流量是「权重 + 激活」，两者都是 24 MB × (M/128)：
+
+    M=512    192 MB    132 GB/s
+    M=1024   384 MB    263 GB/s
+    M=2048   768 MB    527 GB/s
+    M=4096  1536 MB   1053 GB/s   (over the 960 spec, so M < 4096)
+
+**所以 prefill 这个形状跑在 527 GB/s 附近，HBM 的 55%。** 把 barrier 完全去掉最多值 13%，
+而 `gemm_nt_q` 占 prefill 的 14.1%，合起来整体 1.8%——不值得动 `tile_kernel` 的同步结构，
+那个改动有破坏 bit-exact 的风险。
+
+### 三种形状的完整对照
+
+| | 每 block 每 group | barrier | staging | 瓶颈 |
+|---|---|---|---|---|
+| decode `wmma_kernel` | 128 列 × 16 行 | **2.4x** | 很小 | barrier 等待 |
+| prefill `tile_kernel` | 128 列 × 128 行 | 1.15x | 1.80x | 带宽（527 GB/s） |
+| 探针 `read_patterns` | 纯读，无 WMMA | — | — | 887 GB/s |
+
+**decode 的形状（M ≤ 8）在数学上填不满八个 wave 的分工；prefill 的形状填得满，但那里
+barrier 本来就被摊薄了。两头都没有可提取的空间——这不是没找到方法，是这两个形状各自的
+结构性结果。**
