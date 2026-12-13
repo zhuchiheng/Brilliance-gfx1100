@@ -2330,3 +2330,84 @@ VRAM 区域，L2 命中率下降。
 `kv_resolve` 的 16.6% 里，84% 是 CLOCK 的串行延迟加 USB4 的物理传输，两者都不是指令级优化
 能动的。要降它只有一条路：减少 miss 数。而 miss 数由 ring 与历史的比值决定（16384/102400 =
 16%），加大 ring 反而更慢。这条路到头了。
+## 四十七、400K 测速的正确协议：固定 nonce（2026-12-14）
+
+先前所有 400K 的数字都带着 1.7-2.7 倍的方差，一度以为是系统不稳（电源、swap、GPU 降频都查过：
+内存 9.98 GB 空闲、swap 466 MiB、电源已是高性能、CPU 3801/3801 MHz）。不是。
+
+真正的原因在引擎自己的日志里：
+
+    request end: 929 resolves, 2788863 lookups, 419314 misses (+5692 this interval)
+    request end: 1256 resolves, 3734889 lookups, 557473 misses (+4264 this interval)
+    request end: 2404 resolves, 6241227 lookups, 830397 misses (+3810 this interval)
+
+miss 率稳定在 15%（与 ring/history = 16384/102400 = 16% 吻合），但每次请求的 miss **增量**
+在 3810 到 6818 之间摆动 1.79 倍。而 `kv_resolve` 的成本正比于 miss 数 —— sweep 和 copy 都按
+miss 计。
+
+再往下：换个 nonce 就换一段生成内容，QSA 的 topk 选中的 block 随之不同，miss 数不同，速度就
+不同。而 `draft-depth: adaptive` 又跟着接受率调整投机深度 —— 接受率 0.5 时每 forward 出 4.5 个
+token，0.13 时只出 1.9 个，同样的 forward 时间下速度差 2.4 倍。`118.09` 这个数出现两次且完全
+相同（92.4 s 和 52.1 s 两次请求），是自适应切到了一个低接受率的档，不是抖动。
+
+### 协议
+
+**固定 nonce，连跑五次。** 实测：
+
+    nonce FIXEDNONCE01   253.90 / 241.70 / 243.97 / 244.19 / 245.15
+    中位 244.19，方差 1.05x，五次的生成文本完全一致（Select-Object -Unique 得 1 个）
+
+对照：换 nonce 的五次是 251.44 / 253.30 / 92.66 / 236.33 / 246.93，方差 2.7x。
+
+**所以以后 400K 的测速一律固定 nonce、五次取中位。** 换 nonce 的那套只用来检查"有没有某类
+内容特别慢"，不能用来比较改动。
+
+### 顺带记下：这个波动的来源不是测量误差
+
+它是模型行为 —— 生成内容决定 QSA 选择、选择决定 miss 数、miss 数决定 `kv_resolve` 的时间。
+任何以 `kv_resolve` 占比为目标的优化，其收益都会随生成内容变化，所以收益要按中位算，不能按
+单次最好成绩算。
+## 四十八、moe_gemm_q 有 15 倍的形状内空间（2026-12-14）
+
+400K decode 里 `moe_gemm_q` 占 20.5%（两个形状：N=1024 K=2048 单次 224 us、N=2048 K=512 单次
+157 us）。第一个形状每次读 8 个专家 × 1024 × 2048 × 0.5 B = 8 MiB，也就是 **36 GB/s** ——
+这张卡纯流式读的 4%。
+
+### 探针说形状不是原因
+
+`probe/moe_probe.hip` 复现了引擎的形状：一个 run 一个 block、64 列一个 tile、4 个 wave、
+8 MiB 的 4-bit 权重。
+
+    pattern              us     GB/s     grid
+    stream (flat)        14      586     1536x256
+    moe-shape (8x16)     14      609     128 blk
+    moe-shape + WMMA     15      561     128 blk      <- 加上同样的 WMMA
+    moe-more-blocks     296       28     1024 blk
+    moe-4096-blocks     580       14     4096 blk
+
+**同样的 8 MiB、同样的 128 blocks、同样的 64 列一个 block、同样的 WMMA：探针 561 GB/s，引擎
+36 GB/s，差 15.6 倍。加 WMMA 只让探针慢 7%。**
+
+（`moe-more-blocks` 那两行是探针自己的错：`expert = blockIdx.x % n_expert` 让多出来的 block
+重复读同一批权重，所以更慢。留着是因为它说明 block 数不是越多越好。）
+
+### 理论成本远低于实测
+
+    weight read    8 MiB / 887 GB/s           9 us
+    4-bit -> f16   16.8 M elements x 2 VALU   1 us   (33.2 T ops/s 的卡)
+    WMMA           32.8 K x 32 cycles         1 us   (384 个并发)
+    ------------------------------------------------
+    合计                                      11 us
+
+**实测 224 us，是这 11 us 的 20 倍。所以瓶颈在引擎 kernel 内部，不在算法、不在形状、不在带宽。**
+
+### 下一步要测什么
+
+引擎 kernel（`r3dh_moe_gemm_q.hip`，107 KiB）有完整的双缓冲预取（`apre`/`bpre`、`kPD`
+流水线）、LDS staging（`moeq_stage` 把 4-bit 解码成 f16 写 LDS）、以及每 pass 一次的
+`lds_barrier`。作者已经把「读与计算重叠」写进去了（L721-722 的注释说明 barrier 是 LDS-only、
+不让 global load 被等）。所以下一个要问的不是「有没有重叠」，而是「16 个 pass x 2 个 barrier
+在这个形状上值多少」—— 就像 decode GEMM 那次（第四节十三）测出 2.4 倍一样。
+
+**测量时必须避开上一节记的陷阱：这个 kernel 的 `lds_barrier` 已经是 LDS-only，任何插桩都
+不能再加 block 级同步，否则测出来的是插桩自己。**
