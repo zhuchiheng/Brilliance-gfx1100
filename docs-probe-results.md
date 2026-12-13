@@ -1754,3 +1754,106 @@ grid 在 host 上按 **声明宽度** `nb` 算（L390-393，`tiles = (nb + 15) /
 但不能回答「时间花在算还是花在访存」** —— 后者需要 profiler 的计数器，本机确实没有。
 
 探针与开关均已还原，`libr3d.dll` 重建并确认不含 `RAD_QSA_WAVES` / `BRILLIANCE-QSA` 字符串。
+## 三十九、超连接的账：融合不值得，成本在 `h` 自己身上（2026-12-13）
+
+问的是「GDN 投影能否与超连接融合，减少中间结果写回」。查下来能答，而且答案是个数字，
+不是一个方向。
+
+### 结构
+
+`rad_block_hc.h` 的注释把数据流写全了：
+
+    read    N      = grouped_rmsnorm(h)                     10240-wide stream
+            g      = sigmoid(mix_up @ silu(mix_down @ N / hc))
+            x      = mean over the four streams of g * N     -> the block's input
+            inj[s] = 2 * sigmoid(inject_w[s] . N / hc)        -> four scalars
+    write   h[s]  += inj[s] * y                              for each stream s
+
+GDN 的 out 投影写 `y` 到 `w.h.x`（`rad_block_gdn_q.h` L308），`hc_write` 读它、读 `inj`、
+读 `h`、写 `h`（L346-350）。所以确实有一次中间结果的往返可以省。
+
+`w.h.x` 的消费者只有 `hc_write`：`op_add` 只在 `add_out` 时声明（L310-314），而带超连接时
+`add_out = false`；`op_all_reduce` 只在 `world > 1` 时声明（L309），我们是单卡。**没有语义障碍。**
+
+### 先算，再测
+
+`hc_write` 的 kernel 只有 20 行（`r3dh_hc_bf16.hip` L62-68）：
+
+    for (i ...) {
+        const float v = bf2f(yp[i]);              // read y:  2 B
+        for (c = 0; c < hc; ++c) {
+            p = hp + c*n + i;
+            *p = f2bf(bf2f(*p) + s_g[c] * v);     // read h: 8 B, write h: 8 B at hc=4
+        }
+    }
+
+一个 (row, i) 移动 18 B：`y` 占 2 B，`h` 的读写占 16 B。**`y` 只有 11%。**
+
+`hc_write` 在 400K prefill 里是 718 ms / 219 s。11% 是 79 ms 的理论上限。
+
+### 实测：跳过 `y` 的读取
+
+`R3DH_HCW_SKIP_Y`（临时宏，已还原）把 `v = bf2f(yp[i])` 换成常数 1.0，结果错，只测时间。
+同一 200K 请求，profile 分项：
+
+    SKIP_Y=0   hc_write 718 ms  (80 calls, 8969 us/call)
+    SKIP_Y=1   hc_write 699 ms  (80 calls, 8734 us/call)
+               差 19 ms = 2.6%
+
+**TTFT 那两次差了 2.14 秒，但那是噪声**：同一对跑的 `moe_gemm_q` 一个 2623 ms、一个
+2118 ms，差 24%，远超 `hc_write` 的总量。**分项 profile 才是可信的对照，TTFT 不是。**
+
+### 为什么这么小
+
+`y` 只有 2 B 而 `h` 的读写占 16 B，且 `y` 刚被 out 投影写过，大概率还在 L2 里 —— 19 ms 比
+79 ms 的理论上限还低，符合这一点。
+
+即使把 out 投影的 epilogue 整个融合进来（`h[s] += inj[s]*y`，不落 `y`）：
+
+| 项 | 收益 |
+|---|---:|
+| 省 `hc_write` 读 `y` | 19 ms（实测） |
+| 省 out 投影写 `y` | 部分在 `gemm_nt_q` 里，量级相同 |
+| 省 2640 次 launch | ~14 ms |
+| **合计** | **约 33 ms / 219 s = 0.015%** |
+
+**跨三层（kernel、abi、arch）换 0.015%，不做。**
+
+### 顺带否掉的：`hc_write_read` 扩大行数
+
+引擎已有 `hc_write_read`（上一次的 write 折进这一次的 read），但 `kHcWreadRows = 16`
+（`qwen4exp_fp8.cpp` L363），`wread_takes` 要求 `T <= wread_rows`（`rad_block_hc.h` L184），
+所以 prefill 的 T = 2048 永远用不上：一次 400K prefill 里 `hc_write` 2640 次、
+`hc_write_read` 只有 234 次（8.9%）。
+
+把行数做成环境变量、跑 2048：融合确实生效了（`hc_read` 2673 -> 99、`hc_write` 2640 -> 66、
+`hc_write_read` 0 -> 2574），但**总时间反而多了 1.9%**：
+
+    rows=16     hc_read 1259 + hc_write 718        = 1977 ms
+    rows=2048   hc_write_read 1940 + 残余          = 2015 ms
+
+单次 `hc_write_read` 754 us，而分开做是 471 + 272 = 743 us —— **融合只合并了 launch，
+没有减少任何一次 `h` 的读写**，还因为寄存器压力更大而略慢。已回退。
+
+### 真正的成本结构
+
+400K prefill，219 s：
+
+    hc_read    1251 ms   12.5%
+    hc_write    718 ms    7.1%
+    ------------------------------
+    合计       1969 ms   19.6%
+
+**这 19.6% 里绝大部分是 `h` 的读写：10240 宽的残差流，96 个连接，每个 token 都要过一次。**
+这是 hyper-connection 架构的固有成本，融合改不了它 —— 能改的只有 `hc` 的取值（4）或让
+`h` 变窄，那都是改模型，不是改引擎。
+
+### 一个必须记下来的操作教训
+
+回退实验时用 `Move-Item` 把 `.orig` 还原回去，会**保留旧修改时间**，ninja 于是认为文件没变、
+不重编，dll 里留着实验代码。这次的表现是引擎输出完全错乱（`What is 2+2?` 答
+`心脏olo<think><think>`，三次完全一致），排查了半小时才定位到 `r3dh_hc_bf16.hip.obj` 的时间
+（21:00）比源码（12-10 22:29）还新。
+
+**正确做法：`git checkout -- <file>`，或还原后 touch 源文件。** 这与之前记过的「`ninja
+radiance` 不重编 `libhalo/*.hip`」是同一类问题：ninja 只信时间戳。
