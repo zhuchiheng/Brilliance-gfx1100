@@ -1,0 +1,5 @@
+﻿# Runtime artifacts the launchers write next to themselves.
+radiance.log
+radiance.err.log
+radiance.pid
+*.err

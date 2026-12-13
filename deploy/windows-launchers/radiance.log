@@ -1,7 +1,0 @@
-﻿started   2026-12-13 12:05:17
-pid       43580
-config    D:\software\_brilliance_probe\deploy\windows-launchers\qwen4-unc.radiance.yaml
-model     qwen4-unc
-context   409600 tokens
-VRAM      22.05 GiB
-loaded    13.8 s
