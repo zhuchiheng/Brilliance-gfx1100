@@ -53,6 +53,9 @@
 namespace {
 
 constexpr int kWaves        = 8;
+#ifndef R3D_INTERLEAVE_K
+#define R3D_INTERLEAVE_K 1
+#endif
 constexpr int kBlockThreads = kWaves * kWave;
 constexpr int kGroup        = 128;            /* the scale group: one k tile, eight wmma steps */
 constexpr int kPitch        = 33;             /* dwords a staged a row: 33 mod 32 = 1, bank-free */
@@ -280,18 +283,49 @@ __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(4) void gemm_i8a8_tile_ker
             const float sbv = bf16_to_f32((uint16_t)ldg_u16(sb + (size_t)n_real * sb_rb + g));
             const uint32_t* bp = s_b + bo;
             const float* sp = s_sa + so;
-            #pragma unroll
-            for (int rb = 0; rb < kTM / 16; ++rb) {
-                const uint32_t* ap = s_a + ao[rb];
-                v8int sub = v8int{ 0, 0, 0, 0, 0, 0, 0, 0 };
+            /* BRILLIANCE (R3D_INTERLEAVE_K): the row tiles are the independent axis. The old
+             * order ran one row tile's whole K run before touching the next, so every WMMA
+             * waited on the one before it: the built object had 64 WMMAs on two accumulators
+             * and a serial chain of 8, i.e. 256 cycles of a 32-cycle instruction with nothing
+             * to overlap. Swapping the loops keeps all kTM/16 sub-sums live and interleaves
+             * them, so consecutive WMMAs write different registers and the issue can overlap.
+             * Costs kTM/16 * 8 more VGPRs; that is the trade this switch exists to measure. */
+            if constexpr (R3D_INTERLEAVE_K) {
+                v8int sub[kTM / 16];
                 #pragma unroll
-                for (int k = 0; k < kGD; k += 4)
-                    sub = wmma_i8(v4int{ (int)ap[k], (int)ap[k + 1], (int)ap[k + 2], (int)ap[k + 3] },
-                                  v4int{ (int)bp[k], (int)bp[k + 1], (int)bp[k + 2], (int)bp[k + 3] }, sub);
+                for (int rb = 0; rb < kTM / 16; ++rb) sub[rb] = v8int{ 0, 0, 0, 0, 0, 0, 0, 0 };
                 #pragma unroll
-                for (int g2 = 0; g2 < 8; ++g2) {
-                    const float t = (float)sub[g2] * sp[rb * 16 + g2 * 2];
-                    acc[rb][g2] = acc[rb][g2] + t * sbv;
+                for (int k = 0; k < kGD; k += 4) {
+                    const v4int bv = v4int{ (int)bp[k], (int)bp[k + 1], (int)bp[k + 2], (int)bp[k + 3] };
+                    #pragma unroll
+                    for (int rb = 0; rb < kTM / 16; ++rb) {
+                        const uint32_t* ap = s_a + ao[rb];
+                        sub[rb] = wmma_i8(v4int{ (int)ap[k], (int)ap[k + 1], (int)ap[k + 2], (int)ap[k + 3] },
+                                          bv, sub[rb]);
+                    }
+                }
+                #pragma unroll
+                for (int rb = 0; rb < kTM / 16; ++rb) {
+                    #pragma unroll
+                    for (int g2 = 0; g2 < 8; ++g2) {
+                        const float t = (float)sub[rb][g2] * sp[rb * 16 + g2 * 2];
+                        acc[rb][g2] = acc[rb][g2] + t * sbv;
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int rb = 0; rb < kTM / 16; ++rb) {
+                    const uint32_t* ap = s_a + ao[rb];
+                    v8int sub = v8int{ 0, 0, 0, 0, 0, 0, 0, 0 };
+                    #pragma unroll
+                    for (int k = 0; k < kGD; k += 4)
+                        sub = wmma_i8(v4int{ (int)ap[k], (int)ap[k + 1], (int)ap[k + 2], (int)ap[k + 3] },
+                                      v4int{ (int)bp[k], (int)bp[k + 1], (int)bp[k + 2], (int)bp[k + 3] }, sub);
+                    #pragma unroll
+                    for (int g2 = 0; g2 < 8; ++g2) {
+                        const float t = (float)sub[g2] * sp[rb * 16 + g2 * 2];
+                        acc[rb][g2] = acc[rb][g2] + t * sbv;
+                    }
                 }
             }
             group_barrier();                  // the next group's stage must not race these reads
