@@ -2205,3 +2205,75 @@ tile_stages.hip` 测了是不是。
 **decode 的形状（M ≤ 8）在数学上填不满八个 wave 的分工；prefill 的形状填得满，但那里
 barrier 本来就被摊薄了。两头都没有可提取的空间——这不是没找到方法，是这两个形状各自的
 结构性结果。**
+## 四十五、400K chat decode 从 100.82 到 249.60 tps：Windows 电源计划（2026-12-14）
+
+目标：400K 上下文下 chat decode 超过 200 tps。测出的第一个真实基线是 100.82（三次：97.81 /
+100.82 / 164.73，方差 1.7 倍）。达标不是靠改 kernel，是靠把 Windows 电源计划从「平衡」切到
+「高性能」。
+
+    powercfg /setactive SCHEME_MIN
+
+    平衡      97.81 / 100.82 / 164.73   中位 100.82
+    高性能   263.15 / 255.84 / 260.68   中位 260.68
+    高性能   248.93 / 256.51 / 249.60   中位 249.60
+
+2.47 倍，方差从 1.7 倍降到 1.05 倍。8K 复测 433.06 tps、哈希 `E7E46DAD1DEA982B`，与历史基线
+逐字节一致，正确性没动。
+
+### 为什么是这个
+
+`kv_resolve` 在 400K decode 里占 16.6%（392 次调用、1076 us 一次），而引擎给它选的是
+`avx_kv_resolve` —— libavx 的 **CPU** 实现，不是 `libgeneric` 的 `kv_resolve_i32`。选择逻辑在
+启动日志里写着：
+
+    kv_resolve -> avx_kv_resolve
+    kv_resolve -> kv_resolve_i32      （备选，注册为 GEN_PRIO_ONLY）
+
+CPU 版的入口有一段全量校验扫描，与 miss 数无关：
+
+    for (int64_t b = 0; b < blocks; ++b)  if (R[b] < -1 || R[b] >= slots) return RAD_E_INVAL;
+    for (int64_t s = 0; s < slots; ++s)   if (SB[s] < -1 || SB[s] >= blocks) return RAD_E_INVAL;
+
+`blocks` 是 102400（400K / ratio 4），`slots` 16384，合起来 118784 个 i32 = 475 KiB，每层每步
+都要扫一遍。这一步单线程，于是它跟着 CPU 频率走，而「平衡」计划把它压到了
+PROCTHROTTLEMIN 的直流档 5%。
+
+引擎自己早就把这条写在启动报告里，是本节之前一直没读：
+
+    note cpu-governor: the Windows power plan is 平衡
+      why: the host side of a step -- scheduling, sampling, the n-gram gather,
+           launch bookkeeping -- is single-threaded per ...
+      fix: powercfg /setactive SCHEME_MIN (High performance), or Control Panel > Power Options
+
+### 400K decode 的真实画像（profile 快照差分，最后十二步）
+
+    moe_gemm_q                522 ms  20.5%   2746 calls  190 us
+    gemm_nt_q                 454 ms  17.8%   6577 calls   69 us
+    kv_resolve                422 ms  16.6%    392 calls 1076 us
+    qsa_score                 161 ms   6.3%    413 calls  390 us
+    hc_write_read             148 ms   5.8%   2340 calls   63 us
+    gdn_conv_recurrent_update 126 ms   5.0%    900 calls  141 us
+    attn_paged_gate_had_quant 114 ms   4.5%    413 calls  275 us
+
+和 8K 的画像不是一回事：`attn_paged_gate_had_quant` 3.9% -> 4.5%，`hc_write_read` 10.4% ->
+5.8%，`kv_resolve` 0.6% -> 16.6%。8K 时排第三的项在 400K 掉到第五，而 8K 时几乎看不见的
+`kv_resolve` 成了第三。
+
+### 一个走错的方向，留在这里
+
+`qsa_score` 被追了一阵：整轮平均 49 GB/s，而同一访问模式的探针能到 564 GB/s，怀疑 grid 没填
+满。加 trace 后发现形状分阶段：prefill 是 M=2048、nb 从 514 涨到 98818（qt 128、4096 waves），
+decode 是 M=4、nb=100355（qt 1、1572 waves）。decode 的 `qsa_score` 只有 390 us、6.3%，不是
+整轮平均的 2138 us —— 那个平均把几千个 prefill chunk 和几十个 decode 步混在了一起。
+
+矩阵形式也已经在用，且已是标量形式的 8 倍（强制 `HALO_QSA_FORM=1` 得 16977 us，自动 2132）。
+
+### 顺手记下的坑
+
+**device printf 会死锁**：在 `kv_resolve` 里加 `printf` 后，400K prefill 要发几千次、每次都要
+host 刷新，引擎卡在 step 321 秒不动。GPU kernel 里的 printf 只能用在做一次的实验上。
+
+**`hipDeviceProp.l2CacheSize` 报 6 MiB**，不是 Infinity Cache 的 96 MB。
+
+**电源计划会影响任何跑在 CPU 上的 op** —— 这个引擎有 2129 个 op 落在 libavx。改任何东西之前
+先确认电源计划是高，否则测出来的数在 2.5 倍范围内乱跳。
