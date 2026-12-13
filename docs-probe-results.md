@@ -1590,3 +1590,104 @@ num-speculative-tokens: 7
 **第三十五节我否定这个方向时，依据是「帮助文档与实现不一致」。实际是我的参数理解错了。**
 `--draft-window` 与 `--draft-depth` 名字相近但作用完全不同：一个是 buffer 尺寸，一个是运行时策略。
 **看到「XX adaptve 被拒」时，要先确认被拒的是哪一个 adaptive。**
+## 三十七、跨仓库调研三个假设：两个「已是最优」，一个前提不成立（2026-12-13）
+
+11 个仓库全部 fetch 后，把 Strata（545 提交）、llama.cpp（224）、Brilliance 上游（0.4.4-0.4.6）
+里与 Qwen4 有关的改动筛出来，挑出三条最像优化机会的，逐条用源码 + profile 判定。
+
+### 假设 1：GDN 输入投影还能不能像 Strata 那样 4 合 1
+
+Strata `f02b1296` 把 S6_K qkv [8192,2048] + S6_K z [4096,2048] + FP32 a + b 合成一个 grid，
+`120 -> 30 launches/chunk`。看着是我们该做的。
+
+**不适用。** `rad_block_gdn_q.h` L8-23 写着：`in_proj_qkv`/`in_proj_a`/`in_proj_b` 在这里
+**已经是一个权重**，`ssm_inz` 一次 GEMM 出 `[q|k|v]` 加 output gate，N=12288。剩下的 a|b 是
+`op_ab`（bf16，`w_ab`），z 只在 `bf16_pack` 模式才单独。
+
+于是我们每层 2 次 launch，Strata 是 4 次。**我们的已经是融合后的形态**，能再合的只有 a|b
+进 `ssm_inz`，但 a/b 是 bf16、qkv 是 fp8，精度格式不同，合并要么改精度要么多一次转换。
+关闭。
+
+### 假设 2：attention 是不是在扫 [n_kv, n_tokens] 掩码
+
+llama.cpp `d521ac526` 的原文是 "QSA built its selection as a [n_kv, n_tokens] mask over the
+whole unified cache. Flash attention then scanned every cell"，于是加了 `ggml_internal_top_k_rows`
+改成行列表。我们的 `attn_paged_gate_had_quant` 占 prefill 的 15.7%，值得查。
+
+**我们已经是行列表。** `rad_qsa.h` L99-101：
+
+    rad_buf sel  = 0;   /* [max_tok, topk + 1]   i32 */
+    rad_buf nsel = 0;   /* [max_tok]             i32 */
+
+L91 的注释写明 "`sel` and `seqused` replace the sequence's block table and length for the sparse
+attention"。也就是每个 query 只带它选中的 512 个 page id，attention 直接按这张表读，
+不存在「先铺掩码再全表扫」这一步。llama.cpp 要修的那个形态我们没有。关闭。
+
+### 假设 3：qsa_score 是不是每层每 chunk 往 HBM 写 800 MB
+
+这一条我一开始算得很大：`rad_qsa.h` L93-98 说 score plane 是 `[max_tok, max_blocks] f32`，
+`134 MB at a 2048-token chunk and 64K context`，那 409K 就是 2048 x 102400 x 4 B = 800 MiB，
+乘 10 层乘 161 chunk 约 1.26 TB，而 Strata 的 LSA（`91671500`，arXiv:2610.42147）用
+"零物化" 把每 query 的 1.05 MiB 全分数行压到 32 KiB shortlist，理论上能省 92%。
+
+探针（临时插在 `qwen4exp_fp8.cpp` 的 declare 里，已还原）确认了 buffer 尺寸：
+
+    BRILLIANCE-QSA-PLANE: qsa_rows=2048 max_blocks=102400 span_on=0 -> 800.0 MiB, sel=4.0 MiB
+    BRILLIANCE-QSA-PLANE: qsa_rows=2048 max_blocks=10240  span_on=0 ->  80.0 MiB, sel=4.0 MiB
+
+**但「buffer 是 800 MiB」不等于「每次写 800 MiB」，而且两条实测互相矛盾：**
+
+    qsa_score   1869 us/call   若写 800 MB ->  418 GB/s  (HBM 960 GB/s 的 44%，合理)
+    qsa_select   651 us/call   若读 800 MB -> 1202 GB/s  (超 HBM 上限 25%，不可能)
+
+`qsa_select` 物理上读不完 800 MB。它的 L46 有 `kLdsCap = 8192` 的 key cache，
+L172 `const bool cached = n <= cap;` —— 上下文一长 `n` 远超 8192，cache 关掉，5 遍（4 位 radix
+加 emit）本该全走 HBM。走不通，说明它实际扫的 `n` 远小于 max_blocks。
+
+再看 `qsa_score` 的成本随上下文怎么长（400K profile，按 chunk 档位）：
+
+    ctx 1.8K    492 us/call
+    ctx 6.8K    590
+    ctx 13.3K   984
+    ctx 19.9K  1388
+    ctx 26.4K  1782
+    ctx 33.0K  2155
+    ctx 39.7K  2450
+
+上下文涨 21 倍，单次成本只涨 5 倍，指数约 **0.52**。如果每次固定写 800 MB，成本该是平的；
+如果每次扫全部历史，该是 21 倍。**0.52 说明它处理的是「该 chunk 内 query 能看到的历史块」，
+而 chunk 内 query 位置不同，平均下来约 ctx/2，再被 L2 命中率拉低。**
+
+**所以「每层每 chunk 写 800 MB」这个前提不成立**，LSA 的 92% 也就无从谈起：它省的
+「不落 HBM」在一个本来就没落满 HBM 的路径上没有对应收益。LSA 的 Pass 2 还是 FP32 标量点积，
+比我们的 WMMA 慢，真移植是负收益。关闭。
+
+### 结论
+
+三条全部关闭，没有一条值得改代码。这一轮的净收获是「确认已是最优」，不是「找到优化」：
+
+| 假设 | 判定 | 依据 |
+|---|---|---|
+| GDN 投影 4 合 1 | 不适用 | 我们已是 2 次 launch（ssm_inz N=12288 + op_ab），比 Strata 的 4 次少 |
+| attention 扫掩码 | 不适用 | 我们已是 `sel[max_tok, topk+1]` 行列表，llama.cpp 要修的形态我们没有 |
+| qsa_score 写 800 MB | 前提不成立 | buffer 声明 800 MiB，但成本 ∝ ctx^0.52，不是固定写入 |
+
+### 顺带否掉的
+
+- **Brilliance 0.4.4-0.4.6 的 LOOP 框架**（`arch/qwen4exp_fp8/loop/`，6569 行）：是 LoRA
+  适配器的挂载点（`lora_shrink`/`lora_expand` 挂在 gdn/attn/moe 的 7 个 site 上），
+  `rad_loop_hook.h` 明写 "the stock compile ... is the pre-port text on the pre-port line
+  numbers, and the stock plugins' bytes do not change"。不带 `plugin/looper` 编译，
+  `RAD_LOOP(...)` 展开为空，**零性能变化**。升级到 0.4.6 不会变快。
+- **Strata `0854b488`**（`hc_lr` 硬编码 320 越界）：我们的 `kHcfUpLr=320` 只是模板上界，
+  按 `p.lr` 分派，256 有专门实例化（L2186-2187、L972），没有这个 bug。
+- **Strata `2fc7b7f8` / `f342347a`**（HC 融合 841 行）：`f342347a` 自己说融合读在 N≥2 时
+  "has another arithmetic"，与分离路径不 bit-exact。我们要 exact，融合版不可用。
+- **Strata `89fb25d6`**（sub-chunk prefill yield）：多用户并发让路，我们 max-num-seqs=1。
+- **Strata-rdna3 `1789baa`/`bb07813`**（TP hand-over）：单卡无关。
+
+### 留下的一个问题
+
+`qsa_score` 的成本指数 0.52 而不是 1.0，本身值得追：如果能让它线性，或者找到偏离线性的
+原因（L2 命中率、occupancy、chunk 内 query 位置分布），还有空间。但那需要 profiler
+（本机没有 rocprof），或者一个能分离「算」与「写」的实验，不是这一轮的事。
