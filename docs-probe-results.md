@@ -1857,3 +1857,100 @@ GDN 的 out 投影写 `y` 到 `w.h.x`（`rad_block_gdn_q.h` L308），`hc_write`
 
 **正确做法：`git checkout -- <file>`，或还原后 touch 源文件。** 这与之前记过的「`ninja
 radiance` 不重编 `libhalo/*.hip`」是同一类问题：ninja 只信时间戳。
+## 四十、五个投机/验证方向：全部关闭，其中一个是「契约不允许」（2026-12-13）
+
+五条线索一次查完。三条实测否掉，一条不适用，一条有 15 倍空间但被 bit-exact 契约锁死。
+
+### ① 树状投机：验证端支持树，drafter 只产链
+
+引擎的树支持是完整的：`core/rad_core.h` L476 `drafter_tree` 与 L477 `drafter_parents`、
+`core/sample/accept.h` L41 的树上接受规则、`core/sched/advance.h` L204 的 `ADV_BTAKE`、
+`plugin/spechub/rad_mtp_traversal.h` 整套 Traversal Verification（arXiv 2505.12398）。
+
+但 `rad_core.h` L474 写的是 "A **block drafter** that proposes a tree"，而
+`rad_mtp_traversal.h` 自己说 "the serial head of this engine drafts a chain, **a tree of one
+child a node**"。我们用的是 MTP 头，它只产链。
+
+链上开 `--draft-verify traversal` 的实测（64K，greedy，各 3 次取中位）：
+
+    token (基线)    81.8 / 80.6 / 81.1   中位 81.1
+    traversal       79.0 / 80.2 / 78.7   中位 79.0    (-2.6%)
+
+慢 2.6%：对链来说 traversal 等价于 Block Verification，收益本来就小，而每节点一次除法、
+维护 m(x) 的开销是实打实的。**要拿到收益需要一个会产出多分支的 block drafter，那是新写插件。**
+
+### ⑤ 验证窗口自适应：depth0 更慢，而且与 depth adaptive 互斥
+
+`draft-depth0`（`--draft-window adaptive` 下窗口可以选深度 0，不跑 query pass、不占 verify
+row）看起来正是「降低低命中率提议的成本」。实测（greedy，各 3 次取中位）：
+
+    | 配置 | 64K | 256K |
+    |---|---:|---:|
+    | A. suffix + draft-depth adaptive | 70.1 | 67.1 |
+    | D. draft-window adaptive + depth0 + probe | 63.2 (-9.8%) | 57.5 (-14.3%) |
+
+两档都退化。理由：帮助里说 depth0 的收益条件是 "the measured plain step emits more tokens a
+millisecond than the drafting depth"，而我们的投机是净赚的，深度 0 等于放弃全部投机收益。
+
+**顺带查出一个之前没记录的互斥**：
+
+    E --draft-depth adaptive and --draft-window adaptive both choose the chain's depth; serve one of them
+
+`draft-depth0` 只能配 `draft-window: adaptive`，所以它必然和 `draft-depth: adaptive` 二选一 ——
+而后者实测更有价值。这一条把「窗口自适应」的整条路封死了。
+
+### ② 验证内核优化：15 倍空间，但 split-K 会破坏 bit-exact
+
+先纠正一个前提：decode 里**没有独立的验证 kernel**。400K 的 decode 快照里没有任何
+`couple_verify`/`trav_verify` 条目 —— 验证复用主模型的 forward pass，成本摊在
+`gemm_nt_q`（22.2%）、`moe_gemm_q`（24.4%）、`attn_paged`（15.5%）里。所以「验证内核优化」
+就是「让这些 op 在小 M 下更快」。
+
+小 M 下它们有多慢，实测（64K decode，`ssm_inz` = N=12288 K=2048）：
+
+    | spec | M | us/call | TOPS | 带宽 |
+    |---|---:|---:|---:|---:|
+    | 1 | 2 | 403 | 0.25 | 62 GB/s (7% of HBM) |
+    | 3 | 4 | 395 | 0.51 | 64 GB/s (7%) |
+    | 7 | 8 | 513 | 0.78 | 49 GB/s (5%) |
+
+**M 翻 4 倍，时间只涨 27%** —— 证明瓶颈是「读 24 MB 权重」，不是算力。而 24 MB 在 960 GB/s
+下只需 26 us，实测 395-513 us，**慢 15.3 倍**。
+
+原因是占用率：`n0 = blockIdx.x * kWaves * 16 + wave * 16 + r`，每 wave 固定 16 列，所以 wave
+总数恒为 `N/16 = 768`，96 CU × 4 SIMD = 384 槽 → **2 waves/SIMD**，而 gfx11 支持 8-16。
+提高 `kWaves` 不改变 wave 总数，只有 split-K 能增加。
+
+**而 split-K 必然破坏 bit-exact。** 契约原文（`r3d_gemm_i8a8.hip`）：
+
+> the group term is `acc += (sub * a_scale) * b_scale` in f32, **in ascending group order**, then
+> one bf16 store. Each of the three operations rounds as the reference's does (two multiplies, then
+> the add), so the row is **bit-identical** to libref's `quant_dot`, not merely inside
+> `gemm_nt_q`'s tolerance.
+
+f32 加法不满足结合律：`((((g0+g1)+g2)+…+g15)` 与 `((g0..3)+(g4..7))+…` 不是同一个数。
+kernel 连 FMA 都禁了（L125-130："never a v_fmac ... lands about half the launches of a model
+one bf16 step from quant_dot at their worst element"），更不可能接受改累加顺序。
+
+**所以这条不是「不值得」，是「当前契约下不可行」。** 如果哪天允许「容差内而非 bit-exact」，
+split-K 是 decode 最大单项（`gemm_nt_q` 占 22.2%，其中 `ssm_inz` 最大）。
+
+### ③ 与 ④
+
+③ GDN+HC 融合已在第三十九节实测：0.015%，不做。
+④ CPU 专家与 GPU 重叠：`host-pool-mib: 0`，专家全在 VRAM，没有 CPU 专家可重叠 ——
+不适用。**要让它有意义，得先把专家外置，而第三十节实测专家外置让 decode 掉三成。**
+
+### 总账
+
+| # | 方向 | 结论 | 依据 |
+|---|---|---|---|
+| ① | 树状投机 | 关闭 | traversal 对链 −2.6%；真树需 block drafter |
+| ② | 验证内核优化 | 关闭（契约） | 15× 空间，split-K 破坏 bit-exact |
+| ③ | GDN+HC 融合 | 关闭 | 0.015%（第三十九节） |
+| ④ | CPU 专家重叠 | 不适用 | 专家全在 VRAM |
+| ⑤ | 验证窗口自适应 | 关闭 | depth0 −9.8%/−14.3%，且与 depth adaptive 互斥 |
+
+**五条全部关闭，没有一条值得实施。** 这一轮的净收获是两个之前不知道的硬约束：
+`draft-window adaptive` 与 `draft-depth adaptive` 互斥，以及 i8a8 的 bit-exact 契约把
+decode 的 GEMM 提速锁死在当前占用率上。
