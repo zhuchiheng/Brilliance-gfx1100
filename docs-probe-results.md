@@ -2507,3 +2507,59 @@ NR 是 run 的行数（1 或 2）。加起来约 208 条（NR=1），与作者�
 
 **这也是第四节十八那次错误对比的最终答案：探针 561 GB/s 是「把字节读进来」，引擎是「把字节
 解码成数再乘加」，两者之间隔着每 unit 约 208 条指令。**
+## 五十一、gemm_nt_q 走哪个 kernel：终于让引擎自己说出来（2026-12-14）
+
+前面五轮都在猜 `gemm_nt_q` 的 decode 用哪个 kernel，四次猜错。根因是引擎的启动日志只打印
+`family == "attn"` 的行：
+
+    core/engine_bringup.cpp L4456:
+    if (row->info->family && !std::strcmp(row->info->family, "attn"))
+        attn.insert(op.op + " -> " + row->info->name);
+
+gemm 和 moe 的行从来没被打印过，所以只能去读源码注册表 —— 而一个 op 名下挂着十几个注册，
+读哪一个是运气。
+
+### 加了 RADIANCE_KERNEL_WHICH
+
+在 `engine_bringup.cpp` 的 kernel selection 块之后加了一段：给一个逗号分隔的 op 名单，打印
+每个 band 在 DEVICE 和 HOST 域上实际选中的 row，连同它的库名和优先级。
+
+    RADIANCE_KERNEL_WHICH=gemm_nt_q ./radiance --config ...
+
+输出（节选，op #79 是 ssm_inz）：
+
+    gemm_nt_q M <= 16 (op #79) dev -> gemm_nt_q_iqr_m64 (libr3d, prio 60)
+    gemm_nt_q M in (16, 64] (op #79) dev -> gemm_nt_q_iqr_m64 (libr3d, prio 60)
+    gemm_nt_q M in (64, 127] (op #79) dev -> gemm_nt_q_iqr_tiled (libr3d, prio 40)
+    gemm_nt_q M in (127, 2048] (op #79) dev -> gemm_nt_q_iqr_tiled (libr3d, prio 40)
+
+而另一些 op（#17, #29, #31, #41, #42, #59, #71, #73, #89, #101, #103）走的是
+
+    gemm_nt_q M <= 16 (op #17) dev -> gemm_nt_q_i8a8_halo_m16 (libr3d, prio 70)
+
+**同一个 op 名下，不同的声明实例走不同的 kernel**，由权重格式决定：IQR 的权重
+（`blk.2.ssm_inz.weight` 一类）走 `gemm_nt_q_iqr_m64`，普通 i8 块格式的走
+`gemm_nt_q_i8a8_halo_m16`。
+
+### 两个真正的实现
+
+都在 `libr3d/r3d_i8_gemm_rows.h`：
+
+    L94  "gemm_nt_q_i8a8_halo_m16"  prio R3D_PRIO_GEMM_FP8 + 10 = 70
+         -> r3dh_rad_gemm_i8a8_m16   (libhalo 的 gemm_i8a8_nt_m16)
+    L147 "gemm_nt_q_iqr_m64"        prio R3D_PRIO_GEMM_FP8      = 60
+         -> r3dh_rad_gemm_iqr_m64    (IQR 权重，libhalo 的 lane-segment 布局)
+    L109 "gemm_nt_q_i8a8_halo_tiled" prio 65   (M > 64)
+    L163 "gemm_nt_q_iqr_tiled"       prio 40   (M > 64)
+
+`gemm_nt_q_i8a8_halo_m16` 的描述里写着它「above the native row」——比 `r3d_rad_gemm_nt_q_i8a8`
+（prio 60）高，所以后者从来没被选中，这就是第一轮给它加标记没反应的原因。
+
+### 结论：gemm_nt_q 的 17.8% 里，IQR 那部分和 moe_gemm_q 同源
+
+`N=12288 K=2048` 是 `blk.2.ssm_inz.weight`，走 `gemm_nt_q_iqr_m64`，168 us 一次。而 IQR 的成本
+在第五十节已经数清楚了：每 128-K unit 约 208 条指令的解码。所以这一个形状和 `moe_gemm_q`
+是同一个代价，不是新的浪费。
+
+**剩下真正值得看的是走 `gemm_nt_q_i8a8_halo_m16` 的那批 op（prio 70），以及 M > 64 时的
+`*_tiled` 行 —— 它们解码的是普通 i8 块，没有 IQR 那层开销。**
