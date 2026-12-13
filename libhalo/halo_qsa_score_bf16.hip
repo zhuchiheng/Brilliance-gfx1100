@@ -29,6 +29,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 
 namespace {
 
@@ -361,6 +362,18 @@ int g_qsa_form = 0;
 
 extern "C" void halo_qsa_score_pin_form(int form) { g_qsa_form = form; }
 
+/* BRILLIANCE (HALO_QSA_FORM): 0 the rule (the matrix form whenever it fits), 1 the scalar form,
+ * 2 the matrix form or a shape error. The rule picks the matrix form for this model (n = 128,
+ * heads = 4), so measuring the two apart needs a way to force one -- the pinned form is set by the
+ * selftest, not by a running engine. */
+static int qsa_form_from_env() {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    const char* s = getenv("HALO_QSA_FORM");
+    cached = s ? atoi(s) : 0;
+    return cached;
+}
+
 //   q    [M][heads*n]    bf16, `q_ld` elements a row (0 = heads*n); M is query rows
 //   bk   [pages][n]      bf16, `bk_ld` elements a row (0 = n)
 //   bt   [nseq][nb]      i32, `bt_ld` elements a row (0 = nb); negative = no block
@@ -383,8 +396,9 @@ static int halo_qsa_score_bf16_emit(long long q, long long bk, long long bt, lon
      * exit early. The matrix form is used whenever it fits (n = 128, at most four heads, so the
      * query rows fit in registers); the scalar form serves the rest. */
     const bool mx_fits = n == kMxKS * 16 && heads <= 4;
-    if (g_qsa_form == 2 && !mx_fits) return HALO_NO(RAD_E_SHAPE);
-    const bool mx = g_qsa_form == 1 ? false : mx_fits;
+    const int form = g_qsa_form ? g_qsa_form : qsa_form_from_env();
+    if (form == 2 && !mx_fits) return HALO_NO(RAD_E_SHAPE);
+    const bool mx = form == 1 ? false : mx_fits;
     if (mx) {
         /* Tiles per wave: about kMxWavesTarget waves in the grid, at least kMxMinTiles each. */
         const long long qt = (M + kMxQ - 1) / kMxQ, tiles = (nb + 15) / 16;
@@ -392,7 +406,16 @@ static int halo_qsa_score_bf16_emit(long long q, long long bk, long long bt, lon
         if (tpw < kMxMinTiles) tpw = kMxMinTiles;
         const unsigned gx = (unsigned)((tiles + tpw * kMxWaves - 1) / (tpw * kMxWaves));
         const int vec = (out_ld % 4 == 0) && ((out & 15) == 0);
-#define RAD_QSA_MX(H)                                                                             \
+        /* BRILLIANCE (HALO_QSA_TRACE): one line every 100 launches with the shape this launch
+         * built. A 400K request is thousands of prefill chunks and a few dozen decode steps, and
+         * they have very different (M, nb) -- which is the point. */
+        if (getenv("HALO_QSA_TRACE")) {
+            static long long n_launch = 0;
+            if ((n_launch++ % 100) == 0)
+                fprintf(stderr, "[qsa] launch=%lld M=%d nb=%d qt=%lld tiles=%lld tpw=%lld gx=%u waves=%u\n",
+                        n_launch - 1, M, nb, qt, tiles, tpw, gx, gx * kMxWaves * (unsigned)qt);
+        }
+        #define RAD_QSA_MX(H)                                                                             \
         emit_rc = HALO_EMIT(stream, (halo_chain_flag() ? qsa_score_mx_kernel<H, r4dchain> : qsa_score_mx_kernel<H, HaloUnchained>), dim3(gx, (unsigned)qt),          \
                            dim3(kMxWaves * kWave), 0, (const unsigned short*)q,                   \
                            (const unsigned short*)bk,                                             \
