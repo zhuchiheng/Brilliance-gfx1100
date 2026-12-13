@@ -2411,3 +2411,54 @@ token，0.13 时只出 1.9 个，同样的 forward 时间下速度差 2.4 倍。
 
 **测量时必须避开上一节记的陷阱：这个 kernel 的 `lds_barrier` 已经是 LDS-only，任何插桩都
 不能再加 block 级同步，否则测出来的是插桩自己。**
+## 四十九、moe_gemm_q 走的是 IQR kernel，不是 w4a8 —— 上一节的 15 倍是假的（2026-12-14）
+
+第四节十八说 `moe_gemm_q` 有 15.6 倍的形状内空间，拿 `probe/moe_probe.hip` 的 561 GB/s 对引擎的
+36 GB/s。**那个对比是错的**：探针读的是 4-bit 原始码，引擎的 kernel 要把 IQR 码解码成数值，两者
+干的不是一件事。
+
+### 先纠正走错的路
+
+`moe_gemm_q` 这个 op 名下挂着好几个 kernel，`dtype=i8a8h` 不走 `r3dh_moe_gemm_q.hip`（107 KiB，
+我读了大半天的那个），而走 `r3dh_moe_gemm_iqr.hip`（38.7 KiB）：
+
+    L2207: ROW_DEV_NOTUNE("moe_gemm_iqr", "moe_gemm_q", "moe",
+        "moe_gemm_q over experts stored as IQR weights, each at its codes' width: a block serves one
+         run of sorted ... i8 activation with an f32 scale per (row, 128 or 256 of K), each expert an
+         IQR weight ..."
+
+`r3dh_rad_moe_gemm_w4a8i8` 只匹配 `w4a8i8` / `w4a8i8h` / `w4nl64a8i8h` / `w4nl32a8i8h`，不含
+`i8a8h`。我在那个文件里加的计时一次都没执行，就是这么回事。
+
+### IQR 的成本在解码，作者已经写明
+
+`r3dh_moe_gemm_iqr.hip` 的头两段：
+
+    // moe_gemm_q over routed experts stored as IQR weights (r4d_iqr.h): every expert's codes in
+    // VRAM at their own width, decoded where they are read.
+    // Decode is the cost (about 300 vector instructions a unit and lane, whatever the code width),
+    // so the kernel is shaped to decode each unit once and to spend as little as it can beside that.
+
+解码的形态（`dot_run`，L145-205，decode 时几乎全走这条）：
+
+    for (kb = kph; kb < nkb; kb += KW) {            // 一个 128-K unit
+        for (q = 0; q < 16; ++q) {                  // 16
+            for (e = 0; e < 4; ++e) {               // 4
+                h = (__umul24(D::state(cw, mw, q, e), A) + Bc) & 0x3F3F3F3F;
+                for (m = 0; m < NR; ++m)
+                    d[m] = __builtin_amdgcn_sudot4(false, h, true, xs[m][e], d[m], false);
+            }
+        }
+    }
+
+一个 unit 就是 64 组 `state()` 位运算加 `umul24`，再加 64×NR 条 `sudot4`。这与权重字节数无关，
+与 M 也无关 —— 所以第四节十七那次「M 翻四倍时间不变」的观察是对的，但原因不是「纯权重读取」，
+而是「解码量只随 N×K 走」。
+
+### 所以 224 us 不是浪费
+
+探针的 561 GB/s 是「把 8 MiB 读进来就完事」的速度。引擎要做的是「把 8 MiB 的 IQR 码解码成
+16.8 M 个数，再乘加」。两者不可比，就像不能拿 memcpy 的带宽去质问一个反量化 kernel。
+
+**这一节的价值是把上一节的错误结论撤回。`moe_gemm_q` 的可优化空间不在带宽，只在解码本身的
+指令数 —— 而那是 IQR 格式的代价，除非换格式（模型的权重已经是这个格式，改不了）。**
