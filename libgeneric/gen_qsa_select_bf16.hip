@@ -1196,9 +1196,14 @@ static int gen_qsa_select_bf16_emit(long long score, long long bt, long long nc,
     const int   nchunk = par_chunks(nb);
     const int   chunk  = (int)((nb + nchunk - 1) / nchunk);
     const int   lds    = lds_cap_of();
-    const bool  split  = M <= kParM && nchunk > 1 && scratch != nullptr &&
-                         scratch_bytes >= par_scratch_bytes(topk) &&
-                         chunk <= kParCap && chunk <= lds && nchunk * topk <= lds;
+    /* BRILLIANCE (NO_SPLIT): the split path is off. It buys no speed -- 17K measured 254.31 us a call
+     * with it and 252.41 without, 0.7% and inside the noise (section 106) -- while adding two kernels,
+     * a scratch arena and a merge whose tie rule the header itself calls the thing that must not vary.
+     * The single-workgroup path serves the same shapes and is the one whose behaviour is easy to
+     * reason about, so this keeps one path instead of two. Re-enable by giving the condition back its
+     * operands; nothing else refers to split. */
+    const bool  split  = false;
+    (void)nchunk; (void)chunk; (void)lds; (void)scratch; (void)scratch_bytes;
     if (split) {
         uint32_t* ck = (uint32_t*)scratch;
         int32_t*  ci = (int32_t*)(ck + (size_t)kParM * kParWMax * topk);
