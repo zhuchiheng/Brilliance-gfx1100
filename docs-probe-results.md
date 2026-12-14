@@ -4820,3 +4820,55 @@ bf16 再 norm，因为参考实现如此）。**没有原子操作，没有跨 b
 `hipMemcpy2DAsync`，那是 host 侧的 emit 函数里才可用的）。而 emit 函数是 `gen_qsa_select_bf16_emit`，
 它是普通 C++ 函数而不是 kernel —— **所以 dump 应该加在那里，不是加在 `GEN_QSEL` 之后。** 这一轮
 加错了位置。
+## 一百零四、400K 的 KV 不可能全驻留：2.18 GiB 对 1.35 GiB 的余量（2026-12-14）
+
+第一百零三节把三个 QSA kernel 的逻辑都读了，都确定。这一节查「能不能让 400K 的 KV 全驻留」——
+若可以，`qsa_select` 就走 `cached` 路径，与 8K/32K 同构。
+
+### 算一下
+
+    kv_attn: block 4 tokens, page 22.34 KiB, 102400 blocks
+    102400 x 22.34 KiB = 2234 MiB = 2.18 GiB
+
+而启动日志的 VRAM 分配：
+
+    claimable       20.74 GiB
+    vram_weights    19.39 GiB   static + experts
+    --gpu-headroom  512 MiB     left unclaimed on purpose
+
+**余量 = 20.74 − 19.39 − 0.50 = 0.85 GiB，装不下 2.18 GiB。**
+
+**所以 400K 的 KV 全驻留在 VRAM 里是不可能的。** 而 8K 是 `2048 x 22.34 KiB = 45 MiB`、
+32K 是 `179 MiB` —— 两者都装得下。
+
+### 这把分界线解释清楚了
+
+    8K   45 MiB  KV  全驻留  nb 2048   cached=true   稳定
+    32K  179 MiB KV  全驻留  nb 8192   cached=true   稳定
+    400K 2.18 GiB    必须流式  nb 102400 cached=false  不稳定
+
+**分界点不是「ctx > 16384」，而是「KV 是否装得下 VRAM」。** 而它同时决定了 `qsa_select` 的
+`cached = n <= cap`：cap 最多 8192，所以只有 `nb <= 8192`（即 ctx <= 32768）时 `cached` 为真。
+
+**两个条件在 32K/400K 之间同时翻转，所以从外面看它们分不开。**
+
+### 但第九十六节已经分过一次
+
+8K 用 `kv-resident: 4096` 强制流式，miss 率 12.37%，**输出仍然确定**。所以「KV 流式」本身不是
+原因 —— 那次 8K 的 `nb` 仍是 2048，`cached` 仍为真。
+
+**所以真正的分界量是 `cached`，即 `nb <= 8192`。而 `cached` 只影响 `qsa_select` 一处。**
+
+### 这一节之后
+
+**「让 400K 全驻留」这条路被证否（2.18 GiB 装不进 0.85 GiB 的余量）。** 而 `cached` 是唯一在
+32K 与 400K 之间翻转、且只影响 QSA selection 的机制。
+
+**所以缺陷几乎确定在 `qsa_select` 的未缓存路径。** 而那条路径（第一百节读过）的逻辑是确定的 ——
+这意味着缺陷是**规模相关**的：`nb = 102400` 时 emit 要跑 400 轮，每轮 4 次同步，共 1600 次；
+而 32K 只有 32 轮。
+
+**下一步该做的是把 `sel` 表导出来对比。** 这一轮又试了两次 `hipMemcpy` 与 `hipMemcpy2DAsync`，
+都因为签名或作用域编译失败 —— **`gen_qsa_select_bf16_emit` 虽然看着像 host 函数，但它和 kernel
+在同一个 .hip 翻译单元里，`hipMemcpy*` 的 host 版本在这个编译配置下不可见。** 要 dump 得用
+`gen_common.h` 里那套 `gen_emit` 的机制，或者干脆在 `gen_rows.cpp`（真正的 host 侧）里包一层。
