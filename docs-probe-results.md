@@ -3177,3 +3177,49 @@ probabilities is >= 0.850」）。`max` 就是这个上限。
 acceptance 与 verify 成本的平衡，需要单独一轮（而且要验证 8K 哈希不变）。
 
 **这一节的价值是排除了一个方向**：投机上限不是瓶颈，所以不必再往「更深/更浅的 draft 链」上想。
+## 六十六、CPU 是 Ryzen 7 8845H 移动 APU：单 L3 域 16 MiB，亲和性无空间（2026-12-14）
+
+前二十二轮从没查过这台机器本身的 CPU。`BRILLIANCE_PRIORITY` 与 `BRILLIANCE_CPUS` 是配置层
+杠杆，与唯一生效过的电源计划同类，所以这一节把两者都测了。
+
+### 优先级：high 反而更慢
+
+    above（默认） 中位 219.80   226.1 / 216.1 / 203.9 / 229.2 / 219.8   var 1.12   AboveNormal
+    high          中位 200.80   224.6 / 198.5 / 194.2 / 200.8 / 213.9   var 1.16   High
+
+**`high` 慢 8.6%。** 两个进程都确认了 `PriorityClass` 真的变了（不是配置没生效）。可能的原因：
+`high` 让引擎的主机线程抢占了 HIP 运行时的线程，而 400K 时 `kv_resolve` 的 USB4 拷贝要靠那些
+线程。默认的 above-normal 是对的，不动。
+
+### CPU 亲和性：只有一个 L3 域，无空间
+
+    process: running on CPUs 0-15 (BRILLIANCE_CPUS=l3:0, L3 domain 0). L3 domains: l3:0 = 0-15 (16 MiB)
+
+`BRILLIANCE_CPUS` 支持 `l3:N`（第 N 个 L3 域）和 `vcache`（L3 最大的那个域，9950X3D 的
+V-Cache CCD）。这台机器是 **Ryzen 7 8845H**：8 核 16 线程的移动 APU，**只有一个 L3 域，16 MiB**。
+所以 `l3:0` 就是全部，`vcache` 与它相同，没有可选的域。
+
+**这个杠杆在这里不存在。** 而 16 MiB 的 L3 也解释了一件事：`qsa_score` 要读 24.5 MB 的 key，
+装不进 L3，每次都从 HBM 取 —— 55 节那个 53 GB/s 是在这个前提下的数字。
+
+### 集显已经被隐藏
+
+引擎启动时警告过：
+
+    W device: HIP shows integrated GPU 1 beside 1 discrete card(s). The engine does not run on it,
+      but it divides d-memory limit, turns elastic memory off and can abort a free
+
+但 `HIP_VISIBLE_DEVICES=0` 之后日志变成 `HIP virtual memory is on (one device visible)`，只列
+`1 device(s) [0:gfx1100]`。**所以 780M 不影响当前运行。**
+
+### 一个之前没注意的约束
+
+    device: this process may pin 11.15 GiB of host memory: the 13.15 GiB shared-memory budget / 1 device(s) - 2.00 GiB
+    fleet: host budget 20.86 GiB, held to the 11.15 GiB this process may pin
+
+**这台机器的主机内存预算是 20.86 GiB，进程最多 pin 11.15 GiB。** 而 400K 上下文的 KV 主机镜像
+要走这个预算 —— 这是 `kv_resolve` 为什么用 USB4 主机镜像、以及为什么它有 15% miss 的背景。
+
+### 这一节的净结果
+
+**两个配置杠杆都排除了**：`high` 更慢 8.6%，CPU 亲和性无可选域。累计排除 14 个方向。
