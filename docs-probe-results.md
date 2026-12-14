@@ -4126,3 +4126,45 @@ suffix、adaptive depth、hybrid、miss 数、lawless 深度、mode —— 六�
 
 `MODE_TRACE` 已回退。**没有优化，但撤回了一个错误结论，并记录了一个真实的（与双峰无关的）
 低效：greedy 路径单线程串行。**
+## 八十九、修了 spechub 的 greedy 单线程路径：A/B 无收益（2026-12-14）
+
+第八十八节发现 `plugin/spechub/spechub.hip` L440-447 的 greedy 路径只有 `tid == 0` 干活，其余
+线程空转，而 `steps` 个轮次串行。这一节把它并行化并做了严格 A/B。
+
+### 改动
+
+    - if (tid == 0)
+    -     for (int64_t l = 0; l < steps; ++l)
+    -         rad_dflash_couple_step(..., tok[l], st0 + l * st_round);
+    + for (int64_t l = tid; l < steps; l += kDfThreads)
+    +     rad_dflash_couple_step(..., tok[l], st0 + l * st_round);
+
+依据是 `abi/rad_spechub.h` L354-358：mode 0 时那个函数写完自己的 `s` 就返回
+
+    if (d.mode != 1) { s->status = 0; s->x = greedy_x; return greedy_x; }
+
+所以第 `l` 轮只碰 `st0 + l * st_round` 与 `tok[l]`，轮次之间无依赖，一个线程一轮是同样的工作。
+
+### A/B（各 14 次，丢弃 n<200 的）
+
+    baseline_serial   中位 230.26   101.0-333.6   11 次有效   6 次高态
+    parallel          中位 228.00   100.4-328.4   11 次有效   6 次高态
+
+**无差异，高态次数也一样。** 改动已回退。
+
+### 为什么它没用
+
+**那条路径的开销可以忽略。** `steps` 是 lawless 深度（3），每个 step 在 mode 0 下只写两个字段
+就返回 —— 三个这样的调用，即使串行，也不足以进入一个 200 token 请求的可见成本。
+
+**而它同时证明了「greedy 路径」不是双峰的原因** —— 并行化它没有改变高态/低态的比例（6/11 两边
+相同）。**这是第七个被排除的候选。**
+
+### 八K 哈希
+
+改动期间验过：`E7E46DAD1DEA982B`，1516 字符，430.83 tok/s，与基线一致。
+
+### 这一节的账
+
+**一个真实但无关紧要的低效被修了又退回。** 修它的过程给出了一个有用的否定：greedy 路径不是
+双峰的开关，而这一点之前只能猜。
