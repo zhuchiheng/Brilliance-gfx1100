@@ -3089,7 +3089,12 @@ int Engine::step_loop() {
             const int n = (v && *v) ? (int)std::strtol(v, nullptr, 10) : 32;
             return n > 0 ? n : 32;
         }();
-        if (cfg_.profile_ops && b->step > 0 && (b->step % prof_every) == 0)
+        /* BRILLIANCE (PROFILE_PREFILL): `b->step > 0` excluded step 0, and one request's whole prefill
+         * runs inside step 0 (195 chunks at 400K). So every profile this project ever took was decode
+         * geometry -- q_len=1 -- while prefill's 95 s was never seen, and prefill is 99.2% of the wait.
+         * RADIANCE_PROFILE_PREFILL lets step 0 dump as well, so the prefill op mix can be measured. */
+        static const bool prof_step0 = std::getenv("RADIANCE_PROFILE_PREFILL") != nullptr;
+        if (cfg_.profile_ops && (b->step > 0 || prof_step0) && (b->step % prof_every) == 0)
             for (auto& rk : ranks_) rk->ctx.dump_profile();
 
         /* One line per step at -vv, the only log view of the loop itself. */
