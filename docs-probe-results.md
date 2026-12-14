@@ -4333,3 +4333,62 @@ stands」）—— 提案数来自那个 walk，不是来自 `couple_step`。**�
 二分条件（8K 稳 / 400K 不稳）。** 下一轮该做的是：在 400K 下把 `temperature` 与 `top_k` 之外
 还可能引入非确定性的东西逐个关掉（`--draft-suffix`、`--draft-hybrid`、投机本身），看哪一个
 让它变确定。
+## 九十四、二分成功：8K 完全确定，400K 完全不确定，差别是 KV miss 率（2026-12-14）
+
+第九十三节发现 `temperature=0` 时 400K 的输出每次不同。这一节做二分。
+
+### 一、关掉 suffix 与 hybrid 不解决
+
+    draft-suffix off + draft-hybrid off，400K 连跑六次：
+
+    run 1: 132.80  hash=E1AFF999D66AEB7C  len=510
+    run 2: 110.13  hash=397B73041FA565D7  len=402
+    run 3: 108.12  hash=1D0A7EBBB46C144C  len=705
+    run 4: 134.43  hash=C509D3F01A3FF0FB  len=510
+    run 5: 115.87  hash=31411C5CCB9AAC18  len=381
+    run 6: 107.39  hash=94F8D7462B2C1913  len=418
+
+**仍然六种文本。** 但注意：六次全部落在低态（107-134），没有一次高态。**所以 suffix 与 hybrid
+与「高态」有关，但不是非确定性的来源。**
+
+### 二、8K 完全确定
+
+同一引擎、同一配置、`temperature=0`，8K 连跑六次：
+
+    run 1: 433.25  hash=E7E46DAD1DEA982B  len=1516
+    run 2: 432.11  hash=E7E46DAD1DEA982B  len=1516
+    run 3: 431.88  hash=E7E46DAD1DEA982B  len=1516
+    run 4: 431.62  hash=E7E46DAD1DEA982B  len=1516
+    run 5: 432.37  hash=E7E46DAD1DEA982B  len=1516
+    run 6: 433.00  hash=E7E46DAD1DEA982B  len=1516
+
+**六次逐位一致，速度方差 0.4%。**
+
+### 三、差别是 KV 的 miss 率
+
+    8K:   lookups=28514280  misses=128137  = 0.45%
+    400K: lookups= 9916062  misses=860100  = 8.67%
+
+**8K 时 KV 常驻 ring（16384 blocks = 65536 token，装得下 8192），miss 率 0.45%；400K 时
+ctx 409600 远超 ring，miss 率 8.67% —— 差 19 倍。**
+
+### 结论：非确定性来自 KV 在 ring 与主机镜像之间的换进换出
+
+`kv_resolve` 把一个 miss 的 block 放到 ring 的哪个 slot，取决于 CLOCK 的 heat 计数与当时的
+占用分布。**同一个逻辑 block 在不同运行里可能落到不同 slot，而 attention 的浮点归约顺序随
+物理位置变，所以输出不同。**
+
+**这与第九十二节的推断不冲突，但把根因从「GPU 浮点归约不可复现」精确到了「KV 的物理位置每次
+不同」。** 前者是硬件性质、无法改；后者是**引擎的缓存策略**，理论上可以让它确定（比如按 block
+id 固定映射到 slot），代价是命中率。
+
+### 这一节之后
+
+**目标从「追 2 倍速度差」变成了一个明确的工程问题：**
+
+- **现象**：400K、greedy、同一 prompt，输出每次不同。
+- **根因**：KV block 的 ring slot 由 CLOCK 决定，每次运行不同。
+- **代价**：同一问题不同答案，而且速度双峰（内容不同 → draft walk 长度不同）。
+- **可能的修法**：让 slot 映射确定（牺牲命中率），或者接受它（投机解码本来就不是逐位确定的）。
+
+**而这不是性能优化 —— 它是正确性与吞吐的取舍，需要用户决定取哪一边。**
