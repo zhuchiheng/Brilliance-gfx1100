@@ -180,10 +180,19 @@ __global__ __launch_bounds__(kThreads) void qsa_score_kernel(
 #pragma unroll
             for (int mi = 0; mi < kQT; ++mi) {
                 if (mi >= nq) break;
-                /* Every head's dot first, then one butterfly over all of them: five dependent steps
-                 * with HEADS independent shuffles each, instead of a HEADS * 5 chain. Same values in
-                 * the same order, so bit-identical. HEADS is a template parameter so dv[] and qv
-                 * stay in registers. */
+                /* BRILLIANCE (QSA_QUAD, from Strata-rdna3's block_scores_rows_kernel): reduce-SCATTER
+                 * instead of reduce-broadcast. The old form ran all five butterfly steps on every
+                 * head -- 5 x HEADS shuffles -- and left every lane holding all HEADS sums, of which
+                 * only lane 0's were used. Here lane bit 4 picks the head pair and bit 3 picks within
+                 * it, so after xor 16 and xor 8 each lane holds exactly ONE head's partial and the
+                 * remaining three steps (xor 4, 2, 1) run once instead of HEADS times: 5 shuffles
+                 * cover all four heads' xor-16 and xor-8 (2 + 2), then 3 more, then 3 gathers from
+                 * lane 8h to lane 0 -- 10 instead of 20.
+                 *
+                 * Bit-exactness: every sum adds the same two operands in the same order as the
+                 * broadcast form, because the butterfly's pairing is unchanged -- only WHICH lane
+                 * carries a given head's running sum moves. The final relu-and-add over heads runs
+                 * in head order on lane 0, as before. */
                 float dv[HEADS];
 #pragma unroll
                 for (int h = 0; h < HEADS; ++h) {
@@ -192,21 +201,34 @@ __global__ __launch_bounds__(kThreads) void qsa_score_kernel(
                     for (int j = 0; j < VPL; ++j) d = fmaf(qv[mi][h][j], kv[j], d);
                     dv[h] = d;
                 }
+                /* xor 16: lanes 0-15 keep heads 0,1; lanes 16-31 keep heads 2,3. Two shuffles
+                 * carry both halves of each pair (head h travels with head h^2). */
+                const bool hi16 = (lane & 16) != 0;
+                float r2[2];
 #pragma unroll
-                for (int h = 0; h < HEADS; ++h) dv[h] += swap16(dv[h]);       /* xor 16 */
-#pragma unroll
-                for (int h = 0; h < HEADS; ++h) dv[h] = halo_dpp_xor_add<0x168>(dv[h]);   /* xor 8 */
-#pragma unroll
-                for (int h = 0; h < HEADS; ++h) dv[h] = halo_dpp_xor_add<0x164>(dv[h]);   /* xor 4 */
-#pragma unroll
-                for (int h = 0; h < HEADS; ++h) dv[h] = halo_dpp_xor_add<0x162>(dv[h]);   /* xor 2 */
-#pragma unroll
-                for (int h = 0; h < HEADS; ++h) dv[h] = halo_dpp_xor_add<0x161>(dv[h]);   /* xor 1 */
-                /* Every lane holds the full reduction; lane 0 stores. */
-                float s = 0.0f;
-#pragma unroll
-                for (int h = 0; h < HEADS; ++h) s += fmaxf(dv[h], 0.0f);
-                if (lane == 0) out[(size_t)(m + mi) * out_ld + b] = s * inv;
+                for (int i = 0; i < 2; ++i)
+                    r2[i] = (hi16 ? dv[i + 2] : dv[i]) + swap16(hi16 ? dv[i] : dv[i + 2]);
+                /* xor 8: lanes 0-7 and 16-23 keep the first head of their pair, the rest the
+                 * second. */
+                const bool hi8 = (lane & 8) != 0;
+                float r = (hi8 ? r2[1] : r2[0]) + halo_xor_lane<8>(hi8 ? r2[0] : r2[1]);
+                /* The remaining three steps: every lane now carries one head's sum. */
+                r = halo_dpp_xor_add<0x164>(r);   /* xor 4 */
+                r = halo_dpp_xor_add<0x162>(r);   /* xor 2 */
+                r = halo_dpp_xor_add<0x161>(r);   /* xor 1 */
+                /* Lane 8h holds head h's full sum. Gather the three others to lane 0 and add the
+                 * relus in head order, as the broadcast form did. */
+                const float s1 = __shfl(r, 8, 32);
+                const float s2 = __shfl(r, 16, 32);
+                const float s3 = __shfl(r, 24, 32);
+                if (lane == 0) {
+                    float s = 0.0f;
+                    s += fmaxf(r,  0.0f);
+                    s += fmaxf(s1, 0.0f);
+                    s += fmaxf(s2, 0.0f);
+                    s += fmaxf(s3, 0.0f);
+                    out[(size_t)(m + mi) * out_ld + b] = s * inv;
+                }
             }
         }
         m = mend;
