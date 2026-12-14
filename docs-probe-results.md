@@ -10244,3 +10244,84 @@ J0 的三条战略结论我独立复核后全部成立（除 J0-3 的数字）�
 
 **基线（核查期间未变）：8K decode 419-429 tok/s、哈希 `E7E46DAD1DEA982B`、rad-kbench 2117/2117、
 400K decode 246-253 tok/s、256K prefill 38.84 s、服务 8099 全程在线。**
+## 一百九十三、F6 落地：启动横幅打印 n-gram 表的缓存状态（2026-12-14）
+
+`docs-ideas-50.md` 核查后剩下的 6 条可做项里，F6 是成本最低的一条（加一段日志）。
+
+### 一、动机
+
+第 163-165 节与第 190 节各栽过一次「冷缓存误判」：
+
+    冷缓存: 6980 token / 1330 ms = 5248 tok/s   （被误读为「8K prefill 慢 26%」）
+    暖缓存: 6980 token / 1111 ms = 6283 tok/s   （真实差距是 11%）
+
+**两次都是因为同一份数据、不同缓存状态，而日志里没有任何字段能区分。** 所以每次测量都要靠人记。
+
+### 二、实现
+
+在 `core/engine_bringup.cpp` 的 `Engine::table_file_map`（n-gram 表映射完成、原有
+`placement: n-gram table read from ...` 之后）加一段探测：
+
+    /* BRILLIANCE (NGRAM_CACHE): say whether the table's pages are in the OS file cache right now ...
+     * The probe is four 64 KiB reads spread across the file, timed: a cached page returns in
+     * microseconds, a cold one waits for the drive. ... reads are spread to the start, a quarter,
+     * a half and the end. */
+    if (n >= (int64_t)4 * 65536) {
+        const int64_t offs[4] = { 0, n / 4, n / 2, n - 65536 };
+        ... 各读 64 KiB 并计时 ...
+    }
+    RAD_INFO("placement: n-gram table cache: %s (%.0f us a 64 KiB read, %d of 4 probes)",
+             per_read_us > 150.0 ? "COLD -- the first prefill will pay for it" : "warm",
+             per_read_us, probe_ok);
+
+**为什么用计时而不是查系统 API：** 用户态没有可靠的「这个文件的页在不在 Standby 缓存里」的接口
+（`RAMMap` 未装，`Get-Counter` 的 Cache 计数器给的是全局值）。而「读一小块并计时」是**无依赖、可移植、
+且直接测的就是我们关心的那个属性**（第一次真读要等多久）。
+
+**为什么探 4 个位置：** 一个文件头热、尾冷是可能的。四点是 start / 1/4 / 1/2 / end。
+
+**为什么阈值 150 µs：** 64 KiB 从 NVMe/SATA 冷读约 200-2000 µs，命中缓存约 5-50 µs。150 µs 是宽松的
+分界 —— 这个标签只为标出**明显**的冷启动，不是给边界情况评分。
+
+### 三、实测（双向验证）
+
+**冷启动（首次加载这个表）：**
+
+    I placement: n-gram table cache: COLD -- the first prefill will pay for it (326 us a 64 KiB read, 3 of 4 probes)
+
+**然后跑一次 8K prefill 把表读热：**
+
+    首次 prefill: 1317 ms
+
+**再跑一次：**
+
+    第二次 prefill: 1127 ms     （差 190 ms，正是那个冷读代价）
+
+**重启进程（此时表已在 OS 缓存里）：**
+
+    I placement: n-gram table cache: warm (18 us a 64 KiB read, 3 of 4 probes)
+
+**所以：18 µs（暖）对 326 µs（冷），相差 18 倍，与 1317 vs 1127 ms 的 190 ms 方向一致。**
+
+### 四、三项验证
+
+    8K decode（3 次）:  420.09 / 422.26 / 428.52   中位 422.26   （基线 429，噪声内）
+    8K prefill（3 次）: 1114 / 1109 / 1117 ms      中位 1114     （基线 1111，噪声内）
+    哈希:              E7E46DAD1DEA982B（3 次全同）
+    rad-kbench:        2117 checked, 2117 passed, 0 failed, worst rel_l2 4.270e-03
+
+**纯日志改动，不影响任何计算路径。**
+
+### 五、一个操作教训
+
+**第一次跑 kbench 时它崩溃了（`Exception Code: 0xE06D7363`），原因是 f6 实例还占着 22 GiB 显存，
+kbench 要显存所以 abort。停掉实例后 2117/2117 通过。**
+
+**所以：kbench 必须在没有引擎实例运行时跑。** 这条以前没记过，现在记下来。
+
+### 六、合入
+
+**分支 `exp/f6-ngram-cache-banner-20261214` → main。**
+
+**而它的价值不在性能，而在**让每一次测量自带口径** —— 从此 `docs-probe-results.md` 里凡是引用
+prefill 数字的地方，都能从启动日志里查到那次是冷还是暖。**
