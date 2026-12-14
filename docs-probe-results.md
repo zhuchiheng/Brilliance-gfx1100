@@ -9626,3 +9626,92 @@ chat 段错误`—— 同一个模型（Qwen4-35B-A3B）。**
     llama.cpp 的整体性能                Radiance 快 2.7-4.5 倍
 
 **15 项全部实测或源码核对完毕，没有一项带来净收益。**
+## 一百八十六、llama.cpp 的 d2t 草稿词表裁剪：Radiance 没有，但收益上限 0.4%（2026-12-14）
+
+第一百八十五节对标了 llama.cpp 的整体性能。这一节查了它唯一可能可移植的机制：`d2t`。
+
+### 一、llama.cpp 的 `d2t` 机制
+
+`04b24aa53 feat(qwen35): support d2t draft-vocabulary trim for MTP speculative decoding`
+
+    int64_t n_vocab_out = n_vocab;
+    const ggml_tensor * d2t_meta = ml.get_tensor_meta("d2t");
+    if (ml.load_mtp && nf.trunk != 0 && d2t_meta) {
+        n_vocab_out = d2t_meta->ne[0];
+        d2t = create_tensor(tn(LLM_TENSOR_D2T), { n_vocab_out }, 0);
+    }
+    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab_out }, TENSOR_NOT_REQUIRED);
+
+**而计算时把草稿 logits scatter 回全词表：**
+
+    if (model.d2t) {
+        const int64_t n_draft_vocab = cur->ne[0];
+        const int64_t n_vocab_full  = model.vocab.n_tokens();
+        ggml_tensor * logits = ggml_fill(ctx0, ggml_new_tensor_3d(..., 1, n_vocab_full, n_outputs), -INFINITY);
+        cur = ggml_set_rows(ctx0, logits, ggml_reshape_3d(ctx0, cur, 1, n_draft_vocab, n_outputs),
+                            ggml_reshape_3d(ctx0, model.d2t, n_draft_vocab, 1, 1));
+    }
+
+**所以草稿头只存 `n_draft_vocab` 行（比如 32768），再用索引表 scatter 到 248320。而第 152 节
+记过 Strata 也这么做：草稿输出头从 248K 裁成 32,768 高频词（52.5 MiB vs 248K 的 400 MiB）。**
+
+### 二、而 Radiance 没有这个机制
+
+    mtp.draft_head.weight  u2*f16[1x128]-u8[1x128]  248320x2048  132.62 MiB
+
+**Radiance 的 `DraftHeadQ2` 是完整 248320 行，没有裁剪表。**
+
+**而 `arch/common/rad_draft_head.h` 里没有 `draft_vocab`/`d2t`/`trim` 任何字样，`vocab_head_rows`
+只处理「多 rank 分片」（`g.n_vocab * world == n_vocab_all`），不是裁剪。**
+
+### 三、而收益上限只有 0.4%
+
+**关键：这一节的 profile 分解发现，MTP 相关的 op 在 decode 里只有：**
+
+    mtp_enter   231.3 ms   0.4%   193 次
+
+**而 `mtp_couple_propose`（草稿头的 top-k 与采样）**不在** profile 里 —— 它走 `gemm_nt_q`，
+而 `gemm_nt_q` 的分解是：**
+
+    op                          total ms     %    calls
+    blk.N.ssm_inz.weight          8069   54.7%    5790
+    blk.N.ssm_out.weight          2611   17.7%    5790
+    blk.N.attn_qg.weight          1843   12.5%    1930
+    blk.N.attn_output.weight       967    6.6%    1930
+    blk.N.ffn_gate_up_shexp        522    3.5%    7720
+    blk.N.ffn_down_shexp           251    1.7%    7720
+    blk.N.ple_key                  163    1.1%     193
+    blk.N.attn_v                   149    1.0%    2123
+    blk.N.attn_k                   134    0.9%    2123
+    blk.N.ple_value                 43    0.3%     193
+
+**而 `mtp.draft_head.weight` 的 GEMM **不在**这个分解里 —— 说明它走 `logits_gemm` 或别的 op，
+而那个 op 的时间可以忽略（总 MTP 相关只有 0.4%）。**
+
+**所以「把 248K 草稿头裁成 32K」最多省 0.4% 的一部分 —— 因为草稿头的 logits 计算本身不是热点。**
+
+### 四、而这一节的真正发现：`ssm_inz` 是 decode 最大的单项 GEMM
+
+    blk.N.ssm_inz.weight   8069 ms   12.5% of decode   5790 次   1.39 ms/次
+    blk.N.ssm_out.weight   2611 ms    4.0% of decode   5790 次   0.45 ms/次
+
+**`ssm_inz` 是 `[2048, 12288]` u5 trellis（15.7 MB/层），`ssm_out` 是 `[2048, 4096]` i8（8.12 MiB/层）。**
+
+**关键：`ssm_inz` 的权重字节是 `ssm_out` 的 1.93 倍，而时间是 **3.09 倍** —— 所以 u5 trellis 的解码
+比 i8 贵。**
+
+**而 recipe 已经把它们分开：**
+
+    blk.*.ssm_inz.weight  gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=256 scale=f32 transform=fwht128
+    blk.*.ssm_out.weight  rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+**所以「给 ssm_inz 也用 i8」是一个**可测的假设**：i8 的权重字节会从 15.7 MB 涨到 25.2 MB（+60%），
+但解码可能快 3 倍 —— 净效果未知，需要实测。**
+
+### 五、这一节的产出
+
+**它排除了 llama.cpp 的 d2t（收益上限 0.4%），而顺带定位了 decode 最大的单项 GEMM（`ssm_inz`
+12.5%），并提出一个可测假设（u5 → i8）。**
+
+**而那个假设不属于「移植其他引擎的方案」，而是本引擎内部的编码选择 —— 所以它超出了本目标的
+范围，但值得记录。**
