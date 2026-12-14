@@ -7639,3 +7639,72 @@ recipe 去掉它的规则，它就保持 checkpoint 原样（797 kept），于�
     E:\mtp-final.rad        39.68 GiB  保留（负优化证据）
     D:\software\mtp-qwen4    5.11 GiB  保留（1.717 GB 正确权重 + 540 张量映射 + recipe）
     D 盘 88.4 GiB / E 盘 1868 GiB 剩余
+## 一百五十八、第一百五十七节漏掉了一个事实：新容器连 draft_head 都没有（2026-12-14）
+
+第一百五十七节说「不含 recipe 规则 -> 丢 coupled planes」。这一节查清了更基本的事实。
+
+### 一、新容器的 mtp 张量清单
+
+    mtp.attn_hc_{down,inject,norm,up}      ✓
+    mtp.ffn_hc_{down,inject,norm,up}       ✓
+    mtp.output_hc_{down,norm,up}           ✓
+    mtp.fc_embedding / fc_hidden           ✓
+    mtp.pre_fc_norm_{embedding,hidden}     ✓
+    mtp.draft_head                         ✗ 缺失
+
+**16 个 mtp 张量在，`mtp.draft_head` 不在。所以丢的不只是 coupled planes，是整个 2-bit 草稿头。**
+
+**而 `draft_head` 缺失的直接后果是：`mtp_draft_head_q2` 返回 false，`MtpHcBlock` 的
+`declare_gemm` 走 `head_bf16` 或 w2a8 之外的路径，coupling 自然不成立。**
+
+### 二、而 checkpoint 里根本没有 draft_head
+
+    mtp-manifest.json 里含 draft_head 的张量: 0
+
+**新 MTP 头的 31 个张量不含 `mtp.draft_head.weight` —— 因为新头用 trunk 的 `lm_head.weight`
+（`MtpHcBlock::head_name` 返回 `mtp.draft_head.weight`，而 `mtp_draft_head_q2` 用
+`map_copy(b, head, lm)` 从 `lm_head` 建立它）。**
+
+**所以 `draft_head` 只能来自两处：**
+
+1. **`--reuse` 容器拷贝**（原容器有，u2 格式）
+2. **从 checkpoint 的 `lm_head.weight` 重新量化**（但那要走 w2a8 那条路径 —— 正是冲突源）
+
+### 三、而 `--reuse` 没拷贝它
+
+`--reuse` 的条件是「same encoding, quantiser, options and shape」。而我上次的 recipe **不含**
+`draft_head` 规则，于是声明时它的期望 encoding 是「checkpoint 原样」，与容器里的 u2 不匹配 ——
+所以拷贝被跳过，而它又不在 `--changed` 里，最终既没转换也没拷贝。
+
+**这是一个三选一的死角：**
+
+    recipe 有规则      -> 声明冲突（w2a8 vs u2 的 tag 不一致）
+    recipe 无规则      -> 期望 encoding 与容器不符 -> 不拷贝 -> 丢失
+    加入 --changed     -> 从 checkpoint 转换，而 checkpoint 没有它 -> 失败
+
+### 四、原容器是怎么做到的
+
+    created by    rad-convert Nov 29 2026 from work/ou-hf
+    recipe        26 line(s)，含 mtp.draft_head.weight rtn codes=u2 zero=u8 group=128 scale=f16
+
+**2026-11-29 的转换用**同样含规则的 recipe**成功了，而 `rad_draft_head.h` 从 0.4.0-rc1 起
+从未改过。**
+
+**所以差别不在那份代码，而在 `work/ou-hf` 那个 checkpoint 目录 —— 它已经不存在了。**
+
+**而 `work/ou-hf` 是 HF 原始 checkpoint，含 `lm_head.weight`（新 MTP 头也含）。所以我现在的
+稀疏 checkpoint 里 `lm_head.weight` 是**空洞**（我没写它的数据），导致 `map_copy` 无法建立
+`draft_head`。**
+
+### 五、所以下一步是明确的
+
+**把 checkpoint 的 `lm_head.weight` 真实数据也写进稀疏文件**（它是 248320×2048 bf16 = 1.02 GB），
+这样 `map_copy(b, "mtp.draft_head.weight", "lm_head.weight")` 就有源可读，`draft_head` 会被
+正确量化成 u2，coupled planes 也随之声明。
+
+**而 1.02 GB 的下载 + 写入是可以接受的（相比 113.65 GB）。**
+
+### 六、这一节的价值
+
+**它把「两条路都是负优化」修正为「我漏了一个张量的数据」。** 而那个张量是 `lm_head.weight`，
+1.02 GB，在 shard 33 里。
