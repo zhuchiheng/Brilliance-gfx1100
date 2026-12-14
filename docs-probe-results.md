@@ -6761,3 +6761,72 @@ indexer 与专家。**
 
 **这一节的边界：它把「换新 MTP」从「需要架构升级」修正为「只需换权重」，而那是用户能提供的
 东西（权重文件），不是我能自己造的。**
+## 一百四十六、词表裁剪要改三处，而 Radiance 只有 vocab_off 没有映射（2026-12-14）
+
+第一百四十五节确认架构已就位、hipfire 有现成的表。这一节查移植的实际工作量。
+
+### 一、投影宽度已经参数化
+
+`arch/common/rad_draft_head.h` L185 的 `declare_weights` 接受 `hrows`：
+
+    int declare_weights(RadBuilder* b, const char* dhn, const char* scale_name,
+                        int64_t hrows, int64_t K, int shard, RadWeightGroup grp, ...)
+
+而 `rad_block_mtp_hc.h` L358-360 决定它：
+
+    const bool dh_shard = head_sharded(g) && w.dpair && w.dgath;
+    const int64_t hrows = dh_shard ? g.n_vocab : g.n_vocab_all;     /* 248320 */
+
+**所以把 `hrows` 从 248320 改成 65536 就能让投影只算 65536 行 —— 这是**一处**改动。**
+
+### 二、但「只算前 65536 行」不等于「算高频词」
+
+**`mtp.draft_head.weight` 的物理布局是全词表 248320 行。只声明前 65536 行，读到的是 id
+0..65535，而不是统计出来的高频词。**
+
+**所以需要一份映射：子集第 i 个 -> 全词表 id。**
+
+### 三、而 Radiance 没有映射机制，只有连续偏移
+
+`DraftTopK::declare_topk`（L33-51）的参数只有 `vocab_off`：
+
+    RAD_INT("vocab_off", g.vocab_off)
+
+而 `vocab_head_sharded`（`rad_arch.h` L1587）要求 `g.vocab_off == g.rank * g.n_vocab` ——
+**那是连续等分，不是任意子集。**
+
+**所以裁剪需要新增的东西：**
+
+    1. 一个 vocab_map 缓冲（[65536] u32，子集位置 -> 全词表 id）
+    2. dhead 的投影用「抽行」而不是「取前 N 行」（权重需要按 map 重排，或在加载时抽）
+    3. topk 之后把子集 id 经 map 转成全词表 id（现在只有 + vocab_off）
+
+**而 hipfire 的做法正是这三步：`lm_head_draft_vocab_map` 是 host 侧 u32 数组，加载时
+device-to-device 从 trunk lm_head 抽行，topk 之后经 map 转回。**
+
+### 四、诚实的工作量评估
+
+**这是这一百多轮里第一次遇到「需要新增一个数据结构 + 改三处」的改动。而它的收益：**
+
+    当前：mtp_couple_propose 7 轮 x 20.38 us，draft_head GEMM 50.67 us（N=248320）
+    裁剪后：N 从 248320 降到 65536，投影时间约 1/3.8
+
+**而 `mtp.draft_head.weight` 的 50.67 us 在一次 400K decode 步（约 3950 us）里占 1.3%。
+七轮 couple_propose 的 143 us 占 3.6%。**
+
+**所以词表裁剪的**上限**收益是 3.6% 的 74%（如果 65536 是 26% 的宽度）= 2.7%。**
+
+**而 hipfire 的笔记说「lm_head 只占 3.4% 的带宽，不是瓶颈」（第一百四十四节引过）。**
+
+**结论：这个词表裁剪的收益上限约 2-3%，而代价是新增一个 map 结构 + 改三处 + 重新验证哈希。
+它的性价比远低于「换新 MTP 权重」（那个直接提升接受率，是 84% 的 verify forward 的杠杆）。**
+
+### 五、所以我的建议
+
+**不做词表裁剪，先等新 MTP 权重。** 理由：
+
+1. 接受率是杠杆（hipfire：trunk verify forward 占 84%，`τ` 是唯一真杠杆）；
+2. 词表裁剪是 3% 切片上的 2-3%；
+3. 新 MTP 权重是纯替换，架构已支持。
+
+**而这一节的价值是：把「词表裁剪」从一个看起来诱人的方向，量化为「上限 2-3%、代价是三处改动」。**
