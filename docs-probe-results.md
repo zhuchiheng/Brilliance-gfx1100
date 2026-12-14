@@ -4046,3 +4046,41 @@ spechub 里 `mode` 的写入条件，那需要读插件代码（`spechub/` 下�
 **低态（全程 4）与高态（3-8 混合）差 2.3 倍，而它不由请求参数决定。** 这意味着任何「改动前后
 对比」如果两边落在不同的运行形态上，结论就是反的。**第 77 节那个「1.44x 方差」是这个切换的
 偶然结果，不是稳定的协议。**
+## 八十七、lawless 的完整链条查通了，而 top_k=1 没有消除双峰（2026-12-14）
+
+第八十六节把 `mode` 追到 spechub，但没找到写入点。这一节查通了整条链：
+
+    core/rad_core.h L1026:      bool greedy() const { return top_k == 1 || temp <= 0.0f; }
+    core/sched/mtp_couple_plan.h L41:
+                                e.req->sp.greedy() ? 0u : 1u     <- mode
+    core/engine_draft.cpp L829: lawless = (couple_draw_stage_[i].mode != 1)
+    core/engine_draft.cpp L215: lawless = depth_block_ ? max : min(3, max)
+    plugin/spechub/spechub.hip L440:  if (d.mode != 1) { ... greedy 路径 ... }
+
+**所以 `temperature=0` → `temp <= 0` → `greedy()` true → `mode=0` → `lawless=1` → 深度 3 →
+`n_tok=4`。整条链是闭合的，而且第五十五到八十五节猜的那些都不是它。**
+
+### 但显式 top_k=1 没有消除双峰
+
+`greedy()` 有两个条件，`top_k == 1` 是另一个。显式传 `top_k=1` 加上 `temperature=0`，两个条件
+都满足：
+
+    top_k=1 + temp=0:  n_tok 分布 {3: 4, 4: 97, 8: 24}   mean=4.74
+    只传 temp=0:       n_tok 分布 {2: 1, 3: 10, 4: 9, 5: 1, 8: 33}   mean=6.24
+
+**分布确实转向以 4 为主（97 步），但仍有 24 步是 8。而 tok/s 依然是 231.70 / 113.88 /
+216.86 / 106.52 —— 双峰还在。**
+
+**所以 `mode` 不是全步一致的：同一个请求里，有的步走 greedy 路径（lawless，深度 3），有的步
+走采样路径（深度可到 7）。**
+
+### 这一节的结论
+
+**链条查通了，但「同一请求内 mode 会变」这件事还没解释。** 而 `mode` 是每步从 `plan.e` 里的
+`e.req->sp` 读的 —— `sp` 是请求的采样参数，理论上整条请求不变。
+
+**所以要么 `plan.e` 在某些步里没有这个 req（走了别的分支），要么 `couple_draw_stage_` 在那些步
+里没被填。**
+
+**四十轮里所有关于双峰的猜测（suffix、adaptive、hybrid、miss、lawless 深度）现在都有了明确的
+归属：它们都不是开关，开关是「这一步的 mode」。** 而 mode 每步都可能变。
