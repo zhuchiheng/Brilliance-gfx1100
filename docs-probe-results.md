@@ -7567,3 +7567,75 @@ kernel」这一对上不一致。**
     E:\mtp-noexp.rad      39.27 GiB  已删除
     E:\mtp-final.rad      39.68 GiB  保留（作为负优化的证据）
     E: 剩余 1868 GiB
+## 一百五十七、新 MTP 头这条路走完了：两条路都是负优化，基线完好（2026-12-14）
+
+第一百五十六节发现「只换非专家」丢 coupled planes（慢 28%）。这一节试了「保留 draft_head 规则 +
+只改非专家」，并清理后验证基线。
+
+### 一、保留 draft_head 规则仍然冲突
+
+    --recipe base.recipe（26 行，含 draft_head）
+    --changed changed_noexp.txt（29 个非专家）
+
+    E declare: weight 'mtp.draft_head.weight' is wanted in two stored forms:
+        'r4d.w2a8.frag.g128' by gemm_nt_q_w2a8_halo and ...
+
+**所以冲突与「改多少张量」无关，只与**recipe 是否含 draft_head 规则**有关：**
+
+    含 draft_head 规则  -> 声明冲突（rc=1），转换不了
+    不含该规则          -> 转换成功，但容器缺 coupled planes，只能无耦合运行
+
+**这是二选一，两条都是负优化。**
+
+### 二、为什么缺 coupled planes
+
+**`coupled planes` 由 `declare_gemm` 的 w2a8 路径声明（`rad_draft_head.h` L256 的
+`decl_gemm_q(..., "w2a8", ...)`）。而那条路径正是「把 draft_head 量化成 u2」的那条 ——
+recipe 去掉它的规则，它就保持 checkpoint 原样（797 kept），于是不走 w2a8，coupled planes 也就不声明。**
+
+**所以「避免冲突」与「保留 coupling」是同一枚硬币的两面。**
+
+### 三、基线验证：原容器完好
+
+    清理 E:\mtp-ckpt（105.9 GiB，稀疏 checkpoint）后 E 盘回到 1868 GiB
+    原容器起服：speculation: 'mtp' drafts 7 token(s) a step in 7 serial pass(es)
+    8K 三次：428.45 / 425.10 / 427.99 tps，1516 字符，哈希唯一
+    中位 427.99
+
+**对比新容器（313.79 tps / 846 字符）：原容器快 36%，输出长 79%。**
+
+### 四、这条路 12 轮的完整账
+
+    第 146 节  发现上游 0.4.4-0.4.6，猜 sudot4 能作用在 41.2% 上
+    第 147 节  下载 Qwen3.8-Flash-Next 的 MTP（5.214 GB）
+    第 148 节  发现张量名不兼容，判定「需要 360 GB checkpoint」
+    第 149 节  构建补齐 rad-info，发现容器已是新头
+    第 150 节  撤回第 147 节（错仓库），找到 Qwen4-35B-A3B 的 MTP（1.717 GB，正确）
+    第 151 节  判定需要 113.7 GB checkpoint，装不下
+    第 152 节  用 E 盘稀疏 checkpoint 绕过（逻辑 113.65 GB，实际 106 GiB）
+    第 153 节  卡在 draft_head 的 layout_tag 冲突，判定需要改引擎
+    第 154 节  撤回第 153 节（删 recipe 一行就通过声明）
+    第 155 节  发现 GPTQ 无 Hessian 时 5 小时；排除 rtn、--gpus、全 blk.40 rtn
+    第 156 节  「只换非专家」4.3 分钟成功，但慢 28%（丢 coupled planes）
+    第 157 节  保留 draft_head 规则仍冲突；两条路都负优化；基线完好
+
+**12 轮、7 次撤回、1 个 1.717 GB 的正确权重、1 个可复用的稀疏 checkpoint 方法、1 个明确的负面结论。**
+
+### 五、结论
+
+**新 MTP 头在本机不可用，原因是两条路互斥：**
+
+1. **含 draft_head 规则** → 声明冲突（`layout_tag` 不一致，需要改 `rad_builder.cpp` 或
+   `MtpHcBlock::declare`）
+2. **不含该规则** → 能转换，但丢 coupled planes，8K 从 428 掉到 314（-27%）
+
+**而正确做法需要「全量 GPTQ（5 小时）+ 保留规则」—— 但那会撞上第 1 条的冲突。**
+
+**所以除非改引擎，这条路在本机走不通。而改引擎会动所有 IQR 权重的声明规则，风险远超收益。**
+
+### 六、清理与保留
+
+    E:\mtp-ckpt            105.9 GiB  已删除
+    E:\mtp-final.rad        39.68 GiB  保留（负优化证据）
+    D:\software\mtp-qwen4    5.11 GiB  保留（1.717 GB 正确权重 + 540 张量映射 + recipe）
+    D 盘 88.4 GiB / E 盘 1868 GiB 剩余
