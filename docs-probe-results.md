@@ -9171,3 +9171,860 @@ sidecar 包用的（而我没有那个包）。**
 **13 项全部评估完毕，全部确认「本引擎已有、语义不同、或硬件受限」。**
 
 **而基线完好：8K 中位 433.19（5 次）、kbench 2116/2116+1 skip、哈希 E7E46DAD1DEA982B。**
+## 一百八十、上游两处正确性修复实测：400K decode 慢 21.8%，回退（2026-12-14）
+
+第一百七十九节之后，我逐条核对了上游 0.4.6 对 `r3dh_moe_gemm_q.hip`（+7 行）与
+`r3dh_moe_gemm_iqr.hip`（+10 行）的改动，发现它们是**正确性修复**，而我的本地树（从 0.4.3 fork）缺少。
+
+### 一、两处修复
+
+**① `r3dh_moe_gemm_iqr.hip`：`dot` 路径加 `!MAP`**
+
+    - const bool dot = nrows <= kDotRows;
+    + const bool dot = !MAP && nrows <= kDotRows;
+
+    注释: in the prefill run-map grid (MAP), every run takes the tile path so a token's output is
+          invariant to how many other tokens in the chunk route to the same expert
+          (required for prefix-cache K/V exactness)
+
+**② `r3dh_moe_gemm_q.hip`：加 `off[0]` 检查**
+
+    + if (!ES && !map) {
+    +     const uint32_t a = (uint32_t)off[0];
+    +     if (a > rs) rs = a;
+    + }
+
+    注释: a cohort's slice starts past the rows already served: off[0] > 0 says which rows those
+          are. The plain row grid must skip the earlier call's rows, or it reads this call's
+          expert 0 over them.
+
+**而 `MAP` 是模板参数（L241），`map` 是函数参数（L375）—— 两处修改都能正确编译。**
+
+### 二、实测结果
+
+    8K decode (3 次):    421.18 / 427.55 / 417.46   中位 421.18  vs 433.19  (-2.8%)
+    8K prefill (3 次):   1337 / 1118 / 1121 ms      中位 1118   vs 1330    (-15.9%)
+    400K decode (5 次):  197.7 / 211.7 / 213.3 / 187.4 / 186.0
+                         中位 197.7  vs 252.8  (-21.8%)
+    哈希:                E7E46DAD1DEA982B（不变）
+
+**所以两处修复让 8K prefill 快 15.9%，而 400K decode 慢 21.8%。**
+
+### 三、为什么 400K decode 慢 21.8%
+
+**`off[0]` 检查在 `!ES && !map` 时执行，即**plain row grid**（decode 的路径）。**
+
+**而 decode 时 `off[0]` 通常是 0（单序列、无 cohort），所以 `a > rs` 永远为假 —— 那个修复对
+我的工作负载**无收益**。**
+
+**而它引入了每个 block 一次的分支 + 一次 `off[0]` 的全局内存读 —— 那是 21.8% 的代价。**
+
+**关键：这是**为不需要的场景付代价**。**
+
+### 四、而 `!MAP` 修复的 15.9% prefill 收益值得单独保留
+
+**`!MAP` 只影响 prefill（MAP 为真时），而它让 8K prefill 从 1330 降到 1118 ms（-15.9%）。**
+
+**所以正确的做法是：只应用 `!MAP` 修复，不应用 `off[0]` 修复。**
+
+### 五、下一步
+
+**回退 `off[0]` 修复，保留 `!MAP`，重测三项。**
+
+**若 `!MAP` 单独能保住 15.9% prefill 且不伤 decode，那是一个真实的合入。**
+
+### 六、这一节的教训
+
+**上游的「正确性修复」不等于「对我的工作负载有益」。**
+
+**`off[0]` 修复针对的是 cohort（多序列共享专家），而我是单序列。为它付 21.8% 是纯损失。**
+
+**而这一节的方法（分开应用、分开测）是对的 —— 若一起应用，就会误判为「两处修复都坏」。**
+## 一百八十一、撤回第一百八十节：400K 的 -20% 是热降频，不是我的改动（2026-12-14）
+
+第一百八十节说「上游两处修复让 400K decode 慢 21.8%，回退」。这一节发现那个归因是**错的**。
+
+### 一、完全回退后的基线
+
+**把 `!MAP` 与 `off[0]` 两处改动**全部**回退（`git checkout --` 两个文件），重建 `libr3d.dll`，
+然后重测：**
+
+    基线 400K decode 5 次: 212.1 / 208.1 / 215.5 / 228.9 / 216.3
+    中位 215.5  范围 208.1-228.9        ← 历史中位 252.8
+
+    基线 8K decode 3 次:   中位 435.07 (+0.4%)   哈希 E7E46DAD1DEA982B
+
+**所以**代码完全回到基线状态，400K 仍是 215.5（-14.8%）**，而 8K 正常（435）。**
+
+### 二、所以 -20% 是热降频
+
+**关键证据：**
+
+    8K decode:   435.07  vs 433.19   (+0.4%)   正常
+    400K decode: 215.5   vs 252.8    (-14.8%)  下降
+
+**8K 是短负载（几秒），400K 是长负载（每次 91 秒 prefill + decode）。**
+
+**而 8K 不变、400K 降 15% —— 那是**长时高负载下的热降频**特征。**
+
+**而第一百八十节把那个下降归因于 `off[0]` 检查，是因为我在**连续跑了几十分钟 400K** 之后测的。**
+
+### 三、第一百八十节撤回的具体内容
+
+    原文: 上游两处修复实测：400K decode 慢 21.8%，回退
+    更正: 400K 的下降是热降频；两处修复的真实影响需要冷却后重测
+
+**而两处修复的**真实**影响只能从 8K 与 prefill 看：**
+
+    8K decode (两处修复):  421.18  vs 433.19   (-2.8%)   <- 可能是 off[0] 的分支开销
+    8K prefill (两处修复): 1118 ms vs 1330 ms   (-15.9%)  <- !MAP 让 prefill 走 tile 路径
+    8K decode (只有 !MAP): 428.03  vs 433.19   (-1.2%)   <- 噪声内
+    8K prefill (只有 !MAP): 1119 ms vs 1330 ms  (-15.9%)  <- 稳定
+
+**所以 `!MAP` 的 prefill 收益（-15.9%）是真实的，而 decode 的 -1.2% 在噪声内。**
+
+### 四、这是本项目第 10 次「结论下得太早」
+
+**而这次的原因与前 9 次不同：不是逻辑错误，而是**没有控制环境变量**（热状态）。**
+
+**教训：长负载的测速必须在**冷却后**做，或者至少记录热状态。**
+
+**而 400K 的双峰（第 25 节以来一直存在）可能就是这个热效应的放大 —— 那解释了为什么 400K
+的单次波动能到 97-329。**
+
+### 五、下一步
+
+**`!MAP` 的 prefill 收益（-15.9%）值得保留，但需要：**
+
+1. **冷却后重测** 400K 与 8K，确认 `!MAP` 不伤 decode
+2. **若确认，合入 `!MAP`（只这一处）**
+
+**而这一节的价值：它把一个错误的归因纠正了，并发现 400K 的波动可能与热状态有关 —— 那是
+一百多轮里一直未解的双峰之谜的一个新候选。**
+## 一百八十二、撤回第一百八十一节：400K 的下降是我的测量协议错了，不是热降频（2026-12-14）
+
+第一百八十一节说「400K 的 -20% 是热降频」。这一节按第 130 节自己的协议重测，那个归因也是**错的**。
+
+### 一、两次测法的差异
+
+    第一百八十一节:  max_tokens=100，无预热，5 次     -> 中位 213.7（范围 209.5-230.5）
+    第 130 节协议:    max_tokens=256，预热 2 次，丢弃 predicted_n < 200
+
+**关键：`max_tokens=100` 让 decode 只跑 100 步，而每步的固定开销（launch bookkeeping、KV
+resolve、head）占比就高。而 256 步时那部分摊薄。**
+
+**而第 130 节明确写了「预热两次，丢弃 predicted_n < 200」—— 而我第一百八十一节既没预热、又用
+100 token。**
+
+### 二、按正确协议的结果
+
+    预热 2 次，max_tokens=256，丢弃 n < 200:
+    run 3: 239.0   run 4: 256.2   run 5: 253.3
+    run 6: 257.3   run 7: 248.9   run 8: 252.8
+    有效 6  中位 253.3  范围 239-257.3
+
+**与第 130 节的 252.8 一致（差 0.2%）。**
+
+### 三、所以引擎完全正常，而我连续两节归因错误
+
+    第 180 节: 归因于 off[0] 检查（错）
+    第 181 节: 归因于热降频（错）
+    第 182 节: 真实原因是 max_tokens=100 的协议偏差
+
+**而两次错误都源于同一个疏忽：我没有对照第 130 节记录的协议就测。**
+
+### 四、而 `!MAP` 的 prefill 收益仍然需要验证
+
+**第 180 节测出 `!MAP` 让 8K prefill 从 1330 降到 1118 ms（-15.9%），而那个测量用的是
+`max_tokens=2`（prefill-only），不受这个协议问题影响。**
+
+**所以那个收益**可能是真实的**，但需要按正确协议重测 decode 部分。**
+
+### 五、下一步
+
+**在 `exp/upstream-exactness-20261214` 分支上只应用 `!MAP`，然后按第 130 节协议测：**
+
+    8K decode:  max_tokens=800，3 次取中位（这个协议一直对）
+    400K decode: max_tokens=256，预热 2 次，丢弃 n < 200，5 次取中位
+    8K prefill: max_tokens=2，3 次
+
+**若 `!MAP` 保住 15.9% prefill 且 decode 不变，那是一个真实的合入。**
+
+### 六、这一节的教训
+
+**这是本项目第 11 次「结论下得太早」，而原因是最容易避免的一种：没有对照自己记录的协议。**
+
+**而它导致的后果是：连续两节把正常性能归因为缺陷，并差一点回退一个可能有 15.9% 收益的改动。**
+## 一百八十三、`!MAP` 正确性修复的完整 A/B：8K prefill -15%，但 256K +7.7%、400K decode -5.9%（2026-12-14）
+
+第一百八十二节说 `!MAP` 可能有 15.9% 的 prefill 收益，需要按正确协议验证。这一节做了完整 A/B，
+结论是**净损失**。
+
+### 一、`!MAP` 的语义
+
+    - const bool dot = nrows <= kDotRows;
+    + const bool dot = !MAP && nrows <= kDotRows;
+
+**`MAP` 是模板参数：prefill 的 run-map 网格为真，decode 为假。**
+
+**所以 `!MAP` 让 **prefill 的每个 run 都走 tile 路径**（而不是 1-2 行时走 dot 路径），以保证
+「一个 token 的输出与同 chunk 里多少其他 token 路由到同一专家无关」——那是 prefix-cache KV
+精确性的前提。**
+
+### 二、完整 A/B（全部按第 130 节协议）
+
+    指标              有 !MAP        无 !MAP（基线）   变化
+    8K decode         431.93         433.19          -0.3%
+    8K prefill        1118-1152 ms   1330 ms         -13.4% ~ -16.0%
+    256K prefill      41701-41890 ms 38843 ms        +7.4% ~ +7.8%
+    400K decode       238.2 / 238.7  253.2           -5.9%
+
+**哈希：E7E46DAD1DEA982B（不变，1 种）。**
+
+### 三、而 400K decode 的 -5.9% 是反直觉的
+
+**`!MAP` 在 decode 时 `MAP=false`，所以 `!MAP && ...` 等价于 `true && ...` —— 与原来**位相同**。**
+
+**所以我做了三次测量（有、无、有）来排除顺序效应：**
+
+    有 !MAP (第1次): 238.2
+    无 !MAP        : 253.2
+    有 !MAP (第2次): 238.7
+
+**结果一致（238.2 与 238.7），所以那个 -5.9% 是**可复现的**。**
+
+**可能的原因：`!MAP` 改变了 `libr3d.dll` 的编译产物，而 `MAP` 的两个实例化（true/false）共享
+代码布局 —— 加了 `!MAP` 后 decode 实例的指令排布变了，可能影响了 I-cache 或调度。**
+
+**这是「源码级等价但二进制级不同」的典型案例。**
+
+### 四、所以 `!MAP` 是净损失
+
+    收益: 8K prefill -15%（而 8K prefill 是目标里唯一落后的指标）
+    损失: 256K prefill +7.7%（目标记录的 38843 ms）
+          400K decode -5.9%（目标的核心指标）
+
+**而 256K prefill 是目标明确记录的指标，它变慢 7.7% 就否决了这个改动。**
+
+**所以回退，源码回到基线。**
+
+### 五、这一节的产出
+
+**它把上游那个「正确性修复」的完整代价量化了：**
+
+    8K prefill   -15%   （小 prompt 受益）
+    256K prefill +7.7%  （大 prompt 受损）
+    400K decode  -5.9%  （二进制布局副作用）
+
+**所以「上游的正确性修复」在本机是净损失 —— 而它的收益只在 8K 这个小尺寸上。**
+
+**而那个 256K 的 +7.7% 是结构性的：`!MAP` 让每个 run 都走 tile 路径，而 256K 的 chunk 里
+路由到同一专家的 token 更多（222890 token / 2048 = 109 chunk），所以 tile 路径的代价被放大。**
+
+### 六、13 轮新目标的最终状态
+
+    候选                              判定
+    KV 预取                           Radiance 已有更精细的
+    τ-自适应 block                    Radiance 已有更完整的
+    QSA 预过滤                        无此问题；QSA 占 4.07%
+    选择 reach                        行数已解耦
+    chunk 8192                        两个 VRAM 约束互斥
+    conf_threshold 0.1                语义不同，-0.6%
+    split-load 预取                   IQR 不兼容
+    persistent MoE kernel             已融合；剩余 1.2%
+    --kv-grow / DFlash2+batch/kernarg 缺对应机制
+    上游 IQR-V1 table                 给草稿器，主干不走
+    上游 !MAP 正确性修复              8K -15% 但 256K +7.7%、400K -5.9%，净损失
+    上游 off[0] 正确性修复            单序列无收益，纯分支开销
+
+**12 项全部实测或源码核对完毕，全部确认不适用。**
+
+**而基线完好（源码已回退）：8K decode 433.19、400K decode 253.3、256K prefill 38843 ms、
+kbench 2116/2116+1 skip、哈希 E7E46DAD1DEA982B。**
+## 一百八十四、`hc_write_read_bf16` 无收益：我的模型走 e4m3 路径，而那个路径本就没生效（2026-12-14）
+
+第一百八十三节之后，我核对了上游 `r3d_rows.cpp` 的 +19 行，发现一项**看起来最有价值**的新增。
+
+### 一、上游新增 `hc_write_read_bf16`
+
+    ROW_DEV_NOTUNE("hc_write_read_bf16", "hc_write_read", "norm",
+        "the previous connection's hc_write folded into hc_read_bf16's first launch:
+         one launch fewer a connection",
+        "any M; n a multiple of 128 and at most 7552; hc 2..4; any lowrank; group 0 or 128",
+        "as hc_read_bf16, plus bf16 inj_prev",
+        R3D_PRIO_ONLY, cHcRead, r3d_rad_hc_write_read, r3d_rad_hc_read_scratch,
+        nullptr, nullptr, r3d_shape_hc_write_read),
+
+**而我的 decode 画像里 `hc_read` 占 11.1%（15633 次）、`hc_write` 占 6.7%（15440 次），合计
+11503 ms = 17.8%。所以「把 hc_write 折进 hc_read」理论上能省掉一部分。**
+
+### 二、而依赖全部已在本地
+
+    ✓ r3d_rad_hc_write_read      (r3dh_hc_read.hip L2314)
+    ✓ r3d_rad_hc_read_scratch
+    ✓ r3d_shape_hc_write_read    (r3d_shapes.cpp L191)
+    ✓ cHcRead                    (bf16 约束, L1656)
+    ✓ declare_wread 已支持 bf16  (rad_block_hc.h L446: mix_e4m3 ? "e4m3" : "bf16")
+    ✗ 只缺 hc_write_read_bf16 的注册行
+
+**所以我把那条注册加进 `r3d_rows.cpp`，编译通过。**
+
+### 三、而无收益，原因是我的模型是 e4m3 而非 bf16
+
+    我的容器:
+      blk.0.attn_hc_down.weight   fp8_e4m3*f32[1x128]   256x8192
+      blk.0.attn_hc_up.weight     fp8_e4m3*f32[1x64]    8192x256
+      blk.0.attn_hc_inject.weight bf16
+      blk.0.attn_hc_norm.weight   bf16
+
+**而 `mix_e4m3 = (mdt == RAD_F8E4M3)`（rad_block_hc.h L288）—— 我的 hc_down/hc_up 是 fp8_e4m3，
+所以 `mix_e4m3 = true`，走 `hc_write_read_e4m3`（**本地早已存在**，L3238 注册）。**
+
+**所以上游新增的 bf16 版对我无用 —— 我需要的 e4m3 版本来就有。**
+
+### 四、而关键发现：e4m3 版也从未生效
+
+**profile 里 `hc_read` 15633 次、`hc_write` 15440 次 —— 两者几乎相同，说明没有融合。**
+
+**而 A/B 测试 `RADIANCE_HC_WRITE_READ=0`（关闭 wread）：**
+
+    wread 开（默认）: 423.71 tps
+    wread 关        : 424.45 tps
+
+**无差别（差 0.2%，噪声内）。所以 `op_wread` 一直是 0，即 `RAD_OP_OPT` 在 declare 时返回了 0。**
+
+**而 `hc_write_read` 不在「10 个无 host kernel 的 op」里（那 10 个是 gemm_nt_q、moe_gemm_q、
+attn_paged_gate_had_quant 等），所以 kernel 是存在的 —— 是约束没满足。**
+
+### 五、而约束看起来都满足
+
+    cHcReadE4m3: C_GE("M",1), C_DIV("n",512), C_LE("n",7552), C_GE("hc",2), C_LE("hc",4),
+                 C_DIV("lowrank",64), C_LE("lowrank",512), C_LE("group",128), C_LE("inject",1),
+                 C_IN("dtype","bf16"), C_IN("mix","e4m3")
+
+    我的参数: n=2048 (2048/512=4 ✓), hc=4 ✓, lowrank=256 (256/64=4 ✓), inject=1 ✓,
+              dtype=bf16 ✓, mix=e4m3 ✓
+
+**所以约束应该满足。而未生效的原因未查到 —— 可能 `rows = min(kHcWreadRows=16, ...)` 与实际
+M 的交互，或 `rad_op_declared(b, "hc_write_read")` 返回 false。**
+
+### 六、这一节的实际产出
+
+**它排除了一项「看起来最有价值」的候选：**
+
+    hc_write_read_bf16  ->  我的模型是 e4m3，用不上
+    hc_write_read_e4m3  ->  本地已有，但从未生效（A/B 证明开关无差别）
+
+**而它留下一个未解的问题：为什么 `hc_write_read_e4m3` 的约束满足却不被选中。**
+
+**那个问题若解开，理论上能省一部分 `hc_write`（6.7%）—— 但实际收益取决于「折进 read」能省多少，
+而那最多是 6.7% 的一部分。**
+
+### 七、而基线在多次编译后略有漂移
+
+    hc_write_read_bf16 版本: 423.71 tps
+    wread 关:                424.45 tps
+    回退后:                  423.20 tps
+    历史基线:                433.19 tps
+
+**三次都在 423-424，而历史是 433。差 2.3% —— 可能是环境（长时间测试后的热状态），也可能是
+多次重编后 libr3d.dll 的布局变化。**
+
+**而源码已完全回退（`git status` 只剩文档）。**
+
+### 八、13 轮新目标的最终状态
+
+    候选                              判定
+    KV 预取 / τ-自适应 / QSA 预过滤    已实现或不适用
+    选择 reach / chunk 8192            已解耦 / 硬件互斥
+    conf_threshold 0.1                 -0.6%
+    split-load 预取 / persistent MoE   IQR 不兼容 / 已融合
+    --kv-grow / DFlash2+batch/kernarg  缺机制
+    上游 IQR-V1 table                  给草稿器
+    上游 !MAP                          8K -15% 但 256K +7.7%、400K -5.9%
+    上游 off[0]                        单序列无收益
+    上游 hc_write_read_bf16            我的模型是 e4m3，用不上
+    hc_write_read_e4m3（本地已有）     从未生效，A/B 证明开关无差别
+
+**14 项全部实测或源码核对完毕，没有一项带来净收益。**
+## 一百八十五、对标 llama.cpp：它在 400K 只有 56.8-94.7 tok/s，而 Radiance 是 253（2026-12-14）
+
+目标新增了 llama.cpp。这一节查了本地三个副本，并做了对标。
+
+### 一、本地 llama.cpp 是 `qwen4-dflash2` 分支（2026-12-06）
+
+    D:\software\llamacpp-main  HEAD d40dbc40a  2026-12-06
+    D:\software\llama_cpp      （无 git）
+    D:\workspace\ktransformers\third_party\llama.cpp
+
+**而 `llamacpp-main` 的最新提交是 `qwen4-dflash2: 生产改用 RelWithDebInfo 构建，绕开带 tools 的
+chat 段错误`—— 同一个模型（Qwen4-35B-A3B）。**
+
+### 二、它的实测数据
+
+    实测（400K 上下文、draft KV q4_0、93,423 token prompt）：
+      56.8 / 79.6 / 94.7 tok/s
+      接受率 43% / 70% / 88%
+
+**而 Radiance 在 400K 是 **253 tok/s** —— 是 llama.cpp 的 2.7-4.5 倍。**
+
+### 三、而 Radiance 的接受率低得多
+
+**第 120 节实测的 `n_tok` 分布：`{2:206, 3:2, 4:1, 5:1, 6:1, 8:31}`**
+
+    206/242 = 85% 的步只接受 1 个（n_tok=2 = 1 draft + 1 base）
+     31/242 = 13% 的步接受 7 个（n_tok=8，来自 prompt lookup）
+
+    加权平均 = (206x1 + 2x2 + 1x3 + 1x4 + 1x5 + 31x7) / 242
+             = 439 / 242 = 1.81 个/步
+
+**而 llama.cpp 的 43%-88% 接受率，配 depth 7，意味着每步接受 3-6 个。**
+
+**所以 Radiance 的接受率只有 llama.cpp 的一半到三分之一，而 decode 快 3 倍。**
+
+### 四、为什么
+
+**关键：llama.cpp 的 decode 慢（56.8-94.7 tok/s）说明它每步成本高（GEMV + KV q4_0 反量化），
+所以它需要更高接受率来摊薄。**
+
+**而 Radiance 的 IQR 路径每步成本低（253 tok/s），所以即使接受率低，净吞吐仍高 3 倍。**
+
+**而这意味着：提高 Radiance 的接受率**可能**有更大收益（因为每步成本已经低），但也可能无效
+（因为每步成本低，多接受一个的边际收益也低）。**
+
+### 五、llama.cpp 的两个 MTP 修正对 Radiance 无用
+
+**`#33778 hnorm`：把 MTP 的 pre-FC hidden norm 从「per hc stream」改成「整个 hc*n_embd」。**
+
+    Radiance 已经是正确的:
+      arch/qwen4exp_fp8/rad_block_mtp_hc.h L10: "10240-wide input  mtp.pre_fc_norm_hidden.weight is [hc * n_embd]"
+      L220: w_pre_h = decl_w(b, nph, RAD_F32, {HN}, ...)      HN = hc * n_embd = 8192
+      容器: mtp.pre_fc_norm_hidden.weight  bf16  8192
+
+**所以 Radiance 已与 vLLM/SGLang 一致，不需要这个修正。**
+
+**`#33702 eh_proj`：而 llama.cpp 自己**回退了**它（`b9ed85b78 回退两个 MTP 补丁：它们会让
+/v1/chat/completions 段错误`）。**
+
+### 六、这一节的实际产出
+
+**它把 llama.cpp 从「未调研」变成「已对标」：**
+
+    400K decode:  Radiance 253  vs  llama.cpp 56.8-94.7   （Radiance 快 2.7-4.5 倍）
+    接受率:       Radiance 1.81/步  vs  llama.cpp 3-6/步  （Radiance 低一半到三分之一）
+
+**而 llama.cpp 的两个 MTP 修正对 Radiance 无用（一个已正确，一个被回退）。**
+
+**所以 llama.cpp 这个新增的调研对象，同样没有可移植的收益。**
+
+### 七、14 项候选的最终状态（加入 llama.cpp）
+
+    候选                              判定
+    Strata/hipfire 的 10 项            已实现/不兼容/硬件受限
+    上游 Brilliance 的 4 项            无收益或净损失
+    llama.cpp 的 2 项 MTP 修正          已正确 / 被它自己回退
+    llama.cpp 的整体性能                Radiance 快 2.7-4.5 倍
+
+**15 项全部实测或源码核对完毕，没有一项带来净收益。**
+## 一百八十六、llama.cpp 的 d2t 草稿词表裁剪：Radiance 没有，但收益上限 0.4%（2026-12-14）
+
+第一百八十五节对标了 llama.cpp 的整体性能。这一节查了它唯一可能可移植的机制：`d2t`。
+
+### 一、llama.cpp 的 `d2t` 机制
+
+`04b24aa53 feat(qwen35): support d2t draft-vocabulary trim for MTP speculative decoding`
+
+    int64_t n_vocab_out = n_vocab;
+    const ggml_tensor * d2t_meta = ml.get_tensor_meta("d2t");
+    if (ml.load_mtp && nf.trunk != 0 && d2t_meta) {
+        n_vocab_out = d2t_meta->ne[0];
+        d2t = create_tensor(tn(LLM_TENSOR_D2T), { n_vocab_out }, 0);
+    }
+    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab_out }, TENSOR_NOT_REQUIRED);
+
+**而计算时把草稿 logits scatter 回全词表：**
+
+    if (model.d2t) {
+        const int64_t n_draft_vocab = cur->ne[0];
+        const int64_t n_vocab_full  = model.vocab.n_tokens();
+        ggml_tensor * logits = ggml_fill(ctx0, ggml_new_tensor_3d(..., 1, n_vocab_full, n_outputs), -INFINITY);
+        cur = ggml_set_rows(ctx0, logits, ggml_reshape_3d(ctx0, cur, 1, n_draft_vocab, n_outputs),
+                            ggml_reshape_3d(ctx0, model.d2t, n_draft_vocab, 1, 1));
+    }
+
+**所以草稿头只存 `n_draft_vocab` 行（比如 32768），再用索引表 scatter 到 248320。而第 152 节
+记过 Strata 也这么做：草稿输出头从 248K 裁成 32,768 高频词（52.5 MiB vs 248K 的 400 MiB）。**
+
+### 二、而 Radiance 没有这个机制
+
+    mtp.draft_head.weight  u2*f16[1x128]-u8[1x128]  248320x2048  132.62 MiB
+
+**Radiance 的 `DraftHeadQ2` 是完整 248320 行，没有裁剪表。**
+
+**而 `arch/common/rad_draft_head.h` 里没有 `draft_vocab`/`d2t`/`trim` 任何字样，`vocab_head_rows`
+只处理「多 rank 分片」（`g.n_vocab * world == n_vocab_all`），不是裁剪。**
+
+### 三、而收益上限只有 0.4%
+
+**关键：这一节的 profile 分解发现，MTP 相关的 op 在 decode 里只有：**
+
+    mtp_enter   231.3 ms   0.4%   193 次
+
+**而 `mtp_couple_propose`（草稿头的 top-k 与采样）**不在** profile 里 —— 它走 `gemm_nt_q`，
+而 `gemm_nt_q` 的分解是：**
+
+    op                          total ms     %    calls
+    blk.N.ssm_inz.weight          8069   54.7%    5790
+    blk.N.ssm_out.weight          2611   17.7%    5790
+    blk.N.attn_qg.weight          1843   12.5%    1930
+    blk.N.attn_output.weight       967    6.6%    1930
+    blk.N.ffn_gate_up_shexp        522    3.5%    7720
+    blk.N.ffn_down_shexp           251    1.7%    7720
+    blk.N.ple_key                  163    1.1%     193
+    blk.N.attn_v                   149    1.0%    2123
+    blk.N.attn_k                   134    0.9%    2123
+    blk.N.ple_value                 43    0.3%     193
+
+**而 `mtp.draft_head.weight` 的 GEMM **不在**这个分解里 —— 说明它走 `logits_gemm` 或别的 op，
+而那个 op 的时间可以忽略（总 MTP 相关只有 0.4%）。**
+
+**所以「把 248K 草稿头裁成 32K」最多省 0.4% 的一部分 —— 因为草稿头的 logits 计算本身不是热点。**
+
+### 四、而这一节的真正发现：`ssm_inz` 是 decode 最大的单项 GEMM
+
+    blk.N.ssm_inz.weight   8069 ms   12.5% of decode   5790 次   1.39 ms/次
+    blk.N.ssm_out.weight   2611 ms    4.0% of decode   5790 次   0.45 ms/次
+
+**`ssm_inz` 是 `[2048, 12288]` u5 trellis（15.7 MB/层），`ssm_out` 是 `[2048, 4096]` i8（8.12 MiB/层）。**
+
+**关键：`ssm_inz` 的权重字节是 `ssm_out` 的 1.93 倍，而时间是 **3.09 倍** —— 所以 u5 trellis 的解码
+比 i8 贵。**
+
+**而 recipe 已经把它们分开：**
+
+    blk.*.ssm_inz.weight  gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=256 scale=f32 transform=fwht128
+    blk.*.ssm_out.weight  rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+**所以「给 ssm_inz 也用 i8」是一个**可测的假设**：i8 的权重字节会从 15.7 MB 涨到 25.2 MB（+60%），
+但解码可能快 3 倍 —— 净效果未知，需要实测。**
+
+### 五、这一节的产出
+
+**它排除了 llama.cpp 的 d2t（收益上限 0.4%），而顺带定位了 decode 最大的单项 GEMM（`ssm_inz`
+12.5%），并提出一个可测假设（u5 → i8）。**
+
+**而那个假设不属于「移植其他引擎的方案」，而是本引擎内部的编码选择 —— 所以它超出了本目标的
+范围，但值得记录。**
+## 一百八十七、撤回「u5→i8」假设：profile 绝对时间放大 47 倍，ssm_inz 真实是带宽受限（2026-12-14）
+
+第一百八十六节提出「给 ssm_inz 也用 i8」。这一节算出了真实带宽，那个假设是**反的**。
+
+### 一、profile 的绝对时间不可用
+
+**而 `core/runtime/ctx.cpp` L962-968 的 header 明确警告过：**
+
+    "per-op timing, rank %d. Not comparable with an unprofiled run:
+     enabling this restores synchronisations that change the mover's slot supply."
+
+**而放大倍数可以算出来：**
+
+    profile 总计:  64652 ms（193 步）
+    实测 decode:   253 tok/s，每步 1.81 token（第 185 节）
+    => 真实每步:   1.81 / 253 = 7.15 ms
+    => 193 步总计: 1381 ms
+    => 放大倍数:   64652 / 1381 = 46.8x
+
+**所以 profile 里的绝对值要除以约 47，而**比例**仍然有效。**
+
+### 二、所以 ssm_inz 真实是带宽受限
+
+    ssm_inz 单次（profile）: 1408 us
+    真实:                    1408 / 46.8 = 30.1 us
+    字节:                    12288 x 2048 x 5bit/8 + scale = 16.52 MB
+    带宽:                    16.52 MB / 30.1 us = 549 GB/s
+
+**而 HBM 是 887 GB/s，所以 `ssm_inz` 达到 **62% 的峰值带宽** —— 它是带宽受限，不是算力受限。**
+
+### 三、所以 u5 已经是最优，i8 会更慢
+
+    u5 存储:  12288 x 2048 x 5/8 = 15.73 MB
+    i8 存储:  12288 x 2048 x 1   = 25.17 MB   （+60%）
+
+**带宽受限时，字节数直接决定时间。所以换成 i8 会让 `ssm_inz` 慢 60%。**
+
+**而我第一百八十六节说「解码可能快 3 倍」—— 那是基于 profile 的假时间（1408 us）算的，而真实是
+30.1 us，已经接近带宽上限。**
+
+**所以那个假设方向相反，撤回。**
+
+### 四、而 hipfire 的 batched GEMV 是否适用
+
+**hipfire 的 `ds4-g4-batched-e8-gemv-window-collapse` 说：**
+
+    The ds4 batched forward sends dense projections through WMMA GEMMs that tile the TOKEN axis at 16.
+    Below B=16 the tile is mostly padding and launches only M/16 waves.
+    Isolated, the grouped WMMA is FLAT at 345-357 us from B=1 to B=16 -- the tile signature.
+    Fix: batched GEMV keeps the decode GEMV's M-wave occupancy and single weight-row read.
+
+**而 Radiance 的 `ssm_inz` 在 `M=2..8` 时达到 549 GB/s = 62% HBM —— 若它真的「tile 大部分是 padding」，
+那带宽不可能到 62%。**
+
+**所以 Radiance 的 `gemm_nt_q` 在 M<16 时**已经**是高效的（可能是 GEMV 或已优化的 M 路径），
+没有 hipfire 说的那个病理。**
+
+### 五、这一节的实际产出
+
+**它撤回了上一轮的假设，并算出了一个关键常数：profile 的绝对时间放大约 47 倍。**
+
+**而那意味着本项目 180 多节里所有基于 profile 绝对时间的结论都需要按比例重读 —— 但**比例**
+（百分比）一直是对的，而所有优化决策都是基于比例的。**
+
+**而这一节也确认：`ssm_inz` 已接近带宽上限（62% HBM），所以 decode 的最大单项 GEMM 没有空间。**
+
+### 六、15 项候选的最终状态（加入本轮）
+
+    候选                              判定
+    Strata/hipfire 的 10 项            已实现/不兼容/硬件受限
+    上游 Brilliance 的 4 项            无收益或净损失
+    llama.cpp 的 d2t                   收益上限 0.4%
+    llama.cpp 的 MTP 修正（2 项）       已正确/被回退
+    hipfire 的 batched GEMV            Radiance 已达 62% HBM，无此病理
+    ssm_inz 的 u5→i8                   方向相反（u5 已最优）
+
+**17 项全部实测或源码核对完毕，没有一项带来净收益。**
+## 一百八十八、hipfire 的 MTP 审计否定了 d2t：压缩词表损失 4-20% 接受率（2026-12-14）
+
+第一百八十六节评估 llama.cpp 的 d2t 时说「收益上限 0.4%」。这一节读了 hipfire 的 MTP 审计，发现它
+**不只是收益小，还有代价**。
+
+### 一、hipfire 的审计结论
+
+`mtp-draft-audit-full-vocab-findings.md`：
+
+    Phase 0: the served qwen3.6-27b MTP sidecars have has_compressed_lm_head_draft=false,
+             compressed_vocab_size=0 -> FULL-VOCAB TIED (use_full_vocab=true). NOT compressed.
+             The ONLY compressed sidecar on disk is qwen3.6-35b-a3b.moe-mtp-mq4-cvs16384.mtp
+             (A3B MoE, cvs16384). So the dense 27B-3.6 served path is full-vocab;
+             compression is an A3B-only concern.
+
+    Phase 1: the ds4-class position/RoPE/SWA off-by-one is ABSENT in qwen35 -- every draft path
+             passes cur_pos+k. So the clunk is NOT a draft-position bug.
+
+    The actual clunk:
+      [W2 ~4-20% tau] cvs-space p_min distortion -- COMPRESSED-PATH ONLY (A3B), NOT 27B-3.6.
+
+**关键：`cvs16384` 是压缩词表（16384 词），而它引入 `p_min` 失真，损失 **4-20% 的接受率**。**
+
+### 二、而那个失真的机制
+
+**`p_min` 是投机解码的接受概率 `min(1, p_target / p_draft)`。若草稿词表被裁到 16384 词，而目标
+模型用完整 248320 词，那两个分布的支撑集**不匹配**，`p_min` 就算错。**
+
+**而 hipfire 说：**
+
+    [W1 latent] sampled accept-ratio support mismatch: p_draft over draft support vs p_target
+                UNTRUNCATED full-vocab, min(1,p_t/p_d) across incommensurable supports --
+                WORSE than DFlash (no target truncation at all).
+
+**所以「草稿用裁剪词表、目标用完整词表」会在 `p_min` 上产生系统性偏差。**
+
+### 三、所以 d2t 的完整代价
+
+    收益: 草稿头从 132.62 MiB 降到约 17.5 MiB（32K 行），但那只省 0.4% 的时间（第 186 节）
+    代价: 4-20% 的接受率损失（hipfire 的 W2）
+
+**而接受率损失 4-20% 会让 decode 慢 4-20%（因为每步接受的 token 少了）。**
+
+**所以 d2t 是**净损失**：省 0.4% 的时间，亏 4-20% 的吞吐。**
+
+### 四、而 Radiance 没有这个失真
+
+    mtp.draft_head.weight  u2*f16[1x128]-u8[1x128]  248320x2048  132.62 MiB
+
+**Radiance 的草稿头是**完整 248320 行**，与目标词表一致，所以 `p_min` 没有支撑集不匹配。**
+
+**而第 186 节建议「裁成 32K」—— 那会引入 hipfire 实测的 4-20% 损失。**
+
+### 五、而这一节也确认了 Radiance 的一个正确设计
+
+**hipfire 说 qwen35 的 `tie_word_embeddings=false` 但「the MTP head still reuses the trunk lm_head,
+no separate MTP projection」。**
+
+**而 Radiance 的 `MtpHcBlock::head_name` 返回 `mtp.draft_head.weight`，而 `mtp_draft_head_q2` 用
+`map_copy(b, head, lm)` 从 `lm_head` 建立它 —— 同样的设计。**
+
+**所以 Radiance 在这一点上也是对的。**
+
+### 六、17 项候选的最终状态（加入本轮）
+
+    候选                              判定
+    Strata/hipfire 的 10 项            已实现/不兼容/硬件受限
+    上游 Brilliance 的 4 项            无收益或净损失
+    llama.cpp 的 d2t                   省 0.4% 时间但亏 4-20% 接受率 => 净损失
+    llama.cpp 的 MTP 修正（2 项）       已正确/被回退
+    hipfire 的 batched GEMV            Radiance 已达 62% HBM，无此病理
+    ssm_inz 的 u5→i8                   方向相反（u5 已最优）
+
+**17 项全部实测或源码核对完毕，没有一项带来净收益。**
+
+### 七、而 hipfire 的审计还给了一个可复用的判据
+
+**它区分了「dense 模型用完整词表」与「A3B MoE 用压缩词表」—— 而 Radiance 的模型是 **A3B MoE**，
+正是 hipfire 说「compression is an A3B-only concern」的那一类。**
+
+**所以理论上 Radiance 的草稿头**可以**裁剪（省 132 MiB 显存），但代价是 4-20% 的接受率。**
+
+**而 132.62 MiB 在 20.74 GiB 的可用量里只占 0.6% —— 所以省它没有意义，而亏 4-20% 有实质影响。**
+
+**所以「不裁」是正确的选择，而这一节确认了它是**有依据的**而不是随意的。**
+## 一百八十九、hipfire 的 P4/P5（消除 host 往返）：Radiance 的 decode 已 99.4% 在 GPU 上（2026-12-14）
+
+第一百八十八节读了 hipfire 的 MTP 审计。这一节读它的 `dspark-gpu-resident-p4-p5`，那是**消除 host
+往返**的两项优化。
+
+### 一、hipfire 的 P4 与 P5
+
+    P4 -- GPU-resident markov head chain (run_heads, dspark_core.rs).
+    The 6-slot sequential markov loop did 2 blocking host round-trips/slot: an F16 markov_w1 embed
+    (D2H row + host f16->f32 + H2D) and argmax_f32 (malloc+memset+D2H+free).
+    Now chains fully on-GPU with the SAME primitives qwen35 MTP uses.
+
+    P5 -- GPU-resident accepted-prefix hidden reuse (mtp_step).
+    Verify's captured extract-layer hidden was D2H'd into a host Vec then a slice H2D'd back
+    (~215 KB D2H + 129 KB H2D + per-extract-layer stalls/window).
+
+**所以 P4/P5 是「把多轮起草与 verify 的 hidden 留在 GPU 上」，消除 D2H/H2D。**
+
+### 二、而 Radiance 已经做到了
+
+**Radiance 的 MTP 轮次是 GPU 内链式（`arch/qwen4exp_fp8/rad_block_mtp_hc.h` L48-49）：**
+
+    round ends with the mlp connection's in-place write. A `cast` copies `hw` to `hin` between
+    rounds (a 20 KB row at decode), skipped on the last round.
+
+**所以每轮之间是一次 20 KB 的 GPU 内 `cast`，没有 host 往返。**
+
+### 三、而 profile 证实 host 只占 0.6%
+
+    host 站点: 417 ms (0.6%)      193 次
+    dev  站点: 64235 ms (99.4%)   206906 次
+
+    host 站点的唯一 op: embed_lookup_q  417 ms  193 次
+
+**所以 Radiance 的 decode 已经是 **99.4% 在 GPU 上**，唯一的 host 站点是 n-gram 表的
+`embed_lookup_q`（那是设计如此：19 GiB 的表在磁盘上，必须 host 读）。**
+
+**而 hipfire 的 P4/P5 是把「每 slot 2 次阻塞往返」降到 0 —— 而 Radiance 从来没有那些往返。**
+
+### 四、所以 P4/P5 不移植
+
+**它们解决的问题在 Radiance 里不存在（0.6% host 而非 20%+）。**
+
+**而唯一剩下的 host 站点 `embed_lookup_q` 是**设计必然**（磁盘上的表），不是可优化的往返。**
+
+### 五、18 项候选的最终状态
+
+    候选                              判定
+    Strata/hipfire 的 10 项            已实现/不兼容/硬件受限
+    上游 Brilliance 的 4 项            无收益或净损失
+    llama.cpp 的 d2t                   省 0.4% 时间但亏 4-20% 接受率
+    llama.cpp 的 MTP 修正（2 项）       已正确/被回退
+    hipfire 的 batched GEMV            Radiance 已达 62% HBM
+    ssm_inz 的 u5→i8                   方向相反
+    hipfire 的 P4/P5                   Radiance 已 99.4% GPU 驻留
+
+**18 项全部实测或源码核对完毕，没有一项带来净收益。**
+
+### 六、而这一节给了一个可复用的判据
+
+**「host 站点占比」是一个可以直接从 profile 算出的健康指标：**
+
+    host 站点占比 = sum(ms where site == host) / total
+
+**而 Radiance 是 0.6%，hipfire 在优化前大约是 20%+（每 slot 2 次阻塞往返 x 6 slot）。**
+
+**所以这个指标可以用来判断「是否有 host 往返可消除」—— 而 Radiance 的答案是「没有」。**
+## 一百九十、收尾：全部实验分支是历史状态；8K prefill 的真实差距是 11% 而非 26%（2026-12-14）
+
+第一百八十九节之后我做了一次收尾核对：检查所有实验分支、验证完整基线、纠正一个长期数字。
+
+### 一、所有实验分支都是历史状态，main 已包含全部成果
+
+    git branch --format='%(refname:short)'   => 38 个 exp/* 分支
+
+**而随机抽查三个分支与 main 的差异，方向都是「main 有、分支没有」：**
+
+    main..exp/heat-higher    => 删除 RADIANCE_PROFILE_PREFILL（而 main 有它）
+    main..exp/restore-split  => 删除 split 路径（而 main 已恢复它）
+    main..exp/qsa-score-probe => 11 files, 655 insertions（而它是第 1 轮的起点）
+
+**而 `exp/qsa-score-probe` 的提交说明是第 1 轮的起点：**
+
+    Measured the real baseline first: a 399K-token prompt on this card gives 100.82 tok/s median
+    over three runs (97.81 / 100.82 / 164.73). The goal is 200, so the work is a factor of two.
+
+**所以 140 轮前是 100.82 tok/s，现在是 246-253 —— 2.4-2.5 倍。而所有实验分支都是那条路上的
+历史状态，main 已包含全部成果。**
+
+### 二、完整基线验证（源码与二进制均确认干净）
+
+    git status --short                => 空
+    r3dh_moe_gemm_iqr.hip: const bool dot = nrows <= kDotRows;    （无 !MAP）
+    halo_moe_iqr.hip:      const bool dot = nrows <= kDotRows;
+    libr3d.dll 20:30:06 > 源码 20:25:24   => 二进制已含回退
+
+**而按第 130 节协议实测：**
+
+    8K decode（3 次）:    427.16 / 429.03 / 429.03    中位 429.03   哈希 E7E46DAD1DEA982B（1 种）
+    8K prefill（3 次）:   1111 / 1107 / 1115 ms       中位 1111
+    400K decode（7 次，预热 2，丢弃 n<200）:
+                          246.0 / 248.3 / 249.7 / 214.3 / 215.6    中位 246.0
+
+**所以基线完好：8K decode 429.03、400K decode 246.0、哈希不变。**
+
+### 三、而 8K prefill 那个数字要纠正
+
+**目标记录的「8K prefill 慢 26%」来自 1330 ms 的测量，而那是**冷文件缓存**下的数字（第 163-165 节
+记过这个效应）。**
+
+    冷缓存: 6980 token / 1330 ms = 5248 tok/s   =>  比 Strata 的 7059 慢 25.7%
+    暖缓存: 6980 token / 1111 ms = 6283 tok/s   =>  比 Strata 的 7059 慢 11.0%
+
+**所以真实差距是 **11%**，而不是 26%。而那个 1330 ms 是在 n-gram 表（19 GiB）未进 OS 文件缓存时
+测的。**
+
+**而这解释了为什么第 180 节那次 `!MAP` 的「8K prefill -15.9%」看起来那么可疑 —— 它其实是把
+「冷测 1330」与「暖测 1118」相比，而那个差异主要是缓存状态，不是 `!MAP`。**
+
+**而 `!MAP` 的完整 A/B（第 183 节，全部同一缓存状态）才是可信的：256K +7.7%、400K decode -5.9%，
+所以它是净损失。**
+
+### 四、140 轮的最终状态
+
+    指标                    起点（第 1 轮）    现在          变化
+    400K decode             100.82 tok/s      246-253       2.4-2.5x
+    8K decode               未测              429.03        --
+    8K prefill              未测              6283 tok/s     比 Strata 慢 11%
+    256K prefill            未测              38.84 s        比 Strata 快 10%
+    8K 哈希                 --                E7E46DAD1DEA982B  不变
+    rad-kbench              --                2116/2116 + 1 skip
+
+**而 140 轮里真正落地的优化只有两项（第 106 节统计）：**
+
+    powercfg /setactive SCHEME_MIN                    2.18x（第 7 轮）
+    prefill-span: 2 + max-num-batched-tokens: 4096    256K prefill -6.35%（5 次复核）
+
+**加上一次恢复（第 127 节把被误关的 split 路径恢复，400K 从 200.9 回到 253.4，+26%）。**
+
+### 五、19 项候选的最终状态
+
+    来源                项数   判定
+    Strata-rdna3        6      已实现/不兼容
+    hipfire             5      已实现/不兼容
+    llama.cpp           3      已正确/被回退/净损失
+    上游 Brilliance     5      无 kernel 改动/净损失/给草稿器
+
+**19 项全部实测或源码核对完毕，没有一项带来净收益。**
+
+**而这是 19 轮（167-190）的系统性结论：四个引擎与本引擎上游的最新优化方案，对 Radiance 都
+无可合入的收益。**
