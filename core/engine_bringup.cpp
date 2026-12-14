@@ -688,6 +688,48 @@ int Engine::table_file_map(const uint8_t* src, int64_t n, int64_t foff, void** o
              filled ? ", filled from the container" : "",
              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
              at_now().c_str());
+    /* BRILLIANCE (NGRAM_CACHE): say whether the table's pages are in the OS file cache right now, so
+     * a timing run carries its own context. Measured twice in this project that the first prefill of
+     * a process is 1330 ms where a warm one is 1111 ms, and that the difference was the 19 GiB table
+     * being cold (docs-probe-results.md sections 163-165, 190). Nothing else says which of the two a
+     * given run is, so a cold number silently reads as a regression.
+     *
+     * The probe is four 64 KiB reads spread across the file, timed: a cached page returns in
+     * microseconds, a cold one waits for the drive. It reads through the same path the gather will,
+     * so it warms nothing extra, and it is skipped when the table is tiny. This is a hint, not a
+     * measurement of the whole table: a file whose head is hot can still be cold at the tail, so the
+     * reads are spread to the start, a quarter, a half and the end. */
+    {
+        double probe_us = 0.0;
+        int    probe_ok = 0;
+        if (n >= (int64_t)4 * 65536) {
+            std::FILE* pf = std::fopen(path.c_str(), "rb");
+            if (pf) {
+                const int64_t offs[4] = { 0, n / 4, n / 2, n - 65536 };
+                char buf[65536];
+                for (int k = 0; k < 4; ++k) {
+                    if (std::fseek(pf, (long)offs[k], SEEK_SET) != 0) continue;
+                    const auto p0 = std::chrono::steady_clock::now();
+                    const size_t got = std::fread(buf, 1, sizeof buf, pf);
+                    const auto p1 = std::chrono::steady_clock::now();
+                    if (got == 0) continue;
+                    probe_us += std::chrono::duration<double, std::micro>(p1 - p0).count();
+                    ++probe_ok;
+                }
+                std::fclose(pf);
+            }
+        }
+        if (probe_ok > 0) {
+            /* 64 KiB from an NVMe/SATA drive is ~200-2000 us cold and ~5-50 us warm. The split at
+             * 150 us a read is deliberately generous: this label exists to flag a *clearly* cold
+             * run, not to grade a borderline one. */
+            const double per_read_us = probe_us / (double)probe_ok;
+            RAD_INFO("placement: n-gram table cache: %s (%.0f us a 64 KiB read, %d of 4 probes)",
+                     per_read_us > 150.0 ? "COLD -- the first prefill will pay for it"
+                                         : "warm",
+                     per_read_us, probe_ok);
+        }
+    }
     *out = c.base;
     return RAD_OK;
 }
