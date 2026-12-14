@@ -6502,3 +6502,68 @@ LDS 归约结构（`hcf_stats_kernel` 是「the same sums in the same order, so 
     --kv-resident          减少会掉命中率（第一百二十六节）
 
 **没有剩余的可调项。**
+## 一百四十二、用户提供了上游情报：MTP 头全词表 248K，DFlash2 已在代码里但未启用（2026-12-14）
+
+用户提供了 Strata 0.2.29/0.2.30 与 Qwen 官方 MTP 更新的原理说明。这一节把它与我的实测对照。
+
+### 一、我的引擎用的是 MTP 7 串行 pass
+
+    I speculation: 'mtp' drafts 7 token(s) a step in 7 serial pass(es)
+    I MTP coupled LIVE: 7 linear round(s)
+
+**而代码里**已经**有 DFlash2（`arch/common/rad_block_dflash2.h`），它的头注释写明：**
+
+    MTP        depth d costs d chained forwards; round i+1 embeds round i's token.
+    DFlash2    depth d costs one forward over d+1 positions: the anchor token plus d mask
+               tokens are denoised together.
+    So depth is nearly free here, and there is no `draft_pass`. Published acceptance is 4.10-5.46
+    versus MTP's 3.74-5.02 at 7 drafts.
+
+**而且它正是用户说的那个设计 —— 从主干中间层取特征：**
+
+    Context pass: the drafter does not run its layers over the context; it turns the target's
+    hidden states at five intermediate layers into its own K and V:
+        c = fc(concat of the trunk's residual stream at layers 5, 19, 33, 47, 61)
+
+**「layers 5, 19, 33, 47, 61」就是用户说的「在中间层把多层特征引流出来，喂给 DFlash2」。**
+
+**但我的模型没有 DFlash2 的权重 —— 引擎日志说 `speculation: off -- this container carries no
+draft head` 是「容器里没有 draft head」时的情况，而我的容器有 MTP 头、没有 DFlash2 头。**
+
+### 二、MTP 头确实是全词表 248K，而 Strata 裁到 32,768
+
+profile 里的那一行：
+
+    gemm_nt_q  N=248320 K=2048 group=128 dtype=w2a8  #1424 mtp.draft_head.weight    50.67 us
+    mtp_couple_propose  n_vocab=248320 round=1..7  max_rounds=7                      20.38 us/轮
+
+**`N=248320` 就是 248,320 个词的全词表投影。而 `dlog = [max_seqs, n_vocab_all] bf16` 是它的
+coarse logits 缓冲。**
+
+**用户说 Strata 把它裁成 32,768 高频词（仅 52.5 MiB），显存从 2,069 MiB 降到 1,958 MiB。**
+
+**而这直接解释了为什么我的 MTP 每轮要 20.38 us：投影是 `N=248320`，裁到 32,768 后应该是
+1/7.58 的 GEMM 时间。**
+
+### 三、用户的三个原理与我的实测对照
+
+    用户说                             我的实测
+    ----------------------------------  --------------------------------------------
+    旧 MTP 第 2/3 词接受率断崖（49%/15%） 我测到 n_tok 分布 {2:206, 3:2, 4:1, 5:1, 6:1, 8:31}
+                                        —— 大部分步只接受 1 个（n_tok=2），与「第 2 词就掉」
+                                        吻合
+    新 MTP 把第 2/3 词提到 68%/55%      我无法测（没有新权重）
+    Strata 裁词表到 32,768             我的是 248,320（未裁）
+    DFlash2 并行猜 6-8 个草稿           代码里有，但我的模型没有它的权重
+    小显卡专家溢出掉速 2.5-3 倍         我测过 hc_read 与 gemm_nt_q 争用（第 136 节）
+
+### 四、这一节给出的三个具体行动项
+
+**按用户情报，我的配置在这三点上落后：**
+
+1. **MTP 头词表未裁剪**（248,320 vs 32,768）—— 每步 `mtp_couple_propose` 7 轮 × 20.38 us，
+   而裁词表能把它降到约 1/7.6。**这是纯软件改动，不需要新权重。**
+2. **DFlash2 未启用** —— 需要模型带 dflash 头权重，我的 `iq4r-v4.rad` 没有。
+3. **MTP 头权重是旧的** —— 需要 Qwen 官方 12.07 新版，那是权重更新，不是代码改动。
+
+**第 1 项是这一百多轮里第一个「纯软件、有量化依据、不需要新权重」的性能方向。**
