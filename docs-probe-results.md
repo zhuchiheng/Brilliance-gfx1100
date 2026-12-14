@@ -3571,3 +3571,41 @@ ring 满了、QSA 的 24.5 MB key 也在流，**6 MB 的 L2 被挤出**。
 **这不是浪费，是「400K 就该比 8K 贵」的那一部分。**
 
 **所以 400K 的 2 倍差距主要来自它自己的历史长度，不是 L2 竞争。** 第七十三节的假设撤回。
+## 七十五、kv_resolve 从 8K 到 400K 涨 5.09 倍，而 miss 数涨 11.7 倍（2026-12-14）
+
+按步归一（第七十四节的口径）之后，`kv_resolve` 是 8K 2.06 ms/步、400K 10.49 ms/步，5.09x。
+而引擎日志的 miss 统计给出了另一条曲线：
+
+    8K:   374 步, 3537937 lookups, 57954 misses   -> 9460 lookups/步, 155 misses/步, 1.6%
+    400K: 150 步, 1844882 lookups, 271549 misses  -> 12299 lookups/步, 1810 misses/步, 14.7%
+
+**lookups 只涨 1.30 倍，misses 涨 11.7 倍，时间涨 5.09 倍。**
+
+### 用 kernel 自己的数字对账
+
+`libgeneric/gen_kv_resolve.hip` L433：
+
+    mirror is PCIe transactions at about 1 us each, and a decode launch has tens of misses.
+
+按 1 µs 一次事务算：
+
+    8K:   155 misses/步 x 1 us = 0.155 ms   （实测 2.06 ms，占 7.5%）
+    400K: 1810 misses/步 x 1 us = 1.81 ms   （实测 10.49 ms，占 17.3%）
+
+**所以 copy 在 400K 时只占 17%，不是第四十六节那个 27.9%，更不是主导。剩下约 8.7 ms 是 sweep。**
+
+### 这一节没能解释的部分
+
+sweep 的访问量与 miss 数不成正比（否则 400K 该是 8K 的 11.7 倍，超过总时间），也不与 ring 大小
+成正比（否则两边一样）。它是 CLOCK 的二次机会算法 —— `each launch halves the counters it
+passes` —— 所以访问量取决于「这一遍经过的那些计数器有多少是热的」，而那取决于 ring 的占用分布，
+不是任何一个我能从日志里读出来的量。
+
+**第四十六节那个「sweep 56.1% / copy 27.9%」的分解是在另一组形状下测的**（那次用的是
+`__clock64` 打点，形状是当时的 decode）。**400K 的分解需要重新打点，而这一节没有做。**
+
+### 净结果
+
+**没有优化。** 得到的是一个更准的账：400K 的 `kv_resolve` 里 copy 只占 17%（1.81 ms/步），
+sweep 占大头，而 sweep 的规模不由 miss 数决定。这与第五十四节「ring 翻倍、miss 降 10%、速度不变」
+是同一个现象的两面 —— **miss 数不是这个 op 的成本驱动量。**
