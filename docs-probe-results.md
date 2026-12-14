@@ -6618,3 +6618,65 @@ g.n_vocab_all, ...)` 是全词表投影。要裁剪，就得**
     3. 启用 DFlash2                     需要 dflash 头权重，我的容器没有
 
 **第 1 项是根因修复（接受率），第 2 项是次要优化（投影成本）。而第 1 项不需要改代码。**
+## 一百四十四、找到新 MTP 头：31 个张量、5.214 GB、带 512 专家与 HC（2026-12-14）
+
+用户要求「去找新 MTP，别在旧 MTP 里跑」。这一节找到了，并把它与旧头的差异量化。
+
+### 工具
+
+`D:\software\Strata\terminal\tools\mtp_fetch.py`（40.3 KB）能只下载 BF16 checkpoint 里的 31 个
+`mtp.*` 张量 —— 用 HTTP range 请求读每个 shard 的 safetensors header，然后只取那几个字节范围。
+
+    python terminal/tools/mtp_fetch.py inventory --out DIR     # 只读 header
+    python terminal/tools/mtp_fetch.py fetch --out DIR         # 下载张量，可续传
+    python terminal/tools/mtp_fetch.py verify --out DIR        # SHA256 校验
+
+### 第一次试：HuggingFace 直连超时
+
+    huggingface.co did not answer within 45 seconds
+    retry .../model-00088-of-00131.safetensors （三次）
+
+**卡在 shard 88/131。**
+
+### 第二次试：ModelScope 镜像成功
+
+    STRATA_SOURCE=modelscope python terminal/tools/mtp_fetch.py inventory --out DIR
+
+**拿到 `mtp-inventory.json`（7.7 KB）与 `mtp-inventory.md`（2.4 KB）：**
+
+    31 tensors, 5.214 GB, in 28 shards
+
+### 新 MTP 头是一个完整的 MoE 块
+
+    mtp.layers.0.mlp.experts.gate_up_proj          512x1280x2560   3355.4 MB
+    mtp.layers.0.mlp.experts.down_proj             512x2560x640    1677.7 MB
+    mtp.layers.0.mlp.gate.weight                   512x2560           2.6 MB
+    mtp.layers.0.mlp.shared_expert.{gate,up,down}                     9.9 MB
+    mtp.fc_embedding.weight                        2560x2560         13.1 MB
+    mtp.fc_hidden.weight                           2560x2560         13.1 MB
+    mtp.hyper_connection_mixer.{hc_norm,in,up}                        13.2 MB
+    mtp.layers.0.attn_hyper_connection.*                               13.3 MB
+    mtp.layers.0.mlp_hyper_connection.*                                13.3 MB
+    mtp.layers.0.self_attn.q_proj                  12288x2560        62.9 MB
+    mtp.layers.0.self_attn.o_proj                  2560x6144         31.5 MB
+    mtp.layers.0.self_attn.indexer.index_qk_proj   640x2560           3.3 MB
+    mtp.pre_fc_norm_{embedding,hidden}.weight
+
+### 与旧头的对比
+
+    旧头（我当前用的）：gemm_nt_q N=248320 K=2048 dtype=w2a8   约 127 MB
+                       mtp_couple_propose n_vocab=248320, 7 轮, 20.38 us/轮
+    新头：             31 张量, 5.214 GB, 一个完整 MoE 层（512 专家 + HC + QSA indexer）
+
+**所以新 MTP 的接受率提升（第 2/3 词 49%/15% -> 68%/55%）来自「把头从单层投影换成一个完整
+MoE 层」—— 那是 41 倍的参数增长（127 MB -> 5.2 GB）。**
+
+**而用户的描述与此一致：「Qwen 官方悄悄更新了一次 MTP 预测头权重」。**
+
+### 这一节的边界
+
+**拿到了清单，但没下载。5.214 GB 的 BF16 权重需要下载 + 转换成 Radiance 的格式，而**
+**`rad_block_mtp_q.h` 当前实现的是旧头（单层、全词表投影），不支持 512 专家 + HC + QSA。**
+
+**所以「换新 MTP 头」不只是一次权重替换，而是一次架构升级 —— 需要 Radiance 支持新的 MTP 块
+结构。而上游 0.4.6 有没有这个支持，是下一步要查的。**
