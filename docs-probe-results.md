@@ -3146,3 +3146,34 @@ prefill 走 indexer 的 EXTEND 形式，一次处理「behind its cached prefix 
 **这一节之后，prefill 的 attention 没有已知的可提取空间。** 16.5% 的占比是真的，但它既不是
 实现缺陷也不是配置错误 —— 4.05 TFLOPS 是这个形状（每 query 2048 位置、16 head、256 dim）在
 这张卡上的实际水平，而定位它需要本机没有的 profiler。
+## 六十五、投机上限从 3 扫到 11，无差异：adaptive 的门槛才是决定者（2026-12-14）
+
+前二十轮全是 kernel 层面的，而唯一真正生效过的改动是配置（电源计划，2.18 倍）。这一节试同类
+杠杆：`num-speculative-tokens` 的上限。当前值是 7，配置里同时开着 `draft-depth: adaptive`。
+
+`core/sched/draft_depth.h` 的第一段写了 adaptive 的判定式：
+
+    round j runs  iff  j <= max  and  ( j <= min  or  conf(j - 1 - lag) >= stop ),
+    conf(m) = prod_{i = 1..m} s_i
+
+`stop` 是 0.850（引擎日志里也印了：「the chain goes on while the product of the head's top
+probabilities is >= 0.850」）。`max` 就是这个上限。
+
+### 四组测量（预热两次、五次中位、固定 nonce）
+
+    spec3    中位 216.39   223.8 / 212.6 / 196.1 / 225.0 / 216.4   var 1.15
+    spec5    中位 209.75   222.0 / 203.8 / 193.8 / 220.8 / 209.7   var 1.15
+    spec7    中位 214.49   220.4 / 207.5 / 199.4 / 224.3 / 214.5   var 1.12   <- 当前配置
+    spec11   中位 211.80   220.3 / 204.9 / 190.9 / 221.8 / 211.8   var 1.16
+
+四组生成的文本哈希都是 `B11D227540A27B8E`（temperature 0，内容不变）。
+
+**跨度 3.2%，与方差同量级，无差异。** 上限从 3 抬到 11 没有任何收益，说明 adaptive 的链在
+400K decode 时几乎从不到 3 就停了 —— 决定深度的是那个 0.850 门槛，不是上限。
+
+### 结论
+
+**这个参数不用动。** 而「调门槛」是另一件事：`stop` 是 `draft_depth.h` 里的常量，改它会影响
+acceptance 与 verify 成本的平衡，需要单独一轮（而且要验证 8K 哈希不变）。
+
+**这一节的价值是排除了一个方向**：投机上限不是瓶颈，所以不必再往「更深/更浅的 draft 链」上想。
