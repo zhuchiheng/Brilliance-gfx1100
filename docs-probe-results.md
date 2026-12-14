@@ -7898,3 +7898,81 @@ prefill 当作一次 step，内部循环 195 次），所以 `b->step > 0` 与 `
 **第 2 条需要改代码，但只改一行（去掉 `b->step > 0`）。而那是安全的（只是多打一次 profile）。**
 
 **这一节的边界：它发现了盲区，但没有进入它。下一轮改那一行。**
+## 一百六十二、prefill 画像终于拿到了：embed_lookup_q 占 16.7%，decode 里只有 0.7%（2026-12-14）
+
+第一百六十一节发现 prefill 从未被 profile。这一节改了 `engine.cpp` 一行（加 `RADIANCE_PROFILE_PREFILL`
+让 step 0 也 dump），拿到了 prefill 的真实画像。
+
+### 一、改动
+
+    - if (cfg_.profile_ops && b->step > 0 && (b->step % prof_every) == 0)
+    + static const bool prof_step0 = std::getenv("RADIANCE_PROFILE_PREFILL") != nullptr;
+    + if (cfg_.profile_ops && (b->step > 0 || prof_step0) && (b->step % prof_every) == 0)
+
+**而验证：400K prefill 95647 ms，日志里 7 次 dump，第一次在 66.9 秒 —— 落在 prefill 期间，所以
+dump #1 就是 prefill 的。**
+
+**而它仍是 `q_len=1`：prefill 的 attention 真的是逐 token 的 `q_len=1` 形态，不是我假设的 2048。**
+
+### 二、prefill 画像（dump #1，1055 行，累计 399886 ms）
+
+    op                          ms        %      次数
+    gemm_nt_q               114058    28.5%     183
+    moe_gemm_q               87889    22.0%      80
+    embed_lookup_q           66917    16.7%       1     <- ！
+    hc_read                  45755    11.4%      81
+    hc_write                 21328     5.3%      80
+    attn_paged                9234     2.3%      10
+    gdn_chunk_scan            7950     2.0%      30
+    kv_store_streamed         7764     1.9%      11
+    moe_gather                4131     1.0%      40
+    gdn_conv_prep             3958     1.0%      30
+    embed_lookup              3582     0.9%       2
+    ngram_ids                 3017     0.8%       1
+    qsa_select                2789     0.7%      10
+    ple_conv                  2611     0.7%       1
+    gated_had_quant_i8g       1942     0.5%      80
+    qsa_score                 1799     0.4%      10
+
+### 三、与 decode 画像的三个关键差异
+
+    op                  decode    prefill    变化
+    gemm_nt_q           20.1%     28.5%     +8.4
+    moe_gemm_q          21.1%     22.0%     +0.9
+    embed_lookup_q       0.7%     16.7%    +16.0    <- 最大
+    hc_read             12.3%     11.4%     -0.9
+    attn_paged_gate      13.4%     2.3%    -11.1    <- 掉最多
+    qsa_score            5.4%      0.4%     -5.0
+
+**三个发现：**
+
+1. **`embed_lookup_q` 从 0.7% 涨到 16.7%（66917 ms，单次调用）。** 那是 n-gram 表的 embedding
+   lookup —— decode 时每步查 4-8 行（0.7%），而 prefill 时一次要查 2048 个 token。而那张表 19.07 GiB
+   在**磁盘**上（第一百三十一、一百三十二节）。
+2. **`attn_paged_gate_had_quant` 从 13.4% 掉到 2.3%。** decode 时它每步要扫 409600 的 KV（splits=24），
+   而 prefill 时每个 token 只扫自己的前缀。
+3. **`gemm_nt_q` 从 20.1% 涨到 28.5%。** prefill 是 2048 token 一批，权重的算术强度更高。
+
+### 四、这解释了为什么这一百多轮优化了「错的地方」
+
+    decode 占用户等待:    760 ms  / 96107 ms = 0.8%
+    prefill 占用户等待: 95347 ms  / 96107 ms = 99.2%
+
+**而我一直在优化 decode 的 `moe_gemm_q`（21.1%）与 `gemm_nt_q`（20.1%）。**
+
+**而 prefill 的最大单项是 `embed_lookup_q` 的 16.7%（66.9 秒），它在我 114 轮的清单里从未出现过
+（decode 里只占 0.7%，第一百三十二节把它归为「3% 的硬成本」）。**
+
+### 五、所以真正的优化目标是 embed_lookup_q
+
+**66.9 秒 / 95.6 秒 = 16.7%。而它是「从磁盘读 19 GiB 表的 2048 行」。**
+
+**如果能把它降到 1%（比如把表放 RAM 或 VRAM），prefill 能快约 15 秒 = 15.7%。**
+
+**而第一百三十二节算过：19.07 GiB 装不进 11.42 GiB 主机内存、也装不进 1.35 GiB VRAM 余量。**
+
+**但那是**decode** 的视角（每次只查 4-8 行）。而 prefill 查 2048 行，如果这 2048 行有局部性，
+那**缓存热行**可能有效。**
+
+**这一节的边界：它给出了正确的目标（embed_lookup_q 16.7%），而解法需要新的测量（prefill 的查表
+是否有局部性）。**
