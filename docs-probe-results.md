@@ -10074,3 +10074,173 @@ no separate MTP projection」。**
 而是「已经很高」。**
 
 **所以优化方向应该是每步的固定开销（7 次串行 pass、host band 的 2129 个 op），不是草稿质量。**
+## 一百九十二、docs-ideas-50 的 133 条全部核查完毕：18 条前提不成立、4 处名称错误、3 条结论撤回（2026-12-14）
+
+`docs-ideas-50.md` 是一份 916 行、133 条的优化点子清单（十组：A 隐藏开关 12、B 未连线 8、
+C 指令层 10、D 系统层 8、E 调度 7、F 正确性 7、G 论文 25、H 论坛 18、I 跨引擎 18、J 上游 20）。
+它自己声明「没有一条在本机跑过完整的 400K A/B，这是待验证假设集」。
+
+本节是逐条核查的结果。**核查方法：先只读判定（git grep / 生产日志 / pfp3.log / rad-info / 源码注释），
+只读判定不了的才排实测。全程未停止 8099 上的生产服务。**
+
+### 一、分档统计
+
+    ✅ 成立/可用/已做        14 条
+    ⏸ 待实测（有落地路径）   32 条
+    ❌ 否决（前提不成立）    18 条
+    🔧 名称/位置有误         4 条
+    ❌ 被 E1 推翻前提        3 条
+
+### 二、三条必须撤回的结论
+
+#### ① 第 185 节「我们接受率比 llama.cpp 低一半」→ **完全反了**
+
+**实测 `/stats`（一次 400-token 的 8K 请求）：**
+
+    draft_accept   = 0.9524        ← 单 token 接受率 95.2%
+    draft_ceiling  = 7
+    predicted_n    = 400
+    steps_decode   = 82
+    => 每步接受    = 400 / 82 = 4.88 个
+
+**而第 185 节说「每步 1.81 个、比 llama.cpp 的 3-6 个低一半到三分之一」。**
+
+**1.81 来自第 120 节的 `n_tok` 分布 `{2:206, 3:2, 4:1, 5:1, 6:1, 8:31}`** —— 那个分布
+`n_tok=2` 占 85%，而 `n_tok=8` 只占 13%。**若单 token 接受率真有 95.2%，`n_tok=8` 应占绝大多数。
+所以那个分布是在**深度被 adaptive 收窄**时测的，不是当前配置的常态。**
+
+**连带撤回：**
+- **E1**（提高接受率能涨 50%）—— 前提不存在，接受率已 95.2%
+- **G21**（n-gram 整链 draft「最值得先做」，理由是「判定瓶颈是 pass 串行还是接受率」）—— 这个问题已被回答
+- **I1**（概率分桶标定）—— 标定能修正的过自信空间最多 4.8 个百分点
+
+**而「接受率不是瓶颈」这个判断被加强了**：真正的瓶颈是每步的固定开销（7 次串行 pass、
+host band 的 2129 个 op）。
+
+#### ② J1「MoE router 走 gemm_nt_bias」→ **前提错**
+
+    清单说:  Qwen4 的 MoE router 正是 gemm_nt_bias 且 M=1（rad_block_moe_q.h:1169）
+    实际:    rad_block_moe_q.h:1218  if (topk_scatter_rows > 0 && rad_op_declared(b, "router_topk_scatter"))
+             → 走融合 op router_topk_scatter（topk + scatter 一次发射）
+
+    profile: router_topk  54.9 ms  0.08%  7720 次
+             （没有 gemm_nt_bias 条目）
+
+**所以 J1 即使移植成功，天花板是 0.08% —— 而清单给它定的门槛是「8K decode +0.5%」，比上限还高 6 倍。**
+
+#### ③ H3/H6 我们早就做过，数字还不同
+
+    H3（400K 全链逐算子剖面）:
+      清单期待: 找到 72% 的浪费（引 Linux/320K 的 qsa_score 11 站点 × 79.4 ms）
+      实测:     400K prefill 最大单项 gemm_nt_q 25.0%、moe_gemm_q 24.6%
+                而 qsa_score 只 3.05%（第 164 节的 dump #3）
+      => 本机没有「单一 72% 的浪费」
+
+    H6（400K 下重测 stage 占比）:
+      清单期待: ≥20% 才升级为目标
+      实测:     kv_store_streamed 434.0 ms = 2.13%（715 次）
+      判据:     清单自己写「<10% 彻底排除」→ 关闭
+
+### 三、4 处名称/位置错误（照抄会浪费编译周期）
+
+| 清单写的 | 实际是 | 位置 |
+|---|---|---|
+| `RADIANCE_STAGE_MIN_TOKENS` | `BRILLIANCE_STAGE_MIN_TOKENS` | core/place/stager.h |
+| `R3D_MXFP4_M16_LEGACY` | `RADIANCE_R3D_MXFP4_M16_LEGACY` | libr3d/r3d_gemm_mxfp4a8.hip:613 |
+| `RADIANCE_AQL_CHAIN` | `RADIANCE_AQL_CHAIN_FENCE` | core/device/aql.cpp:1344 |
+| `R3DH_GEMMCFG` 是「配置入口」 | **只是打印**（`=1` prints each distinct ... once） | libr3d/r3dh_gemm_args.h:185 |
+
+**另有两类「死开关」：**
+
+    RADIANCE_HC_G              -> 只在 libr4d
+    RADIANCE_REL_COMPACT_MIN   -> 只在 libr4d
+    RADIANCE_REL_VARIANT       -> 只在 libr4d
+    BRILLIANCE_EXACT_VERIFY    -> 只在 libr4d
+
+    而生产日志 --kernels: glm, libavx, libr3d, spechub, libgeneric, libref
+    （没有 libr4d —— 它是 gfx1201/RDNA4 的库）
+
+**所以 A11 整条、A12 的后两个开关、B2 在 gfx1100 上永远不会被读到。**
+
+### 四、18 条前提不成立的否决项
+
+    A3   RADIANCE_CPU_TAIL     要求存储即 int8（i8a8h），我们是 IQR-V4 trellis
+    A11  RADIANCE_HC_G         libr4d only
+    A12  RADIANCE_REL_*        libr4d only（KV_HASH 在 core，仍可用）
+    B2   BRILLIANCE_EXACT_VERIFY  libr4d only
+    B6   *_GEMMCFG             只打印，不是配置入口
+    B7   MXFP4_M16_LEGACY      名称错 + 只对 mxfp4 权重生效（我们是 trellis）
+    B8   RAD_QWEN3_GPU_*       只在 tests/engine_e2e_test.cpp，测试专用
+    C10  decode 形状调 kAlignRows  无配置入口（同 B6 的误解）
+    D5   OMP_NUM_THREADS       libavx 里零 OMP 调用（手写 AVX，单线程）
+    D7   超频/功耗墙           已被 H12 否决（305W 墙：decode 噪声内）
+    D8   第二个频率旋钮        本机 SUB_PROCESSOR 只有 2 项（min/max），都已 0x64
+    E1   接受率 1.81/步        实测 4.88/步、95.2%
+    E6   sched-policy 第三档    只有 latency / throughput 两档
+    G2/G3/G4  需重训           不可落地
+    H3   72% 浪费              实测最大单项 25%
+    H6   stage ≥20%            实测 2.13%
+    J1   router = gemm_nt_bias  实际是 router_topk_scatter
+    J4   staging ring busy     生产日志 0 次
+
+### 五、补查后新增的定论（第 2 轮）
+
+    B5  R3DH_VOCAB_GEMV        默认已启用（pin_off 只在 =0 时关）→ 无空间
+    A7a RADIANCE_XS_EARLY_PUBLISH  默认 on → 不是点子
+    A7b RADIANCE_XS_PACE       ← 真实线索（见下）
+    A5/A6 ngram 预取/预热       按 H1 的 <2% + 我们稳态 0.1% 关闭
+    A9  PINNED_NUMA_NODE       单 L3 16 MiB、单插槽 APU → 自动失效
+    C1  s_setprio              收益上限 0.15-0.27%，低于噪声
+
+#### A7b 是唯一新发现的真实线索
+
+    core/engine_load.cpp:1807-1812
+      /* Expert streaming X1 (b): RADIANCE_XS_PACE -1 spreads a step's promotion copies over the
+       * next pass's routed layers, N > 0 sends N a layer, 0 sends them as one list behind the pass.
+       * Bytes do not change.
+       * Default: spread without a drafter (Hy4-flash TP2, eight distinct streams: +2-3 % decode, ... */
+
+**注释说默认值是「**without a drafter**（无草稿器）时分散」，而我们有 MTP 草稿器。
+所以默认行为在我们的场景下可能不是注释说的那个 —— 这是一个未测过的分岔。**
+**判据：`XS_PACE` ∈ {-1, 0, 1, 2, 4} 五档 A/B，看 400K decode（专家池满 + 有草稿器），门槛 ≥3%。**
+
+### 六、核查后真正可做的只剩 6 条
+
+| 档 | 条目 | 成本 | 依据 |
+|---|---|---|---|
+| **P0** | **F6**：启动横幅打印 ngram 缓存 warm/cold | 加一行 | 第 163/190 节两次因冷缓存误判 |
+| **P0** | **F1→A2**：`BRILLIANCE_SPLIT_DETERMINISTIC` | 半天 | 注释明确（r3d_attn_prefill_h256.hip:874-881）、直击 30+ 轮非确定性 |
+| **P0** | **A1**：`RADIANCE_KV_I4R_STRICT` | 半天 | 是 A2 的另一半（tie slack 0.995） |
+| **P1** | **I10**：prefill 不驱逐 decode 热集 | 3-4 h | 我们 prefill/decode 共用专家池，一次 256K prefill 冲干净热集 |
+| **P1** | **I9**：分级 LRU 替代 CLOCK 二次机会 | 3-4 h | 对着 miss 率 |
+| **P1** | **B3**：`RADIANCE_OP_ORACLE` 做第二把尺 | 只读 | 第 187 节发现 profile 放大 47 倍 |
+
+### 七、顺带完成的：G22（KV page 常驻）
+
+**清单估「409.6K × 5120 B ≈ 2.10 GB」。`/stats` 直接给出实测：**
+
+    kv_bytes_total  = 2762338852.0  = 2.57 GiB     ← 409600 token 的全部 KV
+    kv_bytes_carved = 1271394852.0  = 1.18 GiB     ← VRAM 里切出来的部分
+    kv_tokens_max   = 409600
+
+**所以 400K 的完整 KV 只需 2.57 GiB（清单估的 2.10 GB 同量级，实际约 6.7 KiB/token）。
+而「64K 驻留 + 主机镜像」这条复杂路径的存在**不是因为 KV 大**，而是因为 VRAM 被专家占了 15.54 GiB。**
+
+### 八、这份清单的整体评价
+
+**做得好的：** 每条带证据等级与判据；主动记录自己的错误（B1 撤回写得很详细，我复核后确认它撤回对了）；
+A 组「代码写好了只是没开」的方向判断准确（12 条里 8 条开关真实存在且相关）；
+J0 的三条战略结论我独立复核后全部成立（除 J0-3 的数字）。
+
+**系统性的弱点：**
+1. **「为什么可能有用」几乎全是推断**，核查后 **18 条前提不成立**（13.5%）
+2. **没有对照本机 profile 的占比上限** —— J1 的门槛（+0.5%）超过上限（0.08%）近 6 倍
+3. **4 处名称/位置写错**，照抄会浪费编译周期
+4. **H3/H6 两条 P1 级测量已被做过**，说明侦察时没读 `docs-probe-results.md` 的相关章节
+5. **最关键的 E1 用间接推算（n_tok 分布）而不是直接读 `/stats`** —— 而那是个现成字段
+
+**结论：这份清单的价值在「覆盖面」（133 条 vs 我们自己的 19 条），
+而核查的价值在「把推断降级为事实」。核查后真正可做的只有 P0 的 3 条 + P1 的 3 条。**
+
+**基线（核查期间未变）：8K decode 419-429 tok/s、哈希 `E7E46DAD1DEA982B`、rad-kbench 2117/2117、
+400K decode 246-253 tok/s、256K prefill 38.84 s、服务 8099 全程在线。**
