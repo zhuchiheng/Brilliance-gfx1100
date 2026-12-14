@@ -6900,3 +6900,92 @@ device-to-device 从 trunk lm_head 抽行，topk 之后经 map 转回。**
 `rad-convert` 的 GGUF 输入路径（它支持 `.gguf` 输入）。**
 
 **这一节的边界：权重到手且校验通过、打包成 848 MB 的 GGUF。而「装进 .rad 容器」是下一步。**
+## 一百四十八、张量名不兼容：我的容器是旧头命名，新头是另一套（2026-12-14）
+
+第一百四十七节把新 MTP 权重下载并打包成 848 MB 的 GGUF 与 4972 MB 的 safetensors。这一节试装，
+发现命名不兼容。
+
+### 我的容器里的 mtp 张量
+
+    mtp.pre_fc_norm_hidden.weight
+    mtp.attn_hc_norm.weight
+    mtp.draft_head.weight
+    mtp.output_hc_norm.weight
+    mtp.ffn_hc_norm.weight
+
+**五个，来自 `MtpBlockQ`（`arch/common/rad_block_mtp_q.h`）的 `Src` 结构：**
+
+    struct Src {
+        const char* fc                 = nullptr;
+        const char* norm               = nullptr;
+        const char* pre_norm_hidden    = nullptr;
+        const char* pre_norm_embedding = nullptr;
+        AttnGatedQ::Src attn{};
+        typename Ffn::Src mlp{};
+    };
+
+### 新头的 31 个张量是另一套命名
+
+    mtp.fc_embedding.weight
+    mtp.fc_hidden.weight
+    mtp.pre_fc_norm_embedding.weight
+    mtp.pre_fc_norm_hidden.weight
+    mtp.hyper_connection_mixer.{hc_norm, input_mix_weight_down, input_mix_weight_up}
+    mtp.layers.0.attn_hyper_connection.{block_inject_weight, hc_norm, input_mix_weight_down, input_mix_weight_up}
+    mtp.layers.0.mlp.experts.{gate_up_proj, down_proj}
+    mtp.layers.0.mlp.gate.weight
+    mtp.layers.0.mlp.shared_expert.{gate,up,down}_proj.weight
+    mtp.layers.0.mlp_hyper_connection.{block_inject_weight, hc_norm, input_mix_weight_down, input_mix_weight_up}
+    mtp.layers.0.self_attn.{q,k,v,o}_proj.weight
+    mtp.layers.0.self_attn.{q_norm, k_norm}.weight
+    mtp.layers.0.self_attn.indexer.{index_qk_proj, q_layernorm, k_layernorm}.weight
+
+**只有 `mtp.pre_fc_norm_hidden.weight` 与 `mtp.pre_fc_norm_embedding.weight` 对得上。其余 29 个
+在命名、结构、数量上都不同。**
+
+### 所以这不是「替换张量」
+
+**我的容器带的是旧头（5 个张量、单层全词表投影），而新头是 31 个张量、一个完整 MoE 块（512 专家
++ HC + QSA indexer）。**
+
+**而 `MtpHcBlock`（`arch/qwen4exp_fp8/rad_block_mtp_hc.h`）在代码里是**存在**的 —— 第一百四十五节
+确认过。但我的容器没有它的权重，因为转换时用的 recipe 声明的是旧头。**
+
+### 第一百四十五节的判断要修正
+
+**那一节说「我的容器已经是新 MTP-HC 头，证据是 `mtp_enter` 在 profile 里」。这一节证明那个证据
+不足：**
+
+**`mtp_enter` 是 `MtpHcBlock` 的入口名，但 `MtpBlockQ` 也可能声明同名 op（`mtp_enter` 是
+`HcEnter` 的 op 名，而 `HcEnter` 在 `qwen4exp_fp8.cpp` L294 是 `MtpHcBlock` 的成员）。**
+
+**而容器里那 5 个张量名（`mtp.attn_hc_norm.weight` 等）是 `MtpBlockQ` 的命名风格 —— 单层、
+`attn_hc_norm` 而不是 `layers.0.attn_hyper_connection.hc_norm`。**
+
+**所以：`mtp_enter` 在跑，但它跑的是旧头的权重。** 这解释了两件事：
+
+1. **为什么 `mtp.draft_head.weight` 是 `N=248320 K=2048`** —— 旧头是全词表投影；
+2. **为什么接受率只有第 1 词 100%、第 2/3 词就掉** —— 旧头太简单（第一百四十二节的实测：
+   `{4: 235}`，即每步只接受 3 个然后停在第 4 个）。
+
+### 所以装新头需要重新转换整个容器
+
+**因为张量名与结构都不同，`--in-place --replace 'mtp.*'` 装不上。而正确的路径是：**
+
+    rad-convert <含新MTP的完整bf16 checkpoint> --arch qwen4exp \
+        --recipe <声明 MtpHcBlock 的 recipe> -o <新容器>
+
+**而那需要：**
+1. **360 GB 的 bf16 checkpoint**（我只有 5.2 GB 的 31 个 MTP 张量）；
+2. **一个声明新头的 recipe**（现有 recipe 声明的是旧头）；
+3. **40 GB 的输出空间 + GPTQ 校准**。
+
+**磁盘剩 83.1 GiB，装不下 360 GB checkpoint。所以这条路在本机不可行。**
+
+### 这一节的边界
+
+**它把「换新 MTP 头」从「纯权重替换」修正为「需要完整重新转换」，而本机磁盘装不下那个 checkpoint。
+所以这个方向在这里走到了物理边界。**
+
+**而可交付的是：新权重已经下载、校验、打包（848 MB GGUF + 4972 MB safetensors），等一台有空间的
+机器或一个已经转好的容器。**
