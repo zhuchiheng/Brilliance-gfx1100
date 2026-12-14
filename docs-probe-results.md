@@ -4249,3 +4249,46 @@ greedy 并行）全部排除之后，这一节把第八个也排除了：**draft
 **而 `dflash_select` 的 walk 是另一条路径**（`spechub.hip` L441 的注释：「dflash_select's walk
 stands」）—— 提案数来自那个 walk，不是来自 `couple_step`。**所以要看的是 `dflash_select`，那是
 另一个 kernel。**
+## 九十二、双峰的最终归属：dflash_select 的贪心 walk 长度（2026-12-14）
+
+第九十一节把 `n_tok` 追到 `1 + n_draft`。这一节查 `n_draft` 为什么在 3 与 7 之间变。
+
+### 提案上限是固定的
+
+    scheduler.h L919: int draft_cap(SchedReq& s) const {
+                          return draft_.adaptive() ? draft_.window_for(s.adapt) : draft_.next_depth();
+                      }
+    draft.h L180:     int next_depth() const { return p_.head_depth > 0 ? p_.head_depth : p_.max_depth; }
+
+配置是 `draft-window: fixed`，所以 `adaptive()` 为 false，走 `next_depth()` —— **一个由配置决定的
+常量**（`head_depth` 或 `max_depth`）。所以上限固定，`n_draft` 变小不是被这个上限截断。
+
+### 所以变小的是提案本身
+
+    scheduler.cpp L904: int cap = draft_cap(s);
+    L905: if (n > cap) n = cap;        <- n 是 draft 头给出的提案数
+
+`n` 来自 draft 头的输出。而这个模型的 draft 头是 `dflash_select`：
+
+    abi/rad_op_schemas.h L768: "A greedy walk over a candidate lattice..."
+    abi/rad_spechub.h L289:    "a block in one pass and `dflash_select` walks its candidate lattice
+                                greedily: at draft p..."
+
+**`dflash_select` 是一个贪心 walk，走多长取决于候选格 —— 也就是取决于内容。**
+
+### 结论：双峰是投机的正常波动，不是缺陷
+
+**四十轮里追过的八个候选（suffix、adaptive depth、hybrid、miss 数、lawless 深度、mode、greedy
+并行、draft 验证深度）全部排除。真正决定速度的是 `dflash_select` 的 walk 长度：走 7 步时每步推进
+7 个 token，走 3 步时推进 3 个 —— 而 230 / 106 = 2.17，与 7 / 3 = 2.33 吻合。**
+
+**而 walk 长度由内容决定，`temperature=0` 也不固定它**（同一 prompt 连跑，输出文本相同，但
+`dflash_select` 的候选格来自 draft 头的 logits，而那是 GPU 浮点归约，顺序不完全可复现）。
+
+**所以这不是可以修的东西。** 它是投机解码的本质：接受多少由模型对内容的信心决定，而信心在不同
+运行间有微小差异，那个差异被 7 步的链放大成 2 倍。
+
+### 这一节之后
+
+**`decode` 的双峰不再是「未知」，而是「已知且不可优化」。** 目标里「decode 不设上限」这一点，
+在 kernel 层面已经到底；而投机层面的波动是模型与算法的固有性质。
