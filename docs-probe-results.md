@@ -3845,3 +3845,36 @@ lawless，走 `conf >= 0.850` 那一路，能撑到 7。
 **而 `c.lawless = 3` 是可以调的**（`--draft-depth` 一族里应该有对应项）。**如果把它提到 7，
 lawless 请求就能满展开，106 tok/s 那一支可能直接翻倍。** 这是下一轮该做的第一件事 —— 一个
 配置项，不是改代码。
+## 八十二、把 lawless 深度从 3 提到 7：慢 3.5 倍，且改了输出（2026-12-14）
+
+第八十一节把双峰追到 `DraftDepthCfg::lawless = 3`（`engine_draft.cpp` L215）。作者的注释说
+「a serial head drafts three rounds」，但没说为什么是 3。这一节把它参数化成 `LAWLESS_DEPTH`
+并测了 3 与 7。
+
+    depth3  中位 262.41   262.4 / 105.1 / 103.2 / 291.4 / 229.0 / 304.8   哈希 E1AFF999D66AEB7C
+    depth7  中位  75.62    66.9 /  75.6 / 212.1 /  68.6 /  79.8 /  72.9 / 212.9   哈希 276EE8A5AB2A67B7
+
+**两个结论，都是否定的。**
+
+### 一、3 是对的
+
+`depth7` 的中位是 75.62，比 `depth3` 的 262.41 **慢 3.5 倍**。原因不难想：lawless 行没有 `top`
+概率可读，深度大就意味着无谓地多跑 draft 轮与多验证行，而接受率不因此上升。
+
+**作者那句「a serial head drafts three rounds」不是随手写的。**
+
+### 二、它改变了输出
+
+两个哈希不同：`E1AFF999D66AEB7C` 对 `276EE8A5AB2A67B7`。**`temperature=0` 时输出本该确定，
+所以 lawless 深度不只是性能参数，它影响结果。** 这与 `draft_depth.h` 里那句「For a row-wise
+verify any such stopping time is exact」并不矛盾 —— 那句话说的是「验证的停止时间不改变
+输出」，而这里改的是**投机的深度**，深度变了 draft 提案就变了，而 verify 接受的是提案。
+
+**所以这个常量不能为了速度去动。**
+
+### 这一节之后
+
+`LAWLESS_DEPTH` 已回退，代码回到 3。**双峰的成因（lawless 行固定 3 轮）现在完全清楚，而它是
+设计而非缺陷** —— 106 tok/s 的那一支就是 greedy 请求走 lawless 路径的固有代价。
+
+**三十九轮里第一次有改动被明确证否而不是「测不出差异」，这比前面那些噪声内的结论更硬。**
