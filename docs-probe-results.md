@@ -5456,3 +5456,45 @@ chunk 变大）。
 - **decode 方差从 2.7x 降到 1.006x**
 
 **而 400K 用不了它（VRAM 差 1.23 GiB），这一点第一百一十七节算清了。**
+## 一百一十九、400K + max_tok 2560：prefill 没变，decode 更差（2026-12-14）
+
+第一百一十八节在 256K 上拿到 6.45% 的 prefill 提升。这一节试了 400K 能装下的最小增量：
+`max_tok 2560`（chunk 从 2048 到 2560，只加 25%）。
+
+### 能跑，但没用
+
+    400K + max_tok 2560 + span2:
+      activation arena: 2048 tokens use 1.31 GiB of 1.39 GiB
+      chunk geometry: max_tok 2560 -> prefill chunks of at most 2560
+
+    400K 基线（max_tok 2048）:  prefill 91133 / 91030 ms    decode 中位 93.12
+    400K + max_tok 2560:        prefill 91081 ms             decode 中位 77.85
+
+**prefill 差 0.06%（91181 对 91133），decode 反而慢 16%（77.85 对 93.12）。**
+
+### 为什么 400K 没有 256K 那个收益
+
+**256K 的 chunk 从 2048 到 4096 是**翻倍**，而 400K 只能到 2560（+25%），因为 arena 从 1.31 GiB
+扩到 1.39 GiB 之后就没有余量了 —— `checkpoint interval 2048` 与 arena 上限一起把 chunk 压住。**
+
+**而权重复用的收益与 chunk 的倍数成正比：64K 翻倍给 1.84%、256K 翻倍给 6.45%、400K 只加 25%
+就几乎没有。**
+
+### decode 为什么变慢
+
+**arena 扩到 1.39 GiB 是从 expert slab 借的**（日志说「the rest is lent to the expert slab while
+the steps are that small」）。**arena 变大之后，借出去的专家缓存变少，而 400K 的 decode 正好依赖
+那些专家常驻。**
+
+**所以这是一个负和：prefill 没赚，decode 赔了 16%。**
+
+### 这一节排除的
+
+**「把 400K 的 chunk 从 2048 提到 2560」这条路** —— 它在 VRAM 上勉强装下，但收益是零而代价是
+decode 慢 16%。
+
+**而它同时说明第一百一十八节那个 6.45% 的条件：需要 chunk **翻倍**。400K 做不到翻倍
+（arena 会要 2.58 GiB，而只剩 1.35 GiB，第一百一十七节），所以 400K 拿不到那个收益。**
+
+**结论：`prefill-span: 2` 的收益是 256K 及以下的，400K 拿不到 —— 不是配置问题，是 VRAM 与
+chunk 倍数的双重限制。**
