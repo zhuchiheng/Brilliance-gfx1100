@@ -3062,3 +3062,44 @@ prefill 320 次调用处理 399072 token，每 call 约 1247 token，所以第 i
 
 **这一节到此为止，没有结论。** 下一轮该做的是：在 `rad_block_attn_gated_q.h` 里把那个阈值和
 实际走的分支打出来（一次 trace，不是 400K 测量），看 prefill 到底 dense 了多少次。
+## 六十三、prefill 的 attention 确实走 sparse：上一节的疑点被推翻（2026-12-14）
+
+第六十二节留了个疑点：prefill 的 attention 是 16.5%、每 call 5165 us，而 QSA 明明跑了 330 次
+score 和 select，怀疑它没被用上。
+
+给 `AttnGatedQ::qsa_use`（`arch/common/rad_block_attn_gated_q.h` L249）加了 `QSA_USE_TRACE`，
+打印它返回哪个 `QsaUse` 以及背后的数字。400K 请求的输出：
+
+    [qsa use] kQsaSelect n_tok=2048 n_seq=1 max_q_len=2048 rows=1 reach=2048    exact_to=2051
+    [qsa use] kQsaSelect n_tok=1774 n_seq=1 max_q_len=1774 rows=1 reach=403182  exact_to=2051
+    [qsa use] kQsaSelect n_tok=1    n_seq=1 max_q_len=1    rows=1 reach=401409  exact_to=2051
+    [qsa use] kQsaSelect n_tok=4    n_seq=1 max_q_len=4    rows=1 reach=401412  exact_to=2051
+    [qsa use] kQsaSelect n_tok=3    n_seq=1 max_q_len=3    rows=1 reach=401411  exact_to=2051
+    [qsa use] kQsaSelect n_tok=2    n_seq=1 max_q_len=2    rows=1 reach=401410  exact_to=2051
+    [qsa use] kQsaSelect n_tok=8    n_seq=1 max_q_len=8    rows=1 reach=401416  exact_to=2051
+
+**全部是 `kQsaSelect`。** `kQsaSelect` 的意思是「score 和 select 都要跑，attention 读选择」
+—— 也就是 sparse 路径。所以 **QSA 的选择确实被用上了，第六十二节「读了完整历史」的推断是错的。**
+
+走 `kQsaSelect` 的原因在 L255：`if (!qsa_within(batch, kvb)) return kQsaSelect;`，而
+`reach = 403182` 远大于 `exact_to = 2051`。前两个 band 的 `reach` 分别是 2048 和 403182，说明
+第一个 prefill chunk 之内就已经越过了 exactness bound。
+
+### 于是重算成本，瓶颈不是带宽
+
+    KV 读：320 calls × 4 MB（topk 512 × ratio 4 的 KV）= 1.2 GB
+    1653 ms → 0.8 GB/s                      ← 带宽远未饱和
+    算力：399072 token × 2048 位置 × 256 dim × 16 heads × 2 = 6.7 TFLOP
+    1653 ms → 4.05 TFLOPS                   ← 峰值的 6.6%
+
+**两个维度都远低于上限，所以既不是带宽也不是算力。** 与 decode 的 attention（9.9 GB/s）一样，
+都是「数字对不上物理上限」，区别在于 decode 那边是延迟、prefill 这边更可能是 occupancy 或
+每个 query 的处理粒度（q_len=1 的逐 token 调用）。
+
+### 这一节的方法学收获
+
+**`qwen4exp_fp8` 是一个独立的架构 DLL（`radiance_home/architectures/qwen4exp_fp8.dll`），
+不在 `radiance.exe` 里。** 前三轮往 `engine_bringup.cpp` 和 `radiance.exe` 里加的 trace 之所以
+有效，是因为那些在 core 里；而 `arch/` 下的改动必须重编那个 DLL。这一轮为此浪费了三次编译。
+
+**验证方法**：`[System.IO.File]::ReadAllBytes` 扫 exe/dll 找 trace 字符串，一秒就知道编进去没有。
