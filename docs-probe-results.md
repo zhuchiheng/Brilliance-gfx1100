@@ -4168,3 +4168,44 @@ suffix、adaptive depth、hybrid、miss 数、lawless 深度、mode —— 六�
 
 **一个真实但无关紧要的低效被修了又退回。** 修它的过程给出了一个有用的否定：greedy 路径不是
 双峰的开关，而这一点之前只能猜。
+## 九十、n_tok=8 与 lawless=3 的矛盾：链确实只到 3，所以 n_tok 不是「1 + draft 数」（2026-12-14）
+
+第八十八节留了个矛盾：`mode` 恒为 0（lawless，深度上限 3），而 `n_tok` 有 24 步是 8。这一节把
+trace 打在 `engine_draft.cpp` 的 drafting 循环里，直接读链自己的状态：
+
+    lawless0 分布: {1: 162}     <- 全部 lawless
+    rounds  分布: {7: 162}      <- 上限是 7
+    adepth  分布: {1: 162}      <- adaptive 开启
+
+    (rd, n, lawless, rounds, depth0, done0, adepth)
+    (2, 1, 1, 7, 2, 0, 1)
+    (3, 1, 1, 7, 3, 0, 1)       <- depth 到 3 就停
+
+    n_tok 分布: {3: 4, 4: 50, 8: 24}
+
+**链确实只到 `depth=3`，`lawless` 恒真，`rounds` 恒 7。所以 `depth=3` 是事实，而 `n_tok=8` 也是
+事实 —— 两者并存，说明 `n_tok` 不是「1 + draft 数」。**
+
+### 所以之前那个等式的推断错了
+
+第 81 到 89 节一直假设 `n_tok = 1 + depth`（`n_tok=4` 就是 depth 3）。**但 depth 恒为 3，而
+`n_tok` 在 3/4/8 之间变，所以 `n_tok` 含别的东西。**
+
+`n_tok` 是 `RadBatch::n_tok`，由 step 驱动填写。它可能含：
+
+- 1 个 query 行 + `depth` 个 draft 行；
+- 加上 prefix cache 命中的行（`ck` 字段，第 79 节见过 `ck=0`）；
+- 加上 speculative 验证时额外带的行。
+
+**而 `depth=3` 与 `n_tok=8` 并存，意味着某些步的 `n_tok` 里有 4 行不是这次 draft 出来的。**
+
+### 这一节的意义
+
+**它否掉了「双峰 = draft 深度 4 对 8」这个从第 81 节一路带到第 89 节的核心假设。** 深度恒为 3，
+而速度仍然双峰。
+
+**所以那 2.3 倍不在投机深度上。** 七个候选（suffix、adaptive、hybrid、miss、lawless 深度、mode、
+greedy 并行）全部排除之后，这一节把第八个也排除了：**draft 深度本身。**
+
+**剩下的只能是「每步处理的行数由别的东西决定」** —— 而 `n_tok` 是 `RadBatch` 的字段，要追它得
+读 step 驱动的代码（`core/sched/`），那是本轮没做的。
