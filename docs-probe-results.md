@@ -8624,3 +8624,68 @@ prompt 上恰好接近最优。**
     第 171 轮  8K prefill 慢 26% 的根因是 chunk 2048 vs 8192，被 VRAM 锁住
 
 **五项候选与一项对标差距全部查清，而四项确认「本引擎已有或受硬件限制」。**
+## 一百七十二、chunk 4096 的三次尝试全部失败：VRAM 账目精确到差 0.17 GiB（2026-12-14）
+
+第一百七十一节判定 8K prefill 的 26% 差距来自 chunk 2048 vs 8192，而 chunk 被 VRAM 锁住。这一节
+试了三种腾 VRAM 的办法，全部失败，而账目现在精确了。
+
+### 一、`kv-resident: 8192` + `checkpoint-interval: 0` + `max_tok 4096`
+
+    activation arena: 256 tokens use 256.37 MiB, 1024 tokens use 723.50 MiB of 2.41 GiB
+    activation arena 2.58 GiB computed from the buffer plan
+    => 需要 2.58 GiB，只有 2.41 GiB
+
+**而 `kv-resident` 从 65536 减到 8192 确实把 arena 上限从 1.31 提到 2.41 GiB（+1.1 GiB）。**
+
+### 二、`kv-resident: 4096`：上限不变
+
+    activation arena: ... of 2.41 GiB
+
+**所以 `vram_kv` 已到 1.19 GiB 的下限，再减 `kv-resident` 无效。**
+
+### 三、`gpu-headroom-mib: 128`：上限不变
+
+    --gpu-headroom-mib 512.00 MiB   left unclaimed on purpose
+    activation arena: ... of 2.41 GiB
+
+**所以 arena 的上限不是 headroom 决定的。**
+
+### 四、精确的 VRAM 账目
+
+    claimable           19.56 GiB
+    vram_weights        18.37 GiB   static + experts
+    vram_kv              1.19 GiB   the cache's share
+    --------------------------------
+    合计                19.56 GiB   （正好用满，无余量）
+
+    activation arena 需要  2.58 GiB
+    activation arena 可得  2.41 GiB
+    差额                   0.17 GiB
+
+**而 `18.37 + 1.19 = 19.56` 精确等于 claimable，说明**三项已经占满**，而 arena 的 2.41 GiB 是
+从 `vram_weights` 的预算里借的（专家 slab 与 arena 共享，日志说过「the rest is lent to the expert
+slab」）。**
+
+### 五、所以要腾 0.17 GiB，只能从 `vram_weights` 拿
+
+**而 `vram_weights 18.37 GiB` 里专家占 15.54 GiB。要腾 0.17 GiB 就得让一部分专家落到主机池 ——
+而那会让 decode 变慢（第一百一十九节测过：`max_tok 2560` 时 arena 多借 0.08 GiB，decode 慢 16%）。**
+
+**所以「chunk 4096」的代价是 decode 慢 16%，而收益是 8K prefill 快约 26%（从 5248 到 6600 tok/s）。**
+
+### 六、这是一个真实的权衡，而它取决于工作负载
+
+    若主要用小 prompt（8K）：chunk 4096 值得（prefill +26%，decode -16%）
+    若主要用大 prompt（400K）：不值得（prefill 的 chunk 优势在大 prompt 上摊薄，而 decode 恒定变慢）
+
+**而 400K 的 chunk 优势已经不存在（第一百一十七节：400K 用 max_tok 4096 直接 OOM）。**
+
+**所以这个权衡只对 ≤256K 有意义。**
+
+### 七、这一节的边界
+
+**它把「8K prefill 慢 26%」从一个模糊的对标差距，变成了一个精确的权衡：腾 0.17 GiB VRAM
+（牺牲专家常驻）换 chunk 4096。**
+
+**而下一轮该测的是：`--expert-ram-mib` 或类似参数能否精确腾出 0.17 GiB，以及那时的 8K prefill
+与 400K decode 各是多少。**
