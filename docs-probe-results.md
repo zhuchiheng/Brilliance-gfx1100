@@ -4642,3 +4642,55 @@ topk 选择、KV 的物理布局、attention 的 tiles 数。**而这三个都�
    内存与性能。
 
 **第 1 条是干净的二分，而它需要一次 `sel` 表的导出。** 那是下一轮该做的。
+## 一百、QSA_NO_SPLIT 的二分：17K 是 split 路径，400K 还有第二个来源（2026-12-14）
+
+第九十九节读完 merge 逻辑后没找到缺陷，于是做了一个直接的二分：把 `split` 强制关掉。
+
+### 结果
+
+    17K + split 路径:      max_tokens=2  不确定 (2 种)
+    17K + QSA_NO_SPLIT:    max_tokens=2  确定
+    400K + split 路径:     max_tokens=2  不确定 (3 种)
+    400K + QSA_NO_SPLIT:   max_tokens=2  不确定 (3 种)
+
+**两个结论：**
+
+1. **17K 的非确定性确实来自 split 路径** —— 关掉它，17K 变确定。第九十七、九十八节的定位对
+   这一段成立。
+2. **400K 还有第二个来源** —— 关掉 split 之后仍不确定。
+
+### 400K 走的是另一条路
+
+`gen_qsa_select_bf16.hip` L1243-1250：split 之外还有 `qsa_select_kernel`（单 workgroup），它的
+LDS key cache 是 `cap = lds_cap_of()`（最多 8192），而 `cap > nb` 时才等于 nb。
+
+**400K 的 `nb = 102400`，所以 `cap = 8192` —— cache 只覆盖 8% 的 block。**
+
+而 `qsa_select_kernel` 的 emit（L234-273）是：
+
+    for (int b0 = 0; b0 < n; b0 += kThreads) {      // n = 102400, kThreads = 256 => 400 轮
+        ...
+        if (lane == 0) wsum[wave] = __popc(mh);
+        __syncthreads();
+        counts_before<kWaves>(wsum, lane, wave, &before_h, &tot_h);
+        const uint32_t base_h = sh_out + before_h;
+        __syncthreads();
+        ...
+        if (t == 0) sh_out += tot_h;
+        taken_eq += tot_e;
+        __syncthreads();
+    }
+
+**`sh_out` 与 `taken_eq` 跨 400 轮累加，每轮 4 次同步 —— 1600 次。** 逻辑上它仍然确定（计数来自
+`counts_before`，与调度无关），但这是 400K 独有的规模：**8K/17K 的 `n` 是 2048/4352，只有 8/17
+轮。**
+
+### 这一节之后
+
+**缺陷至少有两个，一个已确认（split 路径，17K 可复现），一个在 400K 的 `qsa_select_kernel`
+400 轮累加路径里。**
+
+**而 400K 那个还没找到 —— 读代码已经读了两个 kernel 的全部 emit 逻辑，都是确定的。**
+
+**下一步只有一条：把 `sel` 表导出来，两次运行逐项对比。** 这能确定「表本身不同」还是「表相同而
+下游不同」，而那是唯一还没做过的直接观测。
