@@ -9792,3 +9792,88 @@ chat 段错误`—— 同一个模型（Qwen4-35B-A3B）。**
     ssm_inz 的 u5→i8                   方向相反（u5 已最优）
 
 **17 项全部实测或源码核对完毕，没有一项带来净收益。**
+## 一百八十八、hipfire 的 MTP 审计否定了 d2t：压缩词表损失 4-20% 接受率（2026-12-14）
+
+第一百八十六节评估 llama.cpp 的 d2t 时说「收益上限 0.4%」。这一节读了 hipfire 的 MTP 审计，发现它
+**不只是收益小，还有代价**。
+
+### 一、hipfire 的审计结论
+
+`mtp-draft-audit-full-vocab-findings.md`：
+
+    Phase 0: the served qwen3.6-27b MTP sidecars have has_compressed_lm_head_draft=false,
+             compressed_vocab_size=0 -> FULL-VOCAB TIED (use_full_vocab=true). NOT compressed.
+             The ONLY compressed sidecar on disk is qwen3.6-35b-a3b.moe-mtp-mq4-cvs16384.mtp
+             (A3B MoE, cvs16384). So the dense 27B-3.6 served path is full-vocab;
+             compression is an A3B-only concern.
+
+    Phase 1: the ds4-class position/RoPE/SWA off-by-one is ABSENT in qwen35 -- every draft path
+             passes cur_pos+k. So the clunk is NOT a draft-position bug.
+
+    The actual clunk:
+      [W2 ~4-20% tau] cvs-space p_min distortion -- COMPRESSED-PATH ONLY (A3B), NOT 27B-3.6.
+
+**关键：`cvs16384` 是压缩词表（16384 词），而它引入 `p_min` 失真，损失 **4-20% 的接受率**。**
+
+### 二、而那个失真的机制
+
+**`p_min` 是投机解码的接受概率 `min(1, p_target / p_draft)`。若草稿词表被裁到 16384 词，而目标
+模型用完整 248320 词，那两个分布的支撑集**不匹配**，`p_min` 就算错。**
+
+**而 hipfire 说：**
+
+    [W1 latent] sampled accept-ratio support mismatch: p_draft over draft support vs p_target
+                UNTRUNCATED full-vocab, min(1,p_t/p_d) across incommensurable supports --
+                WORSE than DFlash (no target truncation at all).
+
+**所以「草稿用裁剪词表、目标用完整词表」会在 `p_min` 上产生系统性偏差。**
+
+### 三、所以 d2t 的完整代价
+
+    收益: 草稿头从 132.62 MiB 降到约 17.5 MiB（32K 行），但那只省 0.4% 的时间（第 186 节）
+    代价: 4-20% 的接受率损失（hipfire 的 W2）
+
+**而接受率损失 4-20% 会让 decode 慢 4-20%（因为每步接受的 token 少了）。**
+
+**所以 d2t 是**净损失**：省 0.4% 的时间，亏 4-20% 的吞吐。**
+
+### 四、而 Radiance 没有这个失真
+
+    mtp.draft_head.weight  u2*f16[1x128]-u8[1x128]  248320x2048  132.62 MiB
+
+**Radiance 的草稿头是**完整 248320 行**，与目标词表一致，所以 `p_min` 没有支撑集不匹配。**
+
+**而第 186 节建议「裁成 32K」—— 那会引入 hipfire 实测的 4-20% 损失。**
+
+### 五、而这一节也确认了 Radiance 的一个正确设计
+
+**hipfire 说 qwen35 的 `tie_word_embeddings=false` 但「the MTP head still reuses the trunk lm_head,
+no separate MTP projection」。**
+
+**而 Radiance 的 `MtpHcBlock::head_name` 返回 `mtp.draft_head.weight`，而 `mtp_draft_head_q2` 用
+`map_copy(b, head, lm)` 从 `lm_head` 建立它 —— 同样的设计。**
+
+**所以 Radiance 在这一点上也是对的。**
+
+### 六、17 项候选的最终状态（加入本轮）
+
+    候选                              判定
+    Strata/hipfire 的 10 项            已实现/不兼容/硬件受限
+    上游 Brilliance 的 4 项            无收益或净损失
+    llama.cpp 的 d2t                   省 0.4% 时间但亏 4-20% 接受率 => 净损失
+    llama.cpp 的 MTP 修正（2 项）       已正确/被回退
+    hipfire 的 batched GEMV            Radiance 已达 62% HBM，无此病理
+    ssm_inz 的 u5→i8                   方向相反（u5 已最优）
+
+**17 项全部实测或源码核对完毕，没有一项带来净收益。**
+
+### 七、而 hipfire 的审计还给了一个可复用的判据
+
+**它区分了「dense 模型用完整词表」与「A3B MoE 用压缩词表」—— 而 Radiance 的模型是 **A3B MoE**，
+正是 hipfire 说「compression is an A3B-only concern」的那一类。**
+
+**所以理论上 Radiance 的草稿头**可以**裁剪（省 132 MiB 显存），但代价是 4-20% 的接受率。**
+
+**而 132.62 MiB 在 20.74 GiB 的可用量里只占 0.6% —— 所以省它没有意义，而亏 4-20% 有实质影响。**
+
+**所以「不裁」是正确的选择，而这一节确认了它是**有依据的**而不是随意的。**
