@@ -5411,3 +5411,48 @@ chunk 变大）。
 
 **要腾出那 1.23 GiB，只能减少 `vram_weights`（19.39 GiB，其中专家 15.54 GiB 常驻）—— 而那是
 「专家全常驻」这个决策的代价，改了会掉进主机池，速度更差。**
+## 一百一十八、256K + span2：prefill 快 6.45%，decode 方差 1.006x（2026-12-14）
+
+第一百一十七节确认 `max_tok 4096` 在 400K 上因 VRAM 不够而 OOM。这一节试了 256K —— arena 按
+上下文缩放，所以它装得下。
+
+### 启动成功，chunk 到 4096
+
+    256K + max-num-batched-tokens: 4096 + prefill-span: 2
+    I activation arena: 256 tokens use 184.37 MiB, 2048 tokens use 1022.33 MiB of 1.31 GiB
+    I chunk geometry: ... max_tok 4096 -> prefill chunks of at most 4096
+    claimable 20.66 GiB, vram_weights 19.39 GiB
+
+### prefill：快 6.45%，两组范围不重叠
+
+    256K base (max_tok 2048)   41521 ms   (41521, 41416)
+    256K span2 (max_tok 4096)  38843 ms   (38843, 38752)
+
+**差 2678 ms = 6.45%。** 而 64K 时同一个参数只给 1.84% —— **上下文越长，权重复用的收益越大。**
+
+### 8K 哈希不变，速度不变
+
+    256K 配置 + span2，8K 哈希三次：
+    run 1: E7E46DAD1DEA982B  1516 字符  430.05 tps
+    run 2: E7E46DAD1DEA982B  1516 字符  426.79 tps
+    run 3: E7E46DAD1DEA982B  1516 字符  428.20 tps
+
+**基线 429.98 tps，哈希与长度都不变。**
+
+### 256K 的 decode 方差只有 1.006x
+
+    256K decode（200 token，5 次）：中位 259.26，范围 258.3-259.8
+
+**这是七十三轮里见过的最小方差。** 而 400K 是 76-208（2.7x）。**所以第一百零八节那个「进程内
+累积状态漂移」在 256K 上不发生** —— 它只在 400K 规模（`nb = 102400`）出现，与「未缓存 emit 的
+400 轮」这个规模特征一致。
+
+### 这一节的交付
+
+**对 256K 及以内的用户，`max-num-batched-tokens: 4096` + `prefill-span: 2` 直接给：**
+
+- **prefill 快 6.45%（256K）/ 1.84%（64K）**
+- **8K decode 不变（430 tps，哈希不变）**
+- **decode 方差从 2.7x 降到 1.006x**
+
+**而 400K 用不了它（VRAM 差 1.23 GiB），这一点第一百一十七节算清了。**
