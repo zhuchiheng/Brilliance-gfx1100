@@ -2792,3 +2792,46 @@ key）。用新协议测（预热两次、五次中位）：
 1.14x 方差下不可区分，所以连「基线复现」都算不上。
 
 下一步若要继续这条线，得改 `kMxWavesTarget`（4096 -> 16384 会把 `tpw` 压到 1），而不是下限。
+## 五十七、attn_paged_gate_had_quant 的几何：splits 按 max_ctx 算，实际 ctx 只有 2048（2026-12-14）
+
+400K decode 里它占 7.1%（424.8 us 一次，413 次），是剩下最大的未查项。这一节只读了源码，
+没有做改动 —— 但读出了三件先前不知道的事。
+
+### ctx 是设备端的 seqused_k，不是 max_ctx
+
+    L212: const int ctx = a.seqused_k[seq];
+    L220: const int ntl  = r3dh_attn_tiles(ctx, TILE);
+    L226: const int neff = ntl - tb;
+    L227: const int tps  = (neff + splits - 1) / splits;
+
+`max_ctx = 409600` 只进 `r3dh_decode_splits` 的 split law（L215-217 的注释：「max_ctx is the
+host-visible context bound for the split law (seqused_k is device-side)」）。真正决定遍历长度的是
+`seqused_k[seq]`，而 QSA 把它压到了 `topk × ratio = 512 × 4 = 2048`。
+
+### 于是 splits 与实际工作量差两个数量级
+
+    ntl   = 2048 / TILE          （TILE 是 R3DH_D_TILE，64）
+    splits = r3dh_decode_splits(a, TILE)   -> 24（按 max_ctx = 409600 算的）
+    tps   = ceil(ntl / 24)       -> 32 / 24 = 2 tiles 一个 split
+
+grid 是 `(splits, kv_heads, num_seqs) = (24, 8, 1) = 192 blocks`，但 `ntl = 32`，`tps = 2`，所以
+只有 `ceil(32/2) = 16` 个 split 有活，其余在 `L229: if (t_lo >= ntl) return` 处立刻退出。
+
+**128 个 block 有工作，96 个 CU，1.3 blocks/CU —— 不算空转。**
+
+### 读量与带宽
+
+    2048 tokens × 8 kv_heads × 256 dim × 0.5 B (i4r) × 2 (K and V) = 4 MB
+    4 MB / 424.8 us = 9.9 GB/s
+
+每 block 只处理 2 tiles × 64 tokens = 128 个 KV 位置，约 512 KB。
+
+**9.9 GB/s 是这张卡的 1.1%。** 但按「128 blocks 并行、每 block 512 KB」算，理论该到 300 GB/s
+量级 —— 与 `qsa_score` 那次一样，差两个数量级，只有延迟能解释，而我这一节没有找到延迟在哪。
+
+### 这一节没有做的
+
+没有改动，也没有跑 trace。**下一步该做的是给这个 kernel 加 `__clock64` 阶段计时**（不是
+`hipEvent`，第五十节试过，`hipEventSynchronize` 会把异步执行序列化，测出负数），看 `t_lo` 到
+`t_hi` 的 tile 循环里时间花在 KV 读、WMMA、还是 fold 上。**在拿到那个分解之前，任何改动都是
+猜。**
