@@ -3416,3 +3416,53 @@ rest 16.0%。
 
 **第四十六、五十四、五十五节试过的三个方向（int2 读 epoch+heat、ring 翻倍、去掉整图扫描）都没有
 效果，原因现在清楚了：它们针对的是一处不存在的工作。**
+## 七十二、random_pages 探针：每 lane 256 字节的分散读能到 690 GB/s，而 qsa_score 只有 53（2026-12-14）
+
+第五十五节算出 `qsa_score` 的 decode 带宽是 53 GB/s，试过 key 双缓冲（无效）与 tpw（无效），
+但从来没测过**访问模式本身**的上限。`read_patterns` 里的 435 GB/s 是 GEMM 的「一 lane 一行」
+模式，不是 `qsa_score` 的「一 lane 一个 page」。
+
+新探针 `deploy/windows-launchers/probe/random_pages.hip`：每 lane 读一个 page 的 256 字节
+（八个 32 字节，与 `fragP(kp + ks*16)` 同形），四种 lane 间 page 间距。
+
+### 第一版是错的
+
+先用 24 MB（`qsa_score` 一次调用的量）跑 30 次：
+
+    seq            1438.9 GB/s
+    stride16       1576.6 GB/s
+    stride1k       1741.9 GB/s
+    shuffled       2644.9 GB/s
+
+**全部超过 HBM 的 887** —— 因为三十次重复读同一份 24 MB，全被 6 MB 的 L2 接住了。而
+`qsa_score` 每次读的是**新的** 24.5 MB，探针必须也这样。
+
+### 第二版：512 MB，每轮换偏移
+
+    seq             685.5 GB/s   783.1 us
+    stride16        690.7 GB/s   777.3 us
+    stride1k        689.5 GB/s   778.7 us
+    shuffled       6295.0 GB/s    85.3 us   <- 无效
+
+`shuffled` 那一行不可信：偏移之后 `order[l]` 落回已读过的页面，成了缓存命中。前三种是有效的，
+**685-691 GB/s，而且 lane 间 page 间距（相邻 / 4 KiB / 256 KiB）几乎不影响。**
+
+### 结论
+
+**「每 lane 256 字节、lane 间不同 page」这个模式能到约 690 GB/s。** 而 `qsa_score` 实测 53 GB/s
+—— **差 13 倍，所以 53 不是访问模式的上限。**
+
+第五十五节试过的双缓冲与第五十六节的 tpw 都没效果，这一节排除了第三个候选（模式本身）。剩下
+的解释只有 occupancy、或者每 tile 的 `pg_next` 间接寻址造成的依赖链 —— 而这两者都需要
+occupancy 与 warp stall 计数，本机没有。
+
+### 探针留下的价值
+
+`random_pages.hip` 与它的编译命令一起留在 `deploy/windows-launchers/probe/`，以后任何一个
+「这个 kernel 的分散读是不是被模式卡住」的问题都可以先跑它拿上限。编译要三条路径：
+
+    clang++ -x hip -O3 -D__HIP_PLATFORM_AMD__ --offload-arch=gfx1100 \
+      --rocm-path=<sdk_devel> --rocm-device-lib-path=<sdk_devel>/lib/llvm/amdgcn/bitcode \
+      -I<sdk_devel>/include -o random_pages.exe random_pages.hip -L<sdk_devel>/lib -lamdhip64
+
+**注意 `-x hip`**：文件叫 `.cpp` 时 `__global__` 不被识别。
