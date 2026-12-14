@@ -6407,3 +6407,51 @@ LDS 归约结构（`hcf_stats_kernel` 是「the same sums in the same order, so 
 「升级上游」这个方向对本项目**不成立**。**
 
 **上游的其他改动（`hc_geodesic` 的数值稳定性、`r4d_*` 的 gfx12 kernel）与 gfx1100 + V4 无关。**
+## 一百四十、三重撤回：sudot4 本地早就在用，上游的 moe 改动是正确性（2026-12-14）
+
+第一百三十八节说「上游新增 sudot4 硬件路径」，第一百三十九节撤回了「它对我的 V4 模型有效」。
+这一节查到底：**`sudot4` 本地早就在用，而第 49、50 节也早就把 `moe_gemm_q` 的成本算清了。**
+
+### 本地 sudot4 的使用
+
+    libr3d/r3dh_gemm_iqr.hip        5 处
+    libr3d/r3dh_logits_vocab.hip    5 处
+    libr3d/r3dh_moe_gemm_iqr.hip    2 处
+    libr3d/r3dh_gemm_i8a8.hip       2 处
+
+**`sudot4` 是 0.4.3 就有的，不是上游 0.4.4-0.4.6 新增的。第一百三十八节把「上游新增了
+`IQR-V1 table` 格式」误读成了「上游新增了 sudot4」。**
+
+### 上游对 r3dh_moe_gemm_iqr.hip 的改动是正确性
+
+    - const bool dot = nrows <= kDotRows;
+    + const bool dot = !MAP && nrows <= kDotRows;
+
+而注释写明理由：
+
+    In the decode band (!MAP), a run of one or two rows takes the dot path (drow); in the prefill
+    run-map grid (MAP), every run takes the tile path so a token's output is invariant to how many
+    other tokens in the chunk route to the same expert (required for prefix-cache KV exactness).
+
+**这是「prefill 时同一 expert 的输出不能随路由到它的 token 数变化」——一个正确性修复。**
+**而 decode（`!MAP`）的行为不变。**
+
+### 而第 49、50 节早就查清了 moe_gemm_q 的成本
+
+    L2454: 一个 unit 就是 64 组 state() 位运算加 umul24，再加 64×NR 条 sudot4
+    L2496: 加起来约 208 条（NR=1），与作者写的「about 300 vector instructions a unit and lane」对得上
+    L2501: 作者已经把能压的都压了：sudot4 把「求和 + 乘」合成一条指令，__umul24 加掩码推进状态，
+           每 unit 只解码一次，KW=1 时没有同步
+
+**所以 `moe_gemm_q` 的 21.1% 是 IQR 解码的指令数下限，不是带宽、不是形状、不是同步。**
+
+### 三次撤回的完整记录
+
+    第 138 节：上游新增 sudot4 硬件路径，能作用在 41.2% 上     -> 错（把 V1 table 格式误读成 sudot4）
+    第 139 节：sudot4 只对 V1 table 生效，我的模型是 V4        -> 对，但前提是 138 的误读
+    第 140 节：sudot4 本地早就在用；上游 moe 改动是正确性      -> 撤回 138 的前提
+
+**而这一节真正的产出是：`moe_gemm_q` 与 `gemm_nt_q` 的 41.2% 已经在格式的指令数下限上，而
+第 49、50 节在九十多轮前就证明了这一点。**
+
+**我这一轮花了三次往返才回到九十多轮前已有的结论 —— 因为查上游时没有先读自己的文档。**
