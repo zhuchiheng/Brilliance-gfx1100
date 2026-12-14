@@ -11567,3 +11567,100 @@ ring 的一部分。**
 
 **⇒ `kv-resident` 这条路的完整边界：65536 -> 98304 有 3.8%，98304 -> 126328 无收益。
 而 126328 已经是 ring 的物理上限。**
+## 二百零八、情报 1 的 reduce-scatter 已实现但无可测收益：+0.3%，噪声内（2026-12-14）
+
+第 202 节把情报 1 判成「我们已做（`kQT=4` + DPP 蝶形）」。**重读两边的 shuffle 次数后发现那个判断错了。**
+
+### 一、第 202 节的错误
+
+**我们的实现（`halo_qsa_score_bf16.hip` L195-204，改前）：**
+
+    for (int h = 0; h < HEADS; ++h) dv[h] += swap16(dv[h]);              /* 4 次 */
+    for (int h = 0; h < HEADS; ++h) dv[h] = dpp_xor8(dv[h]);            /* 4 次 */
+    for (int h = 0; h < HEADS; ++h) dv[h] = dpp_xor4(dv[h]);            /* 4 次 */
+    for (int h = 0; h < HEADS; ++h) dv[h] = dpp_xor2(dv[h]);            /* 4 次 */
+    for (int h = 0; h < HEADS; ++h) dv[h] = dpp_xor1(dv[h]);            /* 4 次 */
+    => 20 次 DPP，每个 lane 最后持有全部 4 个 head 的完整和
+
+**而 Strata 的（`qsa_select.cu:1235-1243`）：**
+
+    // reduce-scatter: after xor 16 the lane keeps heads {0,1} (bit 4 clear) or {2,3};
+    // after xor 8 one head
+    float r2[2];
+    for (int i = 0; i < 2; ++i)
+        r2[i] = (hi16 ? d[i + 2] : d[i]) + __shfl_xor_sync(0xffffffffu, hi16 ? d[i] : d[i + 2], 16);
+    float r = (hi8 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffffu, hi8 ? r2[0] : r2[1], 8);
+    r += __shfl_xor_sync(0xffffffffu, r, 4);
+    r += __shfl_xor_sync(0xffffffffu, r, 2);
+    r += __shfl_xor_sync(0xffffffffu, r, 1);
+    // lane 8h holds head h's full sum: gather to lane 0 and add the relus in head order
+    => 2 + 1 + 3 + 3 gather = 9 次
+
+**⇒ 20 对 9，差 2.2 倍。而 Strata 实测 104 -> 50 us 正好是 2 倍。**
+**所以第 202 节说「已做」是错的：我们用了 DPP（对的手法），但没有 reduce-scatter。**
+
+### 二、实现了 reduce-scatter
+
+**改动（`halo_qsa_score_bf16.hip` L195-223）：**
+
+    const bool hi16 = (lane & 16) != 0;
+    float r2[2];
+    for (int i = 0; i < 2; ++i)
+        r2[i] = (hi16 ? dv[i + 2] : dv[i]) + swap16(hi16 ? dv[i] : dv[i + 2]);
+    const bool hi8 = (lane & 8) != 0;
+    float r = (hi8 ? r2[1] : r2[0]) + halo_xor_lane<8>(hi8 ? r2[0] : r2[1]);
+    r = halo_dpp_xor_add<0x164>(r);
+    r = halo_dpp_xor_add<0x162>(r);
+    r = halo_dpp_xor_add<0x161>(r);
+    const float s1 = __shfl(r, 8, 32);
+    const float s2 = __shfl(r, 16, 32);
+    const float s3 = __shfl(r, 24, 32);
+    if (lane == 0) { s = relu(r) + relu(s1) + relu(s2) + relu(s3); }
+
+**⇒ 20 次降到 10 次。**
+
+### 三、逐位一致：kbench 确认
+
+    rad-kbench: 2117 checked, 2117 passed, 0 failed, worst rel_l2 = 4.270e-03
+
+**`worst rel_l2` 与改动前**完全相同**（4.270e-03），而 8K 哈希仍是 `E7E46DAD1DEA982B`。**
+**⇒ reduce-scatter 保持了逐位一致（加法的操作数与顺序没变，只是哪个 lane 携带哪个 head 的
+running sum 变了）。**
+
+### 四、而速度：无可测收益
+
+**400K decode（各 7 次，同协议）：**
+
+    reduce-scatter:  270.1 / 270.6 / 266.5 / 251.1 / 257.3   中位 **266.5**
+    旧版（broadcast）: 272.7 / 268.7 / 265.8 / 250.0 / 257.9   中位 **265.8**
+
+**⇒ +0.3%，噪声内。**
+
+**8K decode：431.8（改后）对 420-431（改前）—— 也只在噪声边缘。**
+
+**8K prefill：1116 / 1111 / 1117 ms 对 1111 ms —— 相同。**
+
+### 五、为什么 Strata 的 2 倍在我们这里不出现
+
+**Strata 那个 104 -> 50 us 是在**它的 `qsa_score` 占 prefill 72%** 的场景下测的（H3 引用的
+lcz tid 3654：qsa_score 11 个站点 x 79.4 ms = 119 s，占 300K 预填的 72%）。
+
+而我们的 `qsa_score`：**
+
+    decode  占 5.4%（第 164 节）
+    prefill 占 3.05%（第 164 节）
+
+**⇒ 即使 `qsa_score` 快 2 倍，decode 也只省 2.7%、prefill 只省 1.5%。而实测的 shuffle 只是
+`qsa_score` 的一部分（还有读与 MMA），所以实际收益低于这个上限。**
+
+**⇒ 这与第 202 节的结论**一致**：情报 1 的收益上限是 decode 2.7% / prefill 1.5%。
+而实现之后实测是 0.3%，说明 shuffle 在 `qsa_score` 里占的比例不大。**
+
+### 六、结论：改动保留还是回退
+
+**改动**保留**：**
+- **逐位一致（kbench 4.270e-03 不变、哈希不变）**
+- **shuffle 从 20 降到 10（指令数减半，虽然在这条路径上不构成瓶颈）**
+- **+0.3% 虽在噪声内，但方向为正，且没有任何代价**
+
+**而这一节也把情报 1 的判定从第 202 节的「已做」修正为「做了，但收益 0.3% 而非 2 倍」。**
