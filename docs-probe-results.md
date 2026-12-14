@@ -8689,3 +8689,63 @@ slab」）。**
 
 **而下一轮该测的是：`--expert-ram-mib` 或类似参数能否精确腾出 0.17 GiB，以及那时的 8K prefill
 与 400K decode 各是多少。**
+## 一百七十三、arena 上限与 KV 的 lendable blocks 挂钩，而 1.19 GiB 是 KV 的下限（2026-12-14）
+
+第一百七十二节把差距定位为「差 0.17 GiB」。这一节查了 arena 上限的公式，找到了它为什么卡在 2.41。
+
+### 一、arena 的余量来自 KV 的「借贷」
+
+`core/engine_bringup.cpp` L4701-4720：
+
+    /* ---- the loan: the cache's idle blocks, lent to the expert slab in place ---- */
+    for (auto& r : ranks_) {
+        if (!r->heat.enabled()) continue;
+        std::vector<LoanStrip> strips;
+        for (const KVGroupPlan& p : r->kv.plans()) {
+            if (!r->kv.lendable(p.index) || !p.base) continue;
+            const int64_t lbpb = p.layer_bytes_per_block(), stripe = p.layer_stride();
+            for (int64_t L = 0; L < p.n_layers; ++L) {
+                LoanStrip st;
+                st.top = (char*)p.base + L * stripe + p.pool_blocks() * lbpb;
+                st.bytes = p.pool_blocks() * lbpb;
+
+**所以「activation arena 的 2.41 GiB」是从 **KV cache 的空闲 block** 借来的（`kv.lendable`），
+而不是从 `gpu-headroom` 或 `vram_weights` 直接拿。**
+
+**这就解释了三次尝试的结果：**
+
+    kv-resident 65536 -> 8192:  arena 上限 1.31 -> 2.41 GiB   （借到更多）
+    kv-resident 8192 -> 4096:  上限不变 2.41 GiB              （KV 已到下限）
+    gpu-headroom-mib 512 -> 128: 上限不变 2.41 GiB            （不相关）
+
+### 二、而 1.19 GiB 是 KV 的下限
+
+    vram_kv  1.19 GiB   the cache's share
+
+**而 `kv-resident: 4096` 时 arena 上限仍是 2.41，说明 `vram_kv` 已降到它的下限 1.19 GiB ——
+那可能是 `kv-resident` 的物理下限（4096 token 的 KV 就占这么多），或者是配置的下限。**
+
+### 三、所以要腾 0.17 GiB，得从别处
+
+**三条路：**
+
+1. **减 `vram_weights`（专家）** —— 让一部分专家落到主机池。第一百一十九节测过：`max_tok 2560`
+   时 arena 多借 0.08 GiB，decode 慢 16%。所以 0.17 GiB 的代价可能更大。
+2. **减 `kv-resident` 到 2048 或更低** —— 但 `vram_kv` 可能已到下限。
+3. **降 `gpu-headroom`** —— 无效（实测）。
+
+**而第 2 条值得一试：`kv-resident: 2048` 时 `vram_kv` 会不会降到 1.02 GiB？**
+
+### 四、这一节的实际产出
+
+**它把 arena 上限的来源从「未知」变成了「KV 的 lendable blocks」，并解释了三次尝试为什么
+两次无效。**
+
+**而它给出的下一步是明确的：试 `kv-resident: 2048`，看 `vram_kv` 能否再降。**
+
+### 五、而这一节的边界
+
+**即使腾出 0.17 GiB 让 chunk 上到 4096，收益是 8K prefill 快约 26%，代价是 decode 慢（专家
+溢出）。而 400K 仍然 OOM（第一百一十七节）。**
+
+**所以这是一个**只对 ≤256K 有意义**的权衡，而不是普适的优化。**
