@@ -10657,3 +10657,84 @@ prefill 数字的地方，都能从启动日志里查到那次是冷还是暖。
 
     新发现（不在清单里）:
       ssm_inz 只到 24% HBM，有约 4 倍空间，是 decode 最大单项（12.5%）
+## 一百九十八、`gemm_stages` 探针给出 `ssm_inz` 的阶段分解：读本身只有 311 GB/s，WMMA 是瓶颈（2026-12-14）
+
+第 197 节算出 `ssm_inz` 真实是 210 GB/s（24% HBM）。这一节跑项目里现成的 `gemm_stages.hip` 探针，
+**它正是为这个形状写的**，而且给出了阶段分解。
+
+### 一、探针的输出（M=8, N=12288, K=2048, 96 blocks x 256 = 768 waves）
+
+    variant      us/launch
+    full            104.7
+    no_mma           77.1      只读权重（WMMA 去掉）
+    no_weight        56.2      只算（权重来自寄存器）
+    no_stage         67.3      不 staging 激活、无 barrier
+    no_barrier       85.4      激活 staged，barrier 去掉（racy，仅计时）
+    per_wave         87.2      每个 wave 自己 stage：无 barrier 且正确
+    no_fold         102.6      scale 加载与八项 fold 去掉
+    eng_fold        103.4      引擎的 asm fold 带 s_waitcnt vmcnt(0)
+
+### 二、阶段占比（block 0 wave 0，按 clk 折算）
+
+    variant         stage_a    barrier      w+mma       fold
+    full                756         79       9480        244
+    share            7.2%       0.7%      89.8%       2.3%
+
+**所以 `w+mma`（权重读 + WMMA）占 **89.8%**，其余三项合计 10.2%。**
+
+### 三、关键：读本身只有 311 GB/s，纯流式是 887
+
+    no_mma  77.1 us  读 24 MB  =>  311 GB/s
+    纯流式读（hbm_peak）         =>  887 GB/s
+    one-lane-row 无算术（read_patterns）=>  435 GB/s
+
+**所以「只读权重」这一步就慢 2.9 倍（311 vs 887），而比「同样的 one-lane-row 模式」也慢 1.4 倍
+（311 vs 435）。**
+
+**⇒ 瓶颈在**读的形态**，不在 WMMA，也不在 barrier/fold。**
+
+### 四、而 `no_weight` 56.2 us 说明 WMMA 本身也不便宜
+
+    no_weight  56.2 us  只算（权重来自寄存器）
+    => M=8, N=12288, K=2048 的 201 MFLOP / 56.2 us = 3.58 TFLOPS（峰值 61.4 的 5.8%）
+
+**所以算力也只用了 5.8%。**
+
+### 五、而 full 104.7 < no_mma + no_weight = 133.3
+
+**说明读与算**有重叠**（重叠约 28.6 us）。所以两者不是串行相加，而是部分并行。**
+
+**而 `no_stage` 67.3 us 比 `full` 快 37.4 us —— 说明「staging 激活 + barrier」这条路
+比「每个 wave 自己 stage」（87.2 us）还快，但比「完全不 stage」（67.3 us）慢。**
+
+**⇒ 激活 staging 花了约 37 us，而那部分在 `full` 里只占 7.2%（按 clk）——
+两个口径不一致，说明 clk 读数只反映 block 0 wave 0，而 37 us 是全体平均。**
+
+### 六、探针自己的结论（写在文件头）
+
+    The engine's gemm_nt_q at the ssm_inz shape (M=8, N=12288, K=2048) takes 148 us and moves 24 MB,
+    which is 170 GB/s. A pure streaming read of the same bytes reaches 887 (hbm_peak.hip) and the
+    same one-lane-row pattern reaches 435 without any arithmetic (read_patterns.hip). Seven changes
+    to the kernel moved none of that, so the question is no longer which knob but which phase.
+
+**所以这份探针是在**七个 kernel 改动都失败之后**写的，目的是定位阶段而不是调旋钮。**
+**而它给出的答案是：读的形态（311 GB/s）与 WMMA（5.8% 算力）都不对，但两者有重叠，
+所以单改一个拿不到收益。**
+
+### 七、这一节的结论
+
+**`ssm_inz`（decode 最大单项，12.5%）的 4 倍空间是真实的，但**不在单个阶段上**：**
+
+    读:      311 GB/s（纯流式 887，差 2.9x）
+    算:      3.58 TFLOPS（峰值 61.4，差 17x）
+    重叠:    约 28.6 us
+    阶段:    w+mma 89.8%，其余 10.2%
+
+**要拿到收益，必须同时改善「读的形态」与「算的密度」—— 而那份探针说七个 kernel 改动都没做到。**
+
+**⇒ 这一条从「有 4 倍空间」修正为「有 4 倍空间但单点改动无效，需要重写 kernel 的读+算结构」。
+那是 10-15 h 级的工程，超出本轮范围，但**证据链现在是完整的**：**
+
+    第 187 节: 误判「已饱和」（用错的放大系数）
+    第 197 节: 修正为 24% HBM
+    第 198 节: 定位到 w+mma 89.8%，读 311 GB/s、算 5.8%，两者有重叠，单点无效
