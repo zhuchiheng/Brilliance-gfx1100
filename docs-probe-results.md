@@ -3959,3 +3959,51 @@ token 数与墙钟时间都是日志里的事实）。**但它的旁证「320 �
 **所以「带宽不是约束、算力才是」这个结论不变。**
 
 **算力那个数（26.31 TFLOPS = 42.9%）不依赖批数，它只依赖 token 数与时间，所以站得住。**
+## 八十五、prefill 的 attention 把 2048 个 token 当 2048 个序列，splits=1（2026-12-14）
+
+一直算不通「一步 2048 token、`q_len <= 8`、却只有 10 次 launch」。`ATTN_GRID_TRACE` 打在
+`decode_launch` 里（只读 host 侧参数）给出了答案：
+
+    [attn grid] q_len=1 rows=8 num_seqs=2048 kv_heads=2 splits=1  grid=(1,2,2048)=4096 blocks
+    [attn grid] q_len=1 rows=8 num_seqs=1770 kv_heads=2 splits=1  grid=(1,2,1770)=3540 blocks
+    [attn grid] q_len=1 rows=8 num_seqs=1    kv_heads=2 splits=96 grid=(96,2,1)=192 blocks
+    [attn grid] q_len=1 rows=8 num_seqs=4    kv_heads=2 splits=24 grid=(24,2,4)=192 blocks
+
+**prefill 的 2048 个 token 是以 2048 个「序列」各 1 行进来的**（`num_seqs=2048`，`q_len=1`），
+而 decode 是 `num_seqs=1, splits=96`，verify 是 `num_seqs=4, splits=24`。
+
+**`kv_heads = 2`**，不是我从 `gqa=8 n_head=16` 推的 8 —— 这个模型的 attention 只有 2 个 KV head。
+
+### splits=1 是 units 太大导致的
+
+`r3dh_decode_splits`（L1291-1302）：
+
+    const int units = std::max(1, a->kv_heads * a->num_seqs);
+    int s = (a->q_len * gqa > 32 ? 128 : ... ? 192 : 256) / units;
+
+prefill 时 `units = 2 x 2048 = 4096`，所以 `s = 192 / 4096 = 0`，被 `if (s < 1) s = 1` 抬到 1。
+
+**这个规则的目标是「总共约 192 个 block」，而 prefill 的 grid 已经是 4096 个，远超目标，所以
+不再 split 是合理的。**
+
+### 用实际 grid 重算，6.7 TFLOPS
+
+每序列的 ctx 是它在 chunk 内的位置（0 .. 2047），平均 1024，`splits=1` 所以一个 block 走完整条：
+
+    每 (seq, kv_head): 1024 x 256 x 8 x 2 x 2 = 8.4 MFLOP
+    x 2048 seq x 2 kv_head = 34.4 GFLOP / 5140 us = 6.7 TFLOPS
+
+**峰值的 11%。** 与第六十三节那个 4.05 TFLOPS 同量级（差异只在 avg ctx 的假设）。
+
+### 负载不均是真的，但不是尾延迟
+
+2048 个序列的 ctx 从 0 到 2047，最长的是最短的 32 倍。**但 4096 blocks 对 96 CU 是 42.7
+blocks/CU，GPU 会拿新 block 填补先结束的，所以尾延迟被摊掉了。**
+
+**这一节找到了 `splits=1` 的机制，但没能证明它是那 11% 的原因。** 剩下的候选仍然是 occupancy
+与 warp stall，而那需要 profiler。
+
+### 这一节的价值
+
+**`kv_heads = 2` 这个数之前所有涉及 attention 的推算都错了**（我一直在用 gqa=8 或 kv_heads=8）。
+而「prefill 把 token 当序列」这个事实解释了为什么 `q_len` 的约束看起来对不上 —— 它确实一直是 1。
