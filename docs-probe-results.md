@@ -6087,3 +6087,61 @@ grid（8 blocks）与 `HC_WREAD_ROWS` 融合，都没有收益。但那时**没�
 `hc_read`（12.3%）从未被当作独立目标测过。**
 
 **下一轮该做的是：查 `hc_read` 的 12.3%（543369 ms / 1239 次 = 438 us/call）到底在做什么。**
+## 一百三十四、hc_read 占 12.3%，而它的 normdec 只有 8 个 block（利用率 4.2%）（2026-12-14）
+
+第一百三十三节的重采画像里 `hc_read` 是 12.3%（543369 ms），而目标画像里一项都没列。这一节查它。
+
+### 它是每层的两个 norm
+
+profile 行：
+
+    hc_read  n=2048 hc=4 lowrank=256 eps=1e-06 dtype=bf16 wadd=1 inject=1 group=128 rotate=1 mix=e4m3
+             #5 blk.0.attn_hc_norm.weight
+
+**80 个位置（40 层 × attn/ffn），每步各一次。** 累计：
+
+    attn_hc_norm  600 次  mean 67.9 us
+    ffn_hc_norm   600 次  mean 81.3 us
+
+### 层间差异 4 倍，而形状不是单调的
+
+    blk.0   34.8 us      blk.2   24.8 us
+    blk.3   47.9 us      blk.4  104.2 us    <- 跳变
+    blk.5-30  65-104 us（中间层最慢）
+    blk.31-39 46-60 us（回落）
+
+**不是「后层更慢」（那会指向 tiered 加载），而是**中间层最慢、两头快** —— 这是缓存/调度效应，
+不是数据量效应（每层的权重都是 1 MB）。**
+
+### 而它的 kernel 结构解释了为什么慢
+
+decode 路径（`r3dh_hc_read.hip` L2071-2101）只发两个 kernel：
+
+    hcf_normdec_kernel<4, ...><<<dim3(rows), 4*256, 0, st>>>
+    hcf_down_dec1_gemv_kernel<...><<<dim3(S/2, lr/16), 128, 0, st>>>
+
+**`rows = 8`（decode 的 query 行数），所以 `hcf_normdec_kernel` 的 grid 是**8 个 block**，
+每块 1024 线程 = 8192 线程。**
+
+**而这张卡有 96 个 CU、每 CU 2048 线程 = 196608 线程容量。利用率 4.2%。**
+
+### 第 57 节测错了方向
+
+第 57 节测过「把 normdec 强制成 1 个 block」，结果更慢（79.3 对 61.8 us）。**那证明了「不能更少」，
+但从未测过「更多」。**
+
+**而 8 个 block 对一个 96 CU 的卡是严重不足 —— 1024 线程的 block 在 gfx11 上最多占 2 个 CU
+（每 CU 2048 线程），所以 8 个 block 最多用 16 个 CU，剩下 80 个空转。**
+
+**这是 hc_read 12.3% 里最大的一块，而它从未被当作优化目标。**
+
+### 下一步
+
+**把 `hcf_normdec_kernel` 的行内工作拆开，让多个 block 协作处理一个 row** —— 那需要看它的
+LDS 归约结构（`hcf_stats_kernel` 是「the same sums in the same order, so the same scale」，
+所以拆分会改变浮点顺序，必须保持逐位一致）。
+
+**或者更简单：把 grid 从 `rows` 改成 `rows × k`，让每个 block 只处理 1/k 的通道，最后 merge。**
+但那同样改变归约顺序。
+
+**这一轮到此，因为拆它需要仔细设计才能保住逐位一致。**
