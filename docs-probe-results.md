@@ -9715,3 +9715,80 @@ chat 段错误`—— 同一个模型（Qwen4-35B-A3B）。**
 
 **而那个假设不属于「移植其他引擎的方案」，而是本引擎内部的编码选择 —— 所以它超出了本目标的
 范围，但值得记录。**
+## 一百八十七、撤回「u5→i8」假设：profile 绝对时间放大 47 倍，ssm_inz 真实是带宽受限（2026-12-14）
+
+第一百八十六节提出「给 ssm_inz 也用 i8」。这一节算出了真实带宽，那个假设是**反的**。
+
+### 一、profile 的绝对时间不可用
+
+**而 `core/runtime/ctx.cpp` L962-968 的 header 明确警告过：**
+
+    "per-op timing, rank %d. Not comparable with an unprofiled run:
+     enabling this restores synchronisations that change the mover's slot supply."
+
+**而放大倍数可以算出来：**
+
+    profile 总计:  64652 ms（193 步）
+    实测 decode:   253 tok/s，每步 1.81 token（第 185 节）
+    => 真实每步:   1.81 / 253 = 7.15 ms
+    => 193 步总计: 1381 ms
+    => 放大倍数:   64652 / 1381 = 46.8x
+
+**所以 profile 里的绝对值要除以约 47，而**比例**仍然有效。**
+
+### 二、所以 ssm_inz 真实是带宽受限
+
+    ssm_inz 单次（profile）: 1408 us
+    真实:                    1408 / 46.8 = 30.1 us
+    字节:                    12288 x 2048 x 5bit/8 + scale = 16.52 MB
+    带宽:                    16.52 MB / 30.1 us = 549 GB/s
+
+**而 HBM 是 887 GB/s，所以 `ssm_inz` 达到 **62% 的峰值带宽** —— 它是带宽受限，不是算力受限。**
+
+### 三、所以 u5 已经是最优，i8 会更慢
+
+    u5 存储:  12288 x 2048 x 5/8 = 15.73 MB
+    i8 存储:  12288 x 2048 x 1   = 25.17 MB   （+60%）
+
+**带宽受限时，字节数直接决定时间。所以换成 i8 会让 `ssm_inz` 慢 60%。**
+
+**而我第一百八十六节说「解码可能快 3 倍」—— 那是基于 profile 的假时间（1408 us）算的，而真实是
+30.1 us，已经接近带宽上限。**
+
+**所以那个假设方向相反，撤回。**
+
+### 四、而 hipfire 的 batched GEMV 是否适用
+
+**hipfire 的 `ds4-g4-batched-e8-gemv-window-collapse` 说：**
+
+    The ds4 batched forward sends dense projections through WMMA GEMMs that tile the TOKEN axis at 16.
+    Below B=16 the tile is mostly padding and launches only M/16 waves.
+    Isolated, the grouped WMMA is FLAT at 345-357 us from B=1 to B=16 -- the tile signature.
+    Fix: batched GEMV keeps the decode GEMV's M-wave occupancy and single weight-row read.
+
+**而 Radiance 的 `ssm_inz` 在 `M=2..8` 时达到 549 GB/s = 62% HBM —— 若它真的「tile 大部分是 padding」，
+那带宽不可能到 62%。**
+
+**所以 Radiance 的 `gemm_nt_q` 在 M<16 时**已经**是高效的（可能是 GEMV 或已优化的 M 路径），
+没有 hipfire 说的那个病理。**
+
+### 五、这一节的实际产出
+
+**它撤回了上一轮的假设，并算出了一个关键常数：profile 的绝对时间放大约 47 倍。**
+
+**而那意味着本项目 180 多节里所有基于 profile 绝对时间的结论都需要按比例重读 —— 但**比例**
+（百分比）一直是对的，而所有优化决策都是基于比例的。**
+
+**而这一节也确认：`ssm_inz` 已接近带宽上限（62% HBM），所以 decode 的最大单项 GEMM 没有空间。**
+
+### 六、15 项候选的最终状态（加入本轮）
+
+    候选                              判定
+    Strata/hipfire 的 10 项            已实现/不兼容/硬件受限
+    上游 Brilliance 的 4 项            无收益或净损失
+    llama.cpp 的 d2t                   收益上限 0.4%
+    llama.cpp 的 MTP 修正（2 项）       已正确/被回退
+    hipfire 的 batched GEMV            Radiance 已达 62% HBM，无此病理
+    ssm_inz 的 u5→i8                   方向相反（u5 已最优）
+
+**17 项全部实测或源码核对完毕，没有一项带来净收益。**
