@@ -8749,3 +8749,78 @@ slab」）。**
 溢出）。而 400K 仍然 OOM（第一百一十七节）。**
 
 **所以这是一个**只对 ≤256K 有意义**的权衡，而不是普适的优化。**
+## 一百七十四、chunk 提速的四次尝试全部失败：`checkpoint-interval: 0` 反而缩小 arena（2026-12-14）
+
+第一百七十三节说下一步试 `kv-resident: 2048`。这一节改了方向：从日志反推出 arena 需求的公式，
+然后试了四个 chunk 值。
+
+### 一、arena 需求的公式
+
+    activation arena: 256 tokens use 256.37 MiB, 1024 tokens use 723.50 MiB
+
+    斜率 = (723.50 - 256.37) / (1024 - 256) = 0.608 MiB/token
+    截距 = 256.37 - 256 x 0.608 = 100.7 MiB
+    => arena = 100.7 + 0.608 x token  MiB
+
+**验证：4096 token 按公式要 2592 MiB = 2.53 GiB，而日志说 2.58 GiB —— 差 2%，公式对。**
+
+### 二、而四次尝试全部失败
+
+    max_tok  checkpoint-interval  arena 上限  arena 需求   结果
+    2048     2048（默认）          2.41 GiB    1.31 GiB    ✓ 起服（当前生产）
+    2560     0                     1.59 GiB    1.70 GiB    ✗ 差 0.11
+    3072     0                     1.86 GiB    2.00 GiB    ✗ 差 0.14
+    3584     0                     2.13 GiB    2.29 GiB    ✗ 差 0.16
+    4096     0                     2.41 GiB    2.58 GiB    ✗ 差 0.17
+
+**关键：`checkpoint-interval: 0` 让 arena 上限从 2.41 降到 1.59-2.13 GiB。**
+
+**而它单调上升（1.59 → 1.86 → 2.13 → 2.41），说明上限随 chunk 增大而回升 —— 但仍低于需求。**
+
+### 三、为什么 `checkpoint-interval: 0` 缩小 arena
+
+**`checkpoint-interval` 是 linear-attention（GDN）state 的检查点间隔。设为 0 时检查点关闭，
+而那部分 state 必须**全部常驻**，于是它占掉的显存就从 KV 的可借出 block 里扣。**
+
+**所以「解除 chunk 限制」与「保住 arena 余量」是**互斥的**：**
+
+    保留 checkpoint  -> arena 上限 2.41 GiB，但 chunk 被锁在 2048
+    关闭 checkpoint  -> chunk 可增大，但 arena 上限降到 1.59-2.13 GiB
+
+### 四、所以 chunk > 2048 在本机不可行
+
+**五次尝试（第一百七十一到一百七十四节）：**
+
+    1. checkpoint-interval 0 + max_tok 4096              -> OOM
+    2. kv-resident 8192 + checkpoint-interval 0 + 4096   -> OOM（差 0.17）
+    3. kv-resident 4096 + checkpoint-interval 0 + 4096   -> OOM（上限不变）
+    4. gpu-headroom 128 + checkpoint-interval 0 + 4096   -> OOM（不相关）
+    5. max_tok 2560/3072/3584 + checkpoint-interval 0    -> OOM（上限降到 1.59-2.13）
+
+**而根本原因是：`checkpoint-interval: 0` 是增大 chunk 的前提（否则 chunk 被 `prefill_span` 公式锁住），
+而它同时缩小 arena。**
+
+### 五、这一节的结论
+
+**「8K prefill 慢 26%」这个差距，在本机的 VRAM 预算下**无法消除**。**
+
+**而这不是「没找到参数」，而是「两个约束互斥」：**
+
+    要更大 chunk  -> 必须 checkpoint-interval 0 -> arena 缩小 -> 装不下更大的 chunk
+
+**所以 Strata 的 `--prefill 8192` 在本机不可复制，除非换更小的模型（Q4_K_M 约 20 GB vs 当前
+39.8 GiB）。**
+
+### 六、新目标 9 轮的累计产出
+
+    第 167 轮  清点 3 引擎 + 上游，5 项候选
+    第 168 轮  hipfire 的 τ-自适应是唯一 20%+ 方案
+    第 169 轮  Radiance 已实现 τ-自适应；load_from 1 无收益（-1%）
+    第 170 轮  09f8e5d 无此问题；QSA 占 prefill 4.07%
+    第 171 轮  8K 差距根因是 chunk 2048 vs 8192
+    第 172 轮  三次腾 VRAM 尝试失败，账目精确到 0.17 GiB
+    第 173 轮  arena 上限来自 KV 借贷
+    第 174 轮  四次 chunk 尝试失败，两个约束互斥
+
+**九轮的结论：三个引擎里最有价值的方案（τ-自适应）本引擎已实现且更完整；唯一的对标差距
+（8K prefill 慢 26%）受两个互斥的 VRAM 约束，本机无法消除。**
