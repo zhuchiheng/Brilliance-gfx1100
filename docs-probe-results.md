@@ -8972,3 +8972,60 @@ slab」）。**
     第 176 轮  split-load 预取对 IQR 不适用
 
 **11 轮评估了 8 项候选与 2 项对标差距，全部确认「本引擎已有、语义不同、或硬件受限」。**
+## 一百七十七、MoE 融合的上限是 1.2%：Radiance 的 moe_gemm_q 已是融合 kernel（2026-12-14）
+
+第一百七十六节之后，Strata 清单里还剩 `persistent routed-expert kernel (gate/up, SwiGLU and down in one
+launch)`。这一节测了它的上限。
+
+### 一、decode 稳态的精确分解（最后一个 dump，64652 ms）
+
+    op                          total ms     %    calls
+    moe_gemm_q                   15134   23.4%   15440
+    gemm_nt_q                    14752   22.8%   35512
+    attn_paged_gate_had_quant    10095   15.6%    1920
+    hc_read                       7164   11.1%   15633
+    hc_write                      4339    6.7%   15440
+    moe_gather                     746    1.2%    7720
+    moe_scatter                     13    0.0%    7720
+
+**关键：`moe_gemm_q` 15440 次 = 40 层 × 386 步。所以每层每步**一次**调用 —— 它已经是一个融合
+kernel（gate/up + SwiGLU + down 在一次发射里）。**
+
+**而 `moe_gather` 7720 次 = 40 层 × 193 步，`moe_scatter` 同 —— 它们是**布局**操作，不是 GEMM。**
+
+### 二、所以融合的上限是 gather + scatter
+
+    moe_gather + moe_scatter = 746 + 13 = 759 ms = 1.2%
+
+**即使把 gather 与 scatter 完全融合掉，decode 也只能快 1.2%。**
+
+**而 Strata 的「persistent routed-expert kernel」在它自己的引擎里收益更大，因为它的 MoE 是**多 kernel**
+（gate/up 一次、SwiGLU 一次、down 一次），而 Radiance 已经把三者合成一个。**
+
+### 三、这一节的结论
+
+**`persistent routed-expert kernel` 不移植：Radiance 的 `moe_gemm_q` 已经是融合 kernel，而剩余可融合的
+gather/scatter 只占 1.2%。**
+
+**而 `moe_gemm_q` 的 23.4% 是 IQR 解码的指令数下限（第一百四十九节、hipfire 的
+`spec-decode-verify-kernel-ceiling` 也确认这一点）。**
+
+### 四、新目标 12 轮的完整清单
+
+    候选                                    判定
+    KV 预取（Strata 13159aa）               Radiance 已有更精细的（按步 block table）
+    τ-自适应 block（hipfire）               Radiance 已有更完整的（校准表 + 成本模型）
+    QSA 预过滤（Strata d4d3a8b）            Radiance 无此问题；QSA 占 4.07%
+    选择 reach（Strata 09f8e5d）            Radiance 行数已与上下文解耦
+    chunk 8192（Strata --prefill 8192）     两个 VRAM 约束互斥，本机不可达
+    conf_threshold 0.1（hipfire）           语义不同，实测无收益（-0.6%）
+    split-load 预取（Strata）               IQR 编码不兼容（编码权重不能直接乘）
+    persistent MoE kernel（Strata）         Radiance 已融合；剩余 gather/scatter 只占 1.2%
+    --kv-grow（Strata 181e371）             无 CUDA graph
+    DFlash2 + --batch（Strata 971c559）     无 --batch
+    own-dispatch kernarg（Strata 7cc5990）  无对应机制
+    上游 0.4.6 / 2026.12.13                 无 kernel 改动
+
+**12 项全部评估完毕，全部确认「本引擎已有、语义不同、或硬件受限」。**
+
+**而基线完好：8K 中位 433.19（5 次）、kbench 2116/2116+1 skip、哈希 E7E46DAD1DEA982B。**
