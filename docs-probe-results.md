@@ -4445,3 +4445,55 @@ logits 差异有多大 —— 如果差异在 1e-6 量级，那是浮点归约�
 
 **而 `max_tokens=2` 时哈希有 2 种，说明至少有两种不同的第二步 token —— 那是 argmax 被改变，
 不是浮点噪声。**
+## 九十六、非确定性的三个候选全部排除：不是 miss 率、不是 chunk 数、不是 split 空转（2026-12-14）
+
+第九十五节把分叉点定到第二步 token。这一节排除了三个候选。
+
+### 一、不是 KV miss 率
+
+8K 用 `kv-resident: 4096` 强制流式，miss 率 **12.37%**（比 400K 的 8.67% 还高），而输出
+**全部确定**：
+
+    max_tokens= 1: 确定
+    max_tokens= 2: 确定
+    max_tokens= 8: 确定
+    max_tokens=20: 确定
+
+### 二、不是 chunk 数
+
+400K 先建 cache 再测（只 1 个 chunk，`cache=397312` 每次命中），输出**仍然不确定**：
+
+    max_tokens= 1: 确定
+    max_tokens= 2: 不确定 (3 种)
+    max_tokens= 8: 确定
+    max_tokens=20: 不确定 (2 种)
+
+### 三、不是 split 空转
+
+400K 的 `splits=96` 而 QSA 只给 32 个 tile，所以 64 个 split 空转。用 `ATTN_SPLITS=32` 强制
+对齐，**仍然不确定**：
+
+    max_tokens= 1: 确定
+    max_tokens= 2: 不确定 (3 种)
+    max_tokens= 8: 确定
+    max_tokens=20: 不确定 (2 种)
+
+### 一个奇怪的模式
+
+**`max_tokens=8` 三次都确定，而 `2` 与 `20` 不确定。** 若非确定性是累积的，越长越不确定才对。
+**而 8 确定说明它不是累积的 —— 它取决于这次请求恰好走了哪条路径。**
+
+`max_tokens` 决定生成多少 token，也决定 draft 链被触发几次、`dflash_select` 的 walk 走多长。
+**所以「8 确定」可能只是那一次恰好落在满展开的路径上。**
+
+### 这一节之后
+
+**九个候选排除了：** suffix、adaptive depth、hybrid、miss 数、lawless 深度、mode、greedy 并行、
+chunk 数、split 空转。
+
+**剩下的唯一结构差异是上下文长度本身**（8192 vs 409600），而它影响的东西已经不多：QSA 的
+topk 选择、KV 的物理布局、attention 的 tiles 数。**而这三个都不是「浮点顺序」意义上的非确定性
+来源。**
+
+**要再往下，需要导出两次运行的 logits 做逐值对比** —— 那要改采样代码，而这一轮已经用掉了全部
+预算。
