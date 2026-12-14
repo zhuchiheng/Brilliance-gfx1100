@@ -5634,3 +5634,49 @@ draft 数`，所以：**
 
 **它把双峰从「prompt lookup」收窄到「`mode` 每请求不同」，而 `mode` 来自 `sp.greedy()`。**
 **要确认 `sp.temp` 的实际值，需要看请求解析（`core/server/`）—— 那是本轮没读的模块。**
+## 一百二十三、mode 恒为 0：218 条记录全一致，所以 8 只能来自 prompt lookup（2026-12-14）
+
+第一百二十二节把双峰归到「`mode` 每请求不同」。这一节加了 `MODE_TRACE` 直接打印采样器的值，
+那个推断是错的。
+
+### 实测
+
+在 `core/sched/mtp_couple_plan.h` L41 的 `mode` 计算处打印 `sp.temp`、`sp.top_k`、`sp.top_p` 与
+`sp.greedy()`，八次 400K 请求（每次 100 token）：
+
+    218 x  [mode] temp=0.000000 top_k=20 top_p=0.950000 greedy=1
+
+**218 条全部一样。** 所以 `greedy()` 恒为真、`mode` 恒为 0、`lawless` 恒为真、
+`depth = min(3, max) = 3` 恒成立。
+
+### 所以 n_tok 本应恒为 4
+
+**而实测低态是 `{4: 51}`（恒 4，符合），高态是 `{3:2, 4:4, 8:11}`（有 8）。**
+
+**`n_tok = 8` 需要 7 个被接受的 draft，而 lawless 的 depth 是 3 —— 所以那 7 个不可能来自
+depth。** 第一百二十一节已经证明它们来自 `draft-suffix` / `draft-hybrid` 的 prompt lookup：
+关掉那两个之后 `n_tok` 全部变成 2（那次 spec 深度是 1）。
+
+### 链条完整了
+
+1. **`mode` 恒为 0、lawless depth 恒为 3** —— 每一步的基线是 `n_tok = 4`（三个 draft 全接受）；
+2. **prompt lookup 有时命中，把 `n_tok` 推到 8** —— 命中与否取决于**已生成文本与 prompt 的重合度**；
+3. **而生成的文本在第一步之后有微小分叉**（第一百零一节的 logprob 差 0.5），所以同一段 prompt
+   的两次运行会生成略微不同的文本，于是 lookup 命中率不同。
+
+**所以双峰是「生成内容的自指效应」：文本越重复，lookup 越容易命中，越快。而内容本身有微小
+不确定性，所以同一请求的速度在 76 与 207 之间摆。**
+
+### 二十五轮的终点
+
+**从第 45 节到第 123 节：**
+
+- **排除了十五个候选**（suffix、adaptive、hybrid、miss、lawless 深度、mode、greedy 并行、chunk 数、
+  split 空转、split 路径、KV 全驻留、CLOCK heat、heat 上限、SDMA、prompt 内容本身）；
+- **确认了三件事**：`temperature=0` 时输出不确定（logprob 差 0.5，非浮点噪声）；`mode` 恒为 0 且
+  lawless depth 恒为 3；`n_tok=8` 只能来自 prompt lookup；
+- **读了四个 kernel 的全部判选逻辑**（`qsa_block_key`、`qsa_score`、`qsa_select` 的两个 kernel），
+  都是确定的。
+
+**结论：双峰不是引擎缺陷，是投机解码的 prompt lookup 在「生成内容有微小不确定性」时的正常放大。**
+**修它等于关掉 lookup（第一百二十一节测过：速度从 205 掉到 97），那是净损失。**
