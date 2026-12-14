@@ -2835,3 +2835,48 @@ grid 是 `(splits, kv_heads, num_seqs) = (24, 8, 1) = 192 blocks`，但 `ntl = 3
 `hipEvent`，第五十节试过，`hipEventSynchronize` 会把异步执行序列化，测出负数），看 `t_lo` 到
 `t_hi` 的 tile 循环里时间花在 KV 读、WMMA、还是 fold 上。**在拿到那个分解之前，任何改动都是
 猜。**
+## 五十八、attn 的 decode 循环：每 block 只做 2 个 tile，却付 4 次同步（2026-12-14）
+
+第五十七节算出 `tps = ceil(32/24) = 2`，但没看循环体。这一节读了 `r3d_attn_decode_h256.hip`
+的 L557-620：
+
+    if (BTS) load_bt(t_lo * NB, blk);            // 预取 block table
+    if (GPREV) fetchV(t_lo * TILE, blk);         // 预取 V
+    if (KST)   fetchK(t_lo * TILE, blk);         // 预取 K
+    for (int ti = t_lo; ti < t_hi; ++ti) {       // tps = 2 个 tile
+        if (BTS && ti + 1 < t_hi) load_bt(...);  // 预取下一个
+        if (LDSB) lds_barrier(); else __syncthreads();     // 同步 1
+        ... K 的 staging 写 LDS ...
+        if (KST) storeK();
+        if (V4) { fetchV4(k0, blk); storeV4(); } else { ...; storeV(); }
+        if (LDSB) lds_barrier(); else __syncthreads();     // 同步 2
+        if (GPREV && ti + 1 < t_hi) fetchV(k0 + TILE, blkn);
+        if (KST   && ti + 1 < t_hi) fetchK(k0 + TILE, blkn);
+        for (int mt = 0; mt < MT; ++mt) { ... WMMA ... }
+    }
+
+**预取是有的**（V/K 的 `GPREV`/`KST`，block table 的 `BTS`），所以不是「读与算没重叠」。
+**但每个 tile 两次 `__syncthreads`，`tps = 2` 意味着每个 block 只有 4 次同步的工作量。**
+
+### splits 改不动
+
+`r3dh_decode_splits`（L1291）的头一行是 `if (a->splits > 0) return a->splits;`，而 libr3d 的行
+把这一项钉死成 0：
+
+    L227-229: "The decode rows declare a `splits` axis; its default is 0, which is that same law."
+    static inline int split_of(const RadArgs* a) {
+        (void)a; return 0;  /* libr3d rows have no split tunable: libhalo's law */
+    }
+
+所以 24 是 `192 / units`（units = kv_heads × num_seqs = 8）算出来的，为了填满 96 CU × 4 SIMD
+= 384 个槽位。`cap = tiles / 2 = 3200` 拦不住它，因为 24 远小于 3200。
+
+**这是「并行度 vs 每块工作量」的取舍，作者选了并行度。** 在 `ctx = 2048`（QSA 压缩后）而
+`splits` 按 `max_ctx = 409600` 算的前提下，这个取舍是错的 —— 但改成对的需要 host 知道
+`seqused_k`，而它是 device 数据。
+
+### 这一节没有做的
+
+没有改动。要动它得先回答「`tps` 从 2 提到 4 或 8 值多少」，而那需要能把 `splits` 覆盖掉 ——
+现在没有这条通路。**加一条通路（一个环境变量读进 `split_of`）是下一步，但那要先证明收益存在，
+而证明的方法又回到了「改一次测一次」。**
