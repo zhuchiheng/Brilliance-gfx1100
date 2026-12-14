@@ -7708,3 +7708,66 @@ recipe 去掉它的规则，它就保持 checkpoint 原样（797 kept），于�
 
 **它把「两条路都是负优化」修正为「我漏了一个张量的数据」。** 而那个张量是 `lm_head.weight`，
 1.02 GB，在 shard 33 里。
+## 一百五十九、lm_head 数据补上后冲突仍在；--reuse-only 也拒绝（2026-12-14）
+
+第一百五十八节推断「缺 `lm_head.weight` 的数据导致 `draft_head` 无法建立」。这一节补上了它，
+两条路都被证否。
+
+### 一、补上 lm_head 的数据，冲突仍在
+
+    shard 32: 10 real tensors (incl lm_head)
+    index 1466 tensors, lm_head present: True
+
+**再跑 `--recipe base.recipe`（26 行，含 draft_head）：**
+
+    E declare: weight 'mtp.draft_head.weight' is wanted in two stored forms:
+        'r4d.w2a8.frag.g128' by gemm_nt_q_w2a8_halo and ...
+
+**同一批错误。所以冲突与「`lm_head` 的数据在不在」无关 —— 它是 `layout_tag` 的比对，发生在
+**声明期**，与数据无关。**
+
+### 二、`--reuse-only` 也拒绝
+
+    E --reuse-only: no matching source for 'blk.1.ple_key.weight'; refusing fresh conversion
+
+**`--reuse-only` 要求**每个**权重都能在 `--reuse` 容器里找到「same encoding, quantiser, options,
+shape」的匹配源。而 `blk.1.ple_key.weight` 不匹配 —— 说明**容器的 encoding 与当前代码期望的不同**。**
+
+**这与 `draft_head` 的 tag 冲突是同一类问题：原容器（2026-11-29）用旧代码转换，而当前代码的
+`layout_tag` 命名与它不同。**
+
+### 三、所以根因是明确的：容器的 encoding 命名与当前代码不一致
+
+    rad_builder.cpp L2708: if (!claimant[h].empty() && w.layout_tag != tag) -> 报错
+    rad-convert --reuse-only: 每个权重都要 encoding 匹配
+
+**两处都指向同一个事实：原容器里的 `layout_tag`（`u2*f16[1x128]-u8[1x128]`、
+`i8*bf16[1x128]/fwht128` 等）与当前代码在声明时算出的 `tag` 不同名。**
+
+**而 `rad_draft_head.h` 从 0.4.0-rc1 起未改，`rad_builder.cpp` 上游改了 150 行 —— 所以
+**是 builder 那边的 tag 计算变了**。**
+
+### 四、12+2 轮的最终结论
+
+**新 MTP 头在本机不可用的原因，收敛到一处：`rad_builder.cpp` 的 `layout_tag` 计算与
+2026-11-29 的版本不同，导致任何「用当前代码重新声明」的尝试都与旧容器的 encoding 名不匹配。**
+
+**而三条路都被证否：**
+
+    1. 含 draft_head 规则      -> 声明期 tag 冲突
+    2. 不含该规则             -> draft_head 丢失（--reuse 因 encoding 不符不拷贝）
+    3. --reuse-only 强制拷贝  -> blk.1.ple_key.weight 找不到匹配源
+
+**所以要装新头，必须先让「当前代码的 tag 计算」与「旧容器的 encoding 名」对齐 —— 那是改
+`rad_builder.cpp`，影响所有 IQR 权重的声明。**
+
+### 五、清理与最终状态
+
+    E:\mtp-ckpt            105.9 GiB  待删除
+    E:\mtp-final.rad       39.68 GiB  保留（负优化证据）
+    D:\software\mtp-qwen4   5.11 GiB  保留（1.717 GB 权重 + 540 张量映射 + recipe + cfg）
+
+**基线完好：原容器 8K 中位 427.99 tps，1516 字符，哈希唯一（第一百五十七节验证）。**
+
+**14 轮（146-159）的产出：1.717 GB 正确权重、540 张量映射、稀疏 checkpoint 方法、以及一个
+精确到文件与行号的负面结论。**
