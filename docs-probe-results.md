@@ -9547,3 +9547,82 @@ M 的交互，或 `rad_op_declared(b, "hc_write_read")` 返回 false。**
     hc_write_read_e4m3（本地已有）     从未生效，A/B 证明开关无差别
 
 **14 项全部实测或源码核对完毕，没有一项带来净收益。**
+## 一百八十五、对标 llama.cpp：它在 400K 只有 56.8-94.7 tok/s，而 Radiance 是 253（2026-12-14）
+
+目标新增了 llama.cpp。这一节查了本地三个副本，并做了对标。
+
+### 一、本地 llama.cpp 是 `qwen4-dflash2` 分支（2026-12-06）
+
+    D:\software\llamacpp-main  HEAD d40dbc40a  2026-12-06
+    D:\software\llama_cpp      （无 git）
+    D:\workspace\ktransformers\third_party\llama.cpp
+
+**而 `llamacpp-main` 的最新提交是 `qwen4-dflash2: 生产改用 RelWithDebInfo 构建，绕开带 tools 的
+chat 段错误`—— 同一个模型（Qwen4-35B-A3B）。**
+
+### 二、它的实测数据
+
+    实测（400K 上下文、draft KV q4_0、93,423 token prompt）：
+      56.8 / 79.6 / 94.7 tok/s
+      接受率 43% / 70% / 88%
+
+**而 Radiance 在 400K 是 **253 tok/s** —— 是 llama.cpp 的 2.7-4.5 倍。**
+
+### 三、而 Radiance 的接受率低得多
+
+**第 120 节实测的 `n_tok` 分布：`{2:206, 3:2, 4:1, 5:1, 6:1, 8:31}`**
+
+    206/242 = 85% 的步只接受 1 个（n_tok=2 = 1 draft + 1 base）
+     31/242 = 13% 的步接受 7 个（n_tok=8，来自 prompt lookup）
+
+    加权平均 = (206x1 + 2x2 + 1x3 + 1x4 + 1x5 + 31x7) / 242
+             = 439 / 242 = 1.81 个/步
+
+**而 llama.cpp 的 43%-88% 接受率，配 depth 7，意味着每步接受 3-6 个。**
+
+**所以 Radiance 的接受率只有 llama.cpp 的一半到三分之一，而 decode 快 3 倍。**
+
+### 四、为什么
+
+**关键：llama.cpp 的 decode 慢（56.8-94.7 tok/s）说明它每步成本高（GEMV + KV q4_0 反量化），
+所以它需要更高接受率来摊薄。**
+
+**而 Radiance 的 IQR 路径每步成本低（253 tok/s），所以即使接受率低，净吞吐仍高 3 倍。**
+
+**而这意味着：提高 Radiance 的接受率**可能**有更大收益（因为每步成本已经低），但也可能无效
+（因为每步成本低，多接受一个的边际收益也低）。**
+
+### 五、llama.cpp 的两个 MTP 修正对 Radiance 无用
+
+**`#33778 hnorm`：把 MTP 的 pre-FC hidden norm 从「per hc stream」改成「整个 hc*n_embd」。**
+
+    Radiance 已经是正确的:
+      arch/qwen4exp_fp8/rad_block_mtp_hc.h L10: "10240-wide input  mtp.pre_fc_norm_hidden.weight is [hc * n_embd]"
+      L220: w_pre_h = decl_w(b, nph, RAD_F32, {HN}, ...)      HN = hc * n_embd = 8192
+      容器: mtp.pre_fc_norm_hidden.weight  bf16  8192
+
+**所以 Radiance 已与 vLLM/SGLang 一致，不需要这个修正。**
+
+**`#33702 eh_proj`：而 llama.cpp 自己**回退了**它（`b9ed85b78 回退两个 MTP 补丁：它们会让
+/v1/chat/completions 段错误`）。**
+
+### 六、这一节的实际产出
+
+**它把 llama.cpp 从「未调研」变成「已对标」：**
+
+    400K decode:  Radiance 253  vs  llama.cpp 56.8-94.7   （Radiance 快 2.7-4.5 倍）
+    接受率:       Radiance 1.81/步  vs  llama.cpp 3-6/步  （Radiance 低一半到三分之一）
+
+**而 llama.cpp 的两个 MTP 修正对 Radiance 无用（一个已正确，一个被回退）。**
+
+**所以 llama.cpp 这个新增的调研对象，同样没有可移植的收益。**
+
+### 七、14 项候选的最终状态（加入 llama.cpp）
+
+    候选                              判定
+    Strata/hipfire 的 10 项            已实现/不兼容/硬件受限
+    上游 Brilliance 的 4 项            无收益或净损失
+    llama.cpp 的 2 项 MTP 修正          已正确 / 被它自己回退
+    llama.cpp 的整体性能                Radiance 快 2.7-4.5 倍
+
+**15 项全部实测或源码核对完毕，没有一项带来净收益。**
