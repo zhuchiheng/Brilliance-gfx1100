@@ -8426,3 +8426,76 @@ per position），`t_AR_forward` 是一次前向（约 3950 us）。所以 `p* =
 **而 Radiance 的两个参数（信号 = conf、阈值 = 0.85）都可以改，而 `p*` 从现有数据算得 0.25。**
 
 **下一轮该做的：把 `draft_depth_observe` 改成统计 full-accept rate，并把阈值从 0.85 改成实测值。**
+## 一百六十九、关键发现：Radiance 已经实现了 hipfire 的 τ-自适应方案，而 `load_from: 1` 无收益（2026-12-14）
+
+第一百六十八节说 hipfire 的「用实际接受率而非头置信度」是核心洞察。这一节发现 Radiance **已经
+实现了它**，而且更完整。
+
+### 一、`draft_depth_online_chain` 就是那个机制
+
+`core/sched/draft_depth.h` L476-497：
+
+    /* One verified chain: it carried `depth` drafts of which the verify accepted `accepted` */
+    inline void draft_depth_online_chain(const DraftDepthCfg& c, DraftDepthOnline* o, int depth,
+                                        int rule_depth, int accepted, const float* s, int n_s) {
+        for (int j = 2; j <= top; ++j) {
+            const double y = verified && accepted >= j ? 1.0 : 0.0;   /* 观测：第 j 轮是否被接受 */
+            double conf = 1.0;
+            for (int i = 0; i < m; ++i) conf *= (double)s[i];          /* 预测：头输出概率累积 */
+            ...   /* 建 conf -> y 的校准表 cal[t][j][k] */
+        }
+    }
+
+**所以 Radiance 已经在做 hipfire 那件事：把「头输出的置信度」校准成「实际接受率」，而且按轮次 j
+分表（`cal[3][kR+1][kK]`）—— 比 hipfire 的单条 EMA 更细。**
+
+### 二、而它还有 hipfire 的盈亏平衡点思路
+
+`DraftDepthCfg` 的注释（L72-79）：
+
+    p_i(j)  = cal[j](conf_i)                 the chance that row i's draft j is accepted
+    cost(R) = row_ms R + sum of jump_ms[k] over the tiles R is past
+    round j takes the m rows of largest p that maximise
+        sum of their p  -  lam (cost(R + m) - cost(R))  -  lam round_ms (m > 0)
+    with lam the tokens a millisecond the engine makes at n sequences:
+    a draft is made when it yields more than the same time does on average
+
+**那就是 hipfire 的 `p* = dt_position / t_AR_forward` 的推广版本：不只是阈值，而是完整的成本模型
+（row + tile jump + round）。**
+
+### 三、而它默认关闭，只在 ≥5 个序列时启用
+
+    --draft-depth-load        off (default) | on
+    --draft-depth-load-from   the fewest drafting sequences (default 5; 1 = from one sequence,
+                              the rule priced at the margin instead of a stop threshold)
+
+**而我单序列一直用 `draft-depth-stop = 0.85` 的固定阈值。**
+
+### 四、所以测 `load_from: 1`
+
+    配置: draft-depth: adaptive + draft-depth-load: on + draft-depth-load-from: 1
+    8K 三次: 431.80 / 419.92 / 423.82 tps
+    中位: 423.82    基线: 427.99
+    哈希: E7E46DAD1DEA982B（不变）
+
+**所以边际定价在单序列 8K 上没有优势（-1%），而哈希不变。**
+
+**原因：单序列时 `lam`（每毫秒产出的 token 数）的估计不稳定，而固定阈值 0.85 在 8K 这个重复度高的
+prompt 上恰好接近最优。**
+
+### 五、这一节撤回的东西
+
+**第一百六十八节说「Radiance 的两个参数都可以改」—— 那个判断是错的，因为它们**已经有校准机制**，
+只是默认阈值在 8K 上已经够好。**
+
+**而 hipfire 的 +20-23% 是相对 **block=5 端点**，不是相对 adaptive。所以两者的基准不同，
+不能直接比较。**
+
+### 六、这一节的实际产出
+
+**它确认了一件事：三个引擎里唯一有大幅收益的方案（τ-自适应），Radiance 已经实现且更完整。**
+
+**而 `load_from: 1` 的实测是 -1%（噪声内），所以不改配置。**
+
+**这是新目标的第 3 轮，而前 3 轮的实际产出是：清点 5 项候选、确认 1 项已有更好机制、发现 τ-自适应
+已实现。**
