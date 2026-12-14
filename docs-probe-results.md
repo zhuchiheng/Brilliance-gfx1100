@@ -3766,3 +3766,46 @@ tok/s 与 miss 增量并排看，结论变了。
 说明 draft 头的输出**不完全可复现**（浮点归约顺序，或 adaptive 的 `conf` 依赖前一步的状态）。
 
 **继续往下需要每步的 `conf` 值与 draft 头的 top 概率**，引擎没有记录这两个数。
+## 八十、想打 draft 的 conf，trace 没触发：判定路径比预想的绕（2026-12-14）
+
+第七十九节把双峰定位到 draft 链深度（4 行 vs 8 行）。要确认 `conf` 是否在第 4 步跌破 0.850，
+在 `core/sched/draft_depth.h` 的 `draft_depth_go` 里那个 `go = r->conf >= c.stop` 旁边加了一段
+trace，打印 `conf`、`stop`、`j`、以及前四步的 `s`。
+
+**编译通过、`[draft conf]` 确认在二进制里、请求正常完成（256.16 / 34.29 / 104.46），但一条输出
+都没有。**
+
+### 为什么没触发
+
+`draft_depth_go` 的调用点是 `core/engine_draft.cpp` L846-854：
+
+    if (adepth && rd >= 2) {
+        const int need = draft_depth_need(depth_cfg_, rd);
+        if (need >= 1) RAD_TRY(depth_observe_upto(need, n, so));
+        bool any = false;
+        if (depth_load_step_)
+            any = draft_depth_go_load(depth_cfg_, depth_row_.data(), n, rd, depth_other_rows_);
+        else
+            for (int i = 0; i < n; ++i)
+                any = draft_depth_go(depth_cfg_, &depth_row_[(size_t)i], rd) || any;
+
+`adepth = depth_cfg_.on && n > 0` 且 L202 把 `on` 设成 `true`，所以不是这个。而 `depth_load_step_`
+在 L837 由 `depth_cfg_.load && n >= depth_cfg_.load_from` 决定 —— 单序列时通常 false，所以走
+`draft_depth_go`。
+
+那剩下的可能就是 `draft_depth_go` 的第一行：
+
+    if (r->done || j != r->depth + 1) return false;
+
+**它在 else 之前返回，所以不进 trace。** 而这行成立意味着 `r->done` 已经 true 或 `j` 不连续 ——
+也就是说链在 rd 到 4 之前就结束了，而结束的原因不是 `conf < stop`（否则会走 else 并打印）。
+
+**还有一个候选：`depth_load_step_` 其实是 true。** `depth_cfg_.load` 的默认值我没查到，
+`--draft-depth-load` 不在配置里，日志里也没有它的行。如果它默认为 on，那生产配置走的是
+`draft_depth_go_load`，而那条路用 `draft_depth_cal`（标定表的收益最大化），不是 `conf >= stop`。
+
+### 这一节没有结论
+
+**trace 加对了位置，但没触发；两种可能的解释（链提前结束 / 走 load-aware 分支）都没确认。**
+下一轮该先查 `depth_cfg_.load` 的默认值与 `depth_load_step_` 在单序列时的取值 —— 那是一个
+读配置的事，不需要再编译。
