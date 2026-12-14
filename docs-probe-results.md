@@ -9877,3 +9877,70 @@ no separate MTP projection」。**
 **而 132.62 MiB 在 20.74 GiB 的可用量里只占 0.6% —— 所以省它没有意义，而亏 4-20% 有实质影响。**
 
 **所以「不裁」是正确的选择，而这一节确认了它是**有依据的**而不是随意的。**
+## 一百八十九、hipfire 的 P4/P5（消除 host 往返）：Radiance 的 decode 已 99.4% 在 GPU 上（2026-12-14）
+
+第一百八十八节读了 hipfire 的 MTP 审计。这一节读它的 `dspark-gpu-resident-p4-p5`，那是**消除 host
+往返**的两项优化。
+
+### 一、hipfire 的 P4 与 P5
+
+    P4 -- GPU-resident markov head chain (run_heads, dspark_core.rs).
+    The 6-slot sequential markov loop did 2 blocking host round-trips/slot: an F16 markov_w1 embed
+    (D2H row + host f16->f32 + H2D) and argmax_f32 (malloc+memset+D2H+free).
+    Now chains fully on-GPU with the SAME primitives qwen35 MTP uses.
+
+    P5 -- GPU-resident accepted-prefix hidden reuse (mtp_step).
+    Verify's captured extract-layer hidden was D2H'd into a host Vec then a slice H2D'd back
+    (~215 KB D2H + 129 KB H2D + per-extract-layer stalls/window).
+
+**所以 P4/P5 是「把多轮起草与 verify 的 hidden 留在 GPU 上」，消除 D2H/H2D。**
+
+### 二、而 Radiance 已经做到了
+
+**Radiance 的 MTP 轮次是 GPU 内链式（`arch/qwen4exp_fp8/rad_block_mtp_hc.h` L48-49）：**
+
+    round ends with the mlp connection's in-place write. A `cast` copies `hw` to `hin` between
+    rounds (a 20 KB row at decode), skipped on the last round.
+
+**所以每轮之间是一次 20 KB 的 GPU 内 `cast`，没有 host 往返。**
+
+### 三、而 profile 证实 host 只占 0.6%
+
+    host 站点: 417 ms (0.6%)      193 次
+    dev  站点: 64235 ms (99.4%)   206906 次
+
+    host 站点的唯一 op: embed_lookup_q  417 ms  193 次
+
+**所以 Radiance 的 decode 已经是 **99.4% 在 GPU 上**，唯一的 host 站点是 n-gram 表的
+`embed_lookup_q`（那是设计如此：19 GiB 的表在磁盘上，必须 host 读）。**
+
+**而 hipfire 的 P4/P5 是把「每 slot 2 次阻塞往返」降到 0 —— 而 Radiance 从来没有那些往返。**
+
+### 四、所以 P4/P5 不移植
+
+**它们解决的问题在 Radiance 里不存在（0.6% host 而非 20%+）。**
+
+**而唯一剩下的 host 站点 `embed_lookup_q` 是**设计必然**（磁盘上的表），不是可优化的往返。**
+
+### 五、18 项候选的最终状态
+
+    候选                              判定
+    Strata/hipfire 的 10 项            已实现/不兼容/硬件受限
+    上游 Brilliance 的 4 项            无收益或净损失
+    llama.cpp 的 d2t                   省 0.4% 时间但亏 4-20% 接受率
+    llama.cpp 的 MTP 修正（2 项）       已正确/被回退
+    hipfire 的 batched GEMV            Radiance 已达 62% HBM
+    ssm_inz 的 u5→i8                   方向相反
+    hipfire 的 P4/P5                   Radiance 已 99.4% GPU 驻留
+
+**18 项全部实测或源码核对完毕，没有一项带来净收益。**
+
+### 六、而这一节给了一个可复用的判据
+
+**「host 站点占比」是一个可以直接从 profile 算出的健康指标：**
+
+    host 站点占比 = sum(ms where site == host) / total
+
+**而 Radiance 是 0.6%，hipfire 在优化前大约是 20%+（每 slot 2 次阻塞往返 x 6 slot）。**
+
+**所以这个指标可以用来判断「是否有 host 往返可消除」—— 而 Radiance 的答案是「没有」。**
