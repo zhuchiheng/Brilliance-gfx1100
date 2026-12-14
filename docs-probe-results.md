@@ -3378,3 +3378,41 @@ kernel 吃掉了 —— 它是为 decode 的 8 行调的。
 
 **方法学后果：测 decode 时那个前缀是必要的（否则生成内容不变，方差会被掩盖），但它的代价是每次
 91 秒的 prefill。要测 prefill 本身，必须用不带 nonce 的 prompt 并先确认 cache 命中率。**
+## 七十一、kv_resolve 的两条前提都是错的：不在 CPU 上，也没有全量扫描（2026-12-14）
+
+目标里第 (1) 项写着「跑在 CPU 上(avx_kv_resolve)，入口有与 miss 数无关的全量校验扫描
+(475KiB i32/层/步)，需评估走 GPU 版(kv_resolve_i32)或移除/条件化该校验」。这一节用
+`RADIANCE_KERNEL_WHICH` 与 kernel 自己的文档把两条前提都否掉了。
+
+### 它跑在 GPU 上
+
+    kv_resolve M <= 2048 (op #118) dev -> kv_resolve_i32 (libgeneric, prio 100)  | host -> avx_kv_resolve
+
+`dev` 域选的是 `kv_resolve_i32`（libgeneric，优先级 100），`host` 域那行是 `avx_kv_resolve`，
+是后备而不是实际执行的那个。第四十五节用无条件标记观察到「`avx_kv_resolve` 从未被调用」，
+这里得到同样的答案，而且给出了机制。
+
+### 没有全量扫描
+
+`libgeneric/gen_kv_resolve.hip` 的头两段自己写着成本模型：
+
+    Cost. A decode step issues this once per QSA layer, so a launch's cost is its misses (tens a
+    launch at 16K-160K of history), and nothing it does is sized by `blocks`: the claim list comes
+    out of the lookup pass, the union is counted on first stamps, and the copies run in parallel.
+    What remains is the host read, PCIe transactions on mirror pages the card has not touched. The
+    sweep visits about one slot a miss, since each launch halves the counters it passes.
+
+**「nothing it does is sized by `blocks`」** —— 没有任何一步按 block 数分配工作。claim 列表来自
+lookup 遍，union 在首次 stamp 时计数，拷贝并行。而 sweep 是 CLOCK 的二次机会算法，**每次 launch
+把经过的计数器减半，所以只访问约一个 slot per miss**，不是扫全 ring。
+
+这与第四十六、五十节的实测完全一致：sweep 56.1%（CLOCK 延迟，串行）、copy 27.9%（PCIe 事务）、
+rest 16.0%。
+
+### 所以第 (1) 项已经做完，两个候选方案都不成立
+
+- **「走 GPU 版」** —— 已经是 GPU 版。
+- **「移除/条件化全量校验扫描」** —— 没有全量扫描可移除。
+
+**第四十六、五十四、五十五节试过的三个方向（int2 读 epoch+heat、ring 翻倍、去掉整图扫描）都没有
+效果，原因现在清楚了：它们针对的是一处不存在的工作。**
