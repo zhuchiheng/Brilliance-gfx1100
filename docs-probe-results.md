@@ -11932,3 +11932,91 @@ ring 已经不需要更多空间（第 207 节证明 126328 只多 0.2%）。**
     规矩 3（Windows 无随机访问建议）✅ 已绕过（预取 + 读一字节映射）
 
 **⇒ 情报 4 是五条里**唯一全部已满足**的一条，而它的核心机制（预取）在本机是冗余的。**
+## 二百一十三、情报 5（kacq 血统）属实，而我们的 chained 派发是**关的**（2026-12-15）
+
+情报 5 说「`kacq.cuh:13-14` 明写它的标量缓存/GL1 处理取自 Radiance 的 `chain_kernel.h`，
+所以 own-packet 派发那条在我们的引擎上语义风险最低」。核实结果：**血统属实，但我们没在用。**
+
+### 一、血统确认
+
+`Strata-rdna3/include/strata/kernels/kacq.cuh:13-14`：
+
+    // The scalar-cache / GL1 handling follows Radiance core/device/chain_kernel.h (Copyright 2026
+    // Deadcode and the rad contributors, Apache-2.0), via results/qwen4-20261206/aqlreal/aqlr_pro_acq.h;
+    // modified: a launch-path test on our ...
+
+**而我们的 `core/device/chain_kernel.h` 存在（3.7 KB，2026-12-10），开头写着：**
+
+    /* chain_kernel.h -- the chained form's wait and completion for the core's own kernels
+     * (RadKernelChainFn, abi/rad_abi.h).
+     *
+     * The backend gives a kernel named r4dchain* a record at RAD_CHAIN_KARG_OFF and drops its barrier
+     * bit behind another chained kernel. Before the first read one lane waits for the queue's counter
+     * to reach the record's target; after the last write the block releases and adds 1. A record that
+     * does not check out means: run plain. Every block must reach rad_chain_done exactly once. */
+
+**⇒ 血统**完全属实**。Strata 的 `kacq.cuh` 是把我们的 `chain_kernel.h` 改成了自己的形式
+（加了一个 magic 测试来决定是否付 invalidation）。**
+
+### 二、而我们的 chained 派发是关的
+
+**生产日志：**
+
+    I chained launches: off -- the device backend does not chain
+    I   chained launches                   off
+    I                                        the device backend does not chain
+
+**⇒ 「the device backend does not chain」—— 我们的后端不走链式发射。**
+
+**所以情报 5 的推论「own-packet 派发那条在我们的引擎上语义风险最低」在本机**不适用**：
+我们连链式都没开，谈不上 own-packet 派发。**
+
+### 三、为什么我们的链式是关的
+
+**`core/device/aql.cpp:186` 的注释：**
+
+    /* A chained form (RadKernelChainFn): its name carries "r4dchain". Only such a kernel gets a ...
+
+**⇒ 只有名字带 `r4dchain` 的 kernel 才走链式。而那是 **libr4d（gfx1201）** 的命名约定 ——
+我们的 gfx1100 走 libr3d，kernel 名不带 `r4dchain`。**
+
+**⇒ 与第 199 节「libr4d 根本不加载」是同一个根因。**
+
+### 四、而 Strata 对我们的版本做的改进值得记录
+
+**`kacq.cuh:22-34`：**
+
+    // Only a launch from an own-dispatch packet pays it: own_dispatch.hpp writes STRATA_KACQ_MAGIC into
+    // its own copy of the kernel's arguments at byte 24 of the hidden (implicit) argument block - a
+    // reserved field of code object v5's block that HIP neither reads nor writes - and every other
+    // launch (hipGraphLaunch, prefill, the draft's own launches; their ...) keep the acquire fence)
+    // skips the invalidation. A HIP launch whose stale reserved bytes happen to equal the magic pays
+    // the invalidation once.
+    #define STRATA_KACQ()                                                    \
+        do {                                                                 \
+            if (((const unsigned long long*) __builtin_amdgcn_implicitarg_ptr())[STRATA_KACQ_MAGIC_OFFSET / 8] == STRATA_KACQ_MAGIC) {
+                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+                asm volatile("s_gl1_inv\n\ts_dcache_inv" ::: "memory");
+            }                                                                \
+        } while (0)
+
+**⇒ 它的改进是：**用 implicit argument block 的保留字节当 magic，只在 own-dispatch 发射时付
+`s_gl1_inv + s_dcache_inv` 的代价，其他发射（hipGraph、prefill、draft）跳过。**
+
+**这是一个**精巧的优化**，但前提是「引擎用 own-packet 派发」—— 而我们的链式是关的，
+所以这个改进对我们没有落点。**
+
+### 五、结论：情报 5 关闭
+
+    血统              ✅ 属实（我们的 chain_kernel.h 被 Strata 采用并改进）
+    「语义风险最低」   ❌ 不适用（我们的 chained launches = off）
+    可移植性          ❌ 无落点（前提是 own-packet 派发，而我们不用）
+
+**⇒ 情报 5 是五条里唯一**纯知识性**的一条：它确认了我们的设计被别人采用，
+但没有可回流的东西 —— 因为回流的前提（链式派发）在我们这里不成立。**
+
+### 六、而这条留下一个值得记住的事实
+
+**这是本项目第一次发现「别人用了我们的设计并做了改进」。**
+**而改进无法回流的根因，与第 199 节情报 3 的结论同源：**
+**libr4d（gfx1201）那套机制在 gfx1100 上不加载，所以围绕它的所有优化都够不着。**
