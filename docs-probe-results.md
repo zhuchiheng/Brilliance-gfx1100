@@ -3223,3 +3223,38 @@ V-Cache CCD）。这台机器是 **Ryzen 7 8845H**：8 核 16 线程的移动 AP
 ### 这一节的净结果
 
 **两个配置杠杆都排除了**：`high` 更慢 8.6%，CPU 亲和性无可选域。累计排除 14 个方向。
+## 六十七、BRILLIANCE_KVDEPTH=4 是对的，以及一个复现的卡死（2026-12-14）
+
+`BRILLIANCE_KVDEPTH` 是我从第一轮起就在每个测量脚本里设的环境变量，但从来没验证过它。查
+`core/kvstream/plan.cpp` L9-18：
+
+    const char* e = std::getenv("BRILLIANCE_KVDEPTH");
+    int v = 1;
+    if (e && e[0]) { const int n = std::atoi(e); if (n >= 1 && n <= kMaxStageDepth) v = n; }
+    else if (std::getenv("BRILLIANCE_KVDEPTH2")) v = 2;
+
+`kMaxStageDepth = 4`（`plan.h` L29），所以 4 是上限，也是有效的。它决定 stage 的 stripe 数：
+
+    kv_pool_bytes = max(ring, context_blocks * layer_bytes_per_block * stripes)
+
+启动日志里 stage 是 `102400 blocks (one layer)`，ring 是 16384。而 VRAM 那边写的是
+`kv: the pool backs 100% of the worst case (1 sequences all at 409600 tokens)` —— **深度 4 的
+stage 没有挤压 KV 池。**
+
+    depth4  中位 220.43   226.7 / 214.3 / 202.2 / 231.8 / 220.4   var 1.15
+    depth2  第一次请求 120 token、TTFT 96.87 s、204.3 tok/s，第二个请求卡住
+
+### 一个复现的现象
+
+`depth2` 卡死的样子与第五十六节 `QSA_TPW=1` 那次**一模一样**：第一个请求跑完（日志里有
+`done ... gen=120`），第二个请求打出 `completion from ...` 之后没有 `done`，引擎 CPU 时间不再
+增长。两次的参数完全不同（一个是 attention split 下限，一个是 KV stage 深度），所以**根因不在
+这两个参数里，而在长会话的某个状态上。**
+
+这是第二次观察到，值得记下来：**同一进程连续跑第二个 400K 请求会卡住**，概率不高（第二十三、
+二十四节里几十次测量大部分正常），但两次出问题都在改了某个 KV 或 attention 参数之后。
+
+### 这一节没有做的
+
+没有继续测 depth 1 与 3 —— 4 是作者的上限，而 VRAM 已经证明没挤压 KV 池，往小调只会减少预取
+深度。**这个变量保持 4。**
