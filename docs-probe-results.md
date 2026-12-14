@@ -4872,3 +4872,52 @@ bf16 再 norm，因为参考实现如此）。**没有原子操作，没有跨 b
 都因为签名或作用域编译失败 —— **`gen_qsa_select_bf16_emit` 虽然看着像 host 函数，但它和 kernel
 在同一个 .hip 翻译单元里，`hipMemcpy*` 的 host 版本在这个编译配置下不可见。** 要 dump 得用
 `gen_common.h` 里那套 `gen_emit` 的机制，或者干脆在 `gen_rows.cpp`（真正的 host 侧）里包一层。
+## 一百零五、dump 这条路走不通：libgeneric 的 .hip 全按 device 代码编译（2026-12-14）
+
+第一百零四节之后，剩下的唯一直接观测是把 `sel` 表拷回 host。这一节试完了所有位置，都不可行。
+
+### 五次尝试
+
+1. 加在 `GEN_QSEL` 之后（kernel 路径里）—— `hipMemcpy` 不在作用域。
+2. 改成 `hipMemcpyAsync(..., stream)` —— `RadStream` 不是 `hipStream_t`，签名不匹配。
+3. 加在 `gen_qsa_select_bf16_emit`（看着像 host 函数）—— 同样的错误。
+4. 改成 `hipMemcpy2DAsync` —— 仍不匹配。
+5. 查 `build.ninja` 确认了根因：
+
+       build libgeneric/CMakeFiles/libgeneric.dir/gen_qsa_select_bf16.hip.obj:
+             HIP_COMPILER__libgeneric_unscanned_RelWithDebInfo ...
+
+**整个 `.hip` 由 `HIP_COMPILER` 规则编译，包括那个「host」函数 —— 所以 `hipMemcpy` 的 host
+版本在这个翻译单元里不可见。** 而 `gen_emit`（`gen_common.h` L440-459）只做
+`hipLaunchKernel`，没有回读。
+
+**要 dump 只能把包装写进 `gen_rows.cpp`**（那是普通 C++ 编译），而 `gen_rad_qsa_select` 在那里
+只有声明、定义在 `.hip` 里 —— 所以要在那里加一个 host 侧的 `hipStreamSynchronize` +
+`hipMemcpy`，代价是**每次 `qsa_select` 都同步**，会毁掉流水线（第五十节 hipEvent 的教训）。
+
+### 一个间接观测：lookups 增量是常数
+
+`kv_resolve` 的 `request end` 行给出每次请求的增量：
+
+    400K: +15 resolves, +24613 lookups, +13699 misses    （每次相同）
+    8K:   +15 resolves, +24613 lookups,  +9619 misses    （每次相同）
+
+**`lookups = 层数 × 步数 × nsel`，两者都是 24613 —— 说明 `nsel`（选出的 block 数）每次都一样，
+selection 的**数量**稳定。而 `misses` 不同（400K 更满的 ring），那是 KV 命中率的差别，不是
+selection。**
+
+**所以「selection 的数量」稳定，但「selection 的内容」仍未观测。**
+
+### 十六轮之后的账
+
+**这个缺陷从第 45 节追到第 60 节，十六轮：**
+
+- **排除了十一个候选**（suffix、adaptive、hybrid、miss、lawless、mode、greedy 并行、chunk 数、
+  split 空转、split 路径本身、KV 全驻留）；
+- **确认了三条事实**：`temperature=0` 时输出不确定（logprob 差 0.5，不是浮点噪声）；分界在 32K
+  与 400K 之间；唯一翻转的机制是 `qsa_select` 的 `cached`（`nb <= 8192`）；
+- **读了三个 kernel 的全部判选逻辑**，都是确定的；
+- **五次 dump 尝试全部失败**，根因是编译单元的作用域。
+
+**没有修好，也没有定位到具体的代码行。** 而下一步（在 `gen_rows.cpp` 里包一层同步 dump）会
+引入每步同步，代价是速度 —— 那与「优化」的目标相反。
