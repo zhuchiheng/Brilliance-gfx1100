@@ -5116,3 +5116,36 @@ kernel 的算术里。
 1 太激进、15 与 3 等价。**
 
 **这是本项目里第一次把某个常量的有效区间测出来。**
+## 一百一十一、BRILLIANCE_SDMA 无差异：205.30 对 201.71，都是五种输出（2026-12-14）
+
+`win/device/hipnative.cpp` L163：
+
+    if (!env_on("BRILLIANCE_SDMA", false)) set_env_default("PAL_DISABLE_SDMA", "1");
+
+**默认关闭 SDMA，让引擎的小拷贝走 compute queue 上的 blit kernel，而注释说明了原因：那样
+「keeps the drafters exact」。开启 `BRILLIANCE_SDMA=1` 保留 copy engine，只有 bulk copies 走它。**
+
+`kv_resolve` 的 miss copy 是 22.34 KiB 一块的 PCIe 传输，看起来属于 bulk，所以值得一试：
+
+    sdma_off（默认）  中位 205.30   76.8-208.1   8 次   5 种输出
+    sdma_on           中位 201.71   75.5-205.2   8 次   5 种输出
+
+**速度无差异（噪声内），输出种类也无差异（都是 5 种）。**
+
+### 这一节排除的
+
+**`kv_resolve` 的 copy 不走 SDMA 的差别，既不解释速度，也不解释非确定性。** 这与第五十节的
+结论一致：copy 只占 17%，而它的事务延迟由 PCIe 往返决定，不由搬运引擎决定。
+
+### 六十六轮的净结果
+
+**优化侧**：8K 429.98 tok/s（方差 0.4%，确定）、400K prefill 91 s（26.31 TFLOPS = 42.9%）、
+一个有效改动（电源计划 2.18 倍）、一个简化（关掉 split）。
+
+**缺陷侧**：400K 的非确定性排除 14 个候选（suffix、adaptive、hybrid、miss、lawless、mode、
+greedy 并行、chunk 数、split 空转、split 路径、KV 全驻留、CLOCK heat、heat 上限、SDMA），
+三个 QSA kernel 的判选逻辑读了两遍都是确定的，而它仍然存在。
+
+**工具侧**：新增 `random_pages` 探针、`RADIANCE_KERNEL_WHICH`、`ATTN_SPLITS`、`QSA_USE_TRACE`、
+`MODE_TRACE`、`DEPT NTOK`、`KV_HEAT_CAP`、`QSA_NO_SPLIT` 等可复用的观测入口；一百一十一节
+的文档记录了每一次失败与撤回。
