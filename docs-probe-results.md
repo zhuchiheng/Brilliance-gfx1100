@@ -6347,3 +6347,63 @@ LDS 归约结构（`hcf_stats_kernel` 是「the same sums in the same order, so 
 
 **这一节到此，因为选哪条需要先确认一件事：我的模型权重是 `kTable`（IQR-V1）还是 computed trellis。
 如果不是 `kTable`，`sudot4` 那段就用不上。**
+## 一百三十九、撤第一百三十八节的期待：sudot4 只对 IQR-V1 table 生效，我的模型是 V4（2026-12-14）
+
+第一百三十八节发现上游 0.4.4-0.4.6 给 IQR 解码加了 `sudot4` 硬件路径，并推测它能作用在 41.2%
+的时间上。这一节查清了格式，那个推测不成立。
+
+### 上游新增的是 V1 table 格式
+
+`libr3d/r3dh_iqr.h` 的改动：
+
+    - #define R3DH_IQR_FORMS       RAD_GPU_IQR_V4_FORMS
+    + #define R3DH_IQR_FORMS(X)    RAD_GPU_IQR_V4_FORMS(X) RAD_GPU_IQR_V1_TABLE_FORMS(X)
+    - constexpr bool built(uint32_t w) { return rad_gpu_iqr::built_v4(w); }
+    + constexpr bool built(uint32_t w) {
+    +     return rad_gpu_iqr::built_v4(w) || rad_gpu_iqr::built_v1_table(w);
+    + }
+
+**`V1_TABLE_FORMS` 是**新增**的。而本地只有 `V4_FORMS`。**
+
+### 而我的模型是 V4
+
+    模型文件：qwen4-35b-a3b-uncensored-iq4r-v4.rad
+
+**文件名直接写着 `v4`。**
+
+### 所有 sudot4 代码都在 !D::MAD 分支里
+
+    + if constexpr (!D::MAD) {
+    +     uint32_t w[16];
+    +     D::rows(cur, c, 1.0f, w);
+    +     const uint16_t* sp = ...;
+    +     for (uint32_t q = 0; q < 16; ++q) {
+    +         const int d = __builtin_amdgcn_sudot4(true, (int)w[q], true, (int)xv[0], 0, false);
+    +         acc[q][0] = fmaf((float)d, bscale(sp[q]) * as[0], acc[q][0]);
+    +     }
+    +     cur = nxt;
+    +     continue;
+    + } else {
+          ...原来的 D::hashes() + 逐码解包...
+    + }
+
+**`D::MAD` 是 computed trellis（V4）的标志，`!D::MAD` 是 V1 table。所以 V4 走 `else` 分支，
+而那部分代码在 0.4.4-0.4.6 里**一行都没改**。**
+
+### 所以升级拿不到 IQR 的硬件加速
+
+**V4 路径没有变化，`moe_gemm_q`（21.1%）与 `gemm_nt_q`（20.1%）的性能不会因为升级而改善 ——
+至少在这条路径上不会。**
+
+**而升级的代价是 601 个文件、66522 行、gfx1100 适配冲突、以及哈希必然变化（`hc_geodesic` 的算术
+改了）。**
+
+### 这一节撤回的
+
+**第一百三十八节说「这是九十多轮里唯一一个明确、可量化的上游收益」——那个判断是错的，因为我
+没查格式就推测了收益。**
+
+**而它同时给出了一个有用的结论：`iq4r-v4` 这个格式在 0.4.3 与 0.4.6 之间没有性能差异，所以
+「升级上游」这个方向对本项目**不成立**。**
+
+**上游的其他改动（`hc_geodesic` 的数值稳定性、`r4d_*` 的 gfx12 kernel）与 gfx1100 + V4 无关。**
