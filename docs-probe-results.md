@@ -5874,3 +5874,46 @@ L1199 那段「NO_SPLIT：split 不买速度」的注释在恢复条件之后变
     256K prefill  38843 ms（prefill-span 2，-6.45%）
     400K prefill  91 s 全量
     kbench        2117/2117
+## 一百二十九、kParWMax 不能调大：16 是 LDS 容量决定的上限（2026-12-14）
+
+第一百二十八节之后，split 路径既然值 26%，那么「把它切得更细」看起来是下一个方向。
+`par_chunks` 的代码确实有一个被截断的值：
+
+    static inline int par_chunks(long long nb) {
+        long long w = (nb + 4095) / 4096;      /* 400K: (102400 + 4095) / 4096 = 25 */
+        if (w < 1) w = 1;
+        if (w > kParWMax) w = kParWMax;        /* 截到 16 */
+        return (int)w;
+    }
+
+**400K 算出 25，被截到 16 —— 看起来把 `kParWMax` 提到 25 就能切得更细。**
+
+### 但条件不允许
+
+split 的启用条件里有一条：
+
+    nchunk * topk <= lds
+
+而 `topk = 512`、`lds = lds_cap_of()` 最多 `kLdsCap = 8192`。所以：
+
+    kParWMax=16  nchunk=16  nchunk*topk= 8192  <= 8192   split 可用（正好用满）
+    kParWMax=20  nchunk=20  nchunk*topk=10240  >  8192   split 不可用
+    kParWMax=25  nchunk=25  nchunk*topk=12800  >  8192   split 不可用
+    kParWMax=32  nchunk=25  nchunk*topk=12800  >  8192   split 不可用
+
+**所以把 `kParWMax` 提到 20 以上会让 400K **失去** split 路径 —— 也就是第一百二十七节测出的
+那个 26% 回退。**
+
+### 所以 16 是容量上限，不是可调参数
+
+**`8192 / 512 = 16` 正好。** 而 `kLdsCap = 8192` 是 `lds_cap_of()` 的上限（32 KiB 动态 LDS，
+gfx11 的 64 KiB 减去 4096 字节的静态区）。
+
+**要切得更细，得先让每块能装更少的 key —— 而 `nchunk * topk` 就是「所有块的最优候选总数」，
+它必须能同时放进 LDS 才能一次 merge。所以这是算法结构决定的，不是参数。**
+
+### 这一节的排除
+
+**`kParWMax` 调大**：会让 400K 退回单块路径（-26%）。**16 已是上限。**
+
+**而 `par_chunks` 那个「25 被截到 16」不是缺陷，是容量约束的正确表达。**
