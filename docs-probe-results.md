@@ -3338,3 +3338,43 @@ occupancy 与 warp stall 计数 —— 第六十四节已经说过本机没有�
 **profile 的 `op / geometry` 列是声明时记下的 `o.base.str()`，不是每次 launch 的实参。**
 凡是靠这一列推运行时形状的推理都要打折扣。要拿运行值只能在 launcher 里读 host 侧参数
 （`a->q_len` 等），而第六十八节已经证明读 device 指针会崩。
+## 七十、prefill 融合版无收益，以及一个口径错误：20171 ms 是 cache 命中的 prefill（2026-12-14）
+
+### 一个真实的优化机会，试了，没有
+
+prefill 里 `hc_read` 占 12.5%、`hc_write` 占 7.2%，而 decode 用的是融合的 `hc_write_read`（5.6%）。
+`arch/qwen4exp_fp8/qwen4exp_fp8.cpp` L362-363 写着融合版的行数上限：
+
+    /* hc_write_read's rows: decode and verify steps (several sequences at depth 3 included). */
+    constexpr int64_t kHcWreadRows = 16;
+
+`declare_wread`（`arch/common/rad_block_hc.h` L433-458）把它变成 `RAD_RANGE("M", 1, rows)`，而
+`wread(T)` 的判定是 `T >= 1 && T <= wread_rows`（L184）。**所以 16 就是 prefill 用不上融合版的
+唯一原因** —— prefill 的 M 是 chunk 大小（约 1247）。
+
+把它参数化成 `HC_WREAD_ROWS` 并测了 16 与 2048：
+
+    rows16    prefill=91127 ms   240.64 tps   哈希 7F8A42F3A3D8198F
+    rows2048  prefill=91046 ms   245.64 tps   哈希 7F8A42F3A3D8198F
+
+**prefill 差 0.09%，哈希相同，没有收益，改动已回退。** 融合版在 M = 2048 时的收益被它自己更重的
+kernel 吃掉了 —— 它是为 decode 的 8 行调的。
+
+### 更重要的：一个口径错误
+
+上面那两次 `ttft` 都是 91 秒。而第 54 节记录的 400K prefill 是 20171 ms。差别在 cache：
+
+    rows16:    done ... prompt=399086 (cache 0)        ttft=91.13s
+    rows2048:  done ... prompt=399086 (cache 0)        ttft=91.05s
+    v400k:     done ... prompt=399086 (cache 397312)   ttft=0.76s
+
+**`cache 397312` 是前缀缓存命中 397312 个 token，只剩 1774 个要真算，所以 0.76 秒。**
+`cache 0` 是完全没有命中，399086 个 token 全部重算，91 秒。
+
+**而目标里那个「400K prefill 约 20171 ms」介于两者之间** —— 那是某次部分命中的运行。
+
+**这也解释了为什么我这一轮和之前几轮的 400K 测量每次都要跑一分半以上**：我在 prompt 前面加的
+`[FIXEDNONCE01]` 让前缀缓存全部失效。
+
+**方法学后果：测 decode 时那个前缀是必要的（否则生成内容不变，方差会被掩盖），但它的代价是每次
+91 秒的 prefill。要测 prefill 本身，必须用不带 nonce 的 prompt 并先确认 cache 命中率。**
