@@ -4546,3 +4546,55 @@ topk 选择、KV 的物理布局、attention 的 tiles 数。**而这三个都�
 **要修它需要看 `qsa_merge_kernel` 的实现，找出 tie-break 在哪里退化成了完成顺序。** 那是
 `libgeneric/gen_qsa_select_bf16.hip` 的 merge 部分（L1043 起）。**这一轮到此，因为它是一个需要
 仔细读代码 + 验证的改动，不是一次测量能完成的。**
+## 九十八、qsa_select 的 split 路径：注释说「选择从不改变结果」，实测它改变了（2026-12-14）
+
+第九十七节把非确定性定位到 `qsa_select` 的多块 merge。这一节读到它的启用条件，与实测完全吻合。
+
+### 启用条件
+
+    libgeneric/gen_qsa_select_bf16.hip L1196-1200:
+    const int   nchunk = par_chunks(nb);
+    const bool  split  = M <= kParM && nchunk > 1 && scratch != nullptr &&
+                         scratch_bytes >= par_scratch_bytes(topk) && ...
+
+`par_chunks(nb) = min(ceil(nb / 4096), 16)`，`nb = ctx / 4`。所以：
+
+    8K   (ctx  8192) -> nchunk=1 -> 单块路径 -> 实测确定
+    13K  (ctx 13312) -> nchunk=1 -> 单块路径 -> 实测确定
+    17K  (ctx 17408) -> nchunk=2 -> split 路径 -> 实测不确定（max_tokens=2 两种）
+    400K (ctx 409600) -> nchunk=16 -> split 路径 -> 实测不确定
+
+**分界线正好在 `nchunk > 1`，与 L1199 的条件一字不差。**
+
+### 而注释说这条路径不改变结果
+
+同一文件 L1194-1195：
+
+    /* The split path for decode-shaped launches when chunks and candidate lists fit LDS and
+     * scratch was given. The choice never changes the result. */
+
+**「The choice never changes the result.」** 而实测它改变了。第九十七节引的那句
+（L15-16「ties break to the lower block index by prefix count, never by atomic completion order」）
+是同一个契约的另一半。
+
+### 机制上的疑点
+
+`keyof`（L73-77）只用 score 造 key，**page（block index）只用于判 -1，不参与 key**：
+
+    return __float_as_uint(v > 0.0f ? v : 0.0f) + 1u;
+
+**所以 score 相同的两个 block，key 相同。** 而 merge 的 tie-break 是按列表位置 `i` 取的
+（L1100 `(i - sh_off[c])`），列表位置 = chunk 顺序 + chunk 内顺序。
+
+**所以「tie 时取 block index 小的」这件事，只有在「列表本身就是按 block index 升序」时才成立。**
+而 chunk 是 `nb / nchunk` 切出来的连续区间，chunk 内若按 block index 升序排列，那整个列表确实是
+升序的 —— **除非某个 chunk 的候选集不是「升序的 top-k」，而是「按某次扫描顺序留下的 top-k」。**
+
+**这就是要查的地方：local kernel 写 `ck` / `ci` 时，是否按 block index 升序。** 这一轮没有读到
+那一段（在 L900-1050 之间），下一轮从这里开始。
+
+### 这一节确认的
+
+**分界线是 `nchunk > 1`，即 `ctx > 16384`。这与 `split` 的启用条件一致，而且注释明确说过这条
+路径不改变结果。** 所以 400K 的非确定性是一个**实现与契约不符**的缺陷，不是设计取舍 —— 这一点
+现在有代码位置和实测分界线的双重证据。
