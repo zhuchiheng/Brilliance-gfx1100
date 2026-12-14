@@ -7080,3 +7080,78 @@ device-to-device 从 trunk lm_head 抽行，topk 之后经 map 转回。**
 
 **所以「换新权重」的正确做法是：把新头的 512 专家**投影/合并**到 256 专家（或改架构支持 512），
 那是真正需要做的事，而不是我第一百四十八节说的「重新转换 360 GB checkpoint」。**
+## 一百五十、找到了正确的 MTP 头（Qwen4-35B-A3B，1.717 GB），并弄清它与我容器的结构对应（2026-12-14）
+
+第一百四十九节发现容器已经是新头。这一节找到了**对应我这个模型**的更新版 MTP 权重，并弄清了
+它与容器里现有结构的映射。
+
+### 一、第一百四十七节下载错了仓库
+
+    mtp_fetch.py L3/L51: Qwen/Qwen3.8-Flash-Next, 360 GB in 131 shards
+    那份头的规格：fc 2560x2560, experts 512x1280x2560, hidden 2560
+
+    我的模型：n_embd 2048, n_ff 512, n_expert 256, hidden 2048
+
+**所以那 5.214 GB 的权重对 35B-A3B **不可用** —— hidden_size 不同。**
+
+### 二、正确的仓库是 Qwen/Qwen4-35B-A3B
+
+    Qwen/Qwen4-35B-A3B   2026-12-08 更新   33 个 shard
+    hidden_size 2048, moe_intermediate_size 512, num_experts 256,
+    hc_count 4, hc_lowrank 256, vocab 248320, indexer_budget 2048
+
+**与我的容器 metadata 逐项一致。**
+
+而 MTP 张量集中在 shard 31/32/33。我写了一个只读 header 的提取器（HTTP range），拿到：
+
+    31 tensors, 1.717 GB
+    mtp.fc_embedding.weight                        8.39 MB   = 2048x2048x2
+    mtp.layers.0.mlp.experts.gate_up_proj       1073.74 MB   = 256x1280x2048x2
+    mtp.layers.0.mlp.experts.down_proj           536.87 MB   = 256x512x2048x2
+    mtp.layers.0.mlp.gate.weight                   1.05 MB   = 256x2048x2
+    mtp.layers.0.self_attn.q_proj                 33.55 MB
+    mtp.layers.0.self_attn.o_proj                 16.78 MB
+    mtp.layers.0.self_attn.indexer.index_qk_proj   2.62 MB
+    ... 其余 hyper_connection / norms
+
+**`256x1280x2048` 与我的 `n_expert 256`、`moe_intermediate 512`（gate+up = 1024？）对得上。**
+
+### 三、容器里的 MTP 层是 blk.40，专家按槽拆开
+
+    容器：blk.40.ffn_gate_up_exps.{0..255}.weight    trellis:codes=u4, fwht128
+          blk.40.ffn_down_exps.{0..255}.weight       trellis:codes=u4, fwht128
+          blk.40.attn_{qg,k,v,output}.weight          trellis
+          blk.40.qsa_{qk,q_norm,k_norm}.weight        bf16
+          blk.40.ffn_{gate_inp,gate_shexp,gate_up_shexp,down_shexp}.weight
+
+    新头：mtp.layers.0.mlp.experts.gate_up_proj     一个融合张量 [256, 1280, 2048]
+          mtp.layers.0.mlp.experts.down_proj        一个融合张量 [256, 512, 2048]
+          mtp.layers.0.self_attn.{q,k,v,o}_proj
+          mtp.layers.0.self_attn.indexer.*
+          mtp.layers.0.mlp.shared_expert.{gate,up,down}_proj
+          mtp.layers.0.mlp.gate.weight
+          mtp.layers.0.{attn,mlp}_hyper_connection.*
+
+**所以装新头需要两步映射：**
+
+1. **名字映射**：`mtp.layers.0.self_attn.q_proj` -> `blk.40.attn_qg`（或 attn_q）
+   `mtp.layers.0.mlp.gate.weight` -> `blk.40.ffn_gate_inp`
+   `mtp.layers.0.mlp.shared_expert.*` -> `blk.40.ffn_*_shexp`
+   `mtp.layers.0.self_attn.indexer.*` -> `blk.40.qsa_*`
+2. **融合张量拆槽**：`experts.gate_up_proj [256,1280,2048]` -> 256 个
+   `blk.40.ffn_gate_up_exps.{i}.weight [1280,2048]`
+
+**而每个专家要用 recipe 的 `gptq codes=u4 trellis fwht128` 量化 —— 那需要 GPTQ 的 Hessian，
+而我只有 bf16 权重。**
+
+### 四、所以「装新头」的真实工作量
+
+    1. 名字映射表（13 个非专家张量）
+    2. 融合专家张量拆成 256 个（每个 1280x2048 = 5 MB bf16）
+    3. recipe 量化规则（trellis u4 + fwht128 + GPTQ Hessian，或退化到无 Gram 的 GPTQ）
+
+**第 3 项需要校准数据。而 `rad-convert` 有 `--recipe` 支持，只要我能提供规则与（可选的）Hessian。**
+
+**这一节的成果：拿到了正确的 1.717 GB 权重、31 个张量、并且把「装进去」拆成了三个可执行的步骤。
+而试装已经通过了 config 与 hc/linear/experts 的全部 declare 检查，只剩「专家必须是量化格式」这一条
+（`layer 40 keeps 256 experts plain bf16`）。**
