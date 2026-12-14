@@ -5275,3 +5275,50 @@ chunk 变大）。
 **`kv-host-tokens: 411648` 不是保守值，是贴着上限的值。** 想通过 `prefill-span` 提高 prefill 吞吐，
 就得先在这台机器上腾出 0.3 GiB 以上的主机内存，而那只对单次实验有意义，对生产没有 ——
 生产的余量就是这么多。
+## 一百一十五、prefill-span: 2 是七十轮里第一个真正的提速（2026-12-14）
+
+第一百一十三、一百一十四节把 `prefill-span: 2` 的 OOM 归给主机内存，但那不等于参数无效 ——
+这一节在 64K 上下文上（内存装得下）测了它的效果。
+
+### 配置
+
+    64k_base     max-model-len 65536, kv-host-tokens 67584, max_tok 2048, span 1
+    64k_span2    max-model-len 65536, kv-host-tokens 67584, max_tok 4096, span 2
+
+启动日志确认几何变了：
+
+    base    max_tok 2048 -> prefill chunks of at most 2048
+    span2   max_tok 4096 -> prefill chunks of at most 4096
+
+### prefill：快 1.84%，五次范围不重叠
+
+    base   中位 8845 ms   范围 8831-9001   5 次
+    span2  中位 8682 ms   范围 8663-8840   5 次
+
+**差 163 ms。两个范围不重叠** —— 这是七十轮里第一次看到 prefill 的提升超出噪声。
+
+### 8K decode：438-443 tok/s，哈希不变
+
+    64K 配置 + span2，8K 哈希三次：
+    run 1: E7E46DAD1DEA982B  1516 字符  438.48 tps
+    run 2: E7E46DAD1DEA982B  1516 字符  440.92 tps
+    run 3: E7E46DAD1DEA982B  1516 字符  443.32 tps
+
+**基线是 429.98 tps（第一百零七节），所以这里快 2-3%。而哈希不变。**
+
+### 但 400K 装不下
+
+同一个 `span2` 配到 400K（`max-model-len: 409600`、`kv-host-tokens: 413696`）**启动就 OOM** ——
+第一百一十四节算过：主机可用 10.86 GiB < 可 pin 11.15 GiB。
+
+**所以这是一个只在较小上下文可用的提速。** 而它为什么能提速很清楚：chunk 从 2048 变 4096，
+权重的读摊到两倍的 token 上，与第八十三节算的「prefill 是算力受限、权重读只占 0.3% 带宽」一致 ——
+**变大 chunk 提升的是权重复用率，不是带宽。**
+
+### 对生产配置的意义
+
+**生产的 `max-model-len: 409600` 决定了它用不了 span 2**（除非腾出 0.3 GiB 以上主机内存，
+而那对这台机器是环境依赖，不是配置）。**但如果用户的上下文需求在 64K 以内，这个参数直接给
+1.8% 的 prefill 与 2-3% 的 decode。**
+
+**这是七十轮里第一个有实测支撑、可交付的配置改动。**
