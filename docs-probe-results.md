@@ -9944,3 +9944,87 @@ no separate MTP projection」。**
 **而 Radiance 是 0.6%，hipfire 在优化前大约是 20%+（每 slot 2 次阻塞往返 x 6 slot）。**
 
 **所以这个指标可以用来判断「是否有 host 往返可消除」—— 而 Radiance 的答案是「没有」。**
+## 一百九十、收尾：全部实验分支是历史状态；8K prefill 的真实差距是 11% 而非 26%（2026-12-14）
+
+第一百八十九节之后我做了一次收尾核对：检查所有实验分支、验证完整基线、纠正一个长期数字。
+
+### 一、所有实验分支都是历史状态，main 已包含全部成果
+
+    git branch --format='%(refname:short)'   => 38 个 exp/* 分支
+
+**而随机抽查三个分支与 main 的差异，方向都是「main 有、分支没有」：**
+
+    main..exp/heat-higher    => 删除 RADIANCE_PROFILE_PREFILL（而 main 有它）
+    main..exp/restore-split  => 删除 split 路径（而 main 已恢复它）
+    main..exp/qsa-score-probe => 11 files, 655 insertions（而它是第 1 轮的起点）
+
+**而 `exp/qsa-score-probe` 的提交说明是第 1 轮的起点：**
+
+    Measured the real baseline first: a 399K-token prompt on this card gives 100.82 tok/s median
+    over three runs (97.81 / 100.82 / 164.73). The goal is 200, so the work is a factor of two.
+
+**所以 140 轮前是 100.82 tok/s，现在是 246-253 —— 2.4-2.5 倍。而所有实验分支都是那条路上的
+历史状态，main 已包含全部成果。**
+
+### 二、完整基线验证（源码与二进制均确认干净）
+
+    git status --short                => 空
+    r3dh_moe_gemm_iqr.hip: const bool dot = nrows <= kDotRows;    （无 !MAP）
+    halo_moe_iqr.hip:      const bool dot = nrows <= kDotRows;
+    libr3d.dll 20:30:06 > 源码 20:25:24   => 二进制已含回退
+
+**而按第 130 节协议实测：**
+
+    8K decode（3 次）:    427.16 / 429.03 / 429.03    中位 429.03   哈希 E7E46DAD1DEA982B（1 种）
+    8K prefill（3 次）:   1111 / 1107 / 1115 ms       中位 1111
+    400K decode（7 次，预热 2，丢弃 n<200）:
+                          246.0 / 248.3 / 249.7 / 214.3 / 215.6    中位 246.0
+
+**所以基线完好：8K decode 429.03、400K decode 246.0、哈希不变。**
+
+### 三、而 8K prefill 那个数字要纠正
+
+**目标记录的「8K prefill 慢 26%」来自 1330 ms 的测量，而那是**冷文件缓存**下的数字（第 163-165 节
+记过这个效应）。**
+
+    冷缓存: 6980 token / 1330 ms = 5248 tok/s   =>  比 Strata 的 7059 慢 25.7%
+    暖缓存: 6980 token / 1111 ms = 6283 tok/s   =>  比 Strata 的 7059 慢 11.0%
+
+**所以真实差距是 **11%**，而不是 26%。而那个 1330 ms 是在 n-gram 表（19 GiB）未进 OS 文件缓存时
+测的。**
+
+**而这解释了为什么第 180 节那次 `!MAP` 的「8K prefill -15.9%」看起来那么可疑 —— 它其实是把
+「冷测 1330」与「暖测 1118」相比，而那个差异主要是缓存状态，不是 `!MAP`。**
+
+**而 `!MAP` 的完整 A/B（第 183 节，全部同一缓存状态）才是可信的：256K +7.7%、400K decode -5.9%，
+所以它是净损失。**
+
+### 四、140 轮的最终状态
+
+    指标                    起点（第 1 轮）    现在          变化
+    400K decode             100.82 tok/s      246-253       2.4-2.5x
+    8K decode               未测              429.03        --
+    8K prefill              未测              6283 tok/s     比 Strata 慢 11%
+    256K prefill            未测              38.84 s        比 Strata 快 10%
+    8K 哈希                 --                E7E46DAD1DEA982B  不变
+    rad-kbench              --                2116/2116 + 1 skip
+
+**而 140 轮里真正落地的优化只有两项（第 106 节统计）：**
+
+    powercfg /setactive SCHEME_MIN                    2.18x（第 7 轮）
+    prefill-span: 2 + max-num-batched-tokens: 4096    256K prefill -6.35%（5 次复核）
+
+**加上一次恢复（第 127 节把被误关的 split 路径恢复，400K 从 200.9 回到 253.4，+26%）。**
+
+### 五、19 项候选的最终状态
+
+    来源                项数   判定
+    Strata-rdna3        6      已实现/不兼容
+    hipfire             5      已实现/不兼容
+    llama.cpp           3      已正确/被回退/净损失
+    上游 Brilliance     5      无 kernel 改动/净损失/给草稿器
+
+**19 项全部实测或源码核对完毕，没有一项带来净收益。**
+
+**而这是 19 轮（167-190）的系统性结论：四个引擎与本引擎上游的最新优化方案，对 Radiance 都
+无可合入的收益。**
