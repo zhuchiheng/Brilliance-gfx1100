@@ -11230,3 +11230,78 @@ Strata 那条 311→1575 µs 的**独立复现**（比例 5 倍对 7.6 倍，同
 **而 `qsa_score` 在 decode 占 5.4%（第 164 节），2 倍能省 2.7%。**
 
 **⇒ 所以情报 1 的收益上限是 decode 2.7% / prefill 1.5%，而且需要一次 kernel 重写。**
+## 二百零三、`per_wave` staging 的收益上限是 1-2%，低于测量分辨率：不做（2026-12-14）
+
+第 198 节的 `gemm_stages` 探针给出 `per_wave` 变体（每 wave 自己 stage、无 barrier、**正确**）
+比 `full` 快 16.7%。这一节核算了它的真实收益上限。
+
+### 一、探针的完整排序
+
+    variant      us/launch   vs full
+    no_stage        67.3     -35.7%   （racy，仅计时）
+    no_barrier      85.4     -18.4%   （staging 但去 barrier，racy）
+    per_wave        87.2     -16.7%   （每 wave 自己 stage，**正确**）
+    full           104.7        —     （引擎当前形态）
+
+**而阶段占比（block 0 wave 0，按 clk）：**
+
+    stage_a   756 clk    7.2%
+    barrier    79 clk    0.7%
+    w+mma    9480 clk   89.8%
+    fold      244 clk    2.3%
+
+### 二、关键矛盾：per_wave 省了 17.5 us，而 stage+barrier 按 clk 只占 8.3 us
+
+    104.7 x 7.9% = 8.3 us   ← staging + barrier 的账面占比
+    104.7 - 87.2 = 17.5 us  ← per_wave 的实际收益
+
+**17.5 > 8.3，所以 per_wave 的收益**不只是**去掉 barrier —— 它必然改变了调度
+（更少的 wave 间同步 => 更好的读/算重叠）。**
+
+**而这也解释了为什么 `no_barrier`（85.4）比 `per_wave`（87.2）还快 1.8 us：
+`per_wave` 多付了「每个 wave 自己 stage」的读量，但换来了无 barrier 的调度自由度。**
+
+### 三、收益上限核算
+
+    ssm_inz 占 decode            12.5%   （第 196 节）
+    staging + barrier 占 ssm_inz   7.9%   （按 clk）
+    => 完全去掉 = 12.5% x 7.9% = 0.99% of decode
+
+    若真实 kernel 也拿到 per_wave 的 16.7%:
+    => 12.5% x 16.7% = 2.1% of decode
+
+### 四、而 2.1% 低于测量分辨率
+
+    246 tok/s x 1.021 = 251 tok/s
+    而 8K 测速方差 ±1%，400K 方差 ±5%
+
+**⇒ 2.1% 在 400K 上测不出来（方差内），只在 8K 上勉强可见。**
+
+**⇒ 这条到此为止：不做。而 `per_wave` 的 16.7% 是**探针形态**（M=8、24 MB）的数字，
+真实 kernel 是 MT=1、staging 只有 2 KB（`MT*16*(SB/4)` = 512 dword），
+那个 16.7% 未必能复现。**
+
+### 五、而 89.8% 的 w+mma 才是真目标
+
+**要拿到那 4 倍空间（170 → 553 GB/s），必须同时改「读」与「算」的结构：**
+
+    读:  311 GB/s（纯读上限 553，差 1.78x）
+    算:  5.8% of peak（56.2 us 只算，201 MFLOP / 56.2 us = 3.58 TFLOPS）
+    重叠: 28.6 us
+
+**而 `gemm_stages.hip` 的文件头自己说：「Seven changes to the kernel moved none of that,
+so the question is no longer which knob but which phase.」**
+
+**⇒ 这是 10-15 h 级的结构性重写，不是本轮能完成的。**
+
+### 六、结论
+
+**`ssm_inz` 这条线索到此结束：**
+
+    阶段分解已量化（第 198 节）
+    读模式不是瓶颈（第 201 节，553 vs 170）
+    per_wave 的收益上限 1-2%，低于分辨率（本节）
+    剩下的 89.8% 需要结构性重写（10-15 h）
+
+**而它是本项目的**第 4 个**「已量化但收益低于成本」的项（前三：chunk 8192 的 VRAM 互斥、
+!MAP 的净损失、dct 的 4-20% 接受率损失）。**
