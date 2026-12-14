@@ -7976,3 +7976,75 @@ dump #1 就是 prefill 的。**
 
 **这一节的边界：它给出了正确的目标（embed_lookup_q 16.7%），而解法需要新的测量（prefill 的查表
 是否有局部性）。**
+## 一百六十三、纠正一百六十二节：我把 us/call 当成了 total ms，而 embed_lookup_q 是冷读（2026-12-14）
+
+第一百六十二节说「prefill 画像：embed_lookup_q 占 16.7%（66.9 秒）」。这一节发现那个解析是错的。
+
+### 一、列读法错了
+
+profile 的 header（`ctx.cpp` L969）：
+
+    calls   total ms   us/call   site   join us   wait us   op / geometry
+
+而实际的一行：
+
+    1   66.917   66917.10   host   4.70   0.00   embed_lookup_q  n_embd=128 n_vocab=160003584
+
+**正确读法：`calls=1`、`total_ms=66.917`、`us/call=66917.10`。**
+
+**验证：`1 x 66917.10 us = 66.917 ms` ✓**
+
+**而我第一百六十二节把第 3 列（`us/call`）当成了 `total ms` 求和，得出「累计 399886 ms」——
+那是错的。正确的 prefill 总计是 **400.1 ms**（一次 dump 块的 1055 行）。**
+
+### 二、而 `embed_lookup_q` 是冷读，之后快 30 倍
+
+    第 1 次: 66917 us    <- 冷读磁盘
+    第 2 次:  4757 us
+    第 3 次:  3233 us
+    第 4 次:  2717 us
+    第 5 次:  2443 us
+    第 6 次:  2275 us
+    第 7 次:  2160 us    <- 热读缓存
+
+**从 66.9 ms 降到 2.2 ms。所以那 66.9 ms 是**OS 文件缓存未命中时的第一次**，而不是常态。**
+
+**而我的 prefill 测试每次都带唯一 nonce（`[PP4...]`），所以每次都冷读那张 19 GiB 的表。**
+
+### 三、而 cache 命中时 prefill 根本不需要重算
+
+    首次（冷）:              91126 ms
+    重复 1-3（cache 命中）:  751 / 748 / 746 ms
+
+**121 倍。所以「prefill 91 秒」是**冷启动 + cache 未命中**的数字，而重复使用是 0.75 秒。**
+
+### 四、修正后的 prefill 画像（单次 dump 块，400.1 ms）
+
+    op                          total ms     %    calls   site
+    gemm_nt_q                     114.1   28.5%    183    dev
+    moe_gemm_q                     87.9   22.0%     80    dev
+    embed_lookup_q                 66.9   16.7%      1   host
+    hc_read                        45.8   11.4%     81    dev
+    hc_write                       21.3    5.3%     80    dev
+    attn_paged                      9.2    2.3%     10    dev
+    gdn_chunk_scan                  7.9    2.0%     30    dev
+    kv_store_streamed               7.8    1.9%     11    dev
+    moe_gather                      4.1    1.0%     40    dev
+    gdn_conv_prep                   4.0    1.0%     30    dev
+    embed_lookup                    3.6    0.9%      2    dev
+    ngram_ids                       3.0    0.8%      1    dev
+    qsa_select                      2.8    0.7%     10    dev
+    ple_conv                        2.6    0.7%      1    dev
+
+**百分比是对的（第 3 列相对比例不变），但**绝对值**全错了（我报的是 399886 ms，真实是 400.1 ms）。**
+
+**所以「embed_lookup_q 占 16.7%」这个**比例**仍然成立，而「66.9 秒」这个**绝对时间**是错的 ——
+它是 66.9 **毫秒**。**
+
+### 五、这一节的教训
+
+**同一个错误（列错位）在这一百多轮里出现过一次（第 133 节的 `hc_read` 分析），而这一节又犯了。**
+**两次都是因为 profile 的列很多、而我没对着 header 逐个核。**
+
+**而它导致的后果是：我把 66.9 ms 说成 66.9 秒，把一个「冷读的一次性开销」说成「prefill 的 16.7%
+热点」。**
