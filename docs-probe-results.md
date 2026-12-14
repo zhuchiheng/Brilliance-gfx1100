@@ -5744,3 +5744,49 @@ depth。** 第一百二十一节已经证明它们来自 `draft-suffix` / `draft
 **所以 6 在两个方向上都更好，是一个真实的最优点，而不是随便选的值。**
 
 **这是本项目第二次测出一个常量的有效区间（第一次是第一百一十节的 `KV_HEAT_CAP`）。**
+## 一百二十六、400K + span2 的最后一搏：减 kv-resident 也不够，专家池已满（2026-12-14）
+
+第一百一十七节算出 400K + `max_tok 4096` 需要 arena 2.58 GiB 而只剩 1.35 GiB。这一节试了用
+`kv-resident` 换空间。
+
+### kv-resident 从 65536 减到 16384
+
+    65536 blocks x 22.34 KiB = 1.40 GiB
+    16384 blocks x 22.34 KiB = 0.35 GiB（释放 1.05 GiB）
+
+而实测：
+
+    activation arena: 2048 tokens use 1.31 GiB of 1.62 GiB
+    activation arena 1.80 GiB computed from the buffer plan
+
+**arena 上限从 1.31 GiB 升到 1.62 GiB（+0.31 GiB），仍远低于 4096 token 需要的 2.58 GiB。
+启动仍 OOM。而 `kv-resident` 再减到 8192 时上限还是 1.62 GiB —— 说明瓶颈不在 KV 常驻。**
+
+### 日志直接给出了瓶颈
+
+    W one --max-model-len sequence's cache (1.19 GiB) leaves the experts 15.30 GiB,
+      short of the 15.59 GiB the pinned host pool cannot hold
+    elastic  16.49 GiB   the experts keep what the host pool cannot hold; the cache takes the rest
+    vram_weights 19.39 GiB   static + experts
+
+**专家需要 15.59 GiB，而 400K 的序列缓存占掉 1.19 GiB 之后只剩 15.30 GiB —— 差 0.29 GiB，
+所以引擎用「elastic」让专家保留主机池装不下的部分。VRAM 已经被专家占满。**
+
+**所以 arena 扩不上去，不是 KV 常驻的问题，是专家池的问题。而专家已经不够（15.30 < 15.59）。**
+
+### 结论：400K + max_tok 4096 在这台机器上不可能
+
+**要 arena 的 2.58 GiB，需要从专家那里再拿 1.27 GiB。而专家已经在短缺状态 —— 拿走会让更多专家
+落到主机池，decode 速度下降。**
+
+**这是第一百一十七、一百一十九、一百二十六节三次尝试的同一个结论，而现在有了确切的账：**
+
+    claimable            20.74 GiB
+    vram_weights         19.39 GiB   (专家 15.59 需求 + 静态)
+    序列缓存              1.19 GiB
+    专家实际可用         15.30 GiB   (短缺 0.29)
+    arena 上限            1.62 GiB
+    arena 需要 (4096)     2.58 GiB   (差 0.96)
+
+**所以 `prefill-span: 2` 的收益严格属于 256K 及以下。400K 拿不到，而原因是 35B 模型的专家
+在 24 GiB VRAM 上本来就紧。**
