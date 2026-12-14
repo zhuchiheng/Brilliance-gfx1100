@@ -9108,3 +9108,66 @@ gather/scatter 只占 1.2%。**
 而实际有 21059 行改动。**
 
 **这是本项目第 8 次「结论下得太早」，而这次差一点漏掉一个真实的优化机会。**
+## 一百七十九、IQR-V1 table 是给草稿器用的，不是给主干的（2026-12-14）
+
+第一百七十八节发现了上游新增的 `kTable` + `sudot4` 路径，并判断它可能让 `moe_gemm_q`（23.4%）与
+`gemm_nt_q`（22.8%）变快。这一节读到了它的注释，那个判断是**错的**。
+
+### 一、注释原文
+
+`kernelcommon/rad_gpu_iqr.h` L164-168（上游 0.4.6）：
+
+    /* IQR-V1 scalar table forms (2..5 bits, bf16 scale per (row, 128)): used by DFlash2 drafters and
+     * small quantised linears alongside IQR-V4 trunks. */
+    #define RAD_GPU_IQR_V1_TABLE_FORMS(X)
+        X(kTable, 2, 0, 0, 0, kBf16) X(kTable, 3, 0, 0, 0, kBf16)
+        X(kTable, 4, 0, 0, 0, kBf16) X(kTable, 5, 0, 0, 0, kBf16)
+
+**所以 V1 table 是「**DFlash2 草稿器与小型量化线性层**」的格式，而主干仍是 IQR-V4（trellis）。**
+
+**而我的容器没有 DFlash2 草稿器（用 MTP），所以这条路径对我完全无用。**
+
+### 二、而 libquant 也不支持写出它
+
+    git grep 'v1_table|iqr_v1|V1_TABLE' upstream/main -- libquant/   => 无结果
+
+**所以上游只加了**读取**路径（kernel 侧），量化器还不能产出这种格式。它大概是给 DFlash2 的
+sidecar 包用的（而我没有那个包）。**
+
+### 三、所以第一百七十八节那个「46.2% 的 op 可能变快」的判断撤回
+
+**`moe_gemm_q` 与 `gemm_nt_q` 走的是 `RAD_GPU_IQR_V4_FORMS`（`kTrellisMad`），而不是 `kTable`。**
+
+**而 V4 forms 里有 `X(kTrellisMad, 4, 0, 16, 0, kBf16)` —— 那正是我的 MTP 层用的
+（`trellis:codes=u4[1x1],scale=f32[1x*],trellis.mad=u32{2x1}`）。**
+
+**所以上游那 +39 行改动里，对我的容器有效的部分只有 `static_assert` 放宽与 `kTable` 分支 ——
+而 `kTable` 分支走不到。**
+
+### 四、12 轮里唯一「看似机会」的项，确认是误判
+
+**第一百七十八节说「这是第一个真实的、未合入的优化机会」。而真相是：它是给草稿器的格式，
+对主干无影响。**
+
+**而这已经是本项目第 9 次「结论下得太早」：**
+
+    第 178 节: 看到 kTable + sudot4，判断可能加速主干 46.2% 的 op
+    第 179 节: 注释说明它是给 DFlash2 草稿器的，主干走 V4 trellis
+
+### 五、新目标 13 轮的最终结论
+
+    候选                                    判定
+    KV 预取（Strata 13159aa）               Radiance 已有更精细的
+    τ-自适应 block（hipfire）               Radiance 已有更完整的
+    QSA 预过滤（Strata d4d3a8b）            无此问题；QSA 占 4.07%
+    选择 reach（Strata 09f8e5d）            行数已解耦
+    chunk 8192（Strata）                    两个 VRAM 约束互斥
+    conf_threshold 0.1（hipfire）           语义不同，-0.6%
+    split-load 预取（Strata）               IQR 不兼容
+    persistent MoE kernel（Strata）         已融合；剩余 1.2%
+    --kv-grow / DFlash2+batch / kernarg     缺对应机制
+    上游 IQR-V1 table（0.4.6）              给草稿器，主干不走
+
+**13 项全部评估完毕，全部确认「本引擎已有、语义不同、或硬件受限」。**
+
+**而基线完好：8K 中位 433.19（5 次）、kbench 2116/2116+1 skip、哈希 E7E46DAD1DEA982B。**
