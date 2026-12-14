@@ -4084,3 +4084,45 @@ spechub 里 `mode` 的写入条件，那需要读插件代码（`spechub/` 下�
 
 **四十轮里所有关于双峰的猜测（suffix、adaptive、hybrid、miss、lawless 深度）现在都有了明确的
 归属：它们都不是开关，开关是「这一步的 mode」。** 而 mode 每步都可能变。
+## 八十八、mode 恒为 0，双峰不是 lawless：撤回第八十七节（2026-12-14）
+
+第八十七节说「同一 greedy 请求里 mode 会变」，据此推断双峰来自 mode。`MODE_TRACE` 打在
+`engine_draft.cpp` L829 之前，`top_k=1` + `temperature=0` 跑三次：
+
+    mode 分布: {0: 81}
+    n 分布: {1: 81}
+
+**81 条记录全是 `mode=0`，没有一条是 1。** 而 tok/s 仍是 232.48 / 114.22 / 221.95 —— **双峰还在。**
+
+**所以 mode 恒定、lawless 恒定、深度恒为 3，而双峰与它们无关。第八十七节那个「同一请求里 mode 会变」
+的推断撤回。**
+
+### 顺带发现一个真实的低效
+
+`plugin/spechub/spechub.hip` L440-447 是 greedy 路径：
+
+    if (d.mode != 1) {
+        /* A greedy request: dflash_select's walk stands, and each round records it (status 0). */
+        if (tid == 0)
+            for (int64_t l = 0; l < steps; ++l)
+                (void)rad_dflash_couple_step(sc, sid, (int)K, q_temp, d, false, (int)l + 1, vocab,
+                                             tok[l], ...);
+        return;
+    }
+
+**整个 block 只有 `tid == 0` 干活，其余线程空转；而 `steps` 个轮次是串行跑的。** 采样路径
+（L449 之后）用了 `kDfThreads` 个线程并行。
+
+**这是一个真实的低效，但它不解释双峰** —— `steps` 由 lawless 深度决定（3），恒定，所以这条路径
+的开销每步都一样。**而 81 步的 tok/s 却在 114 与 232 之间跳。**
+
+### 四十轮之后，双峰的候选全部排除了
+
+suffix、adaptive depth、hybrid、miss 数、lawless 深度、mode —— 六个候选，全部实测排除。
+**而它仍然存在。** 这说明它在更下面：host 侧的调度、GPU 的时钟状态、或者内存的某种抖动，
+而这三者都需要「每步的墙钟分解」才能分开 —— 引擎没有那个日志，加它要改调度循环。
+
+### 这一节没有改动
+
+`MODE_TRACE` 已回退。**没有优化，但撤回了一个错误结论，并记录了一个真实的（与双峰无关的）
+低效：greedy 路径单线程串行。**
