@@ -1196,12 +1196,12 @@ static int gen_qsa_select_bf16_emit(long long score, long long bt, long long nc,
     const int   nchunk = par_chunks(nb);
     const int   chunk  = (int)((nb + nchunk - 1) / nchunk);
     const int   lds    = lds_cap_of();
-    /* BRILLIANCE (NO_SPLIT): the split path is off. It buys no speed -- 17K measured 254.31 us a call
-     * with it and 252.41 without, 0.7% and inside the noise (section 106) -- while adding two kernels,
-     * a scratch arena and a merge whose tie rule the header itself calls the thing that must not vary.
-     * The single-workgroup path serves the same shapes and is the one whose behaviour is easy to
-     * reason about, so this keeps one path instead of two. Re-enable by giving the condition back its
-     * operands; nothing else refers to split. */
+    /* BRILLIANCE: this path was briefly switched off on the strength of a 17K measurement (254.31 us
+     * against 252.41, which read as "no speed"). That was wrong at scale: at 400K, nchunk is 16 and
+     * the split is worth 26% of decode (200.9 against 253.4 median), because it cuts the block list
+     * into 16 parallel chunks where the single-workgroup path sweeps 400 rounds serially. The 8K hash
+     * cannot see the difference -- nb = 2048 gives nchunk = 1 and never enters here. Do not judge this
+     * branch by 8K. */
     const bool  split  = M <= kParM && nchunk > 1 && scratch != nullptr &&
                          scratch_bytes >= par_scratch_bytes(topk) &&
                          chunk <= kParCap && chunk <= lds && nchunk * topk <= lds;

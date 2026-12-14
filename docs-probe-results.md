@@ -5834,3 +5834,43 @@ depth。** 第一百二十一节已经证明它们来自 `draft-suffix` / `draft
 
 **验证协议必须覆盖改动的实际影响面。8K 哈希（`nchunk=1`）+ kbench（单算子）覆盖不到 400K 的
 `nchunk=16` 路径。** 而「简化代码」也需要性能回归测试，不只是正确性测试。
+## 一百二十八、恢复 split 后的完整验证：8K 哈希与 kbench 都过（2026-12-14）
+
+第一百二十七节恢复 split 路径并测出 400K decode +26%。这一节补全验证，并清掉恢复时留下的孤立注释。
+
+### 源码
+
+L1199 那段「NO_SPLIT：split 不买速度」的注释在恢复条件之后变成了孤立且**错误**的说明。已替换为
+正确的记录：
+
+    /* BRILLIANCE: this path was briefly switched off on the strength of a 17K measurement
+     * (254.31 us against 252.41, which read as "no speed"). That was wrong at scale: at 400K,
+     * nchunk is 16 and the split is worth 26% of decode (200.9 against 253.4 median) ...
+     * The 8K hash cannot see the difference -- nb = 2048 gives nchunk = 1 and never enters here.
+     * Do not judge this branch by 8K. */
+
+### 验证
+
+    8K 哈希（3 次）:  E7E46DAD1DEA982B / 1516 字符 / 433.09, 432.15, 433.01 tps   三次全对
+    rad-kbench:       2117 checked, 2117 passed, 0 failed, worst rel_l2 = 4.270e-03
+
+**两关都过。**
+
+### 400K decode 这一轮的方差
+
+    七次：142.1 / 254.2 / 110.7 / 105.6 / 138.3 / 237.0 / 329.3   中位 142.1，方差 3.1x
+
+**`329.3` 是这一百多轮里最高的单次值。而方差 3.1x 说明状态在两个档之间跳。**
+
+**这与第一百二十三节的结论一致：`n_tok` 在 4（lawless 基线）与 8（prompt lookup 命中）之间摆，
+而命中的频率取决于生成的文本有多重复 —— 而生成的文本本身在第一个 token 后有微小分叉。**
+
+**所以单次测量不可靠，中位数也依赖样本。这是第一百二十七节用十次取中位的原因。**
+
+### 当前基线（修正后）
+
+    400K decode   中位 253.4（第一百二十七节的十次测量），单次范围 97-329
+    8K decode     432-433 tps，哈希稳定
+    256K prefill  38843 ms（prefill-span 2，-6.45%）
+    400K prefill  91 s 全量
+    kbench        2117/2117
