@@ -10738,3 +10738,193 @@ prefill 数字的地方，都能从启动日志里查到那次是冷还是暖。
     第 187 节: 误判「已饱和」（用错的放大系数）
     第 197 节: 修正为 24% HBM
     第 198 节: 定位到 w+mma 89.8%，读 311 GB/s、算 5.8%，两者有重叠，单点无效
+## 一百九十九、Strata-rdna3 的五条新情报逐条核实：一条适用但已做，一条源码不存在，三条不适用（2026-12-14）
+
+用户提供了从 Strata-rdna3 挖掘的五条情报。逐条核了源码，并按本机事实判定适用性。
+
+### 情报 1：`STRATA_QSA_QUAD`（四线一块打分核）—— **源码属实，但我们已做**
+
+**源码**（`src/kernels/cuda/qsa_select.cu:1195` `block_scores_rows_kernel`）：
+
+    // QSAROWS (docs/QSAROWS.md, STRATA_QSA_ROWS=1): block_scores_multi_kernel's work for NQ <= 4 queries
+    // with less issue pressure per (block, query). nsys of a 131k decode window: the multi kernel costs
+    // ~20 [shuffles] a call for every row of the window on both cards - per (block, query) it reads the
+    // four query slices from shared memory (4 x LDS.128) and reduces each head's lane products with its
+    // own five shuffles (20 a block and query), and those pipes bound it, not the key reads.
+    // Here (1) the lane's [slices] of the NQ queries (4 heads x 4 floats each) live in registers for the
+    // whole kernel, (2) the four heads' lane products are reduce-scattered with warp_sum's pairing
+    // (xor 16, 8, then 4, 2, 1: six shuffles for the four heads) ... Every sum adds the same two
+    // operands as block_scores_kernel's warp_sum at the same level (float add commutes), the dot
+    // expression is the same text in the same file ... the same score bits.
+
+**核心洞察：不是省键读（键本来就一次读给所有查询），而是省 **shuffle 与 LDS 压力** ——
+把「每块每查询 20 次 shuffle + 4 次 LDS.128」变成「六次 shuffle 覆盖四个头」。**
+
+**而我们的 `halo_qsa_score_bf16.hip` 已经做了同样的事**（L47-57）：
+
+    constexpr int kQT = 4;    // query rows a workgroup, and the grid's third axis
+    // A lane owns n / 32 consecutive dims of the query heads and the block key, so a head's dot is one
+    // wave reduction and each block key is read once for all heads and all kQT queries.
+
+**而 L180-208 的实现正是「四个头的点积先各算，然后一次 DPP 蝶形覆盖全部头」：**
+
+    float dv[HEADS];
+    for (int h = 0; h < HEADS; ++h) { float d = 0.0f; for (int j = 0; j < VPL; ++j) d = fmaf(qv[mi][h][j], kv[j], d); dv[h] = d; }
+    for (int h = 0; h < HEADS; ++h) dv[h] += swap16(dv[h]);
+    for (int h = 0; h < HEADS; ++h) dv[h] = halo_dpp_xor_add<0x168>(dv[h]);
+    ... 0x164, 0x162, 0x161 ...
+
+**注释还明写「Every head's dot first, then one butterfly over all of them: five dependent steps with HEADS
+independent shuffles each, instead of a HEADS * 5 chain. Same values in the same order, so bit-identical.」**
+
+**⇒ 情报 1 是**同一优化**，我们已在 2026-12-13 之前的某轮做了（那段注释就是为它写的）。**
+**⇒ 不适用（已做）。而它同时验证了我们的做法是对的：Strata 的 104→50 us 说明这类改动值 2 倍，
+而我们的 `qsa_score` 在 prefill 只占 3.05%（第 164 节）—— 说明我们那次改动已经吃到收益了。**
+
+### 情报 2：DPF（int8 精确预筛）—— **源码中不存在**
+
+**在 `qsa_select.cu` 里搜了 `DPF` / `dpf_` / `shadow_row` / `prescreen` / `box_bound` / `cauchy`，
+以及全仓 `STRATA_QSA_DPF` / `QSA_DPF` / `dpf_` —— 零命中。**
+
+**而 `__dp4a` 只在 `dflash2.cu` / `elementwise.cu` / `iq_kernels.cu` 里用（量化 kernel），
+`qsa_select.cu` 里没有。**
+
+**源码里确实存在的是 `STRATA_QSA_PREFILTER`（`qsa_select.cu:2763`），但它是
+**fp16 单次点积 + 严格误差界 E + 下界 L**（第 168 轮读过），不是 int8 影子行。**
+
+**⇒ 情报 2 描述的东西在 Strata-rdna3 的这份源码里**不存在**。可能是别的分支、未合入的 WIP、
+或与 `STRATA_QSA_PREFILTER` 记混了。**
+**⇒ 无法评估适用性（源码不存在）。**
+
+### 情报 3：按层预留槽位 —— **源码完全属实，但对我们不适用（我们的专家池没有 miss）**
+
+**源码**（`include/strata/core/expert_cache.hpp:167-186`）确实详细记着这个 bug：
+
+    /// R4.2g: GIVE EACH LAYER ITS OWN SLOTS. ROUND 328 MEASURED WHY THE GLOBAL FORM CANNOT WORK.
+    /// `admit`'s original policy hands out slots in ARRIVAL ORDER from one counter shared by every layer.
+    /// A position looks at 10 experts in each of 48 layers, so the first n_slots distinct (layer, expert)
+    /// pairs are about 26 layers of POSITION 0 - the cache fills entirely inside the first position it
+    /// ever sees and never changes again.
+    /// Measured, --expert-cache 256: 1781 of 60000 = 2.97%. Memory/cache_allocation.py scores the same
+    /// run's routing and says 8 slots per layer is worth 21.4% and 64 is worth 70.4%.
+    /// The cache was never short of capacity - it was handing all of it to two layers.
+
+**而我们的专家池根本没有这个问题 —— 因为**我们的专家全部常驻，一个都不换出**。**
+
+**实测 `/stats` 的 `experts` 段：**
+
+    n_layers       = 41
+    n_experts      = 256
+    n_units        = 10496   (= 41 x 256，一个不少)
+    bytes          = 15.51 GiB
+    movable        = 0        ← 没有可移动单元
+    heat           = False    ← 热替换引擎未启用
+    tiered         = False
+    promotions     = 0
+    demotions      = 0
+    routed         = 0
+    layer_resident = 256,256,256,... (41 个全是 256)
+    layer_missed   = 0,0,0,...      (41 个全是 0)
+
+**所以「400K 专家池满 + miss 率高」这个前提在本机**不成立**：
+15.51 GiB 装下全部 10496 个专家单元，**零 miss、零换出**。**
+
+**⇒ 情报 3 的 bug 我们不存在（因为我们有 heat 替换 + 全常驻），而它要修的那个场景（容量不足导致
+先到先得把缓存给前 26 层）在我们这里没有发生。**
+
+**而这也修正了 `docs-ideas-50.md` 里 I9（分级 LRU）与 I10（prefill 不驱逐热集）的前提：
+**我们的池没有替换，所以 LRU 策略与「prefill 冲掉 decode 热集」都无从谈起。**
+**两条都应关闭。** 而第 126 节说「专家池满」——那个观察需要重新核对（可能是 VRAM 预算满，
+而不是专家 miss）。
+
+### 情报 4：PLE 三条硬规矩 —— **源码属实，且我们可能踩了第三坑**
+
+**源码**（`include/strata/kernels/ngram.hpp:151-199`）：
+
+    /// NEVER KEEP THE SHARD MAPPED WHILE READING IT DIRECT: a live section on the same file serializes
+    /// the unbuffered reads (311 -> 1,575 us per token, bench/results/2026-09-23-p2-ssd-direct). Direct
+    /// mode drops its own mapping after the header parse; nothing else in the process may hold one.
+
+    /// `max_inflight = 256`  outstanding SSD reads (decode needs 16; a prompt chunk saturates the SSD)
+    /// `cache_rows = 1u<<20`  bounded row cache, in ROWS: 1,048,576 x 90 B ~ 95 MB
+    /// `io_thread = true`     reads submitted by a worker thread, not the caller
+
+    /// Non-blocking prefetch of 16 rows for one token into the reader's row cache while the GPU is busy.
+
+**三条硬规矩：**
+1. **Direct 读时不能同时持有该文件的映射**（311 → 1575 µs/token，5 倍劣化）
+2. **mmap 下 16 行分散读 = 16 次独立缺页**（2.10-2.61 ms/token），必须批量预取
+3. **Windows 没有等价的随机访问建议**，只得到默认顺序预读
+
+**而我们的配置是 `ngram-placement: disk=D:/software/models/qwen4-unc/ngram`，走的是
+`table_file_map` → 内存映射 + `avx_ngram.cpp` 的 `table_file` 直接读。**
+
+**⇒ 我们**正是「同时持有映射又直接读」**的形态（`table_file_map` 保留映射，`table_file` 再从文件读）。**
+**这可能是 F6 那个 326 µs 冷读的一部分原因。**
+
+#### 情报 4 的验证结果：三条硬规矩我们**全部已经处理**，而且源码里逐条记着
+
+**`libavx/avx_ngram.cpp:1325-1341` 的注释（Brilliance 自己加的）：**
+
+    Windows reads the table as memory: a row is a load through the container's mapping, and a cold row
+    a hard page fault, served one at a time on the gathering thread. So a call's rows are first handed
+    to PrefetchVirtualMemory together (brl_prefetch_ranges), which reads their pages in parallel and
+    returns once they are in memory.
+
+    A read-ahead thread does the same for the following chunks' ids in kPfPieceRows pieces, and then
+    reads one byte of each page, which maps it into the process for every thread.
+
+    Not used: unbuffered reads. While any view of a file is mapped Windows serialises them (wmmunn's
+    measurement, ~16k reads/s at any queue depth against 122-151k with no view), and the engine keeps
+    the container mapped. There is no row cache and no pinned copy: the file cache holds the table's
+    pages, and memory pressure can take them back.
+
+**逐条对照：**
+
+| Strata 的硬规矩 | 我们的状态 |
+|---|---|
+| ① Direct 读时不能持有映射（311→1575 µs/token） | **✅ 明确避开**：注释说「Not used: unbuffered reads」，因为「a live view serialises them: ~16k reads/s against 122-151k with no view」 |
+| ② mmap 下 16 行分散读 = 16 次缺页，必须批量预取 | **✅ 已做**：`PrefetchVirtualMemory` 批量预取 + `brl_prefetch_ranges` + 预读线程 |
+| ③ Windows 没有等价的随机访问建议 | **✅ 已绕过**：用 `PrefetchVirtualMemory` 批量预取，再「读一字节把页映射进进程」 |
+
+**关键：我们和 Strata 走的是**两条互斥的路**，各自都对：**
+
+    Strata:  Direct 无缓冲读  =>  必须避免同时持有映射（否则序列化）
+    Radiance: 映射 + 显式预取 =>  必须避免无缓冲读（否则序列化）
+
+**而我们源码里那句「~16k reads/s at any queue depth against 122-151k with no view」正是对
+Strata 那条 311→1575 µs 的**独立复现**（比例 5 倍对 7.6 倍，同量级）。**
+
+**⇒ 情报 4 关闭：三条硬规矩我们都已经处理，而且处理方式与 Strata 不同但等价。**
+看它是否在 Direct 路径上仍持有映射。**
+
+### 情报 5：kacq 血统取自 Radiance —— **属实，但对我们无行动价值**
+
+**源码**（`include/strata/kernels/kacq.cuh:13-14`）：
+
+    // The scalar-cache / GL1 handling follows Radiance core/device/chain_kernel.h (Copyright 2026
+    // Deadcode and the rad contributors, Apache-2.0), via results/qwen4-20261206/aqlreal/aqlr_pro_acq.h;
+    // modified: a launch-path test on our ...
+
+**⇒ 属实。这条的含义是「Strata 的 own-packet 派发是从我们这里学的，所以在我们的引擎上语义风险最低」。**
+
+**但我们的 AQL 链式派发已经在用（`RADIANCE_AQL_CHAIN_FENCE` 是本地开关），而且第 167 节已确认
+上游 own-dispatch 的 kernarg 读法对我们没有对应机制。**
+**⇒ 情报 5 是**知识性**的，不带来行动。**
+
+### 总结：五条的判定
+
+| # | 情报 | 源码 | 对本机 |
+|---|---|---|---|
+| 1 | `STRATA_QSA_QUAD` 四线一块 | ✅ 存在 | **已做**（`kQT=4` + 一次 DPP 蝶形，注释明写「bit-identical」） |
+| 2 | DPF int8 预筛 | **❌ 不存在** | 无法评估 |
+| 3 | 按层槽位 | ✅ 完全属实 | **不适用**（我们 10496 单元全常驻，零 miss、零换出） |
+| 4 | PLE 三条硬规矩 | ✅ 属实 | **可能踩坑**（我们同时持有映射 + 直接读）→ 待验证 |
+| 5 | kacq 血统 | ✅ 属实 | 知识性，无行动 |
+
+**而情报 3 顺带推翻了两条旧前提：**
+- **`docs-ideas-50.md` 的 I9（分级 LRU）与 I10（prefill 不驱逐热集）都应关闭** ——
+  我们的池没有替换，LRU 与「冲掉热集」都无从谈起
+- **第 126 节「专家池满」需要重新核对** —— 可能是 VRAM 预算满，而不是专家 miss
+
+**唯一值得继续的是情报 4（PLE 的映射 + 直接读冲突）。**
