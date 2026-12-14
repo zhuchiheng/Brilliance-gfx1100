@@ -4598,3 +4598,47 @@ topk 选择、KV 的物理布局、attention 的 tiles 数。**而这三个都�
 **分界线是 `nchunk > 1`，即 `ctx > 16384`。这与 `split` 的启用条件一致，而且注释明确说过这条
 路径不改变结果。** 所以 400K 的非确定性是一个**实现与契约不符**的缺陷，不是设计取舍 —— 这一点
 现在有代码位置和实测分界线的双重证据。
+## 九十九、把 qsa_select 的 merge 读完了：逻辑上它应该是确定的（2026-12-14）
+
+第九十八节把缺陷锁在 split 路径。这一节把 local 与 merge 两个 kernel 的判选逻辑读完。
+
+### 作者对确定性的处理是认真的
+
+`gen_qsa_select_bf16.hip` L882-892：
+
+    /* The merge must reproduce the single-workgroup kernel's table exactly (entries above the
+     * threshold first, ties last): the attention sums pages in table order and float addition is not
+     * associative. The local pass instead writes in block order, since the merge's tie rule reads it
+     * that way. Slots come from workgroup prefix counts, never from scheduling. */
+
+**三句话分别对应三件事：** 表顺序影响 attention 的浮点累加（所以必须精确复现）、local 按 block
+顺序写（所以 tie 规则能读到 block index）、slot 来自 workgroup 前缀而非调度（所以与 warp 完成
+顺序无关）。
+
+### 逐个环节查过，都是确定的
+
+- **L996 `keyof<Signed>(sv[u], pv[u])`** —— key 只由 score 决定，相同 score 的 key 相同。
+- **L1010-1017** —— 候选按 `i = t * run + j` 的线性序写入 `dk[slot]`，`slot` 由压缩前缀和算出，
+  所以输出是 block 顺序。
+- **L857 `atomicAdd(&hist[...])`** —— 直方图计数，与原子顺序无关。
+- **L863-869** —— `suf[t] >= want && after < want` 的 bin 判定，多个同时满足时后写覆盖先写，而
+  `t` 顺序固定。
+- **L903-914 `run_prefix`** —— `gen_wave_prefix_u32` + `counts_before`，两次 `__syncthreads()`，
+  结果与 warp 完成顺序无关。
+- **L930-937** —— `rank_eq` / `slot_hi` / `slot_take` 都由 `run_prefix` 得出，确定。
+
+**所以按代码逻辑，这条路径应该是确定的。而实测它不确定。**
+
+### 这一节的价值与边界
+
+**它把「缺陷在哪」收窄到了「代码逻辑看起来对，但实测不对」** —— 这比「不知道在哪」进一步，也说明
+再靠读代码找不到它了。
+
+**剩下两条路：**
+
+1. **在 `qsa_select` 的输出上做 A/B**：把 `sel` 表（512 个 page id）导出来，两次运行逐项对比。
+   **如果表不同，缺陷在这两个 kernel 里；如果表相同而输出不同，缺陷在下游（attention 或 KV）。**
+2. **强制走单块路径**（`nchunk=1`）看 400K 是否变确定 —— 但那需要改 `par_chunks`，而它同时影响
+   内存与性能。
+
+**第 1 条是干净的二分，而它需要一次 `sel` 表的导出。** 那是下一轮该做的。
