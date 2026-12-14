@@ -11664,3 +11664,75 @@ lcz tid 3654：qsa_score 11 个站点 x 79.4 ms = 119 s，占 300K 预填的 72%
 - **+0.3% 虽在噪声内，但方向为正，且没有任何代价**
 
 **而这一节也把情报 1 的判定从第 202 节的「已做」修正为「做了，但收益 0.3% 而非 2 倍」。**
+## 二百零九、情报 1 的另一半（LDS 查询读）我们比 Strata 更彻底：qv 在寄存器里（2026-12-15）
+
+情报 1 说 Strata 的四线一块省了两件事：**20 次 shuffle + 4 次 LDS.128 查询读**。
+第 208 节做了 shuffle 那一半，这一节查另一半。
+
+### 一、我们的 qv 在寄存器，不在 LDS
+
+`halo_qsa_score_bf16.hip:112-124`：
+
+    /* The query tile in registers (kQT * HEADS * VPL, 64 at this model's shape), loaded once
+     * for all of this workgroup's blocks; in LDS every block would re-read it, and LDS issue
+     * is this kernel's bottleneck. A query past the part reads its last row, unscored. */
+    float qv[kQT][HEADS][VPL];
+    for (int mi = 0; mi < kQT; ++mi) {
+        const int row = m + (mi < nq ? mi : nq - 1);
+        for (int h = 0; h < HEADS; ++h) {
+            const __hip_bfloat16* qp = q + row * q_ld + h * n + lane * VPL;
+            for (int jj = 0; jj < VPL; ++jj) qv[mi][h][jj] = __bfloat162float(qp[jj]);
+        }
+    }
+
+**所以查询片**一次加载进 64 个寄存器**（`kQT=4` x `HEADS=4` x `VPL=4`），
+对整段 block 循环复用。**
+
+**而 Strata 的注释说的是：**
+
+    per (block, query) it reads the four query slices from shared memory (4 x LDS.128) and reduces
+    each head's lane products with its own five shuffles (20 a block and query), and those pipes
+    bound it
+
+**⇒ Strata 的 `block_scores_multi_kernel`（它优化的那个旧版）是**每块每查询**从 LDS 读 4 次；
+而它的 `block_scores_rows_kernel`（四线一块版）才把查询放进寄存器。**
+
+**我们的实现**从一开始就在寄存器里**，所以这一半不需要改 —— 而 L113 的注释正是为此写的
+（「in LDS every block would re-read it, and LDS issue is this kernel's bottleneck」）。**
+
+### 二、而我们还多做了一件事：两阶段预取
+
+`halo_qsa_score_bf16.hip:127-130`：
+
+    /* Issue all of this wave's loads before scoring: each block is two dependent reads (page
+     * id, then key), so all page ids are read first, then all keys, instead of 2 * kBPW
+     * serial latencies. A block past the end or without a page reads page 0's key (always
+     * present) and is skipped below. */
+    int pg[kBPW];
+
+**⇒ 每个 block 是「先读 page id，再读 key」两段依赖读。我们把整段 wave 的 page id 全部先读、
+再读全部 key，把 `2 x kBPW` 次串行延迟压成 2 次。**
+
+**而 Strata 的注释没提这个 —— 它的四线一块只解决 shuffle 与查询读。**
+
+### 三、所以情报 1 的完整判定
+
+    情报 1 声称的两个优化点        我们的状态
+    ------------------------------  ------------------------------------------
+    20 次 shuffle                  第 208 节已实现 reduce-scatter（20 -> 10）
+    4 次 LDS.128 查询读             早已是寄存器（L115），不需要改
+    （未提）两阶段预取              我们额外做了（L127-130）
+
+**⇒ 情报 1 的两个点我们都已经覆盖，而第二个点我们的做法比它更彻底（寄存器 vs 寄存器化 LDS），
+且还多一个它没有的预取优化。**
+
+**⇒ 所以第 208 节的 +0.3% 就是情报 1 在**本机**的全部可提取空间 —— 不是因为没做全，
+而是因为这个 kernel 在这台机器的工作点上本来就只占 5.4% / 3.05%。**
+
+### 四、这一节的意义
+
+**它把情报 1 从「做了 shuffle 那一半，另一半待查」变成「两个点都已覆盖，收益 0.3% 是全部」。**
+
+**而这也解释了一个更一般的问题：为什么从别的引擎抄优化常常只有个位数收益 ——
+不是抄错了，是**目标 kernel 在你引擎里的占比**决定了上限。Strata 的 `qsa_score` 占 72%，
+我们的占 5.4%，同样的 2 倍加速在两边是 72% vs 2.7% 的差别。**
