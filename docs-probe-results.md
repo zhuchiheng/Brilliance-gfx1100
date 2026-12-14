@@ -6680,3 +6680,84 @@ MoE 层」—— 那是 41 倍的参数增长（127 MB -> 5.2 GB）。**
 
 **所以「换新 MTP 头」不只是一次权重替换，而是一次架构升级 —— 需要 Radiance 支持新的 MTP 块
 结构。而上游 0.4.6 有没有这个支持，是下一步要查的。**
+## 一百四十五、新 MTP-HC 头我的容器已经带着，而词表裁剪有现成参考实现（2026-12-14）
+
+第一百四十四节拿到了新 MTP 头的清单。这一节查它是否已在本地实现、以及词表裁剪有没有可用的表。
+
+### 一、我的架构已经实现了新 MTP 头，而且正在用
+
+    arch/qwen4exp_fp8/rad_block_mtp_hc.h     ← MtpHcBlock
+    arch/qwen4exp_fp8/qwen4exp_fp8.cpp L122: #include "rad_block_mtp_hc.h"
+    qwen4exp_fp8.cpp L284: MtpHcBlock mtp{}
+
+而 `rad_block_mtp_hc.h` 的头注释正好对应那 31 个张量：
+
+    L13: two fc matrices  `mtp.fc_hidden` and `mtp.fc_embedding`, both [n_embd, n_embd]
+    L17: gated residuals  `mtp.layers.0.attn_hyper_connection` and `.mlp_hyper_connection`
+    L20: its own mixer    `mtp.hyper_connection_mixer`, a connection with no write half
+    L118: QsaIndexer::Wire   qsa{}
+    L130: QsaIndexer::Config qsa
+
+**而 profile 证明它在跑：**
+
+    mtp_enter  n=2048 hc=4 eps=1e-06 dtype=bf16 wadd=1 ngroup=4 fc=e4m3  #1373   122.32 us
+
+**`mtp_enter` 就是 `qwen4exp_fp8.cpp` L294 的 `HcEnter enter;` —— `MtpHcBlock` 的入口。**
+
+**所以「我的容器是旧 MTP 头」这个判断是错的（第一百四十二节）：它**已经是新头**，带 HC、QSA
+indexer 与专家。**
+
+### 二、那么「接受率断崖」的原因不是头太简单
+
+**第一百四十二节推测「新头 41 倍参数带来接受率提升」，而实测我的容器已经是新头结构。**
+**所以接受率低的真正原因是别的 —— 最可能是**权重版本**（用户说 Qwen 官方更新过权重），而不是
+架构。**
+
+**而这一节能确认的是：架构已就位，所以换权重是**可能的**，不需要改代码。**
+
+### 三、词表裁剪有现成的表与参考实现
+
+`hipfire`（另一个本地引擎）有一份完整的 draft_vocab 实现：
+
+    crates/hipfire-arch-qwen35/src/draft_vocab.rs                        18.4 KB
+    crates/hipfire-arch-qwen35/data/qwen35-draft-vocab-65536.bin         30.4 KB
+
+头注释：
+
+    //! Compressed MTP draft vocabulary sliced from the trunk lm_head (exact gfx1100).
+    //! A Qwen3.5/3.6/3.8 MTP head without a compressed sidecar drafts through the trunk's full
+    //! [248320, n_embd] lm_head: ~675 MB of weights per draft step plus a single-workgroup argmax
+    //! over 248K logits. attach_trunk_draft_vocab gives such a head a FastMTP-style lm_head_draft
+    //! at load instead: the rows of a fixed token subset (65,536 ids) copied device-to-device out
+    //! of the trunk lm_head, in ascending id order, plus the draft->full vocab_map.
+
+**而那份表的格式已经读出来了：**
+
+    大小 31088 字节
+    magic "HFDV"  version 1
+    ids 数 = 248320      ← 与我的词表完全相同
+    rows  = 65536
+    载荷 = [248320] u32 映射（-1 表示不在子集）
+
+**关键：`248320` 与我的模型一致（引擎日志：`sampler: 248320-token vocabulary`）。**
+
+**而它的构建方法也写明了：**
+
+    token frequencies over benchmarks/calib/bartowski_v5.txt (the public bartowski imatrix
+    calibration text), the wikitext-2 eval slice, and the HF reference ids of rendered chat
+    requests, with the special tokens and the 256 byte tokens forced in and a BPE merge-rank
+    prior for the tail. It is keyed to a tokenizer by a SHA-256 of the vocabulary strings.
+
+### 四、所以这一节的实际结论
+
+**两件事都变了：**
+
+1. **架构已就位**（`MtpHcBlock` 在跑），所以「换新 MTP 权重」是纯权重替换，**不需要改代码**；
+2. **词表裁剪有现成参考**（hipfire 的 `draft_vocab.rs` + 30 KB 的表），但 Radiance 的
+   `MtpHcBlock` 用的是 `g.n_vocab` 全词表，**移植需要改 `DraftHeadQ2` 的投影与 argmax 宽度**。
+
+**而用户情报里那句「裁成 32,768 高频词表头（仅 52.5 MiB）」比 hipfire 的 65,536 更激进。两者
+思路相同、粒度不同。**
+
+**这一节的边界：它把「换新 MTP」从「需要架构升级」修正为「只需换权重」，而那是用户能提供的
+东西（权重文件），不是我能自己造的。**
