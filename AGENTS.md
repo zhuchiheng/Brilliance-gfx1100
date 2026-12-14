@@ -11,9 +11,21 @@ Radiance 2.8.0（Brilliance gfx1100 fork）+ Qwen4-35B-A3B，单卡 RX 7900 XTX 
 
 **这是第一个要检查的东西，比任何 kernel 优化都重要。**
 
+**启动/停止脚本现在自己管这件事**（2026-12-14 起）：`start-radiance-qwen4.bat` 检测到接电就把
+处理器**上下限都钉到 100%** 并切到「高性能」，任何退出路径把下限放回 5%；`stop-radiance-qwen4.bat`
+同样在退出时把下限放回 5%。所以走脚本启动不需要手动改计划。
+
+**直接跑 `radiance.exe`（探针、基准、调试）时仍要手动确认**，脚本管不到：
+
 ```powershell
 powercfg /getactivescheme          # 必须是「高性能」
 powercfg /setactive SCHEME_MIN
+powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMIN 100
+powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX 100
+powercfg /setactive SCHEME_CURRENT
+# 测完放回下限，别让机器空转在 100%
+powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMIN 5
+powercfg /setactive SCHEME_CURRENT
 ```
 
 **400K chat decode 实测：平衡 100.82 中位（方差 1.7x）→ 高性能 260.68 中位（方差 1.05x）。**

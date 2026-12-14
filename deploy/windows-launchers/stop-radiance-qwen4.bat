@@ -39,6 +39,7 @@ if not defined PID (
 
 if not defined PID (
   echo [note] radiance.exe is not running.
+  call :restore_power
   del "%PIDFILE%" 2>nul
   exit /b 0
 )
@@ -76,6 +77,7 @@ if not errorlevel 1 (
 :stopped
 del "%PIDFILE%" 2>nul
 echo [ok] stopped.
+call :restore_power
 
 rem ---------------------------------------------------------------------------
 rem  Report what the card holds now, so a stale allocation is obvious.
@@ -88,4 +90,16 @@ echo.
 echo Restart with: start-radiance-qwen4.bat
 echo.
 endlocal
+exit /b 0
+rem ---------------------------------------------------------------------------
+rem  Release the CPU floor start-radiance-qwen4.bat pinned while the server ran:
+rem  back to 5%, so an idle machine clocks down again. A detached start returns
+rem  while the engine keeps running, so this file is the only place that sees its
+rem  end. Harmless when the start script found itself on battery and pinned
+rem  nothing -- it writes the same value the scheme already carries.
+rem ---------------------------------------------------------------------------
+:restore_power
+powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMIN 5 >nul 2>&1
+powercfg /setactive SCHEME_CURRENT >nul 2>&1
+echo [power] CPU minimum restored to 5%%
 exit /b 0

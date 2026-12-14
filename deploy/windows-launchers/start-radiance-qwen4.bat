@@ -262,6 +262,33 @@ rem depth-2 stage stripes: i8 250K 67.0->61.8s (+7.3%), 370K 125.3->117.8s (+6.0
 rem (half-size stage) pays ~half that VRAM and should gain more -- enable after the i4r fix.
 set "BRILLIANCE_KVDEPTH=4"
 
+rem ---------------------------------------------------------------------------
+rem  CPU power envelope. On AC this pins the processor's MINIMUM and MAXIMUM to
+rem  100% for as long as the server runs; every exit path puts the minimum back to
+rem  5% so an idle machine clocks down again. stop-radiance-qwen4.bat does the
+rem  same, because a detached start leaves the engine running after this file
+rem  returns. On battery nothing is touched: 100% drains the pack, and the engine
+rem  is not usable at that clock anyway.
+rem
+rem  Why it matters (README-gfx1100.md, "check the power plan first"): 2129 ops of
+rem  a 400K decode run on libavx -- the CPU -- and kv_resolve alone is 16.6% of it,
+rem  one thread that follows the core clock. Measured here, 400K chat decode:
+rem  balanced 100.82 tok/s median against high performance 260.68, 2.47x, a margin
+rem  no kernel change in this repository has matched. The scheme itself is switched
+rem  too, since its PCIe and disk power settings matter beside the CPU floor.
+rem ---------------------------------------------------------------------------
+set "AC=0"
+set "PWRMSG=battery, CPU throttle untouched"
+for /f "usebackq delims=" %%a in (`powershell -NoProfile -Command "$b=Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue; if ($b -and ($b.BatteryStatus -eq 1 -or $b.BatteryStatus -eq 4 -or $b.BatteryStatus -eq 5)) { 'dc' } else { 'ac' }"`) do set "ACSTATE=%%a"
+if /i "!ACSTATE!"=="ac" (
+  set "AC=1"
+  powercfg /setactive SCHEME_MIN >nul 2>&1
+  powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMIN 100 >nul 2>&1
+  powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX 100 >nul 2>&1
+  powercfg /setactive SCHEME_CURRENT >nul 2>&1
+  set "PWRMSG=AC, CPU pinned to 100%%-100%%, high performance"
+)
+
 echo ============================================================================
 echo  Radiance + Qwen4-35B-A3B Uncensored IQ4R-V4
 echo ============================================================================
@@ -269,6 +296,7 @@ echo   engine   : %ENGINE%
 echo   config   : %CFG%
 echo   port     : %PORT%
 echo   iGPU     : hidden ^(HIP_VISIBLE_DEVICES=0^)
+echo   power    : !PWRMSG!
 echo   log      : %LOG%
 echo ============================================================================
 echo.
@@ -342,6 +370,7 @@ if defined FG (
   set "RC=!ERRORLEVEL!"
   echo.
   echo [fg] the engine exited with code !RC!.
+  call :restore_power
   del "%PIDFILE%" 2>nul
   rem Keep a double-clicked window open so the message above can be read.
   echo.
@@ -355,6 +384,7 @@ for /f "usebackq delims=" %%p in (`powershell -NoProfile -Command ^
 
 if not defined NEWPID (
   echo [error] could not start the engine.
+  call :restore_power
   exit /b 1
 )
 > "%PIDFILE%" echo %NEWPID%
@@ -379,6 +409,7 @@ if errorlevel 1 (
   echo         foreground to see why:
   echo           set HIP_VISIBLE_DEVICES=0
   echo           "%ENGINE%" --config "%CFG%"
+  call :restore_power
   del "%PIDFILE%" 2>nul
   exit /b 1
 )
@@ -393,6 +424,7 @@ if %WAITED% GEQ 180 (
   echo         Or reproduce it in the foreground:
   echo           set HIP_VISIBLE_DEVICES=0
   echo           "%ENGINE%" --config "%CFG%"
+  call :restore_power
   exit /b 1
 )
 goto waitapi
@@ -417,4 +449,18 @@ endlocal
 rem No pause here: only the detached path reaches this point, and it is the one
 rem scripts use -- a keypress prompt would hang them. The foreground branch
 rem above keeps its own window open.
+exit /b 0
+rem ---------------------------------------------------------------------------
+rem  Put the processor's minimum back to 5% so an idle machine clocks down. The
+rem  maximum stays at 100%: that is what the high-performance scheme carries
+rem  anyway, and only the floor was pinned for the server's sake. Called from
+rem  every exit path, and mirrored in stop-radiance-qwen4.bat for the detached
+rem  start, where this file returns while the engine keeps running.
+rem ---------------------------------------------------------------------------
+:restore_power
+if "!AC!"=="1" (
+  powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMIN 5 >nul 2>&1
+  powercfg /setactive SCHEME_CURRENT >nul 2>&1
+  echo [power] CPU minimum restored to 5%%
+)
 exit /b 0
