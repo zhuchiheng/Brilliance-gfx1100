@@ -7155,3 +7155,83 @@ device-to-device 从 trunk lm_head 抽行，topk 之后经 map 转回。**
 **这一节的成果：拿到了正确的 1.717 GB 权重、31 个张量、并且把「装进去」拆成了三个可执行的步骤。
 而试装已经通过了 config 与 hc/linear/experts 的全部 declare 检查，只剩「专家必须是量化格式」这一条
 （`layer 40 keeps 256 experts plain bf16`）。**
+## 一百五十一、名字映射与专家拆槽成功（540 个张量），但装容器需要 113.7 GB checkpoint（2026-12-14）
+
+第一百五十节把「装新头」拆成三步。这一节完成了前两步，第三步卡在磁盘。
+
+### 一、形状逐项对应（全部吻合）
+
+    新头 mtp.layers.0.*                    容器 blk.40.*              形状
+    self_attn.q_proj      8192x2048   ->   attn_qg        8192x2048    ✓
+    self_attn.k_proj       512x2048   ->   attn_k          512x2048    ✓
+    self_attn.v_proj       512x2048   ->   attn_v          512x2048    ✓
+    self_attn.o_proj      2048x4096   ->   attn_output    2048x4096    ✓
+    self_attn.q_norm             256   ->   attn_q_norm         256    ✓
+    self_attn.k_norm             256   ->   attn_k_norm         256    ✓
+    indexer.index_qk_proj  640x2048   ->   qsa_qk          640x2048    ✓
+    indexer.q_layernorm          128   ->   qsa_q_norm          128    ✓
+    indexer.k_layernorm          128   ->   qsa_k_norm          128    ✓
+    mlp.gate.weight        256x2048   ->   ffn_gate_inp    256x2048    ✓
+    mlp.shared_expert.down_proj 2048x512 -> ffn_down_shexp 2048x512    ✓
+    mlp.shared_expert_gate.weight 1x2048 -> ffn_gate_shexp   1x2048    ✓
+    mlp.shared_expert.{gate,up}_proj 各 512x2048 -> ffn_gate_up_shexp 1024x2048（融合）
+    experts.gate_up_proj [256,1024,2048] -> ffn_gate_up_exps.{i}  1024x2048  ✓
+    experts.down_proj    [256,2048,512]  -> ffn_down_exps.{i}     2048x512   ✓
+
+**除了 shared_expert 的 gate/up 要拼成 1024x2048（gate 在前），其余都是 1:1。**
+
+### 二、映射脚本产出 540 个张量
+
+    28 个非专家张量（改名 + shared_expert 融合）
+    256 x 2 个专家（从融合张量拆槽）
+    = 540 个，1717.3 MB，写入 mtp-mapped.safetensors
+
+**而 `ffn_gate_up_shexp` 的融合验证过：`(1024, 2048)`，与容器一致。**
+
+### 三、装容器卡在 checkpoint 的完整性
+
+    rad-convert mtp-mapped.safetensors --arch qwen4exp --config cfg --recipe base.recipe \
+        --reuse <容器> --in-place --replace 'blk.40.*' --replace 'mtp.*' --plan-only
+
+报错：
+
+    E 'token_embd.weight' is declared over 'token_embd.weight': it needs checkpoint tensor
+      'model.language_model.embed_tokens.weight'
+    E 'blk.0.attn_hc_norm.weight' ... it needs checkpoint tensor
+      'model.language_model.layers.0.linear...'
+    ...（每个张量一条）
+
+**所以 `--in-place` 会重新声明整个模型，而声明需要 checkpoint 里**每个**张量的名字与形状 ——
+即使它最终会从 `--reuse` 容器拷贝。**
+
+**而 `--defer` 不能绕过这一点：我试了 `--defer '*'`（把 MTP 也推迟了）与逐个 `--defer 'blk.0.*'`，
+两次都是同一批错误。说明 defer 发生在声明之后。**
+
+### 四、磁盘装不下
+
+    Qwen/Qwen4-35B-A3B 完整 checkpoint: 113.7 GB（33 shard）
+    D 盘剩余: 77.9 GiB
+
+**所以这条路在本机走不通 —— 除非能只提供「header 不含数据」的 checkpoint。**
+
+### 五、剩下的可能
+
+**`rad-convert` 的输入支持 `an index.json`，而 `--skeleton` 的说明写着「the checkpoint's tensor
+data are never read」。所以理论上可以用一个「只有 safetensors header、数据为空洞」的 checkpoint
+来做声明，而真正的数据从我的 540 张量 safetensors 来。**
+
+**但那需要：**
+1. 下载 33 个 shard 的 header（每个几 MB，不是 113.7 GB）；
+2. 造 33 个「只有 header、数据是稀疏空洞」的 safetensors；
+3. 把 MTP 张量的真实数据塞进 shard 31/32/33。
+
+**这是可行的（safetensors 的 data_offsets 是绝对的，文件可以是稀疏的）。但它是这一百多轮里最复杂的
+一个操作，而收益是「新 MTP 头的接受率」。**
+
+### 六、这一节的交付
+
+    D:\software\mtp-qwen4\mtp-mapped.safetensors   1637.8 MB, 540 张量，名字与形状全部对齐
+    D:\software\mtp-qwen4\base.recipe              26 行，容器原本的量化规则
+    D:\software\mtp-qwen4\cfg\config.json          官方 config，declare 已通过 hc/linear/experts 检查
+
+**而「把它装进容器」需要一个 113.7 GB 的 checkpoint，或一个 header-only 的等价物。**
