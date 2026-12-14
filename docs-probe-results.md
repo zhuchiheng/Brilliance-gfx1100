@@ -10928,3 +10928,81 @@ Strata 那条 311→1575 µs 的**独立复现**（比例 5 倍对 7.6 倍，同
 - **第 126 节「专家池满」需要重新核对** —— 可能是 VRAM 预算满，而不是专家 miss
 
 **唯一值得继续的是情报 4（PLE 的映射 + 直接读冲突）。**
+## 二百、澄清「专家池满」与「零 miss」不矛盾：一个说 VRAM 空间，一个说命中率（2026-12-14）
+
+第 199 节看到 `movable=0` / `layer_missed` 全零，与第 126 节「专家池已满」看起来冲突。
+这一节把两个数字对齐了 —— **它们都对，指的是不同东西。**
+
+### 一、第 126 节说的是什么
+
+第 126 节的原文（L5767-5775）：
+
+    W one --max-model-len sequence's cache (1.19 GiB) leaves the experts 15.30 GiB,
+      short of the 15.59 GiB the pinned host pool cannot hold
+    elastic  16.49 GiB   the experts keep what the host pool cannot hold; the cache takes the rest
+    vram_weights 19.39 GiB   static + experts
+
+    专家需要 15.59 GiB，而 400K 的序列缓存占掉 1.19 GiB 之后只剩 15.30 GiB —— 差 0.29 GiB
+    所以引擎用「elastic」让专家保留主机池装不下的部分。VRAM 已经被专家占满。
+
+**所以「满」指的是 **VRAM 的预算分配**：专家要 15.59 GiB，而序列缓存占了 1.19 之后只剩 15.30，
+差 0.29 GiB —— 那部分走 elastic（部分留在主机池）。**
+
+### 二、而第 199 节看到的是什么
+
+    /stats.experts:
+      bytes          = 15.51 GiB
+      movable        = 0            ← 没有可移动单元
+      heat           = False        ← 热替换引擎未启用
+      promotions     = 0
+      demotions      = 0
+      layer_resident = 256 x 41     ← 每层 256 个专家，一个不少
+      layer_missed   = 0 x 41       ← 每层零 miss
+
+    启动日志:
+      elastic        = 16.88 GiB   the experts keep what the host pool cannot hold; the cache takes the rest
+      mover: 0 slab slots (0 shadow, ...), 0 pinned pool slots, 19.39 GiB static
+
+**所以「零 miss」指的是 **运行时命中率**：41 层 x 256 专家 = 10496 个单元全部驻留（`layer_resident`
+每层都是 256），没有一个被换出过（`movable=0`、`promotions=0`、`demotions=0`）。**
+
+### 三、两者如何共存
+
+**`elastic 16.88 GiB` 这个机制**就是把「VRAM 装不下的部分」也留在可用状态**：
+
+    the experts keep what the host pool cannot hold; the cache takes the rest
+
+**所以：**
+
+    VRAM 空间:  紧张（专家占 19.39 GiB 里的绝大部分，序列缓存只能拿 1.19，arena 被压到 1.31）
+    命中率:     100%（因为 elastic 让所有专家都可达，不需要换入换出）
+
+**⇒ 第 126 节的「满」是**空间**的满，第 199 节的「零 miss」是**命中率**的满。两者不矛盾。**
+
+### 四、这修正了什么，保留了什么
+
+**修正：**
+
+    I9（分级 LRU 替代 CLOCK）      → 关闭：没有替换，LRU 无从谈起
+    I10（prefill 不驱逐 decode 热集）→ 关闭：没有驱逐，热集不会被冲掉
+    docs-ideas-50.md 的 A7b 前提「专家池满 + 有草稿器」→ 「专家池满」改成「VRAM 空间满」
+
+**保留：**
+
+    第 126 节的结论「arena 扩不上去是专家池的问题」→ **仍然成立**
+      （VRAM 空间被专家占了，不是 KV 常驻的问题）
+    第 117 节的「max_tok 4096 需要 arena 2.58 GiB 而只有 1.31」→ **仍然成立**
+
+**⇒ 而这意味着：想扩 arena，只能从专家的 19.39 GiB 里拿 —— 而那会让部分专家落到主机池，
+可能引入 miss。这是第 117-126 节已经算过的取舍，结论不变。**
+
+### 五、而这一节的实际价值
+
+**它把一个看似矛盾的数据对齐了，避免了一个错误的推论：**
+
+    ❌ 错误推论：「专家零 miss，所以专家池不是瓶颈，可以随便扩 arena」
+    ✅ 正确：专家零 miss 是靠 elastic（部分在主机池）换来的；
+             VRAM 空间确实被占满，扩 arena 必须从专家拿
+
+**这个区分很重要 —— 因为如果按错误推论去扩 arena，会把专家挤到主机池，
+而那时**才会**出现真正的 miss 与 PCIe 流量。**
