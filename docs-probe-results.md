@@ -7497,3 +7497,73 @@ kernel」这一对上不一致。**
 
 **而代价是：新头变成「新 attn/qsa/HC/fc + 旧 256 专家」的混合体。接受率会怎样，未知 ——
 但那是可以测的，而 5 小时的等待不是。**
+## 一百五十六、新 MTP 容器跑起来了，但慢 28%：混合体丢了 coupled planes（2026-12-14）
+
+第一百五十五节的「只换 29 个非专家」方案成功产出了容器（`E:\mtp-final.rad` 39.68 GiB），这一节
+把它跑起来了 —— 结果是负面的。
+
+### 一、转换成功
+
+    --changed changed_noexp.txt（29 个非专家）
+    不给 --defer（让 256 个专家从 --reuse 拷贝）
+    -> E:\mtp-final.rad  39.68 GiB  rc=0  4.3 分钟
+
+**比全量 GPTQ 的 5 小时快 70 倍。而 `rad-info -v` 确认专家非空：
+`blk.40.ffn_gate_up_exps.0.weight trellis:codes=u4[1x1],scale=f32[1x*],trellis=i8{65536x1}`。**
+
+### 二、两次起服失败（主机内存与配置）
+
+    E load: no 64.00 MiB pinned staging window (the load needs 8); free host memory
+
+**那是 E 盘稀疏 checkpoint 占着 106 GiB 导致的主机内存紧张。清掉 `E:\mtp-ckpt`（105.86 GiB）与
+`E:\mtp-noexp.rad`（39.27 GiB）后主机回到 12.18 GiB。**
+
+    E --draft-coupling on, but the architecture declared no coupled MTP planes;
+      this model's drafter cannot couple
+
+**关键：新容器**没有声明 coupled MTP planes**。而原容器有（旧头 `MtpBlockQ` 走 w2a8 那条路径，
+它声明了耦合所需的 planes）。**
+
+    E --draft-depth adaptive needs the coupled drafting (--draft-coupling on)
+
+**所以只能 `coupling: off` + `depth: fixed`。**
+
+### 三、结果：慢 28%，输出变短
+
+    新容器（coupling off, depth fixed）:
+      run 1: 289.55 tps  hash=2F823BD07A9C86C9  len=867
+      run 2: 313.79 tps  hash=CD6E6730CF009C21  len=846
+      run 3: 313.50 tps  hash=CD6E6730CF009C21  len=846
+
+    基线（coupling on, depth adaptive）:
+      432.5 tps  hash=E7E46DAD1DEA982B  len=1516
+
+**慢 28%（313 对 432.5），而输出长度从 1516 降到 846（-44%）。**
+
+**所以这个「新 MTP 头」是**负优化**。**
+
+### 四、为什么
+
+**关键：`coupling: on` 是原配置里 `draft-depth: adaptive` 的前提，而 adaptive 让深度在 1..7 之间
+按置信度调整。关掉 coupling 之后深度固定为 7，而固定 7 的接受率远低于自适应。**
+
+**而新容器**为什么没有 coupled planes**：我只换了 29 个非专家张量，而 coupled planes 由
+`declare_gemm` 的 w2a8 路径声明 —— 而那条路径正是被 `--defer` / `--changed` 绕过的部分。**
+
+**换句话说：我为了避开 GPTQ 的 5 小时，绕过了声明 coupled planes 的那条路径，于是丢掉了 coupling。**
+
+### 五、这一节的结论
+
+**「只换非专家」是一条死路**：它快（4.3 分钟对 5 小时），但产出的容器缺 coupled planes，
+导致只能无耦合运行，而那是 28% 的倒退。
+
+**而正确做法需要**全量 GPTQ**（5 小时），或者提供 Hessian 让它变快。**
+
+**后者是下一步：查 `--imatrix` 能否接受一个现成的 Hessian 文件。**
+
+### 六、清理
+
+    E:\mtp-ckpt          105.86 GiB  已删除
+    E:\mtp-noexp.rad      39.27 GiB  已删除
+    E:\mtp-final.rad      39.68 GiB  保留（作为负优化的证据）
+    E: 剩余 1868 GiB
