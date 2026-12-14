@@ -1470,3 +1470,72 @@ kv_resolve 占 16.6%，走 avx_kv_resolve」——**前半句对，后半句的�
 
 **结论：这份清单的价值在于「覆盖面」（133 条 vs 我们的 19 条），而本轮核查的价值在于
 「把推断降级为事实」。核查后真正可做的只有 P0 的 3 条 + P1 的 3 条，其余要么已做、要么不成立。**
+### 5.6 补查：把 6 个「⏸待实测」用源码定论（第 2 轮）
+
+#### B5 → ✅ **默认已启用，不是待开**
+
+    libr3d/r3dh_logits_vocab.hip:583-585
+      static const bool pin_off = [] { const char* p = std::getenv("R3DH_VOCAB_GEMV");
+                                        return p && p[0] == '0' ...
+      if (nb == 1u && stage && !pin_off) {
+          e = R3DH_EMIT(s, vocab_gemv_kernel, grid, dim3(kMW * kWave), 0, h, ph, pl, ps, po, ld);
+
+**变量名 `pin_off` 说明它是「关掉」的开关：`R3DH_VOCAB_GEMV=0` 才关，默认走 `vocab_gemv_kernel`。**
+**所以清单说「专用 GEMV 是第三条路」—— 那条路已经在走了。**
+**而它只在 `nb == 1 && stage` 时生效（单 block、staged 路径），所以 decode 已经在用。**
+
+**⇒ B5 从「⏸待读」改为「✅ 已启用，无空间」。**
+
+#### A7 → ⚠️ **一半错、一半是真实线索**
+
+**A7a `RADIANCE_XS_EARLY_PUBLISH`：清单把它列为「未用的开关」，但它默认就是开的。**
+
+    core/engine.h:527-529
+      /* Expert streaming X1 (a): publish the mover's landed promotions right before a pass is
+       * played (RADIANCE_XS_EARLY_PUBLISH, default on). */
+      bool xs_early_publish_ = true;
+
+**⇒ A7a 不是点子（已在生效）。**
+
+**A7b `RADIANCE_XS_PACE`：这是真线索，而且清单没说到点子上。**
+
+    core/engine_load.cpp:1807-1812
+      /* Expert streaming X1 (b), kernels/experts-streaming.md: RADIANCE_XS_PACE -1 spreads a
+       * step's promotion copies over the next pass's routed layers, N > 0 sends N a layer, 0
+       * sends them as one list behind the pass. Bytes do not change.
+       * Default: spread without a drafter (Hy4-flash TP2, eight distinct streams: +2-3 % decode,
+         the in-place reads of ... */
+
+**关键：注释说默认值是「**without a drafter**（无草稿器）时分散」。**
+**而我们的生产配置有 MTP 草稿器（`num-speculative-tokens: 7`）。**
+**所以默认行为在我们的场景下**可能不是注释说的那个** —— 这是一个**未测过的真实分岔**。**
+
+**⇒ A7b 升级为 P2 待实测：`XS_PACE` ∈ {-1, 0, 1, 2, 4} 五档 A/B，
+判据是 400K decode（专家池满、有草稿器），门槛 ≥3%。**
+
+#### A9 → ⏸ 待查（但先看节点数）
+
+**单插槽 APU（8845HS）大概率只有 1 个 NUMA 节点。若只有 1 个，A9 自动失效。**
+
+#### A5/A6 → ❌ 按 H1 的判据关闭
+
+**H1（唯一 Windows+Brilliance+19 GiB 表的实证）说：**
+> 「ngram-placement: disk 就够了：Windows Standby Cache 会自动把 19 GiB n-gram 热页留在内存，
+> disk 与 ram 在 34K/136K 上差距 **<2%**，disk 加载 9.1 s（ram 要 18.0 s），还多留 10 GB 可回收内存」
+
+**而 A5/A6 的收益上限就是那 <2%。**
+**更关键：第 164-165 节我们实测 `embed_lookup_q` 在稳态下只占 prefill 的 **0.1%**（dump #3 里不在前 8），
+只有冷启动第一次是 16.7%（66.9 ms）。**
+
+**⇒ A5（预取）与 A6（预热）的收益上限都是「冷启动那一次 66.9 ms」，而那不是热点。
+按 H1 的 <2% 判据 + 我们的 0.1% 稳态实测，两条都关闭。**
+
+#### C1 → ❌ 按我们自己的实测关闭
+
+**清单说 `s_setprio` 可能对 `kv_resolve`/`qsa_score` 有用，判据「单 kernel >5%」。**
+
+**但第 187 节已算出：`ssm_inz`（decode 最大单项）真实是 549 GB/s = 62% HBM，是带宽受限。
+而 `qsa_score` 在 prefill 只占 3.05%、decode 5.4%。**
+**一个占 3-5% 的项，即使快 5% 也只有 0.15-0.27% —— 低于任何可信门槛。**
+
+**⇒ C1 关闭（收益上限低于噪声）。**
