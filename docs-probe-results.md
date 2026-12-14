@@ -8252,3 +8252,83 @@ decode 提升，而我的 400K decode 是 252.8 tok/s vs 目标的 250.56。**
 
 **这一节的结论：上游无 kernel 改动；Strata 有可移植算法但我的 QSA 占比小；而我的大上下文
 prefill 已经比 Strata 快 10%。**
+## 一百六十七、新目标第一轮：清点三个引擎的候选，五项评估，一项确认已有更好机制（2026-12-14）
+
+用户设立新目标：「调研其他引擎/本引擎上游的最新优化方案，整理有益部分合入」。
+
+### 一、清点结果
+
+**Brilliance 上游（0.4.6 之后）：**
+
+    64ac813 Brilliance 2026.12.13   226 files, +20479/-3328
+    改动集中在 win/tests/ 与 win/tools/（brl_version.py、set-version.py、package_audit.py）
+    => 打包与测试，无 kernel 或 arch 改动
+
+**Strata-rdna3（近 40 个提交）：**
+
+    13159aa  KV 前缀预取（高优先级流，262K 47.4 -> 45.0 s，-5%）
+    09f8e5d  选择分数按请求 reach（1M prefill select 256 queries/batch）
+    7cc5990  own-dispatch 读 kernarg（正确性）
+    971c559  DFlash2 与 --batch 共存
+    181e371  --kv-grow 保持 decode graph（TP 196K/262K -3.6/-4.1%）
+    d4d3a8b  QSA 精确预过滤（+4% @196K / +19% @512K / +33% @1M）
+
+**hipfire（perf-checkpoints 与 agent-memory）：**
+
+    spec-decode-verify-kernel-ceiling.md   系统否证投机解码的所有 kernel 方向
+    mtp-lmhead-not-the-lever.md            lm_head 只占 3.4% 带宽，不是杠杆
+    mtp-draft-audit-full-vocab-findings.md  MTP 是全词表，不是压缩的
+
+### 二、五项候选的评估
+
+    候选                                    收益              可移植性
+    13159aa KV 预取                        -5% @262K        已有更好机制
+    09f8e5d 选择分数 reach                 1M select 恢复     中
+    7cc5990 own-dispatch kernarg           正确性            低（无此机制）
+    971c559 DFlash2 + --batch              单请求用 DFlash2   低（无 --batch）
+    181e371 --kv-grow 保 graph             -3.6/-4.1% @TP    低（无 CUDA graph）
+
+### 三、候选 1 确认已有更好机制
+
+**Strata：把 K/V 前缀提前 stage 到高优先级流上（-5%）。**
+
+**而 Radiance 的 `core/kvstream/stage.h` L39-51 已经做到：**
+
+    The copy moves only the blocks the step's own block tables name, not the whole row
+    each layer's list carries one range per run of those ids (kvstream_runs)
+    the stage is identity-addressed, block b at b * block_bytes
+    they are taken from the step's own sequences after its blocks are ensured
+
+**所以 Radiance 是「按步的 block table 精确 range 拷贝 + layer 级流水」，而 Strata 是「预取前缀」。
+Radiance 更精细。**
+
+**而 L25-33 还列出了五条「会破坏它的陷阱」（copy 不能在第二条流上无事件对、不能从 host 武装
+completion word 等）—— 那是 Radiance 已经解决而 Strata 的「预取到高优先级流」可能引入的问题。**
+
+**所以候选 1 不移植。**
+
+### 四、hipfire 的价值：它否证了整类方向
+
+    The DFlash verify forward is memory/occupancy-bound, not compute-bound,
+    and every obvious speedup is falsified. Don't re-chase these.
+
+    int8 / dp4a: dead.  BW-saturated (lm_head ~960 GB/s) to occupancy-bound (gate_up ~48%)
+                   int8 只减半可忽略的 activation 项（~0.04% 流量），2x accumulator VGPR 溢出
+                   RDNA 没有标量 v_dot4_i32_i8（int8 dp4a = int8-WMMA），已回退（-1..-4.5% prefill）
+    LDS-tiling:  dead.  试了 3 种（ldscoop -4%, 2tile 噪声, k4 0%）
+    Graphing:    ~1%.   验证是 kernel-bound 而非 launch-bound
+
+    Only real spec-decode levers left: drafter tau (retrain -- infra-blocked) and
+    the shipped durable mode selection
+
+**这与本项目 18 个 kernel 方向全部排除的结论**完全一致**，而它给出了一个我不知道的硬件事实：
+**RDNA 没有标量 `v_dot4_i32_i8`**（我第 49、50 节分析 IQR 解码时假设 `sudot4` 是硬件指令，
+而 hipfire 说那是 int8-WMMA 而非 dp4a）。**
+
+### 五、这一轮的实际产出
+
+**清点了 3 个引擎 + 上游，评估 5 项候选，确认 1 项已有更好机制，1 个第三方引擎系统性否证了
+kernel 方向。**
+
+**而下一轮该查的是：Strata 的 `09f8e5d`（选择分数 reach）与 `d4d3a8b`（QSA 预过滤）—— 那两项
+在 Radiance 里有对应的 `qsa_score` 行数逻辑与候选筛选，是真正可能落地的。**
