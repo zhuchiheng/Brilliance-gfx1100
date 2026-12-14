@@ -3258,3 +3258,39 @@ stage 没有挤压 KV 池。**
 
 没有继续测 depth 1 与 3 —— 4 是作者的上限，而 VRAM 已经证明没挤压 KV 池，往小调只会减少预取
 深度。**这个变量保持 4。**
+## 六十八、一次自己造成的崩溃：seqused_k 在 launch 时不总是有效（2026-12-14）
+
+想量 prefill 的 attention 到底以什么形状 launch。profile 说它 16.4%、每 call 5140 us、只有 320
+次调用覆盖 399072 token，这与 `C_LE("q_len", 8)` 加 `MAXR = 64` 矛盾 —— 按 8 行一次要五万次
+launch，不是 320。
+
+于是在 `decode_launch`（`r3d_attn_decode_h256.hip` L1468）加了一段 trace：
+
+    const int ctx0 = a->seqused_k ? a->seqused_k[0] : -1;
+
+**请求直接崩了**，`Exception Code: 0xC0000005`，栈是：
+
+    #0 r3d_rad_attn_qrow_decode_h256_gqa2_i8
+    #1 r3d_rad_attn_decode_ghq_h256_gqa8_i4r
+    #2 rad_meta_gets
+    #4 pp_issue qwen4exp_fp8.cpp:106
+    #5 AttnGatedQ::step
+    #6 QsaIndexer::on rad_qsa.h:121
+    #7 qwen4exp_fp8::step_serial qwen4exp_fp8.cpp:2662
+
+回退后同一请求 192.94 tok/s 正常，**所以是我的 trace 造成的，不是引擎的缺陷。**
+
+### 教训
+
+`seqused_k` 是 device 指针，判空只挡住了 null，挡不住「launch 时这个张量尚未就绪或已被复用」。
+`decode_launch` 是 host 端的 launcher，它在 issue 阶段被调用，而那时 device 端的缓冲区可能还没
+分配好 —— 我在第 63 节加 `QSA_USE_TRACE` 时读的是 host 侧的结构（`RadBatch`），所以没出事；
+这一次读的是 device 指针指向的内存。
+
+**以后在 launcher 里加 trace，只能读 host 侧的参数**（`a->q_len`、`a->num_seqs`、`a->max_ctx`、
+`a->kv_heads` 都是 host 值），`a->seqused_k` 这类 device 指针不行。
+
+### 那个矛盾还在
+
+prefill attention 320 次调用 / 399072 token 的账没对上，而这次的 trace 方式被证明不安全。
+要查它得换一条路：读 host 侧的 `a->q_len`（安全），而不是 `seqused_k[0]`。
