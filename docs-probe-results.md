@@ -10434,3 +10434,55 @@ prefill 数字的地方，都能从启动日志里查到那次是冷还是暖。
 ### 六、两条都没有代码改动
 
 **A1/A2 都是环境变量，所以源码未变。** 分支 `exp/a1-kv-i4r-strict-20261214` 只含本节文档。
+## 一百九十五、A7b `RADIANCE_XS_PACE`：默认值已是最优，无需改动（2026-12-14）
+
+清单把 A7b 列为「真实线索：注释说默认是**无草稿器**时分散，而我们有 MTP 草稿器，
+所以默认行为在我们的场景下可能不是注释说的那个」。查了源码，**这个担心不成立**。
+
+### 一、源码（`core/engine_load.cpp:1807-1814`）
+
+    /* Expert streaming X1 (b): RADIANCE_XS_PACE -1 spreads a step's promotion copies over the next
+     * pass's routed layers, N > 0 sends N a layer, 0 sends them as one list behind the pass.
+     * Bytes do not change. Default: spread without a drafter (Hy4-flash TP2, eight distinct streams:
+     * +2-3 % decode, the in-place reads of the first routed layers no longer share the link with the
+     * copies); off with one, where verify passes measured 3-7 % slower with it (notes/xs-1.md). */
+    mc.pace_units = drafter_.kind == RAD_DRAFT_NONE ? -1 : 0;
+    if (const char* e = std::getenv("RADIANCE_XS_PACE"); e && *e) mc.pace_units = std::atoi(e);
+
+**所以默认值**是**按有没有草稿器分支的：**
+
+    RAD_DRAFT_NONE（无草稿器）  =>  -1（分散）
+    有草稿器                    =>   0（一次性）
+
+**而我们有 MTP 草稿器（`num-speculative-tokens: 7`），所以默认走 `0` —— 正是注释说的那个。**
+**清单的担心（「默认可能不是注释说的那个」）不成立。**
+
+### 二、而注释里**已经写了实测**：「off with one, where verify passes measured 3-7 % slower with it」
+
+**所以这不是「未测过的分岔」，原作者测过了。**
+
+### 三、我复核了一次（8K decode，3 次取中位）
+
+    XS_PACE=0  （默认，有草稿器）: 410.96 tok/s   哈希 E7E46DAD1DEA982B（1 种）
+    XS_PACE=-1 （强制分散）      : 405.97 tok/s   哈希 E7E46DAD1DEA982B（1 种）
+
+**强制分散慢 1.2%，方向与注释一致（它说 3-7%，我测到 1.2% —— 8K 的专家池不满，
+这个旋钮主要在专家换入时起作用，所以效应比它的测试场景小）。**
+
+### 四、结论
+
+**A7b 关闭：默认值已是最优，不需要改配置，也不需要改代码。**
+**这条从「真实线索」降级为「源码注释已含实测，默认正确」。**
+
+### 五、进度
+
+    已完成验证（本轮）:
+      F6   ✅ 落地并合入（ngram 缓存状态横幅）
+      A1   ❌ 证否（STRICT=1 不影响输出）
+      A2   ❌ 证否（SPLIT_DETERMINISTIC=1 也不影响）
+      A7b  ❌ 关闭（默认已最优，注释已含实测）
+
+    剩余:
+      B3   RADIANCE_OP_ORACLE 第二把尺
+      I10  prefill 不驱逐 decode 热集
+      I9   分级 LRU
