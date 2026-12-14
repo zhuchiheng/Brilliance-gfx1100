@@ -247,6 +247,41 @@ struct AttnGatedQ {
     /* What this step's attention reads of the selection (QsaUse, rad_arch.h); the architecture
      * hands it to the indexer, which runs first, and step() takes its path by the same call. */
     int qsa_use(const RadBatch* batch) const {
+        /* BRILLIANCE (QSA_USE_TRACE): which branch a step takes, and the numbers behind it. The
+         * prefill profile says attention is 16.5% of prefill and reads the full history, while QSA
+         * issues score and select 330 times; this prints the decision that decides whether the
+         * attention reads the selection at all. */
+        if (getenv("QSA_USE_TRACE")) {
+            struct K { int use, n_tok, n_seq, qlen, rows; long long reach, exact_to; };
+            static K seen[24];
+            static int nseen = 0;
+            const int u = [&]() -> int {
+                if (!qsa_sel || !qsa_sequ || op_fill || qsa_eager()) return kQsaSelect;
+                const RadKVGroupBatch* kvb = kv_batch(batch, kv);
+                if (!kvb || kvb->stream || !kvb->block_table || !kvb->seqused) return kQsaSelect;
+                if (!qsa_within(batch, kvb)) return kQsaSelect;
+                if (batch->n_tok == batch->n_seq)
+                    return (qsa_table_rows && batch->max_q_len == 1) ? kQsaUnread : kQsaOnce;
+                return qsa_reach(batch) <= qsa_exact_to ? kQsaUnread : kQsaOnce;
+            }();
+            const long long reach = qsa_reach(batch);
+            for (int i = 0; i < nseen; ++i)
+                if (seen[i].use == u && seen[i].n_tok == (int)batch->n_tok &&
+                    seen[i].qlen == (int)batch->max_q_len) return u;
+            if (nseen < 24) {
+                const char* nm = u == kQsaSelect ? "kQsaSelect" : u == kQsaUnread ? "kQsaUnread" : "kQsaOnce";
+                fprintf(stderr, "[qsa use] %s n_tok=%lld n_seq=%lld max_q_len=%lld rows=%d reach=%lld exact_to=%lld table_rows=%d\n",
+                        nm, (long long)batch->n_tok, (long long)batch->n_seq,
+                        (long long)batch->max_q_len, (int)qsa_table_rows, reach,
+                        (long long)qsa_exact_to, (int)qsa_table_rows);
+                fflush(stderr);
+                K& k = seen[nseen++];
+                k.use = u; k.n_tok = (int)batch->n_tok; k.n_seq = (int)batch->n_seq;
+                k.qlen = (int)batch->max_q_len; k.rows = (int)qsa_table_rows;
+                k.reach = reach; k.exact_to = (long long)qsa_exact_to;
+            }
+            return u;
+        }
         if (!qsa_sel || !qsa_sequ || op_fill || qsa_eager()) return kQsaSelect;
         const RadKVGroupBatch* kvb = kv_batch(batch, kv);
         /* A streamed group may be ring-bound, where every pass is sparse and the resolve rewrites
