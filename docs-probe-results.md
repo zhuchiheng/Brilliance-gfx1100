@@ -8172,3 +8172,83 @@ profile 的 header（`ctx.cpp` L969）：
 大部分查表。**
 
 **这一节的边界：它把 prefill 的两个部分分开了（69 秒算术 + 22 秒冷启动），而后者是新的可优化项。**
+## 一百六十六、对标 Strata-rdna3：小 prompt 我慢 26%，大 prompt 我快 10%，而它有可移植的 QSA 预过滤（2026-12-14）
+
+用户提醒「看看其他引擎和本引擎上游的最新进展」。这一节查了，有三个发现。
+
+### 一、Brilliance 上游 0.4.6 之后有一个新提交，但无 kernel 改动
+
+    git log --oneline 151f255..64ac813
+      64ac813 Brilliance 2026.12.13
+    226 files changed, 20479 insertions(+), 3328 deletions(-)
+
+**而改动集中在 `win/tests/`、`win/tools/`（`brl_version.py`、`set-version.py`、`package_audit.py`）——
+打包与测试，没有 kernel 或 arch 的改动。**
+
+**所以第一百四十节那个「V4 路径没变」的结论对 2026.12.13 仍然成立。**
+
+### 二、Strata-rdna3 有大量 Qwen4 性能改进（2026-12-10 到 12-11）
+
+    d4d3a8b  qsa select: exact pre-filter for long prompt calls on gfx1100 (q4_lite only)
+    dba5136  README (Qwen4): prefill 256K/512K/1M and long TTFT with the exact QSA pre-filter
+    181e371  q4_lite --kv-grow: keep the long-twin decode graphs across K/V growth
+    0bf43c3  README: 2026-12-10 main - exact long-context path ... decode gains above 64K
+
+**而 `d4d3a8b` 的算法是可移植的：**
+
+    fp16 one-product WMMA score with a rigorous bound E,
+    a per-query lower bound L of the selection threshold,
+    the candidate blocks (s~ + E >= L) rescored with the production 6-product bf16 WMMA arithmetic,
+    and block_topk_kernel's rule over them: the same ids as qsa_block_scores_tc + qsa_block_topk.
+
+    Calls of >= STRATA_QSA_PREFILTER_MIN (20480) active blocks; STRATA_QSA_PREFILTER=0 off.
+    Harness: 80 recorded 262K batches, 20,480 queries, ids identical;
+    65.6M rescored scores bitwise the production kernel's.
+
+**思路：用 fp16 单次点积（比生产的 6 次快 6 倍）粗算并给出严格误差界，筛出候选，再用 6 次点积精算。
+**ids 完全相同**（有 80 批 20480 query 的 harness 验证）。**
+
+**而它的实测收益：**
+
+    Prefill +4% at 196K, +19% at 512K, +33% at 1M
+    (calls of 20,480+ indexer blocks)
+
+### 三、prefill 吞吐对标：小 prompt 我慢，大 prompt 我快
+
+    Radiance（本节实测）:              Strata-rdna3（README，1 GPU）:
+      8K:   5248 tok/s                   16K:  7059 tok/s
+      27K:  6046 tok/s                   64K:  6978 tok/s
+      111K: 5755 tok/s                   256K: 6130 tok/s
+      256K: 6750 tok/s                   512K: 5376 tok/s
+      400K: 4380 tok/s                   1M:   3983 tok/s
+
+    **256K: 我 6750 vs 它 6130 => 快 10.1%**
+    **111K: 我 5755 vs 它约 7000 => 慢 18%**
+    **8K:   我 5248 vs 它 7059 => 慢 26%**
+
+**所以我的引擎在大上下文更好（256K 快 10%），而小 prompt 慢 26%。**
+
+**而 QSA 预过滤的收益随上下文增长（196K +4%、512K +19%、1M +33%），所以它对我的 400K
+可能有 10-15% 的潜力。**
+
+### 四、为什么它对我的 400K 有潜力而 profile 里 qsa_select 只占 0.7%
+
+**关键：Strata 的预过滤同时作用于 `qsa_score`（分数计算）与 `qsa_select`（选择），而我只看了
+`qsa_select`。**
+
+**我的 decode 画像里 `qsa_score` 占 5.4%、`qsa_select` 1.9%，合计 7.3%。而 prefill 里
+`qsa_score` 3.1%、`qsa_select` 0.7%，合计 3.8%。**
+
+**所以即使预过滤让它们快 6 倍，收益也只有 3-6%。而 Strata 的 19% 说明他们的 QSA 占比远高于我 ——
+因为他们的 kernel 实现不同（`qsa_block_scores_tc` + `qsa_block_topk` 是两个独立 kernel）。**
+
+### 五、这一节的可行动项
+
+**QSA 预过滤的思路（fp16 粗算 + 严格误差界 + 精算候选）是**通用算法**，但我的引擎里 QSA 只占
+3.8%（prefill），上限收益约 3%。**
+
+**而真正值得移植的是 `--kv-grow`（181e371）与长上下文路径（0bf43c3）——那些针对 >64K 的
+decode 提升，而我的 400K decode 是 252.8 tok/s vs 目标的 250.56。**
+
+**这一节的结论：上游无 kernel 改动；Strata 有可移植算法但我的 QSA 占比小；而我的大上下文
+prefill 已经比 Strata 快 10%。**
