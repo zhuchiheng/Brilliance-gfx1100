@@ -5322,3 +5322,49 @@ chunk 变大）。
 1.8% 的 prefill 与 2-3% 的 decode。**
 
 **这是七十轮里第一个有实测支撑、可交付的配置改动。**
+## 一百一十六、span2 在 400K 上不可行，而原因是主机内存的硬约束（2026-12-14）
+
+第一百一十五节测出 `prefill-span: 2` 在 64K 上给 prefill +1.84%、8K decode +2-3%。这一节试了让它
+在 400K 上生效 —— 缩到 384K 腾出内存。
+
+### 试法与结果
+
+    max-model-len:  393216  (384K，比 400K 少 16K)
+    kv-host-tokens: 397312  (= 393216 + 4096)
+    max-num-batched-tokens: 4096
+    prefill-span: 2
+
+**启动仍然 OOM。** 而日志给出的预算是：
+
+    this process may pin 11.15 GiB of host memory:
+      the 13.15 GiB shared-memory budget / 1 device(s) - 2.00 GiB for HIP
+
+### 而当前主机内存
+
+    总           27.81 GiB
+    可用         10.71 GiB
+    Standby cache 4.37 GiB (normal) + 0.55 GiB (reserve)
+    Free + Zero   5.67 GiB
+    swap 在用     1.50 GiB
+
+**11.15 GiB 那个数字是 `13.15 GiB shared budget - 2.00 GiB for HIP`，而 13.15 GiB 由系统按当前
+可用内存算出。** 可用只有 10.71 GiB 时，可 pin 的量随之降到 8.7 GiB 左右 —— **连 400K 的
+`kv-host-tokens: 411648` 本身都不够，更不用说加 span 的额外 stage。**
+
+### 所以这是环境约束，不是配置约束
+
+**这台机器（27.81 GiB RAM，当前可用 10.71 GiB）在 400K 上下文下已经把主机内存用到边界。**
+`prefill-span: 2` 需要成倍的 stage 缓冲，而那部分内存不存在。
+
+**要让它生效，只有两条路：**
+
+1. **关掉机器上其它占内存的东西**（Harness 1.6 GB、Everything 0.5 GB、edge 0.4 GB…… 加起来
+   能腾出 1-2 GiB）—— 但那对单次实验有意义，对生产没有；
+2. **换一台 RAM 更大的机器** —— 27.81 GiB 对 400K + 35B 模型偏小。
+
+### 这一节的结论
+
+**`prefill-span: 2` 是一个真实有效的参数（第一百一十五节），但它在这台机器的 400K 配置上装不下。
+64K 以内可以，400K 不行。**
+
+**而这个「不行」不是引擎的缺陷，是 RAM 不够。**
