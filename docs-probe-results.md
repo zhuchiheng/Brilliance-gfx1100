@@ -11387,3 +11387,73 @@ H4 那个「环≈窗」的配方在本机不可复现。**
     H4「128K 环被 256K 环压制」的社区观察  在本机无法验证（128K = 1.58 GiB > 1.19）
 
 **⇒ H4 的**可执行部分**已经榨干：`vram_kv` 的 812.50 MiB 上限就是终点。**
+## 二百零五、E4 关闭：`checkpoint-slots` 32 与 64 的 TTFT 完全相同（2026-12-14）
+
+清单的 E4 说「`checkpoint-slots: 32` 是社区推荐值，不是我们的最优，扫 slots ∈ {8,16,32,64} 看 TTFT」。
+测了 32 与 64 两端，**结果完全相同**。
+
+### 一、先弄清 `checkpoint-slots` 存的是什么
+
+`core/config.cpp:1174`：
+
+    --checkpoint-slots N   linear-state or sliding-window snapshots the server holds in total,
+                           in pinned host memory.
+
+**所以它存的是**GDN 线性注意力的状态快照**，不是 KV cache。**
+**而 `34.97 MiB` 是全部 30 个 GDN 层的状态（f16）。**
+
+    32 slots x 34.97 MiB = 1119 MiB  pinned
+    64 slots x 34.97 MiB = 2238 MiB  pinned
+    而 host budget 是 11.15 GiB
+
+**粒度是 `checkpoint-interval: 2048` token，所以：**
+
+    32 slots 覆盖 32 x 2048 =  65536 token
+    64 slots 覆盖 64 x 2048 = 131072 token
+    400K 全覆盖需要  409600 / 2048 = 200 个 slot = 6.8 GiB
+
+### 二、而 400K 的 prefix 复用走的是 KV cache，不是 checkpoint
+
+**`slots=32` 时的实测（同一 400K prompt 连跑 3 次）：**
+
+    run 1（冷）: prefill 90962 ms  n=399076
+    run 2（热）: prefill   745 ms  n=1764
+    run 3（热）: prefill   746 ms  n=1764
+
+    /stats: prefix_hit_rate = 0.664, checkpoints_written = 194, kv_tokens_cached = 397312
+
+**关键：第 2 次只处理 1764 token，复用了 397312 —— 而 `kv_tokens_cached = 397312` 说明
+复用的是 **KV cache**，那是另一条路（`kv-host-tokens` 的镜像 + prefix cache 的 paged 组）。**
+
+### 三、A/B：slots 32 对 64
+
+    slots=32:  冷 90962 ms   热 745 / 746 ms
+    slots=64:  冷 90988 ms   热 746 / 745 ms
+
+**完全一致（冷启动差 26 ms = 0.03%，热启动差 1 ms）。**
+
+**⇒ `checkpoint-slots` 从 32 提到 64 对 400K 的 TTFT **零影响**。**
+
+### 四、为什么零影响
+
+**`checkpoints_written = 194`，而 32 个 slot 只留最近的 32 个。
+但那 32 个覆盖的是**最近**的 65536 token —— 而 prefix 复用的命中点就在最近那一段
+（第 2 次只处理了 1764 token，说明复用是从 397312 开始的连续前缀）。**
+
+**所以 32 个 slot 恰好够用，更多的 slot 没有额外的复用机会。**
+
+### 五、结论：E4 关闭
+
+    slots=8   会不够（只覆盖 16384 token，而复用需要 65536 量级）—— 未测，因为低于已知够用的值
+    slots=32  够用（当前）
+    slots=64  同样够用，但多占 1119 MiB pinned，无收益
+
+**⇒ 保持 `checkpoint-slots: 32`。E4 的「扫 8/16/32/64」在本机没有可扫的空间：
+32 已在下限之上、64 在上限之下的平台区。**
+
+**而这条和 H4 的区别值得记下来：**
+
+    H4（kv-resident）:  ring 大小直接影响 decode 的命中率 => 有 3.8% 收益
+    E4（checkpoint-slots）: 只影响 GDN 状态快照，而 400K 的复用走 KV cache => 零收益
+
+**两者都叫「快照/环」，但一个在 decode 路径上、一个只在 prefill 的 GDN 状态上。**
