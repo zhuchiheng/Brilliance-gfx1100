@@ -11869,3 +11869,66 @@ ring 已经不需要更多空间（第 207 节证明 126328 只多 0.2%）。**
 
 **⇒ 「别人有这个 bug」不等于「我们也有」。而验证这一点需要先查自己的 `movable` 与 `heat`，
 而不是去读别人的修法。这一条与第 199 节的结论一致，本节补充了「为什么连离线验证都做不到」。**
+## 二百一十二、情报 4 的三条规矩我们全部满足，而且预取本身已无可测收益（2026-12-15）
+
+第 199 节判情报 4「三条全已处理」。这一节实测了其中的预取（规矩 2），发现**连预取都已无收益**。
+
+### 一、三条规矩与我们的对应实现
+
+| Strata 的规矩 | 我们的实现 | 位置 |
+|---|---|---|
+| ① Direct 读时不能同时持有映射（311→1575 µs/token） | **明确不用 unbuffered reads** | `avx_ngram.cpp:1338-1340`「Not used: unbuffered reads. While any view of a file is mapped Windows serialises them (~16k reads/s against 122-151k with no view)」 |
+| ② mmap 下 16 行分散读 = 16 次缺页，必须批量预取 | `PrefetchVirtualMemory` + 预读线程 | `avx_ngram.cpp:1329, 1400` |
+| ③ Windows 无随机访问建议 | 预取后「读一字节把页映射进进程」 | `avx_ngram.cpp:1334-1336` |
+
+**⇒ 三条全部满足，而且我们走的是与 Strata **相反**的路（它用 Direct 所以避开映射；我们用映射所以避开 Direct）。**
+
+### 二、而规矩 1 的那句「~16k vs 122-151k reads/s」是对 Strata 311→1575 µs 的独立复现
+
+    Strata:  311 -> 1575 us/token   = 5.1 倍劣化
+    我们注:  ~16k vs 122-151k reads/s = 7.6-9.4 倍劣化
+
+**同量级，独立测量，互相印证。**
+
+### 三、实测规矩 2：预取已无可测收益
+
+**`avx_ngram.cpp:1354` 有开关 `BRILLIANCE_NGRAM_PREFETCH`，A/B 做了（400K 冷启动首次 prefill）：**
+
+    PREFETCH=on （默认）: 91237 ms  n=399090
+    PREFETCH=off        : 91256 ms  n=399090
+    => 差 19 ms = 0.02%，完全在噪声内
+
+**⇒ `PrefetchVirtualMemory` 在 400K prefill 上**没有可测效果**。**
+
+### 四、为什么预取没效果，而 Strata 说它是必需的
+
+**关键对比：**
+
+    Strata 无预取（mmap 分散读）:  2.10 - 2.61 ms/token
+    我们关掉预取后:                91256 ms / 399090 token = 0.229 ms/token
+    => 我们**关掉**预取也比 Strata **开着**的情况快 9-11 倍
+
+**⇒ 原因：Windows 的 Standby Cache 已经在替我们做这件事。**
+**而第 199 节引的 H1 观察正是这个：「ngram-placement: disk 就够了：Windows Standby Cache 会自动把
+19 GiB n-gram 热页留在内存」。**
+
+**⇒ 所以规矩 2 在我们这里**不需要做** —— 不是因为它不重要，而是因为 Windows 的文件缓存层
+已经提供了 Strata 在 Linux 上要靠显式预取才能拿到的东西。**
+
+### 五、而这也解释了为什么 F6 的冷/暖差只有 14%
+
+**F6 实测（第 193 节）：冷启动首次 prefill 1317 ms，第二次 1127 ms，差 190 ms = 14.4%。**
+
+**那 190 ms 是**整张表**首次进入 Standby Cache 的代价，而它只出现一次（每个进程）。
+分摊到 195 个 prefill chunk，每 chunk 不到 1 ms。**
+
+**⇒ 所以情报 4 的三条规矩，我们不仅满足，而且**受益于 Windows 的缓存层**，
+连它建议的预取都不再需要。**
+
+### 六、结论：情报 4 关闭
+
+    规矩 1（避免映射+Direct 冲突）  ✅ 已满足，且我们走相反路线
+    规矩 2（批量预取）              ✅ 已实现，但**实测无可测收益**（Windows Standby Cache 已覆盖）
+    规矩 3（Windows 无随机访问建议）✅ 已绕过（预取 + 读一字节映射）
+
+**⇒ 情报 4 是五条里**唯一全部已满足**的一条，而它的核心机制（预取）在本机是冗余的。**
