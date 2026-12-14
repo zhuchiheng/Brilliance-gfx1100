@@ -7304,3 +7304,73 @@ data are never read」。所以理论上可以用一个「只有 safetensors hea
 **边界：** 最后一个障碍是「同一张量被两条头路径以不同布局声明」。要解决它需要改代码（让
 `MtpHcBlock` 在容器已有 `mtp.draft_head` 时复用它而不重新声明），或改 recipe 让 w2a8 那条路径
 不声明它。**两者都超出「换权重」的范围，进入「改引擎」。**
+## 一百五十三、draft_head 冲突的根因在引擎的 layout_tag 一致性，不在配置（2026-12-14）
+
+第一百五十二节把障碍缩到「`mtp.draft_head.weight` 被要求为两种存储形式」。这一节读到了源码根因。
+
+### 一、冲突在 `rad_builder.cpp` L2708-2718
+
+    if (!claimant[h].empty() && w.layout_tag != tag) {
+        err(RAD_E_SHAPE,
+            "weight '%s' is wanted in two stored forms: '%s' by %s and '%s' by %s. "
+            "A weight is stored once. Bands of the same op resolving to different "
+            "kernels is the usual cause: every band reads the same stored bytes, "
+            "so a kernel that relayouts has to cover the whole range or none of it", ...);
+
+**所以这是「同一个 weight 的 `layout_tag` 不一致」：`gemm_nt_q_w2a8_halo` 要求
+`r4d.w2a8.frag.g128`，而另一个声明者要求它当前的形式。**
+
+### 二、而两次声明来自同一段代码
+
+`rad_draft_head.h` 的 `declare_weights`（U2 路径，L209-212）：
+
+    w_dh  = decl_view(b, dhn, nullptr, "codes",      RAD_U2,  { hrows, K }, ...);
+    w_dhs = decl_view(b, scale_name, dhn, "scale,zero", RAD_F16, { hrows, K }, ...);
+
+`rad_arch.h` 的 `decl_gemm_q`（L1100-1108）：
+
+    RAD_OP(b, "gemm_nt_q",
+           RAD_PARAMS(..., RAD_STR("dtype", dtype)),
+           RAD_WEIGHTS(w, ws)),          /* 同样的 w_dh, w_dhs */
+        in, { y });
+
+**所以 `declare_weights` 与 `declare_gemm` 用**同一对** weight（`w_dh` codes、`w_dhs`
+scale+zero），而 `gemm_nt_q_w2a8_halo` 这个 kernel 的 `layout_tag` 是 `r4d.w2a8.frag.g128` ——
+它与容器里存的形式名（`u2*f16[1x128]-u8[1x128]`）不同。**
+
+**而容器里那个张量**已经**是 `u2*f16[1x128]-u8[1x128]`（3 个 plane：127139840 + 7946240 +
+3973120 字节，正好是 u2 码 + f16 scale + u8 zero）。所以数据形式是对的，是**声明期的 tag 比对**
+拒绝了它。**
+
+### 三、为什么旧容器能工作而新转换不行
+
+**旧容器（`qwen4-35b-a3b-uncensored-iq4r-v4.rad`）是用 0.4.3 的代码转换的，那时 `MtpHcBlock` 的
+`declare_gemm` 调用可能不同。而现在的代码（我从源码构建的 0.4.3）在声明新头时，两个 tag 不一致。**
+
+**换句话说：这是**转换路径**（`rad-convert` 用当前代码声明）与**已存容器**（用旧代码生成）之间的
+差异，不是我的配置问题。**
+
+### 四、上游没有修它
+
+    git diff 82d2e44..upstream/main -- core/build/rad_builder.cpp
+      -> 150 insertions, 30 deletions
+    但 L2708-2718 那段（two stored forms）没有改动
+
+**所以 0.4.6 也不会解决这个冲突。**
+
+### 五、这一百多轮在这个方向上的完整账
+
+    第 138 节  发现上游 0.4.6 有 sudot4                      -> 第 140 节撤回（本地早有）
+    第 142 节  推断我的头是旧的                              -> 第 149 节撤回（已是新头）
+    第 147 节  下载 Qwen3.8-Flash-Next 的 MTP（错仓库）      -> 第 150 节撤回（hidden 2560 vs 2048）
+    第 150 节  找到 Qwen4-35B-A3B 的 MTP（1.717 GB，正确）   -> 保留
+    第 151 节  判定需要 113.7 GB checkpoint                  -> 第 152 节用稀疏文件绕过
+    第 152 节  稀疏 checkpoint 成功，卡在 draft_head 冲突    -> 保留
+    第 153 节  冲突根因在引擎 layout_tag 一致性              -> 本节的结论
+
+**最终状态：权重拿到了（1.717 GB，540 张量，名字与形状全对齐）、checkpoint 用稀疏文件绕过、
+config 与 recipe 就位，而**装不进去**的唯一原因是引擎的 `layout_tag` 比对在「U2 存储 vs w2a8
+kernel」这一对上不一致。**
+
+**这不是配置能解决的，也不是换权重能解决的 —— 它需要改 `rad_builder.cpp` 的 tag 比对规则，或改
+`MtpHcBlock::declare` 让它传 `w_thead`（走 `logits_gemm` 而非 w2a8）。两者都是引擎改动。**
