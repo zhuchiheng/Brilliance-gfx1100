@@ -2951,3 +2951,44 @@ state」这件事上 —— 而那是投机验证的语义要求（哪个 token 
 不是实现浪费。
 
 **4.1% × 保守估计能省一半 = 2%，而改它要动投机验证的状态管理。** 这一节到此为止。
+## 六十一、qsa_select：已经 16 路分块并行，占用 67%（2026-12-14）
+
+400K decode 里占 3.5%（213.5 us 一次，413 次），是最后一个完全没查过的项。`RADIANCE_KERNEL_WHICH`
+确认它走 `qsa_select_i32`（libgeneric，prio 100），而那个注册的描述里有一句关键的话：
+
+    "any M, any block count, any topk; a decode-shaped launch splits the block list across the
+     device and merges"
+
+### 分块数
+
+    L827-832: par_chunks(nb):
+        w = (nb + 4095) / 4096
+        if (w > kParWMax) w = kParWMax          // kParWMax = 16
+    L1196: nchunk = par_chunks(nb)
+
+`nb = 100355`，`ceil(100355/4096) = 25`，被 `kParWMax = 16` 截到 **16**。所以 decode 的 grid 是
+`dim3(M * nchunk) = dim3(4 * 16) = 64 blocks`，**96 CU 上 67% 的占用**。
+
+`kParCap = 8192` keys 一个 chunk，`100355/16 = 6272`，留有余量；`kParWMax` 提到 32 会让每 chunk
+只有 3136 keys（低于 cap），grid 128 blocks —— 但那需要改 `kParWMax`，而 16 已经在 67% 占用，
+再翻一倍到 128 blocks 只会从 67% 到 133%（超订），收益不明。
+
+### 算法本身
+
+不是「5 遍全量扫描」。L319-327 的实现是：
+
+1. 第 1 遍：8-bit 指数当第一位数字，隔离出含阈值的 bin（atomics 分散在这一遍）
+2. 第 2 遍：把该 bin 的 key 拷进 LDS（`kParCap` = 32 KiB）
+3. 第 3 遍：在 LDS 里跑剩余数字并 emit
+
+「Five passes read every key」那句是旧描述。所以全局读是 2 遍，不是 5 遍：`6272 keys × 4 B × 2 =
+50 KB` 一 block，64 blocks 共 3.2 MB，`3.2 MB / 213.5 us = 15 GB/s`。
+
+**15 GB/s 仍低，但这是基数选择的固有成本** —— 多遍扫描之间要全局直方图同步，不是连续流式读。
+
+### 这一节没有做的
+
+没有改动。3.5% 的占比，改动要重写基数选择的分块策略（`kParWMax` 或 `kParCap`），而现有配置
+（16 chunks、67% 占用、每 chunk 6272 keys 低于 8192 cap）看起来已经在合理位置。
+
+**六十一节之后，400K decode 画像里占比超过 3% 的项全部查过了。**
