@@ -7832,3 +7832,69 @@ shape」的匹配源。而 `blk.1.ple_key.weight` 不匹配 —— 说明**容�
     稀疏 checkpoint 方法（逻辑 113.65 GB，实际 106 GiB）—— 可复用于任何大 checkpoint
 
 **基线完好：原容器 8K 中位 427.99 tps / 1516 字符 / 哈希唯一。**
+## 一百六十一、114 轮后发现：prefill 从未被 profile 覆盖，而它是用户等待时间的 99.2%（2026-12-14）
+
+这一节采集了 400K prefill 的 profile，结果暴露了一个贯穿全程的测量盲区。
+
+### 一、采集
+
+    profile-ops: true
+    400K 完整 prefill: 95347 ms
+    profile 记录: 6413 行，时间跨度 0.001 到 1049.64 秒
+
+### 二、而所有记录都是 decode 几何
+
+    q_len 分布: q_len=1: 60 行     （没有别的值）
+
+**`attn_paged_gate_had_quant q_len=1 head_dim=256 gqa=8 ... max_ctx=409600` —— 这是 **decode**
+的几何（`q_len=1`）。而 prefill 的 `q_len` 应该是 2048（chunk 大小）。**
+
+**所以那 1049 秒的时间跨度包含了 prefill 的等待，但 profile 的 60 条记录全部来自最后那 0.76 秒的
+decode。**
+
+### 三、为什么
+
+`core/engine.cpp` L3092：
+
+    if (cfg_.profile_ops && b->step > 0 && (b->step % prof_every) == 0)
+        for (auto& rk : ranks_) rk->ctx.dump_profile();
+
+**而 400K 的 prefill 是 195 个 chunk —— 但它们全部发生在 **step 0** 内部（引擎把一个请求的整个
+prefill 当作一次 step，内部循环 195 次），所以 `b->step > 0` 与 `step % 32` 都不命中。**
+
+**profile 只在 step 32、64、96…… 触发，而那些 step 全是 decode 步。**
+
+### 四、这意味着什么
+
+**这一百多轮里，我所有的优化判断都基于 decode 画像：**
+
+    moe_gemm_q 21.1% / gemm_nt_q 20.1% / attn_paged_gate_had_quant 13.4%
+    hc_read 12.3% / hc_write 7.6% / qsa_score 5.4% ...
+
+**而实际的用户等待时间分布是：**
+
+    prefill  95347 ms   （99.2%）
+    decode       760 ms  （0.8%，200 token）
+
+**所以「优化 decode」优化的是那 0.8%。而 prefill 的 95 秒从未被剖析过 —— 它的 42.9% 算力利用率
+是我**用公式算的**（`399072 x 2 x 3e9 / 91 s`），不是 profile 测的。**
+
+### 五、为什么 prefill profile 重要
+
+**如果 prefill 的 95 秒里有一个和 decode 画像不同的热点（比如某个 op 占 30%），那我这一百多轮
+就一直在优化错的地方。**
+
+**而 decode 的 `moe_gemm_q` 21.1% 与 prefill 的 MoE 占比可能完全不同：prefill 是 2048 token 一批，
+专家的复用率远高于 decode（decode 每步只有 4-8 行）。**
+
+### 六、下一步：让 profile 覆盖 prefill
+
+**两条路：**
+
+1. **`RADIANCE_PROFILE_EVERY=1`** —— 让每个 step 都 dump。但那对 prefill 无效（它只在 step 边界
+   触发，而 prefill 在 step 0 内部）。
+2. **改 `engine.cpp` 的触发条件** —— 让 `b->step == 0` 也 dump，或按 chunk 数触发。
+
+**第 2 条需要改代码，但只改一行（去掉 `b->step > 0`）。而那是安全的（只是多打一次 profile）。**
+
+**这一节的边界：它发现了盲区，但没有进入它。下一轮改那一行。**
