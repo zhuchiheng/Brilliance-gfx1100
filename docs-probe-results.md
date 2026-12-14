@@ -7435,3 +7435,65 @@ kernel」这一对上不一致。**
 
 **而这是这一百多轮里第 3 次「判定不可能 -> 找到纯配置解法」（前两次是第 106 节的 split 与第 152 节的
 稀疏 checkpoint）。**
+## 一百五十五、GPTQ 的 5 小时瓶颈与三个排除（2026-12-14）
+
+第一百五十四节让转换通过了声明，但执行时卡在 97.4% 达 45 分钟。这一节查清了原因并排除了三条捷径。
+
+### 一、不是卡死，是 GPTQ 无 Hessian 的回退路径
+
+    T0: CPU 2701s  文件 38.555 GiB
+    T1: CPU 2731s (+29.9s)  文件 +1.6 MB
+    T2: CPU 2761s (+29.9s)  文件 +0.0 MB
+    T3: CPU 2790s (+29.9s)  文件 +1.6 MB
+    T4: CPU 2820s (+30.0s)  文件 +0.0 MB
+
+**CPU 每 30 秒用满 30 秒（100%），而文件每 30 秒只长 1.6 MB。剩余 1.03 GiB 需要约 5.4 小时。**
+
+**那 1.03 GiB 是 256 个 MTP 专家（`1024x2048` bf16 = 4 MB 一个）。而 recipe 让它们走
+`gptq codes=u4 tcq=16 tcq_code=mad`，需要 Hessian；我没提供，所以走无 Gram 的回退 —— 每个专家
+做一次完整最小二乘拟合。**
+
+### 二、排除：`rtn` 代替 `gptq`
+
+    blk.40.ffn_gate_up_exps.*.weight rtn codes=u4 zero=u8 group=128 scale=bf16 transform=fwht128
+
+报错：
+
+    radiance: 'blk.40.ffn_gate_up_exps.0.weight' is u4*bf16[1x128]-u8[1x128]/fwht128,
+              and this layer's experts are served as i8a8h -- one table of experts takes one
+              encoding, and only a whole expert kept plain bf16 is served beside it.
+
+**所以 MTP 层的专家表只接受 `i8a8h`（trellis），`rtn` 的 u4 不行。而容器里那 256 个专家正是
+`trellis:codes=u4[1x1],scale=f32[1x*],trellis=i8{65536x1}`。**
+
+### 三、排除：`--gpus` 加速
+
+    E --gpus: rad-convert uses no GPU on Windows (by design, PREVIEW.md);
+              the quantisers run on the host and write the same ...
+
+**所以 GPTQ 在 Windows 上只能跑 CPU。**
+
+### 四、排除：`rtn` 用于全部 blk.40
+
+    libquant: blk.40.attn_qg.weight: codes=u3 is unsigned and no zero= was given:
+              an unsigned code needs a zero point
+
+**而加了 `zero=u8` 之后仍被拒（同样的 i8a8h 要求）。**
+
+### 五、所以只剩一条路：只换非专家，专家保持容器原样
+
+**关键洞察：容器里 256 个专家**已经是 trellis**，所以不需要重写它们。只需替换 29 个非专家张量
+（attn、qsa、shared_expert、gate、HC、fc、norms），而那些都是小权重。**
+
+    --changed changed_noexp.txt（29 个非专家）
+    --defer 'blk.40.ffn_gate_up_exps.*' --defer 'blk.40.ffn_down_exps.*'
+
+**声明通过（rc=0），正在执行。**
+
+### 六、这一节的意义
+
+**它把「5 小时的 GPTQ」缩成「29 个小权重的 GPTQ + 38 GiB 的拷贝」。而拷贝是 IO 而不是计算，
+应该几分钟。**
+
+**而代价是：新头变成「新 attn/qsa/HC/fc + 旧 256 专家」的混合体。接受率会怎样，未知 ——
+但那是可以测的，而 5 小时的等待不是。**
