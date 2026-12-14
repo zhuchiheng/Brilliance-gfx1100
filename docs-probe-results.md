@@ -2992,3 +2992,73 @@ state」这件事上 —— 而那是投机验证的语义要求（哪个 token 
 （16 chunks、67% 占用、每 chunk 6272 keys 低于 8192 cap）看起来已经在合理位置。
 
 **六十一节之后，400K decode 画像里占比超过 3% 的项全部查过了。**
+## 六十二、prefill 画像：attn 占 16.5%，而它扫的是完整历史（2026-12-14）
+
+前六十一节全在看 decode。目标说的是「decode 与 prefill 均不设上限」，而 prefill 从未看过。
+用同一份 `p400k2.log` 的第一个快照（纯 prefill 段，10044 ms）：
+
+    gemm_nt_q                    2473 ms  24.6%   5823 calls   425 us
+    moe_gemm_q                   2471 ms  24.6%   2560 calls   965 us
+    attn_paged_gate_had_quant    1653 ms  16.5%    320 calls  5165 us
+    hc_read                      1173 ms  11.7%   2592 calls   452 us
+    hc_write                      713 ms   7.1%   2560 calls   278 us
+    qsa_score                     442 ms   4.4%    320 calls  1381 us
+    gdn_chunk_scan                241 ms   2.4%    960 calls   251 us
+    kv_store_streamed             217 ms   2.2%    352 calls   616 us
+    qsa_select                    135 ms   1.3%    320 calls   423 us
+
+**prefill 的 attn 是 16.5%，比 decode 的 7.1% 高一倍多，而且是这里最大的非 GEMM 项。**
+
+### 它的几何与 decode 一样是 q_len = 1
+
+    prefill: attn_paged_gate_had_quant q_len=1 head_dim=256 gqa=8 ... max_ctx=409600
+    decode:  attn_paged_gate_had_quant q_len=1 head_dim=256 gqa=8 ... max_ctx=409600
+
+**同一个 kernel、同一份约束（`cAttnDecodeGhqH256G8Bs4I4r` 的 `C_LE("q_len", 8)`）。** 所以 prefill
+是逐 token 跑 attention 的，每 token 一次调用。
+
+### 但耗时差 12 倍，而这只能是扫的长度不同
+
+    decode:  ctx = 2048（QSA 压缩后的 topk x ratio）  ->  4 MB  ->  424.8 us  ->   9.9 GB/s
+    prefill: avg ctx ≈ 204800（完整历史的一半）      -> 400 MB  -> 5165 us    ->  81 GB/s
+
+**prefill 扫的是完整历史，不是 QSA 选的 topk。**
+
+### 这是矛盾，因为 QSA 在 prefill 时全都跑了
+
+    qsa_score      178 ms / 330 calls / 541 us
+    qsa_select      73 ms / 330 calls / 222 us
+    qsa_block_key   15 ms / 363 calls /  40 us
+    qsa_work        30 ms / 363 calls /  82 us
+    qsa_tail_store  14 ms / 363 calls /  39 us
+
+**score 和 select 都跑了 330 次，与 attention 的 320 次一一对应。** 也就是说 prefill 每个 token
+都算了 QSA 选择，然后 attention 却没有只读选中的那些 block。
+
+**这一节没有回答为什么。** 可能性：`qsa_select` 的输出在 prefill 时没被接进 attention 的
+`block_table`；或者 prefill 的 attention 走的是 dense 路径而注册名相同；或者 81 GB/s 本身就说明
+它在扫全量（400 MB 而不是 4 MB）。
+
+**如果 prefill 的 attention 能用上 topk，5165 us 会降到 52 us 量级，那一项从 1653 ms 变成 17 ms
+—— prefill 快 16%。** 这是到目前为止最大的一处疑点，而它需要下一轮去确认
+`qsa_select` 的输出去哪了。
+### 追加：源码里有一句直接相关的话
+
+`arch/common/rad_block_attn_gated_q.h` L74-77：
+
+    /* Context length up to which dense attention gives the same result, `budget + ratio - 1`.
+     * Below it every complete block is selected, the paths agree to the bit, and dense is cheaper
+     * at prefill (it reads each key once per query tile, sparse reads a table per query).
+     * Zero means always sparse. */
+
+`budget = 2048`（topk 512 × ratio 4），所以 `ctx < 2051` 时 dense 与 sparse 逐位相同，且 dense 更便宜
+—— **作者知道这件事，并且已经按 ctx 切换。**
+
+prefill 320 次调用处理 399072 token，每 call 约 1247 token，所以第 i 次调用的 `ctx ≈ i × 1247`。
+**只有 i = 0, 1 时 `ctx < 2051`，之后都该是 sparse。** 而实测平均 5165 us 一次。
+
+**如果后面 318 次真的是 sparse（每次只读 2048 个位置 = 4 MB），平均不可能停在 5165 us。** 所以要么
+阈值不是 2051，要么 prefill 的 `sel` 没接上，要么这个「平均」被少数几次巨大的 dense 调用拉高了。
+
+**这一节到此为止，没有结论。** 下一轮该做的是：在 `rad_block_attn_gated_q.h` 里把那个阈值和
+实际走的分支打出来（一次 trace，不是 400K 测量），看 prefill 到底 dense 了多少次。
