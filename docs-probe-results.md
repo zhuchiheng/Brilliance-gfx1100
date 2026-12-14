@@ -5193,3 +5193,47 @@ interval，而那是 prefix cache 的核心参数（改了会影响 TTFT 与命�
 
 **所以第八十三节那个「只能靠调度重排」的判断仍然成立，而重排的第一个候选（更大的 chunk）被
 prefix cache 的检查点粒度锁住了。**
+## 一百一十三、prefill-span 2 在这台机器上 OOM（2026-12-14）
+
+第一百一十二节发现 chunk 被 `checkpoint interval 2048` 锁住。这一节查了 `--checkpoint-interval`
+与 `--prefill-span` 两个参数 —— 后者正是为突破那个锁设计的。
+
+### 参数
+
+    --checkpoint-interval N   线性注意力的 state 检查点间隔，单位 token（默认 2048）
+    --prefill-span N          一步能携带几个检查点间隔，从 prompt 的第二个间隔起（默认 1）；
+                              需要 --max-num-batched-tokens 为 N 个间隔
+
+而 `core/sched/geometry.cpp` L38-39 的算式：
+
+    if (cfg.prefill_span <= 1 || cfg.checkpoint_interval <= 0) return cfg.max_tok;
+    const int64_t I = cfg.checkpoint_interval;
+    return std::max(std::min(cfg.max_tok, I), cfg.max_tok - (cfg.prefill_span - 1) * I);
+
+**所以 `span = 2`、`max_tok = 4096`、`I = 2048` 时，chunk 上限变成 `max(2048, 4096-2048) = 2048`**
+—— 还是 2048。要更大得让 `max_tok` 更大（比如 6144 给 `6144-2048 = 4096`）。
+
+### 但启动就 OOM 了
+
+配 `max-num-batched-tokens: 4096` + `prefill-span: 2` + `kv-host-tokens: 413696`：
+
+    E startup stopped: out of memory
+
+而日志的预算是：
+
+    device: this process may pin 11.15 GiB of host memory: the 13.15 GiB shared-memory budget / 1 device(s) - 2.00 GiB
+    fleet: host budget 20.86 GiB, held to the 11.15 GiB this process may pin
+
+**`prefill-span` 要为 span 个间隔预留 stage 缓冲，而当前配置已经把主机预算用满了**（`kv-host-tokens`
+411648 是为 2048 的 chunk 算的）。
+
+### 这一节排除的
+
+**「用 `--prefill-span` 把 prefill chunk 翻倍」在这台机器上不可行** —— 它需要成倍的 stage 缓冲，
+而 11.15 GiB 的主机预算已经被 400K 的 KV 主机镜像（411648 token）占满。
+
+**所以第一百一十二节的结论加固了一层：chunk 不只是被 checkpoint 粒度锁住，还被人机主机内存预算
+锁住。两条约束都在，改任何一条都不够。**
+
+**而这是第八十三节那个「prefill 剩余 1.2-1.4 倍靠调度重排」的第二个候选被排除**（第一个是单纯的
+chunk 变大）。
