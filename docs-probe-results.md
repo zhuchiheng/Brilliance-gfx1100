@@ -2697,3 +2697,66 @@ KV 搬入的尾巴上），后四次 219.9-223.3 与 65536 组的 203.1-233.9 �
 
 第二种更可能：第五十节算过 512 miss × 2080 B / 3.85 GB/s = 276 us，实测 copy 阶段 300 us，
 本来就接近「事务延迟」而不是「带宽」。ring 翻倍让 miss 少了 10%，但每个 miss 的延迟不变。
+## 五十五、qsa_score 在 decode 只有 53 GB/s，而它的读是串行的（2026-12-14）
+
+第五十二节把 `qsa_score` 修成 8.0%（480.6 us）。这一节把它的几何和读量测准了 —— 用
+`QSA_TRACE` 打印每个不同的 (M, nb)，只记 decode（M < 16）：
+
+    [qsa trace] M=4 nb=100355 n=128 heads=4 bk_ld=128 | tiles=6273 qt=1 tpw=4 gx=393 waves=1572
+
+### 读量比先前算的少四倍
+
+`bk` 是 `qsa_block_key` 的输出，**一个 block 一个 128 维向量，四个 indexer head 共享**
+（`qsa_block_key` 的注册说明：「M counts blocks and k is ratio times taller; one output row per
+ratio input rows」）。所以一个 block 的 key 是 128 × 2 = 256 字节，不是 4 个 head 各一份：
+
+    100355 blocks × 256 B = 24.5 MB
+    24.5 MB / 480.6 us = 53 GB/s
+
+**先前按「4 个 head 各 128 维」算出的 100 MB 是错的，那个数字让带宽看起来有 218 GB/s。**
+真实的 53 GB/s 是这张卡纯流式读的 6%，`read_patterns` 里 one-lane-row 的 12%。
+
+### 但差距不是带宽，是串行
+
+    每 wave: tpw=4 tiles × 16 blocks × 256 B = 16 KB
+    1572 waves / 384 槽位 = 4.1 轮
+    理论（435 GB/s）: 16 KB / 435 GB/s = 0.038 us 一 wave，4.1 轮 = 0.16 us
+    实测: 480.6 us
+
+**差 3000 倍。** 带宽解释不了这个，只有延迟能：kernel 的 tile 循环是
+
+    for (int b0 = wb0; b0 < bend; b0 += 16) {      // 一次一个 tile
+        const int pg = pg_next;                     // 上一轮预取的 page id
+        for (int ks = 0; ks < kMxKS; ++ks) kf[ks] = fragP(kp + ks * 16);   // 8 次读
+        pg_next = b + 16 < bend ? tab[b + 16] : -1; // 只预取下一个 id
+        for (ks) for (h) acc[h] = mma(kf[ks], qf[h][ks], acc[h]);          // 立刻用
+    }
+
+`pg_next` 预取的是**下一个 tile 的 page id**（L295-297 的注释说明了这一点），但**没有预取下一个
+tile 的 key 本身**。每个 tile 的 8 次 `fragP` 读完立刻进 MMA，下一个 tile 的读要等这一轮算完
+才发起。`tpw = 4` 意味着每 wave 有四个这样的串行段，而 4.1 轮里每轮都在重复它。
+
+### 下一步
+
+把 key 的读也预取一个 tile：维护 `kf_next[kMxKS]`，在处理 tile i 的 MMA 时读 tile i+1 的 key。
+寄存器代价是 8 个 `v16bf` = 32 个 VGPR（`v16bf` 是 8 个 dword 的 32 字节）。这与第四十五节
+`moe_gemm_q` 的 `apre`/`bpre` 双缓冲是同一个手法。
+
+**这一节没有做任何改动，只把「53 GB/s 且串行」这个事实钉住了。**
+### 试了：key 预取，无效
+
+按上面的思路实现了双缓冲（`kf_next[kMxKS]`，32 VGPR，在处理 tile i 的 MACs 前读 tile i+1 的
+key）。用新协议测（预热两次、五次中位）：
+
+    key 预取后   221.87 / 211.15 / 195.95 / 229.38 / 216.51   中位 216.51  var 1.17x
+    基线（第五十四节）                                         中位 219.89  var 1.15x
+
+**−1.5%，噪声内，改动已回退。**
+
+所以那 3000 倍的差距不是「读与 MAC 之间没有重叠」造成的。编译器在 `#pragma unroll` 之后本来
+就能把八个 `fragP` 的地址算完、把 load 提上去（这是 `moe_gemm_q` 注释里提过的同一件事：
+「left alone the scheduler hoists all eight steps' fragment reads ahead of the first WMMA」）。
+手动双缓冲没有增加任何重叠，只是多占 32 个寄存器。
+
+**这一节把「53 GB/s 且串行」钉住了，但没有解决它。** 下一个该查的是 `tpw = 4` 的四段之间
+为什么不能重叠 —— 那需要看 grid 与 occupancy，而不是循环内部。
