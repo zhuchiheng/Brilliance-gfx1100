@@ -8499,3 +8499,60 @@ prompt 上恰好接近最优。**
 
 **这是新目标的第 3 轮，而前 3 轮的实际产出是：清点 5 项候选、确认 1 项已有更好机制、发现 τ-自适应
 已实现。**
+## 一百七十、`09f8e5d` 的选择 reach：Radiance 无此问题，而 QSA 在 prefill 占 4.07%（2026-12-14）
+
+第一百六十九节之后还剩 `09f8e5d`（选择分数按请求 reach）。这一节评估了它。
+
+### 一、Strata 的改动
+
+    // a long prompt's rows hold its whole reach
+    // (a 1M prompt took 128 queries a batch instead of 256: +10% qsa select at 1M);
+    // the loan of a short one is unchanged
+    if (const int64_t init = core::qsa_kv_elastic_init_cells(); init > 0)
+        return std::min(full, std::max(init, g_sel_reach) / s.idx_block + 2);
+
+**思路：`qsa_select` 的 score 行数原本按**最大上下文**分配，导致 1M prompt 每批只能处理 128 query；
+按请求实际 reach 分配后恢复 256，1M 的 qsa select +10%。**
+
+### 二、而 Radiance 的公式不同
+
+    arch/common/rad_block_attn_gated_q.h L104-110:
+    static constexpr int64_t kQsaRows = 256;
+    int64_t qsa_rows()    const { return g.max_seqs > kQsaRows ? g.max_seqs : kQsaRows; }
+    int64_t qsa_gq_rows() const { return g.max_tok > qsa_rows() ? g.max_tok : qsa_rows(); }
+
+**Radiance 的行数是 `max(max_tok, max(max_seqs, 256))`，与**上下文长度无关**。**
+
+**所以 Radiance 没有 Strata 那个「按最大上下文分配导致 128 query/批」的问题 —— 它的行数由
+`max_tok`（chunk 大小 2048）决定，而不是 `max_ctx`（409600）。**
+
+**而实测也证实：`qsa_score n=128`、`qsa_select blocks=102400` —— 128 是分块宽度，不是被上下文
+挤压的结果。**
+
+### 三、而 QSA 在 prefill 的实际占比是 4.07%
+
+    dump #3（20333 ms，650 次调用）:
+      qsa_score    620.81 ms   3.053%
+      qsa_select   206.56 ms   1.016%
+      合计         827.37 ms   4.069%
+
+**所以即使让 QSA 快一倍，prefill 也只能省 2%。**
+
+**而 Strata 的 +10% 是「qsa select 本身快 10%」，不是端到端 10% —— 它的端到端收益远小于 10%。**
+
+### 四、这一节的结论
+
+**`09f8e5d` 不移植：Radiance 的行数公式已经与上下文解耦，而 QSA 的 prefill 占比只有 4.07%，
+上限收益 2%。**
+
+**而这一节顺带修正了上一轮的一个算错：我把单次 9.24 us 当成全部，而实际是 650 次 × 0.955 ms =
+620 ms。**
+
+### 五、新目标 4 轮的累计产出
+
+    第 167 轮  清点 3 引擎 + 上游，评估 5 项候选；确认 KV 预取已有更好机制
+    第 168 轮  发现 hipfire 的 τ-自适应 block 调制是唯一 20%+ 方案
+    第 169 轮  确认 Radiance 已实现 τ-自适应（更完整）；load_from 1 无收益（-1%）
+    第 170 轮  确认 09f8e5d 无此问题（行数与上下文已解耦）；QSA 占 prefill 4.07%
+
+**四项候选已评估，三项确认「本引擎已有或更优」，一项（τ-自适应）已实现但默认配置已接近最优。**
