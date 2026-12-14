@@ -5237,3 +5237,41 @@ prefix cache 的检查点粒度锁住了。**
 
 **而这是第八十三节那个「prefill 剩余 1.2-1.4 倍靠调度重排」的第二个候选被排除**（第一个是单纯的
 chunk 变大）。
+## 一百一十四、prefill-span 的 OOM 是主机内存不足，不是配置错误（2026-12-14）
+
+第一百一十三节把 `prefill-span: 2` 的 OOM 归给「stage 缓冲成倍」。这一节读到具体数字，原因更简单。
+
+### 数字
+
+    主机总内存    27.81 GiB
+    当前可用      10.86 GiB
+    swap 在用      1.50 GiB / 28.00 GiB
+    进程可 pin    11.15 GiB  （= 13.15 GiB 共享预算 / 1 device - 2.00 GiB 给 HIP）
+
+**可用 10.86 GiB < 可 pin 11.15 GiB，差 0.29 GiB。** 所以引擎要 pin 的比系统愿意给的少一点，
+启动就 OOM —— 与 `prefill-span` 要多少 stage 无关。
+
+### 占用内存的进程
+
+    DeepSeek Harness   1,598 MB
+    DeepSeek Harness     555 MB
+    Everything           465 MB
+    MsMpEng              450 MB
+    msedge               381 MB
+    wetype_server        365 MB
+
+**没有单个进程吃掉几个 GiB，是许多进程的累积。**
+
+### 这个发现的意义
+
+**它把「这台机器能跑多大的 prefill chunk」从「配置问题」变成了「主机内存余量问题」。** 而那个余量
+不是常数 —— 它随机器上还开着什么而变。
+
+**所以 `prefill-span: 2` 也许在更空的时候能跑，但那不是引擎的性质，是这台机器当下的状态。**
+而这正是为什么 400K 的 `kv-host-tokens: 411648` 是精心算过的：它把 11.15 GiB 用到了边。
+
+### 顺带一个结论
+
+**`kv-host-tokens: 411648` 不是保守值，是贴着上限的值。** 想通过 `prefill-span` 提高 prefill 吞吐，
+就得先在这台机器上腾出 0.3 GiB 以上的主机内存，而那只对单次实验有意义，对生产没有 ——
+生产的余量就是这么多。
