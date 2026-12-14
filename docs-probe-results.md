@@ -6989,3 +6989,94 @@ device-to-device 从 trunk lm_head 抽行，topk 之后经 map 转回。**
 
 **而可交付的是：新权重已经下载、校验、打包（848 MB GGUF + 4972 MB safetensors），等一台有空间的
 机器或一个已经转好的容器。**
+## 一百四十九、从源码构建后读真实元数据：容器**已经是**新 MTP-HC 头，我第一百四十八节又错了（2026-12-14）
+
+用户指出我一直用预编译的 `radiance.exe`，从没自己构建过。这一节构建了缺失的工具，并用
+`rad-info` 读了容器的真实结构 —— 第一百四十八节的判断被推翻。
+
+### 一、构建补齐了三个工具
+
+`tools/CMakeLists.txt` 注册了 6 个工具，而 `build-win/hip/bin` 只有 4 个 exe：
+
+    已有: rad-convert, rad-heat-replay, rad-kbench, rad-sidecar, radiance
+    缺的: rad-info, rad-drafter, rad-tune
+
+    ninja -C build-win/hip rad-info rad-drafter rad-tune
+
+**构建通过，现在 8 个 exe 齐了。** 而 `rad-info` 正是读容器元数据的工具。
+
+### 二、容器里真正的 MTP 层是 `blk.40`
+
+    blk.40.attn_k.weight              trellis:codes=u3[1x1],scale=f32[1x*]
+    blk.40.attn_qg.weight             trellis:codes=u3
+    blk.40.attn_v.weight              trellis:codes=u3
+    blk.40.attn_output.weight         trellis:codes=u4[1x1],scale=bf16[1x128]
+    blk.40.attn_k_norm.weight         bf16                 256
+    blk.40.attn_q_norm.weight         bf16                 256
+    blk.40.ffn_gate_inp.weight        bf16                 256x2048
+    blk.40.ffn_gate_shexp.weight      bf16                 1x2048
+    blk.40.ffn_gate_up_shexp.weight   trellis
+    blk.40.ffn_down_shexp.weight      i8*bf16[1x128]/fwht128   2048x512
+    blk.40.qsa_qk.weight              bf16                 640x2048
+    blk.40.qsa_q_norm.weight          bf16                 128
+    blk.40.qsa_k_norm.weight          bf16                 128
+
+**所以容器里的 MTP 层是一个**完整的 transformer 层**：attention（qg/k/v/output）+ QSA indexer
++ 共享专家 + 路由（256 专家）+ norms。**
+
+### 三、而 `mtp.*` 那些是 HC 混合与 fc
+
+    mtp.attn_hc_down.weight           fp8_e4m3*f32[1x128]   256x8192    2.06 MiB
+    mtp.attn_hc_inject.weight         bf16                  4x8192      64.00 KiB
+    mtp.attn_hc_norm.weight           bf16                  8192        16.00 KiB
+    mtp.attn_hc_up.weight             fp8_e4m3*f32[1x64]    8192x256    2.12 MiB
+    mtp.ffn_hc_{down,inject,norm,up}                         同上
+    mtp.output_hc_{down,norm,up}                             同上
+    mtp.draft_head.weight             u2*f16[1x128]-u8[1x128]  248320x2048  132.62 MiB
+    mtp.fc_embedding.weight           fp8_e4m3*f32[1x128]   2048x2048   4.12 MiB
+    mtp.fc_hidden.weight              fp8_e4m3*f32[1x128]   2048x2048   4.12 MiB
+    mtp.pre_fc_norm_embedding.weight  bf16                  2048        4.00 KiB
+    mtp.pre_fc_norm_hidden.weight     bf16                  8192        16.00 KiB
+
+**`8192 = 2048 x 4`（hc_count 4），所以 `_hc_*` 是 HC 的低秩混合矩阵。**
+
+### 四、所以第一百四十八节的判断是错的
+
+**那一节说「容器里 5 个 mtp 张量是旧头命名，与新的 31 个不兼容」。而真相是：**
+
+1. **`mtp.*` 前缀下的是 HC 混合矩阵与 fc，共 14 个张量；**
+2. **MTP 层的 attention/专家/QSA 编在 `blk.40.*` 下，共 13 个张量；**
+3. **两者合起来就是新头的完整结构 —— 容器已经是新头。**
+
+**而我第一百四十八节只 grep 了 `mtp\.` 前缀，漏掉了 `blk.40.*` —— 那是同一个层。**
+
+### 五、真实元数据（`rad-info --meta`）
+
+    n_vocab                                       248320
+    n_expert                                      256
+    n_expert_used                                 8
+    text_config.hc_count                          4
+    text_config.hc_lowrank                        256
+    text_config.hidden_size                       2048
+    text_config.full_attention_interval           4
+    text_config.indexer_budget                    2048
+    text_config.indexer_head_dim                  128
+    text_config.indexer_n_heads                   4
+    text_config.linear_num_key_heads              16
+    text_config.linear_num_value_heads            32
+    text_config.mtp.hybrid                        1
+    text_config.mtp.num_hidden_layers             1
+    text_config.mtp_num_hidden_layers             1
+
+**而我之前猜的 `n_expert 512`、`indexer_budget 512` 都是错的（真实是 256 与 2048）。**
+
+**教训：预编译的 exe 让我少了一个读元数据的工具，而缺那个工具时我用猜的。**
+
+### 六、那新 MTP 权重还有什么价值
+
+**新头是 512 专家，我的容器是 256 专家。所以新头的专家**多一倍**。**
+
+**而接受率差异（49%/15% -> 68%/55%）来自**权重版本**，不是架构 —— 架构两边都是 HC + QSA + 专家。**
+
+**所以「换新权重」的正确做法是：把新头的 512 专家**投影/合并**到 256 专家（或改架构支持 512），
+那是真正需要做的事，而不是我第一百四十八节说的「重新转换 360 GB checkpoint」。**
