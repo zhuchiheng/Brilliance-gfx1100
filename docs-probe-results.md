@@ -9029,3 +9029,82 @@ gather/scatter 只占 1.2%。**
 **12 项全部评估完毕，全部确认「本引擎已有、语义不同、或硬件受限」。**
 
 **而基线完好：8K 中位 433.19（5 次）、kbench 2116/2116+1 skip、哈希 E7E46DAD1DEA982B。**
+## 一百七十八、撤回「上游无 kernel 改动」：0.4.6 新增 IQR-V1 table 路径，但我的容器是 trellis（2026-12-14）
+
+第一百六十七节说「上游 0.4.6 之后无 kernel 改动」。这一节核对了 0.4.3 到 0.4.6 的完整 diff，那个
+判断是**错的**。
+
+### 一、上游在 arch/ 与 lib*/ 有 21059 行改动（117 文件）
+
+    git diff --stat 82d2e44..151f255 -- arch/ libr3d/ libr4d/ libhalo/ libgeneric/ libavx/ libref/
+    117 files changed, 21059 insertions(+), 1697 deletions(-)
+
+**而其中 `libr3d/`（gfx11 主库）有 5 个文件：**
+
+    libr3d/r3d_rows.cpp          | 19 ++++-
+    libr3d/r3dh_gemm_iqr.hip     | 39 +++++++++++++++------
+    libr3d/r3dh_iqr.h            |  6 ++--
+    libr3d/r3dh_moe_gemm_iqr.hip | 10 ++++----
+    libr3d/r3dh_moe_gemm_q.hip   |  7 +++++++
+
+**而 `libhalo/` 有对应的 5 个文件（+58 行）。**
+
+**而 `r3dh_gemm_iqr.hip` 与 `halo_gemm_iqr.hip` 正是 decode 的 `gemm_nt_q`（22.8%）与
+`moe_gemm_q`（23.4%）的核心 kernel。**
+
+### 二、改动的内容：新增 IQR-V1 table 路径
+
+    -    static_assert(D::MAD && ...);
+    +    static_assert((D::MAD || F::KIND == kTable) && ...);
+    +    __shared__ __attribute__((aligned(16))) int8_t s_tab[D::kTab];
+    +    if constexpr (!D::MAD) {
+    +        c.tab = s_tab;
+    +        D::stage(s_tab, c, tid, KW * kWave);
+    +        __syncthreads();
+    +    }
+    +        if constexpr (!D::MAD) {
+    +            D::rows(cur, c, 1.0f, w);
+    +            for (uint32_t q = 0; q < 16; ++q) {
+    +                const int d = __builtin_amdgcn_sudot4(true, (int)w[q], true, (int)xv[0], 0, false);
+    +                acc[q][0] = fmaf((float)d, bscale(sp[q]) * as[0], acc[q][0]);
+    +            }
+
+**这是**用 `sudot4` 替代 trellis 解码的 IQR-V1 table 路径** —— 正是「减少解码指令」的方向，
+而 `moe_gemm_q` 的 23.4% 就是解码成本。**
+
+### 三、而它需要 `F::KIND == kTable`，我的容器是 `trellis`
+
+    我的容器:  trellis:codes=u4[1x1],scale=f32[1x*],trellis=i8{65536x1},trellis.mad=u32{2x1}
+
+**有 `trellis.mad` => `D::MAD` 为真 => 走原来的 trellis 路径，不走新的 `kTable` 路径。**
+
+**所以要受益，必须把容器重新量化成 IQR-V1 table 格式 —— 那是 39.8 GiB 的重转，数小时。**
+
+### 四、这是本项目 12 轮里第一个「真实的、未合入的优化机会」
+
+**前面的 11 项都是「已有或不可移植」，而这一项不同：**
+
+    上游新增了 kTable + sudot4 路径（可能比 trellis 解码快）
+    而我的容器是 trellis 格式
+    => 需要重新量化才能受益
+
+**而收益未知（上游没给数字），成本是数小时的转换 + 可能改变输出（哈希）。**
+
+### 五、所以下一步是一个明确的实验
+
+**查 `rad-convert` 是否支持输出 IQR-V1 table 格式，以及它的 recipe 写法。**
+
+**若支持，那是一个值得做的实验：**
+- **成本：数小时转换**
+- **收益：`moe_gemm_q`（23.4%）+ `gemm_nt_q`（22.8%）= 46.2% 的 op 可能变快**
+- **风险：哈希可能变（若 sudot4 与 trellis 解码不等价）**
+
+**而第一百四十节说过 `sudot4` 本地已在 5 个文件使用 —— 所以它在 IQR 路径里已经存在，只是
+`kTable` 是新的布局。**
+
+### 六、这一节的教训
+
+**「上游无 kernel 改动」这个判断，我基于 `git log` 的提交标题就下了结论，而没有 diff 具体目录。
+而实际有 21059 行改动。**
+
+**这是本项目第 8 次「结论下得太早」，而这次差一点漏掉一个真实的优化机会。**
