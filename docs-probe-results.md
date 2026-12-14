@@ -8556,3 +8556,71 @@ prompt 上恰好接近最优。**
     第 170 轮  确认 09f8e5d 无此问题（行数与上下文已解耦）；QSA 占 prefill 4.07%
 
 **四项候选已评估，三项确认「本引擎已有或更优」，一项（τ-自适应）已实现但默认配置已接近最优。**
+## 一百七十一、8K prefill 慢 26% 的根因：chunk 被 VRAM 锁在 2048，而 Strata 用 8192（2026-12-14）
+
+目标记录「8K prefill 慢 26%」。这一节查了根因。
+
+### 一、Strata 用 `--prefill 8192`，Radiance 是 2048
+
+    Strata README: Run configs: docs/qwen4/strata-qwen4-best-1gpu.json
+                   (--prefill 8192, --max-context ...)
+                   --prefill 16384, --max-context 1048576 --kv-grow, GPU_MAX_HW_QUEUES=8
+
+    Radiance:      I chunk geometry: ... checkpoint interval 2048, max_tok 2048
+                   -> prefill chunks of at most 2048
+
+**所以 chunk 差 4 倍。**
+
+### 二、而 chunk 由两件事锁住
+
+`core/sched/geometry.cpp` L38-39：
+
+    if (cfg.prefill_span <= 1 || cfg.checkpoint_interval <= 0) return cfg.max_tok;
+    const int64_t I = cfg.checkpoint_interval;
+    return std::max(std::min(cfg.max_tok, I), cfg.max_tok - (cfg.prefill_span - 1) * I);
+
+**所以 `checkpoint_interval = 0` 时直接返回 `max_tok`，不受间隔限制。**
+
+**而试 `checkpoint-interval: 0` + `max-num-batched-tokens: 4096`：**
+
+    E startup stopped: out of memory
+
+**那是第一百一十七节已经算清的：`max_tok 4096` 让 activation arena 扩到 2.58 GiB，而 VRAM 余量
+只有 1.35 GiB（claimable 20.74 - vram_weights 19.39）。**
+
+### 三、所以 8K prefill 的 26% 差距是 VRAM 造成的，不是调度
+
+**Strata 能开 8192 是因为它的模型是 Q4_K_M（约 20 GB），而 Radiance 用 IQ4R-V4 加 15.54 GiB 常驻
+专家，VRAM 已满。**
+
+**所以这不是「移植一个参数」能解决的 —— 需要换更小的模型格式，或减少专家常驻。**
+
+### 四、而 8K 这个尺寸本身让差距更明显
+
+    8K prefill:  1330 ms / 6980 token = 190.5 us/token  (5248 tok/s)
+    27K prefill: 4611 ms / 27876 token = 165.4 us/token (6046 tok/s)
+
+**8K 的 us/token 比 27K 高 15%，因为固定开销（kernel launch、权重首读）摊不开。**
+
+**而 Strata 的 8192 chunk 让 8K 只跑 1 个 chunk，而 Radiance 的 2048 要跑 4 个 —— 4 倍的固定开销。**
+
+### 五、这一节的结论
+
+**「8K prefill 慢 26%」的根因是 chunk 2048 vs 8192，而 Radiance 的 chunk 被 VRAM 锁住（第 117、
+一百二十六节已算清：arena 要 2.58 GiB 而只剩 1.35 GiB）。**
+
+**所以这个差距不可通过配置消除，除非：**
+1. **换更小的模型格式**（Q4_K_M 约 20 GB vs 当前 39.8 GiB）
+2. **减少专家常驻**（15.54 GiB → 更小，但那会让 decode 变慢）
+
+**两者都是权衡，不是免费的优化。**
+
+### 六、新目标 5 轮的累计产出
+
+    第 167 轮  清点 3 引擎 + 上游，5 项候选；KV 预取已有更好机制
+    第 168 轮  hipfire 的 τ-自适应是唯一 20%+ 方案
+    第 169 轮  Radiance 已实现 τ-自适应（更完整）；load_from 1 无收益
+    第 170 轮  09f8e5d 无此问题；QSA 占 prefill 4.07%
+    第 171 轮  8K prefill 慢 26% 的根因是 chunk 2048 vs 8192，被 VRAM 锁住
+
+**五项候选与一项对标差距全部查清，而四项确认「本引擎已有或受硬件限制」。**
