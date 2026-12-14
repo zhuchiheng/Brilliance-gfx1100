@@ -4007,3 +4007,42 @@ blocks/CU，GPU 会拿新 block 填补先结束的，所以尾延迟被摊掉了
 
 **`kv_heads = 2` 这个数之前所有涉及 attention 的推算都错了**（我一直在用 gqa=8 或 kv_heads=8）。
 而「prefill 把 token 当序列」这个事实解释了为什么 `q_len` 的约束看起来对不上 —— 它确实一直是 1。
+## 八十六、n_tok 分布会随运行整体变化，不是固定常数（2026-12-14）
+
+第八十一节测到 `n_tok` 分布 `{3: 2, 4: 221, 8: 47}`（mean 4.69），并据此说「lawless 行固定 3 轮」。
+这一节用 `temperature` 的三种写法各跑一次，得到完全不同的分布：
+
+    显式 temp=0     228.99 tok/s  n=100
+    不传 temp       233.24 tok/s  n=100
+    temp=0.001      194.92 tok/s  n=100
+
+    n_tok 分布: {2: 1, 3: 10, 4: 9, 5: 1, 8: 33}   mean=6.24
+
+**三次请求都在高态（195-233），而分布是 3 到 8 混合，不是全程 4。**
+
+**所以第八十一节那个「全程 4」不是这个配置的常态，而是某些运行的形态。** 而 `temperature` 的
+三种写法都没有把运行推到低态。
+
+### mode 的来源
+
+`lawless` 来自 `couple_draw_stage_[i].mode != 1`（`engine_draft.cpp` L829），而 `mode` 的定义在
+`abi/rad_spechub.h` L24：
+
+    * the advance writes, checked against RadBatch::seq_ids. `mode` 1 samples x~Q; 0 keeps the greedy
+
+**`couple_draw_stage_` 是设备侧回读的（`rad_dev_alloc(..., RAD_MEM_HOST_PINNED)` 后由 advance
+写），写入方在 spechub 插件的 kernel 里。** 这一节没有找到那个写入点。
+
+### 这一节确认与未确认的
+
+**确认：`n_tok` 的分布不是常数，会随运行整体在「3-8 混合」与「全程 4」之间切换。** 所以第八十一
+节把一个运行形态当成了固定规律。
+
+**未确认：什么把运行推到「全程 4」。** `temperature` 的三种写法都不是开关；剩下的候选是
+spechub 里 `mode` 的写入条件，那需要读插件代码（`spechub/` 下的 kernel）。
+
+### 对测速的影响
+
+**低态（全程 4）与高态（3-8 混合）差 2.3 倍，而它不由请求参数决定。** 这意味着任何「改动前后
+对比」如果两边落在不同的运行形态上，结论就是反的。**第 77 节那个「1.44x 方差」是这个切换的
+偶然结果，不是稳定的协议。**
