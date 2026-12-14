@@ -8824,3 +8824,81 @@ slab」）。**
 
 **九轮的结论：三个引擎里最有价值的方案（τ-自适应）本引擎已实现且更完整；唯一的对标差距
 （8K prefill 慢 26%）受两个互斥的 VRAM 约束，本机无法消除。**
+## 一百七十五、`draft-depth-stop` 降到 0.1 无收益：hipfire 的 0.1 是单轮截断而非乘积（2026-12-14）
+
+第一百六十七节把 hipfire 的 `conf_threshold` 当作候选。这一节读了它的扫参数据并测了对应配置。
+
+### 一、hipfire 的扫参数据
+
+    conf sweep (gfx1151, qwen3-8b, max=256, fresh-proc, warmed)
+    code:  0.05->26.7  0.1->26.7  0.2->26.8  0.3->26.3  0.5->22.6  0.7->18.8
+    prose: 0.05->26.5  0.1->26.5  0.2->23.8  0.3->22.8  0.5->17.7  0.7->16.8
+    AR baseline 23.8 -> DSpark greedy@0.1 is +12% vs AR
+
+    => 0.1 is optimal on both prompt types; higher over-truncates
+
+**而它的 `conf_threshold` 语义（笔记原文）：**
+
+    "budget" = conf_threshold - the only real tunable.
+    Confidence cutoff that truncates the drafted block before verify.
+
+**所以它是**起草之后、验证之前**的截断阈值，作用在**单轮**置信度上。**
+
+### 二、而 Radiance 的 `conf` 是乘积
+
+    core/sched/draft_depth.h L178: r->conf *= s;          /* 每轮相乘 */
+    L195:                          go = r->conf >= c.stop;  /* 与 0.85 比 */
+
+**而 `s` 是单轮的 `max_x Q_i(x)` 或 `Q_i(x_i)`（通常 0.5-0.9）。**
+
+**所以 0.85 的乘积阈值意味着：**
+
+    s=0.7: 0.7^1 = 0.70 < 0.85  => 第 1 轮就停
+    s=0.9: 0.9^1 = 0.90 >= 0.85, 0.9^2 = 0.81 < 0.85  => 第 2 轮停
+
+**即 `stop=0.85` 把深度限制在 1-2 轮。而 hipfire 的 0.1 等价于乘积 0.1^7 = 1e-7，即几乎不截断。**
+
+**所以两个参数**语义不同**：一个是乘积阈值（Radiance），一个是单轮阈值（hipfire）。**
+
+### 三、测 stop = 0.1
+
+    stop=0.85（基线，5 次）: 中位 433.19  范围 430.96-433.69
+    stop=0.1  （3 次）:      中位 430.68  范围 429.61-431.24
+    哈希: E7E46DAD1DEA982B（不变）
+
+**两者范围重叠，stop=0.1 略低 0.6%。所以降低乘积阈值**没有收益**。**
+
+### 四、为什么
+
+**因为 Radiance 的 `draft-depth: adaptive` 已经在用**校准表**（第一百六十九节的
+`draft_depth_online_chain`）把 `conf` 映射到实际接受率，而 `stop` 只是那个映射的**输入阈值**。**
+
+**而校准表会自适应：如果 `conf` 低但实际接受率高，校准会把低 `conf` 映射到高接受率，于是规则
+仍然会起草。**
+
+**所以「降低 stop」在本引擎里不是有效的杠杆 —— 真正的杠杆是校准表，而它已经在线学习。**
+
+### 五、这一节的结论
+
+**hipfire 的 `conf_threshold=0.1` 与 Radiance 的 `draft-depth-stop=0.85` **不可比**：**
+
+    前者: 单轮置信度截断（起草之后）
+    后者: 乘积置信度阈值（起草之前，且已被在线校准表修正）
+
+**而实测 stop=0.1 无收益（-0.6%，噪声内）。**
+
+**所以这个候选不移植。**
+
+### 六、新目标 10 轮的累计产出
+
+    第 167 轮  清点 3 引擎 + 上游，5 项候选
+    第 168 轮  hipfire 的 τ-自适应是唯一 20%+ 方案
+    第 169 轮  Radiance 已实现 τ-自适应；load_from 1 无收益
+    第 170 轮  09f8e5d 无此问题；QSA 占 prefill 4.07%
+    第 171 轮  8K 差距根因是 chunk 2048 vs 8192
+    第 172 轮  三次腾 VRAM 尝试失败，账目精确到 0.17 GiB
+    第 173 轮  arena 上限来自 KV 借贷
+    第 174 轮  四次 chunk 尝试失败，两个约束互斥
+    第 175 轮  draft-depth-stop 0.1 无收益；两参数语义不同
+
+**而 kbench 通过：2116 checked / 2116 passed / 1 skipped（即基线 2117）。**
