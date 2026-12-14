@@ -3103,3 +3103,46 @@ score 和 select，怀疑它没被用上。
 有效，是因为那些在 core 里；而 `arch/` 下的改动必须重编那个 DLL。这一轮为此浪费了三次编译。
 
 **验证方法**：`[System.IO.File]::ReadAllBytes` 扫 exe/dll 找 trace 字符串，一秒就知道编进去没有。
+## 六十四、prefill 的 attention 是批处理的，kQsaRows = 256（2026-12-14）
+
+第六十三节留下「逐 token 跑」的猜测，这一节查了 `arch/common/rad_block_attn_gated_q.h` L97-105：
+
+    /* Query rows per sparse attention launch, a scratch budget. The decode kernel's split-KV
+     * partials are sized at declare from `max_seqs` and `q_len`, so issuing more rows than
+     * `max_seqs` means declaring a larger value, which grows the scratch arena ... about 32 MiB at
+     * 256 rows on this model, 63 MiB at 512, 253 MiB at 2048. With max_seqs alone,
+     * `--max-num-seqs 4` would split a 2048-token prefill chunk into 512 launches per layer;
+     * 256 makes it 8, past which launch cost no longer matters. */
+    static constexpr int64_t kQsaRows = 256;
+    int64_t qsa_rows() const { return g.max_seqs > kQsaRows ? g.max_seqs : kQsaRows; }
+
+**作者已经算过这笔账：2048 行一批会要 253 MiB scratch，256 行只要 32 MiB，而 256 行时 launch
+开销已经不重要。**
+
+### 与 profile 对账
+
+    prefill attention: 320 calls / 399072 token = 1247 token a call
+    40 层 × 8 个 chunk = 320
+
+所以一次调用处理的是**整个 chunk（约 1247 token）**，不是一行。profile 里的 `q_len=1` 是声明
+的最小值（`C_LE("q_len", 8)` 那条约束），不是每次 launch 的行数 —— `qsa_rows()` 把它抬到 256。
+
+**第六十三节「逐 token 跑」的推断撤回。批处理是做的。**
+
+### 所以 4.05 TFLOPS 是批处理之后的真实效率
+
+    399072 token × 2048 位置 × 256 dim × 16 heads × 2 = 6.7 TFLOP / 1653 ms = 4.05 TFLOPS
+
+**既不是带宽（0.8 GB/s），也不是算力（6.6%），也不是批处理缺失。** 那剩下的解释只有
+occupancy 或每个 query 的 topk 表不同导致的分支发散 —— 而这两者都需要 profiler，本机没有
+（第四十五节：rocprofiler-sdk 的 Windows 支持只在未合并的 PR 里）。
+
+### 上游对照
+
+flashinfer 的 Qwen 3.8 Flash-Next 文档（`docs/experimental/qwen_3_8_block.md`）说的是同一个设计：
+prefill 走 indexer 的 EXTEND 形式，一次处理「behind its cached prefix 的整个 chunk」，
+`prefill` 就是空前缀下的同一形式。**所以批处理这件事两边一致，没有可抄的增量。**
+
+**这一节之后，prefill 的 attention 没有已知的可提取空间。** 16.5% 的占比是真的，但它既不是
+实现缺陷也不是配置错误 —— 4.05 TFLOPS 是这个形状（每 query 2048 位置、16 head、256 dim）在
+这张卡上的实际水平，而定位它需要本机没有的 profiler。
