@@ -4774,3 +4774,49 @@ argmax，于是文本分叉。
 `sh_key` 是动态 LDS、能不能扩到 102400 个 uint32（400 KiB，超过 64 KiB 的 LDS 上限）。
 
 **所以 `cached=true` 在 400K 不可能。缺陷只能在未缓存路径里。**
+## 一百零三、把 QSA 链路的三个 kernel 都读了：逻辑全确定（2026-12-14）
+
+第一百零二节把范围收到 `qsa_select` 的未缓存 emit。这一节读了它上游的两个 kernel。
+
+### qsa_score 是逐位确定的
+
+`libhalo/halo_qsa_score_bf16.hip` L185-209：
+
+    float dv[HEADS];
+    for (h) { float d = 0.0f; for (j) d = fmaf(qv[mi][h][j], kv[j], d); dv[h] = d; }
+    for (h) dv[h] += swap16(dv[h]);                    /* xor 16 */
+    for (h) dv[h] = halo_dpp_xor_add<0x168>(dv[h]);    /* xor 8  */
+    ... xor 4, xor 2, xor 1 ...
+    float s = 0.0f; for (h) s += fmaxf(dv[h], 0.0f);
+    if (lane == 0) out[(m + mi) * out_ld + b] = s * inv;
+
+**固定 fmaf 链、固定的 DPP xor 树（16→8→4→2→1）、固定的 head 求和顺序、单线程写。没有
+`atomicAdd`。** L185 的注释也写着「the same order, so bit-identical」。
+
+### qsa_block_key 也没有原子操作
+
+它的算法是 `mean over ratio keys → bf16 → RMSNorm → rope`，注释说明了每一步的舍入（mean 先圆到
+bf16 再 norm，因为参考实现如此）。**没有原子操作，没有跨 block 归约。**
+
+### 所以三个 kernel 的逻辑都是确定的
+
+`bk` 确定 → `qsa_score` 确定 → `qsa_select` 的输入确定 → 它的 emit 逻辑（第一百节读过）也确定。
+
+**而 400K 的 logits 仍在变。所以要么是某个我没读到的路径（比如 `cached=false` 时 `keyof` 的
+重复求值踩到了某个竞态），要么缺陷不在 QSA 链路里。**
+
+### 这一节的失败
+
+**想在 `qsa_select` 的 emit 后 dump `sel` 表做直接观测，但 `hipMemcpy` / `hipMemcpyAsync` 在这个
+编译单元里都不可用**（libgeneric 的 .hip 被当作 device 代码编译，host 侧的内存拷贝 API 不在作用域
+里）。改了两次都编译失败，改动已回退。
+
+**所以「表是否相同」这个决定性观测仍然没做成。** 而它是唯一能分开「selection 不同」与「KV 内容
+不同」的办法。
+
+### 下一步
+
+**在 `gen_qsa_select_bf16.hip` 里做 host 侧 dump 需要走 `gen_common.h` 的机制**（其他 kernel 用
+`hipMemcpy2DAsync`，那是 host 侧的 emit 函数里才可用的）。而 emit 函数是 `gen_qsa_select_bf16_emit`，
+它是普通 C++ 函数而不是 kernel —— **所以 dump 应该加在那里，不是加在 `GEN_QSEL` 之后。** 这一轮
+加错了位置。
