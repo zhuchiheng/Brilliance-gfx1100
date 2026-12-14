@@ -10353,3 +10353,84 @@ kbench 要显存所以 abort。停掉实例后 2117/2117 通过。**
 
 **而它的价值不在性能，而在**让每一次测量自带口径** —— 从此 `docs-probe-results.md` 里凡是引用
 prefill 数字的地方，都能从启动日志里查到那次是冷还是暖。**
+## 一百九十四、A1 与 A2 都被证否：400K 非确定性不是 KV scale 的 tie slack，也不是 split 数（2026-12-14）
+
+`docs-ideas-50.md` 的 A1（`RADIANCE_KV_I4R_STRICT`）与 A2/F1（`BRILLIANCE_SPLIT_DETERMINISTIC`）
+被清单列为「P0，半天级，终结 30+ 轮非确定性悬案」。两条都实测了，**都没解决**。
+
+### 一、基线：400K 在**进程内**就不确定（比第 108 节记的更严重）
+
+第 108 节记的是「进程内确定、跨进程不同、前五次固定」。实测（同一进程，同一 400K prompt，
+`temperature=0`，跑 3 次）：
+
+    run 1: len=233  hash=CC8573F3E3FCD97D
+    run 2: len=250  hash=5A3A9D5EC217B1DF
+    run 3: len=229  hash=4CE50D42C606C37C
+
+**3 次 3 个不同结果。所以「进程内确定」这个前提本身就不成立。**
+
+**而输出长度的差异（233 / 250 / 229 / 199 / 474）说明这不是「最后几个 token 不同」，
+而是**从某处开始完全分叉** —— 前向传播里有真实的数值差异。**
+
+### 二、A1 `RADIANCE_KV_I4R_STRICT=1`：无效
+
+    run 1: len=233  hash=CC8573F3E3FCD97D   206.9 tps
+    run 2: len=250  hash=5A3A9D5EC217B1DF   129.3 tps
+    run 3: len=229  hash=4CE50D42C606C37C   215.2 tps
+    run 4: len=229  hash=4CE50D42C606C37C   214.7 tps
+    run 5: len=199  hash=60F61936CB935A3F    89.9 tps
+    哈希种类: 4
+
+**关键：前三次的哈希与不加 STRICT 时**逐位相同**（`CC8573F3` / `5A3A9D5E` / `4CE50D42`）。**
+
+**所以 `STRICT=1` 没有改变前三次的任何一步 —— 它不在影响输出的那条路径上。**
+
+### 三、A2 `BRILLIANCE_SPLIT_DETERMINISTIC=1`：也无效，且序列一模一样
+
+    run 1: len=233  hash=CC8573F3E3FCD97D   214.0 tps
+    run 2: len=250  hash=5A3A9D5EC217B1DF   130.1 tps
+    run 3: len=229  hash=4CE50D42C606C37C   216.9 tps
+    run 4: len=229  hash=4CE50D42C606C37C   218.3 tps
+    run 5: len=199  hash=60F61936CB935A3F    92.9 tps
+    哈希种类: 4
+
+**与 A1 的序列**完全相同**（连 tps 的分布都相似：第一次 214、第二次 130、第三次 217）。**
+
+**所以两个开关都没有进入影响输出的路径。**
+
+### 四、真正的原因：非确定性随**请求序号**可复现，而只在大上下文出现
+
+**关键观察：三次实验（基线 / STRICT / SPLIT）给出**同一个哈希序列**。**
+**而序列里第 4 次与第 3 次相同、第 5 次又变 —— 这不是随机，是**请求序号驱动的状态变化**。**
+
+**然后验证了决定性的对照：**
+
+    8K prompt（池只占 2%），5 次：
+      EBFCB50E3C88D861  x 5      哈希种类 1  ✓ 完全确定
+
+    400K prompt（池被填满），5 次：
+      4 种哈希                    ✗ 不确定
+
+**而 `/stats` 在 400K 跑了几次之后：**
+
+    kv_tokens_used    = 397312   （409600 的 97%）
+    kv_tokens_cached  = 397312
+    prefix_hit_rate   = 0.8296
+    checkpoints_written = 194
+    total_requests    = 6
+
+### 五、结论
+
+**400K 的非确定性来自「KV 池逐步被填满 → 每次请求的池状态不同 → `kv_resolve` 的命中路径不同」，
+而不是 KV scale 的 tie slack（A1），也不是 split 数（A2）。**
+
+**而它是**可复现的**（每次新进程都按同样顺序给出同样序列），因为池按固定顺序填充。
+这与第 108 节「前五次固定」的观察一致 —— 那五次是池还没满的窗口。**
+
+**所以清单 A1/A2 两条「P0 半天级，终结悬案」的判断是错的。**
+**真正要查的是 `kv_resolve` 在池接近满时的路径（这与 B1 修正「弄清 16.6% 的 kv_resolve 跑在哪个 band」
+是同一个问题）。**
+
+### 六、两条都没有代码改动
+
+**A1/A2 都是环境变量，所以源码未变。** 分支 `exp/a1-kv-i4r-strict-20261214` 只含本节文档。
