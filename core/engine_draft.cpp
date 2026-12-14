@@ -846,6 +846,18 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
         if (adepth && rd >= 2) {
             const int need = draft_depth_need(depth_cfg_, rd);
             if (need >= 1) RAD_TRY(depth_observe_upto(need, n, so));
+            /* BRILLIANCE (DRAFT_TRACE2): the loop this decision sits in. Section 80's trace inside
+             * draft_depth_go never fired, so first establish which branch runs and what the row
+             * looks like on entry -- depth, seen, conf, done -- before looking at the comparison. */
+            static const bool dtr2 = std::getenv("DRAFT_TRACE2") != nullptr;
+            if (dtr2 && rd <= 9) {
+                fprintf(stderr, "[draft trace2] rd=%d n=%d need=%d load_step=%d load=%d from=%d "
+                                "row0 depth=%d seen=%d conf=%.6f done=%d lawless=%d\n",
+                        rd, n, need, (int)depth_load_step_, (int)depth_cfg_.load,
+                        depth_cfg_.load_from, (int)depth_row_[0].depth, (int)depth_row_[0].seen,
+                        depth_row_[0].conf, (int)depth_row_[0].done, (int)depth_row_[0].lawless);
+                fflush(stderr);
+            }
             bool any = false;
             if (depth_load_step_)
                 any = draft_depth_go_load(depth_cfg_, depth_row_.data(), n, rd, depth_other_rows_);
