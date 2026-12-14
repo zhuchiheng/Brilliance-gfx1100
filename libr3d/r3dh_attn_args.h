@@ -219,7 +219,15 @@ static inline int fill_paged_row(const RadArgs* a, HaloArgs* r, int expect_head_
     r->max_ctx = (int)mc;
 
     /* Set by the caller from the tuned `splits`; 0 means libhalo's own split law. */
+    /* BRILLIANCE (ATTN_SPLITS): the split count, forced. The law sizes it from max_ctx (409600
+     * here) while the walk is sized from the device-side seqused_k -- after QSA compression that is
+     * 2048, so ntl = 32 tiles over 24 splits leaves tps = 2 and only 16 splits with work: 128 of
+     * 384 SIMD slots. This overrides it so the cost of that mismatch can be measured. */
     r->splits = 0;
+    if (const char* sp = getenv("ATTN_SPLITS")) {
+        const int v = atoi(sp);
+        if (v > 0 && v <= 256) r->splits = v;
+    }
     r->chain = r3dh_geti_or(a, "chain", 0) != 0 ? 1 : 0;
     return RAD_OK;
 }
