@@ -1539,3 +1539,26 @@ kv_resolve 占 16.6%，走 avx_kv_resolve」——**前半句对，后半句的�
 **一个占 3-5% 的项，即使快 5% 也只有 0.15-0.27% —— 低于任何可信门槛。**
 
 **⇒ C1 关闭（收益上限低于噪声）。**
+### 5.7 I9 与 I10 关闭（2026-12-14，第 199-200 节）
+
+**两条都基于「我们的专家池有换入换出」这个前提，而实测证明**没有**：**
+
+    /stats.experts:
+      n_units        = 10496   (41 层 x 256 专家)
+      bytes          = 15.51 GiB
+      movable        = 0       ← 没有可移动单元
+      heat           = False
+      promotions     = 0
+      demotions      = 0
+      layer_resident = 256 x 41   （每层全驻）
+      layer_missed   = 0 x 41     （每层零 miss）
+
+    启动日志: elastic 16.88 GiB — "the experts keep what the host pool cannot hold"
+
+**所以：**
+
+    I9（分级 LRU 替代 CLOCK 二次机会）   → ❌ 关闭：没有替换，LRU 无从谈起
+    I10（大 batch 只读缓存、不驱逐热集）  → ❌ 关闭：没有驱逐，热集不会被冲掉
+
+**而第 126 节「专家池满」仍然成立 —— 但那说的是 **VRAM 空间**（专家占 19.39 GiB 的大部分），
+不是命中率。两者不矛盾，见 `docs-probe-results.md` 第 200 节。**
