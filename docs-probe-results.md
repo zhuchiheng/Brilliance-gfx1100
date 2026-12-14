@@ -5149,3 +5149,47 @@ greedy 并行、chunk 数、split 空转、split 路径、KV 全驻留、CLOCK h
 **工具侧**：新增 `random_pages` 探针、`RADIANCE_KERNEL_WHICH`、`ATTN_SPLITS`、`QSA_USE_TRACE`、
 `MODE_TRACE`、`DEPT NTOK`、`KV_HEAT_CAP`、`QSA_NO_SPLIT` 等可复用的观测入口；一百一十一节
 的文档记录了每一次失败与撤回。
+## 一百一十二、prefill chunk 卡在 2048，而那是 checkpoint interval 决定的（2026-12-14）
+
+第八十三节算出 prefill 是 26.31 TFLOPS（峰值的 42.9%），并判断剩下的 1.2-1.4 倍只能靠调度重排。
+这一节试了最直接的那个：把 chunk 变大，让权重的读摊到更多 token 上。
+
+### 试法
+
+启动日志给出几何：
+
+    I chunk geometry: quantum 64 (attn block 4, state chunk 64), checkpoint interval 2048,
+      max_tok 2048 -> prefill chunks of at most 2048
+
+所以设 `max-num-batched-tokens: 4096`。第一次启动失败 —— 因为配置里 L37 那条注释：
+
+    # 必须 >= max-model-len + max-num-batched-tokens（默认 2048）
+    kv-host-tokens: 411648
+
+`411648 = 409600 + 2048`，chunk 变大之后主机池不够。改成 `413696 = 409600 + 4096`，启动成功。
+
+### 但配置没生效
+
+    I chunk geometry: ... checkpoint interval 2048, max_tok 2048 -> prefill chunks of at most 2048
+
+**日志仍然说 `max_tok 2048`。** 而 prefill 时间也证实了：
+
+    tok2048（默认）   91119 ms
+    tok4096（改了）   91060 ms     差 0.06%，噪声内
+
+**所以 `--max-num-batched-tokens` 没有改变 chunk —— 是 `checkpoint interval 2048` 在限制它。**
+
+### 为什么
+
+`checkpoint interval` 是 prefix cache 的检查点间隔：每 2048 token 存一个可恢复的 KV 快照。而 chunk
+必须落在检查点边界上，所以它不能超过那个间隔。**这是 prefix cache 与 chunk 大小的耦合，不是独立
+的两个参数。**
+
+### 这一节排除的
+
+**「把 prefill chunk 从 2048 提到 4096」这条路被配置本身挡住了** —— 要改它得同时改 checkpoint
+interval，而那是 prefix cache 的核心参数（改了会影响 TTFT 与命中率，第一百零一节的 91 s 与 0.76 s
+就是它决定的）。
+
+**所以第八十三节那个「只能靠调度重排」的判断仍然成立，而重排的第一个候选（更大的 chunk）被
+prefix cache 的检查点粒度锁住了。**
