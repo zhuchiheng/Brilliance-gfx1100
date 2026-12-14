@@ -8048,3 +8048,66 @@ profile 的 header（`ctx.cpp` L969）：
 
 **而它导致的后果是：我把 66.9 ms 说成 66.9 秒，把一个「冷读的一次性开销」说成「prefill 的 16.7%
 热点」。**
+## 一百六十四、prefill 稳态画像与 decode 几乎相同：一百六十二节的「完全不同」是冷启动假象（2026-12-14）
+
+第一百六十三节纠正了列读法。这一节对比了全部 7 个 dump 块，发现第一百六十二节的核心论点也是错的。
+
+### 一、dump #1 是冷启动特例
+
+    dump #1（400.1 ms）:    embed_lookup_q 66.9 ms = 16.7%    <- 冷读磁盘
+    dump #2（10204 ms）:    embed_lookup_q 不在前 8
+    dump #3（20333 ms）:    embed_lookup_q 不在前 8
+
+**所以那 16.7% 只出现在第一次（OS 文件缓存未命中）。**
+
+### 二、稳态 prefill 画像（dump #3，20333 ms）
+
+    op                          total ms     %    calls
+    gemm_nt_q                    5090.7   25.0%   11960
+    moe_gemm_q                   5011.7   24.6%    5200
+    attn_paged_gate_had_quant    3294.1   16.2%     640
+    hc_read                      2478.0   12.2%    5265
+    hc_write                     1433.9    7.1%    5200
+    qsa_score                     620.8    3.1%     650
+    gdn_chunk_scan                476.2    2.3%    1950
+    kv_store_streamed             434.0    2.1%     715
+
+### 三、与 decode 的对比：五个主要项几乎一致
+
+    op                       decode    prefill   差
+    gemm_nt_q                 20.1%     25.0%   +4.9
+    moe_gemm_q                21.1%     24.6%   +3.5
+    attn_paged_gate           13.4%     16.2%   +2.8
+    hc_read                   12.3%     12.2%   -0.1
+    hc_write                   7.6%      7.1%   -0.5
+
+**所以第一百六十二节那句「prefill 画像与 decode 完全不同」是错的。真相是：稳态下两者高度相似，
+差异只有 3-5 个百分点。**
+
+### 四、为什么会有那个假象
+
+**dump #1 的 400.1 ms 里 `embed_lookup_q` 占 66.9 ms（16.7%），而 dump #3 的 20333 ms 里它不在前 8
+（约 0.1%）。**
+
+**同一个 op 从 16.7% 掉到 0.1% —— 那是 OS 文件缓存从冷到热的差别，不是 prefill 与 decode 的差别。**
+
+**而我第一百六十二节只看了 dump #1。**
+
+### 五、这对「优化方向选错了」那个结论的影响
+
+**第一百六十二节说「一百多轮一直在优化 decode（0.8% 的等待时间），而 prefill 是 99.2%」。**
+
+**时间分配那个事实仍然成立（prefill 91 s / decode 0.76 s）。**
+
+**但「prefill 的热点与 decode 不同」不成立 —— 稳态下它们几乎一样。**
+
+**所以优化 `gemm_nt_q`（25.0%）与 `moe_gemm_q`（24.6%）同时作用于 prefill 与 decode，
+方向没有错。而 `attn_paged_gate_had_quant` 在 prefill 里占 16.2%（decode 13.4%），也是同一类目标。**
+
+### 六、三次连续纠正的完整记录
+
+    第 162 节: prefill 画像 = embed_lookup_q 16.7%（66.9 秒）   -> 列读法错（实为 66.9 ms）
+    第 163 节: 纠正列读法，发现 embed_lookup_q 是冷读           -> 对
+    第 164 节: 稳态 prefill 与 decode 几乎相同                  -> 撤回 162 的「完全不同」
+
+**而三次都是因为同一个习惯：只看一份数据就下结论，没有对比多个 dump 块。**
