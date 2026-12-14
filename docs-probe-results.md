@@ -6455,3 +6455,50 @@ LDS 归约结构（`hcf_stats_kernel` 是「the same sums in the same order, so 
 第 49、50 节在九十多轮前就证明了这一点。**
 
 **我这一轮花了三次往返才回到九十多轮前已有的结论 —— 因为查上游时没有先读自己的文档。**
+## 一百四十一、两个调度选项都在噪声内：weight-prefetch off 与 sched-policy throughput（2026-12-14）
+
+第一百四十节之后，剩下的未测配置项里有两个看起来与「争用」有关（第一百三十六节说 `hc_read` 被
+`gemm_nt_q` 挤慢）。
+
+### weight-prefetch off
+
+`--weight-prefetch`（默认 on）是「在 collective 之前把 GEMM 的权重读进缓存」。关掉它理论上会减少
+缓存压力：
+
+    400K，8 次：  weight-prefetch off   中位 254.0   范围 98.3-257.1   有效 7/8
+    对照 默认 on                        中位 247.8-252.8（多次）
+
+**254.0 略高，但范围重叠（98.3-257.1 对 97.4-257.4 那一类），所以是噪声。**
+
+### sched-policy throughput
+
+`--sched-policy`（默认 latency）的 throughput 是「prefix-cache 命中后剩余 prefill 最少的先跑」，
+对单序列测试应该无差别：
+
+    400K，8 次：  sched-policy throughput  中位 251.5   范围 97.4-257.4   有效 7/8
+
+**同样在噪声内。** 而它是为多会话设计的（缓存会话优先），单序列看不出差别是预期的。
+
+### 这一节排除的
+
+**两个调度选项都不是 400K decode 的杠杆。** 而第一百三十六节的「争用」结论因此没有现成的配置
+解法 —— 减少争用要么改 kernel（融合），要么改流调度（重构），两者都不是参数。
+
+### 未测配置项的清点
+
+到这里，`--help` 里与 decode 路径有关的配置项基本测完了：
+
+    --placement            四个值，auto 已是最优（第一百三十二节的 ngram 分析）
+    --ngram-placement      disk 是唯一装得下的（第一百三十二节）
+    --ngram-warm           需要 25 GiB，装不下（第一百三十一节）
+    --sched-policy         latency 与 throughput 无差别（本节）
+    --weight-prefetch      on 与 off 无差别（本节）
+    --prefill-span         256K 及以下有效，400K 装不下（第一百一十八、一百二十六节）
+    --max-num-batched-tokens 同上
+    --checkpoint-interval  与 prefix cache 耦合，不能单独调（第一百一十二节）
+    --deterministic        只管放置，不管运行时（第一百零八节）
+    --kv-cache-dtype       由模型权重格式决定
+    --draft-*              五个参数全测（第 59、124、125、130、131 节）
+    --kv-resident          减少会掉命中率（第一百二十六节）
+
+**没有剩余的可调项。**
