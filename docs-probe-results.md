@@ -5368,3 +5368,46 @@ chunk 变大）。
 64K 以内可以，400K 不行。**
 
 **而这个「不行」不是引擎的缺陷，是 RAM 不够。**
+## 一百一十七、span2 在 400K 上 OOM 的真因：activation arena 涨到 2.58 GiB，VRAM 只剩 1.35（2026-12-14）
+
+第一百一十六节把 400K 的 OOM 归给主机内存。这一节做了变量隔离，那个结论是错的。
+
+### 隔离：不加 span，只加 max_tok 4096
+
+    400K + max-num-batched-tokens: 4096 + kv-host-tokens: 413696（无 prefill-span）
+
+**同样 OOM。** 所以问题不在 `prefill-span`，而在 `max_tok` 或它带动的某个分配。
+
+### 找到它：activation arena
+
+    400K 默认（max_tok 2048）:  arena 1.31 GiB，256 tokens 用 256.37 MiB，1024 用 723.50 MiB
+    400K max_tok 4096:          arena 2.58 GiB，同样的 per-token 用量
+    64K  max_tok 4096 + span2:  arena 1.06 GiB，256 tokens 用 88.37 MiB，2048 用 590.33 MiB
+
+**arena 是按 `max_tok` 自动扩的**（日志里 `activation arena 2.58 GiB computed from the buffer plan`），
+所以 4096 token 要 2.58 GiB。
+
+### 而 VRAM 只剩 1.35 GiB
+
+    400K: claimable 20.74 GiB，vram_weights 19.39 GiB
+    余量 = 20.74 − 19.39 = 1.35 GiB
+    arena 需要 2.58 GiB
+    => 差 1.23 GiB
+
+**所以 400K 的 OOM 是 VRAM 不够，不是主机内存。** 第一百一十六节那个「主机可用 10.71 < 可 pin
+11.15」是真的，但它不是这次 OOM 的原因 —— 那次 OOM 发生在 VRAM 分配阶段。
+
+### 为什么 64K 装得下
+
+**64K 的 arena 在 2048 token 时只用 590.33 MiB，因为它的 attention 缓冲按 64K 上下文算，而 400K
+的按 400K 算（256 tokens 用 256.37 对 88.37，2.9 倍）。** 所以同样的 `max_tok 4096`，64K 要
+1.06 GiB、400K 要 2.58 GiB。
+
+### 结论
+
+**`prefill-span: 2`（需要 `max_tok 4096`）在 400K 上不可行的原因是 VRAM：arena 要 2.58 GiB 而
+只剩 1.35 GiB。** 而这一节的隔离同时说明：**任何把 `max_tok` 提到 4096 的做法在 400K 上都不可行，
+与 span 无关。**
+
+**要腾出那 1.23 GiB，只能减少 `vram_weights`（19.39 GiB，其中专家 15.54 GiB 常驻）—— 而那是
+「专家全常驻」这个决策的代价，改了会掉进主机池，速度更差。**
