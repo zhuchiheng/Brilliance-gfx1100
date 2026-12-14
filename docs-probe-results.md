@@ -10486,3 +10486,88 @@ prefill 数字的地方，都能从启动日志里查到那次是冷还是暖。
       B3   RADIANCE_OP_ORACLE 第二把尺
       I10  prefill 不驱逐 decode 热集
       I9   分级 LRU
+## 一百九十六、B3 定论：OP_ORACLE 是正确性工具不是计时工具；而第 187 节的 46.8x 放大系数要改成 17.4x（2026-12-14）
+
+清单把 B3 列为「P1，用 `RADIANCE_OP_ORACLE` 做独立于 profile 的第二把尺，直接给某个 op 的真实耗时」。
+查了源码，**这个理解是错的**，但它引出了一个更重要的连锁修正。
+
+### 一、B3：`RADIANCE_OP_ORACLE` 没有任何时间字段
+
+`core/runtime/ctx.h:280-285`：
+
+    struct OracleStats {
+        int64_t checked        = 0;
+        int64_t differed       = 0;
+        int64_t skipped_nohost = 0;
+        int64_t unchecked      = 0;
+    };
+
+**四个字段全是计数，没有 us / ns / ms。而 `engine_diagnose.cpp:854` 的注释说得很清楚：**
+
+    /* 3. Op oracle (RADIANCE_OP_ORACLE=*): compare device ops against libref on issued shapes. */
+
+**它是**正确性对照**（device 结果对 libref 参考实现），不是计时。**
+**而 `RADIANCE_OP_REPEAT` 是「同一批字节跑两遍，看结果是否逐位相同」—— 也是正确性。**
+
+**⇒ B3 关闭：它不能当「第二把尺」。**
+
+### 二、但它引出一个连锁修正：第 187 节的 46.8x 要改成 17.4x
+
+**第 187 节算放大系数时用的口径是：**
+
+    profile 总计     = 64652 ms（193 步）
+    实测 decode      = 253 tok/s，每步 1.81 token     ← 这个 1.81 已被第 191 节推翻
+    => 真实每步      = 1.81 / 253 = 7.15 ms
+    => 193 步        = 1381 ms
+    => 放大倍数      = 64652 / 1381 = 46.8x
+
+**而第 191 节实测每步是 **4.88** 个（`predicted_n 400 / steps_decode 82`）。重算：**
+
+    真实每步 = 4.88 / 253 = 19.29 ms
+    193 步   = 3723 ms
+    放大倍数 = 64652 / 3723 = 17.4x
+
+**所以放大系数是 **17.4x**，不是 46.8x。**
+
+### 三、而这个修正会让 `ssm_inz` 的带宽结论变差
+
+**第 187 节据此算 `ssm_inz`：**
+
+    旧: 1408 us / 46.8 = 30.1 us  =>  16.52 MB / 30.1 us = 549 GB/s = 62% HBM
+    新: 1408 us / 17.4 = 80.9 us  =>  16.52 MB / 80.9 us = 204 GB/s = 23% HBM
+
+**所以 `ssm_inz` 真实只达到 **23% 的 HBM 带宽**，不是 62%。**
+
+**⇒ 第 187 节「`ssm_inz` 已接近带宽上限（62% HBM），没有空间」这个结论要撤回。**
+**它实际只有 23%，**有空间**。**
+
+**而这意味着：`ssm_inz`（decode 最大单项 GEMM，12.5%）可能真的值得优化。**
+
+### 四、这是一个「错错相消被纠正后暴露新空间」的案例
+
+    第 120 节: 用 n_tok 分布算出 1.81/步
+    第 187 节: 用 1.81 算出 46.8x 放大，进而算出 ssm_inz 549 GB/s，判定「已饱和」
+    第 191 节: 实测 4.88/步，推翻 1.81
+    第 196 节: 用 4.88 重算 17.4x，ssm_inz 只有 204 GB/s
+
+**所以「`ssm_inz` 已饱和」这个结论是**两个错误相乘**的结果：**
+**1.81 偏小 2.7 倍 => 真实时间偏小 2.7 倍 => 带宽偏高 2.7 倍 => 从 23% 变成 62%。**
+
+### 五、新的待验证项：`ssm_inz` 为什么只到 23% HBM
+
+    ssm_inz:  N=12288, K=2048, dtype=i8a8h, u5 trellis 存储
+    权重:     15.73 MB（u5）+ scale
+    实测:     1408 us（profile）/ 17.4 = 80.9 us
+    带宽:     204 GB/s = 23% HBM
+
+**而 decode 的 M 只有 2-8。** 所以这是**低 M 下的 GEMV 形态**，
+**23% 带宽是典型的「M 太小、每行只读一次权重、没有复用」的表现。**
+
+**这与 hipfire 的 `ds4-g4-batched-e8-gemv-window-collapse` 说的现象**同构**：**
+**「Below B=16 the tile is mostly padding and launches only M/16 waves」——
+**而 Radiance 的 `ssm_inz` 在 M=2-8 时，如果走 WMMA tile 16，就浪费 50-87% 的 wave。**
+
+**⇒ 新待验证项：`ssm_inz` 在 M≤8 时走的是 WMMA tile 还是 GEMV 路径？
+若是 tile，换成 GEMV 可能拿到那 4 倍的带宽差。**
+
+**这一条比清单里剩下的 I9/I10 更直接，而且对着 decode 最大的单项（12.5%）。**
