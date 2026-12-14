@@ -4209,3 +4209,43 @@ greedy 并行）全部排除之后，这一节把第八个也排除了：**draft
 
 **剩下的只能是「每步处理的行数由别的东西决定」** —— 而 `n_tok` 是 `RadBatch` 的字段，要追它得
 读 step 驱动的代码（`core/sched/`），那是本轮没做的。
+## 九十一、n_tok = 1 + n_draft，而 n_draft 是「提案数」不是「验证深度」（2026-12-14）
+
+第九十节留下 `n_tok=8` 与 `depth=3` 的矛盾。这一节追到 `n_tok` 的算式：
+
+    core/sched/scheduler.cpp L3646:  want = 1 + s.n_draft;
+    core/sched/scheduler.cpp L3781:  P.n_tok += want;
+
+**所以 `n_tok = 1 + n_draft`。** 而 `n_draft` 在 `publish_draft` 里由 draft 头的提案数决定：
+
+    L904: int cap = draft_cap(s);
+    L905: if (n > cap) n = cap;
+    L906: if (n > RAD_SCHED_MAX_SPEC) n = RAD_SCHED_MAX_SPEC;
+    L908: s.n_draft = n;
+
+**`n_draft` 是**提案**数（draft 头写了几个 token），而 `lawless`/`depth` 是**验证**深度
+（`engine_draft.cpp` 决定跑几轮）。两者是不同的量，而 `n_tok` 跟的是前者。**
+
+### 所以第九十节的矛盾解开了，而它指向一件更值得注意的事
+
+`depth=3`（验证 3 行）与 `n_draft=7`（提案 7 个）可以同时成立：**提案 7 个、只验证前 3 个，
+后 4 个白算。**
+
+**但方向反了：`n_tok=8` 的运行是 230 tok/s，`n_tok=4` 的是 106。** 如果 8 意味着多算 4 个废
+行，它应该更慢才对。
+
+**所以 `n_tok` 与速度的关系不是「行数越多越慢」** —— 那 4 行是**投机成功**的代价与收益：提案
+7 个、接受得多，每步推进的 token 就多。
+
+### 这一节确认与未确认的
+
+**确认：`n_tok` 是「1 + 提案数」，不是「1 + 验证深度」。** 第九十节那个等式（也是第八十一节
+起的核心假设）撤回。
+
+**未确认：为什么同一请求里提案数会在 7 与 3 之间变。** `draft_cap(s)` 与
+`RAD_SCHED_MAX_SPEC` 是上限，而 `n` 来自 draft 头自己的输出 —— 那个头在 `mode 0`（greedy）下
+应该给出确定的结果，因为 `rad_dflash_couple_step` 在 mode 0 只返回 `greedy_x`。
+
+**而 `dflash_select` 的 walk 是另一条路径**（`spechub.hip` L441 的注释：「dflash_select's walk
+stands」）—— 提案数来自那个 walk，不是来自 `couple_step`。**所以要看的是 `dflash_select`，那是
+另一个 kernel。**
