@@ -6830,3 +6830,73 @@ device-to-device 从 trunk lm_head 抽行，topk 之后经 map 转回。**
 3. 新 MTP 权重是纯替换，架构已支持。
 
 **而这一节的价值是：把「词表裁剪」从一个看起来诱人的方向，量化为「上限 2-3%、代价是三处改动」。**
+## 一百四十七、新 MTP 权重下载并打包完成：mtp-q2_0.gguf 847.8 MB（2026-12-14）
+
+第一百四十六节判定「不做词表裁剪，换新 MTP 权重」，这一节把权重拿到了。
+
+### 下载：ModelScope 镜像 + 多线程 + 断点续传
+
+    cd D:\software\Strata
+    STRATA_SOURCE=modelscope python terminal/tools/mtp_fetch.py fetch --out D:\software\mtp-fetch
+
+**第一次用 PowerShell 的 `Start-Job` 包装，60 秒时 `Receive-Job` 读输出导致作业中断（1% 停下）。**
+**第二次直接后台跑 Python 进程，跑到 100%。**
+
+工具本身的能力（`terminal/tools/mtp_fetch.py`）：
+
+    L489: ThreadPoolExecutor(min(workers, len(spans)))                    <- 分块多线程
+    L583: ThreadPoolExecutor(max(1, min(connections(), 8, len(shards))))  <- shard 级并发
+    L473: "The bytes start..last of url in order, read in chunk-sized ranges with workers in flight"
+
+**所以「多线程 + 断点续传」是工具自带的；第一次失败是我包装方式的问题。**
+
+### 校验通过
+
+    python terminal/tools/mtp_fetch.py verify --out D:\software\mtp-fetch
+    rc=0
+
+**31 个张量全部 SHA256 通过。**
+
+### 打包成 q2_0
+
+    python terminal/tools/mtp_pack.py --src D:\software\mtp-fetch --experts q2_0 \
+        --out D:\software\mtp-fetch\mtp-q2_0.gguf
+
+    输出：0.889 GB of tensor data（847.8 MB）
+
+    mtp.layers.0.mlp.experts.gate_up_proj   q2_0   471.9 MB
+    mtp.layers.0.mlp.experts.down_proj      q2_0   235.9 MB
+    mtp.layers.0.self_attn.q_proj           BF16    62.9 MB
+    mtp.layers.0.self_attn.o_proj           BF16    31.5 MB
+    mtp.fc_embedding / fc_hidden            BF16    12.5 MB each
+    hyper_connection 系列                    BF16/F32
+    其余（norm 类）                          F32
+
+**与旧头对比：**
+
+    旧头（当前用）：mtp.draft_head.weight  [248320, 2048] w2a8   约 127 MB
+    新头：          mtp-q2_0.gguf                                847.8 MB
+    => 6.7 倍参数，带 512 专家 + HC + QSA indexer
+
+### 磁盘账（用户提醒）
+
+    D: 已用 362.8 GiB  剩余 88.8 GiB  总计 451.6 GiB
+    mtp-fetch 目录：4.86 GiB（35 个文件，含原始 BF16 张量 + gguf）
+    后续：q2_0 已打包（0.89 GiB 含在 4.86 里），不做全量重转（那要 40 GiB）
+
+**所以磁盘没有压力，但全量 rad-convert 重转（40 GiB）我不做。**
+
+### 下一步：把它装进容器
+
+**`rad-convert` 有两个相关选项：**
+
+    --add FILE          one more .safetensors file merged into the checkpoint, its tensor names kept
+    --draft-model DIR   a drafter that ships as its own repository (DFlash2), merged under `draft.`
+
+**而 `--draft-model` 需要「完整仓库」（含 config.json），不只是 31 个张量。所以这条路要构造一个
+最小 checkpoint 目录。**
+
+**`--add` 接受 .safetensors 而我的产物是 .gguf —— 所以需要先转成 safetensors，或用
+`rad-convert` 的 GGUF 输入路径（它支持 `.gguf` 输入）。**
+
+**这一节的边界：权重到手且校验通过、打包成 848 MB 的 GGUF。而「装进 .rad 容器」是下一步。**
