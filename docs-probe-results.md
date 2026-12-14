@@ -4694,3 +4694,42 @@ LDS key cache 是 `cap = lds_cap_of()`（最多 8192），而 `cap > nb` 时才�
 
 **下一步只有一条：把 `sel` 表导出来，两次运行逐项对比。** 这能确定「表本身不同」还是「表相同而
 下游不同」，而那是唯一还没做过的直接观测。
+## 一百零一、决定性：第一个 token 的 logprob 就在变，幅度 0.5（2026-12-14）
+
+第九十五节用 `max_tokens=1` 的哈希相同，推断「prefill 是确定的」。这一节用 `logprobs` 直接看
+logits，那个推断是错的。
+
+同一 400K prompt、`temperature=0`、`max_tokens=2`、`logprobs=1`，连跑五次：
+
+    run 1: tokens=\n,```  logprobs=-0.825645, -0.767944
+    run 2: tokens=\n,##   logprobs=-1.150264, -1.255540
+    run 3: tokens=\n,```  logprobs=-1.347908, -0.623199
+    run 4: tokens=\n,```  logprobs=-1.174974, -0.750369
+    run 5: tokens=\n,```  logprobs=-1.115015, -0.692748
+
+**同一个第一个 token（`\n`）的 logprob 在 −0.83 与 −1.35 之间变 —— 幅度 0.5。**
+
+### 这推翻了两件事
+
+**一、「prefill 确定」是错的。** 第九十五节看到 `max_tokens=1` 五次哈希相同，但那只是 **argmax
+相同**（五次都选 `\n`），而 logits 本身在变。`max_tokens=2` 时差异放大到改变第二个 token 的
+argmax，于是文本分叉。
+
+**二、不是浮点归约的末位噪声。** logprob 差 0.5 在 softmax 上是概率相差 1.6 倍，不是 1e-6 的
+舍入。**所以是数据不同，不是累加顺序不同。**
+
+### 所以缺陷在 prefill 的输出里，而它一直就在那里
+
+**第九十五节之后我一直在追 decode 的第一步，方向错了：prefill 结束时 logits 就已经不确定。**
+`max_tokens=1` 的哈希相同掩盖了它。
+
+**而 prefill 的输出由 attention 决定，attention 读 QSA 选的 512 个 page。** 所以要么：
+
+- **`qsa_select` 选出的 512 个 page 不同**（第九十七到一百节追过，读代码没找到，但没做过直接观测）；
+- **或选出的 page 相同，但 attention 读到的 KV 内容不同**（`kv_resolve` 的 copy 或 eviction）。
+
+### 这一节的价值
+
+**它把「哪里不确定」从「decode 第一步」改回「prefill 结束时的 logits」，并且用 logprob 的幅度
+（0.5）排除了浮点噪声这个解释。** 而 `logprobs=1` 是一个不需要改代码就能观测 logits 的入口 ——
+前面十轮都没用过它。
