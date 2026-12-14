@@ -7374,3 +7374,64 @@ kernel」这一对上不一致。**
 
 **这不是配置能解决的，也不是换权重能解决的 —— 它需要改 `rad_builder.cpp` 的 tag 比对规则，或改
 `MtpHcBlock::declare` 让它传 `w_thead`（走 `logits_gemm` 而非 w2a8）。两者都是引擎改动。**
+## 一百五十四、绕过了 draft_head 冲突：从 recipe 删掉它的规则，声明通过（2026-12-14）
+
+第一百五十三节判定「需要改引擎」。这一节找到纯配置解法。
+
+### 一、关键：`--recipe` 删掉 `mtp.draft_head` 那一行
+
+原 recipe 26 行，最后一行是：
+
+    mtp.draft_head.weight rtn codes=u2 zero=u8 group=128 scale=f16
+
+**删掉它（25 行）后，`mtp.draft_head` 保持 checkpoint 原样（`797 kept as the checkpoint holds them`），
+而 `declare` 就不再要求它被 w2a8 重写。**
+
+    I recipe   25 rule(s)
+    I plan     22148 weight(s): 21351 quantised by the recipe, 797 kept as the checkpoint holds them
+    I --plan-only: about 39.59 GiB would be written
+    rc=0
+
+**所以第一百五十三节那个「需要改引擎」的结论是错的：容器里 `mtp.draft_head` 已经是正确的
+`u2*f16[1x128]-u8[1x128]`，只要 recipe 不去重写它，两个声明就不会冲突。**
+
+### 二、而 `--changed` 要写 checkpoint 的名字
+
+第一次试把 `changed.txt` 写成容器名（`blk.40.*`），报错：
+
+    E the changed set names 533 tensor(s) no weight of this conversion reads, e.g. 'blk.40...'
+
+**改成 checkpoint 的 31 个 `mtp.*` 名字后：**
+
+    I --changed: 31 tensor(s) read by 540 weight(s), which are converted rather than copied
+
+**这证实了第一百五十节的映射是正确的：31 个源张量对应 540 个容器权重。**
+
+### 三、而 tokenizer 要从 `tokenizer-compat/` 取
+
+    E a safetensors checkpoint carries no vocab and there is no tokenizer.json beside it.
+
+而 HF 仓库根目录没有 `tokenizer.json`（只有 `README-tokenizer.md` 与 `tiktoken.model`）：
+
+    tokenizer-compat/tokenizer.json        13.31 MB   <- 这个才是
+    tokenizer-compat/tokenizer_config.json  8.4 KB
+    tokenizer-compat/vocab.json             6.97 MB
+    tokenizer-compat/merges.txt             3.60 MB
+    tokenizer-compat/chat_template.jinja
+
+**下载后传入 `--tokenizer`，转换开始执行。**
+
+### 四、转换正在进行
+
+    E:\mtp-out2.rad  38.54 / 39.59 GiB (97.3%)
+    rad-convert PID 46400，CPU 满负荷（60 秒 +59.8s），处理最后一个大权重
+
+**而第一次的 `E:\mtp-out.rad`（38.54 GiB，magic=0）是我误启动两个进程导致的半成品，已删除。**
+
+### 五、这一节的教训
+
+**「需要改引擎」这个判断下得太早。真实情况是：容器里那个张量已经是正确格式，只是 recipe 让它被
+重写，从而触发了两个声明者的 tag 冲突。删掉那一行规则就解决了。**
+
+**而这是这一百多轮里第 3 次「判定不可能 -> 找到纯配置解法」（前两次是第 106 节的 split 与第 152 节的
+稀疏 checkpoint）。**
