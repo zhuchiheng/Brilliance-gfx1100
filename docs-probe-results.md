@@ -2613,3 +2613,43 @@ YAML 里，命令行参数会被引擎拒绝：「radiance takes its settings fr
 
 没有任何优化。三次测量方法失败（hipEvent 得负数、跳过 kernel 让 tok/s 失真、命令行
 `--profile-ops` 被拒），最后回到 YAML 里的 `profile-ops: true` 才拿到上面这张表。
+## 五十三、400K 测速的方差终于压下去了：预热两次，方差 2.27x -> 1.17x（2026-12-14）
+
+第五十二节拿到权威 profile 之后，同一配置连续五次跑出 101-230 tok/s（2.27x）。不是内容差异
+——固定 nonce、temperature 0、输出完全一致。也不是系统资源（可用 9.19 GB、swap 0.44 GB、
+电源高性能）。引擎日志给出了答案：
+
+    I draft depth adaptive: 1..7 draft(s) a step, the chain goes on while the product of the head's
+      top probabilities is >= 0.850
+    I draft suffix: on -- a host-built step verifies up to 7 row(s) of the sequence's own history
+      when its last 6 token(s) recur
+
+`draft-suffix: on` 会在「最后 6 个 token 在历史里重复出现」时，用宿主构造的 step 去验证最多
+7 行。这件事的代价取决于生成内容与已有 KV 的匹配情况，而匹配情况又取决于前一次请求留下的
+状态 —— 所以同一 prompt 连跑，每步的成本在变。
+
+### 协议
+
+**预热两次，再测五次。** 实测：
+
+    预热 1: 201.31   预热 2: 204.02
+    正式:   221.52 / 207.57 / 194.00 / 226.25 / 211.87
+    中位 211.87，范围 194-226，方差 1.17x
+
+对照（只预热一次或不预热）：101-230，方差 2.27x。
+
+第一次请求尤其不可信：单独测时它跑出过 62.11（`draft-depth: fixed` + `draft-suffix: off`
+那次），后续五次稳定在 172-179。
+
+### 一个必须承认的限制
+
+**中位从 244.19 掉到 211.87，而配置和电源计划都没变。** 这个 session 已经连续跑了十小时，
+GPU 一直在满载。注册表里读不到温度，所以「热降频」是推测而不是证据。
+
+**结论：跨时间的绝对数字不可比，只能在同一 session 内相邻对比。** 以后任何改动的收益，都要在
+同一次运行里先测基线再测改动，不能拿几小时前的数字当基线。
+
+### 附带测到的一件事
+
+`draft-suffix: off` + `draft-depth: fixed`（深度 7）时中位 174.65，比生产的 adaptive + suffix
+on 的 211.87 低 17%。所以那两个投机特性是有价值的 —— 它们带来的方差是代价，不是缺陷。
