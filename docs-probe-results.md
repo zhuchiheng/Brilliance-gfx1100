@@ -7235,3 +7235,72 @@ data are never read」。所以理论上可以用一个「只有 safetensors hea
     D:\software\mtp-qwen4\cfg\config.json          官方 config，declare 已通过 hc/linear/experts 检查
 
 **而「把它装进容器」需要一个 113.7 GB 的 checkpoint，或一个 header-only 的等价物。**
+## 一百五十二、用 E 盘的稀疏 checkpoint 绕过 113.7 GB 限制，卡在 draft_head 的双重声明（2026-12-14）
+
+第一百五十一节判定「需要 113.7 GB checkpoint，磁盘装不下」。用户指出可以借用 E 盘（1907.5 GiB），
+构造完再删。这一节照做了，并把障碍缩到一个张量。
+
+### 一、清理与磁盘
+
+    D:\software\mtp-fetch（错误的 Qwen3.8-Flash-Next）10.54 GiB  已删除
+    D: 77.9 -> 88.4 GiB 剩余
+    E: 1907.5 GiB 剩余（借用）
+    保留：D:\software\mtp-qwen4  5.11 GiB（正确的 Qwen4 产物）
+
+### 二、稀疏 checkpoint：逻辑 113.65 GB，只写 MTP 的真实数据
+
+**关键：33 个 shard 的 safetensors header 总共只有 0.2 MB，而数据 113.65 GB。**
+
+所以造 33 个稀疏文件：header 真实写入，数据区 `seek` 到末尾写一个 0 字节（NTFS 稀疏），
+只把 31 个 `mtp.*` 张量的真实数据写进去。
+
+    E:\mtp-ckpt\model-0000{1..33}-of-00033.safetensors
+    逻辑 113.65 GB，实际磁盘占用约 106 GiB（含 MTP 的 1.7 GB 真实数据）
+    shard 31: 8 个 MTP 张量   shard 32: 9 个   shard 33: 14 个
+
+**而 `rad-info` 证明 33 个文件的 header 都能被解析（1466 个张量，index.json 生成成功）。**
+
+### 三、声明推进到最后一步
+
+    cd E:\mtp-ckpt
+    rad-convert model.safetensors.index.json --arch qwen4exp --config cfg \
+        --recipe base.recipe --reuse <容器> --changed changed.txt \
+        --max-tok 2048 --max-ctx 409600 -o E:\mtp-out.rad --plan-only
+
+**它读到了 1466 个张量、26 条 recipe、通过了 hc/linear/experts 的全部检查，只在**一个**张量上失败：**
+
+    E declare: weight 'mtp.draft_head.weight' is wanted in two stored forms:
+        'r4d.w2a8.frag.g128' by gemm_nt_q_w2a8_halo and '(as ...)'
+    E declare: weight 'mtp.draft_head.scale' is wanted in two stored forms:
+        'r4d.w2a8.sz.g128' by gemm_nt_q_w2a8_halo and 'rad.pl...'
+
+### 四、这个冲突的机制
+
+容器里 `mtp.draft_head.weight` 是 `u2*f16[1x128]-u8[1x128]`（U2 码 + f16 scale + u8 zero）。
+
+而 recipe 最后一行正是 `mtp.draft_head.weight rtn codes=u2 zero=u8 group=128 scale=f16` —— 一致。
+
+**但声明时有**两个** op 同时要求它：**
+
+- **`gemm_nt_q_w2a8_halo`** 要求 `r4d.w2a8.frag.g128`（w2a8 的 fragment 布局）
+- **另一个**（`MtpHcBlock` 的 `DraftHeadQ2`）要求 `rad.pl...`（U2 的布局）
+
+**原因是 `rad_block_mtp_hc.h` L142 的 `head_name(nm)` 返回 `mtp.draft_head.weight`，而
+`mtp_draft_head_q2`（L108-112）用 `map_copy(b, head, lm)` 把 trunk 的 `lm_head.weight` 映射到它。
+于是同一个名字被「w2a8 投影」与「U2 草稿头」两条路径各声明一次。**
+
+**而容器里的旧头（`MtpBlockQ`）只走 w2a8，所以旧容器没有这个冲突 —— 它是「新头代码 + 旧头权重」
+的组合产物。**
+
+### 五、这一节的交付与边界
+
+**交付：**
+
+    E:\mtp-ckpt\                    33 个稀疏 shard，逻辑 113.65 GB，header 全真
+    E:\mtp-ckpt\config.json         官方 config（mtp.hybrid 已修为 int 1）
+    D:\software\mtp-qwen4\mtp-mapped.safetensors   540 张量，名字/形状全对齐
+    D:\software\mtp-qwen4\changed.txt              540 个变化张量的名字
+
+**边界：** 最后一个障碍是「同一张量被两条头路径以不同布局声明」。要解决它需要改代码（让
+`MtpHcBlock` 在容器已有 `mtp.draft_head` 时复用它而不重新声明），或改 recipe 让 w2a8 那条路径
+不声明它。**两者都超出「换权重」的范围，进入「改引擎」。**
