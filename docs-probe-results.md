@@ -10312,7 +10312,35 @@ J0 的三条战略结论我独立复核后全部成立（除 J0-3 的数字）�
 
 **纯日志改动，不影响任何计算路径。**
 
-### 五、一个操作教训
+### 五、一个必须记下的限制：detach 模式下看不到这行
+
+**F6 的输出走 `RAD_INFO`，即 stderr。而 `start-radiance-qwen4.bat` 的 detach 分支用
+`Start-Process ... -WindowStyle Hidden` 且**故意不加** `-RedirectStandardOutput/-RedirectStandardError`。**
+
+**原因写在那段注释里（L351-355），而且踩过：**
+
+    PowerShell's Start-Process creates the process without inheriting handles
+    (CreateProcess with bInheritHandles false), which detaches it properly.
+    Note it must NOT be given -RedirectStandardOutput/-RedirectStandardError: those make the call
+    wait for the child to exit, which is the trap the earlier attempt fell into.
+    Measured: a sweep whose work finished in 32 s took 612 s to return.
+
+**我试着给 detach 分支加重定向，然后读到了这段注释 —— 立刻回退了。**
+
+**所以 F6 的输出在 detach 模式下**不可见**。它只在三种情况可见：**
+
+    ① 前台模式（start bat 不带 detach，日志流进那个窗口）
+    ② 直接 Start-Process 并自己重定向（我的验证就是这么做的）
+    ③ 引擎的 stderr 被外部工具捕获
+
+**验证（生产配置，直接重定向）：**
+
+    I placement: n-gram table cache: warm (17 us a 64 KiB read, 3 of 4 probes)
+
+**这意味着 F6 的价值是「测量时可用」而不是「生产常驻可见」。**
+**做基准测试时用 ② 或 ① 就能带上口径；日常 detach 启动看不到，但那时也不需要。**
+
+### 六、一个操作教训
 
 **第一次跑 kbench 时它崩溃了（`Exception Code: 0xE06D7363`），原因是 f6 实例还占着 22 GiB 显存，
 kbench 要显存所以 abort。停掉实例后 2117/2117 通过。**
