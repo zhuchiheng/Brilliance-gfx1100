@@ -9441,3 +9441,109 @@ resolve、head）占比就高。而 256 步时那部分摊薄。**
 
 **而基线完好（源码已回退）：8K decode 433.19、400K decode 253.3、256K prefill 38843 ms、
 kbench 2116/2116+1 skip、哈希 E7E46DAD1DEA982B。**
+## 一百八十四、`hc_write_read_bf16` 无收益：我的模型走 e4m3 路径，而那个路径本就没生效（2026-12-14）
+
+第一百八十三节之后，我核对了上游 `r3d_rows.cpp` 的 +19 行，发现一项**看起来最有价值**的新增。
+
+### 一、上游新增 `hc_write_read_bf16`
+
+    ROW_DEV_NOTUNE("hc_write_read_bf16", "hc_write_read", "norm",
+        "the previous connection's hc_write folded into hc_read_bf16's first launch:
+         one launch fewer a connection",
+        "any M; n a multiple of 128 and at most 7552; hc 2..4; any lowrank; group 0 or 128",
+        "as hc_read_bf16, plus bf16 inj_prev",
+        R3D_PRIO_ONLY, cHcRead, r3d_rad_hc_write_read, r3d_rad_hc_read_scratch,
+        nullptr, nullptr, r3d_shape_hc_write_read),
+
+**而我的 decode 画像里 `hc_read` 占 11.1%（15633 次）、`hc_write` 占 6.7%（15440 次），合计
+11503 ms = 17.8%。所以「把 hc_write 折进 hc_read」理论上能省掉一部分。**
+
+### 二、而依赖全部已在本地
+
+    ✓ r3d_rad_hc_write_read      (r3dh_hc_read.hip L2314)
+    ✓ r3d_rad_hc_read_scratch
+    ✓ r3d_shape_hc_write_read    (r3d_shapes.cpp L191)
+    ✓ cHcRead                    (bf16 约束, L1656)
+    ✓ declare_wread 已支持 bf16  (rad_block_hc.h L446: mix_e4m3 ? "e4m3" : "bf16")
+    ✗ 只缺 hc_write_read_bf16 的注册行
+
+**所以我把那条注册加进 `r3d_rows.cpp`，编译通过。**
+
+### 三、而无收益，原因是我的模型是 e4m3 而非 bf16
+
+    我的容器:
+      blk.0.attn_hc_down.weight   fp8_e4m3*f32[1x128]   256x8192
+      blk.0.attn_hc_up.weight     fp8_e4m3*f32[1x64]    8192x256
+      blk.0.attn_hc_inject.weight bf16
+      blk.0.attn_hc_norm.weight   bf16
+
+**而 `mix_e4m3 = (mdt == RAD_F8E4M3)`（rad_block_hc.h L288）—— 我的 hc_down/hc_up 是 fp8_e4m3，
+所以 `mix_e4m3 = true`，走 `hc_write_read_e4m3`（**本地早已存在**，L3238 注册）。**
+
+**所以上游新增的 bf16 版对我无用 —— 我需要的 e4m3 版本来就有。**
+
+### 四、而关键发现：e4m3 版也从未生效
+
+**profile 里 `hc_read` 15633 次、`hc_write` 15440 次 —— 两者几乎相同，说明没有融合。**
+
+**而 A/B 测试 `RADIANCE_HC_WRITE_READ=0`（关闭 wread）：**
+
+    wread 开（默认）: 423.71 tps
+    wread 关        : 424.45 tps
+
+**无差别（差 0.2%，噪声内）。所以 `op_wread` 一直是 0，即 `RAD_OP_OPT` 在 declare 时返回了 0。**
+
+**而 `hc_write_read` 不在「10 个无 host kernel 的 op」里（那 10 个是 gemm_nt_q、moe_gemm_q、
+attn_paged_gate_had_quant 等），所以 kernel 是存在的 —— 是约束没满足。**
+
+### 五、而约束看起来都满足
+
+    cHcReadE4m3: C_GE("M",1), C_DIV("n",512), C_LE("n",7552), C_GE("hc",2), C_LE("hc",4),
+                 C_DIV("lowrank",64), C_LE("lowrank",512), C_LE("group",128), C_LE("inject",1),
+                 C_IN("dtype","bf16"), C_IN("mix","e4m3")
+
+    我的参数: n=2048 (2048/512=4 ✓), hc=4 ✓, lowrank=256 (256/64=4 ✓), inject=1 ✓,
+              dtype=bf16 ✓, mix=e4m3 ✓
+
+**所以约束应该满足。而未生效的原因未查到 —— 可能 `rows = min(kHcWreadRows=16, ...)` 与实际
+M 的交互，或 `rad_op_declared(b, "hc_write_read")` 返回 false。**
+
+### 六、这一节的实际产出
+
+**它排除了一项「看起来最有价值」的候选：**
+
+    hc_write_read_bf16  ->  我的模型是 e4m3，用不上
+    hc_write_read_e4m3  ->  本地已有，但从未生效（A/B 证明开关无差别）
+
+**而它留下一个未解的问题：为什么 `hc_write_read_e4m3` 的约束满足却不被选中。**
+
+**那个问题若解开，理论上能省一部分 `hc_write`（6.7%）—— 但实际收益取决于「折进 read」能省多少，
+而那最多是 6.7% 的一部分。**
+
+### 七、而基线在多次编译后略有漂移
+
+    hc_write_read_bf16 版本: 423.71 tps
+    wread 关:                424.45 tps
+    回退后:                  423.20 tps
+    历史基线:                433.19 tps
+
+**三次都在 423-424，而历史是 433。差 2.3% —— 可能是环境（长时间测试后的热状态），也可能是
+多次重编后 libr3d.dll 的布局变化。**
+
+**而源码已完全回退（`git status` 只剩文档）。**
+
+### 八、13 轮新目标的最终状态
+
+    候选                              判定
+    KV 预取 / τ-自适应 / QSA 预过滤    已实现或不适用
+    选择 reach / chunk 8192            已解耦 / 硬件互斥
+    conf_threshold 0.1                 -0.6%
+    split-load 预取 / persistent MoE   IQR 不兼容 / 已融合
+    --kv-grow / DFlash2+batch/kernarg  缺机制
+    上游 IQR-V1 table                  给草稿器
+    上游 !MAP                          8K -15% 但 256K +7.7%、400K -5.9%
+    上游 off[0]                        单序列无收益
+    上游 hc_write_read_bf16            我的模型是 e4m3，用不上
+    hc_write_read_e4m3（本地已有）     从未生效，A/B 证明开关无差别
+
+**14 项全部实测或源码核对完毕，没有一项带来净收益。**
