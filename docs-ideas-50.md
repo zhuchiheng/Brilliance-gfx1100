@@ -1562,3 +1562,30 @@ kv_resolve 占 16.6%，走 avx_kv_resolve」——**前半句对，后半句的�
 
 **而第 126 节「专家池满」仍然成立 —— 但那说的是 **VRAM 空间**（专家占 19.39 GiB 的大部分），
 不是命中率。两者不矛盾，见 `docs-probe-results.md` 第 200 节。**
+### 5.8 E4 关闭（2026-12-14，第 205 节）
+
+**`checkpoint-slots` 32 与 64 的 400K TTFT 完全相同：**
+
+    slots=32:  冷 90962 ms   热 745 / 746 ms
+    slots=64:  冷 90988 ms   热 746 / 745 ms
+
+**原因：`checkpoint-slots` 存的是 **GDN 线性注意力状态**（34.97 MiB 是全部 30 层），
+不是 KV cache。而 400K 的 prefix 复用走的是 KV cache（`kv_tokens_cached = 397312`）——
+第 2 次请求只处理 1764 token，复用了 397312，与 slot 数无关。**
+
+**所以 E4 的「扫 8/16/32/64」在本机没有可扫的空间：32 已在下限之上、64 在上限之下的平台区，
+而 64 还要多占 1119 MiB pinned。保持 32。**
+
+**与 H4 的对比值得记住：**
+
+    H4（kv-resident）     环大小直接影响 decode 命中率  => +3.8%（已落地）
+    E4（checkpoint-slots）只影响 GDN 状态快照，复用走 KV cache => 零收益
+
+**两者都叫「快照/环」，但一个在 decode 路径上、一个只在 prefill 的 GDN 状态上。**
+
+### 5.9 H4 已落地（2026-12-14，第 204 节）
+
+    kv-resident: 65536  ->  98304   （token；= 24576 blocks）
+
+**400K decode 中位 253.4 -> 263.0（+3.8%，各 10 样本）。**
+**而 H4 的「环贴窗」部分物理不可行：393216 token 的环需 2.47 GiB，`vram_kv` 只有 1.19 GiB。**
