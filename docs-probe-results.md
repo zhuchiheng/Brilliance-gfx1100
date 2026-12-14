@@ -3466,3 +3466,65 @@ occupancy 与 warp stall 计数，本机没有。
       -I<sdk_devel>/include -o random_pages.exe random_pages.hip -L<sdk_devel>/lib -lamdhip64
 
 **注意 `-x hip`**：文件叫 `.cpp` 时 `__global__` 不被识别。
+## 七十三、400K 比 8K 慢 2 倍，而差距不在「400K 特有的 op」上（2026-12-14）
+
+一直有个数字没解释：400K decode 是 220 tok/s，8K 是 425 tok/s，差 2 倍。而 400K 特有的项
+（`kv_resolve` 13.5% + `qsa_score` 8.0%）加起来只有 21.5%。剩下 28% 在哪？
+
+把两份 profile 的 decode 段并排（8K 1457 ms，400K 2487 ms，差 1030 ms）：
+
+    op                            8K ms   8K %   400K ms  400K %   delta
+    moe_gemm_q                     400.4  27.5%     488.7   19.7%   -7.8pp
+    gemm_nt_q                      359.7  24.7%     448.5   18.0%   -6.7pp
+    kv_resolve                      66.0   4.5%     335.7   13.5%   +9.0pp
+    qsa_score                       29.0   2.0%     198.5    8.0%   +6.0pp
+    attn_paged_gate_had_quant       57.4   3.9%     175.4    7.1%   +3.1pp
+    hc_write_read                  137.8   9.5%     139.8    5.6%   -3.8pp
+    hc_read                         47.6   3.3%     128.2    5.2%   +1.9pp
+
+400K 特有的那些加起约 +797 ms，**但 `moe_gemm_q` 与 `gemm_nt_q` 这两个 8K 也在跑的项各自也涨了
++88 ms 与 +89 ms**（占比下降只是因为分母变大了）。
+
+### 同一几何，同一 op，慢 3.2 倍
+
+把 profile 里同一条几何的两行直接对比：
+
+    8K:   65 calls,  26.954 ms => 414.67 us/call
+    400K: 225 calls, 296.306 ms => 1316.91 us/call
+
+    moe_gemm_q N=1024 K=2048 n_expert=256 top_k=8 group=128 a_order=token dtype=i8a8h
+
+**几何字段完全相同**（M 不进这个 kernel 的成本，第四十五节已经确认过），只因为上下文不同就慢
+3.2 倍。`gemm_nt_q` 更夸张：
+
+    N=12288 K=2048 i8a8h   8K 181.0 us -> 400K 1223.1 us   6.76x
+    N=2048  K=4096 i8a8h   8K  60.8 us -> 400K  401.8 us   6.60x
+    N=8192  K=2048 i8a8h   8K 129.9 us -> 400K  799.6 us   6.16x
+    N=1024  K=2048 i8a8h   8K  10.3 us -> 400K   61.4 us   5.95x
+
+### 最可能的解释：6 MB 的 L2 被 KV 挤出
+
+按权重字节数分组，规律很整齐：
+
+    权重                     MB    ratio
+    N=12288 K=2048 i8a8h     24    6.76x
+    N=2048  K=4096 i8a8h      8    6.60x
+    N=8192  K=2048 i8a8h     16    6.16x
+    N=1024  K=2048 i8a8h      2    5.95x
+    N=2048  K=2048 i8a8h      4    4.54x
+    N=248320 K=2048 w2a8    121    0.95x    <- 太大，本来就不指望 L2
+    N=640   K=2048 bf16     2.5    0.97x    <- 小，但 ratio 也没涨
+    N=2048  K=512  i8a8h      1    0.67x    <- 同上
+
+`w2a8` 那个 121 MB 的权重读 127 MB，本来就不命中 L2，所以 400K 时**不变**（0.95x）。而 i8a8h 的
+那几个 2-24 MB 权重，8K 时上下文小（KV ring 只有 812 MiB 的一小部分在用）、L2 有余量，400K 时
+ring 满了、QSA 的 24.5 MB key 也在流，**6 MB 的 L2 被挤出**。
+
+### 这一节的意义
+
+**这是第一个把「400K 比 8K 慢 2 倍」归因到具体机制的解释**，而且它不是任何一个 op 的算法问题 ——
+是整卡 L2 容量的竞争。第二十三节查过 CPU 是 Ryzen 7 8845H 移动 APU、**L3 只有 16 MiB**；这里
+说的是 GPU 的 L2，6 MiB（`hipDeviceProp.l2CacheSize`，第四十五节记过）。
+
+**如果这个解释成立，那 400K 的 2 倍差距里有一部分是硬件容量决定的，不是软件能改的** ——
+除非把 KV 的常驻集压小（`kv-resident` 已经试过翻倍，无效）或者让权重的读避开 L2 竞争。
