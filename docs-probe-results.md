@@ -11006,3 +11006,94 @@ Strata 那条 311→1575 µs 的**独立复现**（比例 5 倍对 7.6 倍，同
 
 **这个区分很重要 —— 因为如果按错误推论去扩 arena，会把专家挤到主机池，
 而那时**才会**出现真正的 miss 与 PCIe 流量。**
+## 二百零一、读模式不是瓶颈：`one-lane-row` 实测 553 GB/s，而 GEMM 只有 170（2026-12-14）
+
+第 198 节用 `gemm_stages` 定位到 `w+mma` 占 89.8%、读本身 311 GB/s。这一节跑 `read_patterns`
+探针，测的是**同一形状、同一网格下的纯读模式上限** —— 答案推翻了「读模式是瓶颈」这个长期假设。
+
+### 一、探针的输出（N=12288 K=2048，24.0 MiB，96 blocks x 256 = 768 waves）
+
+    pattern                GB/s lines/warp
+    coalesced               818     8 full
+    one-lane-row            553  16 at 25%      ← 引擎 GEMM 用的就是这个模式
+    row-pair                519   8 at 50%
+    row-four                867   8 at 50%
+    row-eight               686     4 full
+    row-sixteen             903     2 full
+
+    reference:
+      pure streaming read, 1 GiB        887-914 GB/s
+      engine's int8 GEMM at this shape  170 GB/s
+
+### 二、关键结论：读模式的上限是 553，不是 435，更不是 170
+
+**而这份探针自己的文件头写的判据是：**
+
+    // The last is what staging through LDS is supposed to buy. If row-eight does not reach the
+    // coalesced figure, then the pattern is not what limits the GEMM and the staging work was aimed
+    // at the wrong thing.
+
+**而实测 `row-eight` 是 686、`row-sixteen` 是 903 —— **都远高于 170**。**
+
+**所以：**
+
+    读模式上限（one-lane-row）  553 GB/s
+    引擎 GEMM 实际             170 GB/s
+    差距                       3.25 倍
+
+**⇒ 「读模式限制了 GEMM」这个假设**被证否**。即使完全修好读模式，也只能从 170 到 553 的
+一部分，而那 3.25 倍的差距主要来自**读以外的阶段**。**
+
+### 三、而这修正了一条旧记录
+
+**AGENTS.md 与第 72 节记的「decode GEMM 访问模式 435 GB/s（one-lane-row），合并后 827 GB/s」——
+实测 one-lane-row 是 **553**，不是 435。**
+
+**而「合并后 827」对应的是 `row-four` 的 867 或 `row-sixteen` 的 903 —— 同量级，那条对。**
+
+**⇒ 435 这个数字偏低，可能是更早的测量条件（不同形状或不同网格）。**
+
+### 四、`row-four` 的 867 是一个值得注意的异常
+
+    row-pair     519   （8 lines at 50%）
+    row-four     867   （8 lines at 50%）
+    row-eight    686   （4 lines full）
+
+**`row-pair` 与 `row-four` 都是「8 lines at 50%」，但 867 对 519，差 67%。**
+**这不是线数或占用率能解释的 —— 更像是 4 个 lane 一组时恰好对齐了 64-byte 的扇区边界。**
+
+**⇒ 这是一个**可用的线索**：如果 GEMM 的权重读能按 4 lane 一组组织（`row-four`），
+理论上能拿到 867 GB/s 而不是 553。**
+
+**但注意：`row-four` 的 867 比 `coalesced` 的 818 还高，这本身可疑（可能是探针的某个测量偏差）。
+所以这个数字需要独立复核才能作为依据。**
+
+### 五、而 `gemm_stages` 与 `read_patterns` 的口径要对齐
+
+    gemm_stages  no_mma（只读权重）:  77.1 us / 24 MB = 311 GB/s
+    read_patterns one-lane-row:                        553 GB/s
+
+**同一个读模式，311 对 553 —— 差 1.78 倍。**
+
+**原因是 `no_mma` 仍然执行了 `stage_a`（激活 staging）+ barrier + fold，而 `read_patterns`
+只做读。所以 311 是「读 + 部分开销」，553 是纯读上限。**
+
+**⇒ 所以真正的分解是：**
+
+    纯读上限           553 GB/s  （read_patterns）
+    引擎的读+staging   311 GB/s  （gemm_stages no_mma）
+    引擎的完整 GEMM    170 GB/s  （含 WMMA 与 fold）
+
+**而 553 → 311 的损失（1.78 倍）来自 staging 与 barrier；
+311 → 170 的损失（1.83 倍）来自 WMMA 与 fold。**
+
+**两个损失各占一半 —— 所以单改任何一个都拿不到 2 倍以上。**
+
+### 六、结论
+
+**`ssm_inz` 的 4 倍空间（170 → 553）是真实的，但它是**两个 1.8 倍**叠起来的：
+必须同时改善「staging/barrier」与「WMMA/fold」，而这正是第 198 节引的那句
+「Seven changes to the kernel moved none of that」的含义 —— 单点改动无效。**
+
+**⇒ 这条从「待验证」转为「已量化：需要重写 kernel 的两段结构，10-15 h」，
+而它不是清单里任何一条，是本项目自己发现的。**
