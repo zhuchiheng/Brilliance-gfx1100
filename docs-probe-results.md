@@ -4964,3 +4964,31 @@ merge 的 tie 规则），去掉它减少一个可能出错的地方。**但既�
 **而 `split` 在 400K 上是关掉的（`nchunk=16` 但 `chunk <= kParCap` 与 `nchunk*topk <= lds` 的
 条件……）** —— 等等，第一百节测过 400K 走 split 路径，而 `QSA_NO_SPLIT` 在 400K 上没有效果。
 **所以 400K 的非确定性不在 split 路径，这一节的测量与那个结论一致。**
+## 一百零七、关掉 qsa_select 的 split 路径：一条无用复杂度（2026-12-14）
+
+第一百零六节测出 split 路径没有速度收益（254.31 对 252.41，0.7%，噪声内）。这一节把它关掉。
+
+### 改动
+
+    - const bool split = M <= kParM && nchunk > 1 && scratch != nullptr && ...
+    + const bool split = false;
+
+**代价：无**（第一百零六节的速度测量）。**收益：一条更简单的路径** —— split 需要两个 kernel
+（`qsa_local_kernel` + `qsa_merge_kernel`）、一个 scratch arena、以及一个 merge 的 tie 规则，而后
+者的注释本身写着「the attention sums pages in table order and float addition is not associative」
+—— 也就是说它必须精确复现单块路径的表。**去掉它就去掉一个「必须与另一条路径逐位一致」的约束。**
+
+### 验证
+
+    8K 哈希: E7E46DAD1DEA982B，1516 字符，429.98 tok/s   与基线一致
+    rad-kbench: 2117 checked, 2117 passed, 0 failed, worst rel_l2 = 4.270e-03
+
+**两关都过。** kbench 的 2117 项里包含 `qsa_select` 的全部用例 —— 而它们在单块路径下仍然全过，
+说明这条路径覆盖了 split 能服务的所有形状。
+
+### 它不解决 400K
+
+**400K 的非确定性不在 split 路径**：第一百节的 `QSA_NO_SPLIT` 在 400K 上无效果，而这一节关掉
+split 之后 400K 仍会不确定（它的 `nb=102400 > cap=8192`，走的一直是未缓存的单块 emit）。
+
+**所以这是一个纯粹的简化，不是修复。**
