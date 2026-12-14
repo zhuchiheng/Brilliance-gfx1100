@@ -11736,3 +11736,70 @@ lcz tid 3654：qsa_score 11 个站点 x 79.4 ms = 119 s，占 300K 预填的 72%
 **而这也解释了一个更一般的问题：为什么从别的引擎抄优化常常只有个位数收益 ——
 不是抄错了，是**目标 kernel 在你引擎里的占比**决定了上限。Strata 的 `qsa_score` 占 72%，
 我们的占 5.4%，同样的 2 倍加速在两边是 72% vs 2.7% 的差别。**
+## 二百一十、情报 2（DPF int8 预筛）在 Strata-rdna3 源码中确定不存在（2026-12-15）
+
+第 199 节判情报 2「源码中不存在」。这一节按用户给的确切行号 `qsa_select.cu:3247-3405` 复核，
+并做了全仓穷举搜索。
+
+### 一、行号超出文件长度
+
+    qsa_select.cu 总行数 = 3342
+    而情报 2 说 DPF 在 3247-3405
+
+**⇒ 3405 > 3342，区间末端不存在。而 3247-3342 那段是 `qsa_block_topk` 的 Turing/gfx1201
+派发逻辑（`STRATA_TOPK_CAPACITY_GUARD`、`STRATA_TOPK_ACTIVE_ANY`、`STRATA_TOPK_REG_MIN_BLOCKS`），
+与 int8 预筛无关。**
+
+### 二、全仓穷举搜索的结果
+
+    [dpf] / [DPF]        => 只有 kDpFloor / STRATA_DP_MIN（data-parallel 的地板值，不是 DPF）
+    [shadow.*int8]       => 无
+    [int8.*shadow]       => 无
+    [box_bound]          => 无
+    [cauchy_schwarz]     => 无
+    [Cauchy]             => 只有 qsa_select.cu:2752 的一行注释，属于 STRATA_QSA_PREFILTER
+    [dp4a.*qsa] / [qsa.*dp4a] => 只有 qsa_select.cu:19/29 的兼容层定义：
+                              #undef __dp4a
+                              #define __dp4a(a,b,c) (::strata::hip_compat::dp4a((a),(b),(c)))
+                              —— 那是为了 HIP 兼容，不是预筛用法
+    [144]                => 三处命中全是 "262,144" 的一部分
+
+**而「144 B 的影子行」「28% 的 int8 流量」「box/Cauchy-Schwarz 双上界」这些具体数字在任何文件里
+都没有出现。**
+
+### 三、源码里真正存在的是另一个东西
+
+**`qsa_select.cu:2763` 有 `STRATA_QSA_PREFILTER`（第 168 轮读过）：**
+
+    STRATA_QSA_PREFILTER=0: off (the production scorer + top-k). STRATA_QSA_PREFILTER_MIN=<blocks> (20480)
+
+**而它的算法是（第 168 节原文）：**
+
+    fp16 one-product WMMA score with a rigorous bound E, a per-query lower bound L of the
+    selection threshold, the candidate blocks (s~ + E >= L) rescored with the production
+    6-product bf16 WMMA arithmetic
+
+**⇒ 那是 **fp16 单点积预筛**，不是 int8 影子行 + dp4a。两者思路相近（先粗筛再精算），
+但数据格式与实现完全不同。**
+
+### 四、情报 2 的可能来源
+
+**三种可能：**
+
+1. **记混了 `STRATA_QSA_PREFILTER`**（fp16 预筛）与某个 int8 变体
+2. **来自别的分支或未合入的 WIP**（本地是 `main @ 971c559`，2026-12-11）
+3. **来自另一个引擎**（hipfire 的 `qsa_pooled_bf16_mirror` 是 BF16 镜像，也不是 int8）
+
+### 五、结论
+
+**⇒ 情报 2 无法在本机源码上验证，因为它描述的东西不在 `Strata-rdna3` 的 `main` 里。**
+
+**而它描述的机制本身是**合理的**（int8 粗筛 + fp32 精算，ids 不变），如果将来在上游找到实现，
+评估方法是清楚的：**
+
+    ① 我们的 qsa_score 占 decode 5.4% / prefill 3.05%（第 164 节）
+    ② 所以「全量读 fp32 键换成 28% 的 int8 流量」的收益上限 = 5.4% x (1 - 0.28) = 3.9% decode
+    ③ 而实测 read_patterns 显示 one-lane-row 读能到 553 GB/s，所以读不是瓶颈（第 201 节）
+    ④ 所以这个机制在我们这里的收益上限更低
+
+**⇒ 情报 2 关闭：源码不存在，且即使存在，按第 201 节的结论（读不是瓶颈）收益也很小。**
