@@ -6278,3 +6278,72 @@ LDS 归约结构（`hcf_stats_kernel` 是「the same sums in the same order, so 
     3. 恢复 qsa_select 的 split 路径          400K decode +26%（撤回我自己第 107 节的错误简化）
 
 **第 2 项现在有两次独立测量（2 次与 5 次）支撑，第 3 项有第 127 节的十次测量。**
+## 一百三十八、上游 0.4.4-0.4.6 给 IQR 解码加了 sudot4 硬件路径 —— 那正是 41% 的两个 op（2026-12-14）
+
+目标要求「定期查上游与 arxiv」。这一节做了，而结果比前面九十轮的任何本地优化都重要。
+
+### 上游有三个新版本
+
+    git log --oneline main..upstream/main
+      151f255 Brilliance 0.4.6
+      6481d94 Brilliance 0.4.5
+      98e1065 Brilliance 0.4.4
+
+**本地是 0.4.3（`82d2e44`）。0.4.3 → 0.4.6 改了 601 个文件、66522 行新增。**
+
+### 而 libr3d（gfx11 用的那个）改了 5 个文件，全是热点
+
+    libr3d/r3dh_gemm_iqr.hip       39 行    <- gemm_nt_q 的 IQR 路径（20.1%）
+    libr3d/r3dh_moe_gemm_iqr.hip   10 行    <- moe_gemm_q 的 IQR 路径（21.1%）
+    libr3d/r3dh_moe_gemm_q.hip      7 行
+    libr3d/r3dh_iqr.h               6 行
+    libr3d/r3d_rows.cpp            19 行
+
+### 改动是 `sudot4` —— gfx11 的硬件 4-bit 点积指令
+
+    + static_assert((D::MAD || F::KIND == kTable) && ...  "computed trellis or IQR-V1 table ..."
+    + __shared__ int8_t s_tab[D::kTab];
+    + if constexpr (!D::MAD) { c.tab = s_tab; D::stage(s_tab, c, tid, KW * kWave); __syncthreads(); }
+    ...
+    + const int d = __builtin_amdgcn_sudot4(true, (int)w[q], true, (int)xv[0], 0, false);
+    + acc[q][0] = fmaf((float)d, bscale(sp[q]) * as[0], acc[q][0]);
+
+**`__builtin_amdgcn_sudot4` 是 gfx11 的 signed 4-bit dot product —— 一条指令算多个 int4 乘加，
+不需要把 4-bit 码解包成 float 再算。而原来的路径是 `D::hashes()` + 逐码解包（`D::MAD` 分支）。**
+
+**所以上游把「IQR 解码」从「软件解包 + fma」换成了「硬件点积」。**
+
+### 而这正是本项目最大的两块
+
+    实测画像：moe_gemm_q 21.1% + gemm_nt_q 20.1% = 41.2%
+
+**两块都用 IQR 解码（`kv-cache-dtype: i4r` 与专家的 `iqr` 权重格式）。所以 `sudot4` 直接作用在
+41.2% 的时间上。**
+
+**如果它快 2 倍，整体 decode 能快约 20%；即使只快 30%，也有 6%。**
+
+### 但升级不是小事
+
+**601 个文件、66522 行新增。而我的 fork（`zhuchiheng/Brilliance-gfx1100`）是基于 0.4.3 的，
+包含 gfx1100 的适配。直接 merge 0.4.6 会冲突。**
+
+**而这一百多轮的所有验证基线（8K 哈希 `E7E46DAD1DEA982B`、kbench 2117/2117）都建立在 0.4.3 上。
+0.4.6 的算术变了（`hc_geodesic` 的 `(1-c)(1+c)` 分解、`atan2f`），哈希**必然**会变。**
+
+### 这一节的意义
+
+**它是九十多轮里唯一一个「有明确、可量化、来自上游的收益」的发现** —— 而我前面所有轮次都在本地
+代码里找，从未查过上游。
+
+**而目标里那句「定期查上游与 arxiv」正是为这种情况写的。**
+
+### 下一步的选择
+
+1. **尝试 merge 0.4.6 到 fork**：工作量大（601 文件、gfx1100 适配冲突），但可能拿到 41.2% 上的
+   硬件加速；
+2. **只移植 `sudot4` 那段**：风险小，但需要理解 `IQR-V1 table` 格式（`F::KIND == kTable`），
+   而那涉及权重格式（我的模型是 `iq4r-v4`，是否 `kTable` 未知）；
+3. **保持 0.4.3**：所有基线不变，但放弃 41.2% 上的硬件加速。
+
+**这一节到此，因为选哪条需要先确认一件事：我的模型权重是 `kTable`（IQR-V1）还是 computed trellis。
+如果不是 `kTable`，`sudot4` 那段就用不上。**
