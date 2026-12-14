@@ -4497,3 +4497,52 @@ topk 选择、KV 的物理布局、attention 的 tiles 数。**而这三个都�
 
 **要再往下，需要导出两次运行的 logits 做逐值对比** —— 那要改采样代码，而这一轮已经用掉了全部
 预算。
+## 九十七、找到了：qsa_select 的多块 merge 是非确定性的来源（2026-12-14）
+
+九十六节之后只剩「上下文长度本身」。这一节把它拆成了 `qsa_select` 的分块数。
+
+### 分块数随 nb 变化
+
+`par_chunks(nb) = min(ceil(nb / 4096), 16)`，`nb = ctx / 4`：
+
+    ctx=   8192  nb=   2048  nchunk=1
+    ctx=  16384  nb=   4096  nchunk=1
+    ctx=  20480  nb=   5120  nchunk=2
+    ctx=  65536  nb=  16384  nchunk=4
+    ctx= 409600  nb= 102400  nchunk=16
+
+**`nchunk=1` 时单块内做 radix select，没有 merge；`nchunk>1` 时每块做局部 top-k 再 merge。**
+
+### 二分结果
+
+    ��� 13K token (nchunk=1):  max_tokens= 2 确定 /  8 确定 / 20 确定
+        17K token (nchunk=2):  max_tokens= 2 不确定(2 种) /  8 确定 / 20 确定
+
+**13K 全部确定，17K 在 `max_tokens=2` 时出现 2 种。而 400K 的模式（2 与 20 不确定、8 确定）与
+17K 同型 —— 只是 400K 的分块更多，触发概率更高。**
+
+### 作者声称这里是确定的
+
+`libgeneric/gen_qsa_select_bf16.hip` L15-16：
+
+    // Selection is a four-digit radix select, not a sort: attention is a softmax over a set, so table
+    // order within the set is irrelevant. The set is exact and deterministic: ties break to the lower
+    // block index by prefix count, never by atomic completion order.
+
+**「ties break to the lower block index by prefix count, never by atomic completion order」** ——
+作者明确保证过这一点。而 `nchunk>1` 时它不成立。
+
+### 这一节的意义
+
+**四十多轮追的双峰与非确定性，根因是一个具体的、可定位的模块：`qsa_select` 的多块 merge。**
+
+**它不是性能问题，是**选择结果不确定**——同一次请求选出的 512 个 block 在不同运行里可能不同，
+于是 attention 读的 KV 不同，logits 不同，输出不同。**
+
+**而作者已经在注释里声明它应该是确定的。所以这是实现与契约不符，不是设计取舍。**
+
+### 下一步
+
+**要修它需要看 `qsa_merge_kernel` 的实现，找出 tie-break 在哪里退化成了完成顺序。** 那是
+`libgeneric/gen_qsa_select_bf16.hip` 的 merge 部分（L1043 起）。**这一轮到此，因为它是一个需要
+仔细读代码 + 验证的改动，不是一次测量能完成的。**
