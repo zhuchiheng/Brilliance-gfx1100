@@ -7771,3 +7771,64 @@ shape」的匹配源。而 `blk.1.ple_key.weight` 不匹配 —— 说明**容�
 
 **14 轮（146-159）的产出：1.717 GB 正确权重、540 张量映射、稀疏 checkpoint 方法、以及一个
 精确到文件与行号的负面结论。**
+## 一百六十、冲突的机制确认为 kernel 选择：w2a8_halo 要的 tag 与 u2 存储的名不同（2026-12-14）
+
+第一百五十九节把根因收到 `layout_tag` 不一致。这一节查清了它为什么必然发生。
+
+### 一、`declare_gemm` 的四条分支
+
+`arch/common/rad_draft_head.h` L241-257：
+
+    op_dlogits = w_thead ? logits_gemm
+               : head_bf16 ? gemm_nt          /* 这条没有 w2a8 */
+               : head_i8   ? w8a8
+               :             w2a8             /* 走这里 */
+
+**而容器里 `draft_head` 是 `u2*f16[1x128]-u8[1x128]` —— 不是 bf16、不是 i8，所以走 w2a8。**
+
+### 二、而 w2a8 的 kernel 要的 tag 与存储名不同
+
+    kernel: gemm_nt_q_w2a8_halo
+    layout_tag: r4d.w2a8.frag.g128
+    存储名: u2*f16[1x128]-u8[1x128]
+
+**同一个物理布局，两个名字。而 `rad_builder.cpp` L2708 的比对是**字符串相等**，所以必然冲突。**
+
+### 三、试过的规避都不行
+
+    draft_head 用 rtn codes=bf16   -> libquant: "codes=bf16 is not a code dtype this grid writes"
+    draft_head 用 rtn codes=u2     -> 仍是 u2 存储 -> 仍走 w2a8 -> 仍冲突
+    recipe 无 draft_head 规则      -> --reuse 因 encoding 不符不拷贝 -> 丢失
+    --reuse-only                   -> blk.1.ple_key.weight 找不到匹配源
+
+### 四、所以这是引擎内部的两套命名不统一
+
+**`declare_weights` 用 `u2*f16[1x128]-u8[1x128]` 这套名字（`rad_draft_head.h` L209-212 的
+`decl_view(..., "codes", RAD_U2, ...)` + `decl_view(..., "scale,zero", RAD_F16, ...)`）。**
+
+**而 `gemm_nt_q_w2a8_halo` 这个 kernel 用 `r4d.w2a8.frag.g128` 这套名字（libhalo 的 lane-segment
+布局）。**
+
+**两者是同一个布局，但 `rad_builder` 按字符串比对，所以任何「既声明 w2a8 kernel、又用 u2 存储名」
+的组合都会冲突。**
+
+**而 2026-11-29 的原容器能工作，说明那时的 builder 或 kernel 注册有一方用了统一的命名。**
+
+### 五、最终结论
+
+**新 MTP 头在本机不可用，根因是 `rad_builder.cpp` 的 `layout_tag` 字符串比对与
+`libhalo`/`libr3d` 两套 encoding 命名不统一。**
+
+**修复它需要改 `rad_builder.cpp`（让 tag 比对能识别同义名）或改 kernel 注册（统一命名）——
+两者都会影响所有 IQR 权重，风险远超「换一个 MTP 头」的收益。**
+
+**15 轮（146-160）到此结束。产出：**
+
+    D:\software\mtp-qwen4\mtp-mapped.safetensors   540 张量，名字与形状全对齐
+    D:\software\mtp-qwen4\base.recipe / no_drafthead.recipe / bf16head.recipe
+    D:\software\mtp-qwen4\cfg\config.json          官方 config
+    D:\software\mtp-qwen4\tensors\                 31 个原始 bf16 张量（1.717 GB）
+    E:\mtp-final.rad                               39.68 GiB（负优化证据：313 tps vs 428）
+    稀疏 checkpoint 方法（逻辑 113.65 GB，实际 106 GiB）—— 可复用于任何大 checkpoint
+
+**基线完好：原容器 8K 中位 427.99 tps / 1516 字符 / 哈希唯一。**
