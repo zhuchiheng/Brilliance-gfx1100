@@ -251,7 +251,11 @@ struct AttnGatedQ {
          * prefill profile says attention is 16.5% of prefill and reads the full history, while QSA
          * issues score and select 330 times; this prints the decision that decides whether the
          * attention reads the selection at all. */
-        if (getenv("QSA_USE_TRACE")) {
+        /* The trace itself must not cost anything when it is off: qsa_use runs twice a layer a
+         * step, so getenv on the hot path would be a scan of the whole environment thirty thousand
+         * times a request. One static resolves it. */
+        static const bool qsa_use_trace = getenv("QSA_USE_TRACE") != nullptr;
+        if (qsa_use_trace) {
             struct K { int use, n_tok, n_seq, qlen, rows; long long reach, exact_to; };
             static K seen[24];
             static int nseen = 0;
