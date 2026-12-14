@@ -6031,3 +6031,59 @@ VRAM 余量。所以每次都是磁盘往返。**
 1. **`draft-hybrid` / `spec-ngram` 的 lookup 为什么收益有限** —— 它们依赖这张表，而每次查表都要
    读盘（第一百三十一节）；
 2. **400K 的 `n_tok` 为什么在高态也只能到 8** —— 更长的 lookup 意味着更多次读盘。
+## 一百三十三、重采 400K decode 画像：目标里那份已经过时，hc 系列占了 19.9%（2026-12-14）
+
+前面一百多轮一直在用目标里那份画像（`kv_resolve` 16.6%、`moe_gemm_q` 20.5% 等）。这一节在当前
+配置下重采了一份，发现它已经不准了。
+
+### 当前画像（400K decode，17944 次调用，累计 4401561 ms）
+
+    op                              ms       %      次数
+    moe_gemm_q                  929466   21.1%    1218
+    gemm_nt_q                   886092   20.1%    2796
+    attn_paged_gate_had_quant   591902   13.4%     159
+    hc_read                     543369   12.3%    1239
+    hc_write                    333521    7.6%    1218
+    qsa_score                   237489    5.4%     159
+    attn_paged                  146391    3.3%     150
+    gdn_chunk_scan              114426    2.6%     450
+    kv_store_streamed           109136    2.5%     165
+    qsa_select                   83598    1.9%     159
+    hc_write_read                57440    1.3%     702
+    kv_resolve                   53012    1.2%      99
+    embed_lookup_q               30539    0.7%      24
+    gdn_conv_recurrent_update_had 26741   0.6%     270
+
+### 与目标画像的差异
+
+    kv_resolve                    目标 16.6%   实测  1.2%   差 13.8 倍
+    attn_paged_gate_had_quant     目标  4.5%   实测 13.4%   差 3.0 倍
+    hc_write_read                 目标  5.8%   实测  1.3%   差 4.5 倍
+    gdn_conv_recurrent_update     目标  5.0%   实测  0.6%   差 8.3 倍
+    hc_read                       目标 未列    实测 12.3%   新
+    hc_write                      目标 未列    实测  7.6%   新
+    attn_paged                    目标 未列    实测  3.3%   新
+    gdn_chunk_scan                目标 未列    实测  2.6%   新
+    moe_gemm_q                    目标 20.5%   实测 21.1%   一致
+    gemm_nt_q                     目标 17.8%   实测 20.1%   接近
+
+### 两个最重要的发现
+
+**一、`kv_resolve` 从 16.6% 掉到 1.2%。** 目标里把它列成第一大项，而当前配置下它几乎不占时间 ——
+这与第五十、五十一节的结论一致：`BRILLIANCE_KVDEPTH=4` + `BRILLIANCE_KVPIPE=1` 把它的成本压掉了。
+**所以目标里那 16.6% 是**旧配置**的数字，而它的「评估走 GPU 版」的建议在今天已经没有意义 ——
+GPU 版本来就在用，而成本已经降到 1.2%。**
+
+**二、`hc_read` + `hc_write` = 19.9%，而目标里一项都没列。** 这两个加上 `hc_write_read` 的 1.3%
+是 21.2% —— **比 `moe_gemm_q` 还大。**
+
+**而 `hc` 是 head-channel（Qwen4 的 PLE 与 head 结构）。前面第五十六、五十七节测过 normdec 的
+grid（8 blocks）与 `HC_WREAD_ROWS` 融合，都没有收益。但那时**没有这份画像**，所以不知道 hc_read
+单独就占 12.3%。**
+
+### 这一节的意义
+
+**它说明前一百多轮的优化目标选错了：我把精力放在 `kv_resolve`（今天 1.2%）上，而真正的大头
+`hc_read`（12.3%）从未被当作独立目标测过。**
+
+**下一轮该做的是：查 `hc_read` 的 12.3%（543369 ms / 1239 次 = 438 us/call）到底在做什么。**
