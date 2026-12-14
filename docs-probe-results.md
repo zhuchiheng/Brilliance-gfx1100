@@ -2911,3 +2911,43 @@ launch、两次 `__syncthreads`、run 搜索、KV staging 的固定开销。`spl
 ### 环境变量留在仓库里
 
 `ATTN_SPLITS` 保留（默认不设，即 law），因为下一个看 attn 的人会想扫这个值，而通路已经有了。
+## 六十、gdn_conv_recurrent_update_had：作者已把 state 放进寄存器，瓶颈不在带宽（2026-12-14）
+
+400K decode 里它占 4.1%（118.4 us 一次，870 次）。几何：`head_k=128 head_v=128 conv_width=4
+n_head_v=32`，是 GDN（gated delta net）的卷积加循环状态更新。
+
+### 作者的设计说明（`r3dh_gdn_recurrent_update.hip` 头两段）
+
+    // State traffic is the whole cost: one fp32 [V,K] state is 64 KB, written per candidate token
+    // per head (113 MB per layer per rank at width 9, at the memory bandwidth limit). So the design
+    // keeps the state in registers: one thread owns one v row and half its k range, so
+    //   * S k and S q are in-lane dot products closed by a single lane<->lane^1 exchange, not a
+    //     tree reduction;
+    //   * the outer-product update is 64 independent FMAs with no cross-lane traffic at all;
+    //   * a thread's 64 state elements are contiguous in k, so the load and every store is four
+    //     16-byte accesses over one 256-byte run.
+
+**这三条把「state 在寄存器、无跨 lane 归约、连续读写」都做到了。** 那个 113 MB 是 Flash-Next 的
+形状（width 9、更多 head），不是 Qwen4 的。
+
+### Qwen4 的实际流量
+
+    state per head = V x K = 128 x 128 = 16384 元素，fp32 => 64 KB
+    32 heads => 2 MB 总 state
+    T = 8 candidate tokens => 8 x 2 MB = 16 MB 一次调用
+    16 MB / 118.4 us = 142 GB/s
+
+**142 GB/s 是这张卡的 16%，但 state 只有 2 MB 而 L2 是 6 MB —— 它整个在 L2 里，L2 的带宽是
+TB/s 量级。所以 142 GB/s 不是带宽上限，118.4 us 里还有别的东西。**
+
+grid 是 `dim3(N, H, vs)`，decode 时 `(8, 32, 2) = 512 blocks`，每 block 一个 (token, head,
+vs-split)，读 32 KB、更新、写回 —— 512 × 32 KB = 16 MB，与上面吻合。
+
+### 这一节没有做的
+
+没有改动，也没有拿到阶段分解。按作者的设计说明，这个 kernel 的算法层面已经榨干（寄存器驻留、
+无归约、连续访问）；剩下的 118.4 us 如果还有空间，只可能在「8 个 candidate token 各自写一份
+state」这件事上 —— 而那是投机验证的语义要求（哪个 token 存活要到这一层之后才知道），
+不是实现浪费。
+
+**4.1% × 保守估计能省一半 = 2%，而改它要动投机验证的状态管理。** 这一节到此为止。
