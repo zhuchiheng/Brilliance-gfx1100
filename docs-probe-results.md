@@ -8332,3 +8332,97 @@ kernel 方向。**
 
 **而下一轮该查的是：Strata 的 `09f8e5d`（选择分数 reach）与 `d4d3a8b`（QSA 预过滤）—— 那两项
 在 Radiance 里有对应的 `qsa_score` 行数逻辑与候选筛选，是真正可能落地的。**
+## 一百六十八、hipfire 的 τ-自适应 block 调制：最优深度随内容从 1 变到 4（2026-12-14）
+
+第一百六十七节清点了候选。这一节读了 hipfire 的 `dspark-tau-adaptive-block-modulation`，那是
+三个引擎里**唯一有大幅收益**的方案。
+
+### 一、实测数据
+
+    CODE (AR 11.95):  b1 +22.8 / b2 +34.6 / b3 +31.3 / b4 +44.6 (peak) / b5 +20.2%
+    PROSE (AR 12.23): b1  -7.9 (peak) / b2 -10.5 / b3 -11.4 / b4 -13.4 / b5 -20.4%
+
+**两个发现：**
+
+1. **code 的最优 block 是 4（+44.6%），prose 的最优是 1（-7.9%）。同一个引擎、同一个模型，
+   最优深度差 4 倍。**
+2. **`block=1 ≈ AR - 7.9%`，所以不需要独立的 AR 路径**（drafter 永远跑，block 在 [1,5] 之间）。
+
+**而它的结论：**
+
+    Continuous tau-driven BLOCK MODULATION is the switch axis (NOT binary spec->AR):
+    best block beats the block=5 full-spec endpoint by +20% (code) / +23% (prose)
+
+### 二、控制律
+
+    EMA the full-accept rate p = P(accept_len == n_proposed)
+    (drafted count AFTER conf-truncation, NOT the cap)
+    grow block +1 above threshold, shrink -1 below, clamp [1, cfg.block_size]
+    reset block+EMA per request (no bleed)
+
+**而阈值是**实测量**，不是硬编码：**
+
+    break-even p* = dt_position / t_AR_forward
+    ... being a ratio of same-thermal-state timings it's thermal-invariant
+    Bootstrap prior p* = 0.18 + clamp [0.05, 0.5]
+    fallback = once-per-model startup calibration
+
+### 三、与 Radiance 的 `draft-depth: adaptive` 对比
+
+    Radiance:  conf = product of the head's top probabilities along the chain
+               阈值 draft-depth-stop = 0.85（固定）
+               深度 1..7
+               「the chain goes on while the product of the head's top probabilities is >= 0.850」
+
+    hipfire:   p = P(accept_len == n_proposed)  ← 实际的 full-accept rate
+               阈值 = dt_position / t_AR_forward  ← 实测盈亏平衡点
+               深度 1..block_size
+
+**两个关键差异：**
+
+1. **信号不同**：Radiance 用「头输出概率的乘积」（预测），hipfire 用「实际全接受率」（观测）。
+   **而预测与观测可能系统性偏差**——头说 0.9 而实际只接受 1 个，那就是假阳性。
+2. **阈值不同**：Radiance 固定 0.85，hipfire 用实测盈亏平衡点。**而盈亏平衡点取决于
+   `dt_position / t_AR_forward`——即「多接受一个 draft 的代价」与「一次完整前向的代价」之比。**
+
+### 四、这解释了什么
+
+**本项目的 `n_tok` 分布实测是 `{2:206, 3:2, 4:1, 5:1, 6:1, 8:31}`（第一百二十节）——
+大部分步只接受 1 个（`n_tok=2`），而 lawless depth 是 3。**
+
+**所以 Radiance 的头**预测**能接受 3 个（conf >= 0.85），而**实际**只接受 1 个。**
+
+**那就是假阳性：`conf` 是头自己的置信度，不是真实接受率。**
+
+**而 hipfire 的 `p = P(accept_len == n_proposed)` 直接测真实接受率，所以它能把 block 缩到 1
+（prose 的最优）。**
+
+### 五、可移植性评估
+
+**收益：+20-23%（hipfire 的实测，相对 block=5 端点）。而 Radiance 的 `draft-depth: adaptive`
+已经在用 1..7，所以对比基准不是 block=5。**
+
+**成本：**
+
+1. **`draft_depth_observe` 改为统计 full-accept rate**（而非 `conf *= s`）
+2. **盈亏平衡点 p* 的实测**（`dt_position / t_AR_forward`）
+3. **控制律（EMA + ±1 + clamp）**
+
+**而第 1 项是**最小改动**：`core/sched/draft_depth.h` L174-180 的 `draft_depth_observe` 现在做
+`r->conf *= s`，改成统计「这一步是否全接受」。**
+
+**而第 2 项可以用现有数据算：`dt_position` 是每步的 decode 时间（约 3950 us / 4 token = 987 us
+per position），`t_AR_forward` 是一次前向（约 3950 us）。所以 `p* = 987/3950 = 0.25`。**
+
+**而 Radiance 用的是 0.85，比 0.25 高 3.4 倍——所以它**过度保守**（只在很确定时才加深），
+这与「大部分步只接受 1 个」的观测一致。**
+
+### 六、这一节的结论
+
+**这是三个引擎里唯一有 20%+ 收益的方案，而它的核心洞察是：**
+
+**「用实际接受率而非头输出的置信度」+「用实测盈亏平衡点而非固定阈值」。**
+
+**而 Radiance 的两个参数（信号 = conf、阈值 = 0.85）都可以改，而 `p*` 从现有数据算得 0.25。**
+
+**下一轮该做的：把 `draft_depth_observe` 改成统计 full-accept rate，并把阈值从 0.85 改成实测值。**
