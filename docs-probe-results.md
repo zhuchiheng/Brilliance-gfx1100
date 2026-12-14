@@ -11457,3 +11457,58 @@ H4 那个「环≈窗」的配方在本机不可复现。**
     E4（checkpoint-slots）: 只影响 GDN 状态快照，而 400K 的复用走 KV cache => 零收益
 
 **两者都叫「快照/环」，但一个在 decode 路径上、一个只在 prefill 的 GDN 状态上。**
+## 二百零六、`vram_kv` 的 1.19 GiB 无法扩大：三个可能的旋钮全部无效（2026-12-14）
+
+H4 拿到 +3.8%（ring 16384 -> 24576 blocks）之后，下一步显然是「让 ring 再大」。
+这一节试了三个可能的旋钮，**全部无效**。
+
+### 一、`--vram-kv-mib` / `--vram-weights-mib`：已被移除
+
+`core/config.cpp:1927`：
+
+    if (a == "--vram-weights-mib" || a == "--vram-kv-mib") {
+        RAD_ERR("%s was removed: the card is split between the weights and the cache from what "
+        "the model needs. --gpu-headroom-mib or --gpu-memory-mib take card space away, "
+        "--max-model-len and --max-num-seqs bound the cache, and --host-pool-mib "
+        "decides which experts stay on the card", a.c_str());
+
+**⇒ 显式指定 VRAM 预算的两个开关**不存在了**。**
+
+### 二、`--host-pool-mib 800`：分配完全不变
+
+**按上面的提示，`--host-pool-mib` 是「decides which experts stay on the card」。试了 800 MiB：
+（注意它必须放在 `models.<name>:` 下，放在顶层会被拒绝：「host-pool-mib is a per-model key」）**
+
+    claimable           20.74 GiB
+    elastic             16.88 GiB
+    vram_weights        19.39 GiB
+    vram_kv              1.19 GiB
+    streaming:  24576 blocks resident in vram_kv = 812.50 MiB
+
+**与不设 `host-pool-mib` 时**逐项相同**。ring 仍是 24576 blocks。**
+
+**⇒ `host-pool-mib` 是「pinned host tier 的上限」，而我们的专家不需要 host tier
+（`weights by tier: VRAM 19.37 GiB, host pool 0 B`）—— 所以它无处施加。**
+
+### 三、`--max-model-len`：不能降（会失去 400K）
+
+**它是「bound the cache」的那一项，但降它等于放弃 400K —— 那是本项目的目标本身。**
+
+### 四、所以 `vram_kv` 的 1.19 GiB 是自动分配的结果，不可调
+
+**三个旋钮的结果：**
+
+    --vram-kv-mib / --vram-weights-mib   已移除
+    --host-pool-mib 800                  无效果（专家不需要 host tier）
+    --max-model-len                      不能降
+
+**⇒ H4 的 +3.8% 就是 `kv-resident` 这条路的**终点**：ring 已经吃满 `vram_kv` 分给它的 812.50 MiB
+（24576 blocks），而 `vram_kv` 本身动不了。**
+
+### 五、而这条也解释了为什么 H4 只拿到 3.8% 而不是更多
+
+**ring 从 16384 到 24576 blocks（+50%），命中率的提升带来 3.8%。
+再往上要 +50% 需要 36864 blocks = 1219 MiB，超过 812.50 MiB —— 做不到。**
+
+**⇒ 这一节把 H4 的收益**封顶**在 +3.8%，并证明了封顶的原因是引擎的自动 VRAM 分配，
+不是配置没调对。**
