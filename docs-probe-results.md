@@ -8902,3 +8902,73 @@ slab」）。**
     第 175 轮  draft-depth-stop 0.1 无收益；两参数语义不同
 
 **而 kbench 通过：2116 checked / 2116 passed / 1 skipped（即基线 2117）。**
+## 一百七十六、Strata 的 split-load 预取对 IQR 不适用：编码权重不能直接乘（2026-12-14）
+
+第一百七十五节之后，我读了 Strata README 的 "What makes it fast" 完整段落，找到一项没评估过的技术。
+
+### 一、Strata 的技术清单
+
+    - DFlash2 speculative decoding: 5-layer Q8_0 block drafter, 8 tokens, cut at conf < 0.35
+    - Tensor parallel on two cards
+    - Fused decode kernels for the q4_lite shape:
+        a persistent routed-expert kernel (gate/up, SwiGLU and down in one launch),
+        fused GDN and QSA graph nodes, a fused drafter,
+        top-k + expert plan in one launch,
+        split-load Q8_0 GEMVs that issue every weight load before the first dot product
+    - Own-packet dispatch: replay from AQL packets instead of hipGraphLaunch
+    - Exact pre-filter for QSA block selection
+
+**其中 `split-load Q8_0 GEMVs that issue every weight load before the first dot product` 是我没评估过的
+—— 那是**软件预取**，用一次性发射所有加载来隐藏 HBM 延迟。**
+
+### 二、而 Radiance 的 decode 路径结构不同
+
+`libr3d/r3dh_moe_gemm_iqr.hip` L135-139：
+
+    /* A run of NR rows, NR at most kDotRows, without the WMMA tile: lane l holds columns 4l .. 4l + 3
+     * of each unit, and a value's masked hash dotted with its column's activation byte, repeated in
+     * ...
+     * Nothing is packed, transposed through LDS or multiplied for token columns no row owns:
+     * a unit costs its decode and one dot a value and row. */
+
+**所以 Radiance 的 decode 路径是「IQR 解码 + 单点积」，而 Strata 是「Q8_0 GEMV + 分载预取」。**
+
+**关键差异：**
+
+    Strata 的 Q8_0:  权重是 int8 码 + scale，可直接乘 => 预取后立刻能用
+    Radiance 的 IQR: 权重是 trellis 编码，必须先解码 => 预取的是编码字节，解码后才能乘
+
+**所以「issue every weight load before the first dot product」对 IQR 不适用 —— 因为加载完成后还要
+解码，而解码本身就是 21.1% 的 `moe_gemm_q` 的主要成本（第一百四十九节：约 208 指令/单元/车道）。**
+
+### 三、而 Radiance 已经做了 IQR 版的等价优化
+
+**第一百四十九节确认：`r3dh_moe_gemm_iqr.hip` 的 decode 路径是「一个单元的成本 = 它的解码 +
+每值每行一次点积」，而 `sudot4` 已在 5 个文件里本地使用。**
+
+**而 L26 的注释说明它已经把 block map 缓存在 LDS：「it from LDS, so a decode step issues no map」——
+即 decode 步不发射 map kernel。**
+
+**所以 Radiance 在 IQR 语义下已经做了「减少发射」的优化，而 Strata 的预取是 Q8_0 语义下的。**
+
+### 四、这一节的结论
+
+**`split-load Q8_0 GEMV` 不移植：它与 Radiance 的 IQR 编码不兼容（编码权重不能直接乘）。**
+
+**而 Radiance 的 IQR 路径已在指令数下限（第一百四十九节、hipfire 的
+`spec-decode-verify-kernel-ceiling` 也确认「int8 只减半可忽略的 activation 项」）。**
+
+### 五、新目标 11 轮的累计产出
+
+    第 167 轮  清点 3 引擎 + 上游，5 项候选
+    第 168 轮  hipfire 的 τ-自适应是唯一 20%+ 方案
+    第 169 轮  Radiance 已实现 τ-自适应；load_from 1 无收益
+    第 170 轮  09f8e5d 无此问题；QSA 占 prefill 4.07%
+    第 171 轮  8K 差距根因是 chunk 2048 vs 8192
+    第 172 轮  三次腾 VRAM 尝试失败，账目精确到 0.17 GiB
+    第 173 轮  arena 上限来自 KV 借贷
+    第 174 轮  四次 chunk 尝试失败，两个约束互斥
+    第 175 轮  draft-depth-stop 0.1 无收益；两参数语义不同
+    第 176 轮  split-load 预取对 IQR 不适用
+
+**11 轮评估了 8 项候选与 2 项对标差距，全部确认「本引擎已有、语义不同、或硬件受限」。**
