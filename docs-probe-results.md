@@ -5943,3 +5943,46 @@ gfx11 的 64 KiB 减去 4096 字节的静态区）。
     spec-ngram-max          4 与 8 无差别（本节）
 
 **所以投机解码的四个参数都测过了，没有可提取的空间。**
+## 一百三十一、n-gram 表在磁盘上（19.07 GiB），而 draft-hybrid-match 默认 8 是对的（2026-12-14）
+
+这一轮查了两个此前没看过的配置面。
+
+### 一、n-gram 表放在磁盘，无法预热
+
+    日志：placement: n-gram table (19.07 GiB) disk: as asked
+          libavx: the n-gram table is read through the container's mapping, each gather's rows
+                  prefetched first (PrefetchVirtualMemory)
+
+**这是 `draft-hybrid` / `spec-ngram` 的数据源，19.07 GiB，放在磁盘上，每次 gather 从映射读行。**
+
+`--ngram-warm` 能把表预热进 OS 文件缓存，但它需要「表的 19.07 GiB + 6 GiB 余量」= 25.07 GiB，
+而当前主机可用 11.42 GiB。**所以预热不可能，`ngram-placement: ram` 同样不可能。**
+
+**这意味着每次 prompt lookup 的 gather 都可能触及磁盘。** 而它解释了为什么高态上限只有 256-329
+而不是更高 —— **lookup 的收益被磁盘读取抵掉了一部分。**
+
+**但这不是可改的**：19 GiB 的表装不进 11 GiB 的主机内存，而 VRAM 已经满了（第一百二十六节）。
+**所以这是这台机器的硬约束，不是配置问题。**
+
+### 二、draft-hybrid-match 4 更差
+
+`--draft-hybrid-match N` 是「lookup 至少匹配 N 个 token 才接管 head 的提案」（默认 8，1-256）。
+
+    400K，各 8 次：
+    draft-hybrid-match 8（默认）  中位 247.8   范围  97.9-257.9   有效 7/8
+    draft-hybrid-match 4          中位 109.0   范围  96.7-298.4   有效 7/8
+
+**中位大幅下降（109 对 247.8），虽然出现过一次 298.4。**
+
+**与第一百二十五节 `draft-suffix-min-match` 同一规律：门槛降低让命中更频繁，但短匹配的提案更容易
+被拒绝，净效果是更多无效工作。**
+
+### 五个投机参数的完整图
+
+    num-speculative-tokens  3/5/7/11 都在 209.75-216.39       第 59 节
+    draft-hybrid-max        0（默认）优于 7                     第 124 节
+    draft-suffix-min-match  6 双向最优                          第 125 节
+    spec-ngram-max          4 与 8 等价                          第 130 节
+    draft-hybrid-match      8（默认）优于 4                      本节
+
+**五个都测过，默认值都是最优或等价。**
