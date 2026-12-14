@@ -3294,3 +3294,47 @@ launch，不是 320。
 
 prefill attention 320 次调用 / 399072 token 的账没对上，而这次的 trace 方式被证明不安全。
 要查它得换一条路：读 host 侧的 `a->q_len`（安全），而不是 `seqused_k[0]`。
+## 六十九、profile 的几何字段是声明值，不是运行值（2026-12-14）
+
+第六十八节留了个矛盾：prefill 的 attention 只有 320 次调用却覆盖 399072 token，而
+`C_LE("q_len", 8)` 加 `MAXR = 64` 按 8 行一次该要五万次。
+
+查 `Ctx::dump_profile`（`core/runtime/ctx.cpp` L958-1005）就清楚了：
+
+    for (size_t i = 1; i < prof_calls_.size(); ++i) if (prof_calls_[i]) order.push_back(i);
+    const OpInfo& o = program_->ops[i];
+    fprintf(stderr, "  %10lld %12.3f ...", (long long)prof_calls_[i], prof_ms_[i], ...)
+
+**`prof_calls_` 按 op 的**声明序号**索引，一个声明一行。** `attn_paged_gate_had_quant` 有 40 个
+声明实例（每层一个），profile 里那一行是**其中一个层实例**的累计，不是全部。所以：
+
+    320 calls / 8 个 chunk = 40 calls 一个 chunk
+
+反推每 call 的行数：
+
+    每 call  8 行 -> 156 x 8 = 1248 calls
+    每 call 16 行 ->  78 x 8 =  624 calls
+    每 call 32 行 ->  39 x 8 =  312 calls   <- 与 320 吻合
+
+**所以每 call 约 32 行，即 `q_len = 4`（32 / gqa 8）。** 而 profile 的几何字段印的是 `q_len=1`
+—— 那是声明的最小值（约束 `C_LE("q_len", 8)` 的下界），不是运行时的值。
+
+### 这修正了什么
+
+**第六十二到六十八节里所有「`q_len=1` 所以逐 token 跑」的推断都是错的。** 实际是每次 32 行。
+而第六十四节的结论（`kQsaRows = 256`，批处理已做）方向是对的，只是实际批量是 32 而不是 256。
+
+### 剩下那个结构问题
+
+grid 是 `(splits, kv_heads, num_seqs) = (24, 8, 1) = 192 blocks`，而 `splits` 由
+`r3dh_decode_splits` 按 `max_ctx = 409600` 算。prefill 的 `ctx` 从 0 涨到 409600，第一个 chunk
+只有 1247 token（`ntl = 19` tiles），分到 24 个 split 里大部分分不到一个 tile。
+
+**但那是 8 个 chunk 里的头一两个，占比有限。** 4.05 TFLOPS 的主因不在这里，而定位它需要
+occupancy 与 warp stall 计数 —— 第六十四节已经说过本机没有。
+
+### 方法学
+
+**profile 的 `op / geometry` 列是声明时记下的 `o.base.str()`，不是每次 launch 的实参。**
+凡是靠这一列推运行时形状的推理都要打折扣。要拿运行值只能在 launcher 里读 host 侧参数
+（`a->q_len` 等），而第六十八节已经证明读 device 指针会崩。
