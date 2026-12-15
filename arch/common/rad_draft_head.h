@@ -194,12 +194,18 @@ struct DraftHeadQ2 {
             head_i8 = head_known && rad_enc_is(&dhe, "affine") && dhe.n_planes == 2 &&
                       !dhe.transform[0] && dhe.plane[0].dtype == RAD_I8 &&
                       dhe.plane[0].block[1] == 1 &&
-                      (sc = rad_enc_plane(&dhe, "scale")) && sc->dtype == RAD_F16 &&
+                      /* BRILLIANCE: a container converted with an earlier recipe holds this head
+                       * as i8 with a bf16 scale (`output.weight` under rtn scale=bf16), and the
+                       * declaration's job here is to accept the head as it is stored, not to
+                       * prescribe its scale's width. f16 is what a fresh u2 convert writes; bf16
+                       * is what an --in-place run inherits. */
+                      (sc = rad_enc_plane(&dhe, "scale")) &&
+                      (sc->dtype == RAD_F16 || sc->dtype == RAD_BF16) &&
                       sc->block[0] == 1 && sc->block[1] == W2_GROUP;
             if (head_i8) {
                 w_dh  = decl_view(b, dhn, nullptr, "codes", RAD_I8, { hrows, K },
                                   RAD_ACCESS_PER_TOKEN, shard, grp);
-                w_dhs = decl_view(b, scale_name, dhn, "scale", RAD_F16,
+                w_dhs = decl_view(b, scale_name, dhn, "scale", sc->dtype,
                                   { hrows, K / W2_GROUP }, RAD_ACCESS_PER_TOKEN, shard, grp);
             } else if (head_known && rad_enc_is(&dhe, "plain") && dhe.n_planes == 1 &&
                        dhe.plane[0].dtype == RAD_BF16) {

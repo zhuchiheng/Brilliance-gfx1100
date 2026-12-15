@@ -12849,3 +12849,57 @@ halo 版要重排成 frag 布局，tiled 版要原样。而 builder 的规则是
 **所以最后一步是**：对 `from_container` 的权重，若 `held_same` 为假（需要重编码），
 不要把它当「新权重」进 jobs 的 kept-as-is 分支，而是走 `j.re` 那条「从 reuse 容器读 plane」
 的路径——它本来就在那里，只是 `held_same` 为假时 `re` 被置空了（L1714 `re = same ? re : nullptr`）。
+## 二百三十一、再深一层：draft_head 想复用容器的 output.weight，卡在「declare 时按源名查编码」（2026-12-15）
+
+第 230 节留下的缺口是「`--replace` 把权重推回 jobs 的 kept-as-is 分支，撞空 pieces」。
+本节试了一条更省的绕法，并把真正的关卡定位到 declare 的名字解析。
+
+### 一、思路：既然 DFlash2 接受 i8，就让 draft_head 用 i8，与容器的 output.weight 一致
+
+`arch/common/rad_draft_head.h:183` 的注释写着：
+
+    allow_i8_bf16: also accept symmetric i8[1x128] or plain bf16 encodings (DFlash2)
+
+而 `rad_block_dflash2.h:526-528` 调 `dhead.declare_weights(..., true, false)`，**第一个 true 就是它**。
+容器的 `output.weight` 是 `i8*bf16[1x128]`（rtn clamp=sym codes=i8 group=128 scale=bf16）。
+若 draft_head 也用 i8，`held_same` 成立，`add_existing` 直接复制字节——**完全绕开量化**。
+
+于是造了 `qwen4-35b-a3b-df2.recipe.i8`（把 `codes=u2 zero=u8 scale=f16` 换成 `codes=i8 scale=bf16`）。
+
+### 二、撞上的第一层：declare 硬要求 f16 scale
+
+    E declare: weight 'dflash.draft_head.weight' is declared u2, and 'dflash.draft_head.weight'
+      holds codes as i8*bf16[1x128]: only an exact ...
+
+`rad_draft_head.h:194-198` 的 i8 判定要求 `sc->dtype == RAD_F16`，而容器的 scale 是 bf16。
+**放宽成 `F16 || BF16`**（declare 的职责是「接受已存的编码」，不是规定 scale 宽度），
+并让 scale 的 `decl_view` 用 `sc->dtype` 而不是写死 F16。
+
+### 三、真正的关卡：`weight_enc(b, dhn, ...)` 按【源名】查，而源名在容器里不存在
+
+放宽后仍走 u2 分支，因为 `head_known == false`：
+
+    rad_draft_head.h:192   weight_enc(b, dhn, &dhe)          dhn = "dflash.draft_head.weight"
+    rad_arch.h:507-508     rad_weight_encoding(b, source, ...)   source 是【源张量名】
+    rad_block_dflash2.h:525 map_copy(b, dhn, ck_lm)          ck_lm = "lm_head.weight"
+    qwen4exp_fp8.cpp:1366   map_copy_alt(b, "output.weight", "lm_head.weight", ...)
+
+**`lm_head.weight` 从不被 declared**：qwen4exp 声明 `output.weight`，把它 map 到 `lm_head.weight`。
+容器里存的也是 `output.weight`。所以按 `lm_head.weight` 查编码永远查不到。
+
+这与我在 rad-convert 的 `plan_weight` 里遇到的是**同一个问题**（第 228 节），
+那里的解法是「沿 name map 从源侧找共享同源的兄弟 declared 名」。
+但 declare 这一侧的 `rad_weight_encoding` 没有这个回退。
+
+### 四、剩下的两条路，成本已经清楚
+
+    ① 给 rad_weight_encoding 加同样的「源侧兄弟」回退
+       —— 改 core/build 的编码查询，影响所有 arch 的 declare；正确但面广
+    ② 在 --draft-model 合并时给 dflash.draft_head.weight 加一条指向 output.weight 的别名
+       —— 面窄，但要动 name map 的构造时机
+
+**两条都是引擎侧的小改动，不是配置能绕的。** 而收益仍待实测（DFlash2 的 AL 在
+GSM8K 5.8 / 对话 3.0，我们的 MTP+suffix 在重复文本上已 7.64 t/步）。
+
+**今天这条线的净状态**：转换器从「完全走不通」推进到「只差 declare 侧的名字解析」，
+中间撬开 10 道关卡（见 229/230/231），全部有实测依据，容器全程完好（sha256 4FD31BC8...）。
