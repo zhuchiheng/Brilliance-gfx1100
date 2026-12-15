@@ -1569,7 +1569,23 @@ int Engine::read_metadata() {
     /* Keys are RadModelMeta's field names, which rad-convert writes (normalising safetensors or
      * GGUF input) and rad-kbench and rad-tune read. GGUF spellings (`block_count`, ...) are not a
      * fallback: a file lacking these keys was not written by rad-convert and is refused below. */
-    meta_.n_layers        = geti("n_layers", 0);
+    /* `n_layers` is what rad-convert writes. A container whose header was rolled back to an
+     * earlier append (`.pre-append`) can point into a meta table a later conversion rewrote, and
+     * then the resolved key is gone while the config spellings it was derived from survive: read
+     * those before refusing the file. */
+    meta_.n_layers        = geti("n_layers", geti("num_hidden_layers",
+                                        geti("text_config.num_hidden_layers", 0)));
+    if (meta_.n_layers <= 0) {
+        /* Diagnose the fallback: which of the three keys this file actually holds. */
+        int64_t a = -1, b = -1, c = -1;
+        file_->get_i("n_layers", &a);
+        file_->get_i("num_hidden_layers", &b);
+        file_->get_i("text_config.num_hidden_layers", &c);
+        RAD_WARN("%s: n_layers fallback: n_layers=%lld num_hidden_layers=%lld "
+                 "text_config.num_hidden_layers=%lld meta_count=%lld",
+                 cfg_.model.c_str(), (long long)a, (long long)b, (long long)c,
+                 (long long)file_->meta_count());
+    }
     meta_.n_embd          = geti("n_embd", 0);
     meta_.n_head          = geti("n_head", 0);
     meta_.n_head_kv       = geti("n_head_kv", 0);
