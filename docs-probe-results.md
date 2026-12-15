@@ -12338,3 +12338,56 @@ barrier 的空窗被兄弟 wave 的访存填满。探针教训与第 55 节同�
 低于噪声底，不宣称。
 
     400K 档案基线随漂移更新为: 255-266 带, 中位口径 ~260±4
+## 二百二十、Handover 评审：spec 深度扫描的两个发现——深度 2 快 5% vs 工具调用崩溃记录；draft_vocab 重新定价（2026-12-15，分支 exp/handover-review-20261215）
+
+另一会话的调研交接（`D:\software\radiance-qwen4\HANDOVER-amd-engine-survey.md`）带来五条输入。
+评审过程里在**本机**跑出两个新事实。
+
+### 一、spec 深度扫描（8K 协议，四档，各 3 次取中位）
+
+    spec=0 : 起服失败（本配置不接受无草稿）
+    spec=2 : 中位 436.9 / 440.4 tps   每步 17.45 ms
+    spec=4 : 中位 418.6 tps           每步 18.21 ms
+    spec=7 : 中位 417.7 tps           每步 18.31 ms
+
+**首见 t/步 三档同为 7.64 时以为 yaml 没生效——引擎自报澄清了**：
+
+    speculation: 'mtp' drafts 7 token(s) a step in 7 serial pass(es)
+    draft depth adaptive: 1..2 draft(s) a step          <- 上限 2 生效
+    draft suffix: on -- verifies up to 7 row(s) of the sequence's own history
+
+**`draft-suffix`（默认 on，第 192 节 A7a）用序列自身历史把验证窗口填回 7 行**——技术分析文体的复读率高，
+所以 token/步不降，而 MTP 串行 pass 从 7 减到 ~2。
+
+**⇒ 在 8K 协议文体下 spec=2 比 spec=7 快 +5.0%（两轮独立 440.4/436.9 vs 417.7/418.6，可复现）。**
+
+**每 pass 边际成本 = (18.31-17.45)/4 ≈ 0.17 ms** —— 顺带把 draft 词表 GEMM 的账重算了：
+127 MB w2 权重/pass 若裸跑要 ~0.5 ms，实测边际 0.17 => **大部分藏在 KVPIPE 的多流重叠里，
+不在关键路径上。**
+
+### 二、对 handover §3.4（draft_vocab 短表）的重新定价
+
+交接方在 AMD-Engine 上测得 +70.6%（他们的草稿 logits 是关键路径瓶颈）。
+本机按 0.17 ms/pass × 7 pass ≈ 1.2 ms/步 的上限算，短表化最多回收其中 80% ≈ **0.95 ms/步 ≈ +5.4%**，
+且要付出「表外 token 永不被投机」的接受率代价（他们西语场景表内覆盖 99%，中文+代码未验证）。
+**结论：有价值但非他们那个量级；优先级排在「spec 深度策略」之后——深度 2 已经免费拿到 +5%，
+draft_vocab 的净新增可能只有 ~0-3%。**
+
+### 三、冲突项：yaml L151 的运行注记「深度 2 工具调用会崩」
+
+**+5% 与崩溃记录不可兼得，这就是 handover §3.2（issue #13：NCOL>1 的 matvec 让 router logits
+全列算错 → 专家 ids 错 → 投机窗口接受错误 draft）值得验的原因**——两边症状同型。
+
+**本机的现状核对（档案 L879-900）**：更早的「spec7 乱码」已证为「prompt 自带 JSON 示例被复读」
+的测量伪影，干净 prompt 下 spec3/spec7 工具调用 1/1/1 ✓。但 **spec=2 的干净测试从未做过**——
+L151 注记没有留档证据。**判据（下一步）：同一工具调用题组 ×10，spec=2 vs spec=1 vs spec=7，
+输出合法率对比；若 spec2 崩而 1/7 稳，进 kernel 等价性探针；若三档全过，撤掉 L151 注记，
+spec=2 的 +5% 落地。**
+
+### 四、交接其余条目的处置
+
+    §3.1 HIP 非天然优势     与本机 11-29 记录（Vulkan 41.3 > HIP 29.8）互证，无动作
+    §3.3 验收闸门清单        采纳两条：投机类改动加 same_top/mean_kl parity 门 + 长跑 soak 门
+    §3.5 测速纪律           与第 182 节（max_tokens=100 陷阱）与 nonce 协议互证，无动作
+    §5 路2/3（Vulkan-Windows/双系统）  对 Radiance 无直接价值；其 USB4 分层致命论与第 216-217
+                           节结论同构（eGPU 上链/等待归因 > 计算），采纳其「untiered 才适合 eGPU」
