@@ -14,3 +14,5 @@ __pycache__/
 /win/user/
 .agentcore/
 .claude/
+# probe binaries rebuilt locally (sources are the deliverable; moe_probe/random_pages stay tracked as shipped)
+deploy/windows-launchers/probe/wmma_peak*.exe
