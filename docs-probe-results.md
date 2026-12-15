@@ -12120,3 +12120,67 @@ prefill 的理论上限是 ~22700 tok/s（不是 10200）——空间比我上�
     W8A8      实验完成 —— 否证（三孪生探针，同速），路线关闭
     依赖链    探针完成 —— 发现并记录窗口误标；下一步 = 8K decode 差分窗口重测 busy/idle，
               然后才动 dispatch
+## 二百一十六、干净 8K decode profile 窗口：802 发射/步；ssm_inz 真身 ~28%（不是 12.5%）；dump 绝对值不可迁移（2026-12-15）
+
+分支 `exp/chain-w8a8-20261215` 的链式探针第二步。这次窗口身份是钉死的：
+`profile-ops: true` + `RADIANCE_PROFILE_EVERY=16`，跑 2 预热 + 正式 8K/800（104 步），
+最后 dump 每行 ssm_inz `calls=193` = 全进程步数（warm≈89 + 正式 104）——**每步一次调用的算子
+拿 calls 当步数，窗口身份不可能再错**。
+
+### 一、硬数字
+
+    dev 发射/步            = 802        （154,821 次累计 ÷ 193）
+    profile 态墙钟/步      = 79.1 ms    （/stats step_ns_decode；生产同工作 11.4 ms，×6.9）
+    dump 内 dev busy 合计  = 58.8 ms/步
+    host 站点合计          = 2.9 ms/步
+    串行空洞（墙-dev-host）= 17.3 ms/步  = profile 态的 22%
+
+### 二、最重要的发现：dump 的 kernel us/call 在 profile 态被普遍拉长，不能加总回生产
+
+**反证只需一行算术：dump 的 dev busy 合计 58.8 ms/步 > 生产墙钟 11.4 ms/步——生产里 GPU 不可能
+在一个步里干 58.8 ms 的活。** 而**独立探针值是自洽的**：`gemm_stages` 直接测 ssm_inz 同形状
+（M=8、N=12288、K=2048、i8a8h）`full = 104.7 us`——与 dump 的 156 us/call 中位同量级（差 1.5 倍，
+可解释为 blk.0 冷页/首行效应抬高中位）。
+
+**⇒ 结论：dump 的相对结构可信；dump 的绝对值不可加总，也不可除以某个系数换算回生产。
+「÷17.9」这类做法（第 196-203 节）全部作废——不是系数错，是方法不存在。**
+（第 187 节「绝对值不可比、比例可信」的原警告方向正确，错在后来给绝对值找换算系数。）
+
+### 三、ssm_inz 的 decode 真身
+
+**用唯一两个可信来源对齐：探针 104.7 us/次（直接、无 profile）× 30 层/步 = 3.14 ms/步。**
+
+    生产 8K 步 = 11.4 ms   =>   ssm_inz ≈ 27.6% 的 8K decode 步
+
+**不是 12.5%——那是 pfp3 错窗口（prefill 块）的产物。** 修正后 ssm_inz 是 8K decode 的
+**第一大单项**（moe 族 23% 若按同样口径重算可能也要上修）。
+
+**连带更新第 203 节的 per_wave 上限：12.5% → 27.6% 基准下，「staging+barrier 7.9%」的绝对收益
+= 27.6% × 7.9% ≈ 2.2% decode ——仍然贴着测量分辨率边缘，但不再是「1% 不值得」，
+而是与 gemm_stages 的 per_wave 16.7% 读数（27.6% × 16.7% ≈ 4.6%）一起进入「值得一次真 kernel 实验」
+的区间。**
+
+### 四、结构占比（profile 态，dev+host 总和的份额——这部分可以迁移）
+
+    moe_gemm_q            26.2%   （旧 8K 记录 23.1% ✓）
+    hc_read/write         14.0%   （旧 hc_write_read 10.4% ✓ 同量级）
+    gemm_nt_q 其余        12.6%
+    gemm ssm_inz           8.0%   ← profile 态被拉长稀释；生产锚点是 27.6%
+    qsa_score/select       5.9%   （记录 6.3% ✓）
+    attn_paged_gate        5.3%
+    draft-vocab w2a8       3.5%
+    kv_resolve             2.7%   （8K 小环态；400K 会大得多）
+    logits_gemm            1.8%
+    其余                  20.0%
+
+**与第 0.6 节的旧 8K 画像逐项吻合——差分方法本身是对的，错的只是 pfp3 那次对窗口的读法。**
+
+### 五、链式实验的设计输入（下一节实施）
+
+**802 发射/步 × 生产态空洞（待测）是链式目标。但生产态的空洞不能用 profile 测——
+需要的是「生产管线不破坏」前提下的 host 侧计时，即一个不进 profile 的引擎内计时 patch：**
+
+    实验设计 exp/chain-w8a8 step3：在 step 循环里加 env 门控的 host 墙钟打点
+    （step 开始/结束 + 每次 rad_dev_stream_sync 前后），不进 device event 路径 =>
+    不改变任何发射时序。判据：8K/800 生产速下 Σsync-wait/步 = 链式空洞的真实值。
+    门槛：若空洞 < 2 ms/步（18%），链式路线降级为「观测基建」；若 > 4 ms/步，立项合批。
