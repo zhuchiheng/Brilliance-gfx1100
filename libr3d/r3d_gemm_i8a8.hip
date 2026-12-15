@@ -49,6 +49,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cstdlib>
 
 namespace {
 
@@ -97,15 +98,22 @@ __device__ __forceinline__ r3d_u32x4 ldw(const uint8_t* p)
 
 /* y[M,N] = a[M,K] @ b[N,K]^T, MT 16-row tiles a wave, one 16-column tile a wave, one scale
  * group a k tile. The dot2 arm's contract: K a multiple of the group, the group term the
- * reference's, in ascending group order. */
-template <bool NT, int MT, int SB>
+ * reference's, in ascending group order.
+ *
+ * BRILLIANCE (GEMM_PERWAVE, section 218): the decode arm's template also carries PW. With
+ * BRILLIANCE_GEMM_PERWAVE=1 the launcher selects PW=true for mt==1, group==128 -- the ssm_inz
+ * shape. Each wave then stages the A tile into its own LDS copy instead of one cooperative copy
+ * behind two block barriers per group; the wave's own DS instructions retire in order, so its
+ * reads see its writes with no barrier at all (the gemm_stages probe's per_wave arm, which it
+ * reports as correct, and 16.7% faster than the full form at this shape). */
+template <bool NT, int MT, int SB, bool PW = false>
 __global__ __launch_bounds__(kWmmaThreads) R3D_WAVES(8) void gemm_i8a8_wmma_kernel(
     const int8_t* __restrict__ a, const float* __restrict__ sa, int sa_rb,
     const uint8_t* __restrict__ B, int b_rb, const uint16_t* __restrict__ sb,
     int sb_rb, uint16_t* __restrict__ Y,
     int M, int N, int K, int a_ld, int y_ld)
 {
-    __shared__ __align__(16) uint32_t s_a[MT * 16 * (SB / 4 + 1)];
+    __shared__ __align__(16) uint32_t s_a[MT * 16 * (SB / 4 + 1) * (PW ? kWmmaWaves : 1)];
 
     const uint32_t tid  = threadIdx.x;
     const uint32_t lane = tid & (kWave - 1);
@@ -115,6 +123,7 @@ __global__ __launch_bounds__(kWmmaThreads) R3D_WAVES(8) void gemm_i8a8_wmma_kern
     const uint32_t n0 = (uint32_t)blockIdx.x * kWmmaWaves * kNT * 16 + wave * kNT * 16 + r;
     const int n_real = (int)(n0 < (uint32_t)N ? n0 : (uint32_t)(N - 1));
     const int mbase = (int)blockIdx.y * MT * 16;    // this block's first row
+    uint32_t* const saw = s_a + (PW ? (size_t)wave * MT * 16 * (SB / 4 + 1) : 0u);
 
     /* Each of the kNT tiles has its own weight row; `wj[j]` is that row's base. */
     const uint8_t* wj[kNT];
@@ -136,18 +145,31 @@ __global__ __launch_bounds__(kWmmaThreads) R3D_WAVES(8) void gemm_i8a8_wmma_kern
 
         /* Stage MT*16 rows x 128 i8, row-major as the quantiser stored them. A row past M
          * re-reads the last real row, whose products the store drops. */
-        for (int i = (int)tid; i < MT * 16 * (SB / 4); i += kWmmaThreads) {
-            const int row = i / (SB / 4), d = i % (SB / 4);
-            const int rr = mbase + row;
-            const uint32_t src =
-                *(const uint32_t*)(a + (size_t)(rr < M ? rr : M - 1) * a_ld + kt + 4 * d);
-            s_a[(size_t)row * (SB / 4 + 1) + d] = src;
+        if constexpr (PW) {
+            /* The wave stages its own copy: 16 dwords a lane at SB=128 against the cooperative
+             * form's 2, paid back by dropping both barriers, and every read below is a wave
+             * hit on bytes this wave wrote first. */
+            for (int i = (int)lane; i < MT * 16 * (SB / 4); i += kWave) {
+                const int row = i / (SB / 4), d = i % (SB / 4);
+                const int rr = mbase + row;
+                const uint32_t src =
+                    *(const uint32_t*)(a + (size_t)(rr < M ? rr : M - 1) * a_ld + kt + 4 * d);
+                saw[(size_t)row * (SB / 4 + 1) + d] = src;
+            }
+        } else {
+            for (int i = (int)tid; i < MT * 16 * (SB / 4); i += kWmmaThreads) {
+                const int row = i / (SB / 4), d = i % (SB / 4);
+                const int rr = mbase + row;
+                const uint32_t src =
+                    *(const uint32_t*)(a + (size_t)(rr < M ? rr : M - 1) * a_ld + kt + 4 * d);
+                saw[(size_t)row * (SB / 4 + 1) + d] = src;
+            }
+            group_barrier();
         }
-        group_barrier();
 
         #pragma unroll
         for (int i = 0; i < MT; ++i) {
-            const uint32_t* ap = s_a + (size_t)(i * 16 + r) * (SB / 4 + 1);
+            const uint32_t* ap = saw + (size_t)(i * 16 + r) * (SB / 4 + 1);
             v8int sub[kNT];
             #pragma unroll
             for (int j = 0; j < kNT; ++j) sub[j] = v8int{ 0, 0, 0, 0, 0, 0, 0, 0 };
@@ -228,7 +250,8 @@ __global__ __launch_bounds__(kWmmaThreads) R3D_WAVES(8) void gemm_i8a8_wmma_kern
             }
             }   /* j */
             }
-        group_barrier();                      // the next tile's stage must not race this one's reads
+        if constexpr (!PW)
+            group_barrier();                  // the next tile's stage must not race this one's reads
     }
 
     const bool keep = (n0 < (uint32_t)N);
@@ -541,18 +564,35 @@ extern "C" int r3d_rad_gemm_nt_q_i8a8(const RadArgs* a, RadStream s)
     const dim3 wblock(kWmmaThreads);
     const dim3 grid((unsigned)((N + kWmmaWaves * kNT * 16 - 1) / (kWmmaWaves * kNT * 16)),
                     (unsigned)((M + mt * 16 - 1) / (mt * 16)));
+    /* BRILLIANCE (GEMM_PERWAVE): runtime selection of the per-wave arm. A static const bool
+     * read once, and the branch picks between two compile-time instantiations -- a template
+     * argument cannot name it, hence R3D_I8A8P rather than threading PW through R3D_I8A8S.
+     * Only group==128 and mt==1 take the arm: at SB=256 the eight copies need 32.5 KiB of
+     * LDS and would halve block occupancy, and mt==2 is the prefill shape, which the barrier
+     * does not bind (tile kernel serves it anyway). */
+    static const bool perwave = [] {
+        const char* e = std::getenv("BRILLIANCE_GEMM_PERWAVE");
+        return e && e[0] && e[0] != '0';
+    }();
 #define R3D_I8A8(NTV, MTV, SBV)                                                                   \
     R3D_KLAUNCH((gemm_i8a8_wmma_kernel<NTV, MTV, SBV>), grid, wblock, (hipStream_t)s,              \
+                (const int8_t*)r3d_p(A), (const float*)r3d_p(AS), (int)asp,                       \
+                (const uint8_t*)r3d_p(B), (int)bp, (const uint16_t*)r3d_p(BS), (int)bsp,          \
+                (uint16_t*)r3d_wp(Y), (int)M, (int)N, (int)K, (int)ap, (int)yp)
+#define R3D_I8A8P(NTV)                                                                            \
+    R3D_KLAUNCH((gemm_i8a8_wmma_kernel<NTV, 1, 128, true>), grid, wblock, (hipStream_t)s,          \
                 (const int8_t*)r3d_p(A), (const float*)r3d_p(AS), (int)asp,                       \
                 (const uint8_t*)r3d_p(B), (int)bp, (const uint16_t*)r3d_p(BS), (int)bsp,          \
                 (uint16_t*)r3d_wp(Y), (int)M, (int)N, (int)K, (int)ap, (int)yp)
 #define R3D_I8A8S(SBV)                                                                         \
     if (c.nt) { if (mt == 1) R3D_I8A8(true, 1, SBV); else R3D_I8A8(true, 2, SBV); }            \
     else      { if (mt == 1) R3D_I8A8(false, 1, SBV); else R3D_I8A8(false, 2, SBV); }
-    if (grp == 256) { R3D_I8A8S(256) } else { R3D_I8A8S(128) }
+    if (grp == 256) { R3D_I8A8S(256) }
+    else if (perwave && mt == 1) { if (c.nt) R3D_I8A8P(true); else R3D_I8A8P(false); }
+    else { R3D_I8A8S(128) }
 #undef R3D_I8A8S
+#undef R3D_I8A8P
 #undef R3D_I8A8
     return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
-
 
