@@ -307,6 +307,11 @@ void usage() {
         "                       stated once. Repeatable\n"
         "      --max-tok N      the max_tok declare is run at (default 8192, or a generator's\n"
         "                       largest pass)\n"
+        "      --max-seqs N     the batch bound declare is run at (default 256, the widest a\n"
+        "                       deployment is expected to run). A 2-bit draft head declares its\n"
+        "                       vocabulary gemm over 1..N*draft-steps, and two of that op's\n"
+        "                       kernels want the weight in different forms: narrow it to what the\n"
+        "                       container is served at when they collide\n"
         "      --max-ctx N      the context bound declare is run at, as --max-model-len is on\n"
         "                       the engine. Default: the checkpoint's training context\n"
         "      --draft-model DIR  a drafter that ships as its own repository (DFlash2), merged\n"
@@ -447,8 +452,9 @@ int main(int argc, char** argv) {
     std::vector<std::string> add_files;
     std::vector<std::string> hierarchy = rad_hierarchy_from_env();
     std::vector<std::string> recipe_files, quant_flags;
-    int64_t  max_tok = 8192;
-    bool     max_tok_given = false;
+int64_t  max_tok = 8192;
+bool     max_tok_given = false;
+    int64_t  max_seqs = 0;              /* 0: the widest a deployment is expected to run (256) */
     int64_t  max_ctx = 0;            /* 0: the checkpoint's training context */
     static const int kMaxSpecDefault = 4;
     int      max_spec = kMaxSpecDefault;
@@ -507,10 +513,11 @@ int main(int argc, char** argv) {
             set_kv.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
         }
         else if (a == "--max-tok")   {
-            max_tok = num("--max-tok", 1, INT64_MAX);
-            max_tok_given = true;
+        max_tok = num("--max-tok", 1, INT64_MAX);
+        max_tok_given = true;
         }
         else if (a == "--max-ctx")   max_ctx = num("--max-ctx", 0, INT64_MAX);
+        else if (a == "--max-seqs")  max_seqs = num("--max-seqs", 1, INT64_MAX);
         else if (a == "--max-spec")  { max_spec = (int)num("--max-spec", 0, INT32_MAX);
                                        max_spec_given = true; }
         else if (a == "--draft-model") draft_dir = next("--draft-model");
@@ -1066,7 +1073,13 @@ int main(int argc, char** argv) {
     ctx.max_tok = max_tok;
     /* The context bound is a declare input: an architecture whose graph depends on it (e.g.
      * Qwen3.8-Flash-Next's QSA, dense up to its indexer budget) may refuse some values. */
-    ctx.max_seqs = 256;
+    /* The declare's batch bound. 256 is the widest a deployment is expected to run, but a graph
+     * whose draft head is a 2-bit vocabulary projection declares its gemm over RAD_RANGE("M", 1,
+     * max_seqs * draft_steps): at 256 that range crosses both gemm_nt_q_w2a8's m16 band (M <= 16)
+     * and its tiled band (M >= 17) AND its halo band (M <= 64), and those bands want the weight
+     * stored in different forms -- which one weight cannot be. --max-seqs narrows it to what the
+     * container is actually served at, which is what the deployment will declare anyway. */
+    ctx.max_seqs = max_seqs > 0 ? max_seqs : 256;
     ctx.max_ctx = max_ctx > 0 ? max_ctx : meta.m.n_ctx_train;
     ctx.scope = "";
     RadArchProbe probe{};
@@ -1770,6 +1783,24 @@ int main(int argc, char** argv) {
     if (!tokjson.empty()) {
         if (parse_tokenizer_json(tokjson.c_str(), vb, use_post_processor_ids) < 0) { w.abort(); return 1; }
         if (check_tokenizer_ids(tokjson, vb, allow_unset_ids) < 0) { w.abort(); return 1; }
+    } else if (in_place) {
+        /* The container already carries its vocab, and --in-place keeps it: re-deriving it would
+         * need a tokenizer.json the container was converted from, which a container-only run (no
+         * source checkpoint, adding a drafter) does not have. Read it back out of the container
+         * the way the engine does, then serialise it as usual -- the section is a set of field
+         * views, not one contiguous blob, so copying bytes is not an option. */
+        const VocabSection vs = reuse.vocab();
+        if (!vs.h) {
+            RAD_ERR("--in-place: %s carries no vocab section", reuse_path.c_str());
+            w.abort();
+            return 1;
+        }
+        RAD_INFO("vocab    kept from %s (%u tokens)", reuse_path.c_str(), vs.h->n_tokens);
+        if (vocab_deserialize(reuse.base(), (uint64_t)reuse.size(), vs.h, vb) < 0) {
+            RAD_ERR("--in-place: the container's vocab section cannot be read back");
+            w.abort();
+            return 1;
+        }
     } else if (ck.is_gguf()) {
         /* GGUF has no declared chain, only the pre-tokeniser name llama.cpp derived by hashing the
          * original tokenizer.json. core/text reconstructs from the name where it can and refuses

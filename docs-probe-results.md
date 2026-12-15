@@ -12738,3 +12738,52 @@ halo 版要重排成 frag 布局，tiled 版要原样。而 builder 的规则是
 
 **今天的净结果**：转换器从「完全走不通」到「只剩一个具体的 kernel 布局冲突」。
 所有改动都在 `exp/dflash2-20261215` 分支，main 未受影响。
+## 二百二十九、`--max-seqs` 解掉布局冲突（这是「按输入选通道」而非互斥）；转换跑到写盘后在 header 之前 fail-fast（2026-12-15）
+
+### 一、用户点破的判断错误：不是互斥，是批次上限撑爆了 M 范围
+
+第 228 节说「DFlash2 的 u2 头与 MTP 头在 kernel 选择上互斥」。**错。** dispatch 一直是按 M 分档的：
+
+    gemm_nt_q_w2a8_m16    M <= 16            布局：原样
+    gemm_nt_q_w2a8_tiled  M >= 17            布局：r3d_layout_gemm_q_fp8_weight（重排）
+    gemm_nt_q_w2a8_halo   1 <= M <= 64，+15  布局：pre-permuted frag
+
+真正的原因是 `tools/rad_convert.cpp:1069` 硬编码 `ctx.max_seqs = 256`：
+
+    draft head 的 gemm 声明为 RAD_RANGE("M", 1, max_seqs * draft_steps)
+      = RAD_RANGE("M", 1, 1792)   ← 跨过 m16 / tiled / halo 三个带
+      => 三个 kernel 都认为「可能用我」，各自要求不同布局 => 一个权重存不了两种 => 报冲突
+
+**生产是 max-num-seqs: 1 → max_m = 7 → 只落进 m16 → 根本不冲突。**
+
+修复：加 `--max-seqs N`（默认仍是 256 的旧行为），传 1 后 **E 行数归零**。
+
+### 二、一路撬开的关卡（全部在本节之前完成，汇总）
+
+    -o == in 拒绝            --in-place 时放行（begin_append 追加 + header 最后写，不 truncate）
+    add_draft 要 SafeT       放宽到 None（容器当输入、未 open）
+    meta 只继承 radiance.*   容器当输入时继承全部 182 key + arch
+    几何字段为空             从容器 key 回填 n_layers/n_embd/.../rms_eps/rope_theta
+    每权重都要源张量名       reuse 命中时合成 CkptWeight（42281 → 2）
+    lm_head.weight 找不到    沿 name map 从【源侧】找共享同源的兄弟 declared 名
+    布局冲突                 --max-seqs（2 → 0）
+    options 的 calib 路径    用容器记录的原值 /work/iq4r/calib3（否则 options 字符串不等）
+    vocab 要 tokenizer.json  用 vocab_deserialize 从容器读回（248077 tokens）
+
+### 三、走到了哪里，以及那个 fail-fast
+
+    I plan 21685 weight(s): 20858 quantised by the recipe, 827 kept as the checkpoint holds them
+    I vocab kept from <container> (248077 tokens)
+    → 进程 0xC0000409 (STATUS_STACK_BUFFER_OVERRUN)，耗时 0.3 分钟
+    → 容器从 39.8 GiB 涨到 40.43 GiB（追加了 647 MB），但 header 未改写
+
+**header.file_bytes 仍是 42733756416**，所以旧容器功能完好（rad-info 0 错误、
+起服正常、8K 哈希 E7E46DAD1DEA982B ×2、432.9/434.2 tps）。那 647 MB 是 header 之外的孤儿。
+
+清理：`SetLength` 被拒（"user-mapped file"），但流式复制前 42.7 GiB 到新文件可行；
+替换后 **sha256 回到 4FD31BC8ACC51BAE27123B3F3BB30180...，与转换前逐字节一致**。
+
+**崩溃的候选原因（下一步）**：日志里那批
+`W ... blk.40.* / mtp.* rule matches no weight` —— DFlash2 替换 MTP 头后这些权重
+不再被声明，而 `--in-place` 的簿记假设「容器里每个权重本次要么写要么保留」，
+`blk.40` 消失可能让某个索引越界。这需要读 begin_append 的簿记逻辑确认。
