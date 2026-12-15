@@ -1372,6 +1372,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.w_lm_head = decl_w(b, nm.f("output.weight"),
                          weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
                          {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    {
+        RadEncoding le{};
+        const bool lk = weight_enc(b, nm.f("output.weight"), &le);
+        fprintf(stderr, "radiance: LMHEAD probe: name='%s' known=%d scheme=%s planes=%u "
+                "p0.dtype=%u codes_dtype=%u\n", nm.f("output.weight"), (int)lk, le.scheme,
+                (unsigned)le.n_planes, (unsigned)le.plane[0].dtype,
+                (unsigned)weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16));
+    }
     if (!m.w_tok || !m.w_lm_head) return RAD_E_INVAL;
     /* The rank's rows, stated explicitly: a vocabulary the world does not divide (248320 at three
      * ranks) is split by rad_arch.h's rule (ceil to a 128-row block, last rank short), not the

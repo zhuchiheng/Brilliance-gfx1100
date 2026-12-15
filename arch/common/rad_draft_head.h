@@ -173,6 +173,9 @@ struct DraftHeadQ2 {
     rad_weight w_dh      = 0;
     rad_weight w_dhs     = 0;
     bool       head_i8   = false;
+    /* The target's head (`w_thead`) is plain bf16, so logits_gemm reads x_in; otherwise it is i8
+     * with a per-row scale and the quantised pair is the input. */
+    bool       thead_bf16 = false;
     bool       head_bf16 = false;
     rad_op     op_dquant  = 0;
     rad_op     op_dlogits = 0;
@@ -191,6 +194,11 @@ struct DraftHeadQ2 {
             RadEncoding dhe{};
             const bool head_known = weight_enc(b, dhn, &dhe);
             const RadEncPlane* sc = nullptr;
+            fprintf(stderr, "radiance: DFLASH2 head probe: known=%d scheme=%s planes=%u "
+                    "transform='%s' p0.dtype=%u p0.block=[%lld,%lld]\n",
+                    (int)head_known, dhe.scheme, (unsigned)dhe.n_planes, dhe.transform,
+                    (unsigned)dhe.plane[0].dtype, (long long)dhe.plane[0].block[0],
+                    (long long)dhe.plane[0].block[1]);
             head_i8 = head_known && rad_enc_is(&dhe, "affine") && dhe.n_planes == 2 &&
                       !dhe.transform[0] && dhe.plane[0].dtype == RAD_I8 &&
                       dhe.plane[0].block[1] == 1 &&
@@ -237,7 +245,14 @@ struct DraftHeadQ2 {
 
     int declare_gemm(RadBuilder* b, const Geom& g, int64_t max_m, int64_t hrows,
                      rad_buf x_in, rad_buf dq, rad_buf ds, rad_buf dsum, rad_buf dlog,
-                     rad_weight w_thead = 0) {
+                     rad_weight w_thead = 0, bool thead_is_bf16 = false) {
+        thead_bf16 = w_thead && thead_is_bf16;
+        /* The activations are quantised unless the head is a bf16 copy. A target head
+         * (`w_thead`, the container's `output.weight`) is i8 codes with a per-row bf16 scale, and
+         * logits_gemm's i8 row is the one that serves it -- but that row's constraint is
+         * C_IN("dtype", "bf16") (cLogitsGemmI8, libr3d/r3d_rows.cpp): the name says i8 for the
+         * WEIGHT, the activation stays bf16 and the input is x_in. So this branch keeps the
+         * quantiser off and reads x_in, exactly as the target's own lm_head does. */
         if (!head_bf16 && !w_thead)
             op_dquant = rw(b, RAD_OP(b, "quant_act_i8",
                               RAD_PARAMS(RAD_RANGE("M", 1, max_m), RAD_INT("n", g.n_embd),
@@ -247,9 +262,11 @@ struct DraftHeadQ2 {
         op_dlogits = w_thead
             ? rw(b, RAD_OP(b, "logits_gemm",
                     RAD_PARAMS(RAD_RANGE("M", 1, max_m), RAD_INT("n_vocab", hrows),
-                               RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype)),
+                               RAD_INT("n_embd", g.n_embd),
+                               RAD_STR("dtype", g.dtype)),
                     RAD_WEIGHTS(w_thead)),
-                 { x_in }, { dlog })
+                 { x_in },
+                 { dlog })
             : head_bf16
             ? rw(b, RAD_OP(b, "gemm_nt",
                     RAD_PARAMS(RAD_RANGE("M", 1, max_m), RAD_INT("N", hrows),

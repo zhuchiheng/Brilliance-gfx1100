@@ -12903,3 +12903,51 @@ GSM8K 5.8 / 对话 3.0，我们的 MTP+suffix 在重复文本上已 7.64 t/步�
 
 **今天这条线的净状态**：转换器从「完全走不通」推进到「只差 declare 侧的名字解析」，
 中间撬开 10 道关卡（见 229/230/231），全部有实测依据，容器全程完好（sha256 4FD31BC8...）。
+## 二百三十二、DFlash2 在 gfx1100 上端到端跑通：哈希无损，但 8K 258.7 tps —— 比 MTP 慢 40%（2026-12-15 深夜）
+
+**目标达成**：DFlash2 从「完全走不通」到「起服 + 推理 + 哈希逐字节无损」。
+
+### 一、最后一个 bug：`dw.dlog` 的 dtype
+
+    E kernel logits_gemm_i8 refused op 'logits_gemm' at M=7 geometry {... dtype=bf16}: dtype this kernel does not serve
+
+`r3d_logits_gemm_i8.hip:423` 检查三个操作数：
+
+    if (X->dtype != RAD_BF16 || W->dtype != wdtype || Y->dtype != RAD_F32) return RAD_E_DTYPE;
+
+而 `rad_block_dflash2.h:1740` 把输出 buffer 声明成激活 dtype：
+
+    dw.dlog = decl_b(..., dg.act_dtype /* bf16 */, {sr, head_rows(dg)});
+
+**`dlt = w_thead ? "f32" : g.dtype`（L1119）只改了 op 的 dtype 参数，buffer 没跟着改。**
+改成 `o.head_w ? RAD_F32 : dg.act_dtype` 后请求立刻通过。`dlt` 已经覆盖 topk（L1154）和 softcap（L1135），
+所以一处改动就够。
+
+### 二、验收数字（8K/800，3 次）
+
+    DFlash2      258.7 / 259.3 / 258.3   中位 258.7   哈希 E7E46DAD1DEA982B ×3 ✓ 逐字节无损
+    MTP spec=2   436.9（生产当前）       MTP spec=7   417.7
+
+    draft_accept 0.9459（MTP 0.9726）
+
+**DFlash2 比 MTP 慢 40%。** 原因待查，候选：
+
+    ① 我们的 suffix 在技术分析文体上填满了验证窗口（7.64 token/步），DFlash2 的 block-8
+       没有额外空间——它的优势在「新内容」，而 8K 技术分析是重复友好文本
+    ② draft KV 是 2048 滑动窗，与 kv-resident 的交互未优化
+    ③ davetha 的 +29% 是 R9700/gfx1201 + draft-window adaptive；我们是 gfx1100 + fixed
+    ④ 我们为腾 VRAM 把 kv-resident 从 98304 降到 32768，这本身损失了 H4 的收益
+
+### 三、这轮撬开的全部关卡（12 道，都在 exp/dflash2-20261215）
+
+    转换器   -o==in 守卫 / add_draft 的 SafeT 守卫 / meta 全量继承 / 几何+eps+rope 回填 /
+             源张量合成 / name map 源侧兄弟回退 / --max-seqs / calib 原值 / vocab 复用
+    引擎     weight_encoding 兄弟回退 / rad_container_sources 兄弟回退 /
+             w_thead 接线（DFlash2 复用主模型 lm_head，不复制 512 MB）/ dlog f32
+    kernel   attn_decode_h128_gqa8w 的 4 入口 + 2 约束 + 2 行（第 226 节）
+
+### 四、当前生产状态
+
+    容器     40.31 GiB，含 77 个 dflash.* 权重；原容器 sha256 4FD31BC8... 已记录可回退
+    配置     qwen4-unc.dflash2.yaml（8199 端口，spec=7，kv-resident 32768，max-num-batched-tokens 512）
+    磁盘     清掉两份 19 GB 旧 ngram 表后 31 GiB 空闲
