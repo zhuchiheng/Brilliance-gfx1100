@@ -18,3 +18,5 @@ __pycache__/
 deploy/windows-launchers/probe/wmma_peak*.exe
 deploy/windows-launchers/probe/dual_stream.exe
 deploy/windows-launchers/probe/launch_overhead.exe
+# DFlash2 experiment scratch
+*.pre-append

@@ -12595,3 +12595,43 @@ PR #9463 的「fp16 比 int8 快」是 Strata 流式阈值效应的伪影，但*
     P0-2  KV 三档成对扫        纯配置，两小时内，回答一个从未答过的问题
     P1    DFlash2 容器实验     --draft-model 通路 + Q2_KX(157MB) 版进 .rad，A/B 同尺
     （P2  #3.4 预算族           kv-resident 已做过，#9170 式的大落差在 Radiance 的自动分配下不存在）
+## 二百二十六、DFlash2 的 kernel 阻塞点解除：libr3d 补上 h128/gqa8 的窗口注意力（2026-12-15，分支 exp/dflash2-20261215）
+
+第 225 节判定 DFlash2 在 gfx1100 上缺 `attn_*_h128_gqa8w`（只在 libhalo，而 libhalo 拒绝 gfx1100）。
+本节把这个判断推到底，结论是**不需要移植 kernel，只需要把已有实例化暴露成 row**。
+
+### 一、为什么不是「抄一个 kernel」
+
+    模板层  r3d_attn_paged_h128.hip:626  template <bool FP8, bool CAUSAL, bool SPLIT, int GQA, int WAVES>
+             :636  constexpr int LG = (GQA==1)?0:(GQA==2)?1:(GQA==4)?2:3;   ← gqa 8 已在
+             :1109 switch(gqa){ case 1.. case 4.. default: R3D_ATTN_GQA(8); }  ← 8 已实例化
+             :489-494 visible(j,pos,causal,window)  :691 window>0 的 lo 修剪   ← 窗口已在
+    入口层  r3d_attn_decode_h256.hip:1725  gqa4 的四个函数是 decode_launch<128,4,16,...> 的薄包装
+    缺的    r3d_rows.cpp 里没有 gqa=8 的约束与行；gqa4 那两行写死 C_EQ("gqa",4)
+
+**所以 kernel 一行没改。** 新增的只有：4 个入口（`decode_launch<128,8,16,...>` 的包装）、
+2 个约束（照抄 G4，`C_EQ("gqa",8)` + `C_LE("q_len",8)`）、2 行 `ROW_DEV_NOTUNE`。
+
+### 二、验证（kbench 回放，`--record-rows` 造出可达集）
+
+    --record-rows 枚举：attn_decode_h128_gqa8w_bf16kv 出现在可达集 ✓（之前是 0 命中）
+    回放逐例：
+        head_dim=128 gqa=8 causal=1 window=0   PASS  PASS  PASS
+        head_dim=256 gqa=8 ...                 PASS（原有）
+        head_dim=128 gqa=6 ...                 FAIL ×4  ← record-rows 造的合成组合，无 row 服务，与本节无关
+    worst rel_l2 = 3.264e-05（对照参考实现）
+
+**`head_dim=128 gqa=8` 在 libr3d 上可调用且正确。**
+
+### 三、这一步在整条路上的位置
+
+    ✅ 权重      RadixArk/Qwen4-35B-A3B-Dflash2 790,326,352 B，sha256 与 HF 一致
+    ✅ 配方      davetha 的 qwen4-35b-a3b-df2.recipe（8 行 dflash.* 规则，已落盘 ref/）
+    ✅ kernel    本节（h128/gqa8/window 可调用）
+    ✅ 9/10 op   dflash_conv/select/tree 齐全；dflash_couple_propose 默认 off 不需要
+    ⬜ 容器      需要 --draft-model 合并；rad-convert 的 in-place 要求 in≠out 而主 meta 只在容器里
+                 → 剩下的唯一硬阻塞是「主 meta 从哪来」，与 kernel 无关（见 225 节 §3.1 的 107 GB 基底）
+
+**注意一个重要的口径修正**：davetha 的成品容器是给 R9700/gfx1201 的（README: Radiance 2.5.0），
+其中 40 GB 是我们已有的权重，新增的只有 790 MB 的 drafter 子树——**所以「下 42 GB」从来不是必须的，
+需要的是 recipe（2 KB，已拿到）+ 一个能提供主 meta 的输入源**。

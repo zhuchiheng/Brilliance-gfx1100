@@ -605,6 +605,21 @@ std::vector<Case> build_cases() {
                                     HI("block_size", 16), HI("causal", 1), HI("window", window),
                                     HS("q_dtype", dt), HS("kv_dtype", dt), HF("scale", 0.125),
                                     HI("max_ctx", 128), HI("n_head", 8), HI("max_seqs", 2) });
+    /* BRILLIANCE (DFLASH2, exp/dflash2-20261215): the drafter's own windowed geometry --
+     * RadixArk/Qwen4-35B-A3B-Dflash2 is head_dim 128, 16 query heads over 2 KV (gqa 8), a
+     * 2048-token sliding window, and it verifies a block of 8 rows a step. Every one of those
+     * numbers is outside the cases above (head_dim 64, gqa 4, q_len {1,17,64}, window {0,8}), so
+     * the gqa-8 instantiation of r3d_attn_paged_h128.hip has never been checked at head_dim 128.
+     * q_len 8 is the block; q_len 1 is the same drafter's single-row step. window 2048 is the
+     * trained value and 0 (unbounded) is the control that separates a window bug from a
+     * geometry bug. */
+    for (const char* dt : { "bf16", "i8" })
+        for (int qlen : { 1, 8 })
+            for (int window : { 0, 2048 })
+                add("attn_paged", { HI("q_len", qlen), HI("head_dim", 128), HI("gqa", 8),
+                                    HI("block_size", 16), HI("causal", 1), HI("window", window),
+                                    HS("q_dtype", "bf16"), HS("kv_dtype", dt), HF("scale", 0.0884),
+                                    HI("max_ctx", 4096), HI("n_head", 16), HI("max_seqs", 1) });
     /* One anchor a sequence (DSpark's drafter): a window of 8 measured from the first query row. */
     for (const char* dt : { "f32", "bf16" })
         for (int qlen : { 1, 17 })
