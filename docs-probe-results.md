@@ -12951,3 +12951,60 @@ GSM8K 5.8 / 对话 3.0，我们的 MTP+suffix 在重复文本上已 7.64 t/步�
     容器     40.31 GiB，含 77 个 dflash.* 权重；原容器 sha256 4FD31BC8... 已记录可回退
     配置     qwen4-unc.dflash2.yaml（8199 端口，spec=7，kv-resident 32768，max-num-batched-tokens 512）
     磁盘     清掉两份 19 GB 旧 ngram 表后 31 GiB 空闲
+## 二百三十三、DFlash2 适配完成：端到端跑通、哈希无损，但**全面劣于 MTP**（2026-12-16 凌晨）
+
+**目标达成**：DFlash2 在 gfx1100 上完整可用。**但性能结论是负的，必须如实记录。**
+
+### 一、最终数字（同一容器、同一机器、钉频）
+
+    8K/800           DFlash2 237.5    MTP spec=2 436.9    −46%
+    400K/256         DFlash2 152.6    MTP spec=2 275-283  −45%
+    哈希             E7E46DAD1DEA982B ×3（8K）—— 逐字节无损 ✓
+    draft_accept     0.90（MTP 0.97）
+
+### 二、拆解：慢在哪（这是本节的价值）
+
+    DFlash2 + suffix on     92.0 ms/步   7.27 token/步   258.7 tps
+    DFlash2 + suffix off    30.8 ms/步   6.45 token/步   244.6 tps
+    MTP spec=7（基线）      18.5 ms/步   7.64 token/步   417.7 tps
+
+**两个独立原因，都不是 bug：**
+
+**① `draft-suffix` 在 block drafter 上是负收益（每步 30.8 → 92.0 ms，3 倍）**
+suffix 是给「串行 MTP 头」设计的：它用序列自身的历史把验证窗口填回 7 行，
+代价是一次 host 侧构建。MTP 每步本就要跑 7 次串行 pass，suffix 的填充几乎免费。
+**而 DFlash2 一个 block pass 就提了 7 个**——suffix 再来填是重复工作，
+只多换 0.82 token 却付 61 ms。日志里 `suffix_hot=13`（13 次被拒）就是这个浪费的证据。
+
+**② 即使关掉 suffix，DFlash2 每步仍比 MTP 贵 12 ms（30.8 vs 18.5）**
+DFlash2 每步要跑 5 层 drafter 前向 + 一个 248320×2048 的 logits_gemm + 自己的 KV。
+而 MTP 的头只有 1 层。**这个固定成本在 8K 上无法摊销**（每步只多 0.8 token 的收益）。
+
+**③ 400K 上 DFlash2 还多一层损失：KV 环**
+DFlash2 的 512 MB 权重与 KV 环争 VRAM。把 `kv-resident` 从 98304 降到 32768 时
+环只剩 8192 blocks（400K 要 102400），400K 从 152.6 掉到 134.2（−12%）。
+恢复 98304 后环回到 24576 blocks，才拿回 152.6。
+
+### 三、为什么 davetha 的 +29% 在我们这里变成 −46%
+
+    davetha   R9700/gfx1201 · Radiance 2.5.0 · draft-window adaptive · 200K 上下文
+              MTP depth 2 = 214.5 → DFlash2 = 276.9
+    本机      gfx1100 · 2.8.0 · draft-suffix on（MTP 时代为串行 draft 优化的开关）
+              MTP spec=2 = 436.9（带 suffix 的 7.64 token/步）→ DFlash2 = 237.5
+
+**差别在基线**：他的 MTP 基线是 depth 2 的 214.5，我们的是 spec=2 + suffix 的 436.9。
+**我们的 suffix 在技术分析这类重复友好文本上已经把 7 行验证窗口填满**，
+DFlash2 的 block-8 没有额外空间；而它每步的固定成本（5 层 + 全词表）反而更高。
+
+**DFlash2 的正确战场是「新内容」**（GSM8K AL 5.8 / 对话 3.0），
+那里 suffix 无历史可复读、MTP 会掉到 2-3 token/步，而 DFlash2 仍有 3.9-5.5。
+
+### 四、结论与处置
+
+    DFlash2 适配        ✅ 完成（引擎/kernel/转换器全线打通，容器可用，哈希无损）
+    DFlash2 上生产      ❌ 不采纳（8K −46%、400K −45%）
+    保留               exp/dflash2-20261215 分支 + 40.31 GiB 容器 + 12 道关卡的全部改动
+    生产配置           保持 MTP spec=2（436.9 / 275-283）
+
+**12 道关卡的改动本身有独立价值**：任何「容器 + drafter」的合并都要过它们，
+包括将来换 MTP 头版本、加别的 drafter、或 davetha 那类成品容器的本地化。
