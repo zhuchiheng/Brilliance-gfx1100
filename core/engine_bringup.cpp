@@ -1585,6 +1585,11 @@ int Engine::read_metadata() {
                  "text_config.num_hidden_layers=%lld meta_count=%lld",
                  cfg_.model.c_str(), (long long)a, (long long)b, (long long)c,
                  (long long)file_->meta_count());
+        for (int64_t i = 0; i < file_->meta_count() && i < 8; ++i) {
+            const RadFileKV& kv = file_->meta_at(i);
+            RAD_WARN("  meta[%lld] type=%u key='%s'", (long long)i, kv.type,
+                     file_->str(kv.key));
+        }
     }
     meta_.n_embd          = geti("n_embd", 0);
     meta_.n_head          = geti("n_head", 0);
