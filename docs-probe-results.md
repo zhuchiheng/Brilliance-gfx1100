@@ -13112,3 +13112,50 @@ DFlash2 替换 MTP 头 = 主动删掉 `blk.40` 和 `mtp.*` 的权重。
 
 **生产状态：8099 不可用，容器需重转。DFlash2 的 12 道关卡改动保留在
 exp/dflash2-20261215（0d59a6d），与容器恢复无关。**
+## 二百三十六、DFlash2 慢的真正原因链与生产恢复的卡点（2026-12-16 凌晨 3 点）
+
+### 一、生产恢复：容器目录已修复，但撞上另一个独立缺口
+
+第 235 节手工补回 `str_off+1..+9` 的 `n_layers\0` 之后，容器目录完整恢复：
+
+    n_layers     40
+    blk.40.*     527 条
+    directory    22149 个权重
+    created by   rad-convert Nov 29 2026
+
+但起服仍失败，错误是 `gemm_nt_q N=12288 K=2048 group=128 dtype=i8a8h M=2048 -> no device kernel`。
+把 `max-num-batched-tokens` 降到 64 后变成 `M=64`，**同样无 kernel** —— 说明 i8a8h 的 `gemm_nt_q`
+在【任何 M】都没有 row，不是 band 问题。
+
+### 二、这个缺口不是今天引入的
+
+    git show 46fc7df:libr3d/r3d_rows.cpp | grep i8a8h   -> 5 处，全是 moe_gemm_q / IQR_GATE
+    git diff 46fc7df -- libr3d/r3d_rows.cpp             -> 无差异（我今天没动这个文件）
+    r3d_rad_gemm_nt_q_i8a8 这个 kernel 存在（r3d_gemm_i8a8.hip:493），但 r3d_rows.cpp 里没有 row 注册它
+
+**即：上游 libr3d 有 i8a8 的 kernel 实现，却没有暴露它的 row。**
+
+### 三、trunk_rot 为什么是 true
+
+    TRUNK probe l=0  trunk_i8=1  enc_known=1  trunk_rot=1  trunk_bf16=0
+    scheme=trellis  planes=5  p0.dtype=26
+
+链路是：`ssm_inz` 是 `gptq tcq=16 ... transform=fwht128`，在容器里存成 `trellis` scheme；
+`rad_linear.h:1359` 的 `linear_w8h_form` 明确接受 trellis（L1385-1392 返回 `W8hForm::Trellis`），
+于是 `trunk_rot = trunk_i8 && (w8h || wnh)` 为真，qwen4exp 就声明 `i8a8h`。
+
+**而容器里 `ssm_inz` 的编码字符串与生产 recipe 完全一致**：
+
+    trellis:codes=u5[1x1],scale=f32[1x*],trellis=i8{65536x1},trellis.mad=u32{2x1},scale.col=f32[*x128]/fwht128
+    gptq block=1x*,calib=/work/iq4r/calib3,codes=u5,damp=0.01,scale=f32,tcq=16,tcq_code=mad,
+         tcq_gain=1.16,tcq_order=1,tcq_rows=256,transform=fwht128
+
+**所以容器本身是对的**，缺口在 libr3d 缺那一行注册。
+
+### 四、待办（按优先级）
+
+    ① 给 libr3d 补 i8a8h 的 gemm_nt_q row（kernel 已有，只需暴露）
+       这是生产恢复的【唯一】卡点，也是任何 IQ4R 容器在 gfx1100 上跑 prefill 的前提
+    ② HF 原容器下载仍在跑（E:\rad-restore，hf_hub，sha256 4fd31bc8... 与原始一致）
+       即使下载完，不补 ① 仍然起不来 —— 因为容器编码本来就是对的
+    ③ 补完 ① 之后：生产恢复 -> 再回来做 DFlash2 的性能调查
