@@ -13159,3 +13159,73 @@ exp/dflash2-20261215（0d59a6d），与容器恢复无关。**
     ② HF 原容器下载仍在跑（E:\rad-restore，hf_hub，sha256 4fd31bc8... 与原始一致）
        即使下载完，不补 ① 仍然起不来 —— 因为容器编码本来就是对的
     ③ 补完 ① 之后：生产恢复 -> 再回来做 DFlash2 的性能调查
+## 二百三十七、真相大白：生产起不来是 `BRILLIANCE_DEVICE=host` 残留 + cmd 引号转义，不是 i8a8h 缺失（2026-12-16 凌晨 3:27）
+
+**这一节推翻第 234-236 节的核心判断。必须先读这一节。**
+
+### 一、真正的根因链（两个叠加的假象）
+
+**假象一：引擎跑在 host-only 后端**
+
+    W kernel plugin 'libr3d' has no device code on this host-only backend: no card is visible,
+      so no GPU code object runs here. Its 244 device row(s) cannot run.
+    E gemm_nt_q N=12288 K=2048 group=128 dtype=i8a8h M=2048 -> no device kernel
+
+`core/main.cpp:102-110`：`BRILLIANCE_DEVICE=host` 会让引擎 `_putenv_s("HIP_VISIBLE_DEVICES","-1")`
+并走 `dev_host_only()`。**host-only 后端下所有 `RAD_DOMAIN_DEVICE` 的 row 都不可用，
+所以每个 device op 都报「no device kernel」——包括那个 i8a8h。**
+
+**这个变量是我某个时刻设进 PowerShell 会话的，`cmd /c "set X=0 && ..."` 的清空写法
+在那个引号上下文里没有真正生效。**
+
+**假象二：`cmd /c` 里 `set` 与 `&&` 的引号转义**
+
+即使清掉了 `BRILLIANCE_DEVICE`，用 `cmd /c "set HIP_VISIBLE_DEVICES=0 && ..."` 启动时
+引擎仍然报 host-only —— 那条 cmd 行的引号把 `--config` 的路径参数吃掉了。
+
+**改用 PowerShell 的 `$env:` + `Start-Process` 直接启动，立刻变成：**
+
+    I device: native HIP backend, 1 device(s) [0:gfx1100]
+
+### 二、恢复后的实测
+
+    就绪          True（一次成功）
+    8K/800        434.2 tps   （基线 436.9，差 0.6%）
+    哈希          E7E46DAD1DEA982B  ✓ 逐字节无损
+    模型          qwen4exp  40 layers  1048576 ctx
+    experts       15.54 GiB  92% 驻留
+
+**生产完全恢复。容器、目录、编码全部正常。**
+
+### 三、连带澄清：容器从未损坏
+
+第 234 节认为「`--in-place` 删了 blk.40、容器损坏」。实际情况：
+
+    n_layers     40
+    blk.40.*     527 条
+    directory    22149 个权重
+    ssm_inz      编码与生产 recipe 完全一致（gptq tcq=16 transform=fwht128）
+
+**容器一直是好的。** 唯一的真实损伤是我第 234 节截断文件时留下的字符串表 9 字节
+（`n_layers` 被 DFlash2 转换覆盖），第 236 节已精确补回。
+
+**第 234 节的「blk.40 = 0」是怎么来的？** 那时 header 还指向被重写过的表，
+`rad-info` 遍历目录时提前退出，只打印到 ssm_inz 就停了——**我把「打印中断」误读成「权重被删」。**
+
+### 四、第 234-236 节的错误与教训
+
+    ① 「no device kernel」先看后端类型，不要先怀疑 row 缺失
+       —— host-only 后端下每个 device op 都会这样说
+    ② 用 cmd /c 的 set 组合传环境不可靠，改用 PowerShell 的 env: + Start-Process
+    ③ 环境变量残留会跨命令传染：BRILLIANCE_DEVICE 一旦设过，后续所有启动都受影响
+    ④ rad-info 输出截断不等于权重缺失：先看 directory 那一行的 count
+    ⑤ 「--in-place 删了权重」这个结论从未被直接证据支持
+
+### 五、关于我加的 i8a8h row
+
+第 236 节给 libr3d 加了 `kGemmQI8A8H`（拷贝 `r3d_i8_gemm::halo_i8a8_tiled`）。
+**生产不需要它**（trunk_rot 在真实后端下解析为 false）。它现在的状态是「存在但未被任何
+case 触发」，kbench 报 `4 of 1249 declared kernel row(s) ran`。
+
+**处置**：保留（它补的是一个真实存在的 dtype 覆盖缺口），但**不作为生产的依赖**。
+若将来某容器真的声明 i8a8h，它会用上；现在它与生产无关。
