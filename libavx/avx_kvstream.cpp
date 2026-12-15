@@ -65,6 +65,36 @@ void kv_copy_block(uint8_t* dst, const uint8_t* src, int64_t n) {
     if (i < n) std::memcpy(dst + i, src + i, (size_t)(n - i));
 }
 
+/* BRILLIANCE (KV_RESOLVE_VEC): the two whole-domain range checks in the entry, vectorised. Every
+ * entry must lie in [-1, hi); the scalar loop reported no index, only refusal, so a lane test is
+ * the exact same decision. The scans cost blocks + slots entries every call whatever the
+ * selection holds -- at kv-resident 98304 that is ~127k int32 a launch, and a decode step pays
+ * it five to six times. A 16-lane load with two compares and a mask fold replaces a branch per
+ * entry. */
+bool kv_range_ok(const int32_t* v, int64_t n, int32_t hi) {
+    int64_t i = 0;
+#if AVX_LEVEL >= 3
+    const __m512i lo = _mm512_set1_epi32(-1);
+    const __m512i hv = _mm512_set1_epi32(hi);
+    for (; i + 16 <= n; i += 16) {
+        const __m512i x = _mm512_loadu_si512((const void*)(v + i));
+        if (_mm512_cmplt_epi32_mask(x, lo) | _mm512_cmpge_epi32_mask(x, hv)) return false;
+    }
+#elif AVX_LEVEL >= 2
+    const __m256i m1 = _mm256_set1_epi32(-1);
+    const __m256i hm = _mm256_set1_epi32(hi - 1);      /* hi >= 1 at every call site */
+    for (; i + 8 <= n; i += 8) {
+        const __m256i x = _mm256_loadu_si256((const __m256i*)(v + i));
+        /* bad lane: x < -1 or x > hi-1 */
+        if (_mm256_movemask_epi8(_mm256_cmpgt_epi32(m1, x)) |
+            _mm256_movemask_epi8(_mm256_cmpgt_epi32(x, hm))) return false;
+    }
+#endif
+    for (; i < n; ++i)
+        if (v[i] < -1 || v[i] >= hi) return false;
+    return true;
+}
+
 /* The claim list: every distinct block the selection claimed (left -2 by the lookup pass), in
  * selection order, gathered from the `lookups` entries rather than a walk of `res` over the id
  * space. The map stays the dedup set: the first entry naming a claim marks it -3, and the marks
@@ -197,10 +227,8 @@ AVX_KERNEL(kv_resolve) {
     /* The map's own domain, over the whole map: a state fault the contract refuses, and only a
      * look at the map can find an entry no selection names. Everything acting on a claim is
      * bounded by the selection. */
-    for (int64_t b = 0; b < blocks; ++b)
-        if (R[b] < -1 || R[b] >= slots) return RAD_E_INVAL;   /* -2 is never left by a call */
-    for (int64_t s = 0; s < slots; ++s)
-        if (SB[s] < -1 || SB[s] >= blocks) return RAD_E_INVAL;
+    if (!kv_range_ok(R, blocks, (int32_t)slots)) return RAD_E_INVAL; /* -2 is never left by a call */
+    if (!kv_range_ok(SB, slots, (int32_t)blocks)) return RAD_E_INVAL;
     if (C[1] < 0 || C[1] >= slots) return RAD_E_INVAL;
 
     /* ---- 1. the epoch ---- */
