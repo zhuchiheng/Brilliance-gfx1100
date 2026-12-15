@@ -973,6 +973,20 @@ static const RadConstraint cGemmQW8A8M64[]  = { C_IN("dtype", "w8a8"),
                                                 C_GE("M", 17), C_LE("M", 127),
                                                 C_DIV("K", 128), C_GE("N", 1) };
 
+/* The rotated int8 activation against the int8 weight grid (`i8a8h`), any height. The kernel and its
+ * constraints already exist as r3d_i8_gemm::halo_i8a8_tiled -- a row of moe_gemm_q's table carries it
+ * as an implementation arm -- but no gemm_nt_q row accepted the dtype, so a trunk whose linears are
+ * stored rotated (rad_linear.h's linear_w8h_form: a trellis with fwht128, which is what
+ * `gptq tcq=... transform=fwht128` writes) declared i8a8h and then found no kernel at any M: the
+ * two w8a8 rows above are gated on dtype=w8a8, and i8a8h names a different activation. This row
+ * exposes the same kernel under the dtype the declaration actually uses. K % 128 is the scale group
+ * both sides share; N needs a multiple of 128 for the tiled arm, and halo_i8a8_m16 covers N a
+ * multiple of 16 below 65 rows, so the row takes N >= 16 and lets the arms split by shape. */
+static const RadConstraint cGemmQI8A8H[]    = { C_IN("dtype", "i8a8h"),
+                                                C_EQ("group", 128),
+                                                C_GE("M", 1),
+                                                C_DIV("K", 128), C_GE("N", 16), C_DIV("N", 16) };
+
 /* The tiled bf16 GEMM at prefill heights. M >= 17 complements cGemmM16's M <= 16, so the two rows
  * never compete for a band: the skinny shape (a wave a run of columns, the weight streamed through
  * registers) suits up to 16 rows and the 128x128 tile suits more. K % 32 is the tile's k-chunk and
@@ -1779,6 +1793,31 @@ extern "C" int r3d_fuse_ar_gather_hc_write(const RadParam*, int, uint64_t, int, 
 #define D_6 "all-reduce (sum), one-shot push over P2P IPC scratch, per-block handshake"
 #define D_7 "bf16 query, bf16 kv cache, bf16 out, f16 partials"
 
+/* The rotated int8 activation (`i8a8h`) against the int8 weight grid, any height. libhalo's two
+ * kernels already serve the dtype -- r3d_i8_gemm_rows.h declares `i8a8 i8a8h` on both -- but the
+ * only gemm_nt_q rows carrying them are the w8a8 pair below, whose constraint names a different
+ * activation, so a declaration asking for i8a8h found no row at any M. That is what a trunk stored
+ * rotated asks for: rad_linear.h's linear_w8h_form accepts a trellis with fwht128 (what
+ * `gptq tcq=... transform=fwht128` writes), qwen4exp then sets trunk_rot, and the declaration goes
+ * out as i8a8h. Built as a copy of that library entry with only the identity and the constraint
+ * replaced, so the kernel, its shape hook and its stored-form hooks stay described in one place. */
+static const RadKernelInfo kGemmQI8A8H = [] {
+    RadKernelInfo k = r3d_i8_gemm::halo_i8a8_tiled;
+    k.name        = "gemm_nt_q_i8a8h";
+    k.computes    = "the rotated int8 activation against the int8 weight grid, at any height: "
+                    "libhalo's tiled arm";
+    k.shape       = "group 128, dtype i8a8h, K a multiple of 128, N a multiple of 16 (128 for the "
+                    "tiled arm); the weight in libhalo's stored form";
+    k.dtypes      = "I8 a row-major with an f32 scale per (row, 128 of K) -- had_quant_act_i8g's at "
+                    "i8a8h -- the I8 weight in the 64-byte fragment order with a bf16 scale per "
+                    "(row, 128 of K), bf16 y, fp32 accumulation; the 128-K sub-sum is an exact "
+                    "int32, folded once";
+    k.priority    = R3D_PRIO_GEMM_FP8 - 1;
+    k.constraints = cGemmQI8A8H;
+    k.n_constraints = NELEM(cGemmQI8A8H);
+    return k;
+}();
+
 static const RadKernelInfo kKernels[] = {
 #ifdef R3D_DENSE_IQR
     r3d_i8_gemm::packed,
@@ -2376,6 +2415,7 @@ ROW_DEV("gemm_nt_q_w8a8_m16", "gemm_nt_q", "gemm",
     "M <= 16, K a multiple of 128; one wave a weight row, 64 codes a lane from four 16-byte loads, the pair fold at the group boundary, the group terms scaled in the epilogue",
     "I8 a in the step order with an f32 scale per row, I8 codes b with an f16 scale per (row, 128 of K), bf16 y, fp32 accumulation; the sub-sums are exact integers under 2^24, and the store is the only narrowing; no zero point, so no a_sum; M > 16 is declared out. The tune's impl axis picks the arm: 0 = the dot2 pair path, 1 = the 16x16x16 wave matrix",
     R3D_PRIO_GEMM_FP8, cGemmQW8A8M16, tImpl2, NELEM(tImpl2), impl_tune_valid, nullptr, nullptr, r3d_rad_gemm_nt_q_w8a8_m16, nullptr, nullptr, nullptr, r3d_shape_gemm_nt_q_w8a8),
+    kGemmQI8A8H,
 
  ROW_DEV_NOTUNE("gemm_nt_q_w8a8_m64", "gemm_nt_q", "gemm",
     "the symmetric 8-bit weight grid at prefill heights: signed int8 codes against int8 activations, the group's integer sub-sum scaled once by the activation's row scale and the weight's group scale",
