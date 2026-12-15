@@ -173,6 +173,10 @@ struct DraftHeadQ2 {
     rad_weight w_dh      = 0;
     rad_weight w_dhs     = 0;
     bool       head_i8   = false;
+    /* The scheme an int8 head is declared under: `w8a8` for an F16 group scale, `i8a8` for a BF16
+     * one. Set by declare_weights from the plane the container actually holds, read by
+     * declare_gemm. See the note there. */
+    const char* i8_scheme = "w8a8";
     bool       head_bf16 = false;
     rad_op     op_dquant  = 0;
     rad_op     op_dlogits = 0;
@@ -194,13 +198,27 @@ struct DraftHeadQ2 {
             head_i8 = head_known && rad_enc_is(&dhe, "affine") && dhe.n_planes == 2 &&
                       !dhe.transform[0] && dhe.plane[0].dtype == RAD_I8 &&
                       dhe.plane[0].block[1] == 1 &&
-                      (sc = rad_enc_plane(&dhe, "scale")) && sc->dtype == RAD_F16 &&
+                      /* BRILLIANCE: a container converted with an earlier recipe holds this head
+                       * as i8 with a bf16 scale (`output.weight` under rtn scale=bf16), and the
+                       * declaration's job here is to accept the head as it is stored, not to
+                       * prescribe its scale's width. f16 is what a fresh u2 convert writes; bf16
+                       * is what an --in-place container inherits from its lm_head. */
+                      (sc = rad_enc_plane(&dhe, "scale")) &&
+                      (sc->dtype == RAD_F16 || sc->dtype == RAD_BF16) &&
                       sc->block[0] == 1 && sc->block[1] == W2_GROUP;
             if (head_i8) {
                 w_dh  = decl_view(b, dhn, nullptr, "codes", RAD_I8, { hrows, K },
                                   RAD_ACCESS_PER_TOKEN, shard, grp);
-                w_dhs = decl_view(b, scale_name, dhn, "scale", RAD_F16,
+                /* The view's dtype follows the plane that is actually there. */
+                w_dhs = decl_view(b, scale_name, dhn, "scale", sc->dtype,
                                   { hrows, K / W2_GROUP }, RAD_ACCESS_PER_TOKEN, shard, grp);
+                /* The scheme names the scale's width as well as the codes': `w8a8` is int8 codes
+                 * with an F16 group scale (r3d_gemm_w8a8_nt_m64.hip checks BS->dtype == RAD_F16 and
+                 * refuses anything else at issue), while a container's `output.weight` -- what an
+                 * --in-place DFlash2 head copies -- carries a BF16 scale, which is `i8a8`'s
+                 * (r3d_gemm_i8a8.hip checks RAD_BF16). Declaring w8a8 for a bf16-scaled head picks
+                 * a kernel that then refuses the step. */
+                i8_scheme = sc->dtype == RAD_BF16 ? "i8a8" : "w8a8";
             } else if (head_known && rad_enc_is(&dhe, "plain") && dhe.n_planes == 1 &&
                        dhe.plane[0].dtype == RAD_BF16) {
                 head_bf16 = true;
@@ -251,7 +269,7 @@ struct DraftHeadQ2 {
                     RAD_WEIGHTS(w_dh)),
                  { x_in }, { dlog })
             : head_i8
-            ? decl_gemm_q(b, max_m, hrows, g.n_embd, W2_GROUP, "w8a8", w_dh, w_dhs,
+            ? decl_gemm_q(b, max_m, hrows, g.n_embd, W2_GROUP, i8_scheme, w_dh, w_dhs,
                           { dq, ds }, dlog)
             : decl_gemm_q(b, max_m, hrows, g.n_embd, W2_GROUP, "w2a8", w_dh, w_dhs,
                           { dq, ds, dsum }, dlog);

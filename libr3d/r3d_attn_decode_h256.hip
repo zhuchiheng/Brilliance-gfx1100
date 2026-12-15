@@ -1742,6 +1742,39 @@ extern "C" int r3d_rad_attn_decode_h128_gqa4_i8(const RadArgs* a, RadStream s) {
     return decode_launch<128, 4, 16, R3DH_D_OPT | O_KVI8, 0, 1>(&r, (hipStream_t)s);
 }
 
+/* BRILLIANCE (DFLASH2, exp/dflash2-20261215): the same instantiation at gqa 8.
+ *
+ * RadixArk/Qwen4-35B-A3B-Dflash2 is head_dim 128, 16 query heads over 2 KV (gqa 8), a 2048-token
+ * sliding window, and it verifies a block of 8 rows a step. Every part of that geometry already
+ * exists here -- the templates take GQA as a parameter, the window is a launch argument, and
+ * r3d_attn_paged_h128.hip's launcher already switches `default: R3D_ATTN_GQA(8)` -- but no row
+ * exposed the pair (h128, gqa 8), so the instantiations were unreachable. These four entries are
+ * gqa 4's, with the geometry widened; nothing else changes.
+ *
+ * The decode band is q_len * gqa <= 64, so q_len <= 8 at gqa 8: the drafter's block of 8 exactly,
+ * and pick_waves(8, 8) = 2 waves, a width waves_ok admits. */
+extern "C" int64_t r3d_rad_attn_decode_h128_gqa8_bf16_scratch(const RadArgs* a) {
+    return decode_scratch<128, 8, 16, R3DH_D_OPT, 1>(a);
+}
+
+extern "C" int r3d_rad_attn_decode_h128_gqa8_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<128, 8, 16, R3DH_D_OPT, 1>(a, &r);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<128, 8, 16, R3DH_D_OPT, 1, 1>(&r, (hipStream_t)s);
+}
+
+extern "C" int64_t r3d_rad_attn_decode_h128_gqa8_i8_scratch(const RadArgs* a) {
+    return decode_scratch<128, 8, 16, R3DH_D_OPT, 1>(a, 2 * 128 + 4);
+}
+
+extern "C" int r3d_rad_attn_decode_h128_gqa8_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<128, 8, 16, R3DH_D_OPT, 1>(a, &r, 2 * 128 + 4);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<128, 8, 16, R3DH_D_OPT | O_KVI8, 0, 1>(&r, (hipStream_t)s);
+}
+
 /* ---- attn_paged_gate_had_quant: attn_paged's eight operands, then the gate, the codes of the
  * rotated domain and their per-128-column scales. A gated row's merge row is one (token, head) pair,
  * so the gate is a [T, n_head, head_dim] view of the [q|gate] projection whose (token, head) rows are
