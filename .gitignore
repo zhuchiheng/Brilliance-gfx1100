@@ -16,3 +16,5 @@ __pycache__/
 .claude/
 # probe binaries rebuilt locally (sources are the deliverable; moe_probe/random_pages stay tracked as shipped)
 deploy/windows-launchers/probe/wmma_peak*.exe
+deploy/windows-launchers/probe/dual_stream.exe
+deploy/windows-launchers/probe/launch_overhead.exe
