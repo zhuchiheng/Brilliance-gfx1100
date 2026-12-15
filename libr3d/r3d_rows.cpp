@@ -1187,18 +1187,6 @@ static const RadConstraint cAttnDecodeH128G4I8[] = {
     C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 4), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
-/* DFlash2's drafter (RadixArk/Qwen4-35B-A3B-Dflash2): head_dim 128, 16 query heads over 2 KV
- * (gqa 8), a 2048-token sliding window, verifying a block of 8 rows a step. The templates and the
- * launcher already carry gqa 8 and the window, but no row exposed the pair, so its instantiations
- * were unreachable. q_len 8 * gqa 8 = 64 is the decode band's bound exactly. */
-static const RadConstraint cAttnDecodeH128G8Bf16[] = {
-    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
-static const RadConstraint cAttnDecodeH128G8I8[] = {
-    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
 static const RadConstraint cAttnDecodeH256Gqa2I8[] = {
     C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
@@ -2763,20 +2751,6 @@ ROW_DEV_NOTUNE("attn_decode_h128_gqa4_i8", "attn_paged", "attn",
     "head_dim 128, 4 queries per kv head, paged block 16, q_len*gqa <= 64, window taken from the launch argument (0 = full attention)",
     D_3,
     R3D_PRIO_ATTN_DECODE + 5, cAttnDecodeH128G4I8, r3d_rad_attn_decode_h128_gqa4_i8, r3d_rad_attn_decode_h128_gqa4_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
-
-/* DFlash2's drafter. A separate row from gqa 4 because a case's geometry picks exactly one: the
- * constraint pins gqa 8, so the gqa-4 rows above are never asked to serve it. */
-ROW_DEV_NOTUNE("attn_decode_h128_gqa8w_bf16kv", "attn_paged", "attn",
-    "paged causal attention with a sliding window, split-KV (decode / draft block)",
-    "head_dim 128, 8 queries per kv head (DFlash2), paged block 16, q_len*gqa <= 64, window taken from the launch argument (0 = full attention)",
-    D_7,
-    R3D_PRIO_ATTN_DECODE + 5, cAttnDecodeH128G8Bf16, r3d_rad_attn_decode_h128_gqa8_bf16, r3d_rad_attn_decode_h128_gqa8_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged),
-
-ROW_DEV_NOTUNE("attn_decode_h128_gqa8w_i8", "attn_paged", "attn",
-    "paged causal attention with a sliding window, split-KV (decode / draft block)",
-    "head_dim 128, 8 queries per kv head (DFlash2), paged block 16, q_len*gqa <= 64, window taken from the launch argument (0 = full attention)",
-    D_3,
-    R3D_PRIO_ATTN_DECODE + 5, cAttnDecodeH128G8I8, r3d_rad_attn_decode_h128_gqa8_i8, r3d_rad_attn_decode_h128_gqa8_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
 
 
 ROW_DEV_NOTUNE("attn_decode_ghq_h256_gqa6_bs4_i4r", "attn_paged_gate_had_quant", "attn",
