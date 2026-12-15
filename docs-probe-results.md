@@ -12693,3 +12693,48 @@ checkpoint，107 GB，第 151 节那条路），要么给 rad-convert 加一个�
 **诚实结论**：DFlash2 在 gfx1100 上的**引擎侧全部就绪**，剩下的是**转换工具的一个架构性
 缺口**（reuse 命中时不该再要源张量），以及 107 GB 基底这条备选。前者是一次有边界的
 工具改造，后者是带宽和磁盘的账。
+## 二百二十八、改 rad-convert 让「容器当源」：42281 条错误 → 2 条 → 撞上 gemm_nt_q_w2a8 的两 kernel 布局冲突（2026-12-15）
+
+第 227 节止于「每个权重都要源张量名」。本节把那一层也改了，进展到真正的技术冲突。
+
+### 一、改动：源张量缺失时，从 reuse 容器取形状与编码
+
+`tools/rad_convert.cpp` 的 `plan_weight` 里，`ckpt_resolve` 返回 NOTFOUND 时：
+
+    ① 先在 reuse 容器里找同名 entry → 直接合成 CkptWeight（name/rank/shape/rows/cols/enc，
+       trivial=true，因为它的字节原样来自 --reuse）
+    ② 找不到同名，就沿 name map 找【共享同一个源】的兄弟 declared 名再查一次
+
+第 ② 步是必需的，因为 `lm_head.weight` **从不被 declared**：
+`arch/qwen4exp_fp8:1366-1369` 声明的是 `output.weight`，把它 map 到 `lm_head.weight`（map_copy_alt）。
+而 DFlash2 的 `dflash.draft_head.weight` 也读 `lm_head.weight`（rad_block_dflash2.h:525）。
+从 declared 侧找 `lm_head.weight` 永远找不到，必须从**源侧**找兄弟。
+
+效果：**42281 → 2 条**。
+
+### 二、剩下的 2 条：一个真实的两 kernel 布局冲突
+
+    E declare: weight 'dflash.draft_head.weight' is wanted in two stored forms:
+        'r4d.w2a8.frag.g128' by gemm_nt_q_w2a8_halo
+        and '(as it is)' by gemm_nt_q_w2a8_tiled
+      A weight is stored once. Bands of the same op resolving to different kernels is the usual
+      cause: every band reads the same stored bytes, so a kernel that relayouts has to cover the
+      whole range or none of it
+
+    （dflash.draft_head.scale 同理：'r4d.w2a8.sz.g128' vs 'rad.planes'）
+
+**这是同一个 op `gemm_nt_q_w2a8` 的两个 kernel 变体对同一权重提出不同布局要求**：
+halo 版要重排成 frag 布局，tiled 版要原样。而 builder 的规则是「一个权重只能存一种形式」，
+所以任何被两个变体同时选中的权重都会撞（rad_builder.cpp:2708）。
+
+**与第 153/159 节那 12 轮战役是同一堵墙**，但这次定位更精确：不是「旧容器的 encoding 名与
+新代码不同名」，而是**u2 的 draft_head 在这两个 kernel 的覆盖范围里都落进去了**。
+
+### 三、这条路的判据已经很清楚
+
+    要么  让 draft_head 只被一个变体覆盖（改哪个 kernel 的 M 范围，或 --set 强制布局）
+    要么  接受「DFlash2 的 2-bit 头与 MTP 头在本机的 kernel 选择上互斥」
+    要么  换 davetha 的成品容器（它是在 R9700/Radiance 2.5.0 上验证过这条路径的）
+
+**今天的净结果**：转换器从「完全走不通」到「只剩一个具体的 kernel 布局冲突」。
+所有改动都在 `exp/dflash2-20261215` 分支，main 未受影响。

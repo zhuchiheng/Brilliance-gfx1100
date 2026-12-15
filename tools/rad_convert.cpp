@@ -1104,7 +1104,51 @@ int main(int argc, char** argv) {
         if (it != logical.end()) { *out = &it->second; return it->second.status; }
         CkptWeight cw;
         std::string why;
-        const int rc = ckpt_resolve(ck, prog, name, optional, &cw, &why);
+        int rc = ckpt_resolve(ck, prog, name, optional, &cw, &why);
+        /* --in-place with no source checkpoint: the container being extended holds this weight,
+         * and its entry already states everything a source would contribute here -- the logical
+         * shape, the encoding and the quantiser. Take them from the container instead of failing
+         * for a tensor name that this run never reads (its planes come from --reuse). */
+        if (rc == RAD_E_NOTFOUND && ck.kind_is_none() && reuse.is_open()) {
+            /* The container stores logical names, so a weight this run adds may name a source the
+             * container holds under its logical name: DFlash2's `dflash.draft_head.weight` is
+             * mapped onto `lm_head.weight`, while the target's container holds that same head as
+             * `output.weight` (arch/qwen4exp_fp8 maps output.weight onto lm_head.weight with
+             * map_copy_alt). Ask the name map which logical weight each of the failed map's
+             * sources belongs to and accept the container's entry under that name. */
+            std::vector<const RadNameMap*> maps;
+            for (const auto& nm : prog.name_map)
+                if (nm.declared && name == nm.declared) maps.push_back(&nm);
+            const RadFileEntry* e = reuse.find(name.c_str());
+            for (size_t mi = 0; !e && mi < maps.size(); ++mi) {
+                for (int k = 0; k < maps[mi]->n_src && !e; ++k) {
+                    const char* src = maps[mi]->src[k];
+                    /* A sibling map that reads the SAME source under another logical name: the
+                     * container holds it under that name. `lm_head.weight` is never declared --
+                     * arch/qwen4exp_fp8 declares `output.weight` and maps it onto lm_head.weight --
+                     * so looking for a declared `lm_head.weight` finds nothing; the sibling has to
+                     * be found from the source side. */
+                    for (const auto& other : prog.name_map) {
+                        if (!other.declared) continue;
+                        bool shares = false;
+                        for (int j = 0; j < other.n_src && !shares; ++j)
+                            shares = !std::strcmp(other.src[j], src);
+                        if (shares) { e = reuse.find(other.declared); break; }
+                    }
+                }
+            }
+            if (e) {
+                cw.name = name;
+                cw.rank = e->rank;
+                for (uint32_t i = 0; i < RAD_MAX_RANK; ++i) cw.shape[i] = e->shape[i];
+                cw.rows = e->rank >= 1 ? e->shape[0] : 0;
+                cw.cols = e->rank >= 2 ? e->shape[1] : 0;
+                cw.enc = reuse.encoding(*e);
+                cw.trivial = true;      /* it is stored as-is; the recipe does not re-express it */
+                rc = RAD_OK;
+                why.clear();
+            }
+        }
         if (rc == RAD_E_NOTFOUND) return rc;
         Logical L;
         L.src = std::move(cw);
