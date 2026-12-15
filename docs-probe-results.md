@@ -13065,3 +13065,50 @@ DFlash2 替换 MTP 头 = 主动删掉 `blk.40` 和 `mtp.*` 的权重。
 
     恢复生产容器（需要重新转换，或用 text_config.num_hidden_layers 让引擎兜底）
     在恢复之前，8099 生产服务不可用
+## 二百三十五、容器确认不可恢复：header 回滚后字符串表指针失效（2026-12-16 凌晨 2 点）
+
+第 234 节之后我又试了三条恢复路，全部失败，这里给出确证。
+
+### 一、`n_layers` 回退到 config 拼写：读不到
+
+给 `engine_bringup.cpp` 加了三层回退（`n_layers` -> `num_hidden_layers` ->
+`text_config.num_hidden_layers`），并加诊断打印每个键的实际值：
+
+    W ...: n_layers fallback: n_layers=-1 num_hidden_layers=-1
+         text_config.num_hidden_layers=-1 meta_count=184
+
+**三个键全部 -1，而 `meta_count=184` 正常、rad-info 能列出 `num_hidden_layers 40`。**
+
+**差异在读取路径**：rad-info 走 `meta_count()` + `meta_at(i)`（header 里的计数与表偏移），
+引擎的 `get_i(k)` 走**字符串表**（`str_off`）把 key 比对出来。
+**header 回滚到旧版本后，`str_off` 指向的位置是 DFlash2 转换重写过的字符串表，
+所以每个 key 都查不到。**
+
+### 二、找 DFlash2 写的新 header：已被我截断
+
+`--in-place` 把新 header 写在文件末尾。我在末尾 4 MB 里找 `RAD1` magic，**0 个**——
+因为第 234 节恢复时我用 `SetLength(42733756416)` 把文件截回了旧长度，
+**新 header 正好在被切掉的那 512 MB 里。**
+
+### 三、结论与处置
+
+**容器不可恢复。** 三条路都堵死：
+
+    ① .pre-append 只存 header，不含 meta/字符串表
+    ② 新 header 被截断
+    ③ 引擎侧回退读不到，因为字符串表指针失效
+
+**恢复只有一条路：用源 checkpoint 重新转换。** 而本机没有那个 checkpoint
+（`OpenUncensored/Qwen4-35B-A3B-Uncensored`，~107 GB，HF 可下）。
+
+### 四、这次事故的完整教训
+
+    ① `--in-place` 按【新声明】重写目录：声明里没有的权重（blk.40 / mtp.*）被移出
+    ② 硬链接不是备份；真副本必须在动 40 GiB 容器之前做
+    ③ .pre-append 是 256 字节 header，不是快照
+    ④ 推理哈希无损 ≠ 容器未被修改
+    ⑤ 【新增】header 与字符串表是两处，回滚 header 会让 key 查询全部失效
+    ⑥ 【新增】--in-place 失败后立刻截断会销毁新 header，把「可回滚」变成「不可恢复」
+
+**生产状态：8099 不可用，容器需重转。DFlash2 的 12 道关卡改动保留在
+exp/dflash2-20261215（0d59a6d），与容器恢复无关。**
