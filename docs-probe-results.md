@@ -12635,3 +12635,61 @@ PR #9463 的「fp16 比 int8 快」是 Strata 流式阈值效应的伪影，但*
 **注意一个重要的口径修正**：davetha 的成品容器是给 R9700/gfx1201 的（README: Radiance 2.5.0），
 其中 40 GB 是我们已有的权重，新增的只有 790 MB 的 drafter 子树——**所以「下 42 GB」从来不是必须的，
 需要的是 recipe（2 KB，已拿到）+ 一个能提供主 meta 的输入源**。
+## 二百二十七、把「容器当输入」打通到 declare 深处：几何/eps/rope 全部继承成功，但止于「每个权重都要有源张量」（2026-12-15）
+
+第 226 节之后剩下的唯一阻塞是 `rad-convert --in-place` 要求 `in ≠ out`，而我们的主 meta 只在容器里。
+本节把这把锁一层层撬开，记录撬到哪一层、以及最后一层的性质。
+
+### 一、撬开的四层（都是守卫，不是物理限制）
+
+    ① tools/rad_convert.cpp:738  `-o == in` 一律拒绝
+       → 改成 `same_file(in) && !in_place` 才拒绝。理由写进注释：--in-place 走 begin_append
+         （追加 + header 最后写），从不 truncate 它读的文件，所以容器本身是合法输入。
+
+    ② core/format/checkpoint.cpp:3325  add_draft 要求 kind_ == SafeT
+       → 放宽到 `SafeT || None`。None = 从未 open 过（容器当输入的情形）；merge 只读 drafter 目录。
+
+    ③ meta 从容器继承：原来只继承 radiance.* 前缀，容器当输入时继承全部 182 个 key
+       （`ck.kind_is_none()` 判定），arch 从 header 的 arch_id 取。
+
+    ④ RadModelMeta 的结构体字段：容器存的是**已解析值**（n_layers/n_embd/n_head/n_head_kv/
+       head_dim/n_ff/n_vocab/rms_eps/rope_theta），而 fill_meta 读的是 config 的拼写
+       （num_hidden_layers/hidden_size/...）。没有 config 可读，所以从容器 key 直接回填。
+       **注意必须直接读 reuse 容器**：meta 自己的存储在 finish() 前不发布，用 geti 读回是 0
+       （第一版就踩了这个，日志打出「0 layers」）。
+
+验证（--plan-only）：
+
+    I --in-place: arch 'qwen4exp' from <container>
+    I --in-place: geometry from the container: 40 layers, embd 2048, 16 heads (2 kv),
+                  head_dim 256, ff 512, vocab 248320
+    I --in-place: 182 radiance.* key(s) carried over
+    I source (81 tensors)   I recipe 34 rule(s)   I declaring at max_spec 7
+    → 过了 geom_from、rms_eps/rope_theta 检查，进入 declare 深处
+
+**副产物**：`--plan-only` 必须显式给 `--max-tok`，否则 g.max_tok=0 会让 qsa_score 的
+buffer_bytes 算成 0，报一个误导性的「cannot size dtype 1 at rank 2」。这个坑值得记住。
+
+### 二、最后一层：每个权重都必须有源张量（不是守卫）
+
+    42281 条 E：'token_embd.weight' is declared over 'token_embd.weight': it needs checkpoint
+    tensor 'model.language_model.embed_tokens.weight', which is not in <输入>
+
+**`--in-place` 的语义是「扩展一个容器」，不是「不需要源 checkpoint」**：它仍然要为**每一个**
+逻辑权重解析出源张量名（用来核对 shape/encoding 是否与 reuse 里的一致），`--reuse` 只是
+让**量化**被跳过。而 `in` 是 DFlash2 目录时，81 个张量里没有 trunk 的任何名字。
+
+**所以这条路的真实形态是**：要么有一个能提供全部 22149 个源张量名的输入（= 完整基底
+checkpoint，107 GB，第 151 节那条路），要么给 rad-convert 加一个「reuse 容器即源」的模式
+（让 held_same 命中时**完全不需要**源张量名）——后者是真正的工具改动，量级比今天撬的四层大。
+
+### 三、今天这条线的净结果
+
+    ✅ h128/gqa8 窗口注意力（226 节，kbench 3/3 通过）
+    ✅ 转换器的四个守卫松动（可复用：任何「容器 + drafter」的合并都会遇到）
+    ✅ 几何/eps/rope 从容器 header 反向填充 RadModelMeta（可复用）
+    ❌ 无源 checkpoint 的 drafter 合并，止于「每个权重都要源张量名」
+
+**诚实结论**：DFlash2 在 gfx1100 上的**引擎侧全部就绪**，剩下的是**转换工具的一个架构性
+缺口**（reuse 命中时不该再要源张量），以及 107 GB 基底这条备选。前者是一次有边界的
+工具改造，后者是带宽和磁盘的账。
