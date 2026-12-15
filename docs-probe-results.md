@@ -12020,3 +12020,103 @@ ring 已经不需要更多空间（第 207 节证明 126328 只多 0.2%）。**
 **这是本项目第一次发现「别人用了我们的设计并做了改进」。**
 **而改进无法回流的根因，与第 199 节情报 3 的结论同源：**
 **libr4d（gfx1201）那套机制在 gfx1100 上不加载，所以围绕它的所有优化都够不着。**
+## 二百一十四、WMMA 三孪生探针：bf16=136.7、f16acc=135.7、int8=129-131 —— W8A8 前提被否（2026-12-15，分支 exp/chain-w8a8-20261215）
+
+理论分析（上一轮对话）给出两个算力杠杆：W8A8 与 f16-accum。这次按铁律零（钉频 100%）+ 铁律一
+做了三个同方法指令级探针：`wmma_peak.hip`（已有，int8）、`wmma_peak_bf16.hip`（新）、
+`wmma_peak_f16acc.hip`（新）——同 kernel 结构、同 launch 形状（64 线程/块，ITERS=4096，
+acc 1/2/4/8，blocks 192..3072）、同事件对计时。
+
+### 一、结果（acc8 / 3072 blocks，本机同日）
+
+    格式                      峰值           相对 bf16
+    bf16, f32 累加 (wmma_f32_16x16x16_bf16)   136.7 TFLOPS   1.00
+    f16 输入, f16 累加 (wmma_f16_16x16x16_f16) 135.7 TFLOPS   0.99
+    int8 (wmma_i32_16x16x16_iu8)              129.4~131.6    0.95~0.96
+
+**三种格式在指令层面同速。** gfx1100 的 wave32 WMMA 全是 16x16x16 tile（`r3d_common.h` 头注
+"NOT 16x16x32"），没有更深的 int8/fp8 tile，也没有 f16 累加倍率。**RDNA4 的 2× 来自
+16x16x32 的 fp8 变体，gfx1100 不存在对应物。**
+
+### 二、两个被推翻的旧数字
+
+**① "bf16 峰值 61.4 TF"（第 187 节起多处引用）是错的，真实指令峰值 136.7。**
+当时不知从哪来的 61.4 把一切利用率判断翻倍：`ssm_inz` 的 3.58 TF 被说成「峰值的 5.8%」，
+真实是 2.6%。**修正后 prefill 在真实算力屋顶的占比 = 37.7/136.7 = 27.6%**（不是 61%），
+prefill 的理论上限是 ~22700 tok/s（不是 10200）——空间比我上轮说的大，
+但**不在换格式，在 kernel 对指令流的填充率**。
+
+**② 「int8 trunk GEMM ~70 TOPS」不是指令天花板，是 kernel 天花板**（70/131 = 53%）。
+探针把问题从「格式」转向「kernel 利用率」，这与第 198 节 gemm_stages 的定位一致。
+
+### 三、对计划的影响
+
+**W8A8 prefill 路线：实验证伪，关闭。** 迁移算子到 int8 不会带来任何算力倍率，
+只有精度风险。上轮理论分析里「+25~35%」的预填空间，其机制（int8 2×）不存在——
+真实的 prefill 空间在 tile kernel 把 27.6% 的填充率往上抬，那是重写 tile kernel 的活。
+
+**f16acc 路线：同被关闭**（135.7 ≈ 136.7，无倍率、有精度损耗）。
+
+探针留在 `deploy/windows-launchers/probe/wmma_peak_bf16.hip` / `wmma_peak_f16acc.hip`，
+以后任何人再提「换格式提速」，先跑这三个。
+
+## 二百一十五、依赖链探针暴露了一个更基础的问题：pfp3 的 193 步是 prefill 块，不是 decode 步（2026-12-15）
+
+依赖链实验的第一步是拆 profile 的 wait 列。拆的过程里发现窗口身份错了。
+
+### 一、证据
+
+**pfp3.log 是「400K prefill + decode」的 profile（`RADIANCE_PROFILE_PREFILL=1`），最后一个 dump：**
+
+    dev 合计 64235 ms / 193 步 = **333 ms/步**（若按 decode 步 18.76 ms 解释 => 不可能）
+
+三条独立证据钉死窗口身份：
+
+1. **333 ms/步 × 193 步 = 64.2 s，对上 400K prefill 墙钟 91.2 s 的 70%**——prefill 块的量级。
+   decode 步的 op 和不可能超过墙钟。
+2. `409600 / 2048 = 195 ≈ 193`——**193 就是 prefill 块数**。
+3. `host embed_lookup_q` 2.2 ms/步（decode 的词嵌入是 µs 级）、`kv_store_streamed` 410 µs/次
+   （decode 每步只写 ~5 行，千行级的写属于 prefill 块）。
+
+### 二、连锁撤回
+
+**第 187 节「profile 绝对时间放大 46.8×」与第 197 节「修正为 17.9×」都不成立。**
+两者都是用 decode 步数 × decode 步时去解释一个 prefill 窗口的 op 总和——分子分母来自两个
+阶段。正确的读法是：**pfp3 的 us/call 就是 prefill 形状下的真实 kernel 时间，无需除以任何系数**
+（op 和 = 墙钟的 70%，是单流 profile 的正常占比）。
+
+**受影响并已入档的结论（需要重测才能恢复信用）：**
+
+    第 197 节  ssm_inz = 210 GB/s = 24% HBM，有 4 倍空间       ← 用的是 prefill 形状(1408µs/次)与
+                                                                i8a8h 权重，但被错标成 decode 画像
+    第 202 节  qsa_score prefill 6 GB/s 与 574->4394µs 涨 7.7 倍 ← 涨的其实是 n_bid（读量随块数涨），
+                                                                身份没错，但「/17.9」口径作废
+    第 203 节  per_wave 上限用 12.5% 加权                        ← 12.5% 出处即本误标
+
+**不受影响的：** 直接测量类——`gemm_stages`（104.7µs@M=8 是探针自测）、`read_patterns`、
+`hbm_peak`、本轮 WMMA 三探针、以及所有「占比」结论（同一窗口内比值自洽）。
+
+### 三、这一节真正立住的、对依赖链实验有用的数字
+
+**从同一个 dump 里提取与身份无关的量：每步 op 发射数**（层数固定，每块与每步的 op 结构相同）：
+
+    moe_gemm_q 80 + gemm_nt_q 184 + hc_read 81 + hc_write 80 + qsa_score 10 + qsa_select 10
+    + attn 10 + gdn 30 + had_quant ~40+ + kv_store 11 + ...  ≈ **470 次 dev 发射/步**
+
+**而 `host` 站点的 op 只值 0.12 ms/步（417 ms/193÷17.9 之前）——CPU 的开销不在 libavx 算子本身，
+在发射与同步的链条里。** header 对 wait 列的定义：
+
+    `wait us` is how long, a call, the op's lane sat idle before it started
+    -- stream waits and issue delays, **in no op's time**.
+
+**prefill 窗里 `waited ... besides` 合计 23.2 s，占墙钟 91.2 s 的 25%——四分之一的墙钟时间是
+「没有 op 拥有」的纯等待。** decode 段的对应值要在 8K decode 差分窗口里重测（第 0.6 节方法），
+这是本分支的下一个实验：**先重测 decode 差分窗口的 busy/idle 分解，再决定链式实验改哪段**。
+
+### 四、状态
+
+**分支 `exp/chain-w8a8-20261215`（从 main e0f5cea fork）：**
+
+    W8A8      实验完成 —— 否证（三孪生探针，同速），路线关闭
+    依赖链    探针完成 —— 发现并记录窗口误标；下一步 = 8K decode 差分窗口重测 busy/idle，
+              然后才动 dispatch
