@@ -1039,6 +1039,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                            (enc_known && rad_enc_is(&enc, "plain") && enc.n_planes == 1 &&
                             enc.plane[0].dtype == RAD_BF16);
             m.trunk_rot = m.trunk_i8 && enc_known && (linear_is_w8h(enc) || linear_is_wnh(enc));
+            if (l < 2 || m.trunk_rot) {
+                fprintf(stderr, "radiance: TRUNK probe l=%lld trunk_i8=%d enc_known=%d "
+                        "trunk_rot=%d trunk_bf16=%d scheme=%s planes=%u p0.dtype=%u\n",
+                        (long long)l, (int)m.trunk_i8, (int)enc_known, (int)m.trunk_rot,
+                        (int)m.trunk_bf16, enc.scheme, (unsigned)enc.n_planes,
+                        (unsigned)enc.plane[0].dtype);
+            }
             if (m.trunk_rot && linear_w8h_group(enc) != RAD_SCALE_GROUP) {
                 fprintf(stderr, "radiance: qwen4exp: the trunk's rotated int8 linears keep a scale "
                                 "a %lld of K; the connections write the block input's codes at one "
