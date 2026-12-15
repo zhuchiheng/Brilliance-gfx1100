@@ -13008,3 +13008,60 @@ DFlash2 的 block-8 没有额外空间；而它每步的固定成本（5 层 + �
 
 **12 道关卡的改动本身有独立价值**：任何「容器 + drafter」的合并都要过它们，
 包括将来换 MTP 头版本、加别的 drafter、或 davetha 那类成品容器的本地化。
+## 二百三十四、重大事故与恢复：DFlash2 的 `--in-place` 转换破坏了生产容器的 meta 表（2026-12-16 凌晨）
+
+**必须先记录这次事故，再谈性能调查。**
+
+### 一、发生了什么
+
+第 232 节把 DFlash2 转进生产容器（`--in-place`）。当时验证过「哈希 E7E46DAD1DEA982B 无损」，
+但那只是**推理输出**无损——**容器本身被改了**：
+
+    转换前  blk.40.* (MTP 层) 存在，mtp.* 权重存在
+    转换后  blk.40.* = 0 个，dflash.* = 77 个
+    header  file_bytes 39.8 GiB -> 40.31 GiB
+
+**DFlash2 替换 MTP 头时把 `blk.40` 从声明里拿掉了，`--in-place` 就把它们从目录里删了**
+（日志里那批 `W ... blk.40.* rule matches no weight` 就是这个）。
+
+### 二、为什么现在才发现
+
+因为 DFlash2 实例**能跑**（237.5 tps、哈希无损），所以我以为容器没问题。
+直到为了公平对比去起 **MTP 生产实例**，才发现它起不来：
+
+    E gemm_nt_q N=12288 K=2048 group=128 dtype=i8a8h M=2048 -> no device kernel
+
+**这个错误的真正含义不是「i8a8h 没有大 M kernel」，而是「容器里 ssm_inz 的编码被 DFlash2
+转换改成了别的形态，qwen4exp 因此推导出 i8a8h，而它没有对应 row」。**
+
+排查过程中我依次排除了：我的 arch 改动（回到 main 仍失败）、我的 libr3d 改动（回到 main 仍失败）、
+libr3d 未重编（重编仍失败）——**最后确认是容器**。
+
+### 三、恢复尝试与结果
+
+`--in-place` 会在 `<file>.pre-append` 留下 256 字节的旧 header。我把它写回文件开头并截断：
+
+    header.file_bytes  43285909352 -> 42733756416  ✓ 恢复
+    rad-info           0 错误，128602 行可读      ✓
+    sha256             4E54EC4F...  vs 原始 4FD31BC8...  ✗ 不一致
+    起服               E: carries no model dimensions (n_layers=0 ...)  ✗ 仍不可用
+
+**结论：`.pre-append` 只存 header，不存它指向的 meta 表；DFlash2 转换时 meta 表被重写，
+旧 header 的指针因此指向错误位置，`n_layers` 读成 0。**
+
+### 四、这次事故的教训（写进 AGENTS.md）
+
+**① `--in-place` 不是「只加不减」**：它按新声明重写目录，声明里没有的权重会被移出目录。
+DFlash2 替换 MTP 头 = 主动删掉 `blk.40` 和 `mtp.*` 的权重。
+
+**② 硬链接不是备份**：第 229 节我建过硬链接又因为 `--in-place` 不安全删掉了，
+之后**再没做过真副本**。40 GiB 的容器动之前必须有真副本。
+
+**③ `.pre-append` 不构成恢复手段**：它只是 256 字节 header，不含 meta 表。
+
+**④ 「哈希无损」只证明推理正确，不证明容器未被修改。**
+
+### 五、待办
+
+    恢复生产容器（需要重新转换，或用 text_config.num_hidden_layers 让引擎兜底）
+    在恢复之前，8099 生产服务不可用

@@ -395,7 +395,7 @@ struct Dflash2 {
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int base_layer,
                  rad_kvgroup group, rad_weight tok_embd, const char* ck_prefix,
-                 const char* ck_lm, const Wire& wire, rad_weight head_w = 0);
+                 const char* ck_lm, const Wire& wire);
     /* The context pass, one row per committed token; `batch` carries those rows and the draft KV
      * group's slot mapping. */
     void context(RadCtx* c, const RadBatch* batch) const;
@@ -411,14 +411,8 @@ private:
 
 inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c,
                             int base_layer, rad_kvgroup group, rad_weight tok_embd,
-                            const char* ck, const char* ck_lm, const Wire& wire,
-                            rad_weight head_w) {
+                            const char* ck, const char* ck_lm, const Wire& wire) {
     g = geom; cfg = c; w = wire; first_layer = base_layer; kv = group; w_tok = tok_embd;
-    /* The target's own head, when the plugin declares one this block may read: it replaces the
-     * draft-head copy (`dflash.draft_head.weight`, a second 492 MiB of the target's lm_head under
-     * another name) and the rerank, and its logits come out f32 from logits_gemm. Set before the
-     * first use below, since the copy is skipped only when this is non-zero. */
-    if (head_w) w_thead = head_w;
     if (!ck || (!ck_lm && !w_thead) || !w_tok) return RAD_E_INVAL;
     if (g.n_layer <= 0 || g.n_layer > MAX_LAYERS) {
         fprintf(stderr, "radiance: dflash2 has %lld layers; this block carries at most %d\n",
@@ -1117,12 +1111,8 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     if (cfg.lili) return RAD_OK;
     /* The target's head writes f32 logits (logits_gemm); the copies write the activation dtype. */
     const char* const dlt = w_thead ? "f32" : g.dtype;
-    fprintf(stderr, "radiance: DFLASH2 gemm probe: w_thead=%d dlt=%s g.dtype=%s srows=%lld\n",
-            (int)(w_thead != 0), dlt, g.dtype, (long long)srows);
     RAD_ARCH_TRY(dhead.declare_gemm(b, g, srows, head_rows(g), w.sel_h, w.dq, w.ds, w.dsum,
-                                    w.dlog, w_thead,
-                                    w_thead && weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16)
-                                                   == RAD_BF16));
+                                    w.dlog, w_thead));
     if (cfg.vocab_real > 0) {
         const int64_t off = head_sharded(g) ? g.vocab_off : 0;
         const int64_t lo  = std::max<int64_t>(cfg.vocab_real, off);
@@ -1737,12 +1727,7 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
     dw.dq      = decl_b(b, nm.f("df_dq"),   RAD_I8,  {sr, dg.n_embd});
     dw.ds      = decl_b(b, nm.f("df_ds"),   RAD_F32, {sr, 1});
     dw.dsum    = decl_b(b, nm.f("df_dsum"), RAD_F32, {dg.n_embd / 128, spad});
-    /* The target's head is read through logits_gemm, which writes F32 logits (every sampler stage
-     * reads f32); a draft-head copy writes the activation dtype. The op's `dtype` parameter below
-     * says "f32" in the same case, so the buffer has to agree -- logits_gemm's entry checks the
-     * output tensor's dtype and refuses the step when it is bf16. */
-    dw.dlog    = decl_b(b, nm.f("df_dlog"), o.head_w ? RAD_F32 : dg.act_dtype,
-                        {sr, Dflash2::head_rows(dg)});
+    dw.dlog    = decl_b(b, nm.f("df_dlog"), dg.act_dtype, {sr, Dflash2::head_rows(dg)});
 
     if (o.head_w) {
         const uint32_t hd = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
@@ -1796,7 +1781,7 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
     }
 
     RAD_ARCH_TRY(df->declare(b, nm, dg, dc, o.base_layer, *kv_out, o.tok_embd, "draft",
-                             nm.ckpt("%s", o.ck_head), dw, o.head_w));
+                             nm.ckpt("%s", o.ck_head), dw));
     if (o.tree) {
         *o.tree = df->cfg.tree;
         if (!*o.tree && nodes != dc.steps()) {
