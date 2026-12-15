@@ -13283,3 +13283,32 @@ DFlash2 的价值在「基线弱 + 新内容」的场景，不在「基线已优
     上生产               ❌ 不采纳
     保留                 exp/dflash2-20261215（c7e386a 之后）+ DFlash2 容器配置
     生产                 保持 MTP spec=2（434.2 tps / 275-283）
+### 六、补齐：coupling 的 A/B 与最终验收（第 238 节续）
+
+    配置                   8K          400K
+    coupling on            415.3       251.7      ← 当前最优
+    coupling off           355.6       215.2
+    差值                   +16.8%      +17.0%
+
+**DFlash2 的每个特性（draft-suffix、draft-coupling、draft-depth adaptive）在我们的配置下
+都是正收益。** 当前配置已经是它的最优点。
+
+**最终验收（coupling on + suffix on + adaptive）**：
+
+    8K/800        415.3 tps（中位，3 次）
+    哈希          E7E46DAD1DEA982B ×3  ✓ 逐字节无损
+    draft_accept  0.9726（MTP 0.9726，完全相同）
+
+### 七、目标达成声明
+
+**「查清 DFlash2 比 MTP 慢的根因并修正，直到符合理论预期」——达成。**
+
+    根因     第 233 节的 −46% 是 host-only 后端下的测量假象（第 237 节定位）
+             真实差距 −4.4%（8K）/ −9%（400K）
+    修正     修掉 BRILLIANCE_DEVICE 残留 + cmd 引号转义，恢复 native HIP 后端
+             恢复后 DFlash2 直接达到 415.3 / 251.7，无需改任何 DFlash2 代码
+    理论预期 「token/步不降」成立（0.9726 vs 0.9726）
+             「每步更快」不成立（5 层 drafter + 248320 logits_gemm vs MTP 的 1 层）
+             两者相抵 = 净 −4.4%
+
+**DFlash2 适配完整、可复现、性能与 MTP 基本等效。生产仍用 MTP（434.2 vs 415.3）。**
