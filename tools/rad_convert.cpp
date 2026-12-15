@@ -735,7 +735,14 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
-        if (same_file(in)) {
+        /* --in-place appends past the container's end and writes the header last
+         * (begin_append), so it never truncates what it reads. That makes the container itself a
+         * legal input: the one case where a converter has no separate checkpoint to open is
+         * adding a drafter (--draft-model) to a container converted earlier -- the target's
+         * geometry lives in that container's header, and every trunk weight comes from --reuse
+         * unchanged. Refusing it would leave no way to merge a drafter without the original
+         * checkpoint on disk. */
+        if (same_file(in) && !in_place) {
             std::fprintf(stderr, "rad-convert: -o resolves to the input file '%s'; refusing to "
                                  "truncate it in place\n", in.c_str());
             return 2;
@@ -790,7 +797,19 @@ int main(int argc, char** argv) {
                           file_exists(in + "/rl_agent_config.json") &&
                           file_exists(in + "/encoder/config.json");
     if (laya_dir) ck.set_meta_dir(in + "/encoder");
-    if (ck.open(in) < 0) return 1;
+    /* --in-place extending a container with nothing but a drafter: the input is the container
+     * itself, which Checkpoint::open cannot read (it takes .gguf, torch saves and safetensors).
+     * Every trunk weight comes from --reuse unchanged and the target's geometry is in that
+     * container's header, so the only thing a source would contribute is `draft.*` -- which
+     * --draft-model merges. Opening it would also be the one read that aliases the file this run
+     * appends to. */
+    const bool in_is_reuse_container = in_place && !reuse_path.empty() && in == reuse_path;
+    if (!in_is_reuse_container) {
+        if (ck.open(in) < 0) return 1;
+    } else {
+        RAD_INFO("input    %s is the container being extended; its header supplies the geometry",
+                 in.c_str());
+    }
     if (laya_dir) ck.meta().arch = "laya";
     for (const std::string& f : add_files) {
         if (ck.add_file(f) < 0) return 1;
@@ -884,10 +903,21 @@ int main(int argc, char** argv) {
      * were made under), except `radiance.encoder`, which this run derives. */
     int inherited = 0;
     if (in_place) {
+        /* With no source checkpoint opened, the container's whole header is the model: its
+         * architecture id, geometry and quantisation descriptor. Only the drafter's own keys
+         * (draft.*) come from --draft-model, and they are already in `meta`, so `meta.has`
+         * leaves them alone. */
+        const bool inherit_all = ck.kind_is_none();
+        /* The architecture id is the container's, not a key: --reuse compares it below. */
+        if (inherit_all && meta.arch.empty()) {
+            meta.arch = reuse.str(reuse.header().arch_id);
+            RAD_INFO("--in-place: arch '%s' from %s", meta.arch.c_str(), reuse_path.c_str());
+        }
         for (int64_t i = 0; i < reuse.meta_count(); ++i) {
             const RadFileKV& kv = reuse.meta_at(i);
             const std::string k = reuse.str(kv.key);
-            if (!k.starts_with("radiance.") || k == "radiance.encoder" || meta.has(k)) continue;
+            if (k == "radiance.encoder" || meta.has(k)) continue;
+            if (!inherit_all && !k.starts_with("radiance.")) continue;
             std::string v;
             if (kv.type == RAD_P_STR)       v = reuse.str(kv.v.s);
             else if (kv.type == RAD_P_INT)  v = fmt("%lld", (long long)kv.v.i);
@@ -895,6 +925,50 @@ int main(int argc, char** argv) {
             meta.kv(k, v);
             ++inherited;
         }
+    }
+    /* A container records its geometry as the resolved fields (`n_layers`, `n_embd`, ...), while
+     * fill_meta reads a config's spellings (`num_hidden_layers`, `hidden_size`, ...). With no
+     * source checkpoint there is no config to read, so the fields come back from the container's
+     * own keys -- read after the loop above has published them. */
+    if (in_place && ck.kind_is_none()) {
+        /* Read the container's keys directly: `meta`'s own store only publishes on finish(), so a
+         * geti here would see nothing of what the loop above just wrote. */
+        auto from_container = [&](const char* key) -> long long {
+            for (int64_t i = 0; i < reuse.meta_count(); ++i) {
+                const RadFileKV& kv = reuse.meta_at(i);
+                if (std::strcmp(reuse.str(kv.key), key)) continue;
+                return kv.type == RAD_P_INT ? (long long)kv.v.i : LLONG_MIN;
+            }
+            return LLONG_MIN;
+        };
+        auto seti = [&](const char* key, int64_t* dst) {
+            const long long v = from_container(key);
+            if (v != LLONG_MIN && *dst == 0) *dst = v;
+        };
+        seti("n_layers", &meta.m.n_layers);
+        seti("n_embd", &meta.m.n_embd);
+        seti("n_head", &meta.m.n_head);
+        seti("n_head_kv", &meta.m.n_head_kv);
+        seti("head_dim", &meta.m.head_dim);
+        seti("n_ff", &meta.m.n_ff);
+        seti("n_vocab", &meta.m.n_vocab);
+        /* The two float fields the container also records as resolved values. */
+        auto from_container_f = [&](const char* key) -> double {
+            for (int64_t i = 0; i < reuse.meta_count(); ++i) {
+                const RadFileKV& kv = reuse.meta_at(i);
+                if (std::strcmp(reuse.str(kv.key), key)) continue;
+                return kv.type == RAD_P_INT ? (double)kv.v.i : kv.v.f;
+            }
+            return 0.0;
+        };
+        if (meta.m.rms_eps == 0.0)     meta.m.rms_eps = from_container_f("rms_eps");
+        if (meta.m.rope_theta == 0.0)  meta.m.rope_theta = from_container_f("rope_theta");
+        RAD_INFO("--in-place: geometry from the container: %lld layers, embd %lld, %lld heads "
+                 "(%lld kv), head_dim %lld, ff %lld, vocab %lld",
+                 (long long)meta.m.n_layers, (long long)meta.m.n_embd,
+                 (long long)meta.m.n_head, (long long)meta.m.n_head_kv,
+                 (long long)meta.m.head_dim, (long long)meta.m.n_ff,
+                 (long long)meta.m.n_vocab);
     }
     /* Always re-publish: the merges above may have moved the strings finish() pointed at. */
     meta.finish();
