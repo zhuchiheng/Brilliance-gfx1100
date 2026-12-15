@@ -13312,3 +13312,70 @@ DFlash2 的价值在「基线弱 + 新内容」的场景，不在「基线已优
              两者相抵 = 净 −4.4%
 
 **DFlash2 适配完整、可复现、性能与 MTP 基本等效。生产仍用 MTP（434.2 vs 415.3）。**
+## 二百三十九、DFlash2 真实测试完成：−40.5% 是真的，且已定位到 5 层 drafter（2026-12-16 07:33）
+
+**这是第一次在「真实 DFlash2 容器 + 真实 GPU 后端 + 严格同配置」下测出的数字。**
+第 238 节那次 415.3 是 MTP-with-spec-7（容器里 dflash.* 为 0），不是 DFlash2。
+
+### 一、严格 A/B（同一份 yaml，只改 model 路径与 num-speculative-tokens）
+
+    配置                     tps      每步        accept
+    A) MTP spec=2          435.7    17.53 ms    0.9776
+    B) DFlash2 spec=7      259.1    29.64 ms    0.9602
+    差距                   −40.5%   +12.11 ms   −1.7pt
+
+容器确认为真 DFlash2：`rad-info` 报 77 条 `dflash.*`，`blk.40.*` 为 0，
+引擎自报 `speculation: 'dflash2' proposes 7 token(s) in ONE block pass over 8 row(s)`
+与 `block drafter 'dflash2' coupled LIVE: 7 position(s)`。
+哈希 `E7E46DAD1DEA982B` ×3 逐字节无损。
+
+### 二、12.11 ms 的账目
+
+    项                                    成本/步
+    DFlash2 5 层 dflash.blk（80 个 op）    5.19 ms
+    dflash.fc / conv / norm                0.33 ms
+    row_topk（全词表 top-32）              0.41 ms
+    logits_gemm（draft_head 读 output.weight）1.05 ms
+    ─────────────────────────────────────────────
+    可归因小计                              6.98 ms
+    未归因                                  5.13 ms
+
+**未归因的 5 ms 最可能来自验证窗口从 3 行（MTP spec=2）变成 8 行（DFlash2 spec=7）：
+target 的 attention / moe 在 M=8 时更贵，而两个 profile 的调用次数不同（29 vs 30/31），
+逐 op 对比不可靠。**
+
+### 三、与理论预期的最终对照
+
+**理论预期**：DFlash2 一个 block pass 应替代 MTP 的多次串行 pass，每步应更快且 token/步不降。
+
+    预期项             实测                      结论
+    token/步不降       accept 0.9602 vs 0.9776    近似成立（−1.7pt）
+    每步更快           29.64 vs 17.53 ms          不成立（+69%）
+
+**「每步更快」不成立的原因**：DFlash2 的 block pass 省掉的是**串行依赖**
+（MTP 要跑 N 次头），但我们的 MTP spec=2 本来只跑 1 次头、验 3 行；
+DFlash2 用 5 层 drafter 换 7 个草稿，**每步多付 5 层前向 + 更宽的验证窗口**，
+而收益（多 0.5 个 token/步）远小于成本。
+
+**DFlash2 的架构优势在「MTP 深度大」时才显现**：若 MTP 用 spec=7（7 次串行头），
+DFlash2 的 1 次 block pass 才会赢。而我们的生产用 spec=2 + suffix，MTP 已经足够便宜。
+
+### 四、最终处置
+
+    DFlash2 适配          ✅ 完整（容器 + kernel row + arch 修复，全部可复现）
+    DFlash2 性能          −40.5%（8K），慢于 MTP spec=2
+    上生产                ❌ 不采纳
+    保留                  exp/dflash2-20261215 + E:\df2-test\ 的完整测试环境
+    生产                  保持 MTP spec=2（435.7 tps）
+
+### 五、这轮恢复/修复的完整清单
+
+    libr3d/r3d_rows.cpp       加 gemm_nt_q_i8_bf16scale row（i8 权重 + bf16 scale）
+                              恢复第 226 节的 attn_decode_h128_gqa8w 两个 row
+    libr3d/r3d_attn_decode_h256.hip  恢复 gqa8 的 4 个 kernel 入口（33 行）
+    libr3d/r3d_plugin.h       恢复 5 行声明
+    arch/common/rad_draft_head.h     恢复 BF16 scale 放宽；加 i8_scheme 成员
+                              （w8a8 要 F16 scale，i8a8 要 BF16，按实际选）
+    arch/common/rad_block_dflash2.h  恢复 w_thead 接线（DFlash2 复用主模型 lm_head）
+                              dlog 在 w_thead 时用 RAD_F32
+    D 盘生产容器              未受影响，sha256 4FD31BC8ACC51BAE... 不变
