@@ -12517,3 +12517,26 @@ kernel 与几何完全复用 `read_patterns.hip`（96 块 × 256 = 768 wave，24
     8K decode      436 (±6)
     400K decode    275-279 中位带；尾部慢样本提示持续负载下的热/swap 敏感，跨小时对照仍需成对
     哈希           E7E46DAD1DEA982B（投机深度 7→2 无损，已由 221 节证明）
+## 二百二十四、引擎静默消失的真凶：harness 的 Job 进程树连坐（第 2 次失踪案并案）（2026-12-15）
+
+13:03:41 服务消失。取证：
+
+    ✗ 无 Application 错误事件、无 WER、无 TDR/驱动重置、日志无 E 行、无退出日志行
+    ✗ radiance.pid 还在、电源下限仍是 100% => stop bat 没跑、正常退出路径没走
+    ✓ VRAM 上下文彻底消失 => TerminateProcess 级别
+    ✓ DeepSeek Harness 主进程启动时间 13:12:55（GUI URL 从 59099 换成 62856）
+
+**结论：引擎是被 Windows Job 连坐杀掉的。** 它由我 harness 会话里的 `Start-Process` 拉起，
+与 harness 同属一个 Job object；DSH 应用重启关闭该 Job 时整棵树无通知、无日志地消失。
+**24 节末的「PID 11152 深夜失踪，原因未查（不是我做的）」与此同因，并案。**
+
+**规避（已实施）**：经计划任务起服——Task Scheduler 拉起的树与 agent 会话 Job 无关：
+
+    schtasks /create /tn radiance-qwen4 /tr "cmd.exe /c \"D:\software\radiance-qwen4\start-radiance-qwen4.bat\" 8099 low detach" /sc once /st HH:mm /f
+    schtasks /run /tn radiance-qwen4
+    schtasks /delete /tn radiance-qwen4 /f
+
+验证：起服后 PID 59356 的父进程（任务临时 cmd）已退出，引擎被 session 收养——**harness 重启不再连坐**。
+
+**给 AGENTS.md 补一条纪律：给这台机器起长驻服务必须走计划任务脱离，或由用户在自己的终端起；
+agent 直接 Start-Process 的进程活不过 harness 重启。**

@@ -7,6 +7,16 @@ Radiance 2.8.0（Brilliance gfx1100 fork）+ Qwen4-35B-A3B，单卡 RX 7900 XTX 
 **400K 上下文下 chat decode 超过 200 tps，不设上限。**
 这张卡、这套硬件不能有任何浪费。
 
+## 铁律负一：起长驻服务必须脱离 harness 进程树（2026-12-15 两次实证）
+
+**agent 会话里 `Start-Process` 拉起的进程与 DSH 同属一个 Windows Job——harness 一重启整棵树静默死亡**
+（无事件、无 WER、无退出日志；13:03 案与前一晚 PID 11152 失踪同因，见 `docs-probe-results.md` 224 节）。
+
+起 8099 服务只有两条安全路径：
+1. **计划任务**：`schtasks /create /tn radiance-qwen4 /tr "cmd.exe /c \"D:\software\radiance-qwen4\start-radiance-qwen4.bat\" 8099 low detach" /sc once /st <HH:mm> /f && schtasks /run /tn radiance-qwen4 && schtasks /delete /tn radiance-qwen4 /f`
+2. 用户在自己的终端里跑 start bat。
+
+**用完服务别让 agent 起——除非走路径 1。**
 ## 铁律零：先查电源计划（2.47 倍）
 
 **这是第一个要检查的东西，比任何 kernel 优化都重要。**
