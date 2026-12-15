@@ -12787,3 +12787,65 @@ halo 版要重排成 frag 布局，tiled 版要原样。而 builder 的规则是
 `W ... blk.40.* / mtp.* rule matches no weight` —— DFlash2 替换 MTP 头后这些权重
 不再被声明，而 `--in-place` 的簿记假设「容器里每个权重本次要么写要么保留」，
 `blk.40` 消失可能让某个索引越界。这需要读 begin_append 的簿记逻辑确认。
+## 二百三十、垃圾数据与崩溃，两问都查清了（2026-12-15）
+
+用户要求查两件事：垃圾数据从哪来、为什么崩。都有确定答案。
+
+### 一、垃圾数据（647 MB × N）：设计上承认的行为，触发条件是「进程没机会跑 abort()」
+
+`core/format/radfile.cpp:35-62` 的注释把这件事写得比我能猜的清楚：
+
+    RadWriter::abort() undoes an in-place append by restoring the old header and cutting the file
+    back to its old length. Linux cuts a file under a live mapping; Windows refuses to
+    (ERROR_USER_MAPPED_FILE) ... What happens instead:
+      - abort() restores the header and tries the cut. Refused for a mapping, it records the cut
+        and leaves the file as the old container with an unreachable tail.
+      - Every RadFile::close() tries the recorded cuts once its view is gone.
+      - A process that ends before its views close leaves the tail behind; the container is still
+        valid, and a later append starts past it.
+
+**所以链条是**：`begin_append` 以 `st_size`（当前文件长度）为 `append_base_`（radfile.cpp:1065-1067）
+→ 写入新权重 → 失败/崩溃 → 若走到 `abort()`，header 复原 + 切尾（切不动就 `defer_cut` 记录）
+→ **fail-fast（0xC0000409）跳过 abort()，尾巴留下且无人记录** → 下次 append 从更长的末尾开始
+→ 垃圾永久化，每次失败 +647 MB。
+
+**这解释了实测**：三次失败后容器 39.8 → 40.43 → 44.09 GiB（每次 +647 MB）。
+**清理**：`SetLength` 对「曾被 mmap 过的文件」报 ERROR_USER_MAPPED_FILE，
+但停掉持有者后**可以截断**（`SetLength(42733756416)` 成功，sha256 回到 4FD31BC8...）。
+第一次清不掉是因为当时引擎还在跑；`Copy-Item` 可行而 `SetLength` 不可行正是这个区别。
+
+### 二、崩溃：合成 CkptWeight 的 `pieces` 为空，`run_job` 的 kept-as-is 分支解引用它
+
+打点定位（`--plan-only` exit=0，写路径才崩）：
+
+    TRACE: before vocab_serialize    ← 过了
+    TRACE: before seal               ← 过了（in-place 时 seal 本就不执行）
+    TRACE: jobs=77 reused_inplace=42020282874 n_inplace=21608   ← 打到这里后崩
+    （21608 + 77 = 21685 = plan 总数，账对得上）
+
+崩溃在 77 个 job 的写入循环里。`run_job`（tools/rad_convert.cpp:1974）的第一条分支是
+`if (!L.rule)`「kept as the checkpoint holds it」，它读 `L.src.pieces`（L1976）。
+**而我在 `plan_weight` 里合成的 `CkptWeight` 只填了 name/rank/shape/enc，`pieces` 是空的**
+（容器 entry 没有源张量可指）。空 vector 上取 `src[0]` → fail-fast。
+
+**修了一半**：加 `Logical::from_container` / `container_entry`，让权重从容器里那条 entry
+（`dflash.draft_head.weight` ← `output.weight`）取。**崩溃消失，变成一条正确的语义错误**：
+
+    E --in-place: 'dflash.draft_head.weight' is in <container> as i8*bf16[1x128] by
+      'rtn clamp=sym,codes=i8,group=128,rule=search,scale=bf16',
+      and this run would write it as u2*f16[1x128]-u8[1x128] by
+      'rtn codes=u2,group=128,rule=search,scale=f16,zero=u8'.
+      Name it with --replace to write it again past the end, or convert to a new file.
+
+**这是正确的检查**：容器的 `output.weight` 是 i8，DFlash2 要 u2，同名两编码，in-place 必须拒。
+但 `--replace dflash.draft_head.*` 会把它重新推回 jobs → 又撞空 `pieces` → 又崩。
+
+### 三、真正的缺口，一句话
+
+**合成的 CkptWeight 需要一个能读字节的「伪源张量」，而容器 entry 只给了形状与编码。**
+要让它可量化（i8 → u2 必须真的重算），得让 `run_job` 能从 reuse 容器的 plane 读原始行
+（`j.rf->read_at` 那条路径已经有，`j.re` 非空时走的就是它，见 L1950-1968）。
+
+**所以最后一步是**：对 `from_container` 的权重，若 `held_same` 为假（需要重编码），
+不要把它当「新权重」进 jobs 的 kept-as-is 分支，而是走 `j.re` 那条「从 reuse 容器读 plane」
+的路径——它本来就在那里，只是 `held_same` 为假时 `re` 被置空了（L1714 `re = same ? re : nullptr`）。

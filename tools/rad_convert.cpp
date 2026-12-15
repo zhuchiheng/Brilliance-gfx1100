@@ -233,6 +233,13 @@ struct Logical {
     bool    declared = false;
     int32_t layer = -1, expert = -1, slot = 0;
     std::string first_decl;
+    /* Its bytes are the --reuse container's own (a --in-place run with no source checkpoint
+     * named it): there are no source tensors to read, so the weight is carried across as it is
+     * rather than written from a checkpoint. */
+    bool    from_container = false;
+    /* The container entry those bytes live in, when it is not under this weight's own name
+     * (`dflash.draft_head.weight` is the target's `output.weight`). */
+    std::string container_entry;
     /* the report */
     double  err = -1, err_imp = -1;
 };
@@ -1117,6 +1124,8 @@ bool     max_tok_given = false;
         if (it != logical.end()) { *out = &it->second; return it->second.status; }
         CkptWeight cw;
         std::string why;
+        bool from_container = false;
+        std::string container_entry;
         int rc = ckpt_resolve(ck, prog, name, optional, &cw, &why);
         /* --in-place with no source checkpoint: the container being extended holds this weight,
          * and its entry already states everything a source would contribute here -- the logical
@@ -1160,11 +1169,15 @@ bool     max_tok_given = false;
                 cw.trivial = true;      /* it is stored as-is; the recipe does not re-express it */
                 rc = RAD_OK;
                 why.clear();
+                from_container = true;
+                container_entry = reuse.str(e->name);
             }
         }
         if (rc == RAD_E_NOTFOUND) return rc;
         Logical L;
         L.src = std::move(cw);
+        L.from_container = from_container;
+        L.container_entry = container_entry;
         const RecipeRule* r = rc < 0 ? nullptr : recipe.match(name);
         if (rc < 0) {
             L.status = rc;
@@ -1666,7 +1679,11 @@ bool     max_tok_given = false;
         /* --- Reused: the same encoding, quantiser, options and shape in the --reuse container give
          * the same planes, assuming the same checkpoint (the operator's responsibility; neither
          * container records e.g. a Hessian's contents). */
-        const RadFileEntry* re = reuse.is_open() ? reuse.find(ww.name) : nullptr;
+        /* A weight whose bytes came from the container under another name (a drafter's head is
+         * the target's output.weight) is carried across from that entry. */
+        const std::string entry_name = L.from_container && !L.container_entry.empty()
+                                           ? L.container_entry : ww.name;
+        const RadFileEntry* re = reuse.is_open() ? reuse.find(entry_name.c_str()) : nullptr;
         const bool reads_changed =
             !changed.empty() && ckpt_reads_any(L.src, changed, &changed_read);
         if (re && reads_changed) {
@@ -1830,6 +1847,7 @@ bool     max_tok_given = false;
         w.abort();
         return 1;
     }
+    RAD_INFO("TRACE: before vocab_serialize"); std::fflush(stderr);
     /* Serialised at section offset 0; finish() rebases once the string blob is sized. */
     std::vector<uint8_t> vocab_blob;
     if (vocab_serialize(vb, sink, 0, vocab_blob) < 0) { w.abort(); return 1; }
@@ -1886,6 +1904,7 @@ bool     max_tok_given = false;
      * a key added after seal() changes the layout and finish() discards the container. Reserve
      * it here and set its value below. */
     if (!in_place) w.meta_i("radiance.rtn-without-calib", 0);
+    RAD_INFO("TRACE: before seal"); std::fflush(stderr);
     if (!in_place && w.seal() < 0) { w.abort(); return 1; }
     auto abort_write = [&] {
         w.abort();
@@ -1926,6 +1945,7 @@ bool     max_tok_given = false;
         }
     }
 
+    RAD_INFO("TRACE: jobs=%zu reused_inplace=%lld n_inplace=%lld", jobs.size(), (long long)reused_inplace, (long long)n_inplace); std::fflush(stderr);
     std::atomic<int64_t> written{0}, reused{reused_inplace}, n_reused{n_inplace};
 
     /* Read `n` rows from `r0` of a checkpoint weight as f32, the rows split across threads. */
