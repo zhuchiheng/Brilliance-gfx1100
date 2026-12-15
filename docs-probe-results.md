@@ -12540,3 +12540,58 @@ kernel 与几何完全复用 `read_patterns.hip`（96 块 × 256 = 768 wave，24
 
 **给 AGENTS.md 补一条纪律：给这台机器起长驻服务必须走计划任务脱离，或由用户在自己的终端起；
 agent 直接 Start-Process 的进程活不过 harness 重启。**
+## 二百二十五、SOTA 交接评审：MTP 头**证实过期**（base 12-04 < 官方 MTP 更新 12-06），DFlash2 的两处口径修正，KV 档位三档从未 A/B 过（2026-12-15）
+
+`HANDOVER-sota-7900xtx.md` 的评审。它的横向表把本机放对了位置（400K 单卡公开记录第一梯队），
+但引用了我们档案的**过期数字**，也漏了两个 HF 卡面上的关键事实。逐条核完如下。
+
+### 〇、先修它的分母（写作时点早于今天的落地）
+
+    它写: accept 1.81/步        实际: 400K 4.88 / 8K 7.64（1.81 是 §120 旧数，§191 已推翻）
+    它写: 400K 246-253          实际（今天落地后）: 275-283 带
+    它写: DFlash2 taps [20,24,28,32,36]   HF 卡原文: [19,23,27,31,35]
+    它漏: draft KV 是 **2048-token 滑动窗**（5120 B/token → 每序列 ~10 MiB）
+          => 「400K 时草稿 KV 会打爆 USB4」的担心不存在，这是 DFlash2 在我们机器上成立的前提
+
+### 一、§3.2 MTP 头版本 —— **证实**（交接标注的 30 分钟核查，已完成）
+
+    OpenUncensored/Qwen4-35B-A3B-Uncensored: createdAt = lastModified = 2026-12-04
+    官方 MTP 权重更新: 2026-12-06 (commit e45bb952, Unsloth discussion #66)
+    davetha 卡: "vision tower and MTP head kept"（照抄基底）
+
+**⇒ 我们容器的 MTP 头确定早于 12-06 更新。** 官方口径的收益是接受长度 2.51→3.07（+22%，
+llama.cpp/硬件未注明）。我们的相对收益未知，但方向是白捡。
+
+**另发现一个交接没碰的点**：recipe 里 `mtp.draft_head.weight = u2`（2-bit trellis）。
+就算换了新版头，u2 配额也可能吃掉一部分收益——**头版本与头精度是两个独立变量**，
+验证顺序应该先换版本（改动最小），实测后再考虑 u2→E4M3（+~100 MiB）。
+
+### 二、§3.1 DFlash2 —— 通路全实，但对照基线被它的旧数字抬高了
+
+引擎侧全部核实：
+    qwen4exp_fp8.cpp:341-358   Dflash2 结构 + tap 层 + 「It then replaces the MTP head」(L342)
+    :438-453                   declare_dflash2_from_meta（从容器 meta 读几何，gemma3/gemma4 已用）
+    tools/rad_convert.cpp:312  --draft-model DIR  「a drafter that ships as its own repository
+                               (DFlash2)… under `draft.`」+ L800 转换前合并
+    tools/ 里已有 rad_add_vision.cpp（给已有容器加子系统）与 rad_drafter.cpp —— 容器手术有先例
+
+**价值重估**：我们的现状是 MTP+suffix 在重复友好文本上 7.64 t/步（8K）；DFlash2 卡上的 AL
+是 GSM8K 5.8 / MT-Bench 3.0 / SPEED-Bench 3.91——**它的战场是「新内容」，suffix 在
+agent 流量（子代理真实题）上没这么多历史可复读**。+22% 那类数字要在我们自己的口径上重测才算数。
+成本：BF16 790 MB（Q4_K 240 / Q2 157 MB 可选）进卡，替换掉 blk.40-mtp（回收一部分），
+窗口 KV 每序列 10 MiB。
+
+### 三、§3.3 KV 档位 —— 交接提了一个我们**从未做过**的实验
+
+三档（i8 / i6r / i4r）× {400K decode, 400K prefill, 256K prefill} 的成对 A/B **从没跑过**。
+当初选 i4r 是为了 pin 预算（6.88 GiB 里 i8 镜像 2.9 GiB 起），速度维度是推定不是实测。
+PR #9463 的「fp16 比 int8 快」是 Strata 流式阈值效应的伪影，但**「压 KV 压到多狠是最优」**
+这个问题我们确实没回答过——i8@400K 装得进 pin，值得一测（i4r 的 u4 解码 fold 也真花指令）。
+
+### 四、修订后的优先级（按信息量÷成本）
+
+    P0-1  MTP 头换版验证       下载新 MTP 分片(~4-8GB) → 按 recipe 重量 3 张量 → 容器手术 → A/B
+                              接受长度 4.88→? ；预期 +5~15%，全部工具现成        【动手前先建分支】
+    P0-2  KV 三档成对扫        纯配置，两小时内，回答一个从未答过的问题
+    P1    DFlash2 容器实验     --draft-model 通路 + Q2_KX(157MB) 版进 .rad，A/B 同尺
+    （P2  #3.4 预算族           kv-resident 已做过，#9170 式的大落差在 Radiance 的自动分配下不存在）
