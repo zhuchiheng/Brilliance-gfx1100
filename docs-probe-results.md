@@ -13513,3 +13513,61 @@ DFlash2 的 1 次 block pass 才会赢。而我们的生产用 spec=2 + suffix�
 第 ② 项是我们这台机器的特定损失（USB4 带宽 + KV streaming 架构）。
 在 davetha 的 R9700（PCIe 4.0 x16，64 GB/s）上，第 ② 项会小得多，
 这可能是他 +29% 而我们 −40% 的另一个原因。**
+## 二百四十二、外部引擎调研 + 真相改判：DFlash2 固有成本只有 −5%，−40% 全在「流式环保持不住」上（2026-12-16 09:05）
+
+### 一、别人的 DFlash2 怎么跑（外部调研）
+
+**① davetha 参考 yaml（HF 仓库自带，一手资料）**：R9700 32GB、200K 上下文、i8 KV、
+`max-num-seqs: 4`、`draft-window: adaptive` —— **完全没有 kv-resident：KV 全驻留，根本不流式**。
+他的 +29% 是在「无流式」环境下测的。
+
+**② SGLang/Modal/Z-Lab 官方博客（DFlash 原生引擎）**：核心是「并行起草 + KV 注入」——
+target 的 hidden states 经 KV projection「立即物化」进 draft 的 KV，配合 radix cache 共享；
+Spec V2 的主旨是消除 host-device 同步点（overlap scheduler），仅此一项 +33%。
+他们的对比基线是 MTP 7 步串行（原生 MTP），DFlash block-16 全场景胜过。
+
+**③ llama.cpp（PR #22105 / #24904）**：v1 的 DFlash 有**滑窗注意力 bug，长上下文接受率受损**，
+v2 重写后才修好——提醒我们 Radiance 的 kv_draft window(5层,258块,4128tok) 值得单独审视。
+llama.cpp 的 DFlash 草稿也不做 KV 流式（GPU 上全驻留 + CPU offload 整层）。
+
+**共同点：没有任何一个引擎在「块验证 8 行 + KV 环流式」的组合上踩过我们的坑——因为它们都不流式。**
+
+### 二、本机同条件对照（这才是决定性的）
+
+    配置                          tps      每步
+    H) DF2 200K 无流式          437.9    17.56 ms
+    I) MTP spec=2 200K 无流式   461.1    16.60 ms      → 纯架构差 = −5.0%
+    C) MTP spec=7 400K 流式     425.2    17.95 ms
+    J/K) DF2 400K/200K 流式     260-261  29.4-29.6 ms  → 流式下多付 11.7 ms
+
+**与理论预期的对照改判**：「block pass 使每步更快/不降」在**无流式**时成立（−5%，且
+MTP spec=7 与 DF2 每步只差 0.4ms）；−40% 是「DFlash2 × KV 流式」的交互病理。
+
+### 三、病理精确刻画（全部排除法实测）
+
+**kv_resolve（libgeneric 的 gen_kv_resolve.hip，libr3d 无此 row）在 DF2 下每次 launch 慢 12 倍：**
+
+    情形                      每次 launch     稳态 misses
+    MTP spec=7 流式           0.16 ms        ~44 / 请求（环稳）
+    DFlash2 流式              1.85 ms        ~11700 / 请求 ≈ **1152 / resolve**
+
+**1152 ≈ union 1529 的全部** —— **DFlash2 的环保持不住任何东西：每次 resolve 几乎全 miss。**
+
+已排除的嫌疑（每项单独实测，tps 与 miss 全部不变）：
+    BRILLIANCE_KVPIPE 开/关、BRILLIANCE_KVDEPTH 4/1、都关
+    draft-suffix 开/关、draft-coupling+depth 组合、prefix-cache 开/关
+    环大小 24576→49152（miss/resolve 纹丝不动 1152，profile 口径单次反而涨）
+    池大小 400K vs 200K（260.6 vs 261.4，无关）
+    冷启动（6 次连续请求全 261.x，稳态成本）
+
+**MTP spec=7 同样验 8 行、同一个 kernel、同一张环——不发病。所以触发点不在行数，
+在 DFlash2 步骤里对 kvstream 状态的某种破坏（下一步查 checkpoint/回退/coupled-walk
+对 ring map 与 epoch 的影响）。**
+
+### 四、两条出路
+
+    A) 立即能用：DF2 只在无流式形态跑（≤200K 上下文，437.9 tps，哈希无损）
+       —— davetha 的原型正是这个形态。代价：牺牲 400K。
+    B) 真修复：找到 DF2 步骤中毁掉环保持性的那一步（重点怀疑：32 个 checkpoint slot
+       的快照/恢复是否连带恢复了 kvstream ctl/epoch/ring map——若回退一次环状态一次，
+       resolve 永远全 miss）。修好后 400K 下 DF2 应回到 ~430+。
