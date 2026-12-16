@@ -81,8 +81,11 @@ TEST(a_plan_under_the_limit_passes_and_says_what_it_leaves) {
     CHECK(v.limited);
     CHECK(!v.refuse);
     CHECK(has(v.message, "leaving 114.00 GiB"));
-    /* A commit figure that could not be read counts as none, not as a negative. */
-    CHECK(!rad::job_limit_verdict(j, -1, 100 * kGiB, 100 * kGiB).refuse);
+    const auto unreadable = rad::job_limit_verdict(j, -1, 100 * kGiB, 100 * kGiB);
+    CHECK(unreadable.refuse);
+    CHECK(has(unreadable.message, "private commit reading is unavailable"));
+    CHECK(has(unreadable.message, "job-object"));
+    CHECK(!rad::job_limit_verdict({}, -1, 100 * kGiB, 100 * kGiB).refuse);
     CHECK(rad::job_limit_verdict(j, -1, 150 * kGiB, 51 * kGiB).refuse);
 }
 

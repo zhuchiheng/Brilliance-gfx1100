@@ -322,7 +322,8 @@ std::vector<GpuHolders> gpu_vram_holders(const std::vector<std::string>& bdfs) {
         const auto it = by.find(luids[i]);
         if (it == by.end()) continue;
         for (const auto& [pid, b] : it->second) {
-            if (pid == self || b <= 0) continue;
+            if (pid == self) { if (b > 0) out[i].self_bytes += b; continue; }
+            if (b <= 0) continue;
             const auto n = names.find(pid);
             out[i].procs.push_back(GpuProcVram{ pid, n == names.end() ? std::string() : n->second, b });
         }

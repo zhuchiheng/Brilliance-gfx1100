@@ -17,6 +17,14 @@
     share\radiance\   the plugin home radiance finds beside its bin\ (kernels, architectures,
                       quantizers, vectors), and recipes\, the conversion recipes rad-convert and
                       rad-export use (bin\rad-export.cmd runs rad-export with the machine's Python)
+    share\radiance-looper\  the Radiance Looper's plugin home (architectures\qwen4exp_fp8.dll with the
+                      looper compiled in, kernels\loopk.dll); serve.ps1 puts it ahead of share\radiance
+                      for a profile that sets looper options (docs\LOOP.md)
+    share\radiance-ernie55\  ERNIE-5.5's kernel library from RadianceErnie55 (kernels\libr4d_ernie55.dll,
+                      plugin\ernie55); serve.ps1 puts it ahead of share\radiance for a profile whose
+                      kernels: list names libr4d_ernie55, so no other model loads it
+    share\radiance-qwen4\  RadianceQwen4's kernel library (kernels\libr4d_qwen4.dll, plugin\qwen4); serve.ps1
+                      puts it ahead of share\radiance for a profile whose kernels: list names libr4d_qwen4
     share\doc\radiance\  LICENSE, NOTICE and the third-party licenses NOTICE names
     profiles\         the qualified YAML profiles (win\profiles)
     libexec\brilliance\  hfget.ps1, the Hugging Face fetcher a repo-id --model runs,
@@ -37,6 +45,8 @@
     docs\SERVICE.md        running radiance as a Windows service (win\SERVICE.md; serve.ps1 -Install)
     docs\SUPPORT.md        models and card counts, upstream features on Windows, known issues, and what
                       changes from Brilliance 0.2.2 (win\SUPPORT.md)
+    docs\LOOP.md, docs\HC-CASCADE.md  the Radiance Looper: the looped Flash-Next adapter and
+                      HC-Cascade on Qwen4-35B-A3B (docs\ at the repository root)
     docs\TERMS-OF-USE.md   the terms-of-use template the server shows at /terms, for operators to adopt
                       (win\TERMS-OF-USE.md); the models' full licence texts it points to, which the
                       server shows at /terms/licenses, are in share\doc\radiance\model-licenses\
@@ -48,6 +58,14 @@
   the Linux-only fetcher (libexec\radiance\hfget.sh), and debug symbols. libexec\brilliance\hfget.ps1
   stays: radiance --model <owner/repo> fetches with it. rad-convert.exe ships; on Windows it uses no
   GPU. rad-export ships with its .cmd and the recipes.
+
+  ONE PACKAGE FOR BOTH CHIPS (0.4.5 on): the tree must be built for gfx1201 (Radeon AI PRO R9700,
+  RX 9070 series) and gfx1200 (RX 9060 series, a preview), the toolchain's default (win\setup.ps1).
+  Every GPU module then holds a code object for each, and the engine loads the card's own
+  (core/device/aql_code.cpp). MANIFEST.json lists them (toolchain.gpu_targets). The package carries
+  the RDNA4 consumer-card validation kit (RX 9060 and RX 9070 series): docs\VALIDATE-RDNA4.md,
+  tools\validate-rdna4.ps1, their 0.4.5 names (docs\VALIDATE-GFX1200.md, tools\validate-gfx1200.ps1)
+  and bin\device_test.exe, which the kit runs. A one-chip developer build is refused here.
 
   The build must be current (win\build.ps1 first): this installs it, it does not build it, and a
   tree whose binaries report another commit than the checkout's HEAD is refused. Every DLL
@@ -108,15 +126,34 @@ $version = 'dev'
 $m = Select-String -Path $cache -Pattern '^BRILLIANCE_VERSION:INTERNAL=(.+)$' | Select-Object -First 1
 if ($m) { $version = $m.Matches[0].Groups[1].Value }
 # The upstream pin, as the binaries report it (win/cmake/RadWindows.cmake, BRILLIANCE_UPSTREAM).
-$upstreamPin = 'v2.8.0 ac71a0538be072024d22ee0847165c34c3335b47'
 $m = Select-String -Path $cache -Pattern '^BRILLIANCE_UPSTREAM:INTERNAL=(.+)$' | Select-Object -First 1
-if ($m) { $upstreamPin = $m.Matches[0].Groups[1].Value }
+if (-not $m) { throw "$BuildDir has no BRILLIANCE_UPSTREAM identity; configure the build again" }
+$upstreamPin = $m.Matches[0].Groups[1].Value
 $sha = (& git -C $repo rev-parse HEAD).Trim()
 $short = $sha.Substring(0, 7)
 $dirty = [bool](& git -C $repo status --porcelain --untracked-files=no)
 $hip = [bool](Select-String -Path $cache -Pattern '^RAD_HIP_FOUND:INTERNAL=(1|TRUE|ON)$' -Quiet) -or
        (Test-Path (Join-Path $BuildDir 'radiance_home\kernels\libr4d.dll'))
 $flavor = if ($hip) { 'win64' } else { 'win64-cpu' }
+# THE GPU TARGETS. The package is built for exactly gfx1201 and gfx1200, as the build tree's
+# RAD_GPU_TARGETS and the toolchain's targets (whose device wheels it was built against) both say.
+# A one-chip tree (win\build.ps1 -GpuTargets, or an older one-target toolchain) is refused.
+$PackageTargets = @('gfx1201', 'gfx1200')
+$gpuTargets = @()
+if ($hip) {
+  $m = Select-String -Path $cache -Pattern '^RAD_GPU_TARGETS:[A-Z]+=(.*)$' | Select-Object -First 1
+  $gpuTargets = @($(if ($m) { $m.Matches[0].Groups[1].Value } else { '' }) -split '[;, ]+' | Where-Object { $_ })
+  $tcj = [IO.File]::ReadAllText($toolchain) | ConvertFrom-Json
+  $tcTargets = @($(if ($tcj.PSObject.Properties['gpu_targets'] -and $tcj.gpu_targets) { @($tcj.gpu_targets) } else { "$($tcj.gpu_target)" -split '[;, ]+' }) | Where-Object { $_ })
+  $sameSet = { param($a, $b) (@($a | Sort-Object -Unique) -join ';') -eq (@($b | Sort-Object -Unique) -join ';') }
+  if (-not (& $sameSet $gpuTargets $PackageTargets)) {
+    throw "$BuildDir is built for GPU targets '$($gpuTargets -join ';')'; the package needs exactly $($PackageTargets -join ' and ') (win\setup.ps1 -GpuTarget gfx1201,gfx1200, then win\build.ps1 -Flavor hip without -GpuTargets)"
+  }
+  if (-not (& $sameSet $tcTargets $PackageTargets)) {
+    throw "the toolchain is set up for '$($tcTargets -join ';')' and $BuildDir for '$($gpuTargets -join ';')': run win\setup.ps1 -GpuTarget gfx1201,gfx1200 and rebuild"
+  }
+  $gpuTargets = $PackageTargets
+}
 # THE BINARIES ARE FROM THIS COMMIT. The package is named after HEAD, but this installs what the
 # tree last built; the commit the binaries report (/version, the startup report, a video's tag)
 # is the one win/cmake/brl_identity.cmake wrote at that build. A tree built at another commit, or
@@ -146,6 +183,8 @@ New-Item -ItemType Directory -Force $stage | Out-Null
 Write-Host "== install $BuildDir -> $stage"
 & cmake --install $BuildDir --prefix $stage | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'cmake --install failed' }
+& cmake "-DBRL_BUILD=$BuildDir" "-DBRL_DATA=$stage\share" -P (Join-Path $PSScriptRoot 'cmake\BrilliancePackage.cmake')
+if ($LASTEXITCODE -ne 0) { throw 'installed plugin files differ from expected-package.txt' }
 
 foreach ($p in 'include', 'lib', 'libexec\radiance') {
   $x = Join-Path $stage $p
@@ -258,10 +297,27 @@ Copy-Item (Join-Path $PSScriptRoot 'SUPPORT.md') $docs.FullName
 Copy-Item (Join-Path $PSScriptRoot 'SUPPORT-UPLOADS.md') $docs.FullName
 Copy-Item (Join-Path $PSScriptRoot 'TERMS-OF-USE.md') $docs.FullName
 Copy-Item (Join-Path $PSScriptRoot '..\REFERENCE.md') $docs.FullName
+# The Radiance Looper's guides (share\radiance-looper; docs\LOOP.md, docs\HC-CASCADE.md).
+Copy-Item (Join-Path $PSScriptRoot '..\docs\LOOP.md') $docs.FullName
+Copy-Item (Join-Path $PSScriptRoot '..\docs\HC-CASCADE.md') $docs.FullName
 Copy-Item (Join-Path $PSScriptRoot 'app\README.txt') $stage
+if ($hip) {
+  # The RDNA4 consumer-card validation kit (RX 9060 and RX 9070 series), its 0.4.5 names
+  # (validate-gfx1200.ps1 runs validate-rdna4.ps1; VALIDATE-GFX1200.md points at VALIDATE-RDNA4.md),
+  # and device_test, which the kit runs on the card.
+  Copy-Item (Join-Path $PSScriptRoot 'rdna4\VALIDATE-RDNA4.md') $docs.FullName
+  Copy-Item (Join-Path $PSScriptRoot 'rdna4\VALIDATE-GFX1200.md') $docs.FullName
+  Copy-Item (Join-Path $PSScriptRoot 'rdna4\validate-rdna4.ps1') (Join-Path $stage 'tools')
+  Copy-Item (Join-Path $PSScriptRoot 'rdna4\validate-gfx1200.ps1') (Join-Path $stage 'tools')
+  $deviceTest = Join-Path $BuildDir 'tests\device_test.exe'
+  if (-not (Test-Path -LiteralPath $deviceTest)) { throw "no tests\device_test.exe in $BuildDir -- the package ships it for the RDNA4 validation kit; build it (win\build.ps1 -Flavor hip)" }
+  Copy-Item -LiteralPath $deviceTest $bin
+}
 Copy-Item -Recurse (Join-Path $PSScriptRoot 'model-licenses') (Join-Path $stage 'share\doc\radiance\model-licenses')
 Copy-Item (Join-Path $PSScriptRoot 'tools\reload-server.ps1') (Join-Path $stage 'tools')
 Copy-Item (Join-Path $PSScriptRoot 'serve.ps1') $stage
+Copy-Item (Join-Path $PSScriptRoot 'libexec\activation.ps1') (Join-Path $stage 'libexec\brilliance')
+Copy-Item (Join-Path $PSScriptRoot 'cmake\package.tsv') (Join-Path $stage 'libexec\brilliance')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'app\Brilliance Server.cmd') -Destination $stage
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'dashboard.ps1') -Destination (Join-Path $stage 'tools')
 $dashboardDir = Join-Path $stage 'dashboard'
@@ -281,7 +337,8 @@ foreach ($file in 'dashboard.py', 'catalog.py', 'model_scan.py', 'goose_chat.py'
                   'goose_tools.js', 'goose_tools.css',
                   'goose_recipes.js', 'goose_recipes.css', 'goose_recipe_runs.js', 'goose_recipe_runs.css',
                   'goose_schedules.js', 'goose_schedules.css',
-                  'updates.js', 'benchmarks.js', 'markdown.js') {
+                  'updates.js', 'benchmarks.js', 'markdown.js',
+                  'discover.py', 'discover.js', 'discover.css', 'load_failures.py', 'glossary.js') {
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot "dashboard\$file") -Destination $dashboardDir
 }
 
@@ -365,7 +422,7 @@ $manifest = [ordered]@{
   source_dirty   = $dirty
   upstream       = "radiance $upstreamPin"
   built          = (Get-Date).ToString('s')
-  toolchain      = [ordered]@{ rocm = $tc.rocm_version; gpu_target = $tc.gpu_target; clang = $clangv;
+  toolchain      = [ordered]@{ rocm = $tc.rocm_version; gpu_targets = @($gpuTargets); clang = $clangv;
                                msvc = $tc.msvc_toolset; windows_sdk = $tc.windows_sdk; archives = $tc.archives }
   ffmpeg         = [ordered]@{ archive = $ffFile; sha256 = $ffSha }
   betterbench    = $betterbench

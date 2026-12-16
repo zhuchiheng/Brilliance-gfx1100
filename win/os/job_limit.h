@@ -22,6 +22,7 @@
  * The text and the arithmetic are here, header-only, so a host test reads them without a card
  * (win/tests/job_limit_test.cpp). */
 #pragma once
+#include "host_budget.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -95,8 +96,20 @@ inline JobLimitVerdict job_limit_verdict(const JobMemoryLimit& j, int64_t commit
           "commit as hipMalloc memory, and "
         : std::string("(the cards' pools are HIP virtual memory, which commit does not count) ");
     const int64_t need = now + vram + pins;
-    if (need > lim) {
+    hb::Snapshot machine;
+    machine.shared_budget = machine.ram_avail = machine.commit_avail = hb::Bytes::unbounded();
+    machine.job_object = hb::Bytes::known(lim);
+    machine.process_commit = committed_now;
+    hb::Charges claim;
+    claim.pins_new = pins;
+    claim.vram_commit = vram;
+    const auto verdict = hb::admit(machine, claim);
+    if (!verdict.ok) {
         v.refuse = true;
+        if (committed_now < 0) {
+            v.message = hb::refusal(verdict.why, verdict.text);
+            return v;
+        }
         v.message = "this process runs in a Windows job object whose memory limit (" +
                     job_limit_which(j) + ") is below what this start must commit: " + cards +
                     "the pinned host pools, " + job_limit_gib(pins) + ", beside the " +
@@ -104,6 +117,7 @@ inline JobLimitVerdict job_limit_verdict(const JobMemoryLimit& j, int64_t commit
                     " at least, so a pool would be refused as out of memory with room for it. "
                     "Raise the limit above " + job_limit_gib(need) + " (more for the activation "
                     "arena and staging), or remove it, in whatever started radiance";
+        v.message = hb::refusal(hb::Reason::JobObject, v.message);
         return v;
     }
     v.message = "a Windows job object limits this process's committed memory (" + job_limit_which(j) +

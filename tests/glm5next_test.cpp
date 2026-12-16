@@ -9,7 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
+#include "../core/plugin/plugin_dlopen.h"
 #include <filesystem>
 #include <map>
 #include <random>
@@ -1146,7 +1146,7 @@ bool gemm_fuse_open(const char* lib, GemmFuseKernel* k) {
     const char* home = std::getenv("RADIANCE_HOME");
     if (!home || !*home) return false;
     const std::string path = std::string(home) + "/kernels/" + lib;
-    k->handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    k->handle = rad::plugin_dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!k->handle) {
         std::fprintf(stderr, "    cannot load %s: %s\n", path.c_str(), dlerror());
         return false;
@@ -1401,7 +1401,7 @@ bool norm_store_open(const char* lib, NormStoreKernel* k) {
     const char* home = std::getenv("RADIANCE_HOME");
     if (!home || !*home) return false;
     const std::string path = std::string(home) + "/kernels/" + lib;
-    k->handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    k->handle = rad::plugin_dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!k->handle) return false;
     auto open = (int (*)(void))dlsym(k->handle, "rad_plugin_open");
     if (open && open() < 0) return false;
@@ -2612,7 +2612,7 @@ std::string as_expert_zero(std::string n) {
  * gfx1151 card alone declines it, and any gfx12 card keeps it. */
 TEST(glm_plugin_declines_a_machine_with_only_another_familys_cards) {
     const char* home = std::getenv("RADIANCE_HOME");
-    void* h = home ? dlopen((std::string(home) + "/kernels/glm.so").c_str(), RTLD_NOW | RTLD_LOCAL)
+    void* h = home ? rad::plugin_dlopen((std::string(home) + "/kernels/glm.so").c_str(), RTLD_NOW | RTLD_LOCAL)
                    : nullptr;
     if (!h) SKIP("glm.so is not built here");
     auto check = (int (*)(const char*))dlsym(h, "rad_glm_machine_check");

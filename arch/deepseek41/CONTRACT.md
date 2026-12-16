@@ -41,6 +41,9 @@ runs the admission, prints both and stops before allocating a pool or reading a 
 
 ## Capacity sketch (the short profile: one sequence, 4,096 context, 512 prefill rows)
 
+The profiles take 32,768 tokens since v2026.12.13. The KV cache costs 3.12 KiB a token a card (bf16), so
+that adds about 90-150 MiB a card; the plan's own report gives the live figures.
+
 | Input | TP4 | TP2 |
 |---|---:|---:|
 | Compact routed experts per rank | 26.829 GiB | 53.657 GiB |

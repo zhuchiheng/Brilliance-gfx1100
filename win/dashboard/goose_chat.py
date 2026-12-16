@@ -21,6 +21,7 @@ from goose_composer import Composer
 from goose_context import ChatContext, compacted_control_rows
 from goose_conversation import Conversation
 from goose_events import Projection, items, message_id, native_key, obj, reconcile
+from goose_extensions import AGENT_MODE, CHAT_MODE, CHAT_MODE_DROPS
 from goose_models import (LOCAL_PROVIDER, PROVIDER_COMPLETIONS, PROVIDER_ROOT, RELAY_KEY, UNBOUND_RELAY_KEY,
                           Relay, Selection, applied, configure, write_relay)
 from goose_sessions_store import Locator, SessionStores, StoreBusy
@@ -109,10 +110,13 @@ class GooseChat:
         return session
 
     def bind(self, model, key, context, workspace=None, record=None, local=True, provider=LOCAL_PROVIDER, vision=False,
-             media=(), *, engine_generation=None, setup=None, client_handlers=None, relay=None):
+             media=(), *, engine_generation=None, setup=None, client_handlers=None, relay=None, if_empty=False,
+             mode=CHAT_MODE):
         with self.lock:
             if not self.command:
                 raise GooseError(self.missing)
+            if if_empty and self.current:
+                raise GooseError("A Sandbox chat opened. Review it before changing its model.")
             if self.current and self.current.operating:
                 raise GooseError("Wait for the current Goose operation before opening another chat.")
             if record and self.current and self.current.id == record["id"]:
@@ -133,7 +137,7 @@ class GooseChat:
                 self.worker(parked.close)
             session = Session(self, model, key, context, workspace, record, local, provider, vision, media,
                               engine_generation=engine_generation, setup=setup, client_handlers=client_handlers,
-                              relay=relay)
+                              relay=relay, mode=mode)
             self.current = session
             self.touch()
             session.opening.clear()
@@ -318,9 +322,26 @@ class GooseChat:
                 return session
         return None
 
+    def set_mode(self, chat_id, mode):
+        """Switch the open chat between Chat and Agent, from its next message."""
+        if not isinstance(chat_id, str) or not re.fullmatch(r"[0-9a-f]{32}", chat_id):
+            raise GooseError("Choose the active Sandbox chat.")
+
+        def operation(session):
+            installed = {}
+            if mode == AGENT_MODE:
+                with self.settings.client() as settings_acp:
+                    installed, _ = self.settings.extensions.config_entries(settings_acp)
+            session.switch_mode(mode, installed)
+            return {"ok": True, "mode": session.mode}
+
+        return self.idle(operation, chat_id=chat_id)
+
     def action(self, body, action):
         if action == "prompt":
             return self.composer.action(body, "send")
+        if action == "mode":
+            return self.set_mode(body.get("session"), body.get("mode"))
         with self.lock:
             session = self.current
             if not session or session.id != body.get("session"):
@@ -333,8 +354,13 @@ class GooseChat:
 
 class Session:
     def __init__(self, chat, model, key, context, workspace=None, record=None, local=True, provider=LOCAL_PROVIDER,
-                 vision=False, media=(), *, engine_generation=None, setup=None, client_handlers=None, relay=None, chat_id=None):
+                 vision=False, media=(), *, engine_generation=None, setup=None, client_handlers=None, relay=None, chat_id=None,
+                 mode=AGENT_MODE):
         self.chat = chat
+        # Chat mode drops Goose's default extensions from this chat (about 2.4K fewer prompt tokens a turn); Agent
+        # is Goose's full tool set. A saved chat keeps its own mode; chats saved before modes existed were Agent.
+        saved_mode = record.get("mode", AGENT_MODE) if record else mode
+        self.mode = saved_mode if saved_mode in (CHAT_MODE, AGENT_MODE) else AGENT_MODE
         self.model = model
         self.context = context
         self.engine_key = key
@@ -413,6 +439,8 @@ class Session:
         self.extension_failures = set()
         self.extension_error = ""
         self.extension_revision = 0
+        # The setup of each default extension Chat mode removed, so a switch to Agent can add it back.
+        self.mode_restore = {}
         self.extension_tools = []
         self.tool_permission_error = {}
         self.provider_registry = ""
@@ -478,7 +506,7 @@ class Session:
                 provider=self.provider, local=self.local, effort=self.effort, needs_provider=False,
                 title=self.title if not self.existing and self.generation == 0 else None,
                 private_form_tools=True if self.private_form_results else sorted(self.private_form_tools),
-                native_rows=list(self.projection.rows.values()), edit_draft=self.edit_draft)
+                native_rows=list(self.projection.rows.values()), edit_draft=self.edit_draft, mode=self.mode)
             self.generation += int(commit and not pending)
             if self.title is None:
                 self.title = self.chat.history.default_title(self.messages)
@@ -500,11 +528,13 @@ class Session:
         return {"revision": revision, "session": self.id, "state": self.state,
                 "model": self.model, "error": self.error, "busy": self.busy,
                 "cancelling": self.cancelling, "stop_reason": self.stop_reason,
+                "cancel_resets_context": bool(self.busy and not self.replacement and not self.engine_unavailable),
                 "workspace": str(self.workspace),
                 "selected_workspace": str(self.selected_workspace) if self.selected_workspace else "",
                 "context_reset": self.context_reset,
                 "older_messages": max(0, len(self.messages) - 60),
                 "provider": self.provider, "local": self.local, "effort": self.effort, "title": self.title,
+                "model_context": self.context if self.local else None, "mode": self.mode,
                 "generation": self.generation, "failure": self.failure, "operating": self.operating,
                 "extension_revision": self.extension_revision, "extension_error": self.extension_error,
                 "composer": self.chat.composer.snapshot(self),
@@ -646,6 +676,11 @@ class Session:
                 result["configOptions"] = options
             live_extensions, extension_failures, extension_error = self.chat.settings.extensions.initial(
                 acp, session_id, result)
+            if (self.mode == CHAT_MODE and not self.launch_setup
+                    and any(key in live_extensions for key in CHAT_MODE_DROPS)):
+                # Each open, also a History reopen: Goose may restore a loaded session's saved extensions.
+                live_extensions, extension_error = self.chat.settings.extensions.drop(
+                    acp, session_id, CHAT_MODE_DROPS, live_extensions, self.mode_restore)
             if callable(validate := getattr(self.launch_setup, "validate", None)):
                 validate(self, result, live_extensions, extension_failures, extension_error)
             with self.chat.lock:
@@ -702,35 +737,65 @@ class Session:
 
     def refresh_extensions(self, key, *, adding):
         extensions = self.chat.settings.extensions
-        params = {"sessionId": self.session_id}
         try:
             live = extensions.session_entries(self.acp, self.session_id)
         except GooseError:
             with self.chat.lock:
                 self.extension_error = "Goose could not verify this extension change. Open Extensions to refresh."
             raise
+        verified = (key in live) == adding
+        self.apply_live(live, verified=key if verified else None)
+        if not verified:
+            raise GooseError("Goose did not confirm the requested extension change.")
+
+    def switch_mode(self, mode, installed):
+        """Call within GooseChat.idle. The new mode applies from the next message: Chat removes Goose's default
+        extensions from this chat and Agent adds them back. The model then re-reads the conversation once, because
+        Goose's instructions change with the tools."""
+        if mode not in (CHAT_MODE, AGENT_MODE):
+            raise ValueError("Choose Chat or Agent.")
+        if self.launch_setup:
+            raise ValueError("A recipe chat keeps its own extensions.")
+        if mode == self.mode:
+            return
+        extensions = self.chat.settings.extensions
+        live = extensions.session_entries(self.acp, self.session_id)
+        if mode == CHAT_MODE:
+            live, error = extensions.drop(self.acp, self.session_id, CHAT_MODE_DROPS, live, self.mode_restore)
+        else:
+            live, error = extensions.restore(self.acp, self.session_id, CHAT_MODE_DROPS, live, self.mode_restore,
+                                             installed)
+        if not error:
+            with self.chat.lock:
+                self.mode = mode
+                # History remembers the latest mode.
+                self.archive(commit=False)
+        self.apply_live(live, error=error)
+        if error:
+            raise GooseError(error)
+
+    def apply_live(self, live, *, verified=None, error=None):
+        extensions = self.chat.settings.extensions
+        params = {"sessionId": self.session_id}
         tools = commands = None
         try:
             tools = extensions.request(self.acp, "tools/list", params).get("tools")
             commands = extensions.request(self.acp, "slash-commands/list", params).get("availableCommands")
         except GooseError:
             pass
-        verified = (key in live) == adding
         with self.chat.lock:
             self.live_extensions = live
             self.extension_revision += 1
             if verified:
-                self.extension_failures.discard(key)
+                self.extension_failures.discard(verified)
             self.extension_tools = [self.cleaned(item["name"], 256) for item in tools[:512]
                                     if isinstance(item, dict) and isinstance(item.get("name"), str)
                                     ] if isinstance(tools, list) else []
             if isinstance(commands, list):
                 self.projection.apply("session/update", {
                     "sessionUpdate": "available_commands_update", "availableCommands": commands})
-            self.extension_error = "" if isinstance(tools, list) and isinstance(commands, list) else (
-                "Extension state was verified. Goose could not refresh the tools or commands.")
-        if not verified:
-            raise GooseError("Goose did not confirm the requested extension change.")
+            self.extension_error = error or ("" if isinstance(tools, list) and isinstance(commands, list) else (
+                "Extension state was verified. Goose could not refresh the tools or commands."))
 
     def refresh_provider_registry(self, *, force=False):
         """Call within GooseChat.idle before switching to a changed custom provider."""

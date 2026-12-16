@@ -1,20 +1,26 @@
-# Brilliance 0.4.3 for Windows
+# Brilliance 2026.12.14 for Windows
 
 Brilliance is a Windows build of [Radiance](https://codeberg.org/StillDeadcode/radiance), an LLM
-server for **AMD Radeon AI PRO R9700** cards. Brilliance 0.4.3 uses Radiance 2.8.0
-and AMD's ROCm 10.2. Speed figures in the support guide were measured before the 2.8 merge.
+server for **AMD Radeon AI PRO R9700** cards. Brilliance 2026.12.14 uses Radiance 2.9.0
+and AMD's ROCm 10.2.0. The support guide includes speed measurements from Brilliance 0.4.5.
 
 **Desktop and server**
 
-- **Two ways in.** The `Brilliance Desktop.exe` preview opens the Sandbox for loading models and
-  chatting with Goose. `Brilliance Server.cmd` starts the API server for your clients.
+- **Two ways in.** Desktop App Preview 3 lets you choose where to discover local models, estimate
+  planned GPU memory for a detected local model on one selected discrete GPU, switch the running
+  model, and open its live monitor or Sandbox chat. `Brilliance Server.cmd` starts the API server
+  for your clients.
   [Desktop guide](DASHBOARD.md) · [Server command sheet](SERVER.md)
-- **Profiles.** Inkling 2 Mini joins the one-card recommendations, and Qwen4 IQ6R with MTP is
-  recommended for two cards. Ornith 1.5, Nemotron 3.5 Bolt and Ling 3.0 Flash Sante have preview
-  profiles. Flash-Next has an experimental four-card PP2×TP2 profile.
+- **Profiles.** Inkling 2 Mini and Qwen4-35B-A3B IQ4R-V4 with DFlash2 are one-card recommendations.
+  Ornith 1.5, Nemotron 3.5 Bolt and Ling 3.0 Flash Sante have preview
+  profiles. For Flash-Next's experimental four-card PP2×TP2 profile, use **Copy command** in
+  Local Models and run it in PowerShell. Desktop does not start the pipeline itself.
   [Recommended quants and profiles](SUPPORT.md#recommended-quant-one-per-model-family)
 - **Launcher.** `-Setup` saves your settings, and `-Update` verifies and installs a new version
   alongside the current one, with rollback.
+- **Plugins.** Use the bundled DLLs together. Rebuild older plugins with the matching Windows SDK
+  (Brilliance SDK ABI 1, Radiance ABI 50). RadianceQwen4 and the OpenCast steering plugin are
+  optional; no packaged profile selects them, and no OpenCast bundle ships. [Plugins](SUPPORT.md#plugins)
 - **Support reports.** Prepare a local bundle for review with `tools\support-report.ps1 -Prepare`.
   [Support report guide](SUPPORT-UPLOADS.md)
 
@@ -25,8 +31,8 @@ known limits and speed.
 ## How you use it
 
 - **Open the desktop app** on Windows 11 x64. Extract the entire ZIP into a writable
-  folder and double-click `Brilliance Desktop.exe`. On the Welcome screen, choose **Open the desktop app**.
-  In Sandbox, choose **Browse models**. [Desktop guide](DASHBOARD.md)
+  folder and double-click `Brilliance Desktop.exe`. On the Welcome screen, choose **Get started**.
+  In Sandbox, choose **Go to Local Models**. [Desktop guide](DASHBOARD.md)
 - **Brilliance is an API server.** Run `"Brilliance Server.cmd" <profile>` in Command Prompt, or
   `& ".\Brilliance Server.cmd" <profile>` in PowerShell. Double-click it to see recommended profiles.
   Use `serve.ps1` directly in PowerShell for scripting and advanced use. The
@@ -34,8 +40,8 @@ known limits and speed.
   `http://<host>:<port>` ([Connecting a client](#connecting-a-client)).
 - **For chat in a browser, use Open WebUI. For coding, use OpenCode.** Both connect as any client does.
 - **The dashboard** at `http://<host>:<port>/` shows each model's speed, requests and sessions.
-  - Each model's **Sandbox** tab is a quick check that the model works: a plain chat box that keeps
-    nothing. Start and Stop load and unload the model, from a browser on the server's machine only.
+  - Each model's **Engine Sandbox** tab is a quick server check with a plain chat box.
+    Start and Stop load and unload the model from a browser on the server's machine only.
   - Start unloads other models and holds this one until Stop. Meanwhile an API request for a model
     that does not fit beside it gets HTTP 503. After Stop, wait for the `Retry-After` time before
     retrying.
@@ -47,8 +53,9 @@ known limits and speed.
 | Your hardware | What this package does |
 |---|---|
 | AMD Radeon AI PRO R9700 (gfx1201, 32 GB) | The card it is built for and tested on. |
-| AMD Radeon RX 9070 family (gfx1201) | Same GPU target, so it may start, but **Not run**. These cards have 16 GB or less: the 17.42 GiB starter model does not fit on one. |
-| Other AMD GPUs (gfx1200, RDNA3, Strix Halo), NVIDIA, Intel | **Not supported**: the package carries GPU code for gfx1201 only. Upstream Radiance serves some of these AMD cards on Linux. |
+| AMD Radeon RX 9070 family (gfx1201, 16 GB) | **Preview:** shares the gfx1201 target with the R9700; not run by the maintainers on a 9070; community reports wanted. Start with `minicpm5-2b-1card`, then `qwen4-35b-1card-16g`; the README's "16 GB cards" table lists what fits. `docs\VALIDATE-RDNA4.md` is a ten-minute check you can report as an issue. |
+| AMD Radeon RX 9060 family (gfx1200) | **Preview, in this package** (it carries gfx1200 code beside gfx1201). Community-tested on an RX 9060 XT: the released 0.4.5 package passed the validation kit ([#20](https://github.com/adamczhang/Brilliance/issues/20)). Not run by the maintainers. These cards have 16 GB or less: start with `minicpm5-2b-1card`, then on a 16 GB card `qwen4-35b-1card-16g`; the README's "16 GB cards" table lists what fits. `docs\VALIDATE-RDNA4.md` is a ten-minute check you can report as an issue. |
+| Other AMD GPUs (RDNA3, Strix Halo), NVIDIA, Intel | **Not supported**: the package carries GPU code for gfx1201 and gfx1200 only. Upstream Radiance serves some of these AMD cards on Linux. |
 | No usable GPU | `-Cpu` serves on the CPU, much slower. MiniCPM5-2B IQ8R is a **Preview** there, with drafting off. |
 
 You also need Windows 11 and AMD Adrenalin 26.11.2 (driver 32.0.32029.2010), the version it was
@@ -63,6 +70,20 @@ VC++ runtime are in `bin\`. Only the experimental PP2×TP2 serving proxy needs P
 | Qwen3.8-27B IQ4R-L-V4 | `qwen27-preview` | 17.42 GiB | The full example: text, tools, pictures and video ([Quick start](#quick-start)) |
 
 Both run on one card and start the same way. Steps 1, 4 and 5 of the quick start apply to both.
+
+In **Local Models**, browse **All** by family and variant. Review the download size, destination
+and estimated time before starting. Keep `!` and `%` out of package, profile and log paths for
+background starts. The first start may take longer while Windows checks the DLLs. When you stop
+the server, wait for **Stopping** to clear before starting it again.
+
+Desktop uses the engine's [Windows memory budget](SUPPORT.md#windows-memory-budget) for fit hints
+and checks the replacement's estimated RAM before **Switch** stops the running model. If other
+programs occupy VRAM, an eligible one-card load may reduce parallel requests, then context, then
+read experts from disk. Check the ready message for the limits actually loaded.
+
+New Sandbox chats start in **Chat**. Choose **Agent** for tools and extensions. Switch while idle
+to change the next turn without losing history. If a turn won't fit, start a new chat or use
+**Open Local Models** to change **Context tokens** under **Advanced** and reload.
 
 ## A small first run
 
@@ -81,7 +102,9 @@ profile has thinking off, so the answer arrives in `content` at once.
    `6048448b1ffbb29df9ed44d5277cc00fc71db686959cc67f678c203e4d1d80ac`) from the Hugging Face
    repository `StillDeadcode/minicpm5-2b-iq8r` and serves it ([Fetching with serve.ps1](#fetching-with-serveps1)).
    Without a card, use `-Cpu` in place of `-Bus 3`. The server is ready when it prints
-   `server: listening on http://127.0.0.1:8000`.
+   `server: listening on http://127.0.0.1:8000`. The first start after unpacking a new release can
+   sit for about 2 minutes with nothing new in the window while Windows Defender checks the
+   package's plugins (see [Known limits](#known-limits)); let it finish.
 3. **To use a copy you already have**, replace `-Fetch` with `-Model <its path>`.
 4. **Ask it something**, from a second PowerShell window:
 
@@ -126,7 +149,7 @@ name in the API is `qwen3.8-27b`.
    fetcher downloads the one file, resumes a partial download and checks the SHA-256:
 
    ```powershell
-   .\libexec\brilliance\hfget.ps1 StillDeadcode/qwen3.8-27b-iqr-v4 D:\models\hf\StillDeadcode\qwen3.8-27b-iqr-v4 main qwen3.8-27b-iq4r-l-v4.rad
+   .\libexec\brilliance\hfget.ps1 StillDeadcode/qwen3.8-27b-iqr-v4 D:\models\hf\StillDeadcode\qwen3.8-27b-iqr-v4 e5f1b3ef70741d705a64a28b852acf3fcefcead7 qwen3.8-27b-iq4r-l-v4.rad
    Get-FileHash D:\models\hf\StillDeadcode\qwen3.8-27b-iqr-v4\qwen3.8-27b-iq4r-l-v4.rad
    ```
 
@@ -208,6 +231,9 @@ with several GPUs, set `$env:HIP_VISIBLE_DEVICES` to the card's HIP index first.
 `-Fetch` downloads the file a profile names in its `# brilliance-fetch: <owner/repo> <revision>
 <file>` line, then serves it. The profile is not edited. A line with no file fetches the whole
 repository and serves the folder ([Reranking](#reranking-nemotron-35-rerank-8b) uses this).
+Built-in model downloads name a fixed commit. The sources for `gemma4-31b-1card` and
+`gemma4-12b-1card` are archived. Desktop hides **Download** and `-Fetch` refuses these sources.
+Select your local `.rad` file or pass its path with `-Model` instead.
 
 ```powershell
 .\serve.ps1 qwen27-preview -Fetch -Bus 3 -WhatIf   # the plan only: nothing is fetched or started
@@ -352,6 +378,10 @@ The routes are `/v1/chat/completions`, `/v1/responses` and `/v1/messages`. Strea
 checked through all three on Qwen3.8-27B. A Messages client given the OpenAI-style base URL calls
 `/v1/v1/messages` and gets 404.
 
+For Messages tool search, send definitions in `tools` and set `defer_loading: true` on tools to
+hold back until a `tool_reference` in a result selects them or `tool_choice` forces them by name.
+Keep at least one tool active. [Messages and tool search](SUPPORT.md#messages-and-tool-search)
+
 **OpenCode** was checked with this `opencode.json` in the project folder, against `qwen27-preview`:
 
 ```json
@@ -380,7 +410,7 @@ are not checked. One that lets you set the base URL and model name may work.
 Report bugs and ask questions in the issue tracker at github.com/adamczhang/Brilliance. Check the
 [known issues](SUPPORT.md#known-issues) first. Include:
 
-- the release (`0.4.3`, or the commit in `MANIFEST.json`) and the Adrenalin driver version;
+- the release (`0.4.6`, or the commit in `MANIFEST.json`) and the Adrenalin driver version;
 - the cards and the `-Bus` you gave;
 - the profile and anything you changed in it;
 - the exact command, with any key removed;
@@ -469,13 +499,13 @@ Speeds, memory needs and known limits for each model are in
 [Not supported and refused](SUPPORT.md#not-supported-and-refused). **Recommended** marks the
 profile to use for each model family and card count.
 
-"Context x requests" is the longest single request and how many run at once. All requests share one
+"Context x requests" gives the profile limits before any adjustment at load. All requests share one
 KV cache, which can hold fewer tokens than the two multiplied (see the notes below).
 
 | Profile | Model | Cards | Status | Context x requests | Drafting |
 |---|---|---|---|---|---|
-| `minicpm5-2b-1card` | MiniCPM5-2B IQ8R (text) | 1 | Qualified | 32K x 4 | DSpark |
-| `qwen27-preview` | Qwen3.8-27B IQ4R-L-V4 | 1 | Qualified, **recommended** | 32K x 4 | DFlash2 |
+| `minicpm5-2b-1card` | MiniCPM5-2B IQ8R (text) | 1 | Qualified at 4 requests; 8 not soaked | 32K x 8 | DSpark |
+| `qwen27-preview` | Qwen3.8-27B IQ4R-L-V4 | 1 | Qualified at 4 requests; 5 not soaked, **recommended** | 32K x 5 | DFlash2 |
 | `qwen27-iq8r-1card` | Qwen3.8-27B IQ8R-V4 | 1 | Soak-clean | 16K x 4 | DFlash2 |
 | `qwen27-iq8r-2card` | Qwen3.8-27B IQ8R-V4 | 2 | Soak-clean | 32K x 4 | DFlash2 |
 | `flashnext-4card` | Qwen3.8-Flash-Next IQR-V4 | 4 | Supported, **recommended** | 256K x 8 | MTP |
@@ -489,19 +519,18 @@ KV cache, which can hold fewer tokens than the two multiplied (see the notes bel
 | `qwen4-35b-1card-df2` | Qwen4-35B-A3B IQ4R-V4 + DFlash2 (text, tools) | 1 | Preview, **recommended** | 200K x 4 | DFlash2, adaptive |
 | `qwen4-35b-1card-df2-fixed` | the same | 1 | Preview; greedy text repeats exactly | 200K x 4 | DFlash2, fixed |
 | `qwen4-35b-1card-mtp` | Qwen4-35B-A3B IQ4R-V4 (text, tools) | 1 | Preview | 200K x 4 | MTP |
-| `qwen4-35b-iq6r-2card-mtp` | Qwen4-35B-A3B IQ6R (text, tools) | 2 | Preview, **recommended** | 128K x 16 | MTP, adaptive |
 | `qwen4-35b-iq8r-2card` | Qwen4-35B-A3B IQ8R (text, tools) | 2 | Preview | 200K x 8 | MTP |
 | `qwen4-35b-iq8r-df2-2card` | Qwen4-35B-A3B IQ8R + DFlash2 (text, tools) | 2 | Preview | 200K x 8 | DFlash2 |
-| `qwen4-35b-iq4r-2card` | Qwen4-35B-A3B IQ4R-v4, rkcth's (text, tools) | 2 | Preview | 200K x 8 | MTP |
+| `qwen4-35b-iq4r-2card` | Qwen4-35B-A3B IQ4R-v4, rkcth's (text, tools) | 2 | Preview | 200K x 12 | MTP |
 | `muse-glimmer-30b-2card` | Muse Glimmer 30B IQ8R (text, pictures, video in) | 2 | Preview | 32K x 4 | DFlash |
 | `hy4-4card-m410` | Hy4-flash EXL3-V3 m410 (text, tools) | 4 | Preview, **recommended** | 64K x 8 | DFly2 |
 | `hy4-2card-m300` | Hy4-flash EXL3-V3 m300 (text, tools) | 2 | Preview, **recommended** | 32K x 2 | DFly2 |
 | `hy4-4card-dfly-u4` | Hy4-flash IQR-V4 u4 (text, tools) | 4 | Preview | 64K x 8 | DFly2 |
 | `hy4-2card` | Hy4-flash IQR-V4 u3 (text, tools) | 2 | Preview | 8K x 1 | off |
-| `deepseek41-4card` | DeepSeek-V4.1-Flash-1017 UD-IQ1_S (text) | 4 | Runs, **recommended** | 4K x 1 | off |
-| `deepseek41-2card` | the same, one process a card | 2 | Runs, **recommended**; needs about 80 GiB free RAM | 4K x 1 | off |
-| `deepseek41-2card-oneproc` | the same, one process | 2 | Runs | 4K x 1 | off |
-| `ernie55-4card-iq3rs-ppc-dspark` | ERNIE-5.5-Flash-Preview IQ3R-S (text, tools), one process a card | 4 | Preview, **recommended** | 16K x 1 | DSpark |
+| `deepseek41-4card` | DeepSeek-V4.1-Flash-1017 UD-IQ1_S (text) | 4 | Runs, **recommended** | 32K x 2 | off |
+| `deepseek41-2card` | the same, one process a card | 2 | Runs, **recommended**; needs about 80 GiB free RAM | 32K x 3 | off |
+| `deepseek41-2card-oneproc` | the same, one process | 2 | Runs | 32K x 1 | off |
+| `ernie55-4card-iq3rs-ppc-dspark` | ERNIE-5.5-Flash-Preview IQ3R-S (text, tools), one process a card | 4 | Preview, **recommended** | 32K x 1 | DSpark |
 | `ernie55-4card-iq3rs-dspark` | the same, one process | 4 | Preview | 16K x 1 | DSpark |
 | `ernie55-4card-ppc` | ERNIE-5.5-Flash-Preview IQ8R trunk (text, tools), one process a card | 4 | Preview | 16K x 1 | off |
 | `ernie55-4card` | ERNIE-5.5-Flash-Preview IQ8R trunk (text, tools), one process | 4 | Preview | 16K x 1 | off |
@@ -517,6 +546,7 @@ KV cache, which can hold fewer tokens than the two multiplied (see the notes bel
 | `mistral-medium-35-4card-vision` | Mistral Medium 3.5 128B Q4_K_M with Pixtral and EAGLE | 4 | Preview | 32K x 1 | EAGLE |
 | `ministral3-3b-1card` | Ministral 3 3B bf16, converted yourself (text, tools, pictures) | 1 | Runs | 32K x 4 | off |
 | `qwen-image-1card` | Qwen-Image 2.1 IQ8R (pictures) | 1 | Qualified for generation | to 2048x2048 | off |
+| `ideogram-46-dev-iq8r-v4-1card` | Ideogram 4.6 Dev IQ8R-V4 ([fetch, local setup and licence](SUPPORT.md#ideogram-46-dev-iq8r-v4)) | 1 | Qualified for generation and one-reference editing | 1 image, up to 1,048,576 pixels | off |
 | `flux3-klein-1card` | FLUX.3 [klein] IQ8R (pictures, edits) | 1 | Preview | to 2048x2048 | off |
 | `krea2-turbo-1card` | Krea 2 Turbo IQ8R (pictures) | 1 | Preview | to 2048x2048 | off |
 | `sdxl-1card` | SDXL base 1.0 bf16 (pictures) | 1 | Qualified for generation | - | off |
@@ -538,11 +568,12 @@ KV cache, which can hold fewer tokens than the two multiplied (see the notes bel
 - **"One process a card"** profiles pin more host memory and are faster on big four-card models.
   They serve text only: pictures, video and audio get HTTP 400
   ([process per card](SUPPORT.md#one-process-a-card-process-per-card)).
-- **How much fits in the KV cache** on the test machine: about 131K tokens for `qwen27-preview` and
-  `minicpm5-2b-1card` (all 4 x 32K fit), 55.6K for `qwen27-iq8r-1card`, 262K for `flashnext-2card`
+- **How much fits in the KV cache** on the test machine: five full 32K requests for `qwen27-preview`
+  and eight for `minicpm5-2b-1card`, 55.6K tokens for `qwen27-iq8r-1card`, 262K for `flashnext-2card`
   and 919K for `flashnext-4card`. Your startup log prints your figure (`kv cache ... tokens`).
 - **Model files.** Each profile's comment names the file and its SHA-256. Edit its `model:` line to
-  where the file is, or use `-Fetch`.
+  where the file is, or use `-Fetch` for available downloads. If you already have Gostar77's
+  Qwen4 IQ6R container, see the [local profile notes](SUPPORT.md#qwen4-35b-a3b-iq6r-with-mtp-gostar77s).
 - **Thinking models.** Qwen3.6 and Qwen3.8 think before answering by default, and the thinking
   counts against a client's token limit.
 - **Qwen-Image** edits (`/v1/images/edits`) sometimes come out with colour noise. Retry with another
@@ -557,8 +588,13 @@ KV cache, which can hold fewer tokens than the two multiplied (see the notes bel
   ([known issue 8](SUPPORT.md#known-issues)). To compare, repeat one request from the same cache state.
 - **DeepSeek-V4.1** (`deepseek41-*`):
   - Send `temperature` with each request: the model sets no sampling of its own.
-  - Text only, 4,096 tokens, one request at a time, no drafting. Its 103 GiB Engram table is read
-    from the file as each step needs it.
+  - Text only, 32,768 tokens (4,096 before v2026.12.13), no drafting. Its 103 GiB Engram table is
+    read from the file as each step needs it. The requests a profile serves at once (two on four
+    cards, three on `deepseek41-2card`) share about one full-length session of KV cache.
+  - A desktop Sandbox chat fits: its first request is about 8,600 tokens with its tools.
+    `deepseek41-2card-oneproc`, the engine Sandbox's two-card entry, prefills slowly: about 65 s for
+    that first request and about 2.5 minutes for a 26K-token prompt, against about 11 s and 20 s on
+    `deepseek41-2card`.
   - The file is `deepseek-v4.1-flash-1017-ud-iq1_s-dspark-q8_0.rad` (257.85 GiB, joined from 26
     parts) in `dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad`. bakon3's uncensored container, with
     the same trunk, serves with the same profiles.
@@ -609,7 +645,7 @@ The [known-issue table](SUPPORT.md#known-issues) lists every limit with its stat
 
 | Limit | What it means for you |
 |---|---|
-| **Cards** | GPU code for gfx1201 only. Tested on the R9700; the RX 9070 family is not run. |
+| **Cards** | GPU code for gfx1201 and gfx1200 only. Tested on the R9700. The RX 9070 and RX 9060 families are a preview the maintainers have not run; on a 16 GB card use the `-16g` profiles (the README's "16 GB cards" table). |
 | **No peer-to-peer between cards** | Multi-card traffic goes through pinned host memory. Leave `p2p:` at `auto`; `p2p: on`, which some upstream recipes set, refuses to start. |
 | **Pinned-memory limit** | A process can pin about the shared-memory budget divided by the cards it sees, less 2 GiB. A pin larger than the RAM available at that moment, less 1 GiB, is refused. `MEMORY.md` has the figures. |
 | **HIP virtual memory** | On with one card visible: the KV cache grows as needed, and a model can be parked to make room. Off with more than one visible device: the KV cache takes its whole size at start, and switching models reloads from the file. The startup log says which. `BRILLIANCE_VMM=0` turns it off. |
@@ -617,7 +653,8 @@ The [known-issue table](SUPPORT.md#known-issues) lists every limit with its stat
 | **Flash-Next on two cards** | A write to host memory is lost now and then; the server re-sends it, at about 4% of decode speed. A block it cannot recover stops the server with exit status 70. |
 | **Long-run stability** | Unproven on the current Flash-Next two- and four-card profiles. Don't stop a four-card server mid-prompt while a large build runs beside it: that case is untested. |
 | **Flash-Next on one card** | Needs about 80 GiB of free RAM and does not speed up with more requests at once. |
-| **Drafting and greedy text** | Drafting (DFlash2, MTP, DFly2) and plain decoding can pick different near-tied tokens. Both are the model's answer. On Hy4-flash's IQR-V4 profiles, `-Env BRILLIANCE_EXACT_VERIFY=1` makes drafted text match drafting off, at about 121 instead of 140 tokens/s; it was not tried on the EXL3 m410 and m300 files ([known issue 5](SUPPORT.md#known-issues)). |
+| **Drafting and greedy text** | At temperature 0, drafting (EAGLE, MTP, DFlash2, DFly2, DSpark) can word an answer differently from `-Draft off` on some models; the answer stays correct. With an adaptive draft window the wording can also change from run to run. Mistral, Ornith, Nemotron and Ling W4A8 give the same text either way. `-Env BRILLIANCE_EXACT_VERIFY=1` makes `hy4-4card-m410`, `hy4-4card-dfly-u4` and Flash-Next match, at some decode speed; ERNIE, Qwen4, Qwen3.8-27B, Inkling, Ling EXL3 and `hy4-2card-m300` still differ with it. For repeatable text use `-Draft off`, or `qwen4-35b-1card-df2-fixed` ([known issue 5](SUPPORT.md#evidence-notes-for-numbered-issues)). |
+| **First start after unpacking** | With Windows Security's cloud-delivered protection on (the default), the first server start of a new release can sit for about 2 minutes with nothing new in its window or log. Defender sends each new plugin DLL for a cloud check (event 2050 in Windows Defender's Operational log) and holds the load until the answer comes. It happens once per release: later starts reach the model load in about a second. Wait; don't stop the server. |
 | **Video generation** | Qualified with Windows' encoder: set `BRILLIANCE_H264_ENCODER=h264_mf`. The default tries AMD's `h264_amf` first, which is not qualified and can pick the integrated GPU. |
 | **Speech synthesis and music** | Not supported: `/v1/audio/speech` answers 501. |
 | **Dashboard card readings** | Load and power come from the AMD driver (ADL). Without it they show as not available. |
@@ -679,7 +716,8 @@ must pass to the people you serve.
 | Qwen3.6-35B-A3B IQ8R (`StillDeadcode/qwen3.6-35b-a3b-iq8r`) | Apache 2.0 |
 | Ministral 3 3B Instruct (`mistralai/Ministral-3-3B-Instruct-2512-BF16`) | Apache 2.0 |
 | ERNIE-5.5-Flash-Preview (`gostar77/ernie-5.5-flash-iq8r-dspark-radiance`) | Apache 2.0, as Baidu's release |
-| Qwen4-35B-A3B (`davetha/...`, `StillDeadcode/qwen4-35b-a3b-iq8r-rtn`, `rkcth/...`, `gostar77/qwen4-35b-a3b-iq6r-radiance`) | Apache 2.0, as stated by each container's maker. RadixArk's DFlash2 drafter, merged into two of them, states no licence |
+| Qwen4-35B-A3B (`davetha/...`, `StillDeadcode/qwen4-35b-a3b-iq8r-rtn`, `rkcth/...`) | Apache 2.0, as stated by each container's maker. RadixArk's DFlash2 drafter, merged into two of them, states no licence |
+| Qwen4-35B-A3B IQ6R + MTP (historical `gostar77/qwen4-35b-a3b-iq6r-radiance` download) | Apache 2.0 applies to existing copies |
 | Nemotron 3.5 Rerank 8B (`nvidia/Nemotron-3.5-Rerank-8B-BF16`) | OpenMDW 1.1: a copy you pass on keeps the licence and notices |
 | Nemotron 3.5 Bolt E4B I8G and A4, and 74B-A9B W4A8 | OpenMDW 1.1. E4B's Gemma 4 base is Apache 2.0. Keep the applicable licences and notices when passing on a copy |
 | GLM-5.3-Flash IQR-V4 (`animusnull/glm-5.3-flash-iqr-v4` and `AustinM731/glm-5.3-flash-iqr-v4-mtp`) | MIT, Copyright (c) 2026 Z.AI Co., Ltd: a copy keeps the notice and licence |
@@ -697,6 +735,7 @@ refuses less than DeepSeek's model.
 
 | Model (repository) | Licence | What applies |
 |---|---|---|
+| Ideogram 4.6 Dev (`dad-vibes/Ideogram-4.6-dev-IQ8R-V4-Radiance`) | Ideogram Non-Commercial Model Agreement | Non-commercial use and limited commercial rights for qualifying businesses under US$1 million in annual revenue. Commercial Model Services and charging for copies of the weights require a separate written agreement. Pass on the [terms, Acceptable Use Policy and container notice](TERMS-OF-USE.md#ideogram-46-dev-pictures). |
 | Qwen3.8-Flash-Next (`StillDeadcode/qwen3.8-next-flash-iqr-v4`) | Qwen Community License 1.0 | A business selling model inference or fine-tuning to others, or an AI work-assistant business, needs a licence from Qwen before commercial use (model-business@notice.qwencloud.com). Internal use needs none. A product over 100 million monthly users or US$20 million monthly revenue must show the model's name. Nothing to pass on. |
 | Hy4-flash (`keptn/hy4-flash-exl3`, `keptn/hy4-flash-iqr`) | Tencent Hy License 1.0 | A business giving others general model access needs a licence from Tencent once its revenue exceeds US$50 million in 12 months, or above 100 million monthly users (hy_partners@tencent.com). Internal use is excepted. A copy keeps the licence and `NOTICE` attributions. Nothing to pass on. |
 | Mistral Medium 3.5 (`dad-vibes/Mistral-Medium-3.5-128B-*-rad`: Q4_K_M, Q4_K_S-EAGLE, EAGLE, vision) | Mistral AI Modified MIT | No rights for a company, or the user's employer, whose monthly revenue exceeded US$20 million the month before: it needs a commercial licence (sales@mistral.ai). A copy keeps the notices. **Pass on.** |

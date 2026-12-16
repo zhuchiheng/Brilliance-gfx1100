@@ -220,7 +220,7 @@ try {
   assert.deepEqual(await evaluate("[...document.querySelectorAll('.welcome-cards h2')].map(node => node.textContent)"),
     ["Brilliance! Desktop App", "Agent-driven", "Brilliance! Server"]);
   assert.equal(await evaluate("document.querySelector('.welcome-cards > section:first-child p').textContent"),
-    "Run, discover, and test Radiance models using a sandbox powered by Goose Agent");
+    "Chat with an AI model that runs on your own Radeon card. Nothing leaves this PC.");
   const promptCopy = await evaluate("(" + (async () => {
     const prompt = document.querySelector("#welcome-prompt");
     let copied;

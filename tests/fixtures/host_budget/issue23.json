@@ -1,0 +1,8 @@
+{
+  "source": "Issue #23, 32 GB host; pin23 report, rounded GiB",
+  "usable_gib": 31.9,
+  "budget_gib": 15.20,
+  "readings": [
+    {"visible": 1, "limit_gib": 13.20, "planner_gib": 12.20}
+  ]
+}

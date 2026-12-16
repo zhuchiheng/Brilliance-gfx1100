@@ -23,15 +23,24 @@ only; lowers its own priority to below normal on Windows. Errors exit 1, warning
      texts and the recipes, which are upstream's) that cites them; no builder paths in native
      Brilliance artifacts, including plugins and link maps. Approved upstream build accounts
      are recorded as notes for matching vendor binaries. Other vendor user-profile paths warn;
-  5. MANIFEST.json, when present: every file listed with its SHA-256, and none unlisted.
+  5. MANIFEST.json, when present: every file listed with its SHA-256, and none unlisted; the
+     package name agrees with the version and commit; the GPU package's toolchain lists exactly
+     docs_check.PACKAGE_GPU_TARGETS (gfx1201 and gfx1200), and no "variant" (the separate gfx1200
+     preview ZIP is retired);
+  6. GPU code: every offload bundle in Brilliance's own modules holds a code object for each of the
+     package's chips (gfx1201 and gfx1200) and for no other chip (generic targets are allowed),
+     and the kernel library has them.
 """
 import argparse
+import csv
 import fnmatch
 import hashlib
 import json
 import os
 import re
+import struct
 import sys
+from pathlib import Path
 
 BS = chr(92)
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -48,7 +57,15 @@ MODELS_SRC = "win/model-licenses"
 LICENCE_LINK_RE = re.compile(r"/terms/licenses/([A-Za-z0-9_.-]+)")
 RENAME_RE = re.compile(r"third_party\s+RENAME\s+([A-Za-z0-9_.+-]+)\)?")
 HIP_DLLS = {"amdhip64_7.dll", "amd_comgr.dll", "rocm_kpack.dll"}
-HIP_KERNELS = {"share/radiance/kernels/" + name + ".dll" for name in ("libr3d", "libr4d", "libhalo", "libgeneric")}
+WINDOWS = Path(HERE).parent
+CATALOG = WINDOWS / "cmake/package.tsv"
+with CATALOG.open(encoding="utf-8") as source:
+    PLUGIN_FILES = {f"share/{row['install_home']}/{row['kind']}/{name}": row
+                    for row in csv.DictReader(source, delimiter="\t") if row["install_home"] != "-"
+                    for name in row["files"].split()}
+HIP_KERNELS = {path for path, row in PLUGIN_FILES.items()
+               if row["kind"] == "kernels" and row["when"].startswith("gfx")}
+KERNELS_LINE = re.compile(r"^  kernels\s*:\s*([^#\r\n]+)", re.M)
 COMGR_LICENCE = "amd_comgr.LICENSE.txt"
 FFMPEG_LICENCE = "ffmpeg.LICENSE.txt"
 BUILD_LICENCES = {COMGR_LICENCE, FFMPEG_LICENCE}
@@ -374,8 +391,17 @@ def check_manifest(pkg, rep):
     short_commit = str(m.get("source_commit", ""))[:7]
     prefix = "Brilliance-%s-%s%s-win64" % (
         m.get("brilliance"), short_commit, "-dirty" if m.get("source_dirty") else "")
+    if "variant" in m:
+        rep.err("manifest", "MANIFEST names a package variant (%r); 0.4.5 on ships one package for "
+                "every chip and no variant" % m.get("variant"))
     if m.get("package") not in (prefix, prefix + "-cpu"):
         rep.err("manifest", "package name does not match the version, commit and Windows target")
+    elif m.get("package") == prefix and isinstance(m.get("toolchain"), dict):
+        want = list(docs_check.PACKAGE_GPU_TARGETS)
+        got = m["toolchain"].get("gpu_targets")
+        if not isinstance(got, list) or sorted(got) != sorted(want):
+            rep.err("manifest", "the GPU package's toolchain.gpu_targets is %r, not %r (one toolchain.gpu_target "
+                    "%r is an older one-chip build)" % (got, want, m["toolchain"].get("gpu_target")))
     if os.path.isabs(m.get("build_tree", "")):
         rep.err("manifest", "build_tree exposes an absolute build-machine path")
     files = m.get("files", {})
@@ -394,6 +420,148 @@ def check_manifest(pkg, rep):
     for rel in sorted(set(files) - seen):
         rep.err("manifest", "%s is listed but not in the package" % rel)
     rep.ok("manifest", "%d files listed" % len(files))
+
+
+# A device code object's bundle id in a HIP fat binary: hip-amdgcn-amd-amdhsa--<target>, NUL-ended.
+BUNDLE_MAGIC = b"__CLANG_OFFLOAD_BUNDLE__"
+BUNDLE_TARGET_RE = re.compile(r"^hip(?:v4)?-amdgcn-amd-amdhsa-[a-z]*-(gfx[0-9a-z]+(?:-[0-9a-z]+)*)(?::[a-z+-]+)*$")
+
+
+def bundle_targets(data):
+    """The device target of every entry of every clang offload bundle in data, flattened."""
+    for targets in bundles(data):
+        for target in targets:
+            yield target
+
+
+def bundles(data):
+    """The device targets of each clang offload bundle in data (a fat binary's .hip_fat section),
+    one list per bundle: magic, u64 entry count, then per entry u64 offset, u64 size, u64 ID length
+    and the ID ("hipv4-amdgcn-amd-amdhsa--gfx1200"). Text that merely names a target (a test's
+    string literal) is not a bundle and is not read; a header whose entries do not fit is skipped."""
+    pos = data.find(BUNDLE_MAGIC)
+    while pos >= 0:
+        q, ids = pos + len(BUNDLE_MAGIC) + 8, []
+        n = struct.unpack_from("<Q", data, pos + len(BUNDLE_MAGIC))[0] if pos + 32 <= len(data) else 0
+        for _ in range(n if 1 <= n <= 64 else 0):
+            if q + 24 > len(data):
+                ids = []
+                break
+            offset, size, length = struct.unpack_from("<QQQ", data, q)
+            q += 24
+            ident = data[q:q + length].decode("latin-1") if length <= 256 else ""
+            q += length
+            if not ident or pos + offset + size > len(data) or not (ident.startswith("host-") or ident.startswith("hip")):
+                ids = []
+                break
+            ids.append(ident)
+        targets = [m.group(1) for m in (BUNDLE_TARGET_RE.match(i) for i in ids) if m]
+        if targets:
+            yield targets
+        pos = data.find(BUNDLE_MAGIC, pos + 1)
+
+
+def cpu_package(pkg):
+    manifest = Path(pkg) / "MANIFEST.json"
+    if not manifest.is_file():
+        return False
+    return str(json.loads(manifest.read_text(encoding="utf-8-sig")).get("package", "")).endswith("-cpu")
+
+
+def expected_plugins(cpu):
+    targets = () if cpu else docs_check.PACKAGE_GPU_TARGETS
+    return {path for path, row in PLUGIN_FILES.items() if row["when"] in ("always", "x86_64")
+            or any(chip.startswith(tuple(row["when"].split("|"))) for chip in targets)}
+
+
+def check_gpu_code(pkg, rep):
+    """Every offload bundle in Brilliance's own modules holds exactly the package's chips
+    (docs_check.PACKAGE_GPU_TARGETS: a code object for gfx1201 and one for gfx1200), so the engine
+    finds its card's own code in each (core/device/aql_code.cpp picks by exact chip). A generic
+    target (gfx12-generic, ...) may sit beside them; the vendor runtime (amdhip64_7.dll) is not read."""
+    if cpu_package(pkg):
+        return
+    want = sorted(docs_check.PACKAGE_GPU_TARGETS)
+    named = " and ".join(docs_check.PACKAGE_GPU_TARGETS)
+    modules, entries, bad = {}, 0, {}
+    for rel, full in walk(pkg):
+        if os.path.splitext(rel)[1].lower() not in (".dll", ".exe") or vendor_native(rel.lower()):
+            continue
+        with open(full, "rb") as f:
+            data = f.read()
+        for targets in bundles(data):
+            chips = sorted(t for t in targets if not t.endswith("-generic"))
+            if not chips:
+                continue   # a generic-only bundle (no chip code at all) runs on either chip
+            if chips != want:
+                bad.setdefault(rel, set()).add("+".join(chips))
+            else:
+                modules[rel] = modules.get(rel, 0) + 1
+                entries += len(chips)
+    for rel, sets in sorted(bad.items()):
+        rep.err("GPU code", "%s has an offload bundle with chip code for %s; every bundle must hold exactly %s"
+                % (rel, ", ".join(sorted(sets)), named))
+    for kernel in sorted(expected_plugins(cpu=False)):
+        row = PLUGIN_FILES[kernel]
+        if row["kind"] != "kernels" or (row["project"] == "radiance" and row["when"] in ("always", "x86_64", "gfx")):
+            continue
+        if os.path.isfile(os.path.join(pkg, kernel)) and not modules.get(kernel):
+            rep.err("GPU code", "%s holds no %s code objects" % (kernel, named))
+    rep.ok("GPU code", "%d modules, %d offload bundles, each with exactly %s code (%d chip entries)"
+           % (len(modules), sum(modules.values()), named, entries))
+
+
+def plugin_stem(name):
+    """A kernel library's name as the engine compares it (core/plugin/loader.cpp, stem_of): the file's
+    stem without .dll and a leading lib."""
+    base = os.path.basename(name.strip().strip("'\""))
+    base = re.sub(r"(?i)\.(dll|so)$", "", base)
+    return base[3:] if base.startswith("lib") and len(base) > 3 else base
+
+
+def check_plugins(pkg, rep):
+    """Check exact product paths, then cross-check shipped profiles against the present kernels."""
+    before = len(rep.errors)
+    for source in (CATALOG, WINDOWS / "libexec/activation.ps1"):
+        shipped = Path(pkg) / "libexec/brilliance" / source.name
+        if not shipped.is_file() or shipped.read_bytes() != source.read_bytes():
+            rep.err("plugins", "%s is missing or differs from %s" % (shipped, source))
+    cpu = cpu_package(pkg)
+    expected = expected_plugins(cpu)
+    actual = {path.relative_to(pkg).as_posix() for pattern in ("kernels/*.dll", "architectures/*.dll",
+                                                              "quantizers/*.dll", "python/*.py")
+              for path in Path(pkg).glob("share/radiance*/" + pattern) if path.is_file()}
+    for rel in sorted(expected - actual):
+        rep.err("plugins", "%s is missing (%s)" % (rel, PLUGIN_FILES[rel]["project"]))
+    for rel in sorted(actual - expected):
+        rep.err("plugins", "unexpected plugin file: %s" % rel)
+    if cpu:
+        if len(rep.errors) == before:
+            rep.ok("plugins", "CPU package: %d expected plugin files present" % len(expected))
+        return
+    have = {plugin_stem(path).lower() for path in expected & actual if PLUGIN_FILES[path]["kind"] == "kernels"}
+    profiles, named = 0, set()
+    for sub in ("profiles", "profiles/experimental"):
+        folder = os.path.join(pkg, sub)
+        if not os.path.isdir(folder):
+            continue
+        for f in sorted(os.listdir(folder)):
+            if not f.endswith(".yaml"):
+                continue
+            with open(os.path.join(folder, f), encoding="utf-8-sig") as fh:
+                text = fh.read()
+            profiles += 1
+            m = KERNELS_LINE.search(text)
+            for name in (m.group(1).split(",") if m else []):
+                if not name.strip():
+                    continue
+                named.add(name.strip())
+                if plugin_stem(name).lower() not in have:
+                    rep.err("plugins", "%s/%s names the kernel plugin %s in kernels:, and no plugin home in the "
+                            "package has it" % (sub, f, name.strip()))
+    if len(rep.errors) == before:
+        rep.ok("plugins", "%d profiles name %d kernel plugins (%s), all present; %d expected plugin files present"
+               % (profiles, len(named), ", ".join(sorted(named)), len(expected)))
 
 
 def check_goose_scheduler(manifest, files, rep):
@@ -429,6 +597,8 @@ def main():
     check_docs(pkg, root, rep)
     check_internal(pkg, rep)
     check_manifest(pkg, rep)
+    check_gpu_code(pkg, rep)
+    check_plugins(pkg, rep)
     for n in rep.notes:
         print("ok    " + n)
     for w in rep.warnings:

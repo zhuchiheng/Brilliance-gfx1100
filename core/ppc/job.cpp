@@ -1,6 +1,11 @@
 /* job.cpp -- see job.h. Pure functions: no HIP, no Win32. */
 #include "ppc/job.h"
 
+#include "device/pin_cap.h"
+#if defined(_WIN32)
+#include "os/host_budget.h"
+#endif
+
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -46,11 +51,16 @@ bool ppc_wanted(bool yaml_on, const char* env, std::string* said, std::string* b
     return yaml_on;
 }
 
-int64_t one_process_cap(int64_t budget, int n_cards) {
-    if (budget < 0) return -1;
-    if (n_cards < 1) n_cards = 1;
-    const int64_t c = budget / n_cards - kPinMargin;
-    return c > 0 ? c : 0;
+int64_t one_process_cap(int64_t budget, int n_cards, int64_t ram_total, const char* override_gib) {
+#if defined(_WIN32)
+    hb::Snapshot machine;
+    machine.visible = machine.selected = n_cards;
+    machine.ram_total = hb::reading(ram_total);
+    hb::set_pin_inputs(machine, {budget}, override_gib);
+    return hb::to_legacy_cap(hb::budget(machine, {}).proc_pin_cap);
+#else
+    return process_pin_limit(budget, ram_total, std::max(n_cards, 1), override_gib).limit;
+#endif
 }
 
 /* A positive number of GiB, or -1 when `v` is not one. */
@@ -83,6 +93,19 @@ int64_t ram_floor(const char* env, std::string* said) {
 
 PinLimit resolve_pin_limit(const PinLimitIn& in) {
     PinLimit o;
+#if defined(_WIN32)
+    hb::Policy policy;
+    policy.floor = in.floor;
+    const auto caps = in.unbounded_caps ? hb::Bytes::unbounded() : hb::reading(in.sum_caps);
+    const auto bound = hb::job_default_limit(caps, hb::reading(in.avail), in.pageable, policy);
+    const auto d = hb::to_legacy_cap(bound);
+    if (bound.state == hb::State::Unknown) {
+        o.source = "default";
+        o.warn = in.avail < 0 ? "[unknown-ram] Available RAM could not be read"
+                             : "[unknown-budget] the ranks' pin caps could not be read";
+        return o;
+    }
+#else
     /* The default: what the ranks may pin between them, and what RAM leaves a job above its floor
      * and its pageable plan. Either unknown is left out; both unknown leaves no default. */
     int64_t d = -1;
@@ -91,6 +114,7 @@ PinLimit resolve_pin_limit(const PinLimitIn& in) {
         const int64_t room = std::max<int64_t>(0, in.avail - in.floor - std::max<int64_t>(0, in.pageable));
         d = d < 0 ? room : std::min(d, room);
     }
+#endif
     o.deflt = d;
     o.bytes = d;
     o.source = "default";
@@ -130,6 +154,26 @@ std::string gib_text(int64_t b) {
     return s;
 }
 
+#if defined(_WIN32)
+static hb::JobVerdict admit_rank_charges(const JobAdmitIn& in) {
+    std::vector<hb::RankCharges> claims;
+    claims.reserve(in.ranks.size());
+    for (const auto& rank : in.ranks) {
+        auto& charge = claims.emplace_back();
+        charge.proc_pin_cap = rank.proc_cap == kUnknownRankCap ? hb::Bytes::unknown() : hb::from_pin_limit(rank.proc_cap);
+        charge.c.pinned_now = rank.pinned_now;
+        charge.c.pins_new = rank.pool;
+        charge.c.pins_still = rank.pinned_other;
+        charge.c.pageable_new = rank.ram_store + rank.scratch;
+        charge.c.misc = rank.misc;
+        charge.c.count_staging = false;
+    }
+    hb::Policy policy;
+    policy.floor = in.floor;
+    return hb::admit_job(claims, in.shared, hb::from_pin_limit(in.limit), hb::reading(in.avail), policy);
+}
+#endif
+
 JobAdmitOut admit_job(const JobAdmitIn& in) {
     JobAdmitOut o;
     const int n = (int)in.ranks.size();
@@ -141,47 +185,67 @@ JobAdmitOut admit_job(const JobAdmitIn& in) {
     /* What each process has pinned already (its mailbox registrations: Windows charges a section
      * once to EVERY process that registers it, ppc3's finding) counts toward the job's pins, but not
      * toward the new host peak: it is resident already, so Available has already dropped by it. */
-    int64_t pins = in.shared, peak = in.shared, other = in.shared, beside = in.shared;
-    for (const RankPlan& r : in.ranks) {
-        pins += r.pinned_now + r.pool + r.pinned_other;
-        peak += r.pool + r.pinned_other + r.ram_store + r.scratch + r.misc;
-        other += r.pinned_now + r.pinned_other;
-        beside += r.pinned_other + r.ram_store + r.scratch + r.misc;
+    int64_t pins = in.shared, peak = in.shared;
+    for (const RankPlan& rank : in.ranks) {
+        pins += rank.pinned_now + rank.pool + rank.pinned_other;
+        peak += rank.pool + rank.pinned_other + rank.ram_store + rank.scratch + rank.misc;
     }
     o.pins = pins;
     o.peak = peak;
     o.left = in.avail >= 0 ? in.avail - peak : -1;
 
-    /* The largest equal pool a rank that fits every rule. */
-    int64_t most = -1;
-    auto bound = [&most](int64_t v) {
-        v = std::max<int64_t>(0, v);
-        most = most < 0 ? v : std::min(most, v);
+#if defined(_WIN32)
+    const auto verdict = admit_rank_charges(in);
+    o.max_pool = hb::to_legacy_cap(verdict.max_equal_pool);
+    if (verdict.why == hb::Reason::UnknownBudget) {
+        o.what = hb::reason_code(verdict.why);
+        o.rank = verdict.rank;
+        o.why = verdict.text;
+        return o;
+    }
+    const int failed_rank = verdict.rank;
+    const bool job_short = verdict.why == hb::Reason::JobPinLimit;
+    const bool host_short = verdict.why == hb::Reason::HostFloor;
+#else
+    int64_t other = in.shared, beside = in.shared;
+    auto bound = [&o](int64_t value) {
+        value = std::max<int64_t>(0, value);
+        o.max_pool = o.max_pool < 0 ? value : std::min(o.max_pool, value);
     };
-    for (const RankPlan& r : in.ranks)
-        if (r.proc_cap > 0) bound(r.proc_cap - r.pinned_now - r.pinned_other);
-    if (in.limit > 0) bound((in.limit - other) / n);
+    int failed_rank = -1;
+    for (int index = 0; index < n; ++index) {
+        const auto& rank = in.ranks[index];
+        other += rank.pinned_now + rank.pinned_other;
+        beside += rank.pinned_other + rank.ram_store + rank.scratch + rank.misc;
+        if (rank.proc_cap < 0) continue;
+        const auto room = rank.proc_cap - rank.pinned_now - rank.pinned_other;
+        bound(room);
+        if (rank.pool > room && failed_rank < 0) failed_rank = index;
+    }
+    if (in.limit >= 0) bound((in.limit - other) / n);
     if (in.avail >= 0) bound((in.avail - in.floor - beside) / n);
-    o.max_pool = most;
+    const bool job_short = in.limit >= 0 && pins > in.limit;
+    const bool host_short = in.avail >= 0 && peak > in.avail - in.floor;
+#endif
+    const int64_t most = o.max_pool;
     const std::string fits = most > 0
         ? "a pinned pool of at most " + gib_text(most) + " a rank fits"
         : std::string("no pool fits beside what the ranks need");
 
-    for (int i = 0; i < n; ++i) {
-        const RankPlan& r = in.ranks[(size_t)i];
-        if (r.proc_cap > 0 && r.pinned_now + r.pool + r.pinned_other > r.proc_cap) {
-            o.what = "proc-cap";
-            o.rank = i;
-            o.why = "process-per-card: rank " + std::to_string(i) + " would pin " +
-                    gib_text(r.pool + r.pinned_other) + " beside the " + gib_text(r.pinned_now) +
-                    " it holds, past the " + gib_text(r.proc_cap) + " its process may pin; " + fits;
-            return o;
-        }
+    if (failed_rank >= 0) {
+        const auto& rank = in.ranks[failed_rank];
+        o.what = "proc-cap";
+        o.rank = failed_rank;
+        o.why = "process-per-card: rank " + std::to_string(failed_rank) + " would pin " +
+                gib_text(rank.pool + rank.pinned_other) + " beside the " + gib_text(rank.pinned_now) +
+                " it holds, past the " + gib_text(rank.proc_cap) + " its process may pin; " + fits;
+        return o;
     }
-    if (in.limit > 0 && pins > in.limit) {
+    if (job_short) {
         o.what = "job-limit";
         o.why = "process-per-card: the job would pin " + gib_text(pins) + ", over the " +
-                gib_text(in.limit) + " job limit (ppc-pin-limit-gib / BRILLIANCE_PPC_PIN_LIMIT_GIB); " + fits;
+                gib_text(in.limit) + " job limit (the lowest of the ranks' caps added up, Available RAM "
+                "less the floor and the allowances, and ppc-pin-limit-gib / BRILLIANCE_PPC_PIN_LIMIT_GIB); " + fits;
         return o;
     }
     if (in.avail < 0) {
@@ -190,7 +254,7 @@ JobAdmitOut admit_job(const JobAdmitIn& in) {
                 "host peak cannot be shown to fit";
         return o;
     }
-    if (peak > in.avail - in.floor) {
+    if (host_short) {
         o.what = "host-floor";
         o.why = "process-per-card: the " + std::to_string(n) + " ranks together need " + gib_text(peak) +
                 " of host memory (pins, RAM stores, loader transients and each process's allowance), " +

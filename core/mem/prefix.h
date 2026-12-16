@@ -503,7 +503,7 @@ public:
     /* The batch split's step boundary (IPrefixCache::begin_step_keep): the same, keeping the last
      * `keep_handed` of `handed_` and `keep_reserved` of `reserved_` -- what the step planned since
      * step_holds() counted -- for the step in flight behind the one that committed. */
-    void begin_step_keep(size_t keep_handed, size_t keep_reserved);
+    void begin_step_keep(size_t keep_handed, size_t keep_reserved);  // PP2XTP2: hugypufy
     void step_holds(size_t* handed, size_t* reserved) const;
     /* On a model whose hit resumes from a snapshot (has_linear_), a conversation is usable only
      * up to its deepest snapshot at or below the first block the cache lost. Eviction takes a

@@ -2,8 +2,19 @@
 # routed experts) on two Radeon AI PRO R9700s, tensor parallel (TP2), IN ONE PROCESS. Two cards
 # cannot hold the routed experts: each rank keeps what fits on its card, then in its share of a
 # pinned host pool, and the rest in ordinary RAM, repacked once at load; the file on disk is the
-# fallback for what RAM does not hold. A short-context baseline: 4,096 tokens, one request, a bf16
-# KV cache, plain decoding.
+# fallback for what RAM does not hold. 32,768 tokens of context, one request, a bf16 KV cache, plain
+# decoding.
+# max-model-len 4096 -> 32768 (v2026.12.13): the Sandbox's two-card DeepSeek entry, and the desktop app's
+# Sandbox chat sends 8,359-8,573 prompt tokens on its first turn (its system prompt and 10 tools), so at
+# 4,096 every Sandbox turn was refused with HTTP 400. Measured on the test machine (2026-12-13, buses 3 and
+# 9): the KV cache is 127 MiB a card and holds 32,998 tokens; each rank keeps 25.7-25.8 GiB of experts on
+# its card, 18.9-19.0 GiB in the pinned pool and 8.9-9.0 GiB in the RAM store, nothing on the drive; the
+# process pins 40.51 GiB of its 46.83 GiB cap and its admission planned a 73.0 GiB peak. Each card peaked
+# at 31.04 GiB of VRAM; Available host memory fell to 40.9 GiB at its lowest. A Sandbox-shaped request
+# (9,138 prompt tokens with 10 tools) was answered in about 65 s at this profile's prefill speed, its
+# second turn (11,593 tokens) in about 24 s, and a 25,795-token prompt in about 2.5 min (149 s); on
+# deepseek41-2card, one process a card, the same requests took about 11 s, 9 s and 20 s. A 34,009-token
+# prompt is refused, naming the 32,768-token limit.
 #
 # For machines that cannot admit deepseek41-2card (one process a card, which pins about 64 GiB and
 # plans for a 74 GiB host peak): this profile pins 40 GiB, keeps about 18 GiB in ordinary RAM, and
@@ -38,7 +49,7 @@
 #                                 The load refuses before allocating anything when the pinned pools
 #                                 would pass what the process may pin, or the peak would leave less
 #                                 than 6 GiB of memory available.
-#   max-model-len: 4096           one sequence of 4,096 tokens.
+#   max-model-len: 32768          one sequence of up to 32,768 tokens: 3.12 KiB of cache a token a card.
 #   max-num-batched-tokens: 512   prefill steps of up to 512 tokens.
 #   tp-wire: exact                the collectives carry exact bf16 through pinned host memory
 #   p2p: off                      (no peer-to-peer on Windows).
@@ -74,12 +85,15 @@
 # the placement pools or loading weights. Read the admission verdict in the log: an admitted
 # plan exits 0, a refused one exits 1 with the reason. See PREVIEW.md.
 #
-# The model file: dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad on Hugging Face,
+# The model file: dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad on Hugging Face (revision 4d02fa49),
 # deepseek-v4.1-flash-1017-ud-iq1_s-dspark-q8_0.rad, 276,864,962,560 bytes (257.85 GiB), SHA-256
 # ca919496c90b2011bf867130225c578ca78fdad85a1f50875a6ee2759f6ba5ee, reassembled from the
 # repository's 26 parts (its README and SHA256SUMS). Stock DeepSeek-V4.1-Flash-1017 at Unsloth's
-# UD-IQ1_S mix, not edited; MIT. Point `model:` at where it is. The paired sidecar beside it (q8_0
-# copies of the drafter's dense weights) is not used: this profile loads no drafter.
+# UD-IQ1_S mix, not edited; MIT. Point `model:` at where it is, or `.\serve.ps1 deepseek41-2card-oneproc -Fetch`
+# downloads the 26 parts (the line below), checks each against SHA256SUMS, joins them, checks the
+# joined file's SHA-256 and serves it. The paired sidecar beside it (q8_0 copies of the drafter's
+# dense weights) is not used: this profile loads no drafter.
+# brilliance-fetch: dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad 4d02fa4974555d9beb106fa2f749785de110415b deepseek-v4.1-flash-1017-ud-iq1_s-dspark-q8_0.rad
 # bakon3's uncensored container (bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad,
 # deepseek-v4.1-flash-1017-uncensored.rad) has the same trunk and routed experts, at the same
 # encodings and sizes (rad-info, 2026-12-05), and serves with this profile too; only its drafter
@@ -108,7 +122,7 @@ models:
     host-pool-mib: 40960
     weights-disk-tier: true
     expert-ram-mib: 24576
-    max-model-len: 4096
+    max-model-len: 32768
     max-num-seqs: 1
     max-num-batched-tokens: 512
     kv-cache-dtype: bf16

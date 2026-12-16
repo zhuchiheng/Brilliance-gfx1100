@@ -611,8 +611,28 @@ extern "C" int rad_drafter_tree(RadBuilder* b, rad_buf parents) {
  * test holds a ChainOn, to see where a plugin places work when launches chain. */
 static int g_chain_on = 0;
 extern "C" int rad_chain_on(void) { return g_chain_on; }
+/* --deterministic as the recorder answers it: off unless a test holds a DeterministicOn (Brilliance:
+ * ERNIE leaves a step of 2,048 tokens or fewer unpiped under it, a path a test must reach). */
+static int g_deterministic_on = 0;
 extern "C" void rad_deterministic_set(int) {}
-extern "C" int rad_deterministic_on(void) { return 0; }
+extern "C" int rad_deterministic_on(void) { return g_deterministic_on; }
+/* An environment variable set for a scope and put back after (unset if it was unset). */
+struct ScopedEnv {
+    std::string name, prev;
+    bool had = false;
+    ScopedEnv(const char* n, const char* v) : name(n) {
+        if (const char* p = std::getenv(n)) { had = true; prev = p; }
+        setenv(n, v, 1);
+    }
+    ~ScopedEnv() {
+        if (had) setenv(name.c_str(), prev.c_str(), 1);
+        else unsetenv(name.c_str());
+    }
+};
+struct DeterministicOn {
+    explicit DeterministicOn(int on) { g_deterministic_on = on; }
+    ~DeterministicOn() { g_deterministic_on = 0; }
+};
 struct ChainOn {
     explicit ChainOn(int on) { g_chain_on = on; }
     ~ChainOn() { g_chain_on = 0; }
@@ -750,6 +770,11 @@ extern "C" int32_t* rad_route_counts(RadCtx* c, int layer, int64_t n_expert) {
 extern "C" int rad_expert_prefetch(RadCtx* c, const RadPrefetchNext* next, rad_buf h, int64_t r0,
                                    int64_t rows, int64_t n_embd) {
     (void)c; (void)next; (void)h; (void)r0; (void)rows; (void)n_embd;
+    return RAD_OK;
+}
+extern "C" int rad_expert_prefetch_q8(RadCtx* c, const RadPrefetchNext* next, rad_buf h_q8,
+                                      rad_buf h_s8, int64_t r0, int64_t rows, int64_t n_embd) {
+    (void)c; (void)next; (void)h_q8; (void)h_s8; (void)r0; (void)rows; (void)n_embd;
     return RAD_OK;
 }
 extern "C" int rad_expert_prefetch_mark(RadCtx* c) { (void)c; return RAD_OK; }
@@ -1159,7 +1184,8 @@ std::vector<std::string> lint_step(const RadBuilder& b, const std::vector<const 
                     /* A GEMM's input is read as contiguous rows unless the kernel takes row pitches
                      * (`gemm_nt_q` / `gemm_nt_q_short` over i8/fp8 codes and scales). */
                     const int64_t width = d.rank ? d.shape[d.rank - 1] : 0;
-                    const bool q_pitched = (o->op == "gemm_nt_q" || o->op == "gemm_nt_q_short") &&
+                    const bool q_pitched = (o->op == "gemm_nt_q" || o->op == "gemm_nt_q_short" ||
+                                            o->op == "gemm_nt_q_multi") &&
                         (pstr(o, "dtype") == "i8a8" || pstr(o, "dtype") == "i8a8h" ||
                          pstr(o, "dtype") == "fp8a8" || pstr(o, "dtype") == "fp8a8f32");
                     if (k == 0 && !q_pitched && o->op.rfind("gemm_nt", 0) == 0 && od.cols > 0 &&

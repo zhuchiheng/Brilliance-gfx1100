@@ -1,4 +1,4 @@
-/* rad_pipe_relay.h -- the shared slots of the hand-off of a pipeline-parallel PROTOTYPE: the residual stream rows of one
+/* rad_pipe_relay.h -- PP2XTP2 (hugypufy), whole file: the shared slots of the hand-off of a pipeline-parallel PROTOTYPE: the residual stream rows of one
  * prefill piece, from the engine that holds a model's first layers to the engine that holds its
  * last (RADIANCE_PIPE_STAGE=s/S, arch/qwen4exp_fp8/qwen4exp_fp8.cpp).
  *

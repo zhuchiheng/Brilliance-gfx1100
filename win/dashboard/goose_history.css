@@ -29,6 +29,10 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+[data-sandbox-mount="recent"] .recent-time {
+  color: var(--muted);
+  font-size: 11px;
+}
 [data-sandbox-mount="recent"] button[aria-current="true"] {
   background: var(--red-soft);
   color: var(--red-dark);

@@ -2218,6 +2218,49 @@ TEST(thinking_bounds_hold_the_block_open_then_close_it_at_the_maximum) {
     CHECK_EQ(tok[0], 5);
 }
 
+TEST(split_reasoning_masks_only_a_complete_close_then_forces_each_remaining_token) {
+    HostChain ch(16, 1, 0);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    const int32_t open[] = { 2, 3 };
+    const int32_t close[] = { 4, 5, 6, 7 };
+    sp.reasoning.set_open_seq(open, 2);
+    sp.reasoning.add_open_last_alt(8);
+    sp.reasoning.set_close_seq(close, 4);
+    sp.reasoning.add_close_first_alt(9);
+    sp.reasoning.add_close_last_alt(10);
+    sp.reasoning.add_close_last_alt(11);
+    sp.thinking_min_tokens = 4;
+    sp.thinking_budget = 4;
+    Request request = make_req(1, { 1 }, sp);
+    request.output = { 2, 8 };
+    std::vector<int32_t> chosen;
+    std::vector<float> logits(16, 0.0f);
+    logits[7] = 9.0f;
+    logits[10] = 8.0f;
+    logits[11] = 7.0f;
+    logits[1] = 6.0f;
+    CHECK_OK(ch.step({ &request }, logits, &chosen));
+    CHECK_EQ(chosen[0], 7);
+    request.output.insert(request.output.end(), { 9, 5, 6 });
+    CHECK_OK(ch.step({ &request }, logits, &chosen));
+    CHECK_EQ(chosen[0], 1);
+    request.output.push_back(1);
+    for (int32_t expected : { 4, 5, 6, 10 }) {
+        CHECK_OK(ch.step({ &request }, logits, &chosen));
+        CHECK_EQ(chosen[0], expected);
+        request.output.push_back(expected);
+    }
+    CHECK_OK(ch.step({ &request }, logits, &chosen));
+    CHECK_EQ(chosen[0], 7);
+    ReasoningCount count;
+    count.start(sp.reasoning);
+    for (int32_t token : request.output) count.push(sp.reasoning, token);
+    CHECK_EQ(count.body, 4LL);
+    CHECK_EQ(count.tokens, 10LL);
+    CHECK(!count.inside());
+}
+
 TEST(a_thinking_minimum_follows_each_speculative_tree_path) {
     HostChain ch(8, 1, 3);
     NEED_CHAIN(ch)
@@ -2320,6 +2363,52 @@ TEST(a_thinking_budget_counts_the_reply_across_steps_and_only_inside_the_block) 
     opens.output.push_back(5);             /* closed: the answer is free again */
     CHECK_OK(ch.step({ &opens, &plain }, lg, &tok));
     CHECK_EQ(tok[0], 1);
+}
+
+/* grammar_after_reasoning: a lazy call grammar is not offered the reasoning, so a trigger written
+ * while the block is open arms nothing; after the block closes it arms as before. Without the
+ * gate the same trigger arms it inside the block. Drafts are offered the way committed tokens are.
+ * Returns whether each row of the request's next build is masked. */
+TEST(a_lazy_grammar_waits_for_the_reasoning_block_to_close) {
+    SimpleVocab v;
+    for (const char* p : { "a", "<call>", "x", "</call>", "<t>", "</t>" }) v.add(p);
+    v.add("<end>", /*eog=*/true);
+    HostChain ch(7, 1, 2, &v);
+    NEED_CHAIN(ch)
+    uint64_t id = 1;
+    auto masked = [&](bool gate, const std::vector<int32_t>& committed,
+                      std::vector<int32_t> drafts) {
+        SamplingParams sp = greedy_params();
+        sp.reasoning.close = 5;
+        sp.reasoning.starts_open = true;
+        sp.grammar = "root ::= \"<call>\" \"x\" \"</call>\"";
+        sp.grammar_lazy = true;
+        sp.grammar_triggers = { { 1, "<call>" } };
+        sp.grammar_after_reasoning = gate;
+        Request r = make_req(id++, { 0 }, sp);
+        std::string err;
+        CHECK_OK(ch.s.begin_request(r.id, r.sp, &err));
+        for (int32_t t : committed) {
+            CHECK_OK(ch.s.accept_token(r.id, t));
+            r.output.push_back(t);
+        }
+        r.n_draft = (int)drafts.size();
+        r.draft = drafts.empty() ? nullptr : drafts.data();
+        CHECK_OK(ch.s.build_step({ &r }));
+        int64_t n = 0;
+        const DeviceSampleParams* p = ch.s.staged_params(&n);
+        std::vector<bool> out;
+        for (int64_t k = 0; k < n; ++k) out.push_back((p[k].flags & RAD_SP_MASK) != 0);
+        ch.s.end_request(r.id);
+        return out;
+    };
+    using M = std::vector<bool>;
+    CHECK(masked(true, { 0, 1 }, {}) == (M{ false }));         /* quoted while thinking */
+    CHECK(masked(false, { 0, 1 }, {}) == (M{ true }));         /* ungated: armed, as before */
+    CHECK(masked(true, { 0, 5, 1 }, {}) == (M{ true }));       /* after the close: armed */
+    CHECK(masked(true, { 0 }, { 1, 2 }) == (M{ false, false, false }));
+    CHECK(masked(false, { 0 }, { 1, 2 }) == (M{ false, true, true }));
+    CHECK(masked(true, { 0 }, { 5, 1 }) == (M{ false, false, true }));
 }
 
 /* A grammar keeps the last word. The close is forced only where the grammar admits it; elsewhere

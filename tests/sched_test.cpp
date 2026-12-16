@@ -14596,3 +14596,45 @@ TEST(max_in_flight_counts_took_across_multi_admission_with_deferred_running_seq)
     }
     CHECK_OK(f.sch.cancel(mm_req));
 }
+
+/* keptn42's f66eebb3 through hugypufy's pp2xtp2: pipeline stage 0 with no local draft head of its
+ * own. Without Config::pipe_remote_drafter, n_spec > 0 and no head is a prompt-lookup-only
+ * deployment, whose gate refuses the batch split; with it (stage 1 owns the head and relays its
+ * proposals) the split turns on, and 15 relayed drafts installed on one group are verified by that
+ * group's next step, planned while the other group's step is open. */
+TEST(pipe_stage0_remote_drafter_allows_batch_split_and_relays_15_drafts) {
+    {
+        Fixture f;
+        f.cfg.n_spec = 15;
+        CHECK_OK(f.start());
+        CHECK(!f.sch.set_split(true));
+    }
+    {
+        Fixture f;
+        f.cfg.n_spec = 15;
+        f.cfg.pipe_remote_drafter = true;
+        CHECK_OK(f.start());
+        CHECK(f.sch.set_split(true));
+
+        const uint64_t a = f.submit(8, 64);
+        const uint64_t b = f.submit(8, 64);
+        REQUIRE(f.step_req() != nullptr);
+        CHECK_EQ(f.sch.plan().e[0].seq, a);
+        REQUIRE(f.sch.step_sibling() != nullptr);
+        CHECK_EQ(f.sch.plan_next().e[0].seq, b);
+
+        /* Commit group A while group B is in flight, then install 15 relayed drafts on A. */
+        f.commit_plain(101);
+        int32_t d15[15];
+        for (int j = 0; j < 15; ++j) d15[j] = 500 + j;
+        CHECK_OK(f.sch.set_draft(a, d15, 15, nullptr));
+        f.sch.step_boundary();
+        f.sch.promote_next();
+
+        /* Group B is now the open step; step_sibling plans group A with all 15 verify drafts. */
+        CHECK_EQ(f.sch.plan().e[0].seq, b);
+        REQUIRE(f.sch.step_sibling() != nullptr);
+        CHECK_EQ(f.sch.plan_next().e[0].seq, a);
+        CHECK_EQ(f.sch.plan_next().e[0].n_spec, 15);
+    }
+}

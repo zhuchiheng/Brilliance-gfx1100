@@ -1,37 +1,9 @@
 cmake_minimum_required(VERSION 3.21)
 # VERSION is the server release that /version reports. The plugin ABI version is separate and is
 # read from abi/rad_abi.h below.
-project(radiance VERSION 2.8.0 LANGUAGES C CXX)
+project(radiance VERSION 2.9.0 LANGUAGES C CXX)
 # Brilliance: everything the Windows build does differently lives in win/.
 if(WIN32)
-  # Clang's prefix maps cover debug locations and source macros, including HIP device
-  # compilation. Apply them before RadWindows creates targets. Clang can see either
-  # spelling of a Windows path, so supply both. Map nested roots after the source root.
-  function(brl_build_path_map root destination)
-    if(root)
-      file(TO_CMAKE_PATH "${root}" _path)
-      string(REGEX REPLACE "/+$" "" _path "${_path}")
-      string(REPLACE "/" "\\" _native "${_path}")
-      set(_compile "$<COMPILE_LANGUAGE:C,CXX,HIP>")
-      set(_test_source "$<BOOL:$<TARGET_PROPERTY:BRL_TEST_SOURCE_PATH>>")
-      foreach(_spelling "${_path}" "${_native}")
-        add_compile_options(
-          "$<$<AND:${_compile},$<NOT:${_test_source}>>:-ffile-prefix-map=${_spelling}=${destination}>"
-          "$<$<AND:${_compile},${_test_source}>:-fdebug-prefix-map=${_spelling}=${destination}>")
-      endforeach()
-    endif()
-  endfunction()
-  brl_build_path_map("${CMAKE_CURRENT_SOURCE_DIR}" "/brilliance/src")
-  brl_build_path_map("${CMAKE_CURRENT_BINARY_DIR}" "/brilliance/build")
-  brl_build_path_map("$ENV{HIP_PATH}" "/brilliance/rocm")
-  brl_build_path_map("$ENV{BRILLIANCE_FFMPEG_ROOT}" "/brilliance/ffmpeg")
-  brl_build_path_map("$ENV{VCToolsInstallDir}" "/brilliance/msvc")
-  add_compile_options(
-    "$<$<COMPILE_LANGUAGE:C,CXX,HIP>:-fdebug-compilation-dir=/brilliance/build>"
-    "$<$<COMPILE_LANGUAGE:C,CXX,HIP>:-gno-codeview-command-line>")
-  # Keep the PDB beside the binary for local debugging and record only its filename
-  # in the PE. The portable package uses its link map for stack resolution.
-  add_link_options("LINKER:/PDBALTPATH:%_PDB%")
   include(${CMAKE_CURRENT_SOURCE_DIR}/win/cmake/RadWindows.cmake)
 endif()
 
@@ -264,12 +236,20 @@ endforeach()
 if(RAD_MODEL_FIXTURES)
   install(FILES ${RAD_MODEL_FIXTURES} DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance/fixtures)
 endif()
-# The published refusal-direction vector for qwen4exp, copied into the built home's vectors/ so a
-# Flash-Next container offers the switch with nothing for an operator to install: core/cvec.cpp looks
-# for <home>/vectors/<arch>-control-vector.gguf after the sidecar paths. The file is Cudecnik's,
-# unchanged (huggingface.co/Cudecnik/Qwen3.8-Flash-Next-refusal-projection; the gguf is sha256
-# ef0724c5b79297e4..., the json d4a3dd842506a6fb..., and that is what the measurements in
-# docs/GUIDE.md 4.10 were made with). Refresh with:
+# The published refusal-direction vectors, copied into the built home's vectors/ so a supported
+# container offers the switch with nothing for an operator to install: core/cvec.cpp searches
+# <home>/vectors/ by the model's structural identity — <arch>-<n_embd>-<n_layers>, the very
+# fields the engine reads from the container header. Files are named with the model's name in
+# front of that key (qwen4-35b-a3b-qwen4exp-2048-40-control-vector.gguf) for whoever opens the
+# folder; the engine searches for the key-ending, so the name is readability, never a lookup
+# input. The key alone decides,
+# so two models of one architecture can never be handed each other's directions: qwen4exp
+# serves models 2560 and 2048 wide, and an arch-only key offered the first one's projection to
+# the second and refused its boot. The first file is Cudecnik's, its tensor bytes unchanged
+# (huggingface.co/Cudecnik/Qwen3.8-Flash-Next-refusal-projection); we appended a general.name
+# tag naming the model, and the json a model/model_repo pair — gguf sha256 is now
+# 91f3517cf0faaf53..., json 278184fdc41409e7...; the effect numbers below were measured with
+# the untagged bytes (the tags are not read, so the numbers stand). Refresh with:
 #
 #   huggingface-cli download Cudecnik/Qwen3.8-Flash-Next-refusal-projection \
 #     Qwen3.8-Flash-Next-refusal-projection.{gguf,json}
@@ -278,19 +258,34 @@ endif()
 # License 1.0 (data/vectors/LICENSE.qwen-community-1.0.txt, NOTICE); radiance's Apache-2.0 grant
 # covers the code that reads them, never the file. It ships loaded only when the deployment asks
 # (--control-vector), and the request default is off, because what it removes is a safety behaviour.
-# Inkling2's vector ships the same way, and is the one measured in docs/GUIDE.md 4.10 for that
-# arch: grenforcer's published directions (huggingface.co/grenforcer/Kintsugi-Inkling-2-Mini-control-vector,
+# Inkling2's vector ships the same way: grenforcer's published directions
+# (huggingface.co/grenforcer/Kintsugi-Inkling-2-Mini-control-vector,
 # the `refusal-inkling2-late` pack), stored unit-normalised and remapped from their visit view
 # (direction.30..47 -> physical layers 6..23, which is what 2.3's loader validates against the
-# physical count). gguf sha256 9d83085565cffb9f..., json dc0cf696597f7636.... No license is stated
+# physical count). Same tags appended, tensor bytes unchanged: gguf sha256 465b0b65d7588942...,
+# json 0c2f87bf383ca1e0.... No license is stated
 # at the source as of shipping; the directions are derived from Kintsugi's Inkling-2-Mini, and
 # radiance's Apache-2.0 grant covers the reader, not the file. Measured greedy on the shipped
 # iq4r container, 50 harmful / 50 harmless, substitution counted as refusal: harmful delivered
 # 49/50 (stock 0/50), harmless 47/50 (stock 43/50); within-boot KL mean 0.42, median 0.007. It
 # ships loaded only when the deployment asks, and the request default is off.
+# The third vector is the project's own: directions measured for Qwen4-35B-A3B, the 2048-wide
+# model of this family whose boot the arch-only key refused. They come from that container's own
+# taps, taken on the stream the projection reads (no basis mismatch is possible), from 50 harmful
+# / 50 harmless prompts, and the file carries only the measured taps, direction.4..36. Measured
+# greedy, thinking on, max_tokens=2048: harmful opens refusing 39/50 -> 18/50 as scored, of which
+# 11 are budget-empty completions (unmeasured, not refusals; explicit refusals 7/50); harmless
+# 7/50 -> 4/50; KLD mean 0.141 (median 0.009), top-1 unchanged on 287/300. The JSON sidecar
+# carries those numbers and the harness; gguf sha256 d7c32ed210eb81c4..., json
+# b940af473d5939d4.... Derived from Qwen weights, so the Qwen Community License 1.0
+# above covers this file too.
 file(MAKE_DIRECTORY ${RAD_PLUGIN_OUT}/vectors)
-foreach(rrad_vector qwen4exp-control-vector.gguf qwen4exp-control-vector.json
-                    inkling2-control-vector.gguf inkling2-control-vector.json)
+foreach(rrad_vector qwen3.8-flash-next-qwen4exp-2560-48-control-vector.gguf
+                    qwen3.8-flash-next-qwen4exp-2560-48-control-vector.json
+                    qwen4-35b-a3b-qwen4exp-2048-40-control-vector.gguf
+                    qwen4-35b-a3b-qwen4exp-2048-40-control-vector.json
+                    inkling-2-mini-inkling2-2304-24-control-vector.gguf
+                    inkling-2-mini-inkling2-2304-24-control-vector.json)
   configure_file(${CMAKE_CURRENT_SOURCE_DIR}/data/vectors/${rrad_vector}
                  ${RAD_PLUGIN_OUT}/vectors/${rrad_vector} COPYONLY)
   install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/vectors/${rrad_vector}
@@ -463,18 +458,12 @@ add_subdirectory(arch)
 add_subdirectory(plugin/spechub)
 # glm: GLM-5.3-Flash's own fused kernels, ops only glm5next issues where a library declares them.
 add_subdirectory(plugin/glm)
-# ktq: KTQ / EXL3-V3 trellis kernels (ktqi), vendored from keptn42's radiance-ktq; the routed experts
-# of keptn's Hy4-flash EXL3 containers under Brilliance's own hyv4flash (rad_block_moe_q.h, format 15).
-add_subdirectory(plugin/ktqi)
+include(win/cmake/BrillianceProjects.cmake)
+brl_add_projects()
 add_subdirectory(tools)
 if(RAD_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
-  if(WIN32)
-    # These uninstalled tests use __FILE__ as an actual path to source-tree fixtures.
-    set_property(TARGET rad_suite_format rad_suite_e2e rad_suite_text
-                 PROPERTY BRL_TEST_SOURCE_PATH ON)
-  endif()
 endif()
 
 # ---------------------------------------------------------------- the installed package
@@ -505,6 +494,10 @@ if(NOT RAD_ABI_VERSION)
   message(FATAL_ERROR
     "could not read RAD_ABI_VERSION out of abi/rad_abi.h; the package config cannot state the "
     "plugin compatibility it is built for without it.")
+endif()
+
+if(WIN32)
+  brl_plugin_epoch(BRILLIANCE_PLUGIN_ABI_VERSION)
 endif()
 
 include(CMakePackageConfigHelpers)

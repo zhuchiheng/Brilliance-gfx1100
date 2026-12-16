@@ -1,0 +1,45 @@
+# Brilliance profile: Inkling 2 Mini IQ4R-V4 on ONE 16 GB card, a Radeon RX 9070 series or RX 9060 XT 16 GB (gfx1201 /
+# gfx1200). The 16 GB variant of inkling2-mini-iqr-v4-1card: the same model file and settings except
+#   placement: expert_tiered      the trunk, the KV cache and as many routed experts as fit stay on the
+#   host-pool-mib: 6144           card; the rest (about 2.7 GiB of the 11.6 GiB of experts) sit in a pinned
+#                                 host pool, read over PCIe in place, so decode is slower than on a 32 GB card.
+#   max-model-len 32768 x 2       two requests of up to 32K tokens (131,072 x 4 on a 32 GB card).
+#   gpu-memory-mib: 14336         the card in use is held to 14 GiB, counting what the driver, the desktop
+#                                 and other programs hold on it when the server starts, so the card keeps
+#                                 about 2 GiB for the desktop to grow. If this card also drives your
+#                                 monitors, close GPU-heavy apps; lower gpu-memory-mib if loading fails.
+#
+# Memory: measured 2026-12-12 on a Radeon AI PRO R9700 held to 14 GiB by this file: it loaded, answered,
+# accepted drafts and stopped cleanly with the card's use peaking at 13.12 GiB. It pins 8.0 GiB of system
+# RAM (the 6.4 GiB host pool, holding 3.2 GiB of routed experts and the token embedding, and 1.5 GiB
+# of prefix-cache checkpoints), so the PC needs that much free RAM beyond Windows and its other programs.
+#
+# See inkling2-mini-iqr-v4-1card.yaml for the model file, its licence and the rest of the settings. A 32 GB card (Radeon AI
+# PRO R9700) uses inkling2-mini-iqr-v4-1card.
+#
+# Reasoning: effort "none" (below) still reasons before the answer, 290-760 tokens before a 150-word
+# explanation, and a client's token limit counts it. With max_tokens 400 such a request can return no
+# answer text (finish "length"); send max_tokens 2000 or more.
+#
+#   .\serve.ps1 inkling2-mini-iqr-v4-1card-16g -Advise      the plan only: what goes where; loads nothing
+#   .\serve.ps1 inkling2-mini-iqr-v4-1card-16g
+# brilliance-fetch: StillDeadcode/inkling-2-mini-iq4r-v4 e1eca628d2c9b855d82e0e402a0f1e2d1c54f49e inkling-2-mini-iq4r-v4.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+memory:
+  gpu-memory-mib: 14336
+models:
+  inkling2-mini:
+    model: D:/models/hf/StillDeadcode/inkling-2-mini-iq4r-v4/inkling-2-mini-iq4r-v4.rad
+    tp: 1
+    max-num-seqs: 2
+    placement: expert_tiered
+    host-pool-mib: 6144
+    max-model-len: 32768
+    kv-cache-dtype: i8
+    num-speculative-tokens: 7
+    draft-window: adaptive
+    draft-hybrid: off
+    checkpoint-draft-window: true
+    chat-template-kwargs: {"reasoning_effort": "none"}

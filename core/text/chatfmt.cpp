@@ -159,12 +159,8 @@ int content_close_check(const ChatFormat& f, std::string* why) {
     return RAD_OK;
 }
 
-/* Does the template write an argument's value on lines of its own? Then one newline at each end
- * is the tags' (ChatFormat::value_newlines). A template that writes it flush against its tags
- * (`<arg_value>VALUE</arg_value>`) leaves those newlines to the value; reading them as the tags'
- * would drop a written file's last line break. A render that fails counts as own lines. */
-bool value_on_own_lines(const common_chat_template& tmpl, const ChatFormat& c) {
-    static const char* const kValue = "RADIANCE_VALUE_PROBE";
+constexpr const char* kValue = "RADIANCE_VALUE_PROBE";
+std::string render_probe_call(const common_chat_template& tmpl) {
     ojson call = { { "id", "call_0" }, { "type", "function" } };
     call["function"] = { { "name", "probe" }, { "arguments", { { "arg", kValue } } } };
     ojson reply = { { "role", "assistant" }, { "content", "" } };
@@ -177,9 +173,34 @@ bool value_on_own_lines(const common_chat_template& tmpl, const ChatFormat& c) {
     template_params tp;
     tp.messages = ojson::array({ ojson{ { "role", "user" }, { "content", "hi" } }, reply });
     tp.tools = ojson::array({ tool });
-    const std::string r = autoparser::apply_template(tmpl, tp);
+    return autoparser::apply_template(tmpl, tp);
+}
+
+/* Does the template write an argument's value on lines of its own? Then one newline at each end
+ * is the tags' (ChatFormat::value_newlines). A template that writes it flush against its tags
+ * (`<arg_value>VALUE</arg_value>`) leaves those newlines to the value; reading them as the tags'
+ * would drop a written file's last line break. A render that fails counts as own lines. */
+bool value_on_own_lines(const common_chat_template& tmpl, const ChatFormat& c) {
+    const std::string r = render_probe_call(tmpl);
     const std::string flush = c.arg_name_suffix + c.arg_value_prefix + kValue + c.arg_value_suffix;
     return r.find(flush) == std::string::npos;
+}
+
+bool hermes_call(const common_chat_template& tmpl) {
+    std::string reply;
+    try { reply = render_probe_call(tmpl); }
+    catch (const std::exception&) { return false; }
+    constexpr std::string_view open = "<tool_call>";
+    const size_t at = reply.rfind(open);
+    if (at == std::string::npos) return false;
+    const size_t start = at + open.size();
+    const size_t end = reply.find("</tool_call>", start);
+    if (end == std::string::npos) return false;
+    const Json call = Json::parse_container(std::string_view(reply).substr(start, end - start));
+    return call.is_object() && call.size() == 2 && call.contains("name") &&
+           call.at("name") == "probe" && call.contains("arguments") &&
+           call.at("arguments").is_object() && call.at("arguments").contains("arg") &&
+           call.at("arguments").at("arg") == kValue;
 }
 
 }  /* namespace */
@@ -326,8 +347,11 @@ int chat_format_check(const ChatFormat& f, std::string* why) {
             if (f.object_args_key.find_first_of("\"\\") != std::string::npos)
                 return no("object_args_key " + show(f.object_args_key) + " holds a quote or a "
                           "backslash");
-            if (f.name_suffix.empty())
-                return no("object_args_key needs a name_suffix: the envelope begins after it");
+            if (f.name_suffix.empty() && (!f.message_open.empty() || !f.call_open.empty() ||
+                                          trim_ws(f.name_prefix) != f.name_prefix ||
+                                          f.call_end.empty() || f.object_args_key == "name"))
+                return no("object_args_key without name_suffix needs distinct keys and a single "
+                          "trimmed opener with a closing tag");
         }
         const int st = object_check(f, why);
         if (st < 0) return st;
@@ -476,7 +500,19 @@ int chat_format_from_template(const std::string& jinja, const std::string& bos,
         const bool calls = t.format.mode != autoparser::tool_format::NONE &&
                            a.jinja_caps.supports_tool_calls;
         std::string refuse;
-        if (calls) {
+        const bool hermes = calls && (t.format.mode == autoparser::tool_format::JSON_NATIVE ||
+                                      t.format.mode == autoparser::tool_format::TAG_WITH_JSON) &&
+                            hermes_call(tmpl);
+        if (hermes) {
+            ChatFormat candidate = f;
+            candidate.args_form = ChatArgs::Object;
+            candidate.name_prefix = "<tool_call>";
+            candidate.call_end = "</tool_call>";
+            candidate.object_args_key = "arguments";
+            candidate.triggers.push_back(candidate.name_prefix);
+            if (candidate.has_reasoning()) candidate.reasoning_breaks.push_back(candidate.name_prefix);
+            if (chat_format_check(candidate, &refuse) == RAD_OK) f = std::move(candidate);
+        } else if (calls) {
             if (t.format.mode == autoparser::tool_format::JSON_NATIVE)
                 refuse = "the template writes each call as a JSON object";
             else if (t.format.mode == autoparser::tool_format::TAG_WITH_JSON)
@@ -489,7 +525,7 @@ int chat_format_from_template(const std::string& jinja, const std::string& bos,
             else if (!t.arguments.separator.empty())
                 refuse = "the template separates arguments with " + show(t.arguments.separator);
         }
-        if (calls && refuse.empty()) {
+        if (calls && !hermes && refuse.empty()) {
             ChatFormat c = f;
             c.section_open     = t.format.section_start;
             c.section_close    = t.format.section_end;
@@ -553,7 +589,10 @@ std::string chat_format_describe(const ChatFormat& f) {
     if (!f.message_open.empty()) s += "; messages open with " + show(f.message_open);
     if (f.has_tools() && !f.section_open.empty())
         s += "; section " + show(f.section_open) + ".." + show(f.section_close);
-    if (f.has_tools() && f.object_args()) {
+    if (f.json_envelope_only()) {
+        s += "; calls " + show(f.name_prefix) + " {\"name\":NAME,\"" + f.object_args_key +
+             "\":OBJECT} " + show(f.call_end);
+    } else if (f.has_tools() && f.object_args()) {
         s += "; calls " + show(f.call_open) + show(f.name_prefix) + "NAME" + show(f.name_suffix) +
              " {OBJECT";
         if (!f.object_string_open.empty())
@@ -785,20 +824,35 @@ std::string until_pattern(const std::vector<std::string>& delims) {
 /* The generic JSON rules the vendored generator emits whenever a schema types an argument or
  * document. Nothing references them (the schema's own rules constrain), but they are emitted so
  * the output compares byte for byte with the vendored grammar. */
-void add_json_rules(const common_grammar_builder& b) {
-    b.add_rule("json-array", "\"[\" space (\"]\" | json-value (\",\" space json-value)* space "
-                             "\"]\") space");
-    b.add_rule("json-bool", "(\"true\" | \"false\") space");
-    b.add_rule("json-null", "\"null\" space");
-    b.add_rule("json-number", "\"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ((\"e\" | \"E\") "
-                              "[+-]? [0-9]+)? space");
-    b.add_rule("json-object", "\"{\" space (\"}\" | json-string space \":\" space json-value "
-                              "(space \",\" space json-string space \":\" space json-value)* "
-                              "space \"}\") space");
-    b.add_rule("json-string", "\"\\\"\" ( [^\"\\\\] | \"\\\\\" ( [\"\\\\/ bfnrt] | \"u\" "
-                              "[0-9a-fA-F]{4} ) )* \"\\\"\" space");
-    b.add_rule("json-value", "json-object | json-array | json-string | json-number | json-bool | "
-                             "json-null");
+void add_json_rules(const common_grammar_builder& b, uint8_t mask = COMMON_SCHEMA_TYPE_ALL) {
+    /* json-object and json-array reference json-value, which pulls in every json-* rule. */
+    const bool structured =
+        mask == COMMON_SCHEMA_TYPE_ALL ||
+        (mask & (COMMON_SCHEMA_TYPE_OBJECT | COMMON_SCHEMA_TYPE_ARRAY)) != 0;
+    if (structured) {
+        b.add_rule("json-array", "\"[\" space (\"]\" | json-value (\",\" space json-value)* space "
+                                 "\"]\") space");
+        b.add_rule("json-bool", "(\"true\" | \"false\") space");
+        b.add_rule("json-null", "\"null\" space");
+        b.add_rule("json-number", "\"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ((\"e\" | \"E\") "
+                                  "[+-]? [0-9]+)? space");
+        b.add_rule("json-object", "\"{\" space (\"}\" | json-string space \":\" space json-value "
+                                  "(space \",\" space json-string space \":\" space json-value)* "
+                                  "space \"}\") space");
+        b.add_rule("json-string", "\"\\\"\" ( [^\"\\\\] | \"\\\\\" ( [\"\\\\/ bfnrt] | \"u\" "
+                                  "[0-9a-fA-F]{4} ) )* \"\\\"\" space");
+        b.add_rule("json-value", "json-object | json-array | json-string | json-number | json-bool | "
+                                 "json-null");
+        return;
+    }
+    if (mask & COMMON_SCHEMA_TYPE_BOOLEAN)
+        b.add_rule("json-bool", "(\"true\" | \"false\") space");
+    if (mask & COMMON_SCHEMA_TYPE_NULL)
+        b.add_rule("json-null", "\"null\" space");
+    if (mask & COMMON_SCHEMA_TYPE_NUMBER)
+        b.add_rule("json-number", "\"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ((\"e\" | \"E\") "
+                                  "[+-]? [0-9]+)? space");
+    /* COMMON_SCHEMA_TYPE_INTEGER alone adds no named rule: the vendored generator writes it inline. */
 }
 
 /* The object family's argument object in its dialect: JSON, or strings between the declared
@@ -1243,12 +1297,22 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
             const bool widen = f.value_newlines && req.parallel_tool_calls;
             const std::string value_text = widen ? "value-text" : "until-suffix";
             std::vector<G> choices;
-            bool typed = false;
+            uint8_t json_rules = COMMON_SCHEMA_TYPE_NONE;
             for (const auto& tool : tools) {
                 if (!chat_function_tool(tool)) continue;
                 const auto& fn = tool.at("function");
                 const std::string name = fn.at("name");
                 if (!req.only_tool.empty() && name != req.only_tool) continue;
+                if (f.json_envelope_only()) {
+                    const G gap = alt({ space(), lit("\r\n") });
+                    G call = seq({ lit(f.name_prefix), gap, lit("{"), space(),
+                                   lit("\"name\""), space(), lit(":"), space(),
+                                   lit(Json(name).dump()), space(), lit(","), space(),
+                                   lit(Json(f.object_args_key).dump()), space(), lit(":"), space(),
+                                   rule_ref("obj-object"), space(), lit("}"), gap, lit(f.call_end) });
+                    choices.push_back(rule_ref(b.add_rule("tool-" + name, render(call))));
+                    continue;
+                }
                 if (f.object_args()) {
                     /* The name, then the object; the object's own closing brace may be all
                      * that ends the call. */
@@ -1282,23 +1346,48 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                      * (vendor/patches/0012, 0014). A required one goes through the schema and is
                      * refused there by name. */
                     if (!required.count(pname) && info.unsatisfiable(pschema)) continue;
-                    G value;
-                    /* A format whose tag types the value writes the JSON tag before a JSON
-                     * value; the string tag otherwise. */
-                    const std::string* vprefix = &f.arg_value_prefix;
-                    if (f.other_value != ChatValue::Json || info.resolves_to_string(pschema)) {
-                        value = wrap(rule_ref(value_text));
+                    const uint8_t types = f.other_value == ChatValue::Json
+                                              ? info.allowed_types(pschema)
+                                              : uint8_t(COMMON_SCHEMA_TYPE_STRING);
+                    const bool can_string = (types & COMMON_SCHEMA_TYPE_STRING) != 0;
+                    const uint8_t non_string = types & ~COMMON_SCHEMA_TYPE_STRING;
+                    G open_arg = wrap(seq({ lit(f.arg_prefix), wrap(lit(pname)),
+                                            lit(f.arg_name_suffix) }));
+                    G arm;
+                    if (f.other_value != ChatValue::Json ||
+                        (can_string && non_string == COMMON_SCHEMA_TYPE_NONE)) {
+                        arm = wrap(seq({ open_arg, lit(f.arg_value_prefix),
+                                         wrap(rule_ref(value_text)),
+                                         wrap(lit(f.arg_value_suffix)) }));
                     } else {
-                        typed = true;
                         const std::string sch = b.add_schema(
                             "tool-" + name + "-arg-" + pname + "-schema", pschema);
-                        value = alt({ seq({ wrap(leaf(sch)), space() }), wrap(rule_ref(value_text)) });
-                        if (f.typed_tags()) vprefix = &f.arg_json_value_prefix;
+                        G json_val = alt({ seq({ wrap(leaf(sch)), space() }),
+                                           wrap(rule_ref(value_text)) });
+                        if (!can_string || types == COMMON_SCHEMA_TYPE_ALL) {
+                            json_rules = COMMON_SCHEMA_TYPE_ALL;
+                            const std::string& vprefix = f.typed_tags() ? f.arg_json_value_prefix
+                                                                        : f.arg_value_prefix;
+                            arm = wrap(seq({ open_arg, lit(vprefix), json_val,
+                                             wrap(lit(f.arg_value_suffix)) }));
+                        } else if (f.typed_tags()) {
+                            json_rules = COMMON_SCHEMA_TYPE_ALL;
+                            /* A mixed union under typed tags may carry either tag: the string tag
+                             * for raw text, or the JSON tag for a typed value. */
+                            G str_branch = seq({ lit(f.arg_value_prefix),
+                                                 wrap(rule_ref(value_text)) });
+                            G json_branch = seq({ lit(f.arg_json_value_prefix), json_val });
+                            arm = wrap(seq({ open_arg, alt({ str_branch, json_branch }),
+                                             wrap(lit(f.arg_value_suffix)) }));
+                        } else {
+                            json_rules |= (non_string & (COMMON_SCHEMA_TYPE_OBJECT |
+                                                         COMMON_SCHEMA_TYPE_ARRAY))
+                                              ? uint8_t(COMMON_SCHEMA_TYPE_ALL)
+                                              : non_string;
+                            arm = wrap(seq({ open_arg, lit(f.arg_value_prefix), json_val,
+                                             wrap(lit(f.arg_value_suffix)) }));
+                        }
                     }
-                    G arm = wrap(seq({ wrap(seq({ lit(f.arg_prefix), wrap(lit(pname)),
-                                                  lit(f.arg_name_suffix) })),
-                                       lit(*vprefix), value,
-                                       wrap(lit(f.arg_value_suffix)) }));
                     /* The builder numbers a name taken by a different rule (tools or arguments
                      * whose names differ only in punctuation), so every reference uses the name
                      * it returns. */
@@ -1341,7 +1430,7 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                     throw std::invalid_argument("tool_choice requires a tool call, but no function tools were declared");
                 return;
             }
-            if (typed) add_json_rules(b);
+            if (json_rules != COMMON_SCHEMA_TYPE_NONE) add_json_rules(b, json_rules);
             if (!choices.empty() && f.object_args()) {
                 add_object_rules(b, f);
             } else if (!choices.empty()) {

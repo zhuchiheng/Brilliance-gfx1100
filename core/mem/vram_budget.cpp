@@ -237,6 +237,15 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     int64_t held_out = 0;
     for (const VramFacts& f : per_rank) held_out = std::max(held_out, f.held_out);
     b.already_held = std::max<int64_t>(b.capacity - freeb - held_out, 0);
+    /* Brilliance (issue #22): the binding card's other processes beyond the free reading, already
+     * off its `free`, so inside already_held; named apart in the report. */
+    if (!claimed && bind < per_rank.size())
+        b.others_hidden = std::min(std::max<int64_t>(per_rank[bind].others_hidden, 0), b.already_held);
+    const std::string held_why = b.others_hidden > 0
+        ? fmt("%s measured + %s other processes hold beyond the free reading\n"
+              "                                  (Windows' counters: the free reading left them out)",
+              humanb(b.already_held - b.others_hidden).c_str(), humanb(b.others_hidden).c_str())
+        : std::string();
 
     /* What is left after the fixed terms. */
     b.drift = kDriverDrift;
@@ -273,7 +282,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
         b.report = fmt(
             "VRAM does not cover the fixed costs before a single pool is sized:\n"
             "  card total         %10s\n"
-            "  already held       %10s   (driver context, code objects, anything else on the card)\n"
+            "  already held       %10s   %s\n"
             "  driver drift       %10s   (what that moves by after it is read)\n"
             "  %s %10s\n"
             "  activation arena   %10s   (buffer plan + kernel scratch)\n"
@@ -283,7 +292,10 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
             "  ------------------------------\n"
             "  short by           %10s\n"
             "%s",
-            humanb(b.capacity).c_str(), humanb(b.already_held).c_str(), humanb(b.drift).c_str(),
+            humanb(b.capacity).c_str(), humanb(b.already_held).c_str(),
+            held_why.empty() ? "(driver context, code objects, anything else on the card)"
+                             : held_why.c_str(),
+            humanb(b.drift).c_str(),
             per_card ? "card reserve (max)" : "--gpu-headroom-mib",
             humanb(b.headroom).c_str(), humanb(b.arena).c_str(), humanb(b.staging).c_str(),
             humanb(b.queues).c_str(), b.n_queues, humanb(b.queue_bytes).c_str(),
@@ -495,7 +507,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     b.report = fmt(
         "VRAM budget, per card:\n"
         "%s"
-        "  already held       %10s   measured: driver context, code objects, anything else resident\n"
+        "  already held       %10s   %s\n"
         "  driver drift       %10s   what that moves by after it is read: kept free\n"
         "  activation arena   %10s   computed from the buffer plan\n"
         "  step staging       %10s   the step batch's block tables and media staging, and the\n"
@@ -517,7 +529,10 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
         "  vram_kv            %10s   %s\n"
         "  unclaimed          %10s   the headroom, the unusable above, and what MiB rounding\n"
         "                                  could not place\n",
-        cap_line.c_str(), humanb(b.already_held).c_str(), humanb(b.drift).c_str(),
+        cap_line.c_str(), humanb(b.already_held).c_str(),
+        held_why.empty() ? "measured: driver context, code objects, anything else resident"
+                         : held_why.c_str(),
+        humanb(b.drift).c_str(),
         humanb(b.arena).c_str(), humanb(b.staging).c_str(),
         humanb(b.queues).c_str(), b.n_queues, humanb(b.queue_bytes).c_str(), humanb(b.prefetch).c_str(),
         shared ? "left to the host" : cfg.card_headroom_mib.empty()

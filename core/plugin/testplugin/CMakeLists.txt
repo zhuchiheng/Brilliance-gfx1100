@@ -18,6 +18,13 @@ target_compile_definitions(radtest_badabi PRIVATE RADTEST_BADABI=1)
 rad_add_plugin(radtest_badlayout testkernels/bad SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/testplugin.cc)
 target_compile_definitions(radtest_badlayout PRIVATE RADTEST_BADLAYOUT=1)
 
+if(WIN32)
+  foreach(variant IN ITEMS vanilla untagged magic short probe batch padding)
+    rad_add_plugin(radtest_${variant} testkernels/sdk SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/sdk_fixture.cc)
+    target_compile_definitions(radtest_${variant} PRIVATE RADTEST_${variant}=1)
+  endforeach()
+endif()
+
 # Two architecture plugins claiming one architecture id: the first is identified, the second
 # refused.
 rad_add_plugin(radtest_arch testarch SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/testplugin.cc)

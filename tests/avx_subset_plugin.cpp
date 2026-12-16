@@ -10,7 +10,7 @@
 #include "rad_abi.h"
 #include "rad_abi_layout.h"
 
-#include <dlfcn.h>
+#include "../core/plugin/plugin_dlopen.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -34,7 +34,7 @@ const Subset& subset() {
     static const Subset s = [] {
         Subset r;
         const char* path = std::getenv("RAD_SUBSET_OF");
-        void* h = path ? dlopen(path, RTLD_NOW | RTLD_LOCAL) : nullptr;
+        void* h = path ? rad::plugin_dlopen(path, RTLD_NOW | RTLD_LOCAL) : nullptr;
         if (!h) {
             std::fprintf(stderr, "avx_subset_plugin: set RAD_SUBSET_OF to libref.so\n");
             return r;

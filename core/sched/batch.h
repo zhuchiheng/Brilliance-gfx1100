@@ -108,7 +108,7 @@ struct StepPlan {
     /* The batch split (Scheduler::set_split, scheduler.h): the group of sequences whose rows the
      * step carries, 0 or 1; -1 when the step carries whatever is running (the split off, and
      * every drafter pass). */
-    int32_t group = -1;
+    int32_t group = -1;  // PP2XTP2: hugypufy
     /* --prefill-interleave, as the step was planned (Scheduler::step_impl): whether its rows were
      * held to decode (and how many prefill rows sat it out), and whether sequences decoded in its
      * group. A step planned behind an open one arms or spends the hold when it opens
@@ -122,7 +122,7 @@ struct StepPlan {
         n_tok = 0; phase = RAD_PHASE_DECODE; draft_pass = 0; tok_shift = 0; n_spec = 0;
         spec_is_tree = false; max_q_len = 0; max_ctx_len = 0; n_seq_decode = 0; n_tok_decode = 0;
         layer_lo = 0; layer_hi = 0; slice_j = 0; slice_m = 0; slice_last = false;
-        group = -1; hold = false; decoding = false; held_n = 0;
+        group = -1; hold = false; decoding = false; held_n = 0;  // PP2XTP2: hugypufy
     }
 };
 
@@ -149,10 +149,12 @@ public:
     int  init(Program& prog, const Config& cfg, const ChunkGeometry& geo,
               const KVGeom& kvg, const std::vector<RankIO>& ranks);
     void fini();
+    ~BatchBuilder();
 
     /* Bytes init() allocates on each rank's card (the step slab and, with an encoder, the media
      * regions), computed without allocating, for the VRAM budget. -1 if init() would refuse. */
-    static int64_t device_bytes(Program& prog, const Config& cfg, const KVGeom& kvg);
+    static int64_t device_bytes(Program& prog, const Config& cfg, const KVGeom& kvg,
+                                int64_t* shared_host_bytes = nullptr);
 
     /* Cause of a null return from build(): status == RAD_OK means the plan was empty (nothing to
      * do); status < 0 means staging failed. When seq != 0 the failure belongs to that single
@@ -180,6 +182,11 @@ public:
     void set_ckpt_cut(bool on) { ckpt_cut_on_ = on; }
     /* Attach per-engine CAST routing state (null for non-CAST deployments). */
     void set_cvec_cast(CvecCastState* st) { cvec_cast_ = st; }
+    /* Brilliance (abi/rad_reasoning_rows.h): the program reads rows' reasoning phase. */
+    bool reasoning_rows_on() const { return reasoning_rows_on_; }
+    /* The reasoning mask of the pass `b` is one of this builder's batches for (null when it has
+     * none); false when `b` is not this builder's. */
+    bool reasoning_for(const RadBatch* b, const uint8_t** mask) const;
 
     /* The last build's slab and offsets on one rank, for the advance. The caller supplies mode,
      * round, slot state and inputs (advance.h). */
@@ -348,6 +355,8 @@ private:
         std::vector<std::vector<RadKVStream>>     stream;
         std::vector<RadBatch>                     batch;
         std::vector<int32_t>                      kv_used_max_h;
+        std::vector<uint8_t>                      reasoning;   /* [max_tok] when reasoning_rows_on_ */
+        bool                                      reasoning_live = false;
         /* The build's sequences in row order (step_seqs); none for an encoder pass. */
         std::vector<uint64_t>                     seqs;
         bool                                      has_seqs = false;
@@ -448,6 +457,7 @@ private:
     bool                   ckpt_cut_on_ = false;   /* set_ckpt_cut */
     /* The engine serves runtime LoRA adapters (Config::lora): the batch carries each row's slot. */
     bool                   lora_on_ = false;
+    bool                   reasoning_rows_on_ = false;
     /* The trunk's window group (RAD_KV_WINDOW, not a drafter's), -1 for none: a run read both ways
      * is attended on sliding layers, over this group's block table, so RadBatch::bidi_used counts
      * from that table's first position (build()). */
@@ -487,13 +497,15 @@ private:
     int  layout(Program& prog, const Config& cfg);
     /* Fill the set's groups and sizes (dev_bytes, host_bytes) without reserving anything. */
     void size_set(Set& s, const std::vector<KVGroupInfo>& groups);
+    int64_t ring_bytes(const Set& set, int64_t* ranges = nullptr) const;
     int  alloc_set(Set& s, const std::vector<KVGroupInfo>& groups);
     void free_set(Set& s);
     /* Point every h_* at host staging based at `base`, and every d_* at rank 0's slab. */
     void carve(Set& s, char* base);
     /* Reserve `need` bytes of the ring, waiting for old uploads when it is full. */
     int  reserve(int64_t need, int64_t* off);
-    int  run_derivations(const StepPlan& plan, Set& s, int32_t step, int64_t n_out, const int32_t*& tail);
+    int  run_derivations(const StepPlan& plan, Set& s, int32_t step, int64_t n_out, int32_t ckpt_cut,
+                         const int32_t*& tail);
     int  build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o,
                       uint64_t* bad_seq = nullptr);
 };

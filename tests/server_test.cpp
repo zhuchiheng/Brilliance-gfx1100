@@ -2124,7 +2124,7 @@ TEST(usage_reports_the_reasoning_tokens_inside_completion_tokens) {
     }
     {
         Fixture f;
-        f.tmpl.think_close = "</t>";       /* four tokens: not a countable block */
+        f.tmpl.think_close = "</thinkx>";
         f.tmpl.think_starts_open = true;
         HttpResponse r = chat_post(f, 
                                 R"({"messages":[{"role":"user","content":"hi"}]})");
@@ -2219,13 +2219,13 @@ TEST(a_thinking_budget_reaches_the_engine_or_is_refused_by_name) {
     }
 
     Fixture multi;
-    multi.tmpl.think_close = "</t>";
+    multi.tmpl.think_close = "</thinkx>";
     multi.tmpl.think_starts_open = true;
     HttpResponse r = chat_post(multi, 
                                 R"({"messages":[{"role":"user","content":"hi"}],
                                     "thinking_token_budget":5})");
     CHECK_EQ(r.status, 400);
-    CHECK(json::parse(r.body)["error"]["message"].get<std::string>().find("4 tokens") !=
+    CHECK(json::parse(r.body)["error"]["message"].get<std::string>().find("9 tokens") !=
           std::string::npos);
 
     Fixture none;
@@ -2674,6 +2674,79 @@ TEST(a_dropped_non_streaming_request_cancels_too) {
     CHECK_EQ(r.status, 499);
     CHECK(f.sched.saw_cancel());
     CHECK_EQ(f.srv->in_flight(), 0LL);
+}
+
+TEST(split_reasoning_markers_reach_the_sampler_and_count_in_both_response_modes) {
+    for (const std::string close : { "</t>", "</think>" }) {
+        for (bool stream : { false, true }) {
+            Fixture f;
+            f.tmpl.think_open = "<think>";
+            f.tmpl.think_close = close;
+            f.tmpl.think_starts_open = close.size() == 4;
+            const std::string block = (f.tmpl.think_starts_open ? "" : f.tmpl.think_open) +
+                                      std::string("abc") + close;
+            f.sched.reply = block + "answer";
+            json body = json::parse(R"({"messages":[{"role":"user","content":"hi"}],
+                                       "reasoning":{"min_tokens":3,"max_tokens":3}})");
+            body["max_tokens"] = (int)block.size();
+            CHECK_EQ(chat_post(f, body.dump()).status, 400);
+            body["max_tokens"] = 32;
+            if (stream) {
+                body["stream"] = true;
+                body["stream_options"]["include_usage"] = true;
+            }
+            HttpResponse response = chat_post(f, body.dump());
+            REQUIRE_EQ(response.status, 200);
+            json result;
+            if (stream) {
+                const auto parts = parse_sse_ok(drain(response));
+                REQUIRE(parts.size() >= 2);
+                result = json::parse(parts[parts.size() - 2]);
+            } else result = json::parse(response.body);
+            CHECK_EQ(result["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>(),
+                     (int)block.size());
+            f.sched.join_all();
+            CHECK_EQ(f.sched.last_sp.reasoning.effective_close_len(), (int)close.size());
+            CHECK_EQ(f.sched.last_sp.thinking_budget, 3);
+        }
+    }
+}
+
+TEST(disconnect_during_a_partial_reasoning_closer_releases_the_request) {
+    for (bool stream : { false, true }) {
+        Fixture f;
+        f.tmpl.think_starts_open = true;
+        f.tmpl.think_close = "</think>";
+        f.sched.reply = "a</";
+        f.sched.hang = true;
+        HttpRequest request;
+        request.method = "POST";
+        request.path = "/v1/chat/completions";
+        request.body = stream ? R"({"messages":[{"role":"user","content":"hi"}],"thinking_budget":1,"stream":true})"
+                              : R"({"messages":[{"role":"user","content":"hi"}],"thinking_budget":1})";
+        std::atomic<bool> gone{false};
+        request.closed = [&gone] { return gone.load(); };
+        if (stream) {
+            auto response = f.srv->router().dispatch(request);
+            REQUIRE(response.streaming());
+            std::string chunk;
+            for (int pull = 0; pull < 4; ++pull) response.next(chunk);
+            gone.store(true);
+            CHECK(!response.next(chunk));
+            response.on_close(false);
+        } else {
+            std::thread hangup([&gone] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                gone.store(true);
+            });
+            auto response = f.srv->router().dispatch(request);
+            hangup.join();
+            CHECK_EQ(response.status, 499);
+        }
+        f.sched.join_all();
+        CHECK(f.sched.saw_cancel());
+        CHECK_EQ(f.srv->in_flight(), 0LL);
+    }
 }
 
 TEST(a_full_admission_queue_is_429_with_retry_after) {
@@ -3434,12 +3507,25 @@ TEST(the_keyless_remote_access_warning_names_the_risks_and_the_bind_address) {
     CHECK(has(one, "listens on 192.168.1.5"));
 }
 
+TEST(the_model_card_reports_the_effective_limits_and_busy_card_notice) {
+    Fixture fixture(Fixture::Tweak{[](ServerOptions& options, Deps&) {
+        options.max_ctx = 32768;
+        options.max_seqs = 1;
+        options.vram_fit_notice = "Reading experts from disk can make responses much slower.";
+    }});
+    const json card = json::parse(fixture.get("/v1/models").body)["data"][0];
+    CHECK_EQ(card["max_model_len"], 32768);
+    CHECK_EQ(card["capabilities"]["max_num_seqs"], 1);
+    CHECK_EQ(card["capabilities"]["vram_fit_notice"], "Reading experts from disk can make responses much slower.");
+}
+
 TEST(the_model_entry_and_server_info_report_the_same_capabilities) {
     Fixture f;
     const json info = json::parse(f.get("/server_info").body)["capabilities"];
     const json list = json::parse(f.get("/v1/models").body)["data"][0]["capabilities"];
     const json one  = json::parse(f.get("/v1/models/test-model").body)["capabilities"];
     CHECK(info.is_object());
+    CHECK(!info.contains("vram_fit_notice"));
     CHECK(list == info);
     CHECK(one == info);
     /* Read per request, not frozen at startup: a template that takes no tools says so. */
@@ -3689,6 +3775,11 @@ TEST(version_load_and_ping_answer_the_shapes_clients_read) {
     CHECK_EQ(v.status, 200);
     /* vLLM's key; a client checking compatibility reads exactly this one. */
     CHECK(has(v.body, "\"version\""));
+#ifdef _WIN32
+    const auto version = json::parse(v.body);
+    CHECK(version.at("abi_version") == 50);
+    CHECK(version.at("brilliance").at("windows_plugin_abi") == 1);
+#endif
 
     HttpResponse l = f.get("/load");
     CHECK_EQ(l.status, 200);
@@ -4413,6 +4504,198 @@ TEST(an_anthropic_request_becomes_the_chat_request_it_means) {
     CHECK_EQ(e.param, std::string("output_config.format"));
 }
 
+/* Brilliance (issue #26): a tool_reference block inside a tool_result (Anthropic's custom tool
+ * search shape, which Claude Code's ToolSearch sends) becomes a note naming the tool: loaded when
+ * the request carries the tool, unavailable when it does not, never a refusal, because the block
+ * stays in the history and a refusal would fail every later turn. Other unknown inner blocks are
+ * still refused by name. */
+TEST(an_anthropic_tool_reference_becomes_a_note_naming_the_tool) {
+    OaiLimits lim;
+    std::string chat, label;
+    ApiError e;
+    auto req = [](const std::string& result_content) {
+        return std::string(R"({"model":"x","max_tokens":9,
+            "tools":[{"name":"ToolSearch","description":"d","input_schema":{"type":"object"}},
+                     {"name":"mcp__rea__compare_web_captures","description":"d",
+                      "input_schema":{"type":"object","properties":{"a":{"oneOf":[{"type":"string"},{"type":"integer"}]}}},
+                      "defer_loading":true}],
+            "messages":[
+              {"role":"user","content":"compare"},
+              {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"ToolSearch",
+                                              "input":{"query":"select:mcp__rea__compare_web_captures"}}]},
+              {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":)") +
+               result_content + "}]}]}";
+    };
+    auto tool_msg = [&](const std::string& c) {
+        const json j = json::parse(c);
+        for (const json& m : j["messages"])
+            if (m.value("role", "") == "tool") return m;
+        return json();
+    };
+
+    /* The tool is carried: the note says it can be called, and the deferred tool, which the
+     * reference loads, is a function of the chat request. */
+    CHECK_OK(anthropic_to_chat(req(R"([{"type":"tool_reference","tool_name":"mcp__rea__compare_web_captures"}])"),
+                               lim, &chat, &label, &e));
+    json t = tool_msg(chat);
+    CHECK_EQ(t.value("tool_call_id", ""), std::string("t1"));
+    CHECK(t["content"].is_string());
+    CHECK(has(t["content"].get<std::string>(), "\"mcp__rea__compare_web_captures\" is loaded"));
+    const json c = json::parse(chat);
+    REQUIRE(c["tools"].size() == 2);
+    CHECK_EQ(c["tools"][1]["function"].value("name", ""), std::string("mcp__rea__compare_web_captures"));
+
+    /* Beside text, in order, on lines of their own. */
+    CHECK_OK(anthropic_to_chat(req(R"([{"type":"text","text":"Found 2 tools."},
+                                       {"type":"tool_reference","tool_name":"ToolSearch"},
+                                       {"type":"tool_reference","tool_name":"mcp__rea__compare_web_captures"}])"),
+                               lim, &chat, &label, &e));
+    const std::string s = tool_msg(chat)["content"].get<std::string>();
+    CHECK(s.starts_with("Found 2 tools.\nTool \"ToolSearch\" is loaded"));
+    CHECK(has(s, "\nTool \"mcp__rea__compare_web_captures\" is loaded"));
+
+    /* A tool the request does not carry is named as unavailable, not refused. */
+    CHECK_OK(anthropic_to_chat(req(R"([{"type":"tool_reference","tool_name":"gone_tool"}])"),
+                               lim, &chat, &label, &e));
+    CHECK(has(tool_msg(chat)["content"].get<std::string>(),
+              "\"gone_tool\" was referenced, but this request does not carry its definition"));
+
+    /* With an image beside it, the result stays parts, the note a text part. */
+    CHECK_OK(anthropic_to_chat(req(R"([{"type":"image","source":{"type":"url","url":"https://x/y.png"}},
+                                       {"type":"tool_reference","tool_name":"ToolSearch"}])"),
+                               lim, &chat, &label, &e));
+    t = tool_msg(chat);
+    REQUIRE(t["content"].is_array() && t["content"].size() == 2);
+    CHECK_EQ(t["content"][1].value("type", ""), std::string("text"));
+    CHECK(has(t["content"][1].value("text", ""), "\"ToolSearch\" is loaded"));
+
+    /* A reference without a tool name is malformed. */
+    CHECK(anthropic_to_chat(req(R"([{"type":"tool_reference"}])"), lim, &chat, &label, &e) < 0);
+    CHECK_EQ(e.param, std::string("messages[].content[].content[].tool_name"));
+
+    /* Other unknown inner blocks are still refused, by name. */
+    CHECK(anthropic_to_chat(req(R"([{"type":"search_result","source":"s","title":"t","content":[]}])"),
+                            lim, &chat, &label, &e) < 0);
+    CHECK_EQ(e.param, std::string("messages[].content[].content"));
+    CHECK(has(e.message, "\"search_result\" is not served"));
+}
+
+/* Brilliance (issue #26): `defer_loading: true` keeps a tool out of the chat request's tools (the
+ * prompt's tool list and the call grammar) until a tool_reference in the conversation names it,
+ * as Anthropic's tool search does. Shapes from the #26 report: Claude Code's ToolSearch with MCP
+ * tools behind it, about 300 of them, nearly all with oneOf schemas. */
+TEST(an_anthropic_deferred_tool_loads_only_once_a_reference_names_it) {
+    OaiLimits lim;
+    std::string chat, label;
+    ApiError e;
+    const std::string search = R"({"name":"ToolSearch","description":"find tools",
+        "input_schema":{"type":"object","properties":{"query":{"type":"string"}}}})";
+    auto mcp = [](const std::string& name, const char* extra) {
+        return R"({"name":")" + name + R"(","description":"d","input_schema":{"type":"object",
+            "properties":{"a":{"oneOf":[{"type":"string"},{"type":"integer"}]}}})" + extra + "}";
+    };
+    auto names = [](const std::string& c) {
+        std::vector<std::string> v;
+        const json j = json::parse(c);
+        if (j.contains("tools"))
+            for (const json& t : j.at("tools")) v.push_back(t["function"]["name"].get<std::string>());
+        return v;
+    };
+    using V = std::vector<std::string>;
+    const std::string tools = "[" + search + "," +
+        mcp("mcp__rea__compare_web_captures", R"(,"defer_loading":true)") + "," +
+        mcp("mcp__rea__capture_page", R"(,"defer_loading":true)") + "," +
+        mcp("mcp__git__status", R"(,"defer_loading":false)") + "]";
+    const std::string ask = R"({"role":"user","content":"compare the captures"})";
+    auto call = [](const char* id, const char* q) {
+        return std::string(R"({"role":"assistant","content":[{"type":"tool_use","id":")") + id +
+               R"(","name":"ToolSearch","input":{"query":")" + q + R"("}}]})";
+    };
+    auto refs = [](const char* id, const std::string& names_json) {
+        std::string c;
+        for (const json& n : json::parse(names_json))
+            c += (c.empty() ? "" : ",") + std::string(R"({"type":"tool_reference","tool_name":)") +
+                 n.dump() + "}";
+        return std::string(R"({"role":"user","content":[{"type":"tool_result","tool_use_id":")") +
+               id + R"(","content":[)" + c + "]}]}";
+    };
+    auto body = [&](const std::string& msgs, const std::string& extra = "") {
+        return R"({"model":"x","max_tokens":9,"tools":)" + tools + extra +
+               R"(,"messages":[)" + msgs + "]}";
+    };
+
+    /* No reference yet: only the tools not deferred (false is as absent). */
+    CHECK_OK(anthropic_to_chat(body(ask), lim, &chat, &label, &e));
+    CHECK(names(chat) == V({ "ToolSearch", "mcp__git__status" }));
+
+    /* The next turn, after ToolSearch returned a reference: that tool joins, after the others. */
+    CHECK_OK(anthropic_to_chat(body(ask + "," + call("t1", "select:compare") + "," +
+                                    refs("t1", R"(["mcp__rea__compare_web_captures"])")),
+                               lim, &chat, &label, &e));
+    CHECK(names(chat) == V({ "ToolSearch", "mcp__git__status", "mcp__rea__compare_web_captures" }));
+    CHECK_EQ(json::parse(chat)["tools"][2]["function"]["parameters"]["properties"]["a"]["oneOf"].size(),
+             (size_t)2);
+
+    /* Loaded tools follow in the order first referenced, not the order defined, so a newly
+     * loaded tool only extends the end of the list. A second reference adds nothing. */
+    CHECK_OK(anthropic_to_chat(body(ask + "," + call("t1", "a") + "," +
+                                    refs("t1", R"(["mcp__rea__capture_page"])") + "," +
+                                    call("t2", "b") + "," +
+                                    refs("t2", R"(["mcp__rea__compare_web_captures","mcp__rea__capture_page"])")),
+                               lim, &chat, &label, &e));
+    CHECK(names(chat) == V({ "ToolSearch", "mcp__git__status", "mcp__rea__capture_page",
+                             "mcp__rea__compare_web_captures" }));
+
+    /* A reference to a tool not deferred, or not carried, changes nothing; the latter is still a
+     * note, never a refusal (Anthropic refuses it; the block would poison every later turn). */
+    CHECK_OK(anthropic_to_chat(body(ask + "," + call("t1", "a") + "," +
+                                    refs("t1", R"(["mcp__git__status","gone_tool"])")),
+                               lim, &chat, &label, &e));
+    CHECK(names(chat) == V({ "ToolSearch", "mcp__git__status" }));
+    CHECK(has(chat, "\\\"gone_tool\\\" was referenced, but this request does not carry"));
+
+    /* A forced tool_choice naming a deferred tool loads it. */
+    CHECK_OK(anthropic_to_chat(body(ask, R"(,"tool_choice":{"type":"tool","name":"mcp__rea__capture_page"})"),
+                               lim, &chat, &label, &e));
+    CHECK(names(chat) == V({ "ToolSearch", "mcp__git__status", "mcp__rea__capture_page" }));
+
+    /* Every tool deferred is refused, as Anthropic refuses it. */
+    CHECK(anthropic_to_chat(R"({"model":"x","max_tokens":9,"tools":[)" +
+                                mcp("a", R"(,"defer_loading":true)") + "," +
+                                mcp("b", R"(,"defer_loading":true)") + R"(],"messages":[)" + ask + "]}",
+                            lim, &chat, &label, &e) < 0);
+    CHECK_EQ(e.param, std::string("tools"));
+    CHECK(has(e.message, "all tools cannot be deferred"));
+
+    /* defer_loading is a boolean. */
+    CHECK(anthropic_to_chat(R"({"model":"x","max_tokens":9,"tools":[)" + search + "," +
+                                mcp("a", R"(,"defer_loading":"yes")") + R"(],"messages":[)" + ask + "]}",
+                            lim, &chat, &label, &e) < 0);
+    CHECK_EQ(e.param, std::string("tools[].defer_loading"));
+
+    /* A client that never sends the flag is unaffected: every tool, in its order. */
+    CHECK_OK(anthropic_to_chat(R"({"model":"x","max_tokens":9,"tools":[)" + mcp("b", "") + "," +
+                                   search + "," + mcp("a", "") + R"(],"messages":[)" + ask + "]}",
+                               lim, &chat, &label, &e));
+    CHECK(names(chat) == V({ "b", "ToolSearch", "a" }));
+
+    /* About 300 tools, all but a handful deferred, two of them referenced: the chat request
+     * carries the handful and the two. */
+    std::string many = "[" + search;
+    for (int k = 0; k < 300; ++k)
+        many += "," + mcp("mcp__srv" + std::to_string(k % 7) + "__tool_" + std::to_string(k),
+                          k < 4 ? "" : R"(,"defer_loading":true)");
+    many += "]";
+    CHECK_OK(anthropic_to_chat(R"({"model":"x","max_tokens":9,"tools":)" + many +
+                                   R"(,"messages":[)" + ask + "," + call("t1", "srv") + "," +
+                                   refs("t1", R"(["mcp__srv3__tool_150","mcp__srv5__tool_299"])") + "]}",
+                               lim, &chat, &label, &e));
+    const V got = names(chat);
+    REQUIRE_EQ(got.size(), (size_t)7);
+    CHECK_EQ(got[5], std::string("mcp__srv3__tool_150"));
+    CHECK_EQ(got[6], std::string("mcp__srv5__tool_299"));
+}
+
 /* The answer and the errors in Anthropic's shapes, through the server. */
 TEST(the_messages_api_answers_in_anthropics_shapes) {
     Fixture f;
@@ -4872,6 +5155,62 @@ TEST(messages_turns_a_tool_result_back_into_a_tool_message) {
     CHECK_EQ(f.tmpl.last_tool_msgs, 1);
     CHECK(f.tmpl.last_prompt.find("<tool>") != std::string::npos);
     CHECK(f.tmpl.last_prompt.find("sunny, 21C") != std::string::npos);
+}
+
+/* Brilliance (issue #26): Claude Code's ToolSearch answers with a tool_result whose content is
+ * tool_reference blocks (Anthropic's custom tool search shape). The session replays it on every
+ * later turn, /compact included, so a refusal ended the session. It reaches the template as a
+ * tool message naming the tool. */
+TEST(messages_serve_a_tool_search_result_of_tool_references) {
+    Fixture f;
+    f.sched.reply = "sunny";
+    const auto j = messages_json(f,
+                                  R"({"model":"test-model","max_tokens":32,
+                                      "tools":[{"name":"ToolSearch","description":"find tools",
+                                                "input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},
+                                               )" + std::string(kMsgTool) + R"(],
+                                      "messages":[
+                                          {"role":"user","content":"weather in Paris?"},
+                                          {"role":"assistant","content":[
+                                              {"type":"tool_use","id":"toolu_1","name":"ToolSearch",
+                                               "input":{"query":"select:get_weather"}}]},
+                                          {"role":"user","content":[
+                                              {"type":"tool_result","tool_use_id":"toolu_1",
+                                               "content":[{"type":"tool_reference","tool_name":"get_weather"}]}]}]})");
+    CHECK_EQ(j["content"][0]["text"].get<std::string>(), std::string("sunny"));
+    CHECK_EQ(f.tmpl.last_tool_msgs, 1);
+    CHECK(f.tmpl.last_prompt.find("Tool \"get_weather\" is loaded") != std::string::npos);
+}
+
+/* Brilliance (issue #26): through the server, a deferred tool is not offered on the turn before
+ * ToolSearch names it, and on the turn after, it is offered and its call comes back as a
+ * tool_use block. */
+TEST(messages_offer_a_deferred_tool_from_the_turn_after_its_reference) {
+    Fixture f;
+    const std::string tools = R"("tools":[{"name":"ToolSearch","description":"find tools",
+        "input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},
+        {"name":"get_weather","description":"d","defer_loading":true,
+         "input_schema":{"type":"object","properties":{"city":{"type":"string"}}}}])";
+    f.sched.reply = "TOOL:ToolSearch:{\"query\":\"weather\"}";
+    const auto a = messages_json(f, R"({"model":"test-model","max_tokens":64,)" + tools +
+                                        R"(,"messages":[{"role":"user","content":"weather in Paris?"}]})");
+    CHECK_EQ(f.tmpl.last_n_tools, 1);
+    CHECK(has(f.tmpl.last_prompt, "[tools:1]"));
+    CHECK_EQ(a["content"][0]["name"].get<std::string>(), std::string("ToolSearch"));
+    f.sched.join_all();
+
+    f.sched.reply = "TOOL:get_weather:{\"city\":\"Paris\"}";
+    const auto b = messages_json(f, R"({"model":"test-model","max_tokens":64,)" + tools + R"(,
+        "messages":[{"role":"user","content":"weather in Paris?"},
+                    {"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"ToolSearch",
+                                                    "input":{"query":"weather"}}]},
+                    {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1",
+                                               "content":[{"type":"tool_reference","tool_name":"get_weather"}]}]}]})");
+    CHECK_EQ(f.tmpl.last_n_tools, 2);
+    CHECK(has(f.tmpl.last_prompt, "Tool \"get_weather\" is loaded"));
+    CHECK_EQ(b["stop_reason"].get<std::string>(), std::string("tool_use"));
+    CHECK_EQ(b["content"][0]["name"].get<std::string>(), std::string("get_weather"));
+    CHECK_EQ(b["content"][0]["input"].dump(), std::string(R"({"city":"Paris"})"));
 }
 
 TEST(messages_drop_a_turn_of_redacted_thinking_only) {
@@ -5545,6 +5884,17 @@ TEST(a_failed_stream_ends_in_its_apis_own_failure) {
     const std::string cb = drain(c);
     CHECK(has(cb, "\"finish_reason\":\"error\""));
     CHECK(has(cb, "boom"));
+
+    /* When failure happens before any token is emitted (e.g. prefill eviction), /v1/chat/completions
+     * sends only the SSE error event without a synthetic role or finish_reason:"error" chunk. */
+    f.sched.reply.clear();
+    HttpResponse c0 = chat_post(f, R"({"stream":true,
+                                      "messages":[{"role":"user","content":"hi"}]})");
+    const std::string c0b = drain(c0);
+    CHECK(has(c0b, "\"error\":{"));
+    CHECK(has(c0b, "boom"));
+    CHECK(!has(c0b, "\"role\":\"assistant\""));
+    CHECK(!has(c0b, "\"finish_reason\":\"error\""));
 }
 
 /* ================================================================== the functions API */
@@ -7417,6 +7767,119 @@ TEST(rerank_pair_context_includes_prefixes_and_accepts_the_exact_boundary) {
                      "context_length_exceeded");
         f.sched.join_all();
     }
+    CHECK_EQ(f.srv->in_flight(), 0);
+}
+
+namespace {
+/* A ModernBERT cross-encoder: a sequence classifier of one logit (arch id `modernbert`) whose
+ * conversion declared it a reranker (--set retrieval.type=rerank). `declared` false is the same
+ * checkpoint without that declaration: a classifier, and no reranker. */
+struct CrossEncInfo final : IEmbedder {
+    const char* keys[2] = {"architectures", "retrieval.type"};
+    const char* values[2] = {"ModernBertForSequenceClassification", "rerank"};
+    RadModelMeta meta{};
+    int64_t width = 1;
+    explicit CrossEncInfo(bool declared = true) {
+        meta.arch_id = "modernbert";
+        meta.n_kv = declared ? 2 : 1;
+        meta.kv_key = keys;
+        meta.kv_val = values;
+        meta.n_vocab = 256;
+        meta.n_ctx_train = 8192;
+    }
+    int64_t dim() const override { return width; }
+    int64_t max_input() const override { return 8192; }
+    const RadModelMeta* metadata() const override { return &meta; }
+};
+} // namespace
+
+TEST(a_modernbert_cross_encoder_reranks_bos_query_eos_document_eos) {
+    CrossEncInfo info;
+    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.embed = &info;
+        o.max_ctx = 32768;
+    }});
+    const auto caps = json::parse(f.get("/server_info").body)["capabilities"];
+    CHECK(caps["rerank"].get<bool>());
+    CHECK(!caps["embedding"].get<bool>());
+    CHECK(!caps.contains("classify"));
+    f.sched.embedding = {-2.75f};
+    auto r = f.post("/v1/rerank", R"({"query":"q","documents":["a","bb"]})");
+    f.sched.join_all();
+    REQUIRE_EQ(r.status, 200);
+    /* The pair the scheduler must see: <bos> query <eos> document <eos> with parse_special=false. */
+    const auto pair = [&](const std::string& doc) {
+        std::vector<int32_t> t = f.tok.encode("q", true, false);
+        const std::vector<int32_t> d = f.tok.encode(doc, false, false);
+        t.insert(t.end(), d.begin(), d.end());
+        t.push_back(f.tok.eos());
+        return t;
+    };
+    {
+        std::lock_guard<std::mutex> lk(f.sched.mu);
+        REQUIRE_EQ(f.sched.prompts.size(), (size_t)2);
+        CHECK(f.sched.prompts[0] == pair("a"));
+        CHECK(f.sched.prompts[1] == pair("bb"));
+    }
+    const auto b = json::parse(r.body);
+    REQUIRE_EQ(b["results"].size(), (size_t)2);
+    CHECK_EQ(b["results"][0]["index"].get<int>(), 0);
+    CHECK_EQ(b["results"][1]["index"].get<int>(), 1);
+    CHECK_NEAR(b["results"][0]["relevance_score"].get<float>(), -2.75, 0);
+    CHECK_NEAR(b["results"][1]["relevance_score"].get<float>(), -2.75, 0);
+    CHECK_EQ(b["usage"]["prompt_tokens"].get<int>(),
+             (int)pair("a").size() + (int)pair("bb").size());
+    CHECK_EQ(b["usage"]["total_tokens"].get<int>(),
+             (int)pair("a").size() + (int)pair("bb").size());
+    CHECK_EQ(f.srv->in_flight(), 0);
+}
+
+TEST(a_modernbert_classifier_without_the_rerank_declaration_is_not_a_reranker) {
+    CrossEncInfo undeclared{false};
+    Fixture u(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.embed = &undeclared;
+        o.max_ctx = 32768;
+    }});
+    CHECK(!json::parse(u.get("/server_info").body)["capabilities"].contains("rerank"));
+    const auto refused = u.post("/v1/rerank", R"({"query":"q","documents":["d"]})");
+    CHECK_EQ(refused.status, 501);
+    CHECK(json::parse(refused.body)["error"]["message"].get<std::string>().find(
+              "rerank requires a reranking model") != std::string::npos);
+    CHECK(u.sched.submitted.empty());
+
+    CrossEncInfo info;
+    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.embed = &info;
+        o.max_ctx = 32768;
+    }});
+    for (const std::string& body :
+         {R"({"query":"q","documents":[1]})",
+          R"({"query":"q","documents":[{"content":[{"type":"text","text":"d"}]}]})"}) {
+        const auto r = f.post("/rerank", body);
+        CHECK_EQ(r.status, 400);
+        CHECK(json::parse(r.body)["error"]["message"].get<std::string>().find("documents") !=
+              std::string::npos);
+    }
+    CHECK_EQ(f.post("/rerank", R"({"query":"q","documents":["d"],"use_activation":true})").status,
+             400);
+    CHECK(f.sched.submitted.empty());
+    CHECK_EQ(f.srv->in_flight(), 0);
+}
+
+TEST(a_modernbert_cross_encoder_without_an_eos_token_is_refused_by_name) {
+    struct NoEos final : FakeTokenizer {
+        int32_t eos() const override { return -1; }
+    } tok;
+    CrossEncInfo info;
+    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.embed = &info;
+        d.tok = &tok;
+        o.max_ctx = 32768;
+    }});
+    const auto r = f.post("/rerank", R"({"query":"q","documents":["a"]})");
+    CHECK_EQ(r.status, 501);
+    CHECK(json::parse(r.body)["error"]["message"].get<std::string>().find("EOS") != std::string::npos);
+    CHECK(f.sched.submitted.empty());
     CHECK_EQ(f.srv->in_flight(), 0);
 }
 
@@ -9447,6 +9910,41 @@ TEST(audit25_sink_wait_done_does_not_spin_after_cancel) {
     CHECK(sink.wait_done(500));
     CHECK(sink.done());
     finisher.join();
+}
+
+TEST(assistant_message_accepts_null_or_omitted_content) {
+    Fixture f;
+    /* Assistant turn with null content (e.g. replayed reasoning-only turn without tool_calls). */
+    {
+        json body = {
+            { "messages", json::array({
+                { { "role", "user" }, { "content", "hi" } },
+                { { "role", "assistant" }, { "content", nullptr }, { "reasoning_content", "thinking" } },
+                { { "role", "user" }, { "content", "continue" } },
+            }) },
+        };
+        CHECK_EQ(f.post("/v1/chat/completions", body.dump()).status, 200);
+    }
+    /* Assistant turn with omitted content and no tool_calls. */
+    {
+        json body = {
+            { "messages", json::array({
+                { { "role", "user" }, { "content", "hi" } },
+                { { "role", "assistant" }, { "reasoning_content", "thinking" } },
+                { { "role", "user" }, { "content", "continue" } },
+            }) },
+        };
+        CHECK_EQ(f.post("/v1/chat/completions", body.dump()).status, 200);
+    }
+    /* User message with null content is still rejected. */
+    {
+        json body = {
+            { "messages", json::array({
+                { { "role", "user" }, { "content", nullptr } },
+            }) },
+        };
+        CHECK_EQ(f.post("/v1/chat/completions", body.dump()).status, 400);
+    }
 }
 
 RAD_TEST_MAIN()

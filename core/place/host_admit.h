@@ -16,21 +16,20 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include "../device/host_policy.h"
+#if defined(_WIN32)
+#include "../device/host_budget.h"
+#endif
 
 namespace rad {
 
 /* Physical memory that stays available beside the engine's peak. */
-constexpr int64_t kHostRamFloor = (int64_t)6 << 30;
-
-/* Loader transients and system slack counted beside the pools and the store: the relayout pool's
- * staged inputs and outputs (Engine::kRefillHost, 4 GiB), the sweep's ring (1 GiB), and what the
- * engine and the driver allocate unpooled. The design's planning figure (ds41-research §3). */
-constexpr int64_t kHostMiscAllowance = (int64_t)8 << 30;
+constexpr int64_t kHostRamFloor = hb::kDefaultHostFloor;
 
 struct HostAdmitIn {
     int64_t avail = -1;          /* physical memory available now; -1 when unreadable */
     int64_t commit_avail = -1;   /* commit room now (RAM plus page file); -1 when unreadable */
-    int64_t pin_cap = -1;        /* what this process may pin for its cards; -1 or 0: no limit */
+    int64_t pin_cap = -1;        /* what this process may pin for its cards; -1: no limit, 0: no room */
     int64_t pinned_now = 0;      /* what it holds pinned already (mailboxes, kernel tables) */
     int64_t pins = 0;            /* the pinned pools still to allocate, every rank's */
     int64_t ram_store = 0;       /* ordinary RAM the RAM store will hold, every rank's */
@@ -53,13 +52,48 @@ inline std::string host_admit_gib(int64_t b) {
 }
 
 /* Admits only what it can show fits: unreadable availability is a refusal, not a pass. */
+#if defined(_WIN32)
+inline HostAdmitOut host_admit(const HostAdmitIn& in, hb::Cap cap) {
+    hb::Snapshot machine;
+    machine.ram_avail = hb::reading(in.avail);
+    machine.commit_avail = hb::reading(in.commit_avail);
+    machine.job_object = hb::Bytes::unbounded();
+    hb::Charges claim;
+    claim.count_staging = false;
+    claim.pinned_now = in.pinned_now;
+    claim.pins_new = in.pins;
+    claim.pageable_new = in.ram_store + in.relay_scratch;
+    claim.misc = in.misc;
+    hb::Policy policy;
+    policy.floor = in.floor;
+    const auto verdict = hb::admit_capped(machine, claim, cap, policy);
+    HostAdmitOut result;
+    result.peak = claim.pins_new + claim.pageable_new + claim.misc;
+    result.ok = verdict.ok;
+    if (in.avail >= 0) result.left = in.avail - result.peak;
+    if (!result.ok) result.why = hb::refusal(verdict.why, verdict.text);
+    return result;
+}
+
+inline HostAdmitOut host_admit(const HostAdmitIn& in) {
+    return host_admit(in, {hb::from_pin_limit(in.pin_cap), hb::Reason::ProcPinCap});
+}
+#else
 inline HostAdmitOut host_admit(const HostAdmitIn& in) {
     HostAdmitOut o;
     o.peak = in.pins + in.ram_store + in.relay_scratch + in.misc;
-    if (in.pin_cap > 0 && in.pinned_now + in.pins > in.pin_cap) {
-        o.why = "the pinned pools need " + host_admit_gib(in.pins) + " beside the " +
-                host_admit_gib(in.pinned_now) + " this process holds pinned, past the " +
-                host_admit_gib(in.pin_cap) + " it may pin for its cards; lower --host-pool-mib";
+    /* A cap of 0 is no room (core/device/pin_cap.h), not "no limit": the device layer refuses
+     * every pin at 0, so a plan with pinned pools is refused here, before anything is allocated.
+     * A plan with no pools to pin is not refused for what the process holds already. */
+    if (in.pin_cap >= 0 && in.pins > 0 && in.pinned_now + in.pins > in.pin_cap) {
+        o.why = in.pin_cap == 0
+                    ? "the pinned pools need " + host_admit_gib(in.pins) +
+                          ", and this process may pin no host memory for its cards (its "
+                          "shared-memory budget over the cards it sees leaves nothing above the "
+                          "margins); set --host-pool-mib 0, or hide the cards it does not use"
+                    : "the pinned pools need " + host_admit_gib(in.pins) + " beside the " +
+                          host_admit_gib(in.pinned_now) + " this process holds pinned, past the " +
+                          host_admit_gib(in.pin_cap) + " it may pin for its cards; lower --host-pool-mib";
         return o;
     }
     if (in.avail < 0) {
@@ -85,5 +119,6 @@ inline HostAdmitOut host_admit(const HostAdmitIn& in) {
     o.ok = true;
     return o;
 }
+#endif
 
 }  /* namespace rad */

@@ -100,6 +100,8 @@ int main() {
             who += line;
         }
         CHECK(h.known || h.procs.empty(), "%s: unknown, yet %zu holder(s)", h.bdf.c_str(), h.procs.size());
+        /* This test opens no GPU runtime, so it holds nothing on any card (issue #22's figure). */
+        CHECK(h.self_bytes >= 0, "%s: this process holds %lld bytes", h.bdf.c_str(), (long long)h.self_bytes);
         std::printf("  %s: other processes' VRAM %s%.1f MiB%s%s\n", h.bdf.c_str(), h.known ? "" : "unknown, ",
                     total / 1048576.0, who.empty() ? "" : ": ", who.c_str());
     }

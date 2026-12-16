@@ -1,0 +1,40 @@
+# Brilliance profile: Ornith 1.5 9B IQ8R on ONE 16 GB card, a Radeon RX 9070 series or RX 9060 XT 16 GB (gfx1201 /
+# gfx1200). The 16 GB variant of ornith-1.5-9b-1card: the same model file and settings except
+#   max-model-len 65536 x 2       two requests of up to 64K tokens (131,072 x 8 on a 32 GB card).
+#   gpu-memory-mib: 14336         the card in use is held to 14 GiB, counting what the driver, the desktop
+#                                 and other programs hold on it when the server starts, so the card keeps
+#                                 about 2 GiB for the desktop to grow. If this card also drives your
+#                                 monitors, close GPU-heavy apps; lower gpu-memory-mib if loading fails.
+#
+# Memory: measured 2026-12-12 on a Radeon AI PRO R9700 held to 14 GiB by this file: it loaded, answered,
+# accepted drafts and stopped cleanly with the card's use peaking at 12.29 GiB. It pins 2.8 GiB of system
+# RAM (the token embedding in the host pool, and the prefix-cache
+# checkpoints).
+#
+# See ornith-1.5-9b-1card.yaml for the model file, its licence and the rest of the settings. A 32 GB card (Radeon AI
+# PRO R9700) uses ornith-1.5-9b-1card.
+#
+#   .\serve.ps1 ornith-1.5-9b-1card-16g -Advise      the plan only: what goes where; loads nothing
+#   .\serve.ps1 ornith-1.5-9b-1card-16g
+# brilliance-fetch: keptn/ornith-1.5-9b-iq8r 40b413d454d254c9ee8747bb3e6ec3e3d74af52f ornith-1.5-9b-iq8r.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+memory:
+  gpu-memory-mib: 14336
+scheduler:
+  load-timeout: 600s
+models:
+  ornith-1.5-9b:
+    model: D:/models/hf/keptn/ornith-1.5-9b-iq8r/ornith-1.5-9b-iq8r.rad
+    tp: 1
+    max-model-len: 65536
+    max-num-seqs: 2
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: i8
+    num-speculative-tokens: 3
+    draft-window: fixed
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
+    presence-penalty: 1.5

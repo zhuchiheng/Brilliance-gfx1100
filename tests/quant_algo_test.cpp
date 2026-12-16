@@ -10,7 +10,7 @@
  */
 #include "quant_fixture.h"
 
-#include <dlfcn.h>
+#include "../core/plugin/plugin_dlopen.h"
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -232,7 +232,7 @@ TEST(a_weight_the_calib_dir_lacks_is_counted_for_the_tool) {
      * total them at the end of the run (rad_quant.h, RadQuantCalibMissesFn). The per-stem stderr
      * line alone hides in a multi-hour log; this is what puts the tale in the container. */
     NEED_LIBQUANT();
-    void* lib = dlopen((home() + "/quantizers/libquant.so").c_str(), RTLD_NOLOAD | RTLD_NOW);
+    void* lib = rad::plugin_dlopen((home() + "/quantizers/libquant.so").c_str(), RTLD_NOLOAD | RTLD_NOW);
     REQUIRE(lib != nullptr);
     const auto fn = (RadQuantCalibMissesFn)dlsym(lib, "rad_quant_calib_misses");
     REQUIRE(fn != nullptr);

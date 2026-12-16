@@ -1,10 +1,21 @@
 # Brilliance profile: DeepSeek-V4.1-Flash-1017 (the stock UD-IQ1_S RAD2 file: IQ1_S and IQ2_XXS
 # routed experts) on two Radeon AI PRO R9700s, tensor parallel (TP2), ONE PROCESS A CARD
-# (process-per-card), every off-card expert pinned, staged to the card for prefill. A short-context
-# baseline: 4,096 tokens, three requests at once, a bf16 KV cache, plain decoding.
+# (process-per-card), every off-card expert pinned, staged to the card for prefill. 32,768 tokens of
+# context, three requests at once (sharing one full-length session of KV cache), a bf16 KV cache, plain
+# decoding.
+# max-model-len 4096 -> 32768 (v2026.12.13): the desktop app's Sandbox chat sends 8,359-8,573 prompt tokens
+# on its first turn (its system prompt and 10 tools), so at 4,096 every Sandbox turn was refused with HTTP
+# 400. Measured on the test machine (2026-12-13, buses 3 and 9): the KV cache is 199 MiB a card and holds
+# 32,818 tokens (112 MiB and 4,310 tokens at 4,096), the activation arena 1.21 GiB (1.00 at 4,096); about
+# 49 expert units a rank moved from the card to the pinned pool (rank 0: 23.61 GiB on the card, 30.05 GiB
+# of the 32 GiB pool); the job still pins 70.51 GiB of its 72 GiB limit. Each card peaked at 31.02 GiB of
+# VRAM (the same as at 4,096) and Available host memory fell to 32.5 GiB at its lowest. A Sandbox-shaped
+# request (9,138 prompt tokens with 10 tools), its second turn (11,593) and a 25,795-token prompt were
+# answered; a 34,009-token prompt is refused, naming the 32,768-token limit.
 # max-num-seqs 1 -> 3 (the 0.4.1 speed card, 2026-12-06, buses 3 and 9): two and four requests at once
 # raised the total 38% and 26% (55 and 70 tok/s against 40.0 for one), and the KV cache at max-num-seqs 4
-# held 3.0 full-length (4,096-token) sessions, so three is the most that fits.
+# held 3.0 full-length (4,096-token) sessions, so three is the most that fits (at 4,096 tokens; at 32,768
+# the cache holds one full-length session, which the three requests share).
 #
 # Two cards cannot hold the routed experts. Under one process Windows charges every pin to both
 # cards, so one process at two cards may pin only about 47.8 GiB, and deepseek41-2card-oneproc
@@ -48,7 +59,7 @@
 #                                 neither the card nor the pool (128 MiB of pinned read windows a
 #                                 rank); on the test machine it read nothing while serving.
 #   expert-ram-mib: 0             no RAM store: nothing is copied from ordinary RAM at a step.
-#   max-model-len: 4096           one sequence of 4,096 tokens.
+#   max-model-len: 32768          one sequence of up to 32,768 tokens: 3.12 KiB of cache a token a card.
 #   max-num-batched-tokens: 2048  prefill steps of up to 2,048 tokens: fewer, larger passes, each
 #                                 staging the pooled experts once.
 #   tp-wire: exact                the collectives carry exact bf16 through pinned host memory
@@ -130,12 +141,15 @@
 # pool; rank 1: 23.83 and 29.83 GiB), nothing in RAM or on the drive; the job pins 64 GiB of its
 # 72 GiB limit, and the 74 GiB peak left 31.4 GiB above the 6 GiB floor. See PREVIEW.md.
 #
-# The model file: dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad on Hugging Face,
+# The model file: dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad on Hugging Face (revision 4d02fa49),
 # deepseek-v4.1-flash-1017-ud-iq1_s-dspark-q8_0.rad, 276,864,962,560 bytes (257.85 GiB), SHA-256
 # ca919496c90b2011bf867130225c578ca78fdad85a1f50875a6ee2759f6ba5ee, reassembled from the
 # repository's 26 parts (its README and SHA256SUMS). Stock DeepSeek-V4.1-Flash-1017 at Unsloth's
-# UD-IQ1_S mix, not edited; MIT. Point `model:` at where it is. The paired sidecar beside it (q8_0
-# copies of the drafter's dense weights) is not used: this profile loads no drafter.
+# UD-IQ1_S mix, not edited; MIT. Point `model:` at where it is, or `.\serve.ps1 deepseek41-2card -Fetch`
+# downloads the 26 parts (the line below), checks each against SHA256SUMS, joins them, checks the
+# joined file's SHA-256 and serves it. The paired sidecar beside it (q8_0 copies of the drafter's
+# dense weights) is not used: this profile loads no drafter.
+# brilliance-fetch: dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad 4d02fa4974555d9beb106fa2f749785de110415b deepseek-v4.1-flash-1017-ud-iq1_s-dspark-q8_0.rad
 # bakon3's uncensored container (bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad,
 # deepseek-v4.1-flash-1017-uncensored.rad) has the same trunk and routed experts, at the same
 # encodings and sizes (rad-info, 2026-12-05), and serves with this profile too; only its drafter
@@ -167,7 +181,7 @@ models:
     host-pool-mib: 65536
     weights-disk-tier: true
     expert-ram-mib: 0
-    max-model-len: 4096
+    max-model-len: 32768
     max-num-seqs: 3
     max-num-batched-tokens: 2048
     kv-cache-dtype: bf16

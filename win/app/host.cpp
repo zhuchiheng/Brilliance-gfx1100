@@ -10,10 +10,14 @@
 #include <fstream>
 #include <memory>
 #include <utility>
+#include <vector>
 
 namespace app {
 namespace {
 constexpr UINT TrayMessage = WM_APP + 1;
+constexpr UINT RecoverView = WM_APP + 2;
+constexpr ULONGLONG RecoveryWindowMs = 120000;
+constexpr size_t RecoveryLimit = 3;
 constexpr UINT Background = 0x1100;
 constexpr UINT OpenWindow = 0x1110;
 constexpr UINT Quit = 0x1120;
@@ -23,6 +27,8 @@ constexpr WORD SystemArrowCursor = 32512;
 constexpr WORD BrillianceIcon = 101;
 constexpr int InitialWidthDip = 1120;
 constexpr int InitialHeightDip = 760;
+constexpr int MinWidthDip = 390;
+constexpr int MinHeightDip = 520;
 
 std::wstring instance_name(const fs::path& root) {
     auto path = root.native();
@@ -179,9 +185,13 @@ private:
             if (background_) {
                 tray_ = false;
                 if (!add_tray()) {
-                    background_ = false;
-                    CheckMenuItem(GetSystemMenu(window_, FALSE), Background, MF_BYCOMMAND | MF_UNCHECKED);
+                    // Turn the setting off through the setter, so the saved tray-enabled marker
+                    // (what the next launch and Settings read) matches the running window.
+                    set_background(false);
+                    trace(package_, mode_, L"TRAY_LOST");
                     activate();
+                    notify(L"Windows restarted the taskbar, and Brilliance could not add its notification-area "
+                           L"icon again. Keep running when closed is now off.");
                 }
             }
             return 0;
@@ -195,8 +205,10 @@ private:
             return 0;
         case WM_GETMINMAXINFO: {
             const auto size = reinterpret_cast<MINMAXINFO*>(lparam);
-            size->ptMinTrackSize.x = 390;
-            size->ptMinTrackSize.y = 520;
+            // The minimum is 390 x 520 DIPs, so the page keeps its narrow layout at any display scale.
+            const auto dpi = window_ ? GetDpiForWindow(window_) : 0;
+            size->ptMinTrackSize.x = MulDiv(MinWidthDip, dpi ? dpi : USER_DEFAULT_SCREEN_DPI, USER_DEFAULT_SCREEN_DPI);
+            size->ptMinTrackSize.y = MulDiv(MinHeightDip, dpi ? dpi : USER_DEFAULT_SCREEN_DPI, USER_DEFAULT_SCREEN_DPI);
             return 0;
         }
         case WM_SIZE:
@@ -239,6 +251,9 @@ private:
         case WM_COMMAND:
             if (LOWORD(wparam) == OpenWindow) activate();
             if (LOWORD(wparam) == Quit) request_quit();
+            return 0;
+        case RecoverView:
+            recover_view(static_cast<WebView::Failure>(wparam));
             return 0;
         case TrayMessage:
             if (lparam == WM_LBUTTONDBLCLK) activate();
@@ -457,7 +472,16 @@ private:
         trace(package_, mode_, L"READY " + std::to_wstring(port));
         if (closing_) return;
         if (mode_.empty() || mode_ == L"uat") ShowWindow(window_, SW_SHOWNORMAL);
-        view_->open(window_, L"http://127.0.0.1:" + std::to_wstring(port), package_.state() / L"webview2",
+        open_view();
+    }
+
+    void open_view() {
+        const auto window = window_;
+        view_->on_failure([window](WebView::Failure kind) {
+            // Recover outside WebView2's event callback: recovery can destroy the view.
+            PostMessageW(window, RecoverView, static_cast<WPARAM>(kind), 0);
+        });
+        view_->open(window_, L"http://127.0.0.1:" + std::to_wstring(port_), package_.state() / L"webview2",
             [this](std::wstring error) {
                 if (closing_) return;
                 if (!error.empty()) {
@@ -472,6 +496,44 @@ private:
                     if (GetForegroundWindow() == window_) view_->focus();
                 }
             });
+    }
+
+    // A WebView2 renderer or browser process stopped after the page had loaded. The companion and
+    // any running model are unaffected, so restore the page instead of leaving a dead window.
+    void recover_view(WebView::Failure kind) {
+        if (closing_ || failed_ || view_failed_ || !view_ || !loaded_) return;
+        const wchar_t* name = kind == WebView::Failure::renderer_exited ? L"renderer-exited" :
+                              kind == WebView::Failure::renderer_unresponsive ? L"renderer-unresponsive" :
+                                                                                L"browser-exited";
+        trace(package_, mode_, std::wstring(L"WEBVIEW_FAILED ") + name);
+        const auto now = GetTickCount64();
+        std::erase_if(recoveries_, [now](ULONGLONG at) { return now - at > RecoveryWindowMs; });
+        if (recoveries_.size() >= RecoveryLimit) {
+            // Stop retrying. Closing the window now quits (cooperatively) instead of hiding it.
+            view_failed_ = true;
+            loaded_ = false;
+            view_->visible(false);
+            trace(package_, mode_, L"WEBVIEW_GAVE_UP");
+            status(L"The Brilliance page stopped working. Close this window, then open Brilliance Desktop again.");
+            activate();
+            notify(L"The Brilliance page stopped working three times in two minutes. Close the window to quit "
+                   L"Brilliance cooperatively, then open Brilliance Desktop again.");
+            return;
+        }
+        recoveries_.push_back(now);
+        if (kind != WebView::Failure::browser_exited) {
+            trace(package_, mode_, L"WEBVIEW_RELOAD");
+            view_->reload();
+            return;
+        }
+        // The browser process took the controller with it. Start a new WebView on the same companion.
+        trace(package_, mode_, L"WEBVIEW_REOPEN");
+        loaded_ = false;
+        status(L"Reopening the Brilliance page...");
+        view_.reset();
+        view_ = std::make_unique<WebView>(package_, false);
+        started_ = GetTickCount64();
+        open_view();
     }
 
     void drain_failed() {
@@ -561,7 +623,7 @@ private:
                 }
             }
             DestroyWindow(window_);
-        } else if (!loaded_ && !closing_ && !quit_failed_ && GetTickCount64() - started_ > 45000) {
+        } else if (!loaded_ && !closing_ && !quit_failed_ && !view_failed_ && GetTickCount64() - started_ > 45000) {
             fault(L"Brilliance Desktop did not finish starting.");
         }
     }
@@ -586,7 +648,9 @@ private:
     bool failed_ = false;
     bool quit_failed_ = false;
     bool reopen_ = false;
+    bool view_failed_ = false;
     bool placing_initial_window_ = false;
+    std::vector<ULONGLONG> recoveries_;
 };
 }
 }

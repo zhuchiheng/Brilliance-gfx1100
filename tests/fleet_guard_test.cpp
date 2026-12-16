@@ -128,7 +128,127 @@ struct FleetHostFillTestAccess {
     }
 };
 
+struct FleetLoadRetryTestAccess {
+    static void retry_once() {
+        FleetConfig config;
+        REQUIRE_EQ(parse("models:\n  q: {model: /m/q.rad}\n", "load-retry.yaml", &config), RAD_OK);
+        Fleet fleet(config);
+        auto* model = fleet.find("q");
+        REQUIRE(model != nullptr);
+        model->load_again = true;
+        REQUIRE(fleet.start_op(*model, Fleet::kFill));
+        model->worker.join();
+        CHECK_EQ(model->op.load(), (int)Fleet::kIdle);
+        CHECK(!model->load_again);
+        REQUIRE_EQ(fleet.demands_.size(), 1u);
+        CHECK_EQ(fleet.demands_.front(), std::string("q"));
+        fleet.demands_.clear();
+        REQUIRE(fleet.start_op(*model, Fleet::kFill));
+        model->worker.join();
+        CHECK(fleet.demands_.empty());
+    }
+};
+
+struct FleetLoadCancelTestAccess {
+    static void exercise() {
+        FleetConfig config;
+        REQUIRE_EQ(parse("models:\n  q: {model: /m/q.rad}\n", "cancel.yaml", &config), RAD_OK);
+        Fleet fleet(config);
+        fleet.front_.add("q", {}, 200, false);
+        auto* model = fleet.find("q");
+        REQUIRE(model);
+        fleet.demand("q");
+        model->held = true;
+        CHECK(!fleet.cancel_load("q", true));
+        CHECK_EQ(fleet.demands_.size(), 1u);
+        model->held = false;
+        CHECK(!fleet.cancel_load("q", true));
+        CHECK(fleet.demands_.empty());
+        CHECK_EQ(fleet.dropped_.size(), 1u);
+        model->op = Fleet::kLoad;
+        model->pinned = true;
+        CHECK(!fleet.cancel_load("q", false));
+        model->pinned = false;
+        CHECK(fleet.cancel_load("q", true));
+        fleet.admin_waits_["q"] = 1;
+        CHECK(!fleet.stop_here(*model));
+        CHECK(!fleet.cancel_load("q", true));
+        fleet.admin_waits_.clear();
+        CHECK(fleet.cancel_load("q", true));
+        CHECK(fleet.stop_here(*model));
+        fleet.admin_waits_["q"] = 1;
+        CHECK(fleet.stop_here(*model));
+        CHECK(fleet.cancel_load("q", false));
+        CHECK_EQ(model->cancel.load(), (int)Fleet::kCancelAlways);
+        CHECK(!fleet.load_host_room(*model, 1, 0, true));
+        CHECK_EQ(fleet.host_reserve_.load(), 0);
+        std::string why;
+        CHECK_EQ(fleet.make_room_waiting(*model, {}, &why), (int)RAD_E_NOMEM);
+        CHECK(!model->waiting.load());
+        model->op = Fleet::kIdle;
+        model->load_again = true;
+        REQUIRE(fleet.start_op(*model, Fleet::kLoad));
+        model->worker.join();
+        CHECK_EQ(model->cancels, 1);
+        CHECK_EQ(model->cancel.load(), (int)Fleet::kCancelNone);
+        CHECK_EQ(model->op.load(), (int)Fleet::kIdle);
+        CHECK(fleet.demands_.empty());
+        CHECK(!model->load_again);
+        CHECK_EQ(model->failures, 0);
+        CHECK(fleet.front_.activity("q").state == server::Front::State::Cold);
+        model->load_again = true;
+        const bool stopped = g_stop.exchange(true);
+        const bool started = fleet.start_op(*model, Fleet::kFill);
+        if (started) model->worker.join();
+        g_stop.store(stopped);
+        REQUIRE(started);
+        CHECK(fleet.demands_.empty());
+    }
+};
+
 struct FleetMemoryTestAccess {
+#if defined(_WIN32)
+    static void budgets(bool reverse) {
+        FleetConfig config;
+        REQUIRE_EQ(parse("models:\n  first: {model: /m/a.rad}\n  second: {model: /m/b.rad}\n", "guard.yaml", &config), RAD_OK);
+        Fleet fleet(config);
+        auto* first = fleet.find(reverse ? "second" : "first");
+        auto* second = fleet.find(reverse ? "first" : "second");
+        REQUIRE(first && second);
+        const auto baseline = fleet.host_held();
+        constexpr int64_t gib = int64_t{1} << 30;
+        hb::Snapshot snapshot;
+        snapshot.visible = 1;
+        snapshot.ram_total = hb::Bytes::known(64 * gib);
+        snapshot.shared_budget = hb::Bytes::known(hb::Policy{}.pin_margin);
+        fleet.set_host_budget(snapshot);
+        fleet.read_available_ = [] { return int64_t{16} << 30; };
+        CHECK_EQ(fleet.host_budget_, int64_t{0});
+        CHECK(!fleet.load_host_room(*first, 1, 0, true));
+        snapshot.shared_budget = hb::Bytes::known(baseline + 8 * gib + hb::Policy{}.pin_margin);
+        fleet.set_host_budget(snapshot);
+        fleet.read_available_ = [] { return int64_t{-1}; };
+        CHECK(!fleet.load_host_room(*first, 1, 0, true));
+        CHECK_EQ(fleet.host_room(), int64_t{0});
+        fleet.read_available_ = [] { return int64_t{16} << 30; };
+        CHECK_EQ(fleet.host_room(), 8 * gib);
+        const auto amount = (reverse ? 5 : 3) * gib;
+        {
+            Fleet::Unreserve release{&fleet.host_reserve_, &first->pools_held};
+            REQUIRE(fleet.load_host_room(*first, amount, 0, true));
+            CHECK(fleet.load_host_room(*first, amount, amount));
+            CHECK_EQ(fleet.host_room(), 8 * gib - amount);
+            {
+                Fleet::Unreserve release_other{&fleet.host_reserve_, &second->pools_held};
+                REQUIRE(fleet.load_host_room(*second, 8 * gib - amount, 0, true));
+                CHECK_EQ(fleet.host_room(true), int64_t{0});
+                CHECK_EQ(fleet.host_held(), baseline + 8 * gib);
+            }
+            CHECK_EQ(fleet.host_held(), baseline + amount);
+        }
+        CHECK_EQ(fleet.host_held(), baseline);
+    }
+#endif
     static void exercise() {
         const std::string original = "models:\n  primary:\n    model: /m/primary.rad\n  secondary:\n    model: /m/secondary.rad\n";
         FleetConfig config;
@@ -191,6 +311,78 @@ struct FleetMemoryTestAccess {
     }
 };
 
+struct FleetWaitOrderTestAccess {
+    static void order() {
+        FleetConfig config;
+        REQUIRE_EQ(parse("models:\n  first: {model: /m/a.rad}\n  second: {model: /m/b.rad}\n"
+                         "  third: {model: /m/c.rad}\n", "wait-order.yaml", &config), RAD_OK);
+        Fleet fleet(config);
+        auto* first = fleet.find("first");
+        auto* second = fleet.find("second");
+        auto* third = fleet.find("third");
+        REQUIRE(first && second && third);
+        first->wait_since_ns = 1;
+        second->wait_since_ns = 2;
+        third->wait_since_ns = 3;
+        first->waiting_host = second->waiting_host = true;
+        CHECK(!fleet.host_wait_ahead(*first));
+        CHECK(fleet.host_wait_ahead(*second));
+        CHECK(fleet.host_wait_ahead(*third));
+        first->waiting_host = false;
+        CHECK(!fleet.host_wait_ahead(*second));
+        CHECK(fleet.host_wait_ahead(*third));
+        third->wait_since_ns = 2;
+        third->waiting_host = true;
+        CHECK(fleet.host_wait_ahead(*second) != fleet.host_wait_ahead(*third));
+        second->waiting_host = false;
+        CHECK(!fleet.host_wait_ahead(*third));
+        first->waiting_pools = true;
+        third->held = true;
+        CHECK(fleet.host_wait_ahead(*first));
+        CHECK(!fleet.host_wait_ahead(*third));
+        third->held = false;
+        first->held = true;
+        CHECK(fleet.host_wait_ahead(*third));
+        CHECK(!fleet.host_wait_ahead(*first));
+    }
+#if defined(_WIN32)
+    static void finite_wait() {
+        FleetConfig config;
+        REQUIRE_EQ(parse("models:\n  first: {model: /m/a.rad}\n  second: {model: /m/b.rad}\n",
+                         "wait-timeout.yaml", &config), RAD_OK);
+        config.load_timeout_ms = 200;
+        Fleet fleet(config);
+        auto* first = fleet.find("first");
+        auto* second = fleet.find("second");
+        REQUIRE(first && second);
+        constexpr int64_t pool = 64 * kMiB;
+        fleet.pin_cap_ = hb::Bytes::known(fleet.host_held() + 2 * pool);
+        fleet.read_available_ = [] { return kHostFloor + pool; };
+        first->wait_since_ns = 1;
+        first->waiting_host = true;
+        first->pools_held = pool;
+        fleet.host_reserve_ = pool;
+        CHECK(!fleet.load_host_room(*second, pool, 0, true));
+        CHECK(second->room_retry.exchange(false));
+        CHECK(!second->waiting_host.load());
+        first->held = true;
+        CHECK(!fleet.load_host_room(*second, 2 * pool, 0, true));
+        CHECK(!second->room_retry.load());
+        CHECK(!second->no_room.empty());
+        first->held = first->waiting_host = false;
+        CHECK(!fleet.load_host_room(*second, pool, 0, true));
+        CHECK(second->no_room.empty());
+        CHECK(!second->waiting_host.load());
+        CHECK_EQ(second->wait_since_ns.load(), 0u);
+        CHECK_EQ(second->pools_held.load(), 0);
+        CHECK_EQ(fleet.host_reserve_.load(), pool);
+        fleet.host_reserve_ = first->pools_held = 0;
+        CHECK(fleet.load_host_room(*second, pool, 0, true));
+        CHECK_EQ(fleet.host_reserve_.load(), pool);
+    }
+#endif
+};
+
 struct FleetReloadTestAccess {
     static void reload_restates_metadata() {
         const std::string path = radtest::tmp_path("fleet-reload-metadata.yaml");
@@ -251,12 +443,38 @@ struct FleetSwapHoldTestAccess {
         f->fleet->front_.attach("primary", {}, f->srv.get());
         f->primary = f->fleet->find("primary");
         f->secondary = f->fleet->find("secondary");
+        f->fleet->admin_waits_["secondary"] = 1;
         REQUIRE(f->primary != nullptr);
         REQUIRE(f->secondary != nullptr);
         f->primary->engine = std::make_shared<Engine>(f->primary->entry.cfg);
         f->primary->resident = true;
         f->primary->cards = { 0 };
         f->primary->on_ns = 1;
+    }
+
+    static void orphan_keeps_busy() {
+        Fixture fixture;
+        init_fixture("", &fixture);
+        auto& fleet = *fixture.fleet;
+        fleet.admin_waits_.clear();
+        fleet.fc_.groups.push_back({ "one", Group::Kind::Exclusive, { "primary", "secondary" } });
+        auto lease = fleet.front_.hold_active_job(fixture.srv.get());
+        REQUIRE(bool(lease));
+        const auto residents = fleet.residents(fixture.secondary);
+        REQUIRE_EQ(residents.size(), 1u);
+        CHECK(residents.front().keep);
+        std::string why;
+        CHECK_EQ(fleet.make_room(*fixture.secondary, {}, &why), (int)RAD_E_NOMEM);
+        CHECK(why.find("exclusive") != std::string::npos);
+        CHECK(!fleet.make_host_room(INT64_MAX / 2, fixture.secondary, true, true, true));
+        CHECK(fixture.primary->resident);
+        REQUIRE(fixture.primary->engine);
+        CHECK(!fleet.finish_cancel(*fixture.primary, Fleet::kCancelUnwanted));
+        fixture.primary->parked = true;
+        fleet.front_.loading("primary");
+        CHECK(fleet.finish_cancel(*fixture.primary, Fleet::kCancelStopped));
+        CHECK(fleet.front_.activity("primary").state == server::Front::State::Parked);
+        REQUIRE(fixture.primary->engine);
     }
 
     static void off_by_default() {
@@ -526,6 +744,72 @@ struct FleetSwapHoldTestAccess {
         CHECK(m->resident);
         CHECK(m->engine != nullptr);
     }
+
+    static void grant_caps_oversized_kv_one_and_ignores_parked_models() {
+        RadDeviceProps p{};
+        if (rad_dev_props(0, &p) != RAD_OK || p.vram_bytes <= (4ll << 30)) {
+            radtest::skip("needs a device with >4 GiB reported VRAM");
+            return;
+        }
+        Fixture f;
+        init_fixture("", &f);
+        f.fleet->cards_ = { 0 };
+        /* Leave primary parked on card 0; a parked model holds no VRAM and must not block
+         * try_empty_card_cap() when secondary's kv_one pushes claim past physical VRAM. */
+        f.primary->resident = false;
+        f.primary->parked = true;
+        f.primary->cards = { 0 };
+        f.secondary->warm.store(true);
+
+        const int64_t hard = std::min<int64_t>(p.vram_bytes / 4, 2ll << 30);
+        VramAsk ask;
+        ask.cards = { 0 };
+        ask.kv_fixed = 0;
+        ask.kv_one = p.vram_bytes;
+        ask.kv_ceiling = p.vram_bytes;
+        ask.need = hard + ask.kv_one;
+        ask.want = ask.need;
+
+        int64_t granted = 0;
+        std::string why;
+        const int rc = f.fleet->grant(*f.secondary, ask, &granted, &why);
+        CHECK_EQ(rc, (int)RAD_OK);
+        CHECK(granted > hard);
+        CHECK(granted <= p.vram_bytes);
+        CHECK(!f.secondary->room_retry.load());
+    }
+
+    static void grant_does_not_retry_when_hard_floor_exceeds_card() {
+        RadDeviceProps p{};
+        if (rad_dev_props(0, &p) != RAD_OK || p.vram_bytes <= (4ll << 30)) {
+            radtest::skip("needs a device with >4 GiB reported VRAM");
+            return;
+        }
+        Fixture f;
+        init_fixture("", &f);
+        f.fleet->cards_ = { 0 };
+        f.primary->starting.store(true);
+        {
+            std::lock_guard<std::mutex> lk(f.fleet->mu_);
+            Fleet::Reservation r;
+            r.m = f.primary;
+            r.claim = 1ll << 30;
+            r.cards = { 0 };
+            f.fleet->reserved_.push_back(r);
+        }
+        f.secondary->warm.store(true);
+
+        VramAsk ask;
+        ask.cards = { 0 };
+        ask.need = p.vram_bytes + (4ll << 30);
+        ask.want = ask.need;
+
+        int64_t granted = 0;
+        std::string why;
+        const int rc = f.fleet->grant(*f.secondary, ask, &granted, &why);
+        CHECK_EQ(rc, (int)RAD_E_NOMEM);
+        CHECK(!f.secondary->room_retry.load());
+    }
 };
 
 }  // namespace
@@ -534,12 +818,36 @@ struct FleetSwapHoldTestAccess {
 TEST(check_validates_candidate_text_without_touching_file_or_fleet) {
     rad::fleet::FleetConfigCheckTestAccess::exercise();
 }
+#if defined(_WIN32)
+TEST(fleet_host_reservations_restore_room_in_either_load_order) {
+    rad::fleet::FleetMemoryTestAccess::budgets(false);
+    rad::fleet::FleetMemoryTestAccess::budgets(true);
+}
+#endif
+
 TEST(automatic_host_fill_waits_for_active_responses_then_resumes_when_idle) {
     rad::fleet::FleetHostFillTestAccess::fill_waits_for_serving();
+}
+TEST(load_retry_is_published_once_when_idle) {
+    rad::fleet::FleetLoadRetryTestAccess::retry_once();
+}
+TEST(load_cancel_drops_queue_respects_demand_and_suppresses_retry_on_shutdown) {
+    rad::fleet::FleetLoadCancelTestAccess::exercise();
+}
+TEST(orphan_keeps_busy_exclusive_partner_and_abandoned_restore_stays_parked) {
+    rad::fleet::FleetSwapHoldTestAccess::orphan_keeps_busy();
 }
 TEST(refused_unload_preserves_fleet_ownership_and_reload_configuration) {
     rad::fleet::FleetMemoryTestAccess::exercise();
 }
+TEST(host_waiters_progress_in_order_with_a_single_tie_winner) {
+    rad::fleet::FleetWaitOrderTestAccess::order();
+}
+#if defined(_WIN32)
+TEST(host_wait_yields_or_times_out_without_leaking_reservations) {
+    rad::fleet::FleetWaitOrderTestAccess::finite_wait();
+}
+#endif
 TEST(reload_restates_metadata) {
     rad::fleet::FleetReloadTestAccess::reload_restates_metadata();
 }
@@ -559,6 +867,12 @@ TEST(make_room_refuses_empty_when_other_reservation_exists) {
 }
 TEST(ttl_tick_survives_future_timestamps_without_underflow) {
     rad::fleet::FleetSwapHoldTestAccess::ttl_tick_survives_future_timestamps_without_underflow();
+}
+TEST(grant_caps_oversized_kv_one_and_ignores_parked_models) {
+    rad::fleet::FleetSwapHoldTestAccess::grant_caps_oversized_kv_one_and_ignores_parked_models();
+}
+TEST(grant_does_not_retry_when_hard_floor_exceeds_card) {
+    rad::fleet::FleetSwapHoldTestAccess::grant_does_not_retry_when_hard_floor_exceeds_card();
 }
 
 RAD_TEST_MAIN()

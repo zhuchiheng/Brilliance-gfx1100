@@ -38,6 +38,8 @@ function showProfile() {
   const found = selectedProfile()?.entries[0]?.detected;
   $("bench-model-status").textContent = found || (profile.value ? "Choose an existing local .rad file." : "");
   $("bench-model").required = Boolean(profile.value && !found);
+  // A required file must be visible, so open Options when the profile has no local copy.
+  if ($("bench-model").required) $("bench-options").open = true;
 }
 
 function loadProfiles(data) {
@@ -48,7 +50,10 @@ function loadProfiles(data) {
     (a.download_gib ?? Infinity) - (b.download_gib ?? Infinity));
   profile.replaceChildren(new Option("Choose a profile", ""));
   for (const item of candidates) {
-    const label = item.title === item.profile ? item.title : `${item.title} · ${item.profile}`;
+    // The title alone; when two profiles share it, the card count tells them apart (as on Local Models).
+    const tp = Number(item.gpus || item.entries[0].defaults.tp || 1);   // stages x tp for a pipeline profile
+    const shared = candidates.some((other) => other !== item && other.title === item.title);
+    const label = shared ? `${item.title} (${tp} GPU${tp === 1 ? "" : "s"})` : item.title;
     profile.add(new Option(label, item.profile));
   }
   const defaultName = candidates.find((item) => item.profile === catalog.default_profile && item.entries[0].detected);
@@ -91,6 +96,8 @@ async function showResult(run) {
   try {
     const result = await json(`/api/benchmarks/result?id=${run.id}`);
     if (shownResult !== run.id) return;
+    const host = Object.entries(result.hardware || {}).filter(([, value]) => value).map(([label, value]) => `${label}: ${value}`);
+    if (host.length) node(output, "p", `Host: ${host.join(" · ")}`).className = "hint";
     if (result.combined?.decode != null) {
       node(output, "p", `Combined decode: ${number(result.combined.decode)} tok/s · median TTFT ${number(result.combined.ttft_p50)} ms`);
     }
@@ -131,9 +138,13 @@ function controls() {
 }
 
 function notice() {
-  $("bench-notice").textContent = availability?.error || (availability?.observe ? "Open managed Desktop to launch BetterBench."
-    : engineOwned ? "Stop the managed model before launching BetterBench."
+  const showEngineGuard = engineOwned && !availability?.observe && !availability?.error;
+  const message = availability?.error || (availability?.observe ? "BetterBench runs only when Brilliance manages the model (not in observe mode)."
+    : showEngineGuard ? "Stop the running model before running BetterBench."
     : availability?.scheduled ? "The local scheduler starts this benchmark after approval." : "");
+  const status = $("bench-notice");
+  if (status.textContent !== message) status.textContent = message;
+  $("bench-running-model").hidden = !showEngineGuard;
 }
 
 async function refresh() {
@@ -146,7 +157,8 @@ async function refresh() {
     $("bench-red-settings").hidden = !availability.scheduled;
     $("bench-buses").required = availability.scheduled;
     $("bench-buses").placeholder = availability.scheduled ? "e.g. 3 or 3,9" : "Profile default";
-    $("bench-launch").textContent = availability.scheduled ? "Submit for approval" : "Launch benchmark";
+    // Direct runs start at once; with a local scheduler the run waits as a held job until it is approved there.
+    $("bench-launch").textContent = availability.scheduled ? "Queue benchmark" : "Run benchmark";
     notice();
     const next = JSON.stringify(rows);
     if (next !== lastList) {

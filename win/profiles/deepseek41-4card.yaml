@@ -1,9 +1,21 @@
 # Brilliance profile: DeepSeek-V4.1-Flash-1017 (the stock UD-IQ1_S RAD2 file: IQ1_S and IQ2_XXS
 # routed experts) on four Radeon AI PRO R9700s, tensor parallel (TP4), every routed expert on the
-# cards. A short-context baseline: 4,096 tokens, two requests at once, a bf16 KV cache, plain decoding.
+# cards. 32,768 tokens of context, two requests at once (sharing about one full-length session of KV
+# cache), a bf16 KV cache, plain decoding.
+# max-model-len 4096 -> 32768 (v2026.12.13): the desktop app's Sandbox chat sends 8,359-8,573 prompt tokens
+# on its first turn (its system prompt and 10 tools), so at 4,096 every Sandbox turn was refused with HTTP
+# 400. Measured on the test machine (2026-12-13, deepseek41-4card-b32 on buses 3, 6, 9 and 32): the KV
+# cache is 133 MiB a card and holds 32,908 tokens (46 MiB and 4,400 tokens at 4,096), the activation arena
+# 302 MiB (232 at 4,096); the three cards at the default headroom still hold all 3,840 expert units each,
+# with about 0.75 GiB of their weights pool free, and peaked at 30.88-30.99 GiB of VRAM, so this profile
+# fits four 32 GiB cards; the trimmed fourth card moved 20 units (144 MiB) to the host pool and peaked at
+# 30.01 GiB (the same as at 4,096). Available host memory fell to 81.9 GiB at its lowest. A Sandbox-shaped
+# request (9,138 prompt tokens with 10 tools), its second turn (11,593) and a 25,795-token prompt were
+# answered; a 34,009-token prompt is refused, naming the 32,768-token limit.
 # max-num-seqs 1 -> 2 (the 0.4.1 speed card, 2026-12-06, the -b32 variant on buses 3, 6, 9 and 32): two
 # and four requests at once raised the total 60% and 39% (116 and 162 tok/s against 72.7 for one), and
-# the KV cache at max-num-seqs 4 held 2.4 full-length (4,096-token) sessions, so two is the most that fits.
+# the KV cache at max-num-seqs 4 held 2.4 full-length (4,096-token) sessions, so two is the most that fits
+# (at 4,096 tokens; at 32,768 the cache holds about one full-length session, which the two requests share).
 # Runs, not yet qualified: it loads, serves raw completions (with the BOS this profile adds) and
 # chat with thinking on and off, and stops cleanly on Ctrl-Break. No soak, stop or concurrency
 # checks have run on it.
@@ -16,7 +28,7 @@
 #                                 held nothing.
 #   host-pool-mib: 16384          the pinned host pool for weights, 4 GiB a rank, for a card with
 #                                 less free VRAM. It is allocated whole at load, used or not.
-#   max-model-len: 4096           one sequence of 4,096 tokens: about 39 MiB of cache a card.
+#   max-model-len: 32768          one sequence of up to 32,768 tokens: 3.12 KiB of cache a token a card.
 #   max-num-batched-tokens: 512   prefill steps of up to 512 tokens.
 #   tp-wire: exact                the collectives carry exact bf16 through pinned host memory
 #   p2p: off                      (no peer-to-peer on Windows).
@@ -64,12 +76,15 @@
 #   .\serve.ps1 deepseek41-4card
 #   bin\radiance.exe --config profiles\deepseek41-4card.yaml
 #
-# The model file: dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad on Hugging Face,
+# The model file: dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad on Hugging Face (revision 4d02fa49),
 # deepseek-v4.1-flash-1017-ud-iq1_s-dspark-q8_0.rad, 276,864,962,560 bytes (257.85 GiB), SHA-256
 # ca919496c90b2011bf867130225c578ca78fdad85a1f50875a6ee2759f6ba5ee, reassembled from the
 # repository's 26 parts (its README and SHA256SUMS). Stock DeepSeek-V4.1-Flash-1017 at Unsloth's
-# UD-IQ1_S mix, not edited; MIT. Point `model:` at where it is. The paired sidecar beside it (q8_0
-# copies of the drafter's dense weights) is not used: this profile loads no drafter.
+# UD-IQ1_S mix, not edited; MIT. Point `model:` at where it is, or `.\serve.ps1 deepseek41-4card -Fetch`
+# downloads the 26 parts (the line below), checks each against SHA256SUMS, joins them, checks the
+# joined file's SHA-256 and serves it. The paired sidecar beside it (q8_0 copies of the drafter's
+# dense weights) is not used: this profile loads no drafter.
+# brilliance-fetch: dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad 4d02fa4974555d9beb106fa2f749785de110415b deepseek-v4.1-flash-1017-ud-iq1_s-dspark-q8_0.rad
 # bakon3's uncensored container (bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad,
 # deepseek-v4.1-flash-1017-uncensored.rad) has the same trunk and routed experts, at the same
 # encodings and sizes (rad-info, 2026-12-05), and serves with this profile too; only its drafter
@@ -96,7 +111,7 @@ models:
     p2p: off
     placement: expert_tiered
     host-pool-mib: 16384
-    max-model-len: 4096
+    max-model-len: 32768
     max-num-seqs: 2
     max-num-batched-tokens: 512
     kv-cache-dtype: bf16

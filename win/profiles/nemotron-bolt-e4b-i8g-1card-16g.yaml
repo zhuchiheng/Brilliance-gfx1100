@@ -1,0 +1,40 @@
+# Brilliance profile: Nemotron 3.5 Bolt E4B I8G on ONE 16 GB card, a Radeon RX 9070 series or RX 9060 XT 16 GB (gfx1201 /
+# gfx1200). The 16 GB variant of nemotron-bolt-e4b-i8g-1card: the same model file and settings except
+#   max-model-len 32768 x 2       two requests of up to 32K tokens (65,536 x 8 on a 32 GB card).
+#   gpu-memory-mib: 14336         the card in use is held to 14 GiB, counting what the driver, the desktop
+#                                 and other programs hold on it when the server starts, so the card keeps
+#                                 about 2 GiB for the desktop to grow. If this card also drives your
+#                                 monitors, close GPU-heavy apps; lower gpu-memory-mib if loading fails.
+#
+# Memory: measured 2026-12-12 on a Radeon AI PRO R9700 held to 14 GiB by this file: it loaded, answered and
+# stopped cleanly with the card's use peaking at 8.93 GiB. It pins 7.7 GiB of system RAM (the token and
+# per-layer embeddings and the vision tower stay in RAM, as on a 32 GB card, plus the prefix-cache
+# checkpoints), so the PC needs that much
+# free RAM beyond Windows and its other programs.
+#
+# See nemotron-bolt-e4b-i8g-1card.yaml for the model file, its licence and the rest of the settings. A 32 GB card (Radeon AI
+# PRO R9700) uses nemotron-bolt-e4b-i8g-1card.
+#
+#   .\serve.ps1 nemotron-bolt-e4b-i8g-1card-16g -Advise      the plan only: what goes where; loads nothing
+#   .\serve.ps1 nemotron-bolt-e4b-i8g-1card-16g
+# brilliance-fetch: keptn/nemotron-3.5-bolt-e4b-i8g 472a709314553e215275d34685f6848e42a4b6e3 nemotron-3.5-bolt-e4b-i8g.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+memory:
+  gpu-memory-mib: 14336
+models:
+  nemotron-3.5-bolt-e4b-i8g:
+    model: D:/models/hf/keptn/nemotron-3.5-bolt-e4b-i8g/nemotron-3.5-bolt-e4b-i8g.rad
+    tp: 1
+    max-model-len: 32768
+    max-num-seqs: 2
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 7
+    draft-window: fixed
+    mm-max-patches: 2520
+    vision-tower-placement: ram
+    temp: 1.0
+    top-p: 0.95
+    top-k: 64
+    chat-template-kwargs: {"enable_thinking": false}

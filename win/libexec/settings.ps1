@@ -232,7 +232,13 @@ function Get-BrlCards([string]$exe) {
   }
   if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "no radiance.exe at $exe to ask for the cards" }
   $out = Join-Path ([IO.Path]::GetTempPath()) ("brilliance-setup-cards-$PID-" + [Guid]::NewGuid().ToString('N').Substring(0, 8) + '.txt')
-  $p = Start-Process -FilePath $exe -ArgumentList "--list-cards --out `"$out`" --for-pid $PID" -WindowStyle Hidden -PassThru
+  # No zone check on the shell start (issue #22; serve.ps1's Get-HipDevices says why): a downloaded
+  # package's radiance.exe would otherwise raise a security warning, hidden in a hidden PowerShell.
+  $savedZone = [Environment]::GetEnvironmentVariable('SEE_MASK_NOZONECHECKS', 'Process')
+  [Environment]::SetEnvironmentVariable('SEE_MASK_NOZONECHECKS', '1', 'Process')
+  try {
+    $p = Start-Process -FilePath $exe -ArgumentList "--list-cards --out `"$out`" --for-pid $PID" -WindowStyle Hidden -PassThru
+  } finally { [Environment]::SetEnvironmentVariable('SEE_MASK_NOZONECHECKS', $savedZone, 'Process') }
   if (-not $p.WaitForExit(60000)) { throw "the HIP runtime did not answer within 60 s while listing the cards (pid $($p.Id), left running); close other GPU programs and try again" }
   $lines = @()
   if (Test-Path -LiteralPath $out) { $lines = @([IO.File]::ReadAllLines($out)); Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue }
@@ -244,9 +250,9 @@ function Get-BrlCards([string]$exe) {
   }
   try {
     foreach ($d in @(Get-PnpDevice -Class Display -PresentOnly -ErrorAction Stop)) {
-      $loc = "$((Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName DEVPKEY_Device_LocationInfo -ErrorAction Stop).Data)"
-      if ($loc -notmatch '^PCI bus (\d+),') { continue }
-      $c = @($cards | Where-Object { $_.Bus -eq [int]$Matches[1] }) | Select-Object -First 1
+      $bus = Get-BrlPciBus $d.InstanceId
+      if ($bus -lt 0) { continue }
+      $c = @($cards | Where-Object { $_.Bus -eq $bus }) | Select-Object -First 1
       if (-not $c) { continue }
       $c.Name = "$($d.FriendlyName)"
       $drv = "$((Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName DEVPKEY_Device_Driver -ErrorAction SilentlyContinue).Data)"
@@ -257,6 +263,18 @@ function Get-BrlCards([string]$exe) {
     }
   } catch { }
   return $cards
+}
+# A PnP device's PCI bus: DEVPKEY_Device_BusNumber, a number in every Windows language, else the
+# first number after "bus" in DEVPKEY_Device_LocationInfo, whose words follow the Windows language
+# ("PCI bus 3, ..." in English, "PCI-Bus 3, ..." in German: issue #22). -1 when neither reads.
+function ConvertFrom-BrlPciLocation([string]$loc) {
+  if ($loc -match '(?i)\bbus\b\D*?(\d+)') { return [int]$Matches[1] }
+  return -1
+}
+function Get-BrlPciBus([string]$instanceId) {
+  $n = (Get-PnpDeviceProperty -InstanceId $instanceId -KeyName DEVPKEY_Device_BusNumber -ErrorAction SilentlyContinue).Data
+  if ($null -ne $n -and "$n" -match '^\d+$') { return [int]"$n" }
+  return (ConvertFrom-BrlPciLocation "$((Get-PnpDeviceProperty -InstanceId $instanceId -KeyName DEVPKEY_Device_LocationInfo -ErrorAction SilentlyContinue).Data)")
 }
 function Format-BrlCard($c) {
   $s = "PCI bus $($c.Bus)"

@@ -1527,6 +1527,47 @@ TEST(tokenizer_flag_reads_the_config_beside_it_and_refuses_unset_ids) {
     CHECK_EQ(eos, (int32_t)-1);
 }
 
+/* Brilliance (2026-12-12): a checkpoint given as a path to its model file finds config.json,
+ * tokenizer.json and tokenizer_config.json beside that file with either separator on Windows. Cut at
+ * '/' alone, a backslash path (C:\m\model.safetensors) made the checkpoint's directory "." and
+ * read those files from the working directory. */
+TEST(checkpoint_file_path_finds_its_siblings_with_either_separator) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_sep");
+    auto ids = [](const std::string& rad, VocabBuild* vb) {
+        RadFile f;
+        if (f.open(rad.c_str()) != RAD_OK) return false;
+        return vocab_deserialize(f.base(), (uint64_t)f.size(), f.vocab().h, *vb) == RAD_OK;
+    };
+    VocabBuild base;
+    REQUIRE(ids(w.base, &base));
+    std::vector<std::string> paths = { w.ckpt + "/model.safetensors" };
+#if defined(_WIN32)
+    std::string back = w.ckpt + "/model.safetensors";
+    std::replace(back.begin(), back.end(), '/', '\\');
+    paths.push_back(back);
+#endif
+    int n = 0;
+    for (const std::string& p : paths) {
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(p), RAD_OK);
+        std::string dir = ck.dir();
+        std::replace(dir.begin(), dir.end(), '\\', '/');
+        CHECK_EQ(dir, w.ckpt);
+        const std::string out = d / ("file" + std::to_string(n++) + ".rad");
+        std::string log;
+        REQUIRE_EQ(convert(p, { "-o", out, "--recipe", w.recipe }, &log), 0);
+        VocabBuild vb;
+        REQUIRE(ids(out, &vb));
+        CHECK_EQ(vb.tokens.size(), base.tokens.size());
+        CHECK_EQ(vb.bos, base.bos);
+        CHECK_EQ(vb.eos, base.eos);
+        CHECK_EQ(vb.pad, base.pad);
+        CHECK_EQ(vb.unk, base.unk);
+    }
+}
+
 /* A convert stopped after one large weight keeps its journal and a resume finishes the rest
  * without rewriting it; the resumed container is byte-identical to an uninterrupted one. */
 TEST(a_checkpointed_write_resumes_and_keeps_its_finished_weights) {
@@ -1651,6 +1692,47 @@ TEST(rad_map_pad_writes_zero_padded_weights_to_radfile) {
             CHECK_EQ(ddw[(size_t)(r * 8 + c)], rad_load_f32(ts[2].bytes.data(), RAD_BF16, r * 5 + c));
         for (int c = 5; c < 8; ++c) CHECK_EQ(ddw[(size_t)(r * 8 + c)], 0.0f);
     }
+}
+
+/* decision.type=hsdecide reads the release's decision.json beside the checkpoint: the one input
+ * format hs-decide-1-flash was trained on, refused when it is not that, and its request limit
+ * carried into the header for the engine (server/hsdecide.h). */
+TEST(decision_type_hsdecide_carries_the_releases_decision_json_into_the_header) {
+    tiny::TempDir d("convert_hsd");
+    const std::string ck = d / "qwen35";
+    REQUIRE_EQ(mkdir(ck.c_str(), 0755), 0);
+    REQUIRE(tiny::write_qwen35(ck, tiny::Qwen35{}));
+    REQUIRE(tiny::write_text(
+        ck + "/decision.json",
+        R"({"prompt_version": 2, "typed": {"codes": "pairs", "question_labels": "positions",)"
+        R"( "truncate": false, "plain_text": true, "max_request_tokens": 131072}})"));
+    std::string log;
+    const int st = convert(ck, { "-o", d / "hsd.rad", "--set", "decision.type=hsdecide" }, &log);
+    if (st != 0) fprintf(stderr, "    rad-convert exited %d:\n%s\n", st, log.c_str());
+    REQUIRE_EQ(st, 0);
+    RadFile f;
+    REQUIRE_EQ(f.open((d / "hsd.rad").c_str()), RAD_OK);
+    const char* v = f.get_s("decision.hsdecide.max_request_tokens");
+    int64_t i = -1;
+    CHECK((v && std::string(v) == "131072") || (f.get_i("decision.hsdecide.max_request_tokens", &i) && i == 131072));
+}
+
+/* A decision.json of another format is refused at convert, naming the file, not answered wrongly
+ * later: the model would read a prompt it was never trained on. */
+TEST(decision_type_hsdecide_refuses_a_decision_json_of_another_format) {
+    tiny::TempDir d("convert_hsdr");
+    const std::string ck = d / "qwen35";
+    REQUIRE_EQ(mkdir(ck.c_str(), 0755), 0);
+    REQUIRE(tiny::write_qwen35(ck, tiny::Qwen35{}));
+    REQUIRE(tiny::write_text(
+        ck + "/decision.json",
+        R"({"prompt_version": 2, "typed": {"codes": "letters", "question_labels": "positions",)"
+        R"( "truncate": false, "plain_text": true, "max_request_tokens": 131072}})"));
+    std::string log;
+    const int st = convert(ck, { "-o", d / "bad.rad", "--set", "decision.type=hsdecide" }, &log);
+    CHECK(st != 0);
+    CHECK(log.find("decision.json") != std::string::npos);
+    CHECK(!exists(d / "bad.rad"));
 }
 
 RAD_TEST_MAIN()
