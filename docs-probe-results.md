@@ -14048,3 +14048,54 @@ KV 抖动下验不稳），每步成本从 18ms 涨到 24.8ms —— 二者相�
 ### 四、阶梯重测（合并版，热态中位）
 
     8K 440 | 32K 425.9 | 64K 381.3 | 256K 338.7 | 320K 335.3 | 384K 315.8 | 400K ~130(断崖)
+## 二百五十五、全家迁 E:\software（2026-12-16 16:40）
+
+### 一、迁移动机与用户裁定
+
+12-16 事故恢复把 MTP 原件+重建 ngram（59GB）拉回 D，D 一度只剩 46GB。用户裁定：
+**模型文件+模型引擎全迁 E:\software，含源码树，含其它推理引擎；废旧文件顺手清掉。**
+
+### 二、新布局
+
+    E:\software\
+      _brilliance_probe      18.5 GB  源码+build-win+.toolchain（git 仓库随迁）
+      radiance-qwen4          运行时：三 yaml、两 bat、_d8k.._d400k prompt、日志
+      models\
+        df2    59.4 GB = DF2 容器 + ngram-0b0f      ← 生产 8099 在用
+        mtp    58.9 GB = MTP 原容器 + ngram-0c25 + meta（recipe/patch 6 件自 D models 收来）
+        qwen4-openunc 49.4 GB（GGUF 集：IQ4_XS 28.9 + trunk40 17.7 + mmproj + safetensors）
+        dflash2 0.7 GB（转换源 safetensors）
+      radiance / radiance-270 / radiance-280        历史发布
+      llama_cpp / llamacpp-main                    GGUF 引擎
+      Strata / Strata-rdna3 / RustingStrata / _strata-old / strata-models
+      _sib_probe / hipfire / _ggml-pinned / rocm-systems / ROCm72-portable
+      amd-driver / ninja-win
+    D:\software 只剩非推理目录（matlab/OpenRGB/VirtualBox/...），剩余 187.5 GB
+
+### 三、路径重建清单（跨盘搬迁后全部改净，残留引用 0）
+
+    .toolchain\toolchain.json      6 处 D:\→E:\（注意 json 是双反斜杠转义，正则替换会漏）
+    .toolchain\rocm-venv\pyvenv.cfg  home 改 E（venv python 实测可跑）
+    qwen4-unc.dflash2.yaml / .radiance.yaml / .sd2b.yaml  radiance-home+model+ngram-placement
+    start/stop-radiance-qwen4.bat  ENGINE/RAD_HOME/MODEL/NGRAM（HOME_DIR=%~dp0 随目录自迁）
+    AGENTS.md                      仓内路径全改 E:\software
+    CMakeCache 旧 D 路径 → build.ps1 -Reconfigure 重建（见下验证）
+
+### 四、两个再踩的坑（都记过又来了）
+
+1. **计划任务 /run 后 15 秒删任务 → 掐死还在等模型加载的 bat 进程树**（起服无声无息失败）。
+   正确姿势：等 /v1/models 就绪、bat 自己打印 Ready 退出后再 /delete。
+2. 迁移后的第一次起服用它验证了全链：14.4s 加载，就绪 ✓。
+
+### 五、迁移后验证
+
+    生产三步（E 路径, PID 9396）: 424.8/426.0/429.3 tps  hash=E7E46DAD1DEA982B 无损 ✓
+    废旧清理: D:\software\models 整目录删除、radiance-qwen4 旧日志 675 个删除
+    E 卷内挪 df2-test/mtp-unc 用 Move-Item（改名瞬时）；跨卷全用 robocopy /E /MOVE /MT
+
+### 六、迁移后构建链终验（16:52）
+
+    win/build.ps1 -Flavor hip -Reconfigure → 0 FAILED，build identity 2026.12.14
+    kbench 2242/2242（worst rel_l2 4.270e-03，与迁移前逐位一致）
+    生产 8099（E 路径, PID 43276）: 428.5/428.7/432.6 tps, hash E7E46DAD1DEA982B ✓
+    D 盘剩余 187.5 GB；E 盘剩 1653 GB
