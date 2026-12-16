@@ -187,6 +187,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
             const int64_t layers = ks->host_layer_stride > 0
                                        ? ks->host_bytes / ks->host_layer_stride : 0;
             if (blocks > 0 && layers > 0 && ks->slots > 0 && ks->slots < blocks) {
+#ifdef RAD_KV_PROBE
                 /* BRILLIANCE-EXPROBE (2026-12-16): how often does the staged->ring handoff wipe
                  * the maps? A wipe per STEP reloads the whole union and IS the DFlash2 streaming
                  * tax (docs-probe-results.md 246). Count, and print every 50th. */
@@ -199,6 +200,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                              (long long)(b->n_seq * (1 + (b->n_spec > 0 ? b->n_spec : 0))),
                              (int)i, (long long)blocks, (long long)ks->slots,
                              (long long)layers);
+#endif
                 /* A list of the pass that just ended lands before the refill, not after it. */
                 stage_pipe_drain(c, st, /*sync_stream=*/false);
                 (void)rad_memset_async(ks->res, 0xff,

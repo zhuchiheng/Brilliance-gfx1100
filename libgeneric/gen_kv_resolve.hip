@@ -68,21 +68,21 @@ constexpr int kThreads = 1024;
  * its store adjacent, and the miss copy needs its four loads issued first (step 6). */
 typedef unsigned int kv_v16 __attribute__((ext_vector_type(4)));
 
-/* BRILLIANCE-EXPROBE (2026-12-16): per-call device time for the DFlash2 streaming tax
- * (docs-probe-results.md 242-245). wall_clock64() is __ockl_steadyctr_u64, a constant 100 MHz
- * counter -- clock64() follows the shader clock and measured negative spans under DVFS, and
- * s_memrealtime needs a target attribute that re-mangles the kernel symbol, which the loader's
- * by-name lookup then fails to find. ctl[14..15] accumulate the session's total call ticks
- * (u64), ctl[13] the victims the single-threaded CLOCK arm of step 4 served. Spare words;
- * remove the whole probe once the fix lands. */
-#define KV_PROBE_CLOCK 1
+/* The streaming-tax probe (docs-probe-results.md 242-247: the tax closed as the block drafter's
+ * passes wiping the residency maps every step; kept behind the RAD_KV_PROBE CMake switch to
+ * re-measure). wall_clock64() is __ockl_steadyctr_u64, a constant 100 MHz counter -- clock64()
+ * follows the shader clock and measured negative spans under DVFS, and s_memrealtime needs a
+ * target attribute that re-mangles the kernel symbol, which the loader's by-name lookup then
+ * fails to find. Extension words, read by engine.cpp's stream_report when both sides carry the
+ * switch: ctl[13] the step-4 scan iterations, ctl[16..23] four per-phase totals of one call
+ * (u64 of 10 ns ticks: lookups/stamps, sort+free, the single-threaded victim walk, the copies
+ * and rewrite), ctl[24] the whole-call total, ctl[26] the calls, ctl[28] the calls that
+ * claimed anything. */
+#ifdef RAD_KV_PROBE
 static __device__ __forceinline__ long long kv_probe_now() {
-#ifdef KV_PROBE_CLOCK
-    return wall_clock64();   /* __ockl_steadyctr_u64: constant 100 MHz, 10 ns a tick */
-#else
-    return 0ll;
-#endif
+    return wall_clock64();
 }
+#endif
 
 /* The next power of two at or above `n`, clamped to what an i32 can index: the sort pads to one and
  * the row's scratch is sized from the same expression. */
@@ -171,8 +171,10 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     __shared__ int s_wc;
 
     const int tid = (int)threadIdx.x;
-    const long long t_start = kv_probe_now();   /* BRILLIANCE-EXPROBE */
+#ifdef RAD_KV_PROBE
+    const long long t_start = kv_probe_now();
     long long t_probe = t_start;                /* phase cursor */
+#endif
 
     /* ---- 1. the epoch ---- */
     if (tid == 0) {
@@ -239,10 +241,12 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
         s_distinct = s_claims;
     }
     __syncthreads();
-    /* BRILLIANCE-EXPROBE phase 0: entry .. end of step 2 (lookups/stamps). */
+#ifdef RAD_KV_PROBE
+    /* Phase 0: entry .. end of step 2 (lookups/stamps). */
     {   const long long tk = kv_probe_now();
         if (tid == 0) { long long* p = (long long*)(ctl + 16); *p += tk - t_probe; }
         t_probe = tk; }
+#endif
 
     /* ---- 3. the canonical miss order: ascending block id ---- */
     const int claims = s_distinct;
@@ -352,10 +356,12 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     }
     __syncthreads();
 
-    /* BRILLIANCE-EXPROBE phase 1: steps 3 (claim sort) and 3b (free count). */
+#ifdef RAD_KV_PROBE
+    /* Phase 1: steps 3 (claim sort) and 3b (free count). */
     {   const long long tk = kv_probe_now();
         if (tid == 0) { long long* p = (long long*)(ctl + 18); *p += tk - t_probe; }
         t_probe = tk; }
+#endif
 
     /* ---- 4. one victim per miss: the block's own slot first, else a free slot, else CLOCK ---- */
     /* Identity first: a block whose id fits the ring and whose own slot is free goes there, so a
@@ -369,8 +375,10 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
          * outside it. */
         if (hand < 0 || hand >= slots) hand = 0;
         int placed = 0;
-        int clock_victims = 0;   /* BRILLIANCE-EXPROBE */
-        int scan_total = 0;      /* BRILLIANCE-EXPROBE: single-threaded scan iterations */
+#ifdef RAD_KV_PROBE
+        int clock_victims = 0;
+        int scan_total = 0;      /* the two walks' iterations */
+#endif
         bool overflow = s_overflow;
         int free_left = s_free;
         const int nmiss = s_nmiss;
@@ -388,7 +396,9 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
             if (victim < 0 && free_left > 0) {
                 int h = hand;
                 for (int scanned = 0; scanned < slots; ++scanned) {
+#ifdef RAD_KV_PROBE
                     scan_total++;   /* BRILLIANCE-EXPROBE */
+#endif
                     const int s = h;
                     h = h + 1 == slots ? 0 : h + 1;
                     if (slot_state[(size_t)s * sst_ld] == epoch) continue;  /* used by this call */
@@ -401,7 +411,9 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
             }
             if (victim < 0) {
                 for (long long scanned = 0; scanned < 3LL * slots; ++scanned) {
+#ifdef RAD_KV_PROBE
                     scan_total++;   /* BRILLIANCE-EXPROBE */
+#endif
                     const int s = hand;
                     hand = hand + 1 == slots ? 0 : hand + 1;
                     if (slot_state[(size_t)s * sst_ld] == epoch) continue;  /* used by this call */
@@ -413,7 +425,9 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
                         continue;
                     }
                     victim = s;
+#ifdef RAD_KV_PROBE
                     ++clock_victims;   /* BRILLIANCE-EXPROBE */
+#endif
                     break;
                 }
             }
@@ -434,15 +448,18 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
         ctl[1] = hand;
         ctl[2] = placed;
         if (overflow) ctl[3] = 1;
-        /* BRILLIANCE-EXPROBE: [13] now counts the scan iterations (victims stayed zero). */
+#ifdef RAD_KV_PROBE
         if (scan_total || clock_victims) ctl[13] += scan_total + clock_victims;
+#endif
         s_placed = placed;
     }
     __syncthreads();
-    /* BRILLIANCE-EXPROBE phase 2: steps 4-5 (the single-threaded victim walk). */
+#ifdef RAD_KV_PROBE
+    /* Phase 2: steps 4-5 (the single-threaded victim walk). */
     {   const long long tk = kv_probe_now();
         if (tid == 0) { long long* p = (long long*)(ctl + 20); *p += tk - t_probe; }
         t_probe = tk; }
+#endif
 
     /* Unplaced claims (still -2) revert to -1 so a later call may claim them. Every claim is named
      * by a selection entry, so the selection reaches all of them; the list is the shorter pass when
@@ -521,11 +538,13 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     }
 
     /* The union: the distinct slots this call hit or filled, plus the claims it could not place. */
-    __syncthreads();   /* BRILLIANCE-EXPROBE: an honest end-to-end span for the timing below */
-    /* BRILLIANCE-EXPROBE phase 3: steps 6 (miss copies) and 7 (sel rewrite). */
+#ifdef RAD_KV_PROBE
+    __syncthreads();   /* an honest end-to-end span for the phase totals */
+    /* Phase 3: steps 6 (miss copies) and 7 (sel rewrite). */
     {   const long long tk = kv_probe_now();
         if (tid == 0) { long long* p = (long long*)(ctl + 22); *p += tk - t_probe; }
         t_probe = tk; }
+#endif
     if (tid == 0) {
         const int placed = s_placed;
         const int uni = s_hits + s_distinct;
@@ -533,14 +552,11 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
         if (placed > ctl[11]) ctl[11] = placed;
         /* The depth the claim list had to hold. */
         if (s_distinct > ctl[12]) ctl[12] = s_distinct;
-        /* BRILLIANCE-EXPROBE: the extension words [16..31]: four phase totals (u64 of 10 ns
-        * wall_clock64 ticks) at [16][18][20][22], the whole-call total at [24], the call count
-        * at [26]. ctl was widened from 16 to 32 ints (mirror.cpp, engine.cpp). */
-        const long long tk_end = kv_probe_now();
-        *(long long*)(ctl + 24) += tk_end - t_start;
-        ++*(long long*)(ctl + 26);
-        /* BRILLIANCE-EXPROBE: count calls that claimed at least one block ([28]). */
-        if (s_distinct > 0) *(long long*)(ctl + 28) += 1;
+#ifdef RAD_KV_PROBE
+        *(long long*)(ctl + 24) += kv_probe_now() - t_start;   /* whole-call total */
+        ++*(long long*)(ctl + 26);                             /* calls */
+        if (s_distinct > 0) *(long long*)(ctl + 28) += 1;      /* calls that claimed */
+#endif
         uint64_t* const ctr = (uint64_t*)(ctl + 4);
         ctr[0] += (uint64_t)placed;
         ctr[1] += (uint64_t)s_lookups;
