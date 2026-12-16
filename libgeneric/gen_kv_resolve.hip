@@ -68,6 +68,23 @@ constexpr int kThreads = 1024;
  * its store adjacent, and the miss copy needs its four loads issued first (step 6). */
 typedef unsigned int kv_v16 __attribute__((ext_vector_type(4)));
 
+/* BRILLIANCE-EXPROBE (2026-12-16): per-call device time for the DFlash2 streaming tax
+ * (docs-probe-results.md 242-244). s.clock counts GPU cycles with no target-feature gate --
+ * s.memrealtime would re-mangle the kernel symbol under a function attribute and the loader
+ * resolves kernels by name, so the cycle counter is the safe choice: at ~2.7 GHz it wraps every
+ * ~1.6 s, far above a call's microseconds, and the wrap-around subtraction stays correct for
+ * calls shorter than the period. Largest single call (u32 cycles) lands in ctl[14], cumulative
+ * call count in ctl[15], victims the single-threaded CLOCK arm of step 4 served go to ctl[13].
+ * All three are spare words; remove the whole probe when the tax is explained. */
+#define KV_PROBE_CLOCK 1
+static __device__ __forceinline__ long long kv_probe_now() {
+#ifdef KV_PROBE_CLOCK
+    return wall_clock64();   /* __ockl_steadyctr_u64: constant 100 MHz, 10 ns a tick */
+#else
+    return 0ll;
+#endif
+}
+
 /* The next power of two at or above `n`, clamped to what an i32 can index: the sort pads to one and
  * the row's scratch is sized from the same expression. */
 static long long kv_pow2ceil(long long n) {
@@ -155,6 +172,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     __shared__ int s_wc;
 
     const int tid = (int)threadIdx.x;
+    const long long t_probe = kv_probe_now();   /* BRILLIANCE-EXPROBE */
 
     /* ---- 1. the epoch ---- */
     if (tid == 0) {
@@ -342,6 +360,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
          * outside it. */
         if (hand < 0 || hand >= slots) hand = 0;
         int placed = 0;
+        int clock_victims = 0;   /* BRILLIANCE-EXPROBE */
         bool overflow = s_overflow;
         int free_left = s_free;
         const int nmiss = s_nmiss;
@@ -382,6 +401,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
                         continue;
                     }
                     victim = s;
+                    ++clock_victims;   /* BRILLIANCE-EXPROBE */
                     break;
                 }
             }
@@ -402,6 +422,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
         ctl[1] = hand;
         ctl[2] = placed;
         if (overflow) ctl[3] = 1;
+        if (clock_victims) ctl[13] += clock_victims;   /* BRILLIANCE-EXPROBE */
         s_placed = placed;
     }
     __syncthreads();
@@ -483,6 +504,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     }
 
     /* The union: the distinct slots this call hit or filled, plus the claims it could not place. */
+    __syncthreads();   /* BRILLIANCE-EXPROBE: an honest end-to-end span for the timing below */
     if (tid == 0) {
         const int placed = s_placed;
         const int uni = s_hits + s_distinct;
@@ -490,6 +512,14 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
         if (placed > ctl[11]) ctl[11] = placed;
         /* The depth the claim list had to hold. */
         if (s_distinct > ctl[12]) ctl[12] = s_distinct;
+        /* BRILLIANCE-EXPROBE: the largest single call in shader clocks, and a call count. */
+        const long long dt_probe = kv_probe_now() - t_probe;
+        /* BRILLIANCE-EXPROBE v2: accumulate the TOTAL instead of the max -- resolves counts
+        * the calls, and total/calls is the mean device time of one resolve under this config. */
+        const long long prev = ((long long)(unsigned)ctl[15] << 32) | (unsigned)ctl[14];
+        const long long acc = prev + dt_probe;
+        ctl[14] = (int)(unsigned)(acc & 0xffffffffll);
+        ctl[15] = (int)(unsigned)((acc >> 32) & 0xffffffffll);
         uint64_t* const ctr = (uint64_t*)(ctl + 4);
         ctr[0] += (uint64_t)placed;
         ctr[1] += (uint64_t)s_lookups;
