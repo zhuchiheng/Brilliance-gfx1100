@@ -186,7 +186,10 @@ public:
     const SrcTensor* find(const std::string& n) const;
     const std::vector<SrcTensor>& tensors() const { return tensors_; }
     size_t             owned_bytes() const { return owned_bytes_; }
-    bool               is_gguf() const { return kind_ == Gguf; }
+bool               is_gguf() const { return kind_ == Gguf; }
+    /* Never opened: rad-convert --in-place takes the container being extended as its input, so
+     * there is no source checkpoint; the container's header is then the model. */
+    bool           kind_is_none() const { return kind_ == None; }
     GgufFile&          gguf() { return gguf_; }
     const std::string& path() const { return path_; }
     const std::string& dir() const { return dir_; }   /* where config.json and tokenizer.json sit */

@@ -3322,7 +3322,12 @@ int Checkpoint::open(const std::string& path) {
 }
 
 int Checkpoint::add_draft(const std::string& dir, const std::string& prefix) {
-    if (kind_ != SafeT) {
+    /* A drafter is a safetensors repository of its own, so it merges into a safetensors
+     * namespace. `None` is a Checkpoint never opened: rad-convert --in-place takes the container
+     * being extended as its input (its header carries the geometry, --reuse every trunk weight)
+     * and adds only a drafter, so there is no source checkpoint to open. The merge reads `dir`
+     * alone, so nothing below depends on the target having been opened. */
+    if (kind_ != SafeT && kind_ != None) {
         RAD_ERR("a drafter is merged into a safetensors target's namespace; %s is not one",
                 path_.c_str());
         return RAD_E_UNSUPPORTED;

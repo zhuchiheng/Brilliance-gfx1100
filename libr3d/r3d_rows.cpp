@@ -973,6 +973,17 @@ static const RadConstraint cGemmQW8A8M64[]  = { C_IN("dtype", "w8a8"),
                                                 C_GE("M", 17), C_LE("M", 127),
                                                 C_DIV("K", 128), C_GE("N", 1) };
 
+/* The int8 weight grid with a BF16 per-group scale -- what `rtn codes=i8 group=128 scale=bf16`
+ * writes, and what DFlash2's draft head is (a copy of the target's `output.weight`). The w8a8 rows
+ * above serve the same codes but require an F16 scale, so a head stored with bf16 scales was
+ * matched by them and then refused inside the kernel; r3d_gemm_i8a8.hip's own entry
+ * (r3d_rad_gemm_nt_q_i8a8) checks exactly I8 codes / F32 row scale / I8 weight / BF16 group scale /
+ * bf16 out, which is this head. No row exposed it. K % 128 is the scale group. */
+static const RadConstraint cGemmQI8Bf16Scale[] = { C_IN("dtype", "i8a8"),
+                                                   C_EQ("group", 128),
+                                                   C_GE("M", 1), C_LE("M", 64),
+                                                   C_DIV("K", 128), C_GE("N", 1) };
+
 /* The tiled bf16 GEMM at prefill heights. M >= 17 complements cGemmM16's M <= 16, so the two rows
  * never compete for a band: the skinny shape (a wave a run of columns, the weight streamed through
  * registers) suits up to 16 rows and the 128x128 tile suits more. K % 32 is the tile's k-chunk and
@@ -1186,6 +1197,18 @@ static const RadConstraint cAttnDecodeH128G4Bf16[] = {
 static const RadConstraint cAttnDecodeH128G4I8[] = {
     C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 4), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+/* DFlash2's drafter (RadixArk/Qwen4-35B-A3B-Dflash2): head_dim 128, 16 query heads over 2 KV
+ * (gqa 8), a 2048-token sliding window, verifying a block of 8 rows a step. The templates and the
+ * launcher already carry gqa 8 and the window, but no row exposed the pair, so its instantiations
+ * were unreachable. q_len 8 * gqa 8 = 64 is the decode band's bound exactly. */
+static const RadConstraint cAttnDecodeH128G8Bf16[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnDecodeH128G8I8[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cAttnDecodeH256Gqa2I8[] = {
     C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
@@ -2377,6 +2400,19 @@ ROW_DEV("gemm_nt_q_w8a8_m16", "gemm_nt_q", "gemm",
     "I8 a in the step order with an f32 scale per row, I8 codes b with an f16 scale per (row, 128 of K), bf16 y, fp32 accumulation; the sub-sums are exact integers under 2^24, and the store is the only narrowing; no zero point, so no a_sum; M > 16 is declared out. The tune's impl axis picks the arm: 0 = the dot2 pair path, 1 = the 16x16x16 wave matrix",
     R3D_PRIO_GEMM_FP8, cGemmQW8A8M16, tImpl2, NELEM(tImpl2), impl_tune_valid, nullptr, nullptr, r3d_rad_gemm_nt_q_w8a8_m16, nullptr, nullptr, nullptr, r3d_shape_gemm_nt_q_w8a8),
 
+/* DFlash2's draft head: int8 codes with a BF16 group scale, at the block's height. Ranked above
+ * libhalo's i8a8 rows (r3d_i8_gemm_rows.h, R3D_PRIO_GEMM_FP8 + 10) because those read the weight
+ * in libhalo's stored form -- a 64-byte fragment order their relayout hook writes -- while a
+ * container's `output.weight`, which this head copies, is a plain affine plane pair. Those rows
+ * still serve `i8a8h`, whose declaration goes through the had_quant_act path that produces that
+ * form; this one serves the plain `i8a8` a draft head asks for. */
+ROW_DEV_NOTUNE("gemm_nt_q_i8_bf16scale", "gemm_nt_q", "gemm",
+    "the int8 weight grid with a bf16 group scale at decode and draft-block heights",
+    "M <= 64, K a multiple of 128, group 128; one wave a weight row",
+    "I8 a in the step order with an f32 scale per row, I8 codes b with a bf16 scale per (row, 128 of K), bf16 y, fp32 accumulation; the sub-sums are exact integers under 2^24",
+    R3D_PRIO_GEMM_FP8 + 20, cGemmQI8Bf16Scale, r3d_rad_gemm_nt_q_i8a8, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr),
+
  ROW_DEV_NOTUNE("gemm_nt_q_w8a8_m64", "gemm_nt_q", "gemm",
     "the symmetric 8-bit weight grid at prefill heights: signed int8 codes against int8 activations, the group's integer sub-sum scaled once by the activation's row scale and the weight's group scale",
     "17 <= M <= 127, K a multiple of 128; two 16-row tiles a wave, the weight column loaded once per 16-k step and reused over the tiles, the group terms scaled in the epilogue",
@@ -2751,6 +2787,20 @@ ROW_DEV_NOTUNE("attn_decode_h128_gqa4_i8", "attn_paged", "attn",
     "head_dim 128, 4 queries per kv head, paged block 16, q_len*gqa <= 64, window taken from the launch argument (0 = full attention)",
     D_3,
     R3D_PRIO_ATTN_DECODE + 5, cAttnDecodeH128G4I8, r3d_rad_attn_decode_h128_gqa4_i8, r3d_rad_attn_decode_h128_gqa4_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
+
+/* DFlash2's drafter. A separate row from gqa 4 because a case's geometry picks exactly one: the
+ * constraint pins gqa 8, so the gqa-4 rows above are never asked to serve it. */
+ROW_DEV_NOTUNE("attn_decode_h128_gqa8w_bf16kv", "attn_paged", "attn",
+    "paged causal attention with a sliding window, split-KV (decode / draft block)",
+    "head_dim 128, 8 queries per kv head (DFlash2), paged block 16, q_len*gqa <= 64, window taken from the launch argument (0 = full attention)",
+    D_7,
+    R3D_PRIO_ATTN_DECODE + 5, cAttnDecodeH128G8Bf16, r3d_rad_attn_decode_h128_gqa8_bf16, r3d_rad_attn_decode_h128_gqa8_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged),
+
+ROW_DEV_NOTUNE("attn_decode_h128_gqa8w_i8", "attn_paged", "attn",
+    "paged causal attention with a sliding window, split-KV (decode / draft block)",
+    "head_dim 128, 8 queries per kv head (DFlash2), paged block 16, q_len*gqa <= 64, window taken from the launch argument (0 = full attention)",
+    D_3,
+    R3D_PRIO_ATTN_DECODE + 5, cAttnDecodeH128G8I8, r3d_rad_attn_decode_h128_gqa8_i8, r3d_rad_attn_decode_h128_gqa8_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
 
 
 ROW_DEV_NOTUNE("attn_decode_ghq_h256_gqa6_bs4_i4r", "attn_paged_gate_had_quant", "attn",

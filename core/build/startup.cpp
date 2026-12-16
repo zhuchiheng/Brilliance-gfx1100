@@ -449,8 +449,20 @@ const RadAudioFormat* rad_tools_audio_format(const LoadedPlugins& lp, const RadM
 }
 
 WeightSourceFn rad_container_sources(const RadFile& f) {
-    return [&f](const std::string& name, const Program&, WeightSource* out) {
+    return [&f](const std::string& name, const Program& prog, WeightSource* out) {
         const RadFileEntry* e = f.find(name);
+        /* A name the container holds under another one it also declares: DFlash2's draft head is
+         * `dflash.draft_head.weight` to the drafter and `output.weight` in the target's container
+         * (rad_block_dflash2.h maps it onto ck_lm, which arch/qwen4exp_fp8 in turn maps onto
+         * output.weight). Without this the head is declared u2 against an i8 entry. */
+        if (!e) {
+            for (const auto& nm : prog.name_map) {
+                if (!nm.declared || name == nm.declared) continue;
+                bool shares = false;
+                for (int k = 0; k < nm.n_src && !shares; ++k) shares = name == nm.src[k];
+                if (shares) { e = f.find(nm.declared); if (e) break; }
+            }
+        }
         if (!e) return RAD_E_NOTFOUND;
         out->enc = f.encoding(*e);
         out->rank = e->rank;

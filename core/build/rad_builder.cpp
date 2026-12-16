@@ -399,7 +399,25 @@ int Builder::weight_encoding(const char* source, RadEncoding* out, int64_t* shap
                              uint32_t* rank) {
     if (!source || !*source || !out) return RAD_E_INVAL;
     WeightSource ws;
-    const int st = lookup_source(scoped(source), &ws);
+    const std::string want = scoped(source);
+    int st = lookup_source(want, &ws);
+    /* A source that is not itself a stored name, but that a DECLARED weight reads: the container
+     * holds the weight under the declared name, not the source name. `lm_head.weight` is the
+     * example -- arch/qwen4exp_fp8 declares `output.weight` and maps it onto `lm_head.weight`, so
+     * the container's entry is `output.weight`, while DFlash2's draft head (rad_block_dflash2.h,
+     * map_copy(b, "dflash.draft_head.weight", ck_lm)) reads `lm_head.weight`. Asking for that
+     * source's encoding has to answer with the sibling's, or the head is declared u2 against an
+     * entry stored i8 and the conversion cannot proceed. */
+    if (st != RAD_OK) {
+        for (const auto& nm : prog_.name_map) {
+            if (!nm.declared || want == nm.declared) continue;
+            bool shares = false;
+            for (int k = 0; k < nm.n_src && !shares; ++k)
+                shares = want == nm.src[k];
+            if (!shares) continue;
+            if (lookup_source(nm.declared, &ws) == RAD_OK) { st = RAD_OK; break; }
+        }
+    }
     if (st != RAD_OK) return st;
     *out = ws.enc;
     if (rank) *rank = ws.rank;

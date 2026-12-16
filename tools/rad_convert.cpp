@@ -233,6 +233,13 @@ struct Logical {
     bool    declared = false;
     int32_t layer = -1, expert = -1, slot = 0;
     std::string first_decl;
+    /* Its bytes are the --reuse container's own (a --in-place run with no source checkpoint
+     * named it): there are no source tensors to read, so the weight is carried across as it is
+     * rather than written from a checkpoint. */
+    bool    from_container = false;
+    /* The container entry those bytes live in, when it is not under this weight's own name
+     * (`dflash.draft_head.weight` is the target's `output.weight`). */
+    std::string container_entry;
     /* the report */
     double  err = -1, err_imp = -1;
 };
@@ -307,6 +314,11 @@ void usage() {
         "                       stated once. Repeatable\n"
         "      --max-tok N      the max_tok declare is run at (default 8192, or a generator's\n"
         "                       largest pass)\n"
+        "      --max-seqs N     the batch bound declare is run at (default 256, the widest a\n"
+        "                       deployment is expected to run). A 2-bit draft head declares its\n"
+        "                       vocabulary gemm over 1..N*draft-steps, and two of that op's\n"
+        "                       kernels want the weight in different forms: narrow it to what the\n"
+        "                       container is served at when they collide\n"
         "      --max-ctx N      the context bound declare is run at, as --max-model-len is on\n"
         "                       the engine. Default: the checkpoint's training context\n"
         "      --draft-model DIR  a drafter that ships as its own repository (DFlash2), merged\n"
@@ -447,8 +459,9 @@ int main(int argc, char** argv) {
     std::vector<std::string> add_files;
     std::vector<std::string> hierarchy = rad_hierarchy_from_env();
     std::vector<std::string> recipe_files, quant_flags;
-    int64_t  max_tok = 8192;
-    bool     max_tok_given = false;
+int64_t  max_tok = 8192;
+bool     max_tok_given = false;
+    int64_t  max_seqs = 0;              /* 0: the widest a deployment is expected to run (256) */
     int64_t  max_ctx = 0;            /* 0: the checkpoint's training context */
     static const int kMaxSpecDefault = 4;
     int      max_spec = kMaxSpecDefault;
@@ -507,10 +520,11 @@ int main(int argc, char** argv) {
             set_kv.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
         }
         else if (a == "--max-tok")   {
-            max_tok = num("--max-tok", 1, INT64_MAX);
-            max_tok_given = true;
+        max_tok = num("--max-tok", 1, INT64_MAX);
+        max_tok_given = true;
         }
         else if (a == "--max-ctx")   max_ctx = num("--max-ctx", 0, INT64_MAX);
+        else if (a == "--max-seqs")  max_seqs = num("--max-seqs", 1, INT64_MAX);
         else if (a == "--max-spec")  { max_spec = (int)num("--max-spec", 0, INT32_MAX);
                                        max_spec_given = true; }
         else if (a == "--draft-model") draft_dir = next("--draft-model");
@@ -735,7 +749,14 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
-        if (same_file(in)) {
+        /* --in-place appends past the container's end and writes the header last
+         * (begin_append), so it never truncates what it reads. That makes the container itself a
+         * legal input: the one case where a converter has no separate checkpoint to open is
+         * adding a drafter (--draft-model) to a container converted earlier -- the target's
+         * geometry lives in that container's header, and every trunk weight comes from --reuse
+         * unchanged. Refusing it would leave no way to merge a drafter without the original
+         * checkpoint on disk. */
+        if (same_file(in) && !in_place) {
             std::fprintf(stderr, "rad-convert: -o resolves to the input file '%s'; refusing to "
                                  "truncate it in place\n", in.c_str());
             return 2;
@@ -790,7 +811,19 @@ int main(int argc, char** argv) {
                           file_exists(in + "/rl_agent_config.json") &&
                           file_exists(in + "/encoder/config.json");
     if (laya_dir) ck.set_meta_dir(in + "/encoder");
-    if (ck.open(in) < 0) return 1;
+    /* --in-place extending a container with nothing but a drafter: the input is the container
+     * itself, which Checkpoint::open cannot read (it takes .gguf, torch saves and safetensors).
+     * Every trunk weight comes from --reuse unchanged and the target's geometry is in that
+     * container's header, so the only thing a source would contribute is `draft.*` -- which
+     * --draft-model merges. Opening it would also be the one read that aliases the file this run
+     * appends to. */
+    const bool in_is_reuse_container = in_place && !reuse_path.empty() && in == reuse_path;
+    if (!in_is_reuse_container) {
+        if (ck.open(in) < 0) return 1;
+    } else {
+        RAD_INFO("input    %s is the container being extended; its header supplies the geometry",
+                 in.c_str());
+    }
     if (laya_dir) ck.meta().arch = "laya";
     for (const std::string& f : add_files) {
         if (ck.add_file(f) < 0) return 1;
@@ -884,10 +917,21 @@ int main(int argc, char** argv) {
      * were made under), except `radiance.encoder`, which this run derives. */
     int inherited = 0;
     if (in_place) {
+        /* With no source checkpoint opened, the container's whole header is the model: its
+         * architecture id, geometry and quantisation descriptor. Only the drafter's own keys
+         * (draft.*) come from --draft-model, and they are already in `meta`, so `meta.has`
+         * leaves them alone. */
+        const bool inherit_all = ck.kind_is_none();
+        /* The architecture id is the container's, not a key: --reuse compares it below. */
+        if (inherit_all && meta.arch.empty()) {
+            meta.arch = reuse.str(reuse.header().arch_id);
+            RAD_INFO("--in-place: arch '%s' from %s", meta.arch.c_str(), reuse_path.c_str());
+        }
         for (int64_t i = 0; i < reuse.meta_count(); ++i) {
             const RadFileKV& kv = reuse.meta_at(i);
             const std::string k = reuse.str(kv.key);
-            if (!k.starts_with("radiance.") || k == "radiance.encoder" || meta.has(k)) continue;
+            if (k == "radiance.encoder" || meta.has(k)) continue;
+            if (!inherit_all && !k.starts_with("radiance.")) continue;
             std::string v;
             if (kv.type == RAD_P_STR)       v = reuse.str(kv.v.s);
             else if (kv.type == RAD_P_INT)  v = fmt("%lld", (long long)kv.v.i);
@@ -895,6 +939,50 @@ int main(int argc, char** argv) {
             meta.kv(k, v);
             ++inherited;
         }
+    }
+    /* A container records its geometry as the resolved fields (`n_layers`, `n_embd`, ...), while
+     * fill_meta reads a config's spellings (`num_hidden_layers`, `hidden_size`, ...). With no
+     * source checkpoint there is no config to read, so the fields come back from the container's
+     * own keys -- read after the loop above has published them. */
+    if (in_place && ck.kind_is_none()) {
+        /* Read the container's keys directly: `meta`'s own store only publishes on finish(), so a
+         * geti here would see nothing of what the loop above just wrote. */
+        auto from_container = [&](const char* key) -> long long {
+            for (int64_t i = 0; i < reuse.meta_count(); ++i) {
+                const RadFileKV& kv = reuse.meta_at(i);
+                if (std::strcmp(reuse.str(kv.key), key)) continue;
+                return kv.type == RAD_P_INT ? (long long)kv.v.i : LLONG_MIN;
+            }
+            return LLONG_MIN;
+        };
+        auto seti = [&](const char* key, int64_t* dst) {
+            const long long v = from_container(key);
+            if (v != LLONG_MIN && *dst == 0) *dst = v;
+        };
+        seti("n_layers", &meta.m.n_layers);
+        seti("n_embd", &meta.m.n_embd);
+        seti("n_head", &meta.m.n_head);
+        seti("n_head_kv", &meta.m.n_head_kv);
+        seti("head_dim", &meta.m.head_dim);
+        seti("n_ff", &meta.m.n_ff);
+        seti("n_vocab", &meta.m.n_vocab);
+        /* The two float fields the container also records as resolved values. */
+        auto from_container_f = [&](const char* key) -> double {
+            for (int64_t i = 0; i < reuse.meta_count(); ++i) {
+                const RadFileKV& kv = reuse.meta_at(i);
+                if (std::strcmp(reuse.str(kv.key), key)) continue;
+                return kv.type == RAD_P_INT ? (double)kv.v.i : kv.v.f;
+            }
+            return 0.0;
+        };
+        if (meta.m.rms_eps == 0.0)     meta.m.rms_eps = from_container_f("rms_eps");
+        if (meta.m.rope_theta == 0.0)  meta.m.rope_theta = from_container_f("rope_theta");
+        RAD_INFO("--in-place: geometry from the container: %lld layers, embd %lld, %lld heads "
+                 "(%lld kv), head_dim %lld, ff %lld, vocab %lld",
+                 (long long)meta.m.n_layers, (long long)meta.m.n_embd,
+                 (long long)meta.m.n_head, (long long)meta.m.n_head_kv,
+                 (long long)meta.m.head_dim, (long long)meta.m.n_ff,
+                 (long long)meta.m.n_vocab);
     }
     /* Always re-publish: the merges above may have moved the strings finish() pointed at. */
     meta.finish();
@@ -992,7 +1080,13 @@ int main(int argc, char** argv) {
     ctx.max_tok = max_tok;
     /* The context bound is a declare input: an architecture whose graph depends on it (e.g.
      * Qwen3.8-Flash-Next's QSA, dense up to its indexer budget) may refuse some values. */
-    ctx.max_seqs = 256;
+    /* The declare's batch bound. 256 is the widest a deployment is expected to run, but a graph
+     * whose draft head is a 2-bit vocabulary projection declares its gemm over RAD_RANGE("M", 1,
+     * max_seqs * draft_steps): at 256 that range crosses both gemm_nt_q_w2a8's m16 band (M <= 16)
+     * and its tiled band (M >= 17) AND its halo band (M <= 64), and those bands want the weight
+     * stored in different forms -- which one weight cannot be. --max-seqs narrows it to what the
+     * container is actually served at, which is what the deployment will declare anyway. */
+    ctx.max_seqs = max_seqs > 0 ? max_seqs : 256;
     ctx.max_ctx = max_ctx > 0 ? max_ctx : meta.m.n_ctx_train;
     ctx.scope = "";
     RadArchProbe probe{};
@@ -1030,10 +1124,60 @@ int main(int argc, char** argv) {
         if (it != logical.end()) { *out = &it->second; return it->second.status; }
         CkptWeight cw;
         std::string why;
-        const int rc = ckpt_resolve(ck, prog, name, optional, &cw, &why);
+        bool from_container = false;
+        std::string container_entry;
+        int rc = ckpt_resolve(ck, prog, name, optional, &cw, &why);
+        /* --in-place with no source checkpoint: the container being extended holds this weight,
+         * and its entry already states everything a source would contribute here -- the logical
+         * shape, the encoding and the quantiser. Take them from the container instead of failing
+         * for a tensor name that this run never reads (its planes come from --reuse). */
+        if (rc == RAD_E_NOTFOUND && ck.kind_is_none() && reuse.is_open()) {
+            /* The container stores logical names, so a weight this run adds may name a source the
+             * container holds under its logical name: DFlash2's `dflash.draft_head.weight` is
+             * mapped onto `lm_head.weight`, while the target's container holds that same head as
+             * `output.weight` (arch/qwen4exp_fp8 maps output.weight onto lm_head.weight with
+             * map_copy_alt). Ask the name map which logical weight each of the failed map's
+             * sources belongs to and accept the container's entry under that name. */
+            std::vector<const RadNameMap*> maps;
+            for (const auto& nm : prog.name_map)
+                if (nm.declared && name == nm.declared) maps.push_back(&nm);
+            const RadFileEntry* e = reuse.find(name.c_str());
+            for (size_t mi = 0; !e && mi < maps.size(); ++mi) {
+                for (int k = 0; k < maps[mi]->n_src && !e; ++k) {
+                    const char* src = maps[mi]->src[k];
+                    /* A sibling map that reads the SAME source under another logical name: the
+                     * container holds it under that name. `lm_head.weight` is never declared --
+                     * arch/qwen4exp_fp8 declares `output.weight` and maps it onto lm_head.weight --
+                     * so looking for a declared `lm_head.weight` finds nothing; the sibling has to
+                     * be found from the source side. */
+                    for (const auto& other : prog.name_map) {
+                        if (!other.declared) continue;
+                        bool shares = false;
+                        for (int j = 0; j < other.n_src && !shares; ++j)
+                            shares = !std::strcmp(other.src[j], src);
+                        if (shares) { e = reuse.find(other.declared); break; }
+                    }
+                }
+            }
+            if (e) {
+                cw.name = name;
+                cw.rank = e->rank;
+                for (uint32_t i = 0; i < RAD_MAX_RANK; ++i) cw.shape[i] = e->shape[i];
+                cw.rows = e->rank >= 1 ? e->shape[0] : 0;
+                cw.cols = e->rank >= 2 ? e->shape[1] : 0;
+                cw.enc = reuse.encoding(*e);
+                cw.trivial = true;      /* it is stored as-is; the recipe does not re-express it */
+                rc = RAD_OK;
+                why.clear();
+                from_container = true;
+                container_entry = reuse.str(e->name);
+            }
+        }
         if (rc == RAD_E_NOTFOUND) return rc;
         Logical L;
         L.src = std::move(cw);
+        L.from_container = from_container;
+        L.container_entry = container_entry;
         const RecipeRule* r = rc < 0 ? nullptr : recipe.match(name);
         if (rc < 0) {
             L.status = rc;
@@ -1535,7 +1679,11 @@ int main(int argc, char** argv) {
         /* --- Reused: the same encoding, quantiser, options and shape in the --reuse container give
          * the same planes, assuming the same checkpoint (the operator's responsibility; neither
          * container records e.g. a Hessian's contents). */
-        const RadFileEntry* re = reuse.is_open() ? reuse.find(ww.name) : nullptr;
+        /* A weight whose bytes came from the container under another name (a drafter's head is
+         * the target's output.weight) is carried across from that entry. */
+        const std::string entry_name = L.from_container && !L.container_entry.empty()
+                                           ? L.container_entry : ww.name;
+        const RadFileEntry* re = reuse.is_open() ? reuse.find(entry_name.c_str()) : nullptr;
         const bool reads_changed =
             !changed.empty() && ckpt_reads_any(L.src, changed, &changed_read);
         if (re && reads_changed) {
@@ -1652,6 +1800,24 @@ int main(int argc, char** argv) {
     if (!tokjson.empty()) {
         if (parse_tokenizer_json(tokjson.c_str(), vb, use_post_processor_ids) < 0) { w.abort(); return 1; }
         if (check_tokenizer_ids(tokjson, vb, allow_unset_ids) < 0) { w.abort(); return 1; }
+    } else if (in_place) {
+        /* The container already carries its vocab, and --in-place keeps it: re-deriving it would
+         * need a tokenizer.json the container was converted from, which a container-only run (no
+         * source checkpoint, adding a drafter) does not have. Read it back out of the container
+         * the way the engine does, then serialise it as usual -- the section is a set of field
+         * views, not one contiguous blob, so copying bytes is not an option. */
+        const VocabSection vs = reuse.vocab();
+        if (!vs.h) {
+            RAD_ERR("--in-place: %s carries no vocab section", reuse_path.c_str());
+            w.abort();
+            return 1;
+        }
+        RAD_INFO("vocab    kept from %s (%u tokens)", reuse_path.c_str(), vs.h->n_tokens);
+        if (vocab_deserialize(reuse.base(), (uint64_t)reuse.size(), vs.h, vb) < 0) {
+            RAD_ERR("--in-place: the container's vocab section cannot be read back");
+            w.abort();
+            return 1;
+        }
     } else if (ck.is_gguf()) {
         /* GGUF has no declared chain, only the pre-tokeniser name llama.cpp derived by hashing the
          * original tokenizer.json. core/text reconstructs from the name where it can and refuses
@@ -1681,6 +1847,7 @@ int main(int argc, char** argv) {
         w.abort();
         return 1;
     }
+    RAD_INFO("TRACE: before vocab_serialize"); std::fflush(stderr);
     /* Serialised at section offset 0; finish() rebases once the string blob is sized. */
     std::vector<uint8_t> vocab_blob;
     if (vocab_serialize(vb, sink, 0, vocab_blob) < 0) { w.abort(); return 1; }
@@ -1737,6 +1904,7 @@ int main(int argc, char** argv) {
      * a key added after seal() changes the layout and finish() discards the container. Reserve
      * it here and set its value below. */
     if (!in_place) w.meta_i("radiance.rtn-without-calib", 0);
+    RAD_INFO("TRACE: before seal"); std::fflush(stderr);
     if (!in_place && w.seal() < 0) { w.abort(); return 1; }
     auto abort_write = [&] {
         w.abort();
@@ -1777,6 +1945,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    RAD_INFO("TRACE: jobs=%zu reused_inplace=%lld n_inplace=%lld", jobs.size(), (long long)reused_inplace, (long long)n_inplace); std::fflush(stderr);
     std::atomic<int64_t> written{0}, reused{reused_inplace}, n_reused{n_inplace};
 
     /* Read `n` rows from `r0` of a checkpoint weight as f32, the rows split across threads. */
