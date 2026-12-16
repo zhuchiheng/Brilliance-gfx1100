@@ -13776,3 +13776,38 @@ block drafter 复用了同一入口的默认值 0，但它的 pass 只有 block 
 - 探针代码（EXPROBE 计时/wipe 计数/ctl 扩 32 词/引擎打印）验证完毕，
   合入主干前应移除或加编译开关（本分支保留以便复现）。
 - 生产 8099（MTP 容器）不受此 bug 影响，但部署 DF2 时必须带上这两个一行。
+## 二百四十八、收尾：探针并入 RAD_KV_PROBE 编译开关（默认 OFF）（2026-12-16 12:00）
+
+### 开关设计
+
+`option(RAD_KV_PROBE ... OFF)` + `add_compile_definitions`（顶层 CMakeLists）——
+一处打开，五处联动（半套探针 = 静默零值，故全局定义）：
+
+    libgeneric/gen_kv_resolve.hip  内核计时、phase 戳、scan/victim 计数、ctl[13..28] 写
+    core/kvstream/mirror.cpp       kKvCtlInts 16↔32（控制块宽度）
+    core/engine.cpp                拷贝尺寸、扩展字读取、report 尾段（双版本 RAD_INFO）
+    core/engine.h                  StreamRead 探针字段
+    core/kvstream/stage.cpp        ring-wipe 计数行
+
+**scheduler.cpp 的 fix-A 两行不受开关控制——那是修复本体。**
+
+### 双向验证
+
+    OFF: 426.4/428.9/428.4 tps  hash E7E46DAD1DEA982B  日志零探针行  kbench 2117/2117
+    ON:  424.2 tps（开销 ~1%）  probe us/call: lookups 7.6 sort 14.3 victims 10.0
+         copy+write 17.0 total 49.3（修复后分相：victims 448→10，copy 690→17）
+
+### 修复后的健康画像（ON 版实测）
+
+misses 从 1180/次 掉到 ~18.7/次 均摊（稳态 interval +20/请求）；
+ring-wipe 从每步一次 → 仅 prefill 4 次。resolve 内核 49µs/次 ≈ MTP7 的 44µs，
+「DFlash2 × 流式」在 kernel 层面已与 MTP 无差别。
+
+### 交接口径
+
+- 完成品（OFF 默认）：`build-win\hip\bin\radiance.exe` +
+  `radiance_home\kernels\libgeneric.dll`，自带 fix-A。
+- 生产 8099 仍运行 D 盘原件（MTP 容器不触该 bug，无需换）。
+  若将来 DFlash2 上生产，用本完成品并复跑验证三步（哈希 E7E46DAD1DEA982B + 425+ tps）。
+- 重新测量：`cmake -DRAD_KV_PROBE=ON` 重编 core+libgeneric 即可，
+  两侧必须同一开关（ABI 控制块宽度 16/32 随之联动）。

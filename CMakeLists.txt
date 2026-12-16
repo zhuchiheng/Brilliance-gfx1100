@@ -67,6 +67,13 @@ set_property(CACHE RAD_WITH_FFMPEG PROPERTY STRINGS ON OFF AUTO)
 option(RAD_BUILD_TESTS "Build the test suite"                            ON)
 option(RAD_ASAN        "Build host code with AddressSanitizer and UBSan"  OFF)
 option(RAD_TSAN        "Build host code with ThreadSanitizer"             OFF)
+option(RAD_KV_PROBE    "kv_resolve timing probe and ring-wipe counter (docs-probe-results.md 242-247)" OFF)
+if(RAD_KV_PROBE)
+  # Every unit that participates must see it together: gen_kv_resolve.hip writes the extension
+  # words, mirror.cpp sizes the control block, engine.cpp reads and prints them, stage.cpp counts
+  # the wipes. Half a probe is a silent zero, so it is a global definition, not a per-target one.
+  add_compile_definitions(RAD_KV_PROBE=1)
+endif()
 # LLVM 24's VOPD pairing is not repeatable unless patched (docker/llvm-vopd-pairing.patch); when
 # OFF, pairing is disabled on LLVM 24. See rad_hip_repeatable in cmake/RadAddPlugin.cmake.
 option(RAD_HIP_VOPD_REPEATABLE "The HIP compiler's VOPD pairing is repeatable (the image's LLVM 24 is)" OFF)

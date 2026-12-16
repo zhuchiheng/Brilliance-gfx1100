@@ -3302,26 +3302,36 @@ int Engine::collect_issue(StepOut& so, bool fence) {
  * waits for that event reads it. One rank's counters stand for all, since every rank resolves the
  * same block ids through identically built maps. The counters are cumulative, so the metrics are
  * charged the deltas. */
+/* The resolve's control block: 16 ABI words, plus the timing probe's half when the CMake switch
+ * is on (mirror.cpp sizes and gen_kv_resolve.hip writes under the same define). */
+static constexpr int kKvCtlInts =
+#ifdef RAD_KV_PROBE
+    32
+#else
+    16
+#endif
+    ;
+
 int Engine::stream_probe_issue(const RadBatch* b) {
     if (!b || b->n_kv_groups <= 0 || ranks_.empty()) return RAD_OK;
     const size_t n = (size_t)b->n_kv_groups;
     if (stream_ctl_n_ < n) {
         if (stream_ctl_p_) rad_dev_free(stream_ctl_p_, RAD_MEM_HOST_PINNED);
         stream_ctl_p_ = static_cast<int32_t*>(
-            rad_dev_alloc((int64_t)n * 32 * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED));
+            rad_dev_alloc((int64_t)n * kKvCtlInts * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED));
         stream_ctl_n_ = stream_ctl_p_ ? n : 0;
         if (!stream_ctl_p_) {
             RAD_ERR("kv streaming: no pinned host memory for the resolve's counters");
             return RAD_E_NOMEM;
         }
         /* Zeroed, so a group whose first copy has not landed reads as no calls yet. */
-        std::memset(stream_ctl_p_, 0, n * 32 * sizeof(int32_t));
+        std::memset(stream_ctl_p_, 0, n * kKvCtlInts * sizeof(int32_t));
     }
     RadStream st = ranks_[0]->ctx.stream();
     for (size_t i = 0; i < n; ++i) {
         const RadKVStream* sv = b->kv[i].stream;
         if (!sv || !sv->ctl) continue;
-        if (rad_memcpy_async(stream_ctl_p_ + i * 32, sv->ctl, 32 * 4, st) < 0) {
+        if (rad_memcpy_async(stream_ctl_p_ + i * kKvCtlInts, sv->ctl, kKvCtlInts * 4, st) < 0) {
             RAD_ERR("kv streaming: the resolve's counters could not be copied to the host: %s",
                     rad_dev_last_error());
             return RAD_E_STATE;
@@ -3344,7 +3354,7 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
     for (size_t i = 0; i < n; ++i) {
         const RadKVStream* sv = b->kv[i].stream;
         if (!sv) continue;
-        const int32_t* c = stream_ctl_p_ + i * 32;
+        const int32_t* c = stream_ctl_p_ + i * kKvCtlInts;
         /* The counters are three u64s from ctl[4], hence the 8-byte alignment. */
         const uint64_t* ctr = (const uint64_t*)(c + 4);
         StreamRead r;
@@ -3356,9 +3366,10 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
         r.max_union   = c[10];
         r.max_misses  = c[11];
         r.max_claims  = c[12];
-        /* BRILLIANCE-EXPROBE (2026-12-16). */
+#ifdef RAD_KV_PROBE
+        /* The timing probe's extension words (gen_kv_resolve.hip, docs-probe-results.md 247). */
         r.clock_victims = c[13];
-        const int64_t* const x = (const int64_t*)(c + 16);   /* the widened half */
+        const int64_t* const x = (const int64_t*)(c + 16);
         r.ph0     = x[0];
         r.ph1     = x[1];
         r.ph2     = x[2];
@@ -3366,6 +3377,7 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
         r.probe_max = x[4];
         r.probe_calls = x[5];
         r.probe_claimed = x[6];
+#endif
         r.slots       = sv->slots;
         r.block_bytes = sv->block_bytes;
         const StreamRead& p = stream_prev_[i];
@@ -3404,10 +3416,11 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
  * `max_seqs * sel_pitch` blocks; a larger `largest launch claims` means that derivation is wrong. */
 void Engine::stream_report(const char* when, const StreamRead& r, const StreamRead& prev) {
     const KVGroupPlan* gp = ranks_.empty() ? nullptr : ranks_[0]->kv.plan(r.group);
+#ifdef RAD_KV_PROBE
     RAD_INFO("kv streaming: group '%s' %s: %lld resolves, %lld lookups, %lld misses (+%lld this "
              "interval); ring %lld blocks, largest launch union %lld distinct blocks, largest "
              "launch misses %lld, largest launch claims %lld, overflow %s; "
-             "EXPROBE us/call: lookups %.1f, sort %.1f, victims %.1f, copy+write %.1f, "
+             "probe us/call: lookups %.1f, sort %.1f, victims %.1f, copy+write %.1f, "
              "total %.1f, calls %lld, claiming %lld, scans %lld",
              gp ? gp->name.c_str() : "?", when, (long long)r.resolves, (long long)r.lookups,
              (long long)r.misses, (long long)(r.misses - prev.misses), (long long)r.slots,
@@ -3419,6 +3432,15 @@ void Engine::stream_report(const char* when, const StreamRead& r, const StreamRe
              r.probe_calls ? r.ph3 * 10.0 / (double)r.probe_calls / 1000.0 : 0.0,
              r.probe_calls ? r.probe_max * 10.0 / (double)r.probe_calls / 1000.0 : 0.0,
              (long long)r.probe_calls, (long long)r.probe_claimed, (long long)r.clock_victims);
+#else
+    RAD_INFO("kv streaming: group '%s' %s: %lld resolves, %lld lookups, %lld misses (+%lld this "
+             "interval); ring %lld blocks, largest launch union %lld distinct blocks, largest "
+             "launch misses %lld, largest launch claims %lld, overflow %s",
+             gp ? gp->name.c_str() : "?", when, (long long)r.resolves, (long long)r.lookups,
+             (long long)r.misses, (long long)(r.misses - prev.misses), (long long)r.slots,
+             (long long)r.max_union, (long long)r.max_misses, (long long)r.max_claims,
+             r.overflow ? "LATCHED" : "no");
+#endif
 }
 
 int Engine::mark_step_end(const RadBatch* b, StepOut& so) {

@@ -1157,12 +1157,14 @@ private:
         int64_t  slots = 0, block_bytes = 0;
         bool     overflow = false;
         int32_t  group = -1;
+#ifdef RAD_KV_PROBE
         /* BRILLIANCE-EXPROBE (2026-12-16): from gen_kv_resolve's in-kernel s.clock probe --
         * phase totals in 10 ns wall_clock64 ticks: lookups/stamps, sort+free, victim walk,
         * copies+rewrite, whole call, calls. clock_victims keeps the step-4 scan iterations. */
         int64_t  probe_max = 0, clock_victims = 0, probe_calls = 0;
         int64_t  ph0 = 0, ph1 = 0, ph2 = 0, ph3 = 0;
         int64_t  probe_claimed = 0;
+#endif
     };
     std::vector<StreamRead> stream_prev_;   /* what metrics have already been charged */
     /* Pinned landing area for the copies: [n_kv_groups][16] i32, grown on first use. */
