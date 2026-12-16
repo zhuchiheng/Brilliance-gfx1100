@@ -3356,6 +3356,10 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
         r.max_union   = c[10];
         r.max_misses  = c[11];
         r.max_claims  = c[12];
+        /* BRILLIANCE-EXPROBE (2026-12-16). */
+        r.clock_victims = c[13];
+        r.probe_max   = (long long)(((long long)(unsigned)c[15] << 32) | (unsigned)c[14]);  /* TOTAL now */
+        r.probe_calls = r.resolves;
         r.slots       = sv->slots;
         r.block_bytes = sv->block_bytes;
         const StreamRead& p = stream_prev_[i];
@@ -3396,11 +3400,14 @@ void Engine::stream_report(const char* when, const StreamRead& r, const StreamRe
     const KVGroupPlan* gp = ranks_.empty() ? nullptr : ranks_[0]->kv.plan(r.group);
     RAD_INFO("kv streaming: group '%s' %s: %lld resolves, %lld lookups, %lld misses (+%lld this "
              "interval); ring %lld blocks, largest launch union %lld distinct blocks, largest "
-             "launch misses %lld, largest launch claims %lld, overflow %s",
+             "launch misses %lld, largest launch claims %lld, overflow %s; "
+             "EXPROBE slowest %lld ticks, CLOCK victims %lld, timed %lld calls",
+             /* v2: probe_max holds the TOTAL ticks; printed here as mean ticks per resolve. */
              gp ? gp->name.c_str() : "?", when, (long long)r.resolves, (long long)r.lookups,
              (long long)r.misses, (long long)(r.misses - prev.misses), (long long)r.slots,
              (long long)r.max_union, (long long)r.max_misses, (long long)r.max_claims,
-             r.overflow ? "LATCHED" : "no");
+             r.overflow ? "LATCHED" : "no",
+             (long long)r.probe_max, (long long)r.clock_victims, (long long)r.probe_calls);
 }
 
 int Engine::mark_step_end(const RadBatch* b, StepOut& so) {

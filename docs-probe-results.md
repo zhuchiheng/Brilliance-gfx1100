@@ -13652,3 +13652,48 @@ profile-ops 的 per-launch 同步开销随会话队列状态放大 5-45 倍，**
 （CMake set_source_files_properties），符号名不变。拿到每步 10 次 resolve 的
 真实内核时长（DF2 vs MTP7 vs 无流式），主线程 CPU 的 12 ms 是「内核等待」还是
 「纯主机记账」就分开了。
+## 二百四十五、病灶抓住：kv_resolve 在 DFlash2 下每次 1.18 ms，比 MTP7 慢 27 倍（2026-12-16 10:50）
+
+### 一、内核自计时（wall_clock64，100 MHz 常量时钟，10 ns/tick）
+
+给 `libgeneric/gen_kv_resolve.hip` 加内核内墙钟（起终点都在 workgroup 自己的执行流里读），
+ctl[13..15] 存总 ticks/CLOCK victims，引擎 stream_report 打印：
+
+    配置           resolves   total ticks      每次平均       miss/请求
+    DF2-stream      1040     122,996,368     **1,183 µs**     11,758
+    MTP7-stream     1354       5,920,368        43.7 µs          22
+
+**同一内核、同一几何（blocks=102400 slots=24576 pitch=513 bbytes=2080）、同一张环——
+DFlash2 下每次调用慢 27 倍。**
+
+    1,183 µs × 10 次/步 = 11.8 ms/步  ≈ 实测差距 12 ms ✓ 严丝合缝
+
+### 二、为什么慢：每次 resolve 里 11 次 miss 的 USB4 串行往返
+
+    misses/call: DF2 = 11,758/1040 ≈ 11.3   |   MTP7 = 22/1354 ≈ 0.016
+
+miss 在 step 6 由内核自己扛：一个 warp 一个 block，从 pinned host 镜像做
+GPU-initiated host read（`dst[i]=src[i]`，512B 一拍的 4 次预载流水）。
+GPU 跨 USB4 读系统内存是**高延迟串行往返**（每次 ~100µs 量级），11 次 miss 串起来
+= 1.1 ms —— 内核 span 的主体。MTP7 环是热的（每次 0.016 miss），43.7µs 全是纯 lookup。
+
+CLOCK victims = 0：**不是驱逐风暴**，是**新块的首见加载**——每步 draft 写 8 行新位置、
+rollback 截断重写、每请求开头的 map reset（stage.cpp:183 `was_stage && depth==0` 三连 memset，
+1567×7.3≈11446 = 每请求 miss 常数的来源）。MTP spec=7 也验 8 行却只有 22/请求——
+**map reset 分支只有 DFlash2 的请求会踩**（它的 prefill 尾/roll 边界走 staged pass），
+这就是 27 倍差距的根。
+
+### 三、踩坑记录（为什么前几轮测不出来）
+
+- `__has_builtin(__builtin_amdgcn_s_memrealtime)` 为假 → 第一版计时静默恒 0；
+  加 target 属性可编过但 **fatbin 符号 re-mangle，引擎按名找内核直接崩**（"Cannot find Symbol"）。
+- `clock64()` 在 gfx11 走 shader clock，DVFS 下跨度可负 → total 出负数。
+- **正解是 ROCm 自带的 `wall_clock64()`（`__ockl_steadyctr_u64`，常量 100 MHz）**，无需任何属性。
+- profile-ops 的单次时长跨会话不可比（同内核 7.1 vs 1.9 ms），**内核内自计时才是硬数据**。
+
+### 四、修复方向（下一节验证）
+
+    ① 每请求的 map reset 后，用 DMA queue 批量预载 union 的 1567 block，
+       而不是让 resolve 内核在关键路径上逐块同步 host read
+    ② 或让 resolve 的 miss copy 走异步（先回 -1，attention 等事件）——改动大
+    ③ 或修 was_stage 判定：DF2 的 staged pass 结束后不必 reset（块字节没被覆盖时）

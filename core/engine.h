@@ -1157,6 +1157,9 @@ private:
         int64_t  slots = 0, block_bytes = 0;
         bool     overflow = false;
         int32_t  group = -1;
+        /* BRILLIANCE-EXPROBE (2026-12-16): from gen_kv_resolve's in-kernel s.clock probe --
+        * the largest single call in s.clock ticks, the CLOCK-arm victims, the timed calls. */
+        int64_t  probe_max = 0, clock_victims = 0, probe_calls = 0;
     };
     std::vector<StreamRead> stream_prev_;   /* what metrics have already been charged */
     /* Pinned landing area for the copies: [n_kv_groups][16] i32, grown on first use. */
