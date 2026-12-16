@@ -1,0 +1,113 @@
+GFX1100-CHANGES.txt -- what the gfx1100 fork changed on top of Brilliance 0.4.3 (Radiance 2.8.0, base 82d2e44).
+Generated 2026-12-16 from `git diff --name-status 82d2e44 HEAD` on main; verify with:
+  git diff --name-status 82d2e44 HEAD | diff - <(grep -E "^[AMD]" GFX1100-CHANGES.txt | cut -f2-)
+Format: STATUS<TAB>path, same vocabulary as BRILLIANCE-CHANGES.txt (M modified, A added).
+
+M	.gitignore
+A	AGENTS.md
+M	CMakeLists.txt
+A	README-gfx1100.md
+A	README-gfx1100.zh-CN.md
+M	README.md
+M	abi/rad_device.h
+M	abi/rad_kv_i4r.h
+M	arch/common/rad_block_attn_gated_q.h
+M	arch/common/rad_block_dflash2.h
+M	arch/common/rad_draft_head.h
+M	arch/qwen4exp_fp8/qwen4exp_fp8.cpp
+M	core/build/rad_builder.cpp
+M	core/build/startup.cpp
+M	core/engine.cpp
+M	core/engine.h
+M	core/engine_bringup.cpp
+M	core/engine_draft.cpp
+M	core/format/checkpoint.cpp
+M	core/format/checkpoint.h
+M	core/kvstream/bind.cpp	# KV-streaming (docs 246-251: DFlash2 per-step ring-wipe fix lives in kvstream/bind.cpp+stage.cpp)
+M	core/kvstream/carve.cpp	# KV-streaming (docs 246-251: DFlash2 per-step ring-wipe fix lives in kvstream/bind.cpp+stage.cpp)
+M	core/kvstream/mirror.cpp	# KV-streaming (docs 246-251: DFlash2 per-step ring-wipe fix lives in kvstream/bind.cpp+stage.cpp)
+M	core/kvstream/plan.cpp	# KV-streaming (docs 246-251: DFlash2 per-step ring-wipe fix lives in kvstream/bind.cpp+stage.cpp)
+M	core/kvstream/plan.h	# KV-streaming (docs 246-251: DFlash2 per-step ring-wipe fix lives in kvstream/bind.cpp+stage.cpp)
+M	core/kvstream/stage.cpp	# KV-streaming (docs 246-251: DFlash2 per-step ring-wipe fix lives in kvstream/bind.cpp+stage.cpp)
+M	core/kvstream/stage.h	# KV-streaming (docs 246-251: DFlash2 per-step ring-wipe fix lives in kvstream/bind.cpp+stage.cpp)
+M	core/runtime/ctx.cpp
+M	core/runtime/ctx.h
+M	core/runtime/issue.cpp
+M	core/sched/scheduler.cpp
+A	deploy/windows-launchers/.gitignore	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/README.md	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/_seteffort.ps1	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/bench-400k.ps1	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/bench-aligned.ps1	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/bench-queue.ps1	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/bench-spec-depth.ps1	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/final-stack.ps1	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/niah-test.ps1	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/niah-test3.ps1	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/prefill-fix.ps1	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe-union_bench.cpp	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe/dual_stream.hip	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe/gemm_stages.exe	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe/gemm_stages.hip	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe/hbm_peak.hip	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe/hipcheck.cpp	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe/launch_bench.cpp	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe/launch_overhead.hip	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe/link_bench.cpp	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe/moe_bench.cpp	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe/moe_probe.exe	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe/moe_probe.hip	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe/random_pages.exe	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe/random_pages.hip	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe/read_patterns.exe	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe/read_patterns.hip	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe/tile_stages.hip	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe/union_bench.cpp	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe/union_block_bench.cpp	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe/union_i4r_bench.cpp	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe/vmm_probe.cpp	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe/wmma_lds.hip	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe/wmma_peak.hip	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe/wmma_peak_bf16.hip	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/probe/wmma_peak_f16acc.hip	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/qwen4-unc.radiance.yaml	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/radiance-keepalive.ps1	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/radiance_status_view.ps1	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/split-novel.ps1	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/start-radiance-qwen4.bat	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/status-radiance-qwen4.bat	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/stop-radiance-qwen4.bat	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/verify-driver.ps1	# this fork's tooling (no upstream counterpart directory)
+A	deploy/windows-launchers/xp-ab.ps1	# this fork's tooling (no upstream counterpart directory)
+A	docs-i4r-nondeterminism.md
+A	docs-ideas-50.md
+A	docs-optimization-summary.md
+A	docs-phase2-plan.md
+A	docs-probe-results.md	# measured record, sections 1-251
+A	docs-xp-shim-plan.md
+M	libavx/avx_cases.cpp
+M	libavx/avx_common.h
+M	libavx/avx_kvstream.cpp
+M	libgeneric/gen_kv_resolve.hip
+M	libgeneric/gen_qsa_select_bf16.hip
+M	libhalo/halo_qsa_score_bf16.hip
+M	libr3d/CMakeLists.txt
+M	libr3d/r3d_attn_decode_h256.hip
+M	libr3d/r3d_attn_prefill_h256.hip
+M	libr3d/r3d_gemm_i8a8.hip
+M	libr3d/r3d_kv_i4r.h
+M	libr3d/r3d_plugin.h
+M	libr3d/r3d_rows.cpp
+M	libr3d/r3d_selftest.cpp
+M	libr3d/r3dh_attn_args.h
+A	libr3d/r3dh_hsimd.cpp
+A	libr3d/r3dh_hsimd.h
+A	libr3d/r3dh_hsimd_kernels.cpp
+M	libr3d/r3dh_iqr_layout.cpp
+M	libr3d/r3dh_moe_gemm_iqr.hip
+M	libr3d/r3dh_moe_gemm_q.hip
+A	libr3d/r3dh_par.h
+M	tests/CMakeLists.txt
+M	tools/rad_convert.cpp
+M	win/device/hipnative.cpp
+M	win/setup.ps1

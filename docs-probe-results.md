@@ -13933,3 +13933,40 @@ kbench 2117/2117 ✓（OFF 探针版）。
 - 400K 档 MTP 首跑 58.4 tps：冷 prefill 75s+首 decode 段热身，非稳态值；两档的
   冷跑数值均不可与热跑混读。
 - 400K 档 DF2 首跑 423.9 为 _d400k 文件超出 max-model-len 截断所致，弃用。
+## 二百五十二、上游合并预演完成：24 重叠文件仅 2 冲突，GFX1100-CHANGES 落地（2026-12-16 15:05）
+
+### 一、预演（HANDOVER §5 步骤 1，全本地只读）
+
+    git merge-tree --write-tree main upstream/main   # tree 581f608
+    main = 87fb2dc（exp/dflash2 已合入，基线问题就此回答）
+    merge-base 82d2e44 · upstream = 61ef505 (2026.12.14)
+
+24 个重叠文件（比 HANDOVER 清点的 22 多两个：exp 合并把 engine.h/qwen4exp_fp8.cpp
+带进了重叠集）。**自动合并 22，真冲突 2**：
+
+    core/runtime/issue.cpp  L802 一行：main 加 last_op_=h;，上游给同行加注释——两边都留
+    win/setup.ps1           L95/L130：gfx1100 固定安装 vs 上游 gfx1201/1200 DeviceSha 表——
+                            保留 gfx1100 分支并并入表（Windows 层，人工判，不碰内核）
+
+### 二、语义冲突评估（auto-merged ≠ 正确，按 hunk 头函数名比对）
+
+    scheduler.cpp  上游 init/add_locked/set_draft/admit_one/step/step_impl
+                   本地 block_context/block_query/draft_spec_eligible → 函数零交集 ✓
+    engine.cpp     上游 repin_host_spare/drain_p2p_snaps/declare_sampler/rank_loop
+                   本地 stream_probe_*/arena_* → 零交集 ✓
+    r3d_rows.cpp   上游 attn vit/hc_read_e4m3/chain；本地 gqa8+dlog i8 行 → 均为追加 ✓
+    qwen4exp_fp8.cpp  上游动 pp_issue/Model/hc_wread_on（54/43）→ 与 dflash2 块中风险，
+                      合并该版本时必须跑三步验证（哈希裁决风险 §4.2 在此文件最集中）
+    engine_bringup.cpp 上游 miss_report/usable_devices/meminfo_bytes（=层B内存预算项）→ 低风险
+
+### 三、层 A-1 落地
+
+仓库根新增 **GFX1100-CHANGES.txt**：108 文件（M=50/A=58），照上游格式带验证命令与
+分类注释（kvstream=DFlash2 修复所在、docs-probe-results、deploy 工具层）。
+CI 核对脚本可作为后续小任务（上游脚本在 12-14 的 plugin 层，位置未找——§6 待办不变）。
+
+### 四、结论
+
+**「按版本挑合入」路线被预演证实**：文本冲突面比 HANDOVER 预估更小（2 处、都是
+一行级），真正工作量在 qwen4exp_fp8.cpp 的哈希基线裁决与三步验证的机时。
+层 B 顺序建议不变：内存预算(12-14) → tool_reference → #22 → J1/J2/J4/J5/J7。
