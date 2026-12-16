@@ -5946,7 +5946,16 @@ const RadBatch* Scheduler::block_context(int step) {
     std::lock_guard<std::mutex> lk(mu_);
     if (block_.empty()) return nullptr;
 
-    init_draft_plan(block_plan_, /*draft_pass=*/-1, /*tok_shift=*/0, /*n_spec=*/0, block_.size());
+    /* BRILLIANCE-EXPROBE fix-A (2026-12-16, docs 246): declare the pass's true speculative width.
+     * With n_spec 0 the batch's row bound came out at one token a sequence, so kv_pass_view saw
+     * n_tok > rows and ran the pass in the STAGE view -- every step then handed back to the ring
+     * through the map wipe at stage.cpp:183, and every resolve reloaded the whole union from the
+     * mirror (12 ms a step under DFlash2, measured). The context pass commits at most
+     * 1 + block_rows - 1 rows a sequence -- the trunk's own verify width, which runs on the ring. */
+    int ctx_spec = 0;
+    for (const BlockSeq& d : block_)
+        if (d.n_tokens > 1 && d.n_tokens - 1 > ctx_spec) ctx_spec = d.n_tokens - 1;
+    init_draft_plan(block_plan_, /*draft_pass=*/-1, /*tok_shift=*/0, ctx_spec, block_.size());
 
     for (const BlockSeq& d : block_) {
         const Request* rq = block_req(d);
@@ -5977,7 +5986,8 @@ const RadBatch* Scheduler::block_query(int step) {
     if (block_.empty() || block_len_ < 2 || block_depth_ <= 0) return nullptr;
     const int32_t block = block_len_, steps = block - 1, depth = block_depth_;
 
-    init_draft_plan(block_plan_, /*draft_pass=*/1, /*tok_shift=*/0, /*n_spec=*/0, block_.size());
+    /* Fix-A: the query pass drafts one block a sequence -- declare it so the view is the ring. */
+    init_draft_plan(block_plan_, /*draft_pass=*/1, /*tok_shift=*/0, steps, block_.size());
 
     int32_t row = 0;
     for (const BlockSeq& d : block_) {

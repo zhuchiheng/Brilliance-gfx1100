@@ -13744,3 +13744,35 @@ MTP 的 serial draft 只在开局跑一次 Stage，之后全程 Ring，环是热
 - 分相计时 = 在 phase 边界 `kv_probe_now()` 差值累加进 ctl 扩展字
   （mirror.cpp 的 ctl_bytes 16→32 ints，engine 拷 32；ABI 前 16 词不动）。
 - report 行 "+N this interval" ≠ 每请求；用 ctr 累计字段。
+## 二百四十七、修复落地：draft pass 声明真实 spec 宽度，DF2 流式 261→428 tps（2026-12-16 11:40）
+
+### 改动（core/sched/scheduler.cpp，两处一行）
+
+    block_context():  init_draft_plan(..., n_spec = max(d.n_tokens-1), ...)   // 原 0
+    block_query():    init_draft_plan(..., n_spec = steps)                    // 原 0
+
+理由见 246 节：n_spec=0 让 kv_pass_view 把行界算成 n_seq×1，draft 的 7-8 行 batch
+被误判为 Stage pass → 每步 staged→ring 交接 wipe residency map → 每步全环
+（1567 块 × 10 层 × 2KB ≈ 32MB）从 host 镜像同步重载。
+
+### 实测（E:\df2-test，400K 池 / kv-resident 98304 / 流式开 / 高性能电源）
+
+    配置              修复前        修复后        resolve 内核      ring-wipe
+    DF2 8K+800tok    261.1        425.1-427.7    1173→48.4µs/次   每步→仅prefill 5次
+    MTP7 回归        425          425.1-426.3    44.5→43.3µs/次   不变(1→1)
+    输出哈希          E7E46DAD1DEA982B（两配置三请求全一致，无回归）
+
+DF2 流式(427.5) 与 DF2 无流式(437.9)、DF2 200K 无流式(437.9)、MTP7 流式(425) 全部
+对齐 —— 240-242 节定义的「DFlash2 × KV 流式病理交互」被连根移除。
+
+### 为什么当初是 n_spec=0
+
+bind.cpp:34-39 的设计意图：serial drafter 的 history pass「labelled decode but runs
+over a prefill chunk's tokens, whose union no ring bound covers」→ 判 Stage 合理。
+block drafter 复用了同一入口的默认值 0，但它的 pass 只有 block 行宽（8），环完全装得下。
+
+### 待办
+
+- 探针代码（EXPROBE 计时/wipe 计数/ctl 扩 32 词/引擎打印）验证完毕，
+  合入主干前应移除或加编译开关（本分支保留以便复现）。
+- 生产 8099（MTP 容器）不受此 bug 影响，但部署 DF2 时必须带上这两个一行。
