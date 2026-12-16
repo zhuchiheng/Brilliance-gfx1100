@@ -13609,3 +13609,46 @@ profile-ops 的 per-launch 同步开销随会话队列状态放大 5-45 倍，**
 这样 DF2 vs MTP-spec7 在【非 profile】生产里直接读出每次调用的真实 CPU 毫秒数——
 若 DF2 恒为 MTP 的 ~10 倍，病灶在 kernel 入口前的某条 DF2 路径（sel 构造？镜像指针？
 非对齐？），逐段再夹逼；若两者相同，则 12 ms 根本不在 kv_resolve，回到生产 stats 找别的账。
+## 二百四十四、12 ms 定位推进：主线程 CPU + 每请求清环（2026-12-16 10:30）
+
+### 一、线程级 CPU 证据（本轮硬数据）
+
+    配置                主线程 CPU/步   mover×2      总 CPU      wall/步
+    DF2 无流式          9.5 ms         7.6 ms      ~1.04 核    17.5 ms
+    DF2 流式            21.4 ms        3.7 ms      ~1.04 核    29.4 ms
+    MTP spec7 流式      16.6 ms(93%饱和) 4.9 ms     ~1.2 核     17.95 ms
+
+**DF2 流式多出的 12 ms = 主线程 CPU**（mover 反而更闲）。不是 GPU、不是 PCIe、
+不是核数竞争。是主线程在流式路径上做的某件每步工作。
+
+### 二、又排除四个
+
+    tier-restore: async       260.6（无效）
+    checkpoint-slots: 2       261（无效）
+    checkpoint-slots: auto    261.2（无效）
+    RADIANCE_KV_STAGE_TRACE   decode 段零 stage pass——staging 只在 prefill
+
+### 三、找到「每请求清环」机制（解释 11446 miss 常数）
+
+`core/kvstream/stage.cpp:183-201`：staged pass（prefill）切回 ring pass（首个 decode 步）时，
+引擎**重置整个 residency map**（3 个 memset 共 ~7 MB，res/slot_block/slot_state），
+下一个 resolve 从 mirror 重新加载全部 live blocks。
+
+    1567 blocks × ~7.3 ≈ 11446 = 每请求 miss 常数 ✓（对环大小、池大小全免疫 ✓）
+    代价：memset 7MB + 23.8MB mirror 重读 ≈ 每请求一次 3-5 ms —— 是常数的一部分，
+    但摊到 120 步只有 ~0.04ms/步，不足以解释 12ms/步。
+
+### 四、arena 同步回收假设（部分被否）
+
+`engine.cpp:4297-4305`：步骤的 arena level 若需要 expert slab 的贷记，
+「**before the step 同步回收，两条 stream 全部 drain**」。DF2 的 512 MB 权重
+使贷记边界前移 → 怀疑每步 drain。但 N 实验（环 2048 时 resolve scratch 需求降 12 倍、
+速度不变）与之矛盾——除非 level 由 rows 而非 scratch 决定。未定。
+
+### 五、下一步（唯一没做的直接测量）
+
+修好 in-kernel 计时：target 属性会改符号名导致 fatbin 查找失败（本轮踩坑），
+正确做法是给【单个编译单元】加 `-Xclang -target-feature -Xclang +s-memrealtime`
+（CMake set_source_files_properties），符号名不变。拿到每步 10 次 resolve 的
+真实内核时长（DF2 vs MTP7 vs 无流式），主线程 CPU 的 12 ms 是「内核等待」还是
+「纯主机记账」就分开了。
