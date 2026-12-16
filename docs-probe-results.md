@@ -13860,3 +13860,39 @@ rad_block_dflash2.h 的 published acceptance 4.10-5.46 是**对裸 MTP**（无 n
   替换发生在读取**已带 profile-ops 的 PR-mtp.yaml** 之外的另一份原文——结果监听回
   8099 恰好接了班，歪打正着完成对照，生产随后用计划任务恢复原版并验证就绪）。
 - temp=0.9 的对照全作废（随机采样把两边接受率一起打崩，tps 118-124 是噪声场）。
+## 二百五十、own-head 实验：否证，dlog 的第二遍全 vocab GEMM 暂时无解（2026-12-16 14:35）
+
+### 假设
+
+249 节把 DF2 每步 +1.0ms 的最大单项指向「dlog 是每步第二遍 1.02GB bf16
+logits_gemm」。容器自带 `dflash.draft_head.weight`（492MB，i8+bfill66 scale 的
+半字节拷贝），rad_draft_head.h 的 i8/bf16 路径若走通，dlog 从 1.15ms 掉到 ~0.55ms。
+
+### 实验（RADIANCE_DF2_OWN_HEAD toggle，已回滚）
+
+1. 第一次 A/B 无差异 → 发现 toggle 根本没进产物：**arch 是独立插件
+   `radiance_home/architectures/qwen4exp_fp8.dll`，`ninja radiance.exe` 不重编它**
+   （铁律二「ninja radiance 不重建 libhalo/*.hip」的同类陷阱，obj 停在 07:21）。
+   同时 `ninja radiance_home/architectures/qwen4exp_fp8.dll` 链接被运行中的
+   radiance 进程占用（permission denied），必须先杀全部 radiance。
+2. 重编后开跑：**起服 OOM**——基线 VRAM 本来就欠 0.33GB
+   （"leaves the experts 14.88 GiB, short of the 15.21 GiB"），再加 492MB 直接拒。
+3. 把 vision tower 挪去 host（D-own.yaml，`vision-tower-placement: ram`，
+   腾 852MB VRAM）→ 起服成功、请求即死：
+   `gemm_nt_q_i8_bf16scale refused op 'gemm_nt_q' at M=7
+    geometry {N=248320 K=2048 group=128 dtype=i8a8}`
+   声明层约束（cGemmQI8Bf16Scale）全过，拒在 r3d_rad_gemm_nt_q_i8a8 的 issue 时检查
+   （r3d_gemm_i8a8.hip L510-545：要 plain contiguous row-major i8 + bf16 per-group scale）——
+   **容器的 draft head 是 trellis/rotated 编码（启动 probe：scheme=trellis planes=5），
+   不是该 kernel 认的 plain 布局**。rad_draft_head.h:216-219 的注释预言过这个坑
+   （"Declaring w8a8 for a bf16-scaled head picks a kernel that then refuses the step"）。
+
+### 结论（三个独立的墙）
+
+    ① kernel：trellis 编码的 draft head 需要 trellis GEMM 行（libr4d_qwen4 那套），
+       i8_bf16scale 行只认 plain——移植 trellis 行是新工程
+    ② 预算：492MB 只能从 vision/host-pool 挪，vision 挪 host 吃 pinned（11.15GiB 将满）
+    ③ 正确性：换 head 副本后 rerank 消失，候选排序改变 → 哈希基线要重立
+
+0.55ms/步的收益要同时穿三堵墙，**挂起**。当前 DF2 定版 = target head 路径
+（w_thead，哈希 E7E46DAD1DEA982B 不变），425-428 tps。
