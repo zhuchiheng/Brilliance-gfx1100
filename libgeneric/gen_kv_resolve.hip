@@ -171,7 +171,8 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     __shared__ int s_wc;
 
     const int tid = (int)threadIdx.x;
-    const long long t_probe = kv_probe_now();   /* BRILLIANCE-EXPROBE */
+    const long long t_start = kv_probe_now();   /* BRILLIANCE-EXPROBE */
+    long long t_probe = t_start;                /* phase cursor */
 
     /* ---- 1. the epoch ---- */
     if (tid == 0) {
@@ -238,6 +239,10 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
         s_distinct = s_claims;
     }
     __syncthreads();
+    /* BRILLIANCE-EXPROBE phase 0: entry .. end of step 2 (lookups/stamps). */
+    {   const long long tk = kv_probe_now();
+        if (tid == 0) { long long* p = (long long*)(ctl + 16); *p += tk - t_probe; }
+        t_probe = tk; }
 
     /* ---- 3. the canonical miss order: ascending block id ---- */
     const int claims = s_distinct;
@@ -347,6 +352,11 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     }
     __syncthreads();
 
+    /* BRILLIANCE-EXPROBE phase 1: steps 3 (claim sort) and 3b (free count). */
+    {   const long long tk = kv_probe_now();
+        if (tid == 0) { long long* p = (long long*)(ctl + 18); *p += tk - t_probe; }
+        t_probe = tk; }
+
     /* ---- 4. one victim per miss: the block's own slot first, else a free slot, else CLOCK ---- */
     /* Identity first: a block whose id fits the ring and whose own slot is free goes there, so a
      * context shorter than the ring has res[b] = b and the attention's run of adjacent ids walks
@@ -360,6 +370,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
         if (hand < 0 || hand >= slots) hand = 0;
         int placed = 0;
         int clock_victims = 0;   /* BRILLIANCE-EXPROBE */
+        int scan_total = 0;      /* BRILLIANCE-EXPROBE: single-threaded scan iterations */
         bool overflow = s_overflow;
         int free_left = s_free;
         const int nmiss = s_nmiss;
@@ -377,6 +388,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
             if (victim < 0 && free_left > 0) {
                 int h = hand;
                 for (int scanned = 0; scanned < slots; ++scanned) {
+                    scan_total++;   /* BRILLIANCE-EXPROBE */
                     const int s = h;
                     h = h + 1 == slots ? 0 : h + 1;
                     if (slot_state[(size_t)s * sst_ld] == epoch) continue;  /* used by this call */
@@ -389,6 +401,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
             }
             if (victim < 0) {
                 for (long long scanned = 0; scanned < 3LL * slots; ++scanned) {
+                    scan_total++;   /* BRILLIANCE-EXPROBE */
                     const int s = hand;
                     hand = hand + 1 == slots ? 0 : hand + 1;
                     if (slot_state[(size_t)s * sst_ld] == epoch) continue;  /* used by this call */
@@ -421,10 +434,15 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
         ctl[1] = hand;
         ctl[2] = placed;
         if (overflow) ctl[3] = 1;
-        if (clock_victims) ctl[13] += clock_victims;   /* BRILLIANCE-EXPROBE */
+        /* BRILLIANCE-EXPROBE: [13] now counts the scan iterations (victims stayed zero). */
+        if (scan_total || clock_victims) ctl[13] += scan_total + clock_victims;
         s_placed = placed;
     }
     __syncthreads();
+    /* BRILLIANCE-EXPROBE phase 2: steps 4-5 (the single-threaded victim walk). */
+    {   const long long tk = kv_probe_now();
+        if (tid == 0) { long long* p = (long long*)(ctl + 20); *p += tk - t_probe; }
+        t_probe = tk; }
 
     /* Unplaced claims (still -2) revert to -1 so a later call may claim them. Every claim is named
      * by a selection entry, so the selection reaches all of them; the list is the shorter pass when
@@ -504,6 +522,10 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
 
     /* The union: the distinct slots this call hit or filled, plus the claims it could not place. */
     __syncthreads();   /* BRILLIANCE-EXPROBE: an honest end-to-end span for the timing below */
+    /* BRILLIANCE-EXPROBE phase 3: steps 6 (miss copies) and 7 (sel rewrite). */
+    {   const long long tk = kv_probe_now();
+        if (tid == 0) { long long* p = (long long*)(ctl + 22); *p += tk - t_probe; }
+        t_probe = tk; }
     if (tid == 0) {
         const int placed = s_placed;
         const int uni = s_hits + s_distinct;
@@ -511,14 +533,14 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
         if (placed > ctl[11]) ctl[11] = placed;
         /* The depth the claim list had to hold. */
         if (s_distinct > ctl[12]) ctl[12] = s_distinct;
-        /* BRILLIANCE-EXPROBE: the largest single call in shader clocks, and a call count. */
-        const long long dt_probe = kv_probe_now() - t_probe;
-        /* BRILLIANCE-EXPROBE v2: accumulate the TOTAL instead of the max -- resolves counts
-        * the calls, and total/calls is the mean device time of one resolve under this config. */
-        const long long prev = ((long long)(unsigned)ctl[15] << 32) | (unsigned)ctl[14];
-        const long long acc = prev + dt_probe;
-        ctl[14] = (int)(unsigned)(acc & 0xffffffffll);
-        ctl[15] = (int)(unsigned)((acc >> 32) & 0xffffffffll);
+        /* BRILLIANCE-EXPROBE: the extension words [16..31]: four phase totals (u64 of 10 ns
+        * wall_clock64 ticks) at [16][18][20][22], the whole-call total at [24], the call count
+        * at [26]. ctl was widened from 16 to 32 ints (mirror.cpp, engine.cpp). */
+        const long long tk_end = kv_probe_now();
+        *(long long*)(ctl + 24) += tk_end - t_start;
+        ++*(long long*)(ctl + 26);
+        /* BRILLIANCE-EXPROBE: count calls that claimed at least one block ([28]). */
+        if (s_distinct > 0) *(long long*)(ctl + 28) += 1;
         uint64_t* const ctr = (uint64_t*)(ctl + 4);
         ctr[0] += (uint64_t)placed;
         ctr[1] += (uint64_t)s_lookups;

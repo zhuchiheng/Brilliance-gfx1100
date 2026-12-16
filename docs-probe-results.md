@@ -13697,3 +13697,50 @@ rollback 截断重写、每请求开头的 map reset（stage.cpp:183 `was_stage 
        而不是让 resolve 内核在关键路径上逐块同步 host read
     ② 或让 resolve 的 miss copy 走异步（先回 -1，attention 等事件）——改动大
     ③ 或修 was_stage 判定：DF2 的 staged pass 结束后不必 reset（块字节没被覆盖时）
+## 二百四十六、结案：DFlash2 每步 wipe residency map → 每步全环重载（2026-12-16 11:25）
+
+### 一、决定性实证
+
+给 `stage.cpp:183` 的 staged→ring 交接 wipe 加计数器：
+
+    DF2:  ring-wipe ≥100 次/请求 —— 每 decode 步一次
+          (phase=1 n_tok=8 rows=8 group 1 blocks=102400 slots=24576 layers=10)
+    MTP7: ring-wipe 1 次/请求 —— 仅 prefill 开局遗留
+
+内核自计时（wall_clock64 10ns/tick）分相 + 修正一个误读：
+**report 的 "+N this interval" 是 report 间隔增量，不是每请求** —— 真实累计：
+
+    DF2:  1,227,942 misses / 1040 calls = **1180 misses/次**（claiming=1040，100%）
+    MTP7: 21,362 / 1354 = 15.8/次
+    每次 resolve 内核时长：DF2 1173µs vs MTP7 44.5µs
+    单次 miss 摊到的成本：DF2 1.0µs vs MTP7 2.8µs —— 每 miss 成本相当！
+
+**全部差距 = 每步把整个 union（1567 块）重读一遍。** 1180×2080B×10 层/步 =
+23.6MB/步走 GPU 发起的同步 host read（step 6 每 miss 一 warp，PCIe 往返串行）
++ wipe 本身 3×memset 7MB + tid0 逐 claim 摆位（victim 相 448µs）= **12ms/步 ✓**
+
+### 二、机理
+
+`bind.cpp:34` kv_pass_view：`n_tok > rows → Stage`（rows=n_seq×(1+n_spec)）。
+DFlash2 的步内有 pass 的 n_tok 超过这个 rows（block drafter 的 8 行 mask + 锚点
+超过 verify 的 rows 口径）→ 该 pass 判成 Stage；下一步进 Ring →
+`stage.cpp:183` 的 `was_stage && depth==0` wipe 三连 memset——**每步触发**。
+MTP 的 serial draft 只在开局跑一次 Stage，之后全程 Ring，环是热的。
+
+### 三、修复方向（按侵入度）
+
+    A. rows 口径修正：让 DFlash2 的 draft pass 的 batch 报满自己（n_spec 取
+       block 宽 - 1），n_tok≤rows → 永远 Ring。改动最小，语义正确。
+    B. wipe 条件收紧：staged pass 没有移动过字节（stage_runs 空/bytes=0）时
+       不清 map。MTP7 那一次真 wipe 是 prefill 有真实 copy，DF2 的是空 Stage。
+    C. 兜底：wipe 后让 mover 用 DMA queue 批量预载 union，别让 resolve 内核
+       在关键路径上同步逐块拉。
+
+### 四、方法链（本节可复用的招）
+
+- 内核自计时用 **wall_clock64()**（__ockl_steadyctr_u64，100MHz 恒定）；
+  clock64/s_clock 是 shader clock，DVFS 下出负数；函数级 target 属性会
+  re-mangle fatbin 符号导致加载器按名找不到内核。
+- 分相计时 = 在 phase 边界 `kv_probe_now()` 差值累加进 ctl 扩展字
+  （mirror.cpp 的 ctl_bytes 16→32 ints，engine 拷 32；ABI 前 16 词不动）。
+- report 行 "+N this interval" ≠ 每请求；用 ctr 累计字段。
