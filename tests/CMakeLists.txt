@@ -457,14 +457,32 @@ foreach(t ${RAD_TESTS})
     endif()
   elseif(n STREQUAL "r3d_iqr_test")
     add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/libr3d/r3d_iqr_layout.cpp
-                             ${CMAKE_SOURCE_DIR}/libr3d/r3dh_iqr_layout.cpp)
+                             ${CMAKE_SOURCE_DIR}/libr3d/r3dh_iqr_layout.cpp
+                             ${CMAKE_SOURCE_DIR}/libr3d/r3dh_hsimd.cpp)
     target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr3d)
+    # GFX1100-FORK: r3dh_iqr_layout.cpp sets RAD_IQR_USE_HSIMD_PAR 1 (eb6b4cd) and calls the
+    # r3dh_hsimd dispatcher, which needs the per-CPU-level kernel objects just as libr3d itself
+    # compiles them (libr3d/CMakeLists.txt). A full `ninja` build links this test; the earlier
+    # per-target builds did not, so the gap went unseen until the upstream merge's full build.
+    include(${CMAKE_SOURCE_DIR}/cmake/RadSimdLevels.cmake)
+    rad_simd_level_objects(r3d_iqr_test_hsimd ${CMAKE_SOURCE_DIR}/libr3d/r3dh_hsimd_kernels.cpp
+                           R3D_IQR_TEST_HSIMD_OBJS DEFINE R3DH_HSIMD_LEVEL
+                           INCLUDES ${CMAKE_SOURCE_DIR}/libr3d)
+    target_sources(${n} PRIVATE ${R3D_IQR_TEST_HSIMD_OBJS})
   elseif(n STREQUAL "r3d_iqr_selection_test")
     add_library(r3d_iqr_fixture MODULE r3d_iqr_fixture.cpp)
     target_link_libraries(r3d_iqr_fixture PRIVATE radiance::abi)
     if(TARGET libr3d)
       target_compile_definitions(r3d_iqr_fixture PRIVATE R3D_IQR_SHIPPED_CATALOGUE)
-      target_link_libraries(r3d_iqr_fixture PRIVATE -Wl,--no-as-needed $<TARGET_FILE:libr3d> -Wl,--as-needed)
+      if(WIN32)
+        # GFX1100-FORK: the GNU-ld form below hands lld-link the runtime DLL and it stops
+        # with "bad file type", and libr3d is a MODULE target (cmake/RadAddPlugin.cmake) so
+        # $<TARGET_LINKER_FILE:...> falls back to the DLL too. lld-link still writes the import
+        # library beside the target's binary dir; name that file.
+        target_link_libraries(r3d_iqr_fixture PRIVATE ${CMAKE_BINARY_DIR}/libr3d/libr3d.lib)
+      else()
+        target_link_libraries(r3d_iqr_fixture PRIVATE -Wl,--no-as-needed $<TARGET_FILE:libr3d> -Wl,--as-needed)
+      endif()
       add_dependencies(r3d_iqr_fixture libr3d)
     else()
       target_sources(r3d_iqr_fixture PRIVATE ${CMAKE_SOURCE_DIR}/libr3d/r3d_iqr_layout.cpp
