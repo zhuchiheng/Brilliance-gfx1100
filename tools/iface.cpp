@@ -80,6 +80,47 @@ ContainerMeta::ContainerMeta(const RadFile& f) {
     meta.n_vocab  = mi("n_vocab");   meta.n_ctx_train = mi("n_ctx_train");
     meta.n_expert = mi("n_expert");  meta.n_expert_used = mi("n_expert_used");
     meta.n_expert_shared = mi("n_expert_shared");
+
+    /* The same two collisions Engine::load_meta repairs, and for the same reason: a container
+     * extended in place by `rad-convert --in-place --draft-model` carries the drafter's dense
+     * `n_*` block ahead of the trunk's, and `get_i` answers with the first key of that name. A
+     * tool that reads 0 there sizes the graph wrong rather than merely logging: qwen4exp's
+     * `qsa_score` is `{qsa_rows, max_ctx / ratio}`, so a zero context declares a zero-width
+     * buffer, `decl_numel` returns 0, and `decl_buffer` refuses it as "cannot size dtype" --
+     * an error that names the dtype and hides the real cause. Keep the two readers in step.
+     *
+     * The expert count first, from the directory (`index_experts` counts the entries present, so
+     * a container holding routed weights cannot be dense); then the trained context, from the
+     * field `checkpoint.cpp` derives it from. Both only when the meta says 0 or less, so a
+     * container that states the values keeps them. */
+    if (meta.n_expert <= 0) {
+        int64_t widest = 0;
+        for (int64_t l = 0; l < meta.n_layers; ++l) {
+            const RadFile::ExpertGroup* g = f.group_for_layer((int32_t)l);
+            if (g && (int64_t)g->n_expert > widest) widest = (int64_t)g->n_expert;
+        }
+        if (widest > 0) meta.n_expert = widest;
+    }
+    if (meta.n_expert_used <= 0 || meta.n_expert_used > meta.n_expert)
+        meta.n_expert_used = mi("num_experts_per_tok") > 0 ? mi("num_experts_per_tok")
+                                                           : mi("text_config.num_experts_per_tok");
+    if (meta.n_ctx_train <= 0) {
+        int64_t ctx = mi("max_position_embeddings");
+        if (ctx <= 0) ctx = mi("n_positions");
+        if (ctx <= 0) ctx = mi("text_config.max_position_embeddings");
+        /* A converter may write these as strings, which `get_i` does not match. */
+        if (ctx <= 0) {
+            for (const char* k : { "max_position_embeddings", "n_positions",
+                                   "text_config.max_position_embeddings" }) {
+                const char* s = f.get_s(k, nullptr);
+                if (!s || !*s) continue;
+                char* end = nullptr;
+                const long long v = std::strtoll(s, &end, 10);
+                if (end && *end == '\0' && v > 0) { ctx = (int64_t)v; break; }
+            }
+        }
+        if (ctx > 0) meta.n_ctx_train = ctx;
+    }
     meta.rms_eps = mf("rms_eps", 1e-6); meta.rope_theta = mf("rope_theta", 10000.f);
     meta.rope_scale = 1.f;   /* the rotary's scaling is the free-form rope keys (rad_builder.h) */
 
