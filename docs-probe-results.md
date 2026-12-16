@@ -13431,3 +13431,85 @@ DFlash2 的 1 次 block pass 才会赢。而我们的生产用 spec=2 + suffix�
 已经吃到了它的大部分收益，加深 spec 边际递减。这也解释了为什么 davetha 的
 「depth 2 = 214.5」基线那么低——他的 MTP 头比我们的贵得多（不是 2-bit），
 所以 DFlash2 相对他能赢 29%。
+## 二百四十一、DFlash2 慢的根因锁定：KV 环未命中率 1.68% → 28.06%（2026-12-16 08:35）
+
+第 240 节之后继续深挖，找到了真正的主因。
+
+### 一、按 op 聚合的差值表（MTP 28 步 vs DFlash2 29 步，profile 口径）
+
+    op                           MTP/步   DF2/步     差
+    kv_resolve                    2.23    17.39   +15.16   <<<< 主因
+    logits_gemm                   1.13     2.12    +0.98
+    qkv_norm_rope_kv_store        0        0.87    +0.87
+    dflash_conv                   0        0.71    +0.71
+    add_rmsnorm                   0        0.48    +0.48
+    had_quant_act_i8g             0.21     0.69    +0.47
+    gemm_nt                       1.09     1.59    +0.50
+    attn_paged                    0.43     0.71    +0.28
+    row_topk                      0.17     0.41    +0.24
+    router_gemm_topk_scatter      0.64     1.01    +0.37
+    ── 正向合计                              +20.06
+    moe_gemm_q                   21.90    20.67    −1.24
+    hc_read                       5.94     5.13    −0.81
+    gemm_nt_q                    21.21    20.43    −0.78
+    attn_paged_gate_had_quant     5.37     4.67    −0.71
+    ── 负向合计                               −5.9
+    净差                                    ≈ +14.2（实测 11.69）
+
+**`kv_resolve` 一项 15.16 ms/步，超过整个实测差距。**
+
+### 二、kv_resolve 为什么慢：未命中率差 16.7 倍
+
+参数完全相同（`blocks=102400 slots=24576 sel_pitch=513 block_bytes=2080`），
+但单次时间差 9.2 倍：
+
+    指标            MTP          DFlash2     倍数
+    resolves        325          280         0.86
+    lookups         1,148,045    1,148,560   1.00   <<< 完全相同
+    misses          19,304       322,312     16.7   <<<< 差异所在
+    未命中率        1.68%        28.06%      16.7
+
+**`lookups` 几乎完全一样，说明两者访问的 block 总数相同；
+差异全在「有多少不在环里」。**
+
+每个 miss 要从 pinned host 读一个 2080 B 的 block：
+
+    MTP:     19304 × 2080 B =  38.3 MB  →  USB4 4 GB/s =   9.3 ms
+    DFlash2: 322312 × 2080 B = 639.4 MB  →  USB4 4 GB/s = 156.1 ms
+    差额 ≈ 147 ms / 29 步 = 5.06 ms/步
+
+**这与 profile 口径的 15.32 ms/步增量方向一致（量级差是因为 USB4 实际带宽可能低于 4 GB/s）。**
+
+### 三、为什么 DFlash2 的未命中率高
+
+**每步验证 8 行（2 个 block，block=4 token）而 MTP spec=2 只验 3 行（1 个 block）。**
+8 行分散的 KV 访问把环的局部性打散了：相邻 step 复用的 block 少，
+每次都要把环外的 block 拉进来。
+
+**调大环无效**：`kv-resident` 98304 → 196608（ring 24576 → 49152 blocks），
+速度 260.6 → 260.4 tps，未命中率 28.06% → 28.80%。**说明这不是容量问题，是访问模式问题。**
+
+### 四、最终归因（DFlash2 vs MTP spec=7，差 11.69 ms/步）
+
+    项                                   ms/步    占比
+    kv_resolve（环未命中，PCIe 拉取）      5.06     43%
+    5 层 dflash.blk 前向                    5.19     44%
+    额外 logits_gemm（第二次读 248320 宽）  1.05      9%
+    row_topk / fc / conv / norm             0.74      6%
+    ── 负向（DFlash2 的 gemm_nt_q 略快）     −0.35    −3%
+    合计                                  11.69    100%
+
+**两个主因各占一半：5 层前向（44%）和 KV 环未命中（43%）。**
+
+### 五、结论
+
+**DFlash2 慢不是实现问题，是两个结构性成本：**
+
+    ① 5 层 drafter（vs MTP 的 1 层）—— 固定成本，无法优化
+    ② 每步验 8 行导致 KV 环局部性变差（1.68% → 28.06% 未命中）
+       —— 这是 DFlash2 的 block-8 结构固有的，调大环也救不了
+
+**第 ① 项是 DFlash2 用「一次 block pass」换「5 层前向」的代价；
+第 ② 项是我们这台机器的特定损失（USB4 带宽 + KV streaming 架构）。
+在 davetha 的 R9700（PCIe 4.0 x16，64 GB/s）上，第 ② 项会小得多，
+这可能是他 +29% 而我们 −40% 的另一个原因。**
