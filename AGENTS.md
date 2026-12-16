@@ -37,7 +37,7 @@ DFlash2 替换 MTP 头时 `blk.40` / `mtp.*` 从声明里消失，`--in-place` �
 （无事件、无 WER、无退出日志；13:03 案与前一晚 PID 11152 失踪同因，见 `docs-probe-results.md` 224 节）。
 
 起 8099 服务只有两条安全路径：
-1. **计划任务**：`schtasks /create /tn radiance-qwen4 /tr "cmd.exe /c \"D:\software\radiance-qwen4\start-radiance-qwen4.bat\" 8099 low detach" /sc once /st <HH:mm> /f && schtasks /run /tn radiance-qwen4 && schtasks /delete /tn radiance-qwen4 /f`
+1. **计划任务**：`schtasks /create /tn radiance-qwen4 /tr "cmd.exe /c \"E:\software\radiance-qwen4\start-radiance-qwen4.bat\" 8099 low detach" /sc once /st <HH:mm> /f && schtasks /run /tn radiance-qwen4 && schtasks /delete /tn radiance-qwen4 /f`
 2. 用户在自己的终端里跑 start bat。
 
 **用完服务别让 agent 起——除非走路径 1。**
@@ -107,7 +107,7 @@ gated_had_quant    4.3%      hc_write_read               5.8%
 ## 铁律二：实验用 git branch，不 revert
 
 ```powershell
-cd D:\software\_brilliance_probe
+cd E:\software\_brilliance_probe
 git checkout main
 git checkout -b exp/<主题>-<日期>      # exp/barrier-20261214
 # 改代码 → 编译 → 测量 → 记录到 docs-probe-results.md
@@ -138,7 +138,7 @@ branch 切换走 git 正常路径，mtime 正确，也不会漏编。
 ```powershell
 $vcvars = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
 # kernel（改 .hip 只编这个）
-cmd /c "call `"$vcvars`" >nul 2>&1 && D:\software\ninja-win\ninja.exe -j 4 -C D:\software\_brilliance_probe\build-win\hip radiance_home/kernels/libr3d.dll"
+cmd /c "call `"$vcvars`" >nul 2>&1 && E:\software\ninja-win\ninja.exe -j 4 -C E:\software\_brilliance_probe\build-win\hip radiance_home/kernels/libr3d.dll"
 ```
 
 ## 验证三步（每次改动必过）
@@ -156,7 +156,7 @@ libr3d/                   gfx11 kernel（r3d_gemm_i8a8.hip 是 GEMM 主战场）
 libr4d/                   gfx12 参考实现（移植来源）
 deploy/windows-launchers/probe/   探针：hbm_peak / read_patterns / gemm_stages / tile_stages
 docs-probe-results.md     45 节实测记录（改任何东西前先读相关章节）
-D:\software\radiance-qwen4\        运行目录（配置、日志、缓存 prompt）
+E:\software\radiance-qwen4\        运行目录（配置、日志、缓存 prompt）
 ```
 
 ## 已知基线（都是本机实测，不要引用规格书）
