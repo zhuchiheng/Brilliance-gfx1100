@@ -13379,3 +13379,55 @@ DFlash2 的 1 次 block pass 才会赢。而我们的生产用 spec=2 + suffix�
     arch/common/rad_block_dflash2.h  恢复 w_thead 接线（DFlash2 复用主模型 lm_head）
                               dlog 在 w_thead 时用 RAD_F32
     D 盘生产容器              未受影响，sha256 4FD31BC8ACC51BAE... 不变
+## 二百四十、公平对比：MTP spec=7 vs DFlash2 spec=7 —— DFlash2 仍慢 39%（2026-12-16 08:19）
+
+第 239 节的对比被指出不公平：MTP 用 spec=2（验 3 行）而 DFlash2 用 spec=7（验 8 行）。
+这一节补上同 spec 的对比。
+
+### 一、为什么 DFlash2 不能测 spec=2（硬约束）
+
+`rad_block_dflash2.h:1659`：
+
+    if (dc.block < 2 || (dc.block & (dc.block - 1))) {
+        ... "DFlash2's convolution masks the block position with block_size - 1,
+             so the query block has to be a power of two (%d draft tokens -> %lld, trained at %lld)"
+
+`block = spec + 1`，所以 `spec=2 -> block=3`（不是 2 的幂，拒绝），`spec=7 -> block=8`（通过）。
+实测报错原文：`(2 draft tokens -> 3, trained at 8)`。
+
+**这是模型结构决定的**：DFlash2 用 `block_size - 1` 做位置掩码，训练时就是 8，只能 spec=7。
+
+### 二、公平对比（三组，同一份 yaml，只改 model 与 num-speculative-tokens）
+
+    配置                 tps       每步        accept
+    A) MTP spec=2       435.7     17.53 ms    0.9776
+    C) MTP spec=7       425.2     17.95 ms    0.9726
+    B) DFlash2 spec=7   259.1     29.64 ms    0.9602
+
+    MTP spec=2 -> spec=7：tps −2.4%，每步 +0.42 ms
+    DFlash2 vs MTP（同 spec=7）：tps −39.1%，每步 +11.69 ms
+
+### 三、这个对比揭示了 DFlash2 的结构性劣势
+
+**MTP 的串行头几乎免费**：从 2 次串行 pass 增加到 7 次，每步只贵 0.42 ms。
+因为它的头是 **1 层 + 2-bit 权重（132 MB）**，7 次 pass 的额外访存约
+`7 × 132 MB / 887 GB/s ≈ 1.04 ms`，且与主模型的 op 重叠掉了大半。
+
+**DFlash2 用 5 层 + i8 权重（492 MB）换同样的 7 个草稿**：
+`5 层前向 5.19 ms + 额外 248320 宽 logits_gemm 1.05 ms + row_topk 0.41 ms + fc/conv 0.33 ms = 6.98 ms`，
+比 MTP 的 0.42 ms 贵 16 倍。
+
+**DFlash2 的架构优势（一次 block pass 替代 N 次串行 pass）在我们的 MTP 上不成立**，
+因为 MTP 的「N 次串行 pass」本身就极便宜。**它的优势要在 MTP 头很重（层数多、位宽高）时才显现。**
+
+### 四、最终结论（三组数据齐全）
+
+    DFlash2 适配         ✅ 完整、可复现（见第 239 节清单）
+    DFlash2 性能         同 spec 下 −39.1%，异 spec 下 −40.5%
+    上生产               ❌ 不采纳
+    生产                 保持 MTP spec=2（435.7 tps，哈希 E7E46DAD1DEA982B 无损）
+
+**补充**：MTP spec=2 与 spec=7 几乎同速（435.7 vs 425.2），说明我们的 MTP 在 spec=2 时
+已经吃到了它的大部分收益，加深 spec 边际递减。这也解释了为什么 davetha 的
+「depth 2 = 214.5」基线那么低——他的 MTP 头比我们的贵得多（不是 2-bit），
+所以 DFlash2 相对他能赢 29%。
