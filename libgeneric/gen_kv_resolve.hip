@@ -69,13 +69,12 @@ constexpr int kThreads = 1024;
 typedef unsigned int kv_v16 __attribute__((ext_vector_type(4)));
 
 /* BRILLIANCE-EXPROBE (2026-12-16): per-call device time for the DFlash2 streaming tax
- * (docs-probe-results.md 242-244). s.clock counts GPU cycles with no target-feature gate --
- * s.memrealtime would re-mangle the kernel symbol under a function attribute and the loader
- * resolves kernels by name, so the cycle counter is the safe choice: at ~2.7 GHz it wraps every
- * ~1.6 s, far above a call's microseconds, and the wrap-around subtraction stays correct for
- * calls shorter than the period. Largest single call (u32 cycles) lands in ctl[14], cumulative
- * call count in ctl[15], victims the single-threaded CLOCK arm of step 4 served go to ctl[13].
- * All three are spare words; remove the whole probe when the tax is explained. */
+ * (docs-probe-results.md 242-245). wall_clock64() is __ockl_steadyctr_u64, a constant 100 MHz
+ * counter -- clock64() follows the shader clock and measured negative spans under DVFS, and
+ * s_memrealtime needs a target attribute that re-mangles the kernel symbol, which the loader's
+ * by-name lookup then fails to find. ctl[14..15] accumulate the session's total call ticks
+ * (u64), ctl[13] the victims the single-threaded CLOCK arm of step 4 served. Spare words;
+ * remove the whole probe once the fix lands. */
 #define KV_PROBE_CLOCK 1
 static __device__ __forceinline__ long long kv_probe_now() {
 #ifdef KV_PROBE_CLOCK
