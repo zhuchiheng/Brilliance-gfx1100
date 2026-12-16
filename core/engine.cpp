@@ -3308,20 +3308,20 @@ int Engine::stream_probe_issue(const RadBatch* b) {
     if (stream_ctl_n_ < n) {
         if (stream_ctl_p_) rad_dev_free(stream_ctl_p_, RAD_MEM_HOST_PINNED);
         stream_ctl_p_ = static_cast<int32_t*>(
-            rad_dev_alloc((int64_t)n * 16 * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED));
+            rad_dev_alloc((int64_t)n * 32 * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED));
         stream_ctl_n_ = stream_ctl_p_ ? n : 0;
         if (!stream_ctl_p_) {
             RAD_ERR("kv streaming: no pinned host memory for the resolve's counters");
             return RAD_E_NOMEM;
         }
         /* Zeroed, so a group whose first copy has not landed reads as no calls yet. */
-        std::memset(stream_ctl_p_, 0, n * 16 * sizeof(int32_t));
+        std::memset(stream_ctl_p_, 0, n * 32 * sizeof(int32_t));
     }
     RadStream st = ranks_[0]->ctx.stream();
     for (size_t i = 0; i < n; ++i) {
         const RadKVStream* sv = b->kv[i].stream;
         if (!sv || !sv->ctl) continue;
-        if (rad_memcpy_async(stream_ctl_p_ + i * 16, sv->ctl, 16 * 4, st) < 0) {
+        if (rad_memcpy_async(stream_ctl_p_ + i * 32, sv->ctl, 32 * 4, st) < 0) {
             RAD_ERR("kv streaming: the resolve's counters could not be copied to the host: %s",
                     rad_dev_last_error());
             return RAD_E_STATE;
@@ -3344,7 +3344,7 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
     for (size_t i = 0; i < n; ++i) {
         const RadKVStream* sv = b->kv[i].stream;
         if (!sv) continue;
-        const int32_t* c = stream_ctl_p_ + i * 16;
+        const int32_t* c = stream_ctl_p_ + i * 32;
         /* The counters are three u64s from ctl[4], hence the 8-byte alignment. */
         const uint64_t* ctr = (const uint64_t*)(c + 4);
         StreamRead r;
@@ -3358,8 +3358,14 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
         r.max_claims  = c[12];
         /* BRILLIANCE-EXPROBE (2026-12-16). */
         r.clock_victims = c[13];
-        r.probe_max   = (long long)(((long long)(unsigned)c[15] << 32) | (unsigned)c[14]);  /* TOTAL now */
-        r.probe_calls = r.resolves;
+        const int64_t* const x = (const int64_t*)(c + 16);   /* the widened half */
+        r.ph0     = x[0];
+        r.ph1     = x[1];
+        r.ph2     = x[2];
+        r.ph3     = x[3];
+        r.probe_max = x[4];
+        r.probe_calls = x[5];
+        r.probe_claimed = x[6];
         r.slots       = sv->slots;
         r.block_bytes = sv->block_bytes;
         const StreamRead& p = stream_prev_[i];
@@ -3401,13 +3407,18 @@ void Engine::stream_report(const char* when, const StreamRead& r, const StreamRe
     RAD_INFO("kv streaming: group '%s' %s: %lld resolves, %lld lookups, %lld misses (+%lld this "
              "interval); ring %lld blocks, largest launch union %lld distinct blocks, largest "
              "launch misses %lld, largest launch claims %lld, overflow %s; "
-             "EXPROBE slowest %lld ticks, CLOCK victims %lld, timed %lld calls",
-             /* v2: probe_max holds the TOTAL ticks; printed here as mean ticks per resolve. */
+             "EXPROBE us/call: lookups %.1f, sort %.1f, victims %.1f, copy+write %.1f, "
+             "total %.1f, calls %lld, claiming %lld, scans %lld",
              gp ? gp->name.c_str() : "?", when, (long long)r.resolves, (long long)r.lookups,
              (long long)r.misses, (long long)(r.misses - prev.misses), (long long)r.slots,
              (long long)r.max_union, (long long)r.max_misses, (long long)r.max_claims,
              r.overflow ? "LATCHED" : "no",
-             (long long)r.probe_max, (long long)r.clock_victims, (long long)r.probe_calls);
+             r.probe_calls ? r.ph0 * 10.0 / (double)r.probe_calls / 1000.0 : 0.0,
+             r.probe_calls ? r.ph1 * 10.0 / (double)r.probe_calls / 1000.0 : 0.0,
+             r.probe_calls ? r.ph2 * 10.0 / (double)r.probe_calls / 1000.0 : 0.0,
+             r.probe_calls ? r.ph3 * 10.0 / (double)r.probe_calls / 1000.0 : 0.0,
+             r.probe_calls ? r.probe_max * 10.0 / (double)r.probe_calls / 1000.0 : 0.0,
+             (long long)r.probe_calls, (long long)r.probe_claimed, (long long)r.clock_victims);
 }
 
 int Engine::mark_step_end(const RadBatch* b, StepOut& so) {

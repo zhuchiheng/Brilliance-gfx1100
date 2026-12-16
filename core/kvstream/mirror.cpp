@@ -29,7 +29,7 @@ MapLayout map_layout(int64_t blocks, int64_t slots, int64_t layers) {
     l.res_bytes        = layers * blocks * (int64_t)sizeof(int32_t);
     l.slot_block_bytes = layers * slots  * (int64_t)sizeof(int32_t);
     l.slot_state_bytes = layers * slots * 2 * (int64_t)sizeof(int32_t);
-    l.ctl_bytes        = 16 * (int64_t)sizeof(int32_t);
+    l.ctl_bytes        = 32 * (int64_t)sizeof(int32_t);   /* BRILLIANCE-EXPROBE: 16 ABI + 16 probe */
     l.res        = 0;                                        /* res, block -> slot, one map a layer */
     l.slot_block = l.res        + align8(l.res_bytes);       /* slot_block, slot -> block */
     l.slot_state = l.slot_block + align8(l.slot_block_bytes);/* slot_state: epoch, heat */
