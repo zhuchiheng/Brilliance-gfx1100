@@ -1,0 +1,321 @@
+diff --git a/core/build/rad_builder.cpp b/core/build/rad_builder.cpp
+index 302ef3d4..d3f1b03a 100644
+--- a/core/build/rad_builder.cpp
++++ b/core/build/rad_builder.cpp
+@@ -907,13 +907,13 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
+     for (const Band& b : oi.bands)
+         if (!b.dom[RAD_DOMAIN_DEVICE] && !b.dom[RAD_DOMAIN_HOST]) resolved = false;
+     if (optional && resolved && !ref_ && !reg_.no_device_code()) {
++        /* On a device backend, an optional fusion probe (RAD_OP_OPT) must resolve to a real
++         * device kernel on every band; falling back to a host-only kernel would pull its shared
++         * weights onto the host/mapped tier (breaking widened/relaid weights and device ops). */
+         for (const Band& b : oi.bands) {
+             const bool dev_real = b.dom[RAD_DOMAIN_DEVICE] && b.dom[RAD_DOMAIN_DEVICE].row &&
+                                   !b.dom[RAD_DOMAIN_DEVICE].row->reference;
+-            if (dev_real) continue;
+-            const bool host_real = b.dom[RAD_DOMAIN_HOST] && b.dom[RAD_DOMAIN_HOST].row &&
+-                                   !b.dom[RAD_DOMAIN_HOST].row->reference;
+-            if (!host_real || oi.weights.empty()) { resolved = false; break; }
++            if (!dev_real) { resolved = false; break; }
+         }
+     }
+     if (optional && !resolved) {
+diff --git a/core/place/planner.cpp b/core/place/planner.cpp
+index d33ff79c..5588df7f 100644
+--- a/core/place/planner.cpp
++++ b/core/place/planner.cpp
+@@ -304,8 +304,9 @@ std::string weight_class_key(const std::string& name) {
+  * host-only op, so the unit's other members are normally that op's scales and constants. A plugin
+  * that groups a host-only weight with a device one collapses the group onto the host, and gets a
+  * warning. */
+-void Planner::pin_mapped(const Program& prog, Plan* p) {
++int Planner::pin_mapped(const Program& prog, Plan* p) {
+     const TablePlacement ng = in_.config->ngram_resolved;
++    int rc = RAD_OK;
+     for (MoveUnit& mu : p->units) {
+         /* `stored`: every weight is in the container exactly as its kernel reads it. */
+         bool host_only = false, stored = true;
+@@ -335,9 +336,11 @@ void Planner::pin_mapped(const Program& prog, Plan* p) {
+         } else {
+             mu.site = Site::Host;
+             mu.reason = "--ngram-placement disk: the host gather reads it from the container";
+-            if (!host_kernel(mu))
++            if (!host_kernel(mu)) {
+                 note_unfit(p, mu, "--ngram-placement disk needs a host kernel for its gather, "
+                                   "and none was loaded");
++                rc = RAD_E_UNSUPPORTED;
++            }
+         }
+         /* --ngram-placement ram: the load phase copies the table out of the mapping into locked
+          * memory (host gather) or pinned memory (device gather). Pools still see the mapped tier;
+@@ -349,12 +352,15 @@ void Planner::pin_mapped(const Program& prog, Plan* p) {
+         }
+         /* Only a weight stored in the container exactly as its kernel reads it can be read from,
+          * or copied out of, the mapping; a load-time relayout or a shard cannot (spec §5.1). */
+-        if (!in_.container)
++        if (!in_.container) {
+             note_unfit(p, mu, "it must be read from a container's mapping, and a checkpoint served "
+                               "directly has none; convert it to a container");
+-        else if (!stored)
++            rc = RAD_E_UNSUPPORTED;
++        } else if (!stored) {
+             note_unfit(p, mu, "it must be read from the container's mapping, and its stored form "
+                               "is not the container's (a relayout, a dtype conversion or a shard)");
++            rc = RAD_E_UNSUPPORTED;
++        }
+         if (host_only)
+             for (rad_weight w : mu.weights)
+                 if (w < device_ok_.size() && device_ok_[w])
+@@ -362,6 +368,7 @@ void Planner::pin_mapped(const Program& prog, Plan* p) {
+                              "read, so the whole group stays in the container's mapping",
+                              prog.weights[w].name.c_str());
+     }
++    return rc;
+ }
+ 
+ /* ------------------------------------------------------------------ units */
+@@ -723,6 +730,9 @@ int Planner::assign_expert_tiered(Plan* p) {
+      * spare count is an upper bound for the second. */
+     HostFall fall{host_spent, p->host_budget, ssd_};
+     int rc = RAD_OK;
++    /* Preserve unfit entries already recorded before expert filling (e.g. pin_mapped or a
++     * dense layer_offload fallback); each fill pass resets only its own entries. */
++    const std::vector<Plan::Unfit> unfit_before = p->unfit;
+ 
+     /* One fill: conditional units in rank order, at most `cap` resident within `room`, the rest
+      * to the host pool or file tier. Returns the VRAM cost: residents, shadow slots and staging
+@@ -742,7 +752,7 @@ int Planner::assign_expert_tiered(Plan* p) {
+             mu.reason = "fits in vram";
+         }
+         for (SlabClass& sc : p->classes) sc.n_shadow = 0;
+-        p->unfit.clear();
++        p->unfit = unfit_before;
+         fall = HostFall{host_spent, p->host_budget, ssd_};
+         rc = RAD_OK;
+ 
+@@ -903,12 +913,13 @@ void Planner::note_unfit(Plan* p, const MoveUnit& mu, const char* why) const {
+  * cannot read VRAM and a device kernel cannot read pageable memory. A disagreement collapses to
+  * the device side, staged, since staging works from every tier. The repair is logged; it usually
+  * means a plugin put a per-layer weight in a model-level group. */
+-void Planner::enforce_op_site_agreement(const Program& prog, Plan* p) {
++int Planner::enforce_op_site_agreement(const Program& prog, Plan* p) {
+     /* On the host backend the weights pool is host memory and every op runs its host kernel, which
+      * reads the pool and the container's mapping alike: an op reading a mapped weight beside a
+      * converted one in the pool (hc_read's norm gain and its joined E4M3 mixing matrices) has no
+      * disagreement to repair. */
+-    if (in_.host_backend) return;
++    if (in_.host_backend) return RAD_OK;
++    int rc = RAD_OK;
+     for (const OpInfo& o : prog.ops) {
+         bool any_host = false, any_dev = false;
+         for (rad_weight w : o.weights) {
+@@ -933,6 +944,7 @@ void Planner::enforce_op_site_agreement(const Program& prog, Plan* p) {
+                                        o.op.c_str()));
+                 RAD_ERR("placement: op '%s' mixes a mapped weight with a device one. The mapped "
+                         "weight has no device kernel to be staged for.", o.op.c_str());
++                rc = RAD_E_UNSUPPORTED;
+                 continue;
+             }
+             mu.site = Site::DeviceStaged;
+@@ -943,6 +955,7 @@ void Planner::enforce_op_site_agreement(const Program& prog, Plan* p) {
+                      "%d demoted to staged", o.op.c_str(), (int)mu.layer);
+         }
+     }
++    return rc;
+ }
+ 
+ /* ------------------------------------------------------------------ prefetch */
+@@ -1264,7 +1277,7 @@ int Planner::plan(Plan* out) {
+     resolve_sites(prog, &host_ok_, &device_ok_, in_.host_backend);
+     build_units(prog, out);
+     /* Before build_classes and assign: mapped units get no class and no budget. */
+-    pin_mapped(prog, out);
++    const int mrc = pin_mapped(prog, out);
+     build_classes(out);
+ 
+     /* After build_classes: a unit's slot_bytes is its class's stride, and the pins below charge
+@@ -1308,12 +1321,13 @@ int Planner::plan(Plan* out) {
+     }
+ 
+     int rc = assign(out);
+-    enforce_op_site_agreement(prog, out);
++    const int arc = enforce_op_site_agreement(prog, out);
++    if (rc >= 0) rc = arc;
+     schedule_prefetch(out);
+     /* After the strategy: it has put the hot set in VRAM, and pinning marks those resident. */
+     pin_hot(cfg, out);
+     finish(prog, out);
+-    return hrc < 0 ? hrc : rc;
++    return mrc < 0 ? mrc : (hrc < 0 ? hrc : rc);
+ }
+ 
+ int Planner::assign(Plan* p) {
+diff --git a/core/place/planner.h b/core/place/planner.h
+index efeabd46..d04a2ecb 100644
+--- a/core/place/planner.h
++++ b/core/place/planner.h
+@@ -334,7 +334,7 @@ private:
+     /* Whether every weight of the unit has a host kernel. */
+     bool host_kernel(const MoveUnit& mu) const;
+     void build_units(const Program& prog, Plan* p);
+-    void pin_mapped(const Program& prog, Plan* p);
++    int  pin_mapped(const Program& prog, Plan* p);
+     int  pin_embedding(const Program& prog, const Config& cfg, Plan* p) const;
+     int  pin_towers(const Config& cfg, Plan* p) const;
+     int  pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) const;
+@@ -345,7 +345,7 @@ private:
+     int  assign_all_vram(Plan* p);
+     int  assign_layer_offload(Plan* p);
+     int  assign_expert_tiered(Plan* p);
+-    void enforce_op_site_agreement(const Program& prog, Plan* p);
++    int  enforce_op_site_agreement(const Program& prog, Plan* p);
+     void schedule_prefetch(Plan* p);
+     void finish(const Program& prog, Plan* p);
+     /* Folds one stranded unit into the list aggregated by (unit label, reason). The label names
+diff --git a/deploy/compose/unified-128.yaml b/deploy/compose/unified-128.yaml
+index 97edfe90..619c6827 100644
+--- a/deploy/compose/unified-128.yaml
++++ b/deploy/compose/unified-128.yaml
+@@ -47,12 +47,6 @@ services:
+       RADIANCE_API_KEY: ${RADIANCE_API_KEY:?set RADIANCE_API_KEY in .env}
+       # The device the fleet runs on, by index; the APU's single device is 0.
+       ROCR_VISIBLE_DEVICES: "${RADIANCE_GPU:-0}"
+-      # The fused hc_write_read op (the previous hyper-connection's write folded into this
+-      # connection's read) is implemented only by libr4d, the RDNA4 kernel library, and libr4d
+-      # declines this gfx1151 card. Setting this to 0 leaves the op undeclared, so the
+-      # hyper-connection runs as the separate write and read ops libhalo serves -- the same math,
+-      # minus one decode-step fusion (arch/qwen4exp_fp8: hc_wread_on).
+-      RADIANCE_HC_WRITE_READ: "0"
+     # Docker's default seccomp profile refuses io_uring (used for the n-gram table's reads from the
+     # model file). seccomp-radiance.json beside this file is Docker's default plus exactly those
+     # calls; point RADIANCE_SECCOMP at it (absolute host path) to run confined, and audit your
+diff --git a/tests/build_test.cpp b/tests/build_test.cpp
+index 7721d909..6066bda5 100644
+--- a/tests/build_test.cpp
++++ b/tests/build_test.cpp
+@@ -2826,4 +2826,52 @@ TEST(audit27_decl_weight_rejects_overflowing_shape_and_oob_row_parts) {
+     }
+ }
+ 
++/* On a device backend, an optional op probe (RAD_OP_OPT / decl_op(..., optional=true)) that has
++ * only a non-reference host kernel must still be declined even when it carries weight operands;
++ * otherwise the host-only op strips device availability from shared weights and forces them onto
++ * the mapped tier. On the host backend (no_device_code), the same host kernel resolves cleanly. */
++TEST(optional_op_declines_host_only_match_on_device_backend) {
++    Registry reg;
++    if (load(reg, { "radtest_base" }) == RAD_E_IO) { SKIP("radtest_base not built"); }
++
++    {
++        Builder b(reg, make_meta(), make_ctx());
++        const rad_weight w = decl_w(b, "blk.0.ffn_hc_norm.weight", 1, 2048);
++        REQUIRE(w != RAD_NULL_HANDLE);
++
++        /* radtest_base's t_norm_specialised requires n == 4096; t_norm_host accepts any n. */
++        const RadParam p_miss[] = { RAD_RANGE("M", 1, 16), RAD_INT("n", 2048),
++                                    RAD_STR("dtype", "bf16") };
++        CHECK_EQ(b.decl_op("t_norm", p_miss, 3, &w, 1, /*optional=*/true), RAD_NULL_HANDLE);
++        CHECK(b.program().misses.empty());
++        REQUIRE(b.program().ops.size() == 2);
++        CHECK(b.program().ops[1].optional_declined);
++        CHECK(b.program().ops[1].weights.empty());
++
++        /* With n == 4096, t_norm_specialised matches on the device domain and resolves. */
++        const RadParam p_hit[] = { RAD_RANGE("M", 1, 16), RAD_INT("n", 4096),
++                                   RAD_STR("dtype", "bf16") };
++        const rad_op h = b.decl_op("t_norm", p_hit, 3, &w, 1, /*optional=*/true);
++        CHECK(h != RAD_NULL_HANDLE);
++        CHECK(!b.program().ops[h].optional_declined);
++        CHECK_OK(b.finish());
++    }
++
++    /* Host backend: no GPU code runs, so the optional op resolves against t_norm_host. */
++    Registry hreg;
++    hreg.set_no_device_code(true);
++    if (load(hreg, { "radtest_base" }) == RAD_E_IO) { SKIP("radtest_base not built"); }
++    {
++        Builder b(hreg, make_meta(), make_ctx());
++        const rad_weight w = decl_w(b, "blk.0.ffn_hc_norm.weight", 1, 2048);
++        REQUIRE(w != RAD_NULL_HANDLE);
++        const RadParam p[] = { RAD_RANGE("M", 1, 16), RAD_INT("n", 2048),
++                               RAD_STR("dtype", "bf16") };
++        const rad_op h = b.decl_op("t_norm", p, 3, &w, 1, /*optional=*/true);
++        CHECK(h != RAD_NULL_HANDLE);
++        CHECK(!b.program().ops[h].optional_declined);
++        CHECK_OK(b.finish());
++    }
++}
++
+ RAD_TEST_MAIN()
+diff --git a/tests/place_test.cpp b/tests/place_test.cpp
+index 5f7f934f..39ec5e38 100644
+--- a/tests/place_test.cpp
++++ b/tests/place_test.cpp
+@@ -3537,7 +3537,8 @@ TEST(a_mapped_unit_that_cannot_be_read_in_place_is_counted_once) {
+     cfg.vram_weights_mib = 8;
+     Plan plan;
+     PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+-    (void)Planner(in).plan(&plan);
++    CHECK_EQ(Planner(in).plan(&plan), RAD_E_UNSUPPORTED);
++    CHECK(!plan.fits());
+     CHECK(plan.weight[a].tier == Tier::Mapped);
+     REQUIRE_EQ(plan.unfit.size(), (size_t)1);
+     CHECK_EQ(plan.unfit[0].count, 1ll);
+@@ -5843,4 +5844,58 @@ TEST(heat_layer_floor_tracks_intra_step_and_inflight_demotions) {
+     CHECK_EQ(sw2.size(), (size_t)0);
+ }
+ 
++TEST(mapped_tier_misfits_fail_plan_and_survive_expert_fill) {
++    /* A widened host-only weight pinned to Tier::Mapped cannot be read in place from the container.
++     * Even under expert_tiered (whose two-pass fill resets its own spill misfits), pin_mapped's
++     * unfit entry must be preserved and Planner::plan() must fail with RAD_E_UNSUPPORTED rather
++     * than returning RAD_OK and failing later in the loader. */
++    {
++        Fixture f;
++        const rad_weight hc_norm = f.weight("blk.0.ffn_hc_norm.weight", 1 * MiB,
++                                            RAD_ACCESS_PER_TOKEN, -1, -1);
++        f.prog.weights[hc_norm].widen = true;
++        f.host_op("hc_write_read", { hc_norm });
++        for (int e = 0; e < 4; ++e) {
++            const rad_weight ew = f.weight("blk.0.exp." + std::to_string(e) + ".weight", 2 * MiB,
++                                           RAD_ACCESS_CONDITIONAL, 0, e);
++            f.op("moe", { ew }, /*host_kernel=*/false);
++        }
++
++        Config cfg = base_config();
++        cfg.placement = "expert_tiered";
++        cfg.vram_weights_mib = 16;
++        cfg.host_pool_mib = 16;
++        Plan plan;
++        PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
++        CHECK_EQ(Planner(in).plan(&plan), RAD_E_UNSUPPORTED);
++        CHECK(!plan.fits());
++        CHECK(plan.weight[hc_norm].tier == Tier::Mapped);
++        REQUIRE_EQ(plan.unfit.size(), (size_t)1);
++        CHECK(has(plan.unfit[0].what, "blk.*.ffn_hc_norm.weight"));
++    }
++
++    /* An op mixing a mapped host-only weight with a device weight also fails plan() with
++     * RAD_E_UNSUPPORTED (via enforce_op_site_agreement's note). */
++    {
++        Fixture f;
++        const rad_weight mapped = f.weight("blk.0.mapped.weight", 1 * MiB,
++                                           RAD_ACCESS_PER_TOKEN, -1, -1);
++        const rad_weight dev = f.weight("blk.0.dev.weight", 1 * MiB,
++                                        RAD_ACCESS_PER_TOKEN, -1, -1);
++        f.host_op("host_only", { mapped });
++        f.op("mixed", { mapped, dev }, /*host_kernel=*/false);
++
++        Config cfg = base_config();
++        cfg.placement = "all_vram";
++        cfg.vram_weights_mib = 8;
++        Plan plan;
++        PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
++        int rc = 0;
++        const std::string err = stderr_of([&] { rc = Planner(in).plan(&plan); });
++        CHECK_EQ(rc, RAD_E_UNSUPPORTED);
++        CHECK(!plan.fits());
++        CHECK(has(err, "mixes a mapped weight"));
++    }
++}
++
+ RAD_TEST_MAIN()
