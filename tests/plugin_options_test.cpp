@@ -16,6 +16,8 @@
 #include "rad_test.h"
 
 #include "rad_core.h"
+#include "build/rad_build.h"
+#include "runtime/arena.h"
 #include "fleet/config.h"
 #include "fleet/fleet.h"
 #include "plugin/options.h"
@@ -440,6 +442,65 @@ TEST(a_kernels_init_gets_each_engines_own_resolved_options) {
     /* A third engine that sets nothing is unaffected by either. */
     std::unique_ptr<Registry> c = r.share();
     CHECK_EQ(instance_saw(*c), "verify=auto;enabled=1;block-rows=64;scale=0.5;label=plain");
+}
+
+TEST(scratch_and_init_share_plugin_defaults_server_settings_and_model_overrides) {
+    Registry root;
+    REQUIRE_OK(root.load_dir(opts_dir(), {}));
+    fleet::FleetConfig config;
+    REQUIRE_OK(yload("plugin-options: {radtest_opts: {block-rows: 512}}\n"
+                     "models:\n"
+                     "  inherited: {model: /m/1.rad}\n"
+                     "  custom:\n"
+                     "    model: /m/2.rad\n"
+                     "    plugin-options: {radtest_opts: {block-rows: 768}}\n"
+                     "  refused:\n"
+                     "    model: /m/3.rad\n"
+                     "    plugin-options: {radtest_opts: {block-rows: -1}}\n", &config));
+    REQUIRE_EQ(config.models.size(), size_t{3});
+    const int64_t rows[] = {512, 768, -1, 64};
+    for (size_t index = 0; index < 4; ++index) for (bool dry : {true, false}) {
+        auto registry = root.share();
+        if (index < config.models.size())
+            registry->set_plugin_options(resolved_for(*registry, config.models[index].cfg.plugin_options));
+        RadModelMeta meta{};
+        RadBuildCtx ctx{};
+        ctx.max_tok = 64;
+        ctx.max_ctx = 256;
+        ctx.max_seqs = 1;
+        ctx.world_size = 1;
+        Builder builder(*registry, meta, ctx);
+        builder.set_instances(!dry);
+        const RadParam params[] = { RAD_INT("M", 1) };
+        const rad_op handle = builder.decl_op("t_opt", params, 1, nullptr, 0, false);
+        if (rows[index] < 0) {
+            CHECK_EQ(builder.finish(), RAD_E_SCRATCH);
+            CHECK_EQ(builder.program().scratch_bytes, 0LL);
+            continue;
+        }
+        REQUIRE(handle != RAD_NULL_HANDLE);
+        REQUIRE_OK(builder.finish());
+        const Program& program = builder.program();
+        const auto& bands = program.ops.at(handle).bands;
+        REQUIRE_EQ(bands.size(), size_t{1});
+        const auto& resolved = bands.front().dom[RAD_DOMAIN_DEVICE];
+        const int64_t bytes = rows[index] * 16;
+        CHECK_EQ(resolved.scratch_bytes, bytes);
+        CHECK_EQ(program.scratch_bytes, bytes);
+        CHECK_EQ(arena_plan_bytes(program, nullptr, nullptr), align_up(bytes, RAD_ALIGN_UNIT));
+        int64_t unused = 0;
+        CHECK(!resolved.geom.get_i("option.block-rows", &unused));
+        if (dry) {
+            CHECK(resolved.instance == nullptr);
+        } else {
+            const auto* plugin = registry->plugin("radtest_opts");
+            REQUIRE(plugin && resolved.instance);
+            auto seen = reinterpret_cast<const char* (*)(void*)>(dlsym(plugin->handle, "radtest_opts_seen"));
+            REQUIRE(seen);
+            const auto expected = "block-rows=" + std::to_string(rows[index]) + ";";
+            CHECK(std::string(seen(resolved.instance)).find(expected) != std::string::npos);
+        }
+    }
 }
 
 TEST(an_architecture_plugins_probe_reads_its_options_from_the_meta) {

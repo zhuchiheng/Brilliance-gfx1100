@@ -44,7 +44,7 @@
 #include "r3dh_args.h"    /* libhalo's moe_gemm_w4a8i8 stored form: kW4nlTable, kW4G64Scale, R3DH_DT_MOEW4 */
 #include "../tests/selftest_util.h"
 
-#include <dlfcn.h>
+#include "../core/plugin/plugin_dlopen.h"
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -297,7 +297,7 @@ static void check_reference_schemas() {
     std::string path(g_plugin);
     const size_t slash = path.find_last_of('/');
     path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
-    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    void* h = rad::plugin_dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
     auto rc = (int (*)(void))dlsym(h, "rad_kernel_schema_count");
     auto ra = (const RadOpSchema* (*)(int))dlsym(h, "rad_kernel_schema_at");
@@ -417,7 +417,7 @@ static void check_band_reach() {
     std::string path(g_plugin);
     const size_t slash = path.find_last_of('/');
     path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
-    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    void* h = rad::plugin_dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!h) { skip("no reference library at %s", path.c_str()); return; }
     auto rc = (int (*)(void))dlsym(h, "rad_kernel_schema_count");
     auto ra = (const RadOpSchema* (*)(int))dlsym(h, "rad_kernel_schema_at");
@@ -3557,7 +3557,7 @@ static void* r16_halo_plugin()
         std::string p(g_plugin ? g_plugin : "");
         const size_t sl = p.rfind('/');
         p = (sl == std::string::npos ? std::string() : p.substr(0, sl + 1)) + "libhalo.so";
-        h = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
+        h = rad::plugin_dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
     }
     return h;
 }
@@ -4294,7 +4294,7 @@ static void check_rope_yarn_numerics() {
     std::string path(g_plugin);
     const size_t slash = path.find_last_of('/');
     path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
-    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    void* h = rad::plugin_dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
     auto rc = (int (*)(void))dlsym(h, "rad_kernel_count");
     auto ra = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
@@ -4535,7 +4535,7 @@ static void check_qk_norm_rope_head_numerics() {
     std::string path(g_plugin);
     const size_t slash = path.find_last_of('/');
     path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
-    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    void* h = rad::plugin_dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
     auto rc = (int (*)(void))dlsym(h, "rad_kernel_count");
     auto ra = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
@@ -5180,7 +5180,7 @@ static void check_rope_axial_numerics() {
     std::string path(g_plugin);
     const size_t slash = path.find_last_of('/');
     path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
-    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    void* h = rad::plugin_dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
     auto rc = (int (*)(void))dlsym(h, "rad_kernel_count");
     auto ra = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
@@ -5287,7 +5287,7 @@ static void check_attn_vit_h72_numerics() {
     std::string path(g_plugin);
     const size_t slash = path.find_last_of('/');
     path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
-    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    void* h = rad::plugin_dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
     auto rc = (int (*)(void))dlsym(h, "rad_kernel_count");
     auto ra = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
@@ -5537,7 +5537,7 @@ struct RefOpGuard {
         std::string path(g_plugin);
         const size_t slash = path.find_last_of('/');
         path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
-        h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        h = rad::plugin_dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return false; }
         auto rc = (int (*)(void))dlsym(h, "rad_kernel_count");
         auto ra = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
@@ -6974,7 +6974,7 @@ static void check_attn_decode_h128_gqa4() {
     std::string path(g_plugin);
     const size_t slash = path.find_last_of('/');
     path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
-    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    void* h = rad::plugin_dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
     auto rc = (int (*)(void))dlsym(h, "rad_kernel_count");
     auto ra = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
@@ -7482,7 +7482,7 @@ static void check_kv_i4r() {
         std::string gpath = g_plugin;
         const size_t sl_ = gpath.rfind('/');
         gpath = (sl_ == std::string::npos ? std::string() : gpath.substr(0, sl_ + 1)) + "libgeneric.so";
-        void* gh = dlopen(gpath.c_str(), RTLD_NOW | RTLD_LOCAL);
+        void* gh = rad::plugin_dlopen(gpath.c_str(), RTLD_NOW | RTLD_LOCAL);
         auto pro = gh ? (Launch)dlsym(gh, "gen_rad_qk_norm_rope_gate") : nullptr;
         auto fused = (Launch)dlsym(g_h, "r3d_rad_qk_norm_rope_gate_kv_store_i4r");
         auto fused_st = (Launch)dlsym(g_h, "r3d_rad_qk_norm_rope_gate_kv_store_streamed_i4r");
@@ -7847,7 +7847,7 @@ static void check_attn_qrow_tree_numerics() {
     std::string path(g_plugin);
     const size_t slash = path.find_last_of('/');
     path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
-    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    void* h = rad::plugin_dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
     auto refn = (Launch)dlsym(h, "ref_attn_paged_tree");
     if (!refn) { skip("libref declares no ref_attn_paged_tree"); dlclose(h); return; }
@@ -8412,7 +8412,7 @@ static void check_gdn_conv_recurrent_tree_numerics() {
     std::string path(g_plugin);
     const size_t slash = path.find_last_of('/');
     path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
-    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    void* h = rad::plugin_dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
     struct DlClose { void* p; ~DlClose() { if (p) dlclose(p); } } hg{ h };
     auto refn = (Launch)dlsym(h, "ref_gdn_conv_recurrent_update_tree");
@@ -9412,7 +9412,7 @@ static void rope_perf_main(long long M)
     };
     void* hh = nullptr;
     if (g_halo_path) {
-        hh = dlopen(g_halo_path, RTLD_NOW | RTLD_LOCAL);
+        hh = rad::plugin_dlopen(g_halo_path, RTLD_NOW | RTLD_LOCAL);
         if (!hh) std::printf("libhalo: %s\n", dlerror());
     }
     for (const RopePerfCase& c : cases) {
@@ -9434,7 +9434,7 @@ static void router_perf_main(long long M)
     perf_one(g_h, "warmup", g_rgrow ? g_rgrow : "moe_router_gemm_topk_scatter_upto64", M);
     perf_one(g_h, "libr3d", g_rgrow ? g_rgrow : "moe_router_gemm_topk_scatter_upto64", M);
     if (g_halo_path) {
-        void* hh = dlopen(g_halo_path, RTLD_NOW | RTLD_LOCAL);
+        void* hh = rad::plugin_dlopen(g_halo_path, RTLD_NOW | RTLD_LOCAL);
         if (!hh) { std::printf("libhalo: %s\n", dlerror()); return; }
         perf_one(hh, "warmup", "router_gemm_topk_scatter_bf16", M);
         perf_one(hh, "libhalo", "router_gemm_topk_scatter_bf16", M);
@@ -9691,7 +9691,7 @@ int main(int argc, char** argv) {
     g_plugin = path;
 
     /* dlopen, not link, so an undefined symbol in the .so is reported here. */
-    void* h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    void* h = rad::plugin_dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!h) { std::fprintf(stderr, "r3d_selftest: %s\n", dlerror()); return 2; }
     g_h = h;
     P_count  = (int (*)(void))dlsym(h, "rad_kernel_count");

@@ -6,9 +6,11 @@
 #   .\serve.ps1 qwen27-iq8r-2card -Bus 3,9
 #   bin\radiance.exe --config profiles\qwen27-iq8r-2card.yaml
 #
-# The model file: StillDeadcode/qwen3.8-27b-iqr-v4 on Hugging Face, qwen3.8-27b-iq8r-v4.rad,
-# 27.58 GiB (29,618,270,208 bytes), SHA-256
+# The model file: StillDeadcode/qwen3.8-27b-iqr-v4 on Hugging Face (revision e5f1b3ef),
+# qwen3.8-27b-iq8r-v4.rad, 27.58 GiB (29,618,270,208 bytes), SHA-256
 # 474cb9fc49714a56455a26c0ab3049bd029dc1abae31e4eb9cc66026f0edf04d. Point `model:` at where it is.
+# Or use -Fetch to download the file and check its SHA-256 without editing this profile.
+# brilliance-fetch: StillDeadcode/qwen3.8-27b-iqr-v4 e5f1b3ef70741d705a64a28b852acf3fcefcead7 qwen3.8-27b-iq8r-v4.rad
 #
 # The cards: name TWO with serve.ps1's -Bus (PCI buses) or -Device (HIP indices). Windows HIP
 # determines device order. The startup report lists the ranks. Without -Bus the first two discrete

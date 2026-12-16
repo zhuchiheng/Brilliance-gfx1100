@@ -8,7 +8,10 @@
  *   already held         capacity - free VRAM, measured once after every kernel plugin has
  *                        initialised and its code objects are resident: the driver context and
  *                        loaded code. The only observed term, printed on its own line so a
- *                        desktop on the card shows up there instead of shrinking a pool.
+ *                        desktop on the card shows up there instead of shrinking a pool. Where
+ *                        Windows' counters show the free reading left other processes out (a
+ *                        card that drives the display, issue #22), plus what they hold
+ *                        (VramFacts::others_hidden; vram_held_call in mem/vram_others.h).
  *   --gpu-headroom-mib   what the operator leaves alone (default 96 MiB).
  *   --gpu-memory-mib     the inverse: claim this much of the card; headroom is the rest.
  *                        Not with --gpu-headroom-mib.
@@ -55,7 +58,11 @@ namespace rad {
  * program; none is policy. */
 struct VramFacts {
     int64_t capacity   = 0;   /* RadDeviceProps::vram_bytes -- totalGlobalMem */
-    int64_t free       = 0;   /* RadDeviceProps::vram_free, measured now */
+    int64_t free       = 0;   /* RadDeviceProps::vram_free, measured now, less others_hidden */
+    /* What other processes hold on the card that the free reading did not show (Windows' counters,
+     * vram_held_call in core/mem/vram_others.h; issue #22, a card that drives the display). Already
+     * taken off `free`, so the budget counts it as already held; kept here for the report. */
+    int64_t others_hidden = 0;
     int64_t arena      = 0;   /* arena_plan_bytes() for this rank's program, total incl. scratch */
     int64_t staging    = 0;   /* BatchBuilder::device_bytes(): the step slab and the media staging,
                                * and TierExec::device_bytes() when a KV tier is configured */
@@ -105,6 +112,9 @@ struct VramFacts {
 struct VramBudget {
     int64_t capacity = 0, already_held = 0, headroom = 0, arena = 0, staging = 0;
     int64_t drift = 0;                /* kDriverDrift: what already_held moves by after it is read */
+    /* The part of already_held that other processes hold beyond the free reading (the binding
+     * card's VramFacts::others_hidden): the report prints it beside the measured part. */
+    int64_t others_hidden = 0;
     int64_t queues = 0;               /* n_queues * queue_bytes, from the rank that needs most */
     int64_t prefetch = 0;             /* the expert prefetch's ring and buffers */
     int     n_queues = 0;

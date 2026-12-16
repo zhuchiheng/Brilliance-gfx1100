@@ -10,6 +10,8 @@
 #include <cstring>
 #include <set>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace rad {
 namespace server {
@@ -30,6 +32,16 @@ void hold_billing_stamp(std::string& s) {
     const size_t end = s.find(';', at + 4);
     if (end == std::string::npos) return;
     for (size_t i = at + 4; i < end; ++i) s[i] = 'f';
+}
+
+/* Brilliance (issue #26): the text a tool_reference block becomes inside a tool result. Anthropic
+ * expands the reference into the tool's definition; here a carried tool's definition is in the
+ * prompt's tool list (a deferred one from the first reference to it on), so the note names the
+ * tool and says it can be called, or that this request does not carry it. */
+std::string tool_reference_note(const std::string& name, const std::set<std::string>& carried) {
+    if (carried.count(name)) return "Tool \"" + name + "\" is loaded and can now be called.";
+    return "Tool \"" + name + "\" was referenced, but this request does not carry its "
+           "definition, so it cannot be called.";
 }
 
 /* An image block's source as a chat content part. A URL source stays a URL, which the chat path
@@ -489,6 +501,37 @@ int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string
     }
     if (has_system) msgs.push_back(json{ { "role", "system" }, { "content", sys_text } });
 
+    /* Brilliance (issue #26): the client tools' names, for a tool_reference note, and those
+     * marked `defer_loading: true`. A deferred tool joins the chat request's tools (and so the
+     * prompt's tool list and the call grammar) only once a tool_reference in the conversation,
+     * or a forced tool_choice, names it; `loaded` keeps those in the order first named. */
+    std::set<std::string> carried, deferred;
+    std::vector<std::string> loaded;
+    auto load = [&](const std::string& n) {
+        if (deferred.count(n) && std::find(loaded.begin(), loaded.end(), n) == loaded.end())
+            loaded.push_back(n);
+    };
+    if (auto ct = b.find("tools"); ct != b.end() && ct->is_array()) {
+        for (const json& t : *ct) {
+            if (!t.is_object() || !t.contains("name") || !t.at("name").is_string()) continue;
+            const std::string n = t.at("name").get<std::string>();
+            carried.insert(n);
+            bool dl = false;
+            if (!get_bool(t, "defer_loading", &dl, err)) {
+                *err = err_bad("tools[].defer_loading", "expected a boolean");
+                return RAD_E_INVAL;
+            }
+            if (dl) deferred.insert(n);
+        }
+        if (!deferred.empty() && deferred.size() == ct->size()) {
+            /* As Anthropic refuses it: nothing would be offered until a search tool ran, and
+             * the search tool itself must be one of the loaded ones. */
+            *err = err_bad("tools", "at least one tool must have defer_loading false; all tools "
+                                    "cannot be deferred");
+            return RAD_E_INVAL;
+        }
+    }
+
     for (; i < mit->size(); ++i) {
         const json& m = (*mit)[i];
         if (!m.is_object()) { *err = err_bad("messages[]", "expected an object"); return RAD_E_INVAL; }
@@ -589,6 +632,28 @@ int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string
                             RAD_TRY(anthropic_image(c, "messages[].content[].content[]", &part, err));
                             media = true;
                             rp.push_back(std::move(part));
+                        } else if (ct == "tool_reference") {
+                            /* Brilliance (issue #26): a custom tool search's result names a tool
+                             * to load ({"type":"tool_reference","tool_name":...}). A deferred tool
+                             * it names joins the request's tools below; the reference itself
+                             * becomes a note naming the tool. A tool the request does not carry
+                             * is said to be unavailable rather than refused (Anthropic refuses
+                             * it): the block stays in the history, and a refusal would fail every
+                             * later turn. */
+                            std::string tn;
+                            if (!member_str(c, c.contains("tool_name") ? "tool_name" : "name",
+                                            "messages[].content[].content[].tool_name", &tn, err))
+                                return RAD_E_INVAL;
+                            if (tn.empty()) {
+                                *err = err_bad("messages[].content[].content[].tool_name",
+                                               "is required: the name of the tool to load");
+                                return RAD_E_INVAL;
+                            }
+                            load(tn);
+                            const std::string t = tool_reference_note(tn, carried);
+                            if (!flat.empty() && flat.back() != '\n') flat += "\n";
+                            flat += t;
+                            rp.push_back(json{ { "type", "text" }, { "text", t } });
                         } else {
                             *err = err_unsupported("messages[].content[].content", "a tool result "
                                                    "block of type \"" + ct + "\" is not served");
@@ -636,7 +701,12 @@ int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string
         return RAD_E_INVAL;
     }
     if (tit != b.end() && tit->is_array() && !tit->empty()) {
+        /* Brilliance (issue #26): a forced tool_choice naming a deferred tool loads it. */
+        if (auto fc = b.find("tool_choice"); fc != b.end() && fc->is_object() &&
+            str_or(*fc, "type") == "tool")
+            load(str_or(*fc, "name"));
         json tools = json::array();
+        std::vector<std::pair<std::string, json>> later;
         for (const json& t : *tit) {
             std::string type = "custom", name;
             if (t.is_object() && (!member_str(t, "type", "tools[].type", &type, err) ||
@@ -650,8 +720,16 @@ int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string
             json fn = { { "name", name },
                         { "parameters", t.contains("input_schema") ? t.at("input_schema") : json::object() } };
             if (t.contains("description")) fn["description"] = t.at("description");
-            tools.push_back(json{ { "type", "function" }, { "function", fn } });
+            json entry = { { "type", "function" }, { "function", fn } };
+            /* Brilliance (issue #26): deferred tools no reference has named stay out; named ones
+             * follow the others, in the order first named, so a newly loaded tool only extends
+             * the end of the prompt's tool list. */
+            if (deferred.count(name)) later.emplace_back(name, std::move(entry));
+            else tools.push_back(std::move(entry));
         }
+        for (const std::string& n : loaded)
+            for (auto& [ln, entry] : later)
+                if (ln == n && !entry.is_null()) { tools.push_back(std::move(entry)); entry = json(); }
         o["tools"] = std::move(tools);
     }
     auto tc = b.find("tool_choice");

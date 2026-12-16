@@ -544,7 +544,8 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     {
         const RadDrafterDecl& dd = prog.drafter;
         const bool head =
-            (dd.kind == RAD_DRAFT_SERIAL || dd.kind == RAD_DRAFT_BLOCK) && dd.depth > 0;
+            ((dd.kind == RAD_DRAFT_SERIAL || dd.kind == RAD_DRAFT_BLOCK) && dd.depth > 0) ||
+            cfg.pipe_remote_drafter;  // PP2XTP2: hugypufy
         lookup_gate_on_ = cfg.n_spec > 0 && !head;
         lookup_.configure(lookup_gate_on_ ? cfg.n_spec : 0);
         if (lookup_gate_on_)
@@ -585,7 +586,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
 
     /* Everything the step path touches is reserved here, so a step never calls the allocator. */
     plan_.e.reserve((size_t)cfg.max_seqs);
-    plan_next_.e.reserve((size_t)cfg.max_seqs);
+    plan_next_.e.reserve((size_t)cfg.max_seqs);  // PP2XTP2: hugypufy
     part_.reserve((size_t)cfg.max_seqs);
     running_.reserve((size_t)cfg.max_seqs);
     waiting_.reserve((size_t)cfg.max_seqs * 4 + 64);
@@ -801,7 +802,7 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.adapt.held  = 0;
     s.look.started = false;
     s.sched_tokens = 0;
-    s.grp = -1;
+    s.grp = -1;  // PP2XTP2: hugypufy
     s.entry = -1;
     s.entry_next = -1;
     s.pending_free = false;
@@ -911,7 +912,7 @@ int Scheduler::set_draft(uint64_t id, const int32_t* tokens, int n, const int32_
     return RAD_OK;
 }
 
-int Scheduler::copy_draft_chain(uint64_t id, int32_t* tokens, int capacity) const {
+int Scheduler::copy_draft_chain(uint64_t id, int32_t* tokens, int capacity) const {  // PP2XTP2: Brilliance
     std::lock_guard<std::mutex> lk(mu_);
     const auto it = by_id_.find(id);
     if (it == by_id_.end()) return 0;
@@ -2780,7 +2781,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         /* An admission shares the step the same way: otherwise a cold prompt with requests
          * queued behind it takes every token left. The hit is known by now, so the cap applies
          * to what really has to run. */
-        const int64_t cap = busy_cap(r.n_computed, target, budget, reserve,
+        const int64_t cap = busy_cap(r.n_computed, target, budget, reserve,  // PP2XTP2: hugypufy
                                      /* rows already ahead of it in this plan: the one step_impl
                                       * builds, else (step_next_locked, issue-ahead) plan_, as before
                                       * the pipeline port */
@@ -3052,7 +3053,7 @@ const RadBatch* Scheduler::step(int* status) {
     std::lock_guard<std::mutex> lk(mu_);
     /* The mirror of a pipeline's last stage (Engine::pipe_plan_step) builds the step the
      * planner already decided: its group, and every request the plan admitted. */
-    if (forced_group_ >= 0) {
+    if (forced_group_ >= 0) {  // PP2XTP2: hugypufy
         const int32_t g = forced_group_;
         forced_group_  = -1;
         admit_all_     = true;
@@ -3227,7 +3228,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
     /* The drafter's snapshots describe the previous step and nothing reads them now. block_end()
      * and serial_end() normally clear them; this covers a drafter that stopped part way, so a
      * stale snapshot cannot keep deferring a release. */
-    if (!next) {
+    if (!next) {  // PP2XTP2: hugypufy
         block_.clear();
         serial_.clear();
         /* The last step's admissions have read their snapshots: its forward committed before this. */
@@ -3296,7 +3297,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
      * pool that fits two is exactly when that reset repeats. Past this gate a decoder can still
      * be preempted after its prompt is built. */
     bool overdue = false;
-    if (!next)
+    if (!next)  // PP2XTP2: hugypufy
         for (int32_t slot : waiting_) {
             const SchedReq& s = *reqs_[(size_t)slot];
             if (s.req && s.req->state == ReqState::Preempted && !s.restoring &&
@@ -3373,7 +3374,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
      * decoding there is nothing to give steps to, and the hold is dropped. */
     bool any_decoding = false;
     bool hold_prefill = false;
-    int64_t held_here = 0;
+    int64_t held_here = 0;  // PP2XTP2: hugypufy
     if (!next) held_prefill_ = 0;
     if (cfg_.prefill_interleave != 0 || cfg_.mixed_step_target_ms > 0) {
         for (int32_t slot : running_) {
@@ -3381,7 +3382,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
             if (!s.req || !s.running) continue;
             /* The batch split: the decoders a chunk step holds the next steps for are its own
              * group's; the other group's decode in their own steps, beside it. */
-            if (group >= 0 && s.grp != group) continue;
+            if (group >= 0 && s.grp != group) continue;  // PP2XTP2: hugypufy
             const Request& r = *s.req;
             if (r.n_computed < (int64_t)r.prompt.size() || r.n_computed + 1 < s.seq_len()) continue;
             any_decoding = true;
@@ -3391,7 +3392,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
         hold_prefill = cfg_.prefill_interleave != 0 && interleave_left_ > 0;
     }
     /* The mirror keeps no count of its own: the plan says whether its step held. */
-    if (admit_all_) hold_prefill = mirror_hold_;
+    if (admit_all_) hold_prefill = mirror_hold_;  // PP2XTP2: hugypufy
     mixed_target_active_ = cfg_.mixed_step_target_ms > 0 && any_decoding;
 
     /* A span is for a prefill alone in its step (ChunkGeometry::span). A spanned step takes as
@@ -3477,7 +3478,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
             /* The batch split (a group's step, the mirror's too): only this group's rows are
              * behind the chunk in this step, and the step is planned before the other group's
              * step before it commits, so its rows are neither counted here. */
-            if (group >= 0) {
+            if (group >= 0) {  // PP2XTP2: hugypufy
                 const SchedReq& gs = *reqs_[(size_t)slot];
                 if (!gs.req || gs.grp != group || in_step(gs)) continue;
             }
@@ -3494,7 +3495,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
     /* A waiting request's share is not held in a group's step (the batch split): the planner
      * queues more than the mirror ever sees, and a step's entries must not depend on how many
      * wait behind the one it admits -- the plan would differ between the two. */
-    const bool admit_waits = group < 0 && share_step && !waiting_.empty() &&
+    const bool admit_waits = group < 0 && share_step && !waiting_.empty() &&  // PP2XTP2: hugypufy
                              !free_cards_.empty() && (int64_t)running_.size() < admit_cap;
     /* The first prefill chunk held back this step (its index in P.e before the sort) and what
      * it would have taken: whatever the work it made room for did not use goes back to it. */
@@ -3518,7 +3519,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
     /* Continuous batching: requests already holding blocks are served before new ones are
      * admitted, so new work never preempts work half done. */
     for (size_t i = 0; i < running_.size(); ) {
-        if ((int64_t)P.e.size() >= cfg_.max_seqs || budget <= 0) break;
+        if ((int64_t)P.e.size() >= cfg_.max_seqs || budget <= 0) break;  // PP2XTP2: hugypufy
         /* A spanned step holds one sequence (RadBuildCtx::max_mixed_tok): the one chosen above. */
         if (cfg_.prefill_span > 1 && span_now_ && !P.e.empty()) break;
         if (span_slot >= 0 && running_[i] != span_slot) { ++i; continue; }
@@ -3527,7 +3528,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
         SchedReq& s = *reqs_[(size_t)slot];
         /* The split: a step carries one group's rows, and one planned behind an open step
          * carries none of the sequences that step already holds. */
-        if (group >= 0 && (s.grp != group || in_step(s))) { ++i; continue; }
+        if (group >= 0 && (s.grp != group || in_step(s))) { ++i; continue; }  // PP2XTP2: hugypufy
         Request& r = *s.req;
         /* Its prompt is computed and the engine is copying it out: no row until that ends. */
         if (s.exporting) { ++i; continue; }
@@ -3542,12 +3543,12 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
 
         int64_t ckpt = -1;
         int64_t want;
-        if (prefill && hold_prefill) { ++held_here; ++i; continue; }
+        if (prefill && hold_prefill) { ++held_here; ++i; continue; }  // PP2XTP2: hugypufy
         if (prefill) {
             const int64_t shares = share_step ? behind_pf + (admit_waits ? 1 : 0) : 0;
             const int64_t mixed_target_shares = mixed_target_active_ ? behind_pf + mixed_target_waits : 0;
             const int64_t reserve = share_step ? behind_dec + share_tok * shares : 0;
-            const int64_t cap = busy_cap(r.n_computed, target, budget, reserve, !P.e.empty(),
+            const int64_t cap = busy_cap(r.n_computed, target, budget, reserve, !P.e.empty(),  // PP2XTP2: hugypufy
                                          /*rows_only=*/shares == 0, mixed_target_shares, behind_dec);
             const int64_t end = chunk_end(r, target);
             want = plan_chunk(r.n_computed, end, cap, &ckpt, r.checkpoint_at, &r);
@@ -3558,7 +3559,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
             else if (cap < budget && want > 0 && capped_at < 0) {
                 const int64_t full = plan_chunk(r.n_computed, end, budget, nullptr,
                                                 r.checkpoint_at, &r);
-                if (want < full) { capped_at = (int32_t)P.e.size(); capped_full = full; }
+                if (want < full) { capped_at = (int32_t)P.e.size(); capped_full = full; }  // PP2XTP2: hugypufy
             }
             /* A prefill with no room left does not end the walk: it takes nothing this step, but
              * a decode row behind it needs only 1 + its window. With --busy-prefill-chunk off the
@@ -3650,7 +3651,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
 
         /* A step planned behind an open one preempts nothing (step_sibling): a row the pool cannot
          * serve now sits this step out, and the full step after the commit makes the room for it. */
-        if (next && kv_->ensure_from(r.id, r.n_computed + want, r.n_computed) < 0) {
+        if (next && kv_->ensure_from(r.id, r.n_computed + want, r.n_computed) < 0) {  // PP2XTP2: hugypufy
             if (capped_at == (int32_t)P.e.size()) capped_at = -1;
             ++i;
             continue;
@@ -3722,7 +3723,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
          * marked as held back has no entry after all, and the mark would name whichever comes next
          * or none. */
         if (failed || yielded) {
-            if (capped_at == (int32_t)P.e.size()) capped_at = -1;
+            if (capped_at == (int32_t)P.e.size()) capped_at = -1;  // PP2XTP2: hugypufy
             continue;
         }
         if (wait_export) {
@@ -3774,7 +3775,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
         /* The checkpoint is the state after the chunk's token at `ckpt`: its last, where the split
          * put the interval boundary there, or inside it for a window snapshot (plan_chunk). */
         if (ckpt > 0) reserve_ckpt(e, r, ckpt, (int32_t)(ckpt - r.n_computed - 1));
-        if (next) s.entry_next = (int32_t)P.e.size();
+        if (next) s.entry_next = (int32_t)P.e.size();  // PP2XTP2: hugypufy
         else      s.entry      = (int32_t)P.e.size();
         s.sched_tokens = (int32_t)want;
         P.e.push_back(e);
@@ -3803,7 +3804,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
         bool reclaimed_idle_states = false;
         /* The split: this step admits into its group until the group holds what admit_target
          * allows (the same count group_has_work made); the mirror admits all the plan admitted. */
-        int64_t n_adm = 0, adm_room = INT64_MAX;
+        int64_t n_adm = 0, adm_room = INT64_MAX;  // PP2XTP2: hugypufy
         if (group >= 0 && !admit_all_) {
             int64_t n_g = 0, n_other = 0, waiting_fresh = 0;
             for (int32_t slot : running_) {
@@ -3850,7 +3851,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
              * (busy_cap). Embed inputs are whole-or-nothing, so a share could only turn their
              * admission into a refusal. */
             const int64_t areserve =
-                group < 0 && share_step && !s.req->embed && at + 1 < waiting_.size() &&
+                group < 0 && share_step && !s.req->embed && at + 1 < waiting_.size() &&  // PP2XTP2: hugypufy
                 (int64_t)(running_.size() + took_.size()) + 1 < admit_cap &&
                 (int64_t)P.e.size() + 1 < admit_cap && free_cards_.size() > 1
                     ? share_tok : 0;
@@ -3862,7 +3863,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
                 ? std::min<int64_t>(
                     (int64_t)waiting_.size() - (int64_t)at - 1,
                     std::min<int64_t>(
-                        admit_cap - (int64_t)P.e.size() - 1,
+                        admit_cap - (int64_t)P.e.size() - 1,  // PP2XTP2: hugypufy
                         (int64_t)free_cards_.size() - 1))
                 : 0;
             const int as = admit_one(s, budget, areserve,
@@ -3872,7 +3873,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
              * next, instead of returning an empty plan forever (every waiter stays Waiting,
              * the GPU idles). A refusal that is only a wait for a deferred restore
              * (admit_next_step_) still waits. */
-            if (idle_refuse_ && as < 0 && running_.empty() && took_.empty() && P.e.empty() &&
+            if (idle_refuse_ && as < 0 && running_.empty() && took_.empty() && P.e.empty() &&  // PP2XTP2: hugypufy
                 !restore_busy() && !admit_next_step_ && s.req) {
                 idle_refuse_ = false;
                 RAD_WARN("request %llu failed: its prompt of %zu tokens does not fit the KV "
@@ -3911,7 +3912,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
              * Eviction that reached its work bound while progressing gets another pass. */
             if (as < 0 && admission_failure_ == AdmissionFailure::Capacity &&
                 s.req && s.req->state != ReqState::Preempted && running_.empty() &&
-                took_.empty() && P.e.empty() && !restore_busy() && !admit_next_step_ &&
+                took_.empty() && P.e.empty() && !restore_busy() && !admit_next_step_ &&  // PP2XTP2: Brilliance
                 n_deferred_ == 0) {
                 if (!reclaimed_idle_states) {
                     reclaimed_idle_states = true;
@@ -3930,7 +3931,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
              * the refusal is a restore waiting a step for deferred releases: both clear by the
              * next step, and failing them lost two of ten preempted requests under KV pressure
              * once their prompts were published at the preemption (1. 11. 2026). */
-            if (as < 0 && running_.empty() && took_.empty() && P.e.empty() &&
+            if (as < 0 && running_.empty() && took_.empty() && P.e.empty() &&  // PP2XTP2: hugypufy
                 !restore_busy() && !admit_next_step_ &&
                 admission_failure_ != AdmissionFailure::ExternalCapacity &&
                 s.req && s.req->state == ReqState::Preempted &&
@@ -3944,7 +3945,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
             }
             if (as < 0) break;                     /* head of line: do not admit behind it */
             if (admit_full_ > s.sched_tokens && capped_at < 0) {
-                capped_at = (int32_t)P.e.size();
+                capped_at = (int32_t)P.e.size();  // PP2XTP2: hugypufy
                 capped_full = admit_full_;
             }
 
@@ -3974,7 +3975,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
             s.ckpt_src = -1;
             if (s.pending_ckpt > 0)
                 reserve_ckpt(e, r, s.pending_ckpt, (int32_t)(s.pending_ckpt - r.n_computed - 1));
-            if (next) s.entry_next = (int32_t)P.e.size();
+            if (next) s.entry_next = (int32_t)P.e.size();  // PP2XTP2: hugypufy
             else      s.entry      = (int32_t)P.e.size();
             if (group >= 0 && s.grp < 0) s.grp = group;   /* the split: the step's group, from its first admission */
             ++n_adm;
@@ -4004,7 +4005,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
      * nothing else is the slow pass the floor exists to avoid, so the unused budget is returned,
      * as far as plan_chunk allows and only if the pool grants the blocks without preempting. */
     if (capped_at >= 0) {
-        StepEntry& e = P.e[(size_t)capped_at];
+        StepEntry& e = P.e[(size_t)capped_at];  // PP2XTP2: hugypufy
         const Request& r = *e.req;
         SchedReq& s = *reqs_[(size_t)e.slot];
         const int64_t had = e.n_tokens;
@@ -4026,14 +4027,14 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
             e.produces_token = (r.n_computed + grown >= s.seq_len());
             if (ckpt > 0) reserve_ckpt(e, r, ckpt, (int32_t)(ckpt - r.n_computed - 1));
             s.sched_tokens = (int32_t)grown;
-            P.n_tok += grown - had;
+            P.n_tok += grown - had;  // PP2XTP2: hugypufy
             if (mixed_target_active_) mixed_target_prefill_planned_ += grown - had;
             budget -= grown - had;
         }
         if (e.n_tokens < capped_full) ++m_.prefill_chunks_capped;
     }
 
-    if (P.e.empty()) {
+    if (P.e.empty()) {  // PP2XTP2: hugypufy
         if (!next) { interleave_left_ = 0; held_prefill_ = 0; }
         return nullptr;
     }
@@ -4049,7 +4050,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
     {
         part_.clear();
         size_t w = 0;
-        for (size_t i = 0; i < P.e.size(); ++i) {
+        for (size_t i = 0; i < P.e.size(); ++i) {  // PP2XTP2: hugypufy
             if (P.e[i].is_prefill) part_.push_back(P.e[i]);
             else P.e[w++] = P.e[i];
         }
@@ -4066,13 +4067,13 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
      * prefill chunk is MIXED, not DECODE, or it would pick the skinny-GEMM band for a large
      * GEMM. */
     bool any_pf = false; int64_t n_dec = 0;
-    for (const StepEntry& e : P.e) { if (e.is_prefill) any_pf = true; else ++n_dec; }
+    for (const StepEntry& e : P.e) { if (e.is_prefill) any_pf = true; else ++n_dec; }  // PP2XTP2: hugypufy
     P.phase = any_pf && n_dec ? RAD_PHASE_MIXED
                 : any_pf         ? RAD_PHASE_PREFILL
                                  : RAD_PHASE_DECODE;
     if (mixed_target_active_) {
         mixed_target_prefill_continues_ = false;
-        for (const StepEntry& e : P.e)
+        for (const StepEntry& e : P.e)  // PP2XTP2: hugypufy
             if (e.is_prefill && !e.produces_token) mixed_target_prefill_continues_ = true;
     }
 
@@ -4086,7 +4087,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
     {
         int64_t k = 0;
         int32_t row = 0;
-        for (StepEntry& e : P.e) {
+        for (StepEntry& e : P.e) {  // PP2XTP2: hugypufy
             e.dev_tok = (int32_t)(k + e.n_tokens - 1 - e.n_spec);
             e.dev_out = e.produces_token ? row : -1;
             e.dev_aux = e.n_spec;
@@ -4104,7 +4105,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
      * session's state. A step that fails it is abandoned like a failed staging (below): the
      * request gives its hit back and is prefilled again. */
     bool lost_restore = false;
-    for (const StepEntry& e : P.e) {
+    for (const StepEntry& e : P.e) {  // PP2XTP2: hugypufy
         if (e.ckpt_restore < 0 || kv_->checkpoint_held(e.ckpt_restore)) continue;
         RAD_ERR("sequence %llu was to resume from checkpoint slot %d, which the store no longer "
                 "holds; its hit is given back and its prompt prefilled again",
@@ -4114,7 +4115,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
     }
 
     /* A step planned behind an open one is timed from promote_next, not from here. */
-    if (!next) step_start_ = std::chrono::steady_clock::now();
+    if (!next) step_start_ = std::chrono::steady_clock::now();  // PP2XTP2: hugypufy
     BatchBuilder::BuildFault fault;
     const RadBatch* b = lost_restore ? nullptr : builder_.build(P, *kv_, step_, &fault);
     if (!b) {
@@ -4128,7 +4129,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
          * step would run on as if the recurrent state were in place. Such a request gives its
          * hit back and returns to the queue for a fresh lookup. */
         bool closed_offender = false;
-        for (StepEntry& e : P.e) {
+        for (StepEntry& e : P.e) {  // PP2XTP2: hugypufy
             SchedReq& s = *reqs_[(size_t)e.slot];
             if (next) s.entry_next = -1;
             else      s.entry      = -1;
@@ -4153,7 +4154,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
             queue_erase(running_, s.slot);
             queue_insert(waiting_, s.slot);
         }
-        P.reset();
+        P.reset();  // PP2XTP2: hugypufy
         if (!next) step_open_ = false;
         else       next_open_ = false;
         if (!lost_restore && fault.status < 0 && !closed_offender && status)
@@ -4165,7 +4166,7 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
      * a step planned behind an open one arms or spends the hold when it opens (promote_next), and
      * the mirror of a pipeline's last stage keeps no count (it takes the hold from the plan). The
      * open step's own count is not touched for a step planned behind it. */
-    P.hold     = hold_prefill;
+    P.hold     = hold_prefill;  // PP2XTP2: hugypufy
     P.decoding = any_decoding;
     P.held_n   = (int32_t)held_here;
     held_prefill_ = next ? held_prefill_ : held_here;
@@ -4178,23 +4179,23 @@ const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int*
      * them. `steps_mixed` / `steps` shows how often a step carries both kinds of row.
      * `decode_rows_unspeculated` counts every decode row that took no draft, whatever the reason
      * (depth 0, an ineligible request, nothing to propose). */
-    switch (P.phase) {
+    switch (P.phase) {  // PP2XTP2: hugypufy
         case RAD_PHASE_PREFILL: ++m_.steps_prefill; break;
         case RAD_PHASE_MIXED:   ++m_.steps_mixed;   break;
         default:                ++m_.steps_decode;  break;
     }
-    if (cfg_.prefill_interleave != 0 && !admit_all_) {
+    if (cfg_.prefill_interleave != 0 && !admit_all_) {  // PP2XTP2: hugypufy
         /* Armed only while a prompt continues past this step: after a last chunk nothing is left
          * to interleave, and holding would only keep the next request out. Nor after a chunk cut
          * at a chat prompt's history end (plan_chunk): what is left is the generation prompt and
          * under a quantum of history, a last chunk in all but name, which runs in the next step. */
-        bool any_pf_i = false;
+        bool any_pf_i = false;  // PP2XTP2: hugypufy
         const bool continues = interleave_continues(P, &any_pf_i);
         if (any_pf_i) interleave_left_ = any_decoding && (continues || !enc_want_.empty()) ? interleave_steps() : 0;
         else if (interleave_left_ > 0) --interleave_left_;
         if (held_prefill_ > 0) ++m_.steps_held;
     }
-    for (const StepEntry& e : P.e)
+    for (const StepEntry& e : P.e)  // PP2XTP2: hugypufy
         if (!e.is_prefill && e.n_spec == 0) ++m_.decode_rows_unspeculated;
     ++step_;
     step_open_ = true;
@@ -4579,6 +4580,11 @@ const RadBatch* Scheduler::step_next_locked() {
         if (r.sp.min_tokens > 0 && (int64_t)r.output.size() < (int64_t)r.sp.min_tokens &&
             (int64_t)r.output.size() + 1 + e.n_spec >= (int64_t)r.sp.min_tokens)
             return nullptr;
+        /* Brilliance (abi/rad_reasoning_rows.h): until the reasoning phase has ended, the next
+         * step's reasoning mask depends on the accepted tokens. The host must commit the previous
+         * step before it stages that step. Only for a program that reads the mask. */
+        if (builder_.reasoning_rows_on() && r.sp.reasoning.known() && r.reasoning_end < 0)
+            return nullptr;
         /* --draft-suffix: a sequence whose history ended in a recurring pattern at the last commit
          * is likely to continue it; its next step is built after the commit, where the lookup can
          * read the committed end (a step issued ahead is made on the card from the head's drafts). */
@@ -4832,7 +4838,7 @@ void Scheduler::promote_next() {
     plan_next_.reset();
     step_prefill_tok_ = 0;
     step_decode_tok_  = 0;
-    const bool split = next_split_;
+    const bool split = next_split_;  // PP2XTP2: hugypufy
     next_split_      = false;
     cur_group_       = next_group_;
     for (size_t i = 0; i < plan_.e.size(); ++i) {
@@ -4845,7 +4851,7 @@ void Scheduler::promote_next() {
             s.req->n_draft = plan_.e[i].n_spec;
             /* A split sibling may carry prefill rows (step() leaves a prefill entry's window
              * empty); step_next's rows all verify. */
-            s.req->draft = !split || plan_.e[i].n_spec ? s.draft : nullptr;
+            s.req->draft = !split || plan_.e[i].n_spec ? s.draft : nullptr;  // PP2XTP2: hugypufy
             s.req->draft_parent = tree_ && plan_.e[i].n_spec ? s.draft_par : nullptr;
         }
     }
@@ -4900,7 +4906,7 @@ void Scheduler::promote_next() {
     ++step_;
     step_open_ = true;
     next_open_ = false;
-    next_group_ = -1;
+    next_group_ = -1;  // PP2XTP2: hugypufy
     open_start_ns_.store(step_start_.time_since_epoch().count(), std::memory_order_relaxed);
     open_phase_.store(plan_.phase, std::memory_order_release);
 }
@@ -5049,6 +5055,7 @@ int Scheduler::commit(StepResult& res) {
                 } else if (e.produces_token && res.token) {
                     if (!s.first_tok_us) s.first_tok_us = mono_us();
                     const int64_t pos_idx = (int64_t)r.output.size();
+                    if (builder_.reasoning_rows_on()) r.note_reasoning(res.token[i]);   /* Brilliance */
                     r.output.push_back(res.token[i]);
                     if (pos_idx >= (int64_t)r.sp.min_tokens && req_has_stop_token_id(r, res.token[i]))
                         stop_tok_hit = true;
@@ -5111,6 +5118,7 @@ int Scheduler::commit(StepResult& res) {
                 --room;
                 if (!s.first_tok_us) s.first_tok_us = mono_us();
                 const int64_t pos_idx = (int64_t)r.output.size();
+                if (builder_.reasoning_rows_on()) r.note_reasoning(t);   /* Brilliance */
                 r.output.push_back(t);
                 if (pos_idx >= (int64_t)r.sp.min_tokens && req_has_stop_token_id(r, t))
                     stop_tok_hit = true;

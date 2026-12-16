@@ -175,6 +175,7 @@ private:
     std::map<std::string, std::string> draft_for_;       /* model -> BRILLIANCE_MODEL_DRAFT's off or file */
     std::map<std::string, std::string> sidecar_for_;     /* model -> BRILLIANCE_MODEL_SIDECAR's off or file */
     std::map<std::string, std::string> template_for_;    /* model -> BRILLIANCE_MODEL_TEMPLATE's off or file */
+    std::map<std::string, std::string> adapter_for_;     /* model -> BRILLIANCE_MODEL_ADAPTER's file */
 
     std::string where(Node n) const {
         const ryml::Location loc = n.location(parser_);
@@ -453,7 +454,12 @@ int Reader::read_server(const Item& sec, FleetConfig* out) {
  *   BRILLIANCE_MODEL_TEMPLATE   a model's chat template file (its override-chat-template:), the same
  *                               form: NAME=off serves it with the container's own template, NAME=FILE
  *                               replaces it (serve.ps1's template check: a template fetched, or found
- *                               beside the model, when the profile's path is not there). */
+ *                               beside the model, when the profile's path is not there).
+ *   BRILLIANCE_MODEL_ADAPTER    a Looper model's adapter file (its plugin-options looper-adapter:), the
+ *                               same form, NAME=FILE only: it replaces the looper-adapter: the model
+ *                               already sets (serve.ps1's adapter check: an adapter fetched, or found in
+ *                               the model folder by its Hub repository, when the profile's path is not
+ *                               there). A model that sets no looper-adapter: is refused, not given one. */
 int Reader::server_overrides() {
     auto drop = [this](const char* flag) {
         for (size_t i = 0; i < shared_args_.size();) {
@@ -537,7 +543,8 @@ int Reader::model_target(const Item& models, const std::vector<Item>& entries) {
                              names + ")");
 }
 
-/* Brilliance: BRILLIANCE_MODEL_DRAFT, BRILLIANCE_MODEL_SIDECAR and BRILLIANCE_MODEL_TEMPLATE, read once
+/* Brilliance: BRILLIANCE_MODEL_DRAFT, BRILLIANCE_MODEL_SIDECAR, BRILLIANCE_MODEL_TEMPLATE and
+ * BRILLIANCE_MODEL_ADAPTER, read once
  * the models are listed:
  * each item NAME=off or NAME=FILE (the first '=' splits it when what precedes it names a model), or,
  * with one model, a bare off or FILE. A name that is not a model, an empty value, or a bare item beside
@@ -547,7 +554,15 @@ int Reader::draft_target(const Item& models, const std::vector<Item>& entries) {
         return s;
     if (int s = per_model_files("BRILLIANCE_MODEL_SIDECAR", "a weight sidecar", models, entries, &sidecar_for_); s < 0)
         return s;
-    return per_model_files("BRILLIANCE_MODEL_TEMPLATE", "a chat template file", models, entries, &template_for_);
+    if (int s = per_model_files("BRILLIANCE_MODEL_TEMPLATE", "a chat template file", models, entries, &template_for_); s < 0)
+        return s;
+    if (int s = per_model_files("BRILLIANCE_MODEL_ADAPTER", "a Looper adapter file", models, entries, &adapter_for_); s < 0)
+        return s;
+    for (const auto& [name, file] : adapter_for_)
+        if (file == "off")
+            return fail(models.node, "BRILLIANCE_MODEL_ADAPTER gives " + name + " 'off'; it takes an adapter "
+                                     "file (set looper-mode: off in the profile to serve the stock program)");
+    return RAD_OK;
 }
 
 int Reader::per_model_files(const char* var, const char* what, const Item& models,
@@ -792,6 +807,12 @@ int Reader::read_model_keys(const Item& sec, bool is_defaults, std::vector<Item>
     if (int s = children(sec.node, sec.path, out); s < 0) return s;
     for (const Item& it : *out) {
         const std::string& k = it.key;
+        /* A virtual id's own key (read_virtual); an entry naming a model refuses it in run(). */
+        if (k == "pool-spill") {
+            if (is_defaults)
+                return fail(it.node, "pool-spill: belongs to one virtual id; it cannot be a default");
+            continue;
+        }
         if (in(kModelFleetKeys, k)) {
             if (is_defaults && k == "aliases") return fail(it.node, "aliases name one model; they cannot be a default");
             if (is_defaults && k == "capabilities")
@@ -858,8 +879,13 @@ int Reader::read_virtual(const Item& ent, const std::vector<Item>& own, FleetCon
             if (int s = boolean(o, &v.balance); s < 0) return s;
             continue;
         }
+        if (o.key == "pool-spill") {
+            if (int s = integer(o, 0, 1000000, &v.spill); s < 0) return s;
+            continue;
+        }
         return fail(o.node, o.path + " belongs to a model; '" + ent.key + "' names a pool, so it "
-                                     "is a virtual id and takes only aliases:, metadata:, pool: and balance:");
+                                     "is a virtual id and takes only aliases:, metadata:, pool:, "
+                                     "balance: and pool-spill:");
     }
     if (v.members.empty())
         return fail(ent.node, ent.path + ": a pooled entry names no pool to route among");
@@ -1094,6 +1120,23 @@ int Reader::build_model(const std::string& name, Node at, const std::vector<Item
         given[flags_.at(it->key)->name] = it->path;
     }
     model_overrides(name, &args, &given);
+    /* BRILLIANCE_MODEL_ADAPTER: the file replaces the looper-adapter: this model already sets, in
+     * whichever plugin's options set it (the Looper's qwen4exp_fp8). */
+    if (const auto a = adapter_for_.find(name); a != adapter_for_.end()) {
+        bool replaced = false;
+        for (auto& [plugin, keys] : e->cfg.plugin_options) {
+            const auto k = keys.find("looper-adapter");
+            if (k == keys.end()) continue;
+            k->second.value = a->second;
+            k->second.where = "environment";
+            k->second.path = "BRILLIANCE_MODEL_ADAPTER";
+            k->second.per_model = true;
+            replaced = true;
+        }
+        if (!replaced)
+            return fail(at, "BRILLIANCE_MODEL_ADAPTER gives models." + name + " an adapter file, and it "
+                            "sets no looper-adapter: under plugin-options to replace");
+    }
 
     std::vector<std::string> argv_store{ "radiance" };
     argv_store.insert(argv_store.end(), args.begin(), args.end());
@@ -1164,8 +1207,14 @@ int Reader::run(FleetConfig* out) {
         if (int s = read_model_keys(ent, false, &own); s < 0) return s;
         /* An entry naming a `pool:` is a virtual id: it configures no engine and routes among
          * the pooled models (docs/MULTIMODEL.md §8.5). */
-        bool pooled = false;
-        for (const Item& o : own) pooled |= o.key == "pool";
+        bool pooled = false, spill = false;
+        for (const Item& o : own) {
+            pooled |= o.key == "pool";
+            spill |= o.key == "pool-spill";
+        }
+        if (spill && !pooled)
+            return fail(ent.node, ent.path + ": pool-spill: spills a pool's requests; '" + name +
+                                  "' names no pool:");
         if (pooled) {
             if (int s = read_virtual(ent, own, out, &taken); s < 0) return s;
             continue;
@@ -1480,7 +1529,8 @@ void print_reference(FILE* to) {
         "  swap-hold: DURATION                  a busy model is kept until idle before a swap, up to this long\n"
         "                                       into the waiting model's wait (below load-timeout; 0: quantum alone)\n"
         "  keepalive: DURATION                  SSE comment interval while a request waits (10s)\n"
-        "  stuck-exit: DURATION                 a device stuck this long ends the process (60s; 0 never)\n"
+        "  stuck-exit: DURATION                 an engine with work in flight that advances nothing this long\n"
+        "                                       ends the process (60s; 0 never)\n"
         "  warm-up: true|false                  fill free VRAM, then host RAM, with models at start (true)\n"
         "  max-in-flight: N                     live concurrency cap (<= max-num-seqs; tunable via admin API)\n"
         "\nplugin-options:                        settings the plugins declare (rad-info --plugins lists them),\n"
@@ -1496,11 +1546,14 @@ void print_reference(FILE* to) {
         "    pool: [ID, ...]                    no model file: a virtual id. A request naming it\n"
         "                                       goes to whichever listed model is resident;\n"
         "                                       when none is, the list is a preference order\n"
-        "                                       for what to load. Takes only aliases:, metadata:\n"
-        "                                       and balance: beside it\n"
+        "                                       for what to load: the first that fits beside\n"
+        "                                       busy models, else the first. Takes only aliases:,\n"
+        "                                       metadata:, balance: and pool-spill: beside it\n"
         "    balance: true|false                with pool: the resident member with the fewest\n"
         "                                       requests in flight answers, the earlier listed on\n"
         "                                       a tie (false: the earliest resident one answers)\n"
+        "    pool-spill: N                      a resident member holding N requests sends new\n"
+        "                                       ones to another that is free (0: never, default)\n"
         "    priority: N                        higher keeps VRAM and takes flex from lower\n"
         "    pin: true|false                    never leaves VRAM\n"
         "    preload: auto|true|false           load before the listener opens (auto: pinned or lone model)\n"

@@ -12,13 +12,14 @@
 #   .\serve.ps1 minicpm5-2b-1card -Fetch -Cpu       the same on the CPU, no card
 #   .\serve.ps1 minicpm5-2b-1card -Model D:\models\minicpm5-2b-iq8r.rad -Bus 6   a copy you have
 #
-# The model file: StillDeadcode/minicpm5-2b-iq8r on Hugging Face, minicpm5-2b-iq8r.rad, 3.04 GiB
+# The model file: StillDeadcode/minicpm5-2b-iq8r on Hugging Face (revision 5fdbcc99),
+# minicpm5-2b-iq8r.rad, 3.04 GiB
 # (3,267,162,112 bytes), SHA-256 6048448b1ffbb29df9ed44d5277cc00fc71db686959cc67f678c203e4d1d80ac.
 # -Fetch reads the line below, shows the bytes, the commit and the destination before the transfer
 # (the store: -ModelDir, else BRILLIANCE_HF_CACHE, else %LOCALAPPDATA%\radiance\hf), resumes a cut
 # transfer, checks the SHA-256, and serves the verified file; the `model:` line below is then not
 # read, and this file is not changed. Apache 2.0, as OpenBMB's MiniCPM5.
-# brilliance-fetch: StillDeadcode/minicpm5-2b-iq8r main minicpm5-2b-iq8r.rad
+# brilliance-fetch: StillDeadcode/minicpm5-2b-iq8r 5fdbcc99560829da68659bf4fa6cbf1f356ccfc1 minicpm5-2b-iq8r.rad
 #
 # Without a card, -Cpu: the CPU kernels (libavx,libref) and no drafter, applied over this file.
 # The CPU kernels cannot run the drafter (SUPPORT.md, known issue 10), so the model serves with

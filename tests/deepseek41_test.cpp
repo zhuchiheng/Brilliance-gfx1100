@@ -580,8 +580,12 @@ TEST(ds41_ar_pcn3_is_opt_in_and_fuses_where_tp4_does) {
         const auto& m = *deepseek41::models[0];
         for (int l = 0; l < 4; ++l) {
             tp4[l] = m.layers[(size_t)l].ar_pcn_a != 0;
-            CHECK_EQ(m.layers[(size_t)l].moe.ar_out_rows, (int64_t)0);
         }
+        /* the layer before each fused op hands it the sum on every step inside the cap, as at
+         * three ranks (dsar4: four ranks too, ds41_tp4_reduces_each_sum_once) */
+        for (int l = 0; l < 4; ++l)
+            CHECK_EQ(m.layers[(size_t)l].moe.ar_out_rows,
+                     (int64_t)(l + 1 < 4 && tp4[l + 1] ? deepseek41::kArPcnMaxRows : 0));
     }
     CHECK_EQ(hash4[0], hash4[1]);
     CHECK(!tp4[0] && tp4[1] && tp4[2] && tp4[3]);
@@ -653,6 +657,85 @@ TEST(ds41_ar_pcn3_is_opt_in_and_fuses_where_tp4_does) {
             CHECK(issued_ops(s.b, *ws[0]) == stock_wide);
         }
     }
+}
+
+/* Brilliance (dsar4, 2026-12-13): four ranks reduce each layer's sum exactly once at every step
+ * height. The fused all-reduce + post + collapse + norm (ar_mhc_post_collapse_rmsnorm) is issued on
+ * every step of at most kArPcnMaxRows rows, and the MoE block before it must skip its own all_reduce
+ * on exactly those steps. It used to skip only up to ar_wide_write_rows (max_seqs x (1 + spec) = 2
+ * here), so a 3..32-row step reduced the MoE output twice: the residual delta four times over, and
+ * diffuse first tokens on short prompts. Counted here as collectives a step issues (all_reduce plus
+ * every ar_* op), which must not depend on the height; the fused op goes on every step inside the
+ * cap and on none past it, and every rank issues the same collectives in the same order. Four
+ * output groups, so all four ranks attend, as DeepSeek-V4.1-Flash does at four ranks (the default
+ * fake's two groups leave ranks 2 and 3 attention-zero, which declare no fused op at four). */
+TEST(ds41_tp4_reduces_each_sum_once) {
+    const std::string fused = "ar_mhc_post_collapse_rmsnorm";
+    const auto is_coll = [](const std::string& s) { return s == "all_reduce" || s.rfind("ar_", 0) == 0; };
+    const auto collectives = [&](const std::vector<std::string>& v) {
+        int n = 0;
+        for (const auto& s : v) n += is_coll(s);
+        return n;
+    };
+    const auto coll_seq = [&](const std::vector<std::string>& v) {
+        std::vector<std::string> o;
+        for (const auto& s : v)
+            if (is_coll(s)) o.push_back(s);
+        return o;
+    };
+    std::vector<std::vector<std::string>> rank0;   /* rank 0's collectives at each height */
+    for (int rank = 0; rank < 4; ++rank) {
+        Ds41Meta dm(2, false, false, 4);
+        MetaKV mk(dm.meta);   /* an even count of whole experts a rank */
+        mk.set("deepseek41.expert_count", "16");
+        mk.set("deepseek41.attention.output_group_count", "4");
+        mk.m.n_expert = 16;
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        const RadBuildCtx build = ds41_ctx(RAD_BF16, rank, 4);
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, mk.meta(), &build); });
+        if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+        REQUIRE_EQ(rc, RAD_OK);
+        const auto& m = *deepseek41::models[(size_t)rank];
+        int n_fused = 0;
+        for (int l = 0; l < 4; ++l) n_fused += m.layers[(size_t)l].ar_pcn_a != 0;
+        CHECK(n_fused > 0);
+        /* past the cap: the stock collectives, none fused */
+        auto wide = kit(b, {}, { 40 }, 0);
+        const auto ws = run_passes(b, deepseek41::step, { wide.get() }, rank, 4);
+        REQUIRE(steps_ok(ws));
+        const auto wide_ops = issued_ops(b, *ws[0]);
+        CHECK_EQ(count_issued(wide_ops, fused), 0);
+        const int want = collectives(wide_ops);
+        CHECK(want > 0);
+        size_t hi = 0;
+        const auto same_as_rank0 = [&](const std::vector<std::string>& ops) {
+            const auto seq = coll_seq(ops);
+            if (rank == 0) rank0.push_back(seq);
+            else if (hi < rank0.size()) CHECK(seq == rank0[hi]);
+            ++hi;
+        };
+        same_as_rank0(wide_ops);
+        /* decode at one and two rows, prefill at 3, 4, 5, 8, 18 and 32 */
+        struct H { std::vector<int> d, p; };
+        for (const H& h : { H{ { 1 }, {} }, H{ { 1, 1 }, {} }, H{ {}, { 3 } }, H{ {}, { 4 } },
+                            H{ {}, { 5 } }, H{ {}, { 8 } }, H{ {}, { 18 } }, H{ {}, { 32 } } }) {
+            auto k = kit(b, h.d, h.p, 0);
+            const auto st = run_passes(b, deepseek41::step, { k.get() }, rank, 4);
+            REQUIRE(steps_ok(st));
+            const auto got = issued_ops(b, *st[0]);
+            const int T = h.d.empty() ? h.p[0] : (int)h.d.size();
+            if (count_issued(got, fused) != n_fused || collectives(got) != want)
+                std::fprintf(stderr, "    rank %d, %d rows: %d fused of %d, %d collectives, want %d\n",
+                             rank, T, count_issued(got, fused), n_fused, collectives(got), want);
+            CHECK_EQ(count_issued(got, fused), n_fused);
+            CHECK_EQ(collectives(got), want);
+            same_as_rank0(got);
+        }
+    }
+    CHECK_EQ(rank0.size(), (size_t)9);
 }
 
 /* RADIANCE_DS41_STEP_TRIM is a bit a trim, each off by default: unset or 0, every rank of one and
@@ -765,5 +848,30 @@ TEST(ds41_step_trim_bits_are_opt_in_and_each_changes_only_its_own_ops) {
                 }
             }
         }
+    }
+}
+
+/* A decode step issues the fused window-key op (kv_f: the window key's norm, rope and round trip)
+ * right behind the query's second projection (q_b) on every attention layer, so it runs under
+ * that GEMV. Beside the query norm it was ordered ahead of q_b, which waits for every dispatch in
+ * flight, and held it up. Checked on every rank of one and of three. */
+TEST(ds41_fused_window_key_op_is_issued_right_behind_q_b_so_it_runs_under_that_gemv) {
+    for (int world : { 1, 3 }) {
+        int seen = 0;
+        for (int rank = 0; rank < world; ++rank) {
+            StepRun s(rank, world);
+            REQUIRE_EQ(s.rc, RAD_OK);
+            const auto& is = s.steps[0]->issues;
+            for (const auto& L : deepseek41::models[rank]->layers) {
+                if (!L.kv_f) continue;
+                for (size_t i = 0; i < is.size(); ++i) {
+                    if (is[i].op != L.kv_f) continue;
+                    REQUIRE(i > 0);
+                    CHECK_EQ(is[i - 1].op, L.q_b);
+                    ++seen;
+                }
+            }
+        }
+        CHECK(seen > 0);
     }
 }

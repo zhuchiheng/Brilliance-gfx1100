@@ -4,6 +4,7 @@
 #include "rad_internal.h"
 
 #include <algorithm>
+#include <cctype>
 #include <map>
 
 #if defined(_WIN32)
@@ -24,6 +25,7 @@ std::vector<VramHolders> read_vram_holders(const std::vector<std::string>& bdfs)
         for (const os::GpuHolders& g : got)
             if (!bdfs[i].empty() && g.bdf == bdfs[i] && g.known) {
                 out[i].known = true;
+                out[i].self = std::max<int64_t>(g.self_bytes, 0);
                 for (const os::GpuProcVram& p : g.procs)
                     out[i].procs.push_back(VramHolder{ p.pid, p.name, p.bytes });
             }
@@ -76,6 +78,77 @@ std::vector<VramGrowth> vram_holders_grown(const VramHolders& then, const VramHo
     }
     std::stable_sort(g.begin(), g.end(), [](const VramGrowth& a, const VramGrowth& b) { return a.grew > b.grew; });
     return g;
+}
+
+/* The Desktop Window Manager holds memory only on an adapter that drives a display (on the test machine the
+ * iGPU's 293 MiB, and 0 on every R9700: measured 2026-12-13). */
+static const VramHolder* display_compositor(const VramHolders& h) {
+    for (const VramHolder& p : h.procs) {
+        if (p.bytes <= 0 || p.name.size() != 7) continue;
+        std::string n = p.name;
+        for (char& ch : n) ch = (char)std::tolower((unsigned char)ch);
+        if (n == "dwm.exe") return &p;
+    }
+    return nullptr;
+}
+
+VramHeldCall vram_held_call(int64_t capacity, int64_t free, const VramHolders& h) {
+    VramHeldCall c;
+    c.measured = std::max<int64_t>(capacity - free, 0);
+    if (!h.known || capacity <= 0) return c;
+    c.own = std::max<int64_t>(h.self, 0);
+    c.others = vram_holders_total(h);
+    if (c.others <= 0) {
+        c.why = fmt("%s measured (this process %s per Windows' counters); no other process holds "
+                    "any of it", humanb(c.measured).c_str(), humanb(c.own).c_str());
+        return c;
+    }
+    const int64_t gap = c.own + c.others - c.measured;
+    const VramHolder* dwm = display_compositor(h);
+    if (gap <= kVramHiddenSlack && dwm) {
+        /* Under the reserve the sizes cannot tell, but a card that drives the display is #22's
+         * case, whose free reading left every other process out. */
+        c.hidden = c.others;
+        c.why = fmt("%s counted: the card drives a display (dwm.exe holds %s of it), and a display "
+                    "card's free reading leaves other processes out, so the %s they hold per "
+                    "Windows' counters is counted on top of the %s it accounts for",
+                    humanb(c.measured + c.hidden).c_str(), humanb(dwm->bytes).c_str(),
+                    humanb(c.others).c_str(), humanb(c.measured).c_str());
+        return c;
+    }
+    if (gap <= kVramHiddenSlack) {
+        c.why = fmt("%s measured, which already covers the %s other processes hold (this process "
+                    "%s + others %s per Windows' counters is not more than the free reading "
+                    "accounts for)", humanb(c.measured).c_str(), humanb(c.others).c_str(),
+                    humanb(c.own).c_str(), humanb(c.others).c_str());
+        return c;
+    }
+    c.hidden = c.others;
+    c.why = fmt("%s counted: the free reading accounts for %s, but Windows' counters have this "
+                "process at %s and other processes at %s, more than that, so the reading left them "
+                "out and the %s they hold is counted on top",
+                humanb(c.measured + c.hidden).c_str(), humanb(c.measured).c_str(), humanb(c.own).c_str(),
+                humanb(c.others).c_str(), humanb(c.hidden).c_str());
+    return c;
+}
+
+std::string vram_others_nomem_hint(const std::vector<int>& cards, const std::vector<std::string>& bdfs,
+                                   const std::vector<VramHolders>& h) {
+    std::string s;
+    for (size_t i = 0; i < h.size(); ++i) {
+        const int64_t t = h[i].known ? vram_holders_total(h[i]) : 0;
+        if (t <= 0) continue;
+        if (!s.empty()) s += "; ";
+        s += fmt("card %d", i < cards.size() ? cards[i] : (int)i);
+        if (i < bdfs.size() && !bdfs[i].empty()) s += " (" + bdfs[i] + ")";
+        s += fmt(" %s: %s", humanb(t).c_str(), vram_holders_text(h[i]).c_str());
+    }
+    if (s.empty()) return "";
+    return "out of VRAM with other processes holding some of it: " + s +
+           ". Close the applications you can, or set their graphics preference to another GPU "
+           "(Windows Settings > System > Display > Graphics), and start again; or ask for a smaller "
+           "KV cache with a lower --max-num-seqs (fewer full-length sequences at once) or "
+           "--max-model-len";
 }
 
 int64_t vram_growth_total(const std::vector<VramGrowth>& g) {

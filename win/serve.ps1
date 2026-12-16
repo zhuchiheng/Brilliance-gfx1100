@@ -96,6 +96,8 @@
   SHA-256 before it is kept. Then the verified file is served, as -Model would. With no network a
   copy a complete fetch left is served, and said so. -Fetch -WhatIf prints the fetcher's plan and
   transfers nothing. With several models in the profile, -ModelName says which one these replace.
+  -Model with -Fetch serves -Model's file and fetches only what the profile declares beside the model
+  (its drafter, weight sidecar, chat template and Looper adapter, below).
   A container the Hub holds as <file>.rad.part-NN pieces with a SHA256SUMS (a file over the Hub's
   50 GB limit) is fetched as its parts, each checked against SHA256SUMS, joined in order into
   <file>.rad, whose SHA-256 is checked too, and served; the parts are then deleted, or kept with
@@ -136,6 +138,17 @@
   it used (BRILLIANCE_MODEL_TEMPLATE for radiance's reader). A missing one is offered for download in
   a console; otherwise the start stops, naming the line that fetches it (-Check and -WhatIf warn).
   To use a template file of your own, point override-chat-template: at it; there is no switch.
+
+  THE LOOPER ADAPTER: a Looper model's plugin-options looper-adapter: (docs\LOOP.md; a .safetensors
+  with its same-stem .json), declared inside the model's entry with
+      # brilliance-fetch-adapter: <owner/repo> <revision> <file.safetensors>
+  The profile's path is used when it is there; else a copy found by that repository in the model
+  folders (<folder>\<owner>\<repo>\<file>, the folders being the -Fetch store, the package's
+  user\models and models, the hf folder the profile's path names, and the one the model sits in);
+  else, with -Fetch, the line's file and its .json, fetched and checked like the model. A substitution
+  reaches radiance as BRILLIANCE_MODEL_ADAPTER and is printed. A missing one is offered for download in
+  a console; otherwise the start stops, naming the file and the line that fetches it (-Check and
+  -WhatIf warn). To use a copy of your own, point looper-adapter: at it.
 
   DEPRECATED MODELS: a profile name this release removed (0.3.1's inkling2-mini-1card and
   inkling2-mini-dspark-1card, 0.2.2's .psd1 names) is answered with the profile that replaces it.
@@ -254,6 +267,8 @@ param(
   # PROCESS PER CARD (above): plan the profile both ways and print the advice; start nothing.
   [switch]$Advise,
   [string]$AdviseDir = '',
+  # Desktop only: plan one local model on the explicit PCI bus, with no listener.
+  [string]$EstimateDir = '',
   # UPDATING (above): the newest release, or with -Rollback the previous version.
   [switch]$Update,
   [switch]$Rollback,
@@ -269,6 +284,22 @@ param(
 $Bus = $Bus -join ','
 $Device = $Device -join ','
 $ErrorActionPreference = 'Stop'
+$estimating = $PSBoundParameters.ContainsKey('EstimateDir')
+if ($estimating) {
+  $other = @($PSBoundParameters.Keys | Where-Object { $_ -notin 'EstimateDir', 'Profile', 'Model', 'Bus', 'Draft', 'Exe', 'NoPrompt' })
+  $estimateBus = $Bus -join ','
+  if ($other.Count -or -not $EstimateDir -or -not $Profile -or -not $Model -or $estimateBus -notmatch '^[0-9]{1,3}$' -or
+      [int]$estimateBus -gt 255 -or ($Draft -and $Draft -ne 'off')) {
+    throw 'GPU memory estimation takes a profile, a local model and one explicit decimal PCI bus.'
+  }
+  $estimateBus = [int]$estimateBus
+  $NoPrompt = $true
+  $ApiKey = 'off'
+  $Listen = '127.0.0.1'
+  if ($env:BRILLIANCE_SERVE_TEST_NO_START -eq '1') {
+    throw 'GPU memory estimation is disabled by BRILLIANCE_SERVE_TEST_NO_START.'
+  }
+}
 
 # ===================================================================================== -Update
 # libexec\brilliance\update.ps1 in a package (win\libexec\update.ps1 in a checkout, which it refuses
@@ -363,7 +394,9 @@ if (-not $service -and ($Name -or $Manual -or $NoRestart)) { throw '-Name, -Manu
 if ($StopTimeoutS -lt 1 -or $StopTimeoutS -gt 86400) { throw '-StopTimeoutS takes 1 to 86400 seconds' }
 if ($Uninstall -and ($Cpu -or $Model -or $Fetch)) { throw '-Cpu, -Model and -Fetch go with a start or -Install, not -Uninstall' }
 if ($Cpu -and ($Bus -or $Device)) { throw '-Cpu uses no GPU: it takes neither -Bus nor -Device' }
-if ($Model -and $Fetch) { throw '-Model and -Fetch: one at a time (-Fetch serves the file it fetched)' }
+# -Model with -Fetch: the model is the file given, and -Fetch fetches only what the profile declares beside it
+# (its drafter, weight sidecar, chat template and Looper adapter); the Desktop app uses this when the model
+# is on the PC and a companion file is not.
 if ($ModelName -and -not ($Model -or $Fetch -or $Draft -or $Sidecar)) { throw '-ModelName says which model -Model, -Fetch, -Draft or -Sidecar replaces; give one of them' }
 if ($Sidecar -and $Uninstall) { throw '-Sidecar goes with a start or -Install, not -Uninstall' }
 if ($Draft -and ($Uninstall -or $Cpu)) { throw '-Draft goes with a start or -Install on cards: -Cpu serves no drafter, and -Uninstall starts nothing' }
@@ -372,7 +405,7 @@ if ($KeepParts -and -not $Fetch) { throw '-KeepParts keeps the parts -Fetch join
 
 # THE NOTICE (UPDATING above): one line when a newer release is on this install's channel, read
 # from the cache the once-a-day check writes; never a network request here.
-if (-not $service -and $updScript) { & $updScript -Notice -PackageDir $PSScriptRoot }
+if (-not ($service -or $estimating) -and $updScript) { & $updScript -Notice -PackageDir $PSScriptRoot }
 # FIRST RUN: no settings.json yet, a package (not a checkout), a start in this console that a person
 # can answer: one line offers -Setup. Enter goes on with the defaults and writes a settings.json with
 # no values, so it is not asked again. Never under -Background, -Install, -Check, -WhatIf, -Advise or
@@ -819,13 +852,14 @@ $lines = [IO.File]::ReadAllLines($yaml)
 $serverEnv = [ordered]@{ BRILLIANCE_SERVER_HOST = $null; BRILLIANCE_SERVER_PORT = $null; BRILLIANCE_SERVER_API_KEY = $null
                          BRILLIANCE_DEVICE = $null; BRILLIANCE_SERVER_KERNELS = $null; BRILLIANCE_MODEL_SPECULATION = $null
                          BRILLIANCE_MODEL_PATH = $null; BRILLIANCE_MODEL_NAME = $null; BRILLIANCE_PPC = $null
-                         BRILLIANCE_MODEL_DRAFT = $null; BRILLIANCE_MODEL_SIDECAR = $null; BRILLIANCE_MODEL_TEMPLATE = $null }
+                         BRILLIANCE_MODEL_DRAFT = $null; BRILLIANCE_MODEL_SIDECAR = $null; BRILLIANCE_MODEL_TEMPLATE = $null
+                         BRILLIANCE_MODEL_ADAPTER = $null }
 $serverFrom = @{ BRILLIANCE_SERVER_HOST = '-Listen'; BRILLIANCE_SERVER_PORT = '-Port'; BRILLIANCE_SERVER_API_KEY = '-ApiKey'
                  BRILLIANCE_DEVICE = '-Cpu'; BRILLIANCE_SERVER_KERNELS = '-Cpu'; BRILLIANCE_MODEL_SPECULATION = '-Cpu'
-                 BRILLIANCE_MODEL_PATH = $(if ($Fetch) { '-Fetch' } else { '-Model' }); BRILLIANCE_MODEL_NAME = '-ModelName'
+                 BRILLIANCE_MODEL_PATH = $(if ($Fetch -and -not $Model) { '-Fetch' } else { '-Model' }); BRILLIANCE_MODEL_NAME = '-ModelName'
                  BRILLIANCE_PPC = '-Ppc'; BRILLIANCE_MODEL_DRAFT = $(if ($Draft) { '-Draft and the drafter check' } else { 'the drafter check' })
                  BRILLIANCE_MODEL_SIDECAR = $(if ($Sidecar) { '-Sidecar and the sidecar check' } else { 'the sidecar check' })
-                 BRILLIANCE_MODEL_TEMPLATE = 'the chat template check' }
+                 BRILLIANCE_MODEL_TEMPLATE = 'the chat template check'; BRILLIANCE_MODEL_ADAPTER = 'the Looper adapter check' }
 if ($Ppc) {
   if ($Cpu) { throw '-Ppc and -Cpu: one process a card needs cards' }
   $serverEnv['BRILLIANCE_PPC'] = '1'
@@ -841,24 +875,40 @@ if ($ApiKey) {
 # What settings.json gave (SETTINGS above) is named as its source in radiance's startup report.
 foreach ($n in $settingsFrom.Keys) { $serverFrom[$n] = $settingsFrom[$n] }
 if ($settingsHfCache) { $serverEnv['BRILLIANCE_HF_CACHE'] = $settingsHfCache; $serverFrom['BRILLIANCE_HF_CACHE'] = 'settings.json model_dir' }
+$helperDir = Split-Path -Parent $settingsLib
+. (Join-Path $helperDir 'activation.ps1')
+$catalogPath = if ((Split-Path -Leaf $helperDir) -eq 'brilliance') { Join-Path $helperDir 'package.tsv' }
+               else { Join-Path $PSScriptRoot 'cmake\package.tsv' }
+$catalog = Import-Csv -LiteralPath $catalogPath -Delimiter "`t" -Encoding UTF8
+$selection = Select-BrlActivation $lines $catalog ([bool]$Cpu)
 if ($Cpu) {
   $serverEnv['BRILLIANCE_DEVICE'] = 'host'
   $serverEnv['BRILLIANCE_SERVER_KERNELS'] = 'libavx,libref'
   $serverEnv['BRILLIANCE_MODEL_SPECULATION'] = 'off'
-  # The CPU kernels, where radiance looks for them: RADIANCE_HOME, the package's share\radiance, or
-  # the build tree's radiance_home. Not found at all (a stand-in radiance), radiance says so itself.
-  $homes = @($env:RADIANCE_HOME, (Join-Path $bin '..\share\radiance'), (Join-Path $bin '..\radiance_home')) | Where-Object { $_ }
-  $kdir = $homes | ForEach-Object { Join-Path $_ 'kernels' } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-  if ($kdir) {
-    $missing = @('libavx.dll', 'libref.dll' | Where-Object { -not (Test-Path -LiteralPath (Join-Path $kdir $_)) })
-    if ($missing.Count) { throw "-Cpu serves with the CPU kernels, and $kdir has no $($missing -join ' or ')" }
-  }
+  Assert-BrlCpuKernels $selection.Stock $bin $env:RADIANCE_HOME
 }
 if ($ModelName) { $serverEnv['BRILLIANCE_MODEL_NAME'] = $ModelName }
 if ($Model) {
   $m = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Model)
   if (-not (Test-Path -LiteralPath $m)) { throw "-Model ${Model}: no such file or folder" }
   $serverEnv['BRILLIANCE_MODEL_PATH'] = $m
+}
+
+$activation = Resolve-BrlActivation $selection $bin $env:RADIANCE_HOME $Profile ($WhatIf -or $Check)
+if ($activation.Reason) {
+  $serverEnv['RADIANCE_HOME'] = $activation.Homes -join ';'
+  $serverFrom['RADIANCE_HOME'] = $activation.Reason
+}
+# A RADIANCE_HOME left in the environment (another Radiance, an older build) replaces this package's own
+# plugin home for every profile, and nothing else would say so.
+if ($env:RADIANCE_HOME) {
+  $own = (Resolve-Path -LiteralPath (Join-Path $bin '..')).Path.TrimEnd('\') + '\'
+  $foreign = @("$env:RADIANCE_HOME" -split ';' | Where-Object { $_ } | Where-Object {
+    $full = try { [IO.Path]::GetFullPath($_) } catch { $_ }
+    -not "$full\".StartsWith($own, [StringComparison]::OrdinalIgnoreCase) })
+  if ($foreign.Count) {
+    Write-Host "serve: WARNING: RADIANCE_HOME is set ($env:RADIANCE_HOME), so plugins load from $($foreign -join '; ') and not from this Brilliance's own share\radiance. Clear it (Remove-Item Env:RADIANCE_HOME here, and under Windows' environment variables) unless you meant it."
+  }
 }
 
 # ---- the cards
@@ -918,16 +968,33 @@ function Get-HipDevices([switch]$Whole) {
   # (serve.ps1 ... | Tee, a test's 2>&1) open after this script has exited. It writes its answer to
   # a file in this process's temp folder (a .part renamed when whole), and one that answers after
   # this process has gone deletes it instead (--for-pid).
+  # The shell start runs with SEE_MASK_NOZONECHECKS=1 (issue #22): a package unpacked with Explorer
+  # from a downloaded ZIP marks radiance.exe as from the internet, and the shell's zone check then
+  # opens "Open File - Security Warning". In a hidden PowerShell (the validation kit's, Desktop's,
+  # any -WindowStyle Hidden caller) that dialog is created hidden as well, and the start waits on it
+  # forever, before the time limit below begins. Every other start of radiance (the server through
+  # cmd, & radiance) makes no zone check; this one now matches them.
   $outFile = Join-Path ([IO.Path]::GetTempPath()) ("brilliance-hip-probe-$PID-" + [Guid]::NewGuid().ToString('N').Substring(0, 8) + '.txt')
   $savedMask = [Environment]::GetEnvironmentVariable('HIP_VISIBLE_DEVICES', 'Process')
+  $savedZone = [Environment]::GetEnvironmentVariable('SEE_MASK_NOZONECHECKS', 'Process')
   $p = $null
   try {
     if ($Whole) { [Environment]::SetEnvironmentVariable('HIP_VISIBLE_DEVICES', $null, 'Process') }
-    $p = Start-Process -FilePath $probeExe -ArgumentList "--list-cards --out `"$outFile`" --for-pid $PID" -WindowStyle Hidden -PassThru
+    [Environment]::SetEnvironmentVariable('SEE_MASK_NOZONECHECKS', '1', 'Process')
+    try {
+      $p = Start-Process -FilePath $probeExe -ArgumentList "--list-cards --out `"$outFile`" --for-pid $PID" -WindowStyle Hidden -PassThru
+    } finally { [Environment]::SetEnvironmentVariable('SEE_MASK_NOZONECHECKS', $savedZone, 'Process') }
     if (-not $p.WaitForExit($limitS * 1000)) {
       # Never ended by force: it has the HIP runtime loaded, and ending a process inside the graphics
       # driver can leave the cards unusable until Windows restarts. It ends when the driver answers.
       $script:hipProbeFatal = $true
+      if ($estimating) {
+        Write-Host "serve: GPU inventory is still waiting for the driver (PID $($p.Id))."
+        # Keep Desktop's operation slot while the helper still has HIP open.
+        $p.WaitForExit()
+        Remove-Item -LiteralPath $outFile, "$outFile.part" -Force -ErrorAction SilentlyContinue
+        throw 'the HIP runtime did not answer in time while listing the cards'
+      }
       throw ("the HIP runtime did not answer within $limitS s while listing the cards (helper pid $($p.Id), left running). " +
              "The graphics driver may be busy: another program (a game, another GPU app) may be holding a card. " +
              "Close it or restart Windows, then try again. (BRILLIANCE_SERVE_HIP_TIMEOUT_S sets the limit.)")
@@ -1035,6 +1102,10 @@ if ($null -ne $devs) {
       $seen += $d[0]
     }
   } else { $seen = $devs }
+}
+if ($estimating -and ($null -eq $seen -or @($seen).Count -ne 1 -or $seen[0].Integrated -or
+    @($devs | Where-Object { $_.Bus -eq $estimateBus }).Count -ne 1)) {
+  throw 'GPU memory estimation needs exactly one unambiguous discrete HIP device on the selected PCI bus.'
 }
 $cardLines = New-Object System.Collections.Generic.List[string]
 $cardLines.Add("cards ($how)$(if ($mask) { ": HIP_VISIBLE_DEVICES=$mask" } else { ': HIP_VISIBLE_DEVICES not set' })")
@@ -1153,6 +1224,7 @@ function Add-EnvSpec([string]$spec, [string]$from) {
     if ($n -match '^BRILLIANCE_(DEVICE|MODEL_PATH|MODEL_NAME|MODEL_SPECULATION)$') { throw "${from}: ${n}: -Cpu, -Model, -Fetch and -ModelName set it" }
     if ($n -eq 'BRILLIANCE_MODEL_DRAFT') { throw "${from}: ${n}: the drafter check sets it (THE DRAFTER: -NoPrompt, -Fetch)" }
     if ($n -eq 'BRILLIANCE_MODEL_SIDECAR') { throw "${from}: ${n}: -Sidecar and the sidecar check set it (THE SIDECAR: -Fetch)" }
+    if ($n -eq 'BRILLIANCE_MODEL_ADAPTER') { throw "${from}: ${n}: the Looper adapter check sets it (THE LOOPER ADAPTER: -Fetch); point looper-adapter: at your file instead" }
     if ($n -eq 'BRILLIANCE_MODEL_TEMPLATE') { throw "${from}: ${n}: the chat template check sets it (THE CHAT TEMPLATE: -Fetch); point override-chat-template: at your file instead" }
     if ($n -match 'KEY|TOKEN|SECRET|PASSWORD') { throw "${from}: $n looks like a secret, and these values are printed and (with -Install) readable by local users. A key goes through -ApiKey env:NAME" }
     if (-not $v) { throw "${from}: $n has no value" }
@@ -1248,13 +1320,14 @@ function Invoke-Fetch {
   $marks = @($lines | Where-Object { $_ -match '^\s*#\s*brilliance-fetch\s*:' })
   if (-not $marks.Count) {
     # A profile that declares only its drafter's source: -Fetch fetches that (THE DRAFTER below).
-    if (@($companions | Where-Object { $_.Source }).Count -or @($sidecars | Where-Object { $_.Source }).Count -or @($templates | Where-Object { $_.Source }).Count) {
-      Write-Host "serve: -Fetch: the profile $profileLeaf names no source for its model (no brilliance-fetch line), so its model: is served as written; its drafter, weight sidecar or chat template is fetched below"
+    if (@($companions | Where-Object { $_.Source }).Count -or @($sidecars | Where-Object { $_.Source }).Count -or @($templates | Where-Object { $_.Source }).Count -or @($adapters | Where-Object { $_.Source }).Count) {
+      Write-Host "serve: -Fetch: the profile $profileLeaf names no source for its model (no brilliance-fetch line), so its model: is served as written; its drafter, weight sidecar, chat template or Looper adapter is fetched below"
       return
     }
     throw "-Fetch: the profile $profileLeaf has no '# brilliance-fetch: <owner/repo> <revision> [<file>]' line saying what to fetch. Fetch it yourself (libexec\brilliance\hfget.ps1) and pass -Model <the file>"
   }
   if ($marks.Count -gt 1) { throw "-Fetch: the profile $profileLeaf has $($marks.Count) brilliance-fetch lines; it takes one" }
+  if ($marks[0] -cmatch '\s\[archived\]\s*$') { throw '-Fetch: Not downloadable: the source repository is archived. Use a local copy.' }
   $spec = Get-FetchSpec $marks[0] 'brilliance-fetch' '-Fetch'
   # A container this release does not serve is refused before any transfer.
   foreach ($what in @($(if ($spec.File) { "$($spec.Repo)/$($spec.File)" }), $spec.Repo)) {
@@ -1336,6 +1409,17 @@ function Read-YesNo([string]$question, [bool]$default) {
   }
   return $null
 }
+# -Fetch with -Model (the Desktop's download of a local model's missing files): a drafter, weight sidecar or
+# chat template that is already here (the profile's path, a complete fetch in the store, or for a sidecar
+# the same file beside the model) is used as a start without -Fetch would use it, not fetched again.
+function Test-CompanionHere($source, [string]$want, [string]$name = '', [string]$file = '') {
+  if (-not ($Fetch -and $Model)) { return $false }
+  if (Test-Path -LiteralPath $want -PathType Leaf) { return $true }
+  if ($file -and (Find-BesideModel $name $file)) { return $true }
+  if (-not $source.File) { return $false }
+  $d = Get-FetchDest $source
+  return [bool]((Test-Path -LiteralPath $d.Manifest) -and (Test-Path -LiteralPath $d.Path -PathType Leaf))
+}
 function Resolve-Companions {
   $set = [ordered]@{}
   $ask = (Test-CanAsk) -and -not ($WhatIf -or $Install -or $Advise -or $Check)
@@ -1360,7 +1444,7 @@ function Resolve-Companions {
     if ($target -and $c.Name -eq $target) { continue }
     $want = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($c.Draft)
     $who = "the drafter of '$($c.Name)'"
-    if ($Fetch -and $c.Source) {
+    if ($Fetch -and $c.Source -and -not (Test-CompanionHere $c.Source $want)) {
       $d = Get-FetchDest $c.Source
       Write-Host "serve: -Fetch: $who, $($c.Source.Repo) at $($c.Source.Rev)$(if ($c.Source.File) { ", the file $($c.Source.File)" }) into $($d.Dest) (its brilliance-fetch-draft line)"
       $r = Invoke-HfGet $c.Source -Plan:$WhatIf
@@ -1387,7 +1471,7 @@ function Resolve-Companions {
       continue
     }
     $plan = $null
-    if ($c.Source) {
+    if ($c.Source -and -not $estimating) {
       $d = Get-FetchDest $c.Source
       Write-Host "serve:   It comes from $($c.Source.Repo) at $($c.Source.Rev)$(if ($c.Source.File) { ", the file $($c.Source.File)" }), into $($d.Dest). The fetcher's plan:"
       $plan = Invoke-HfGet $c.Source -Plan -Capture
@@ -1395,7 +1479,7 @@ function Resolve-Companions {
       foreach ($l in $plan.Lines) {
         if ($l -match '; ([\d,]+) bytes \(([\d.,]+) GiB\) to fetch') { $size = "$($Matches[1]) bytes, $($Matches[2]) GiB" }
       }
-    } else {
+    } elseif (-not $c.Source) {
       Write-Host "serve:   The profile names no download for it (no brilliance-fetch-draft line in the model's entry)."
     }
     $yes = $null
@@ -1463,7 +1547,7 @@ function Resolve-Sidecars {
     if ($target -and $c.Name -eq $target) { continue }
     $want = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($c.File)
     $who = "the weight sidecar of '$($c.Name)'"
-    if ($Fetch -and $c.Source) {
+    if ($Fetch -and $c.Source -and -not (Test-CompanionHere $c.Source $want $c.Name $c.File)) {
       $d = Get-FetchDest $c.Source
       Write-Host "serve: -Fetch: $who, $($c.Source.Repo) at $($c.Source.Rev)$(if ($c.Source.File) { ", the file $($c.Source.File)" }) into $($d.Dest) (its brilliance-fetch-sidecar line)"
       $r = Invoke-HfGet $c.Source -Plan:$WhatIf
@@ -1570,7 +1654,7 @@ function Resolve-Templates {
       $set[$c.Name] = $beside
       continue
     }
-    if ($Fetch -and $c.Source) {
+    if ($Fetch -and $c.Source -and -not (Test-CompanionHere $c.Source $want)) {
       $d = Get-FetchDest $c.Source
       Write-Host "serve: -Fetch: $who, $($c.Source.Repo) at $($c.Source.Rev), the file $($c.Source.File) into $($d.Dest) (its brilliance-fetch-template line)"
       $r = Invoke-HfGet $c.Source -Plan:$WhatIf
@@ -1605,17 +1689,136 @@ function Resolve-Templates {
     $serverEnv['BRILLIANCE_MODEL_TEMPLATE'] = (@($set.Keys | ForEach-Object { "$_=$($set[$_])" }) -join '|')
   }
 }
+# THE LOOPER ADAPTER (docs\LOOP.md): a Looper model's plugin-options looper-adapter: (a .safetensors file
+# with its same-stem .json beside it, from the adapter's Hugging Face repository), declared inside the
+# model's entry with
+#     # brilliance-fetch-adapter: <owner/repo> <revision> <file.safetensors>
+# The profile's path is used when it is there. Else a copy is looked up by that repository in the model
+# folders (the -Fetch store: -ModelDir, BRILLIANCE_HF_CACHE or settings.json model_dir; the package's
+# user\models and models; the hf folder the profile's own path names; and the folder the model sits in),
+# each as <folder>\<owner>\<repo>\<file>. With -Fetch, or a yes in a console, the line's file and its .json
+# are fetched (checked like the model). A substitution reaches radiance as BRILLIANCE_MODEL_ADAPTER, and
+# the profile is not edited. Found nowhere, a start stops naming the file and how to get it.
+function Get-Adapters([string[]]$text) {
+  $out = @(); $inModels = $false; $cur = $null
+  foreach ($l in $text) {
+    if ($l -match '^([A-Za-z_][\w-]*)\s*:') { $inModels = ($Matches[1] -eq 'models'); $cur = $null; continue }
+    if (-not $inModels) { continue }
+    if ($l -match '^  ([^\s#][^:]*?)\s*:') { $cur = [pscustomobject]@{ Name = $Matches[1]; File = ''; Mode = ''; Source = $null }; $out += $cur; continue }
+    if (-not $cur) { continue }
+    if ($l -match '^\s{4,}looper-adapter\s*:\s*(.*?)\s*(\s#.*)?$') {
+      $v = $Matches[1].Trim().Trim('"', "'")
+      if ($v -and $v -notmatch '^(off|none)$') { $cur.File = $v }
+    } elseif ($l -match '^\s{4,}looper-mode\s*:\s*([\w-]+)') {
+      $cur.Mode = $Matches[1]
+    } elseif ($l -match '^\s+#\s*brilliance-fetch-adapter\s*:') {
+      if ($cur.Source) { throw "the profile $profileLeaf's model $($cur.Name) has two brilliance-fetch-adapter lines; it takes one" }
+      $cur.Source = Get-FetchSpec $l 'brilliance-fetch-adapter' "the profile $profileLeaf's model $($cur.Name)"
+      if ($cur.Source.File -notmatch '\.safetensors$') { throw "the profile $profileLeaf's model $($cur.Name): its brilliance-fetch-adapter line names no .safetensors file ('# brilliance-fetch-adapter: <owner/repo> <revision> <file.safetensors>')" }
+    }
+  }
+  foreach ($c in $out) {
+    if ($c.Source -and -not $c.File) { Write-Host "serve: note: the profile's model $($c.Name) declares an adapter source (brilliance-fetch-adapter) and has no looper-adapter: line; the line is not used" }
+  }
+  return @($out | Where-Object { $_.File -and $_.Mode -ne 'off' })
+}
+# The adapter's .json, beside it with the same stem (the Looper reads both).
+function Get-AdapterJson([string]$file) { return [IO.Path]::ChangeExtension($file, '.json') }
+# The model folders an adapter's repository is looked up in, each that exists, in order.
+function Get-AdapterRoots($c) {
+  $roots = New-Object System.Collections.Generic.List[string]
+  $add = { param($p) if ($p -and (Test-Path -LiteralPath $p -PathType Container)) { $r = (Resolve-Path -LiteralPath $p).Path; if (-not $roots.Contains($r)) { $roots.Add($r) } } }
+  try { & $add (Get-FetchStore) } catch { }
+  & $add (Join-Path $PSScriptRoot 'user\models')
+  & $add (Join-Path $PSScriptRoot 'models')
+  $hf = $c.File.Replace('\', '/') -split '/hf/', 2
+  if ($hf.Count -eq 2) { & $add ($hf[0] + '/hf') }
+  $mp = Get-EntryModelPath $c.Name
+  if ($mp) {
+    $dir = $(if (Test-Path -LiteralPath $mp -PathType Container) { $mp } else { Split-Path -Parent $mp })
+    # <folder>\<owner>\<repo>\<file>.rad: the folder two levels above the model's own.
+    if ($dir) { $up = Split-Path -Parent $dir; if ($up) { & $add (Split-Path -Parent $up) } }
+  }
+  return @($roots)
+}
+function Find-Adapter($c) {
+  if (-not $c.Source) { return $null }
+  foreach ($root in (Get-AdapterRoots $c)) {
+    $f = Join-Path (Join-Path $root ($c.Source.Repo -replace '/', '\')) ($c.Source.File -replace '/', '\')
+    if ((Test-Path -LiteralPath $f -PathType Leaf) -and (Test-Path -LiteralPath (Get-AdapterJson $f) -PathType Leaf)) { return $f }
+  }
+  return $null
+}
+# The adapter and its .json, fetched into the store (each checked against its SHA-256).
+function Invoke-AdapterFetch($c, [string]$who, [switch]$Plan) {
+  $json = [pscustomobject]@{ Repo = $c.Source.Repo; Rev = $c.Source.Rev; File = (Get-AdapterJson $c.Source.File) -replace '\\', '/' }
+  $r = Invoke-HfGet $c.Source -Plan:$Plan
+  $got = Complete-Fetch $c.Source $r.Rc $who
+  $r = Invoke-HfGet $json -Plan:$Plan
+  [void](Complete-Fetch $json $r.Rc "$who (its .json)")
+  return $got
+}
+function Resolve-Adapters {
+  $set = [ordered]@{}
+  $ask = (Test-CanAsk) -and -not ($WhatIf -or $Install -or $Advise -or $Check)
+  foreach ($c in $adapters) {
+    $want = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($c.File)
+    $who = "the Looper adapter of '$($c.Name)'"
+    $from = if ($c.Source) { "$($c.Source.Repo) at $($c.Source.Rev), the file $($c.Source.File) and its .json" } else { '' }
+    if ($Fetch -and $c.Source -and -not ((Test-Path -LiteralPath $want -PathType Leaf) -and (Test-Path -LiteralPath (Get-AdapterJson $want) -PathType Leaf))) {
+      $found = Find-Adapter $c
+      if (-not $found) {
+        Write-Host "serve: -Fetch: $who, $from, into $((Get-FetchDest $c.Source).Dest) (its brilliance-fetch-adapter line)"
+        $found = Invoke-AdapterFetch $c "-Fetch, $who" -Plan:$WhatIf
+      }
+      if ($found -ine $want) { Write-Host "serve: $who, $($c.File), is not there; using $found"; $set[$c.Name] = $found }
+      continue
+    }
+    if (Test-Path -LiteralPath $want -PathType Leaf) {
+      if (-not (Test-Path -LiteralPath (Get-AdapterJson $want) -PathType Leaf)) {
+        Write-Host "serve: WARNING: $who, $want, has no $([IO.Path]::GetFileName((Get-AdapterJson $want))) beside it; the Looper reads both"
+      }
+      continue
+    }
+    $found = Find-Adapter $c
+    if ($found) {
+      Write-Host "serve: $who, $($c.File), is not there; using $found (found by its repository, $($c.Source.Repo), in the model folder)"
+      $set[$c.Name] = $found
+      continue
+    }
+    $looked = @(Get-AdapterRoots $c) -join '; '
+    $how = if ($c.Source) { ".\serve.ps1 $Profile -Fetch fetches it from $from" } else { 'the profile names no download for it (no brilliance-fetch-adapter line)' }
+    $where = if ($c.Source -and $looked) { ", and no copy of $($c.Source.Repo)/$($c.Source.File) is in the model folders ($looked)" } else { '' }
+    Write-Host "serve: WARNING: $who is missing: $($c.File) is not there$where. $how."
+    if ($Check -or $WhatIf -or $Advise) { continue }
+    if ($ask -and $c.Source) {
+      if (Read-YesNo "Download $who ($($c.Source.File) and its .json) from $($c.Source.Repo) now?" $true) {
+        $set[$c.Name] = Invoke-AdapterFetch $c "the download of $who"
+        continue
+      }
+    }
+    throw "stopped: $who is missing: $($c.File) is not there$where; $how, or set looper-adapter: to your copy (docs\LOOP.md)"
+  }
+  if ($set.Count) {
+    foreach ($k in $set.Keys) { if ($set[$k] -match '\|') { throw "the adapter path $($set[$k]) holds a '|'" } }
+    $serverEnv['BRILLIANCE_MODEL_ADAPTER'] = (@($set.Keys | ForEach-Object { "$_=$($set[$_])" }) -join '|')
+  }
+}
 $sidecars = @(Get-Sidecars $lines)
 $companions = @(Get-Companions $lines)
 $templates = @(Get-Templates $lines)
+$adapters = @(Get-Adapters $lines)
 # -Fetch: the profile's model, fetched (or found whole) and verified, then served as -Model would.
-if ($Fetch) { Invoke-Fetch }
+if ($Fetch -and -not $Model) { Invoke-Fetch }
+elseif ($Fetch) { Write-Host "serve: -Fetch with -Model: the model is $($serverEnv['BRILLIANCE_MODEL_PATH']); only the files the profile declares beside it are fetched" }
 # The drafters (THE DRAFTER above). -Cpu turns drafting off for every model, the drafter files too.
 if (-not $Cpu -and ($companions.Count -or $Draft)) { Resolve-Companions }
 # The weight sidecars (THE SIDECAR above), for -Cpu too.
 if ($sidecars.Count -or $Sidecar) { Resolve-Sidecars }
 # The chat templates (THE CHAT TEMPLATE above), for -Cpu too.
 if ($templates.Count) { Resolve-Templates }
+# The Looper adapters (THE LOOPER ADAPTER above).
+if ($adapters.Count) { Resolve-Adapters }
 # BRILLIANCE_SERVE_TEST_NO_START=1 (win\tests only): a start decides everything above (the cards, the
 # drafter answers, the variables), then prints it as -WhatIf does and starts nothing.
 if ($env:BRILLIANCE_SERVE_TEST_NO_START -eq '1' -and -not ($Check -or $Install -or $Advise)) { $WhatIf = $true }
@@ -1827,11 +2030,36 @@ if ($Check) {
   } finally { Restore-RunEnv; $ErrorActionPreference = 'Stop' }
   exit $rc
 }
+if ($estimating) {
+  $dir = (Resolve-Path -LiteralPath $EstimateDir).Path
+  $base = Join-Path $dir 'plan'
+  $start = @{
+    FilePath = $exePath
+    ArgumentList = "--estimate-gpu-memory $estimateBus --config $(Quote-Arg $yaml)"
+    WindowStyle = 'Hidden'
+    RedirectStandardOutput = (Join-Path $dir 'plan.stdout.log')
+    RedirectStandardError = (Join-Path $dir 'plan.stderr.log')
+    PassThru = $true
+  }
+  Set-RunEnv @{ BRILLIANCE_PLAN_FIGURES = $base }
+  try { $child = Start-Process @start } finally { Restore-RunEnv }
+  if (-not $child.WaitForExit(90000)) {
+    Write-Host "serve: GPU memory estimation timed out; requesting Ctrl-Break (PID $($child.Id))."
+    try {
+      & (Join-Path $PSScriptRoot 'tools\stop-server.ps1') -ProcessId $child.Id -Exe $exePath -WaitS 15
+    } finally {
+      # A stuck process retains the Desktop operation slot until it actually leaves.
+      $child.WaitForExit()
+    }
+    exit 124
+  }
+  exit $child.ExitCode
+}
 if ($Advise) {
   # The advisor's profile half (core\ppc\advise.h): two --plan-only starts of the profile as it is
   # (BRILLIANCE_MODEL_PLAN_ONLY=1 turns plan-only on for radiance's reader; nothing is copied), each
   # writing its figures beside its log, then radiance --ppc-advise reads them with the machine.
-  if (-not $AdviseDir) { $AdviseDir = Join-Path $env:LOCALAPPDATA ('Brilliance\advise' + [IO.Path]::GetFileNameWithoutExtension($yaml)) }
+  if (-not $AdviseDir) { $AdviseDir = Join-Path $env:LOCALAPPDATA ('Brilliance\advise\' + [IO.Path]::GetFileNameWithoutExtension($yaml)) }
   $AdviseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($AdviseDir)
   New-Item -ItemType Directory -Force $AdviseDir | Out-Null
   Get-ChildItem -LiteralPath $AdviseDir -Filter 'plan-*' -File -ErrorAction SilentlyContinue | Remove-Item -Force

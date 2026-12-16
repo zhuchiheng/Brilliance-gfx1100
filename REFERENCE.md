@@ -3,7 +3,7 @@
 Every setting Brilliance reads, in one place: the YAML profile's keys, the command lines of the
 launcher and tools, the scripts' parameters, and every environment variable. Each entry gives its
 meaning, default, values, who should touch it, and the source line that reads it (in the source
-repository at the same release). This reference covers the Windows build of Radiance 2.8.0. Support limits and known issues are in `SUPPORT.md`
+repository at the same release). This reference covers the Windows build of Radiance 2.9.0. Support limits and known issues are in `SUPPORT.md`
 ([known issues](https://github.com/adamczhang/Brilliance/blob/main/win/SUPPORT.md#known-issues)).
 
 ## Most people only need these
@@ -64,6 +64,33 @@ profile's defaults.
   key unless the network is trusted.
 - The **developer** settings are for diagnosis. Fault injection (`BRILLIANCE_AR_INJECT`) can stop a server.
 
+**Windows host memory checks** use one budget for planning and live pins. Zero means no room.
+The bracketed reason names the check that refused the request:
+
+- `proc-cap`, `pin-override` or `job-limit`: reduce pinned pools, hide unused cards, or reduce the
+  total across ranks. The first two apply per process, the last to the whole process-per-card job.
+- `host-floor` or `physical-now`: free RAM. Planning keeps at least 6 GiB Available (Fleet: 8 GiB);
+  a live pin checks Available again.
+- `commit` or `job-object`: check system commit or the launcher's Windows job limit, respectively.
+  If the process's private commit was unavailable, the server could not verify the limit.
+- `unknown-ram`, `unknown-budget` or `no-devices`: check Windows memory reporting and GPU visibility.
+
+On Windows, `--machine-report --json` includes `budget` with RAM floors, staging and other reserves
+in bytes. Each entry in `budget.caps` gives the number of cards a process sees (`visible`), its pin
+cap (`proc_pin_cap`), the room left (`pin_room`) and the limiting check (`limiting`). A `null`
+reading is unknown, not zero. Desktop uses these estimates for fit hints and before switching models.
+The plan counts the pinned staging a step needs, and a media model's host copies, before it sizes
+the pools, checkpoints and KV cache. With several cards in one process it counts the largest card's
+share once, not once per card.
+
+**One-card VRAM fit.** When other programs occupy VRAM on a discrete card, an eligible tiered model
+first tries fewer parallel requests at the requested context, then one request at a shorter context
+down to 16,384 tokens (or the requested length if smaller). Eligible `qwen4exp` and `inkling2` models
+can then read a bounded amount of routed expert data from the model file, with a warning that this
+can be much slower. Set `weights-disk-tier: false` explicitly to prevent that fallback. If no plan
+fits, the load stops. Check the log or `/v1/models` for `max_model_len`. When the plan changes,
+the capabilities also report `max_num_seqs` and `vram_fit_notice`. The profile on disk is unchanged.
+
 ## Contents
 
 - [The launcher and the server scripts](#the-launcher-and-the-server-scripts)
@@ -82,46 +109,47 @@ profile's defaults.
 
 | Setting | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `-Profile` | the profile: a name in `user\profiles\` (yours, searched first) or `profiles\` (`qwen27-preview`), or a path to a YAML file. The first, positional argument. With `-Setup`, the default profile it saves. | `settings.json`'s `profile_default`; required without one (except with `-Update` or `-Setup`) | name or path | user | `win/serve.ps1:212` |
-| `-Bus` | the cards, by PCI bus as Windows shows it (`3`, `0x20`, or `0000:20:00.0`). Translated to HIP indices by asking the HIP runtime. | `HIP_VISIBLE_DEVICES` as the shell set it, else `settings.json`'s `cards` for the profile's card count, else every discrete card (the integrated GPU hidden) | comma-separated buses | user | `win/serve.ps1:216` |
-| `-Device` | the cards by HIP index, as they are. **Safety:** HIP's numbering changes across boots; prefer `-Bus`. | as `-Bus` | comma-separated indices | operator | `win/serve.ps1:217` |
-| `-Listen` | the listen address (`BRILLIANCE_SERVER_HOST`). **Safety:** `0.0.0.0` opens the server to the network; pair it with a firewall rule and a key unless the network is trusted. | `settings.json`'s `listen`, else the profile's address or the engine default (`127.0.0.1`) | IP address, `local` (127.0.0.1) or `lan` (0.0.0.0) | user | `win/serve.ps1:218` |
-| `-Port` | the listen port (`BRILLIANCE_SERVER_PORT`) | `settings.json`'s `port`, else the profile's (8000) | 1-65535 | user | `win/serve.ps1:219` |
-| `-ApiKey` | the key policy (`BRILLIANCE_SERVER_API_KEY`): `off`, `env:NAME` to read the key from variable NAME, or `file:PATH` for a file holding only the key (it reaches radiance in a variable of its own environment, never printed; `-Install` copies it to the service's key file) | `settings.json`'s `api_key`, else the profile's | `off` \| `env:NAME` \| `file:PATH` | user | `win/serve.ps1:220` |
-| `-Check` | validate the profile (`radiance --check`), print the resolved listener and its sources, and exit | off | switch | user | `win/serve.ps1:221` |
-| `-Advise` | plan the profile on the chosen cards twice, in one process and as a process-per-card job (`--plan-only` starts: the model is declared on the cards and no weight is loaded), and print each rank's experts by tier, the pools against the one-process cap, the job's pins against its limit, its host peak against the floor, and one process or one a card with the `host-pool-mib` that pins every off-card expert (`radiance --ppc-advise`). Starts no server. Not with `-Check`, `-WhatIf`, `-Background`, `-Install`, `-Cpu` or `-Ppc` | off | switch | user | `win/serve.ps1:255` |
-| `-AdviseDir` | where `-Advise` writes the two plans' logs, their figures (`plan-one.rank<r>.json`, `plan-ppc.rank<r>.json`) and `advice.json` | `%LOCALAPPDATA%\Brilliance\advise\<profile>` | folder | user | `win/serve.ps1:256` |
-| `-Ppc` | serve with one process a card (`BRILLIANCE_PPC=1` for this start, over the profile's `process-per-card`): a supervisor and one rank process for each card `-Bus` chose; rank r logs to `<log without .log>.rank<r>.log`. Not with `-Cpu`. | off (the profile's) | switch | operator | `win/serve.ps1:224` |
-| `-WhatIf` | print what a start (or `-Install`, `-Uninstall`, `-Fetch`) would do, and do nothing | off | switch | user | `win/serve.ps1:233` |
-| `-Background` | start in a hidden console of its own; stop it with `tools\stop-server.ps1` | off (this console) | switch | user | `win/serve.ps1:222` |
-| `-Log` | with `-Background` or `-Install`: the log file | `radiance-<profile>.log` in `settings.json`'s `log_dir`, else in this folder (`-Background`); `<Name>.log` beside the service's YAML (`-Install`) | path | user | `win/serve.ps1:225` |
-| `-Exe` | the `radiance.exe` to run | `bin\` beside the script, else `build-win\hip\bin` | path | developer | `win/serve.ps1:226` |
-| `-Env` | variables for the server, `NAME=VALUE[,NAME=VALUE]`, over the profile's `# brilliance-env:` lines. Only `GPU_*`, `HIP_*`, `AMD_*`, `BRILLIANCE_*`, `RADIANCE_*`; not `HIP_VISIBLE_DEVICES`, not a name that looks like a secret, no comma in a value. | none | NAME=VALUE list | operator | `win/serve.ps1:229` |
-| `-Cpu` | serve on the CPU: `BRILLIANCE_DEVICE=host`, the host kernels, no drafting. Not with `-Bus` or `-Device`. | off | switch | user | `win/serve.ps1:239` |
-| `-Model` | serve this file or checkpoint folder in place of the profile's `model:` (`BRILLIANCE_MODEL_PATH`) | the profile's | path | user | `win/serve.ps1:241` |
-| `-ModelName` | with several models in the profile: the one `-Model` or `-Fetch` replaces | the profile's only model | a name under `models:` | user | `win/serve.ps1:242` |
-| `-Fetch` | fetch the file the profile's `# brilliance-fetch:` line names (resumable, SHA-256 checked), then serve it; also each model's drafter its `# brilliance-fetch-draft:` line names | off | switch | user | `win/serve.ps1:243` |
-| `-ModelDir` | with `-Fetch`: the store to fetch into, `<dir>\<owner>\<repo>`; with `-Setup`: the model folder it saves | `BRILLIANCE_HF_CACHE`, else `settings.json`'s `model_dir`, else `%LOCALAPPDATA%\radiance\hf` | folder | user | `win/serve.ps1:244` |
-| `-KeepParts` | with `-Fetch` of a split container: keep the `.part-NN` files after the join | off | switch | user | `win/serve.ps1:245` |
-| `-NoPrompt` | never ask. A model whose `draft-model:` file is missing is warned about (what is missing, the entry's notes, the download and its size) and served without speculation (`BRILLIANCE_MODEL_DRAFT=<model>=off`). Without it a console asks: download the drafter now, or serve without it. A redirected input, `powershell -NonInteractive`, `-Install` and `-WhatIf` never ask either. | off (ask in a console) | switch | user | `win/serve.ps1:247` |
-| `-Draft` | `off` serves a model without its drafter (no speculation); a file serves that drafter in place of its `draft-model:`; for this start only, past the drafter check (`BRILLIANCE_MODEL_DRAFT`). In a profile of several models, `-ModelName` says which. Not with `-Cpu` | none: the profile's `draft-model:` | `off` or a path | user | `win/serve.ps1:250` |
-| `-Sidecar` | a file serves that weight sidecar (a picture tower `rad-sidecar` wrote) in place of a model's `weight-sidecar:`; `off` serves the model without it; for this start only, past the sidecar check (`BRILLIANCE_MODEL_SIDECAR`). In a profile of several models, `-ModelName` says which | none: the profile's `weight-sidecar:` | `off` or a path | user | `win/serve.ps1:253` |
-| `-Install` | register the profile as a Windows service (elevated): copies it to `%ProgramData%\Brilliance\<Name>\`. **Safety:** a profile holding `api-key:` is refused; the key goes in a file only SYSTEM and Administrators read. | off | switch | operator | `win/serve.ps1:231` |
-| `-Uninstall` | stop the service (its drain) and remove it (elevated); the YAML and logs stay | off | switch | operator | `win/serve.ps1:232` |
-| `-Name` | the service's name | `Brilliance-<profile>` | name without `/` or `\` | operator | `win/serve.ps1:234` |
-| `-Manual` | the service starts on demand, not delayed-automatic at boot | off | switch | operator | `win/serve.ps1:235` |
-| `-NoRestart` | no recovery action on a service failure | off (restart once after 2 minutes, not again within a day) | switch | operator | `win/serve.ps1:236` |
-| `-StopTimeoutS` | seconds a service stop (the drain) may take before it is reported; never ended by force | 180 | 1-86400 | operator | `win/serve.ps1:237` |
-| `-WaitS` | with `-Uninstall`: seconds to wait for the drain before deleting | 300 | whole seconds | operator | `win/serve.ps1:238` |
-| `-Update` | update this install to the newest release on its channel: the release's ZIP and its `.sha256` from GitHub, checked before anything is unpacked, unpacked into `versions\<version>` beside the running one, then `current` switched to it. The first update of an unzipped folder turns it into that layout and keeps your files ([README, "Updating"](https://github.com/adamczhang/Brilliance/blob/main/README.md#updating)). Refused while a server from this install runs; never downloads unasked. Takes only `-Rollback`, `-Prerelease`, `-Channel` and `-WhatIf` | off | switch | user | `win/serve.ps1:258` |
-| `-Rollback` | with `-Update`: switch back to the previous version (again: forward) | off | switch | user | `win/serve.ps1:259` |
-| `-ExpectedUpdate` | Dashboard's confirmation fingerprint for the selected update artifact | empty | SHA-256 | developer | `win/serve.ps1:262` |
-| `-Prerelease` | with `-Update`: pre-releases too, this once | off (`settings.json`'s `update_channel`) | switch | user | `win/serve.ps1:260` |
-| `-Channel` | with `-Update` or `-Setup`: save `update_channel` in `settings.json`; pre-releases are offered, and named in the launch notice, only on `prerelease` | `stable` | `stable` \| `prerelease` | user | `win/serve.ps1:261` |
-| `-Setup` | write `user\settings.json`: in a console it lists the cards and asks for the model folder (checked writable, its free space shown), the card order, port, local or network, the key policy, the update channel and check, shows them and writes them, then names a first test and the recommended profile for the card count with its download size. A re-run offers the current values. `-NoPrompt` takes the values from `-ModelDir`, `-Bus`, `-Port`, `-Listen`, `-ApiKey`, `-Channel`, `-UpdateCheck`, `-LogDir` and the profile (the default profile). A file a newer Brilliance wrote is not rewritten | off | switch | user | `win/serve.ps1:264` |
-| `-Show` | with `-Setup`: print each setting's value and where it came from (a switch, the environment, `settings.json`, the default); writes nothing | off | switch | user | `win/serve.ps1:265` |
-| `-UpdateCheck` | with `-Setup`: `update_check`, the launch notice's once-a-day check | on | `on` \| `off` | user | `win/serve.ps1:266` |
-| `-LogDir` | with `-Setup`: `log_dir`, the folder of `-Background`'s default log | this folder | folder | user | `win/serve.ps1:267` |
+| `-Profile` | the profile: a name in `user\profiles\` (yours, searched first) or `profiles\` (`qwen27-preview`), or a path to a YAML file. The first, positional argument. With `-Setup`, the default profile it saves. | `settings.json`'s `profile_default`; required without one (except with `-Update` or `-Setup`) | name or path | user | `win/serve.ps1:225` |
+| `-Bus` | the cards, by PCI bus as Windows shows it (`3`, `0x20`, or `0000:20:00.0`). Translated to HIP indices by asking the HIP runtime. | `HIP_VISIBLE_DEVICES` as the shell set it, else `settings.json`'s `cards` for the profile's card count, else every discrete card (the integrated GPU hidden) | comma-separated buses | user | `win/serve.ps1:229` |
+| `-Device` | the cards by HIP index, as they are. **Safety:** HIP's numbering changes across boots; prefer `-Bus`. | as `-Bus` | comma-separated indices | operator | `win/serve.ps1:230` |
+| `-Listen` | the listen address (`BRILLIANCE_SERVER_HOST`). **Safety:** `0.0.0.0` opens the server to the network; pair it with a firewall rule and a key unless the network is trusted. | `settings.json`'s `listen`, else the profile's address or the engine default (`127.0.0.1`) | IP address, `local` (127.0.0.1) or `lan` (0.0.0.0) | user | `win/serve.ps1:231` |
+| `-Port` | the listen port (`BRILLIANCE_SERVER_PORT`) | `settings.json`'s `port`, else the profile's (8000) | 1-65535 | user | `win/serve.ps1:232` |
+| `-ApiKey` | the key policy (`BRILLIANCE_SERVER_API_KEY`): `off`, `env:NAME` to read the key from variable NAME, or `file:PATH` for a file holding only the key (it reaches radiance in a variable of its own environment, never printed; `-Install` copies it to the service's key file) | `settings.json`'s `api_key`, else the profile's | `off` \| `env:NAME` \| `file:PATH` | user | `win/serve.ps1:233` |
+| `-Check` | validate the profile (`radiance --check`), print the resolved listener and its sources, and exit | off | switch | user | `win/serve.ps1:234` |
+| `-Advise` | plan the profile on the chosen cards twice, in one process and as a process-per-card job (`--plan-only` starts: the model is declared on the cards and no weight is loaded), and print each rank's experts by tier, the pools against the one-process cap, the job's pins against its limit, its host peak against the floor, and one process or one a card with the `host-pool-mib` that pins every off-card expert (`radiance --ppc-advise`). Starts no server. Not with `-Check`, `-WhatIf`, `-Background`, `-Install`, `-Cpu` or `-Ppc` | off | switch | user | `win/serve.ps1:268` |
+| `-AdviseDir` | where `-Advise` writes the two plans' logs, their figures (`plan-one.rank<r>.json`, `plan-ppc.rank<r>.json`) and `advice.json` | `%LOCALAPPDATA%\Brilliance\advise\<profile>` | folder | user | `win/serve.ps1:269` |
+| `-Ppc` | serve with one process a card (`BRILLIANCE_PPC=1` for this start, over the profile's `process-per-card`): a supervisor and one rank process for each card `-Bus` chose; rank r logs to `<log without .log>.rank<r>.log`. Not with `-Cpu`. | off (the profile's) | switch | operator | `win/serve.ps1:237` |
+| `-WhatIf` | print what a start (or `-Install`, `-Uninstall`, `-Fetch`) would do, and do nothing | off | switch | user | `win/serve.ps1:246` |
+| `-Background` | start in a hidden console of its own; stop it with `tools\stop-server.ps1` | off (this console) | switch | user | `win/serve.ps1:235` |
+| `-Log` | with `-Background` or `-Install`: the log file | `radiance-<profile>.log` in `settings.json`'s `log_dir`, else in this folder (`-Background`); `<Name>.log` beside the service's YAML (`-Install`) | path | user | `win/serve.ps1:238` |
+| `-Exe` | the `radiance.exe` to run | `bin\` beside the script, else `build-win\hip\bin` | path | developer | `win/serve.ps1:239` |
+| `-Env` | variables for the server, `NAME=VALUE[,NAME=VALUE]`, over the profile's `# brilliance-env:` lines. Only `GPU_*`, `HIP_*`, `AMD_*`, `BRILLIANCE_*`, `RADIANCE_*`; not `HIP_VISIBLE_DEVICES`, not a name that looks like a secret, no comma in a value. | none | NAME=VALUE list | operator | `win/serve.ps1:242` |
+| `-Cpu` | serve on the CPU: `BRILLIANCE_DEVICE=host`, the host kernels, no drafting. Not with `-Bus` or `-Device`. | off | switch | user | `win/serve.ps1:253` |
+| `-Model` | serve this file or checkpoint folder in place of the profile's `model:` (`BRILLIANCE_MODEL_PATH`) | the profile's | path | user | `win/serve.ps1:254` |
+| `-ModelName` | with several models in the profile: the one `-Model` or `-Fetch` replaces | the profile's only model | a name under `models:` | user | `win/serve.ps1:255` |
+| `-Fetch` | fetch the file the profile's `# brilliance-fetch:` line names (resumable, SHA-256 checked), then serve it; also each model's drafter, weight sidecar, chat template and Looper adapter its `# brilliance-fetch-draft:`, `-sidecar:`, `-template:` and `-adapter:` lines name. With `-Model`, the model is that file and only those companion files are fetched | off | switch | user | `win/serve.ps1:256` |
+| `-ModelDir` | with `-Fetch`: the store to fetch into, `<dir>\<owner>\<repo>`; with `-Setup`: the model folder it saves | `BRILLIANCE_HF_CACHE`, else `settings.json`'s `model_dir`, else `%LOCALAPPDATA%\radiance\hf` | folder | user | `win/serve.ps1:257` |
+| `-KeepParts` | with `-Fetch` of a split container: keep the `.part-NN` files after the join | off | switch | user | `win/serve.ps1:258` |
+| `-NoPrompt` | never ask. A model whose `draft-model:` file is missing is warned about (what is missing, the entry's notes, the download and its size) and served without speculation (`BRILLIANCE_MODEL_DRAFT=<model>=off`). Without it a console asks: download the drafter now, or serve without it. A redirected input, `powershell -NonInteractive`, `-Install` and `-WhatIf` never ask either. | off (ask in a console) | switch | user | `win/serve.ps1:260` |
+| `-Draft` | `off` serves a model without its drafter (no speculation); a file serves that drafter in place of its `draft-model:`; for this start only, past the drafter check (`BRILLIANCE_MODEL_DRAFT`). In a profile of several models, `-ModelName` says which. Not with `-Cpu` | none: the profile's `draft-model:` | `off` or a path | user | `win/serve.ps1:263` |
+| `-Sidecar` | a file serves that weight sidecar (a picture tower `rad-sidecar` wrote) in place of a model's `weight-sidecar:`; `off` serves the model without it; for this start only, past the sidecar check (`BRILLIANCE_MODEL_SIDECAR`). In a profile of several models, `-ModelName` says which | none: the profile's `weight-sidecar:` | `off` or a path | user | `win/serve.ps1:266` |
+| `-EstimateDir` | Desktop GPU memory estimate. Plans one local model with `-Profile`, `-Model` and one decimal PCI `-Bus`. Writes the estimate and logs to this existing folder and exits before opening a listener. | unset | folder | internal | `win/serve.ps1:271` |
+| `-Install` | register the profile as a Windows service (elevated): copies it to `%ProgramData%\Brilliance\<Name>\`. **Safety:** a profile holding `api-key:` is refused; the key goes in a file only SYSTEM and Administrators read. | off | switch | operator | `win/serve.ps1:244` |
+| `-Uninstall` | stop the service (its drain) and remove it (elevated); the YAML and logs stay | off | switch | operator | `win/serve.ps1:245` |
+| `-Name` | the service's name | `Brilliance-<profile>` | name without `/` or `\` | operator | `win/serve.ps1:247` |
+| `-Manual` | the service starts on demand, not delayed-automatic at boot | off | switch | operator | `win/serve.ps1:248` |
+| `-NoRestart` | no recovery action on a service failure | off (restart once after 2 minutes, not again within a day) | switch | operator | `win/serve.ps1:249` |
+| `-StopTimeoutS` | seconds a service stop (the drain) may take before it is reported; never ended by force | 180 | 1-86400 | operator | `win/serve.ps1:250` |
+| `-WaitS` | with `-Uninstall`: seconds to wait for the drain before deleting | 300 | whole seconds | operator | `win/serve.ps1:251` |
+| `-Update` | update this install to the newest release on its channel: the release's ZIP and its `.sha256` from GitHub, checked before anything is unpacked, unpacked into `versions\<version>` beside the running one, then `current` switched to it. The first update of an unzipped folder turns it into that layout and keeps your files ([README, "Updating"](https://github.com/adamczhang/Brilliance/blob/main/README.md#updating)). Refused while a server from this install runs; never downloads unasked. Takes only `-Rollback`, `-Prerelease`, `-Channel` and `-WhatIf` | off | switch | user | `win/serve.ps1:273` |
+| `-Rollback` | with `-Update`: switch back to the previous version (again: forward) | off | switch | user | `win/serve.ps1:274` |
+| `-ExpectedUpdate` | Dashboard's confirmation fingerprint for the selected update artifact | empty | SHA-256 | developer | `win/serve.ps1:277` |
+| `-Prerelease` | with `-Update`: pre-releases too, this once | off (`settings.json`'s `update_channel`) | switch | user | `win/serve.ps1:275` |
+| `-Channel` | with `-Update` or `-Setup`: save `update_channel` in `settings.json`; pre-releases are offered, and named in the launch notice, only on `prerelease` | `stable` | `stable` \| `prerelease` | user | `win/serve.ps1:276` |
+| `-Setup` | write `user\settings.json`: in a console it lists the cards and asks for the model folder (checked writable, its free space shown), the card order, port, local or network, the key policy, the update channel and check, shows them and writes them, then names a first test and the recommended profile for the card count with its download size. A re-run offers the current values. `-NoPrompt` takes the values from `-ModelDir`, `-Bus`, `-Port`, `-Listen`, `-ApiKey`, `-Channel`, `-UpdateCheck`, `-LogDir` and the profile (the default profile). A file a newer Brilliance wrote is not rewritten | off | switch | user | `win/serve.ps1:279` |
+| `-Show` | with `-Setup`: print each setting's value and where it came from (a switch, the environment, `settings.json`, the default); writes nothing | off | switch | user | `win/serve.ps1:280` |
+| `-UpdateCheck` | with `-Setup`: `update_check`, the launch notice's once-a-day check | on | `on` \| `off` | user | `win/serve.ps1:281` |
+| `-LogDir` | with `-Setup`: `log_dir`, the folder of `-Background`'s default log | this folder | folder | user | `win/serve.ps1:282` |
 
 ### Profile comment lines
 
@@ -131,12 +159,13 @@ radiance skips these as comments; `serve.ps1` reads them from the profile.
 
 | Setting | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `# brilliance-env:` | variables `serve.ps1` sets for the server: `NAME=VALUE`, several separated by commas, as many lines as needed, no trailing comment. The same names `-Env` takes; `-Env` overrides. | none | NAME=VALUE list | operator | `win/serve.ps1:1166` |
-| `# brilliance-fetch:` | what `serve.ps1 -Fetch` fetches: `<owner/repo> <revision> [<file>]`; one line a profile | none | repo, revision, optional file | operator | `win/serve.ps1:1248` |
-| `# brilliance-fetch-draft:` | where a model's drafter of its own (its `draft-model:` file) comes from: `<owner/repo> <revision> [<file>]`, inside the model's entry, indented like its keys (so the Sandbox's entry carries it). When the file is missing, a start offers to download it with its size; `-Fetch` fetches it with the model. One line an entry | none: a missing drafter can only be served without | repo, revision, optional file | operator | `win/serve.ps1:1302` |
-| `# brilliance-draft-note:` | a line `serve.ps1` prints when the entry's drafter is missing: the speed it gives, how to make it. Inside the model's entry; as many lines as needed | none | text | operator | `win/serve.ps1:1305` |
-| `# brilliance-fetch-template:` | where a model's chat template file (its `override-chat-template:`, such as ERNIE-5.5's `ernie55-chat-template.jinja`) comes from: `<owner/repo> <revision> <file>`, inside the model's entry. When the profile's path is not there, a file of that name beside the model is used, else `-Fetch` fetches this one (checked like the model), else a copy a complete fetch left in the store; each substitution prints which file it used (`BRILLIANCE_MODEL_TEMPLATE`). A missing one is offered for download in a console; otherwise the start stops, naming this line. To use a template file of your own, point `override-chat-template:` at it (there is no switch for this). One line an entry | none | repo, revision, file | operator | `win/serve.ps1:1522` |
-| `# brilliance-fetch-sidecar:` | where a model's weight sidecar (its `weight-sidecar:` file, such as Mistral Medium 3.5's picture tower) comes from: `<owner/repo> <revision> [<file>]`, inside the model's entry. `-Fetch` fetches it with the model; a missing one is offered for download in a console, and otherwise the start stops naming the repository. One line an entry | none | repo, revision, optional file | operator | `win/serve.ps1:1436` |
+| `# brilliance-env:` | variables `serve.ps1` sets for the server: `NAME=VALUE`, several separated by commas, as many lines as needed, no trailing comment. The same names `-Env` takes; `-Env` overrides. | none | NAME=VALUE list | operator | `win/serve.ps1:1238` |
+| `# brilliance-fetch:` | what `serve.ps1 -Fetch` fetches: `<owner/repo> <revision> [<file>]`; one line a profile. A trailing `[archived]` marks a local-only source: Desktop hides Download and `-Fetch` refuses it. Use `-Model` without `-Fetch` | none | repo, revision, optional file and marker | operator | `win/serve.ps1:1320` |
+| `# brilliance-fetch-draft:` | where a model's drafter of its own (its `draft-model:` file) comes from: `<owner/repo> <revision> [<file>]`, inside the model's entry, indented like its keys (so the Sandbox's entry carries it). When the file is missing, a start offers to download it with its size; `-Fetch` fetches it with the model. One line an entry | none: a missing drafter can only be served without | repo, revision, optional file | operator | `win/serve.ps1:1375` |
+| `# brilliance-draft-note:` | a line `serve.ps1` prints when the entry's drafter is missing: the speed it gives, how to make it. Inside the model's entry; as many lines as needed | none | text | operator | `win/serve.ps1:1378` |
+| `# brilliance-fetch-template:` | where a model's chat template file (its `override-chat-template:`, such as ERNIE-5.5's `ernie55-chat-template.jinja`) comes from: `<owner/repo> <revision> <file>`, inside the model's entry. When the profile's path is not there, a file of that name beside the model is used, else `-Fetch` fetches this one (checked like the model), else a copy a complete fetch left in the store; each substitution prints which file it used (`BRILLIANCE_MODEL_TEMPLATE`). A missing one is offered for download in a console; otherwise the start stops, naming this line. To use a template file of your own, point `override-chat-template:` at it (there is no switch for this). One line an entry | none | repo, revision, file | operator | `win/serve.ps1:1606` |
+| `# brilliance-fetch-sidecar:` | where a model's weight sidecar (its `weight-sidecar:` file, such as Mistral Medium 3.5's picture tower) comes from: `<owner/repo> <revision> [<file>]`, inside the model's entry. `-Fetch` fetches it with the model; a missing one is offered for download in a console, and otherwise the start stops naming the repository. One line an entry | none | repo, revision, optional file | operator | `win/serve.ps1:1520` |
+| `# brilliance-fetch-adapter:` | where a Looper model's adapter (its plugin-options `looper-adapter:`, a `.safetensors` with its same-stem `.json`, docs/LOOP.md) comes from: `<owner/repo> <revision> <file.safetensors>`, inside the model's entry. When the profile's path is not there, a copy found by that repository in the model folders (`<folder>\<owner>\<repo>\<file>`: the `-Fetch` store, the package's `user\models` and `models`, the `hf` folder the profile's path names, the one the model sits in) is used, else `-Fetch` fetches the file and its `.json` (checked like the model); each substitution prints which file it used (`BRILLIANCE_MODEL_ADAPTER`). A missing one is offered for download in a console, and the Desktop app offers it in its download review; otherwise the start stops, naming the file and this line. One line an entry | none | repo, revision, file | operator | `win/serve.ps1:1714` |
 
 ### `user\settings.json`: saved settings
 
@@ -170,19 +199,19 @@ environment and says so; `serve.ps1 -Setup -Show` lists them all with their sour
 
 ### `tools\serve-bg.ps1`: start radiance in a console of its own
 
-For tests and measurements: a hidden console, so `stop-server.ps1` can stop it with Ctrl-Break. Prints the server's process id.
+For tests and measurements: a hidden console, so `stop-server.ps1` can stop it with Ctrl-Break. Prints the server's process id. `serve.ps1 -Background` starts the server through it. To prevent `cmd /v:on` from changing a path, the script exits with status 2 before launch if `-Bin`, `-Config` or `-Log` contains `!` or `%`. Move or rename the folder.
 
 <!-- settings: ps:serve-bg.ps1 -->
 
 | Setting | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `-Bin` | the folder holding `radiance.exe` | required | folder | developer | `win/tools/serve-bg.ps1:16` |
-| `-Config` | the YAML file | required | path | developer | `win/tools/serve-bg.ps1:20` |
-| `-Log` | the log file; it ends with `radiance exit status N` | required | path | developer | `win/tools/serve-bg.ps1:21` |
-| `-Devices` | sets `HIP_VISIBLE_DEVICES` (HIP indices) | the caller's | indices | developer | `win/tools/serve-bg.ps1:22` |
-| `-RadianceHome` | sets `RADIANCE_HOME` | beside the executable | folder | developer | `win/tools/serve-bg.ps1:23` |
-| `-Append` | add to the log rather than start it afresh | off | switch | developer | `win/tools/serve-bg.ps1:25` |
-| `-Ppc` | sets `BRILLIANCE_PPC=1`: a process-per-card job; the id printed is its supervisor's | off | switch | developer | `win/tools/serve-bg.ps1:27` |
+| `-Bin` | the folder holding `radiance.exe` | required | folder | developer | `win/tools/serve-bg.ps1:22` |
+| `-Config` | the YAML file | required | path | developer | `win/tools/serve-bg.ps1:23` |
+| `-Log` | the log file; it ends with `radiance exit status N` | required | path | developer | `win/tools/serve-bg.ps1:24` |
+| `-Devices` | sets `HIP_VISIBLE_DEVICES` (HIP indices) | the caller's | indices | developer | `win/tools/serve-bg.ps1:25` |
+| `-RadianceHome` | sets `RADIANCE_HOME` | beside the executable | folder | developer | `win/tools/serve-bg.ps1:26` |
+| `-Append` | add to the log rather than start it afresh | off | switch | developer | `win/tools/serve-bg.ps1:28` |
+| `-Ppc` | sets `BRILLIANCE_PPC=1`: a process-per-card job; the id printed is its supervisor's | off | switch | developer | `win/tools/serve-bg.ps1:29` |
 
 ### `tools\stop-server.ps1`: stop a server with Ctrl-Break
 
@@ -244,7 +273,32 @@ What `kill -HUP` does on Linux: the running server rereads its `--config` (as `P
 | `-Rev` | the revision (third positional) | main | branch, tag or commit | user | `win/libexec/hfget.ps1:87` |
 | `-Only` | one file of the repo (fourth positional); needed when the repo holds several `.rad` containers | the whole repo | file name | user | `win/libexec/hfget.ps1:88` |
 | `-Plan` | print the plan (commit, files, sizes) and transfer nothing | off | switch | user | `win/libexec/hfget.ps1:89` |
-| `-KeepParts` | a split container (`.rad.part-NN` with `SHA256SUMS`): keep the parts after they are checked and joined | off (the parts are deleted once the joined file checks) | switch | user | `win/libexec/hfget.ps1:90` |
+| `-PlanJson` | Lists file paths and sizes in bytes as JSON for the Desktop download review, then exits before transferring files. | off | switch | internal | `win/libexec/hfget.ps1:90` |
+| `-KeepParts` | a split container (`.rad.part-NN` with `SHA256SUMS`): keep the parts after they are checked and joined | off (the parts are deleted once the joined file checks) | switch | user | `win/libexec/hfget.ps1:91` |
+
+### `tools\validate-rdna4.ps1`: check the package on an RX 9060 or RX 9070 card
+
+Runs the checks `docs\VALIDATE-RDNA4.md` describes on one card, in order, one process at a time: the
+card (its name, VRAM and the VRAM already in use) and its architecture, `device_test`, named
+`r4d_selftest` cases, (with `-Model`) a MiniCPM5-2B load, one chat request and a Ctrl-Break stop, and
+(with `-Qwen4Model`, on a 16 GB card with 32 GB of RAM) the same for `qwen4-35b-1card-16g`. It stops
+before running anything on a card the package is not built for (exit 2). It sorts the card: an RX 9060
+series card (gfx1200) and an RX 9070 series card (gfx1201) get a prefilled issue link for their form; a
+Radeon AI PRO card, the maintainers' own, gets a general check and no issue. It writes `report.md` with
+personal details removed. It downloads nothing, posts nothing and never ends a process by force.
+`tools\validate-gfx1200.ps1`, the kit's 0.4.5 name, runs it with the same arguments.
+
+<!-- settings: ps:validate-rdna4.ps1 -->
+
+| Setting | Meaning | Default | Values | Who | Read at |
+|---|---|---|---|---|---|
+| `-Bus` | the PCI bus of the card to check, as Device Manager shows it | the only discrete card; required with several | decimal bus | user | `win/rdna4/validate-rdna4.ps1:81` |
+| `-Model` | `minicpm5-2b-iq8r.rad` for the model, chat and stop steps | none: those steps are skipped | path | user | `win/rdna4/validate-rdna4.ps1:82` |
+| `-Qwen4Model` | `qwen4-35b-a3b-iq4r-v4-df2.rad` for the qwen4 steps (`qwen4-35b-1card-16g`) | none: those steps are skipped | path | user | `win/rdna4/validate-rdna4.ps1:83` |
+| `-Port` | the loopback port the model steps serve on; it must be free | 8000 | TCP port | user | `win/rdna4/validate-rdna4.ps1:84` |
+| `-Out` | the folder for `report.md` and every step's log | `user\validation\<date-time>` in the package | folder | user | `win/rdna4/validate-rdna4.ps1:85` |
+| `-StepTimeoutMin` | how long one test process may run before the kit stops waiting (exit 4). **Safety:** the process is left running, never ended by force | 20 | whole minutes | user | `win/rdna4/validate-rdna4.ps1:86` |
+| `-IgnoreOtherProcesses` | start although a `radiance`, `r4d_selftest` or `device_test` process is running; only when they use other cards | off | switch | user | `win/rdna4/validate-rdna4.ps1:87` |
 
 ## The YAML profile
 
@@ -267,54 +321,55 @@ Read by `core/fleet/config.cpp`; durations are `250ms`, `30s`, `30m` or `2h`. A 
 | Key | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
 | `server` | the process's level: listening, keys, HTTP limits, `log:`, and the keys marked `server:` below |  | map | user | `core/fleet/config.cpp:78` |
-| `log` | under `server:`: the log level | info | `info` \| `debug` \| `trace` | operator | `core/fleet/config.cpp:397` |
+| `log` | under `server:`: the log level | info | `info` \| `debug` \| `trace` | operator | `core/fleet/config.cpp:398` |
 | `cards` | top level: the cards any model may use; on a model: the cards it may be placed on (ordinals as radiance sees them, after `serve.ps1 -Bus`) | all | `all` \| `[N, ...]`, 0-63 | operator | `core/fleet/config.cpp:75` |
 | `capabilities` | A model's declared capabilities for discovery before loading. | none | mapping | operator | `core/fleet/config.cpp:74` |
-| `capabilities-cache` | Optional server file that remembers a loaded model's capabilities for later discovery. | none | path | operator | `core/fleet/config.cpp:407` |
+| `capabilities-cache` | Optional server file that remembers a loaded model's capabilities for later discovery. | none | path | operator | `core/fleet/config.cpp:408` |
 | `metadata` | Operator metadata included in discovery for this model. | none | mapping | operator | `core/fleet/config.cpp:76` |
 | `plugin-options` | Plugin settings by plugin name and option. A model can override each server-wide value. | none | {plugin: {key: value}} | operator | `core/fleet/config.cpp:76` |
 | `memory` | the memory level: `host-mib`, `disk-tier`, `card-headroom-mib` and the per-card pair, for every model |  | map | operator | `core/fleet/config.cpp:78` |
-| `host-mib` | under `memory:`: pinned host RAM the whole process may hold. **Safety:** pinned memory comes out of the Windows pin budget. | unset (each model's own) | MiB | operator | `core/fleet/config.cpp:657` |
-| `disk-tier` | under `memory:`: the folder for the prefix cache's disk tier and park files | none | folder | operator | `core/fleet/config.cpp:661` |
-| `card-headroom-mib` | under `memory:`: VRAM left free on a card, by card ordinal, in place of `gpu-headroom-mib` there (the card that drives a display). With one TP model it also sizes the split: the card with least room after its own reserve sets the common KV pool, and under `expert_tiered` the other cards put their extra room into resident experts | none | map, as `{0: 4096}` | operator | `core/fleet/config.cpp:679` |
-| `pinned-numa-node` | under `memory:`: the NUMA node pinned host memory prefers, in place of the node nearest each card. **Windows:** no effect; only the Linux AQL backend places pinned memory by node. | unset (each card's own) | node number, 0-1023 | operator | `core/fleet/config.cpp:665` |
-| `queue-reserve` | under `memory:`: the hardware queues each card keeps ready for a model coming back. **Windows:** no effect; the native HIP backend opens no queues of its own. | 8 | 1-24 | operator | `core/fleet/config.cpp:675` |
-| `expert-split` | a model (or `defaults:`) | the routed experts a layer each rank holds, comma-separated in rank order, even counts summing to the model's (deepseek41, glm5next). Replaces `RADIANCE_EXPERT_SPLIT` | the even split | comma-separated counts | developer | `core/config.cpp:1875` |
-| `weight-sidecar` | a model (or `defaults:`) | A replacing sidecar supplies entries of the same name and logical shape in another encoding (`rad-sidecar` writes one). An extension sidecar (`sidecar.kind` extension) adds entries and metadata and can serve beside a separate drafter. `rad-sidecar MODEL.rad --mmproj GGUF -o FILE` writes a Pixtral extension sidecar for Mistral Medium 3.5. The engine refuses overlapping entry names and conflicting metadata for an extension. Sidecar weights load into pools | none | path | developer | `core/config.cpp:1880` |
+| `host-mib` | under `memory:`: Fleet's soft host budget for loads and parking. **Safety:** the process pin limit and Fleet's 8 GiB Available floor still apply. | 75% of host RAM, capped by the pin limit | MiB | operator | `core/fleet/config.cpp:672` |
+| `disk-tier` | under `memory:`: the folder for the prefix cache's disk tier and park files | none | folder | operator | `core/fleet/config.cpp:676` |
+| `card-headroom-mib` | under `memory:`: VRAM left free on a card, by card ordinal, in place of `gpu-headroom-mib` there (the card that drives a display). With one TP model it also sizes the split: the card with least room after its own reserve sets the common KV pool, and under `expert_tiered` the other cards put their extra room into resident experts | none | map, as `{0: 4096}` | operator | `core/fleet/config.cpp:694` |
+| `pinned-numa-node` | under `memory:`: the NUMA node pinned host memory prefers, in place of the node nearest each card. **Windows:** no effect; only the Linux AQL backend places pinned memory by node. | unset (each card's own) | node number, 0-1023 | operator | `core/fleet/config.cpp:680` |
+| `queue-reserve` | under `memory:`: the hardware queues each card keeps ready for a model coming back. **Windows:** no effect; the native HIP backend opens no queues of its own. | 8 | 1-24 | operator | `core/fleet/config.cpp:690` |
+| `expert-split` | a model (or `defaults:`) | the routed experts a layer each rank holds, comma-separated in rank order, even counts summing to the model's (deepseek41, glm5next). Replaces `RADIANCE_EXPERT_SPLIT` | the even split | comma-separated counts | developer | `core/config.cpp:1894` |
+| `weight-sidecar` | a model (or `defaults:`) | A replacing sidecar supplies entries of the same name and logical shape in another encoding (`rad-sidecar` writes one). An extension sidecar (`sidecar.kind` extension) adds entries and metadata and can serve beside a separate drafter. `rad-sidecar MODEL.rad --mmproj GGUF -o FILE` writes a Pixtral extension sidecar for Mistral Medium 3.5. The engine refuses overlapping entry names and conflicting metadata for an extension. Sidecar weights load into pools | none | path | developer | `core/config.cpp:1899` |
 | `control-vector-file` | Path to the model's control-vector GGUF. An invalid file refuses startup. | discovery | path | operator | `core/config.cpp:1072` |
-| `draft-depth-lawless` | Cap drafts verified per row of a coupled block drafter when the row has no draft law. | 0 (off) | 0 to 16 | operator | `core/config.cpp:1361` |
+| `draft-depth-lawless` | Cap drafts verified per row of a coupled block drafter when the row has no draft law. | 0 (off) | 0 to 16 | operator | `core/config.cpp:1366` |
 | `scheduler` | the fleet scheduler's level |  | map | operator | `core/fleet/config.cpp:78` |
-| `load-timeout` | under `scheduler:`: how long a request waits for its model to load | 120s | duration | operator | `core/fleet/config.cpp:704` |
-| `swap-hold` | under `scheduler:`: while another model waits to load, a busy model that would be evicted is held until it has no active or queued requests, up to this long into the waiter's wait; then eviction proceeds. Must be below `load-timeout`. A pinned or held model is never a candidate anyway | 0 (off) | duration | operator | `core/fleet/config.cpp:706` |
-| `drain-timeout` | under `scheduler:`: how long a model being evicted may finish its requests | 30s | duration | operator | `core/fleet/config.cpp:705` |
-| `keepalive` | under `scheduler:`: the SSE comment interval while a request waits | 10s | duration | operator | `core/fleet/config.cpp:707` |
-| `stuck-exit` | under `scheduler:`: a device stuck this long ends the process; 0 never | 60s | duration | operator | `core/fleet/config.cpp:708` |
-| `warm-up` | under `scheduler:`: fill free VRAM, then host RAM, with models at start | true | true \| false | operator | `core/fleet/config.cpp:709` |
-| `max-in-flight` | under `scheduler:` or on a model: cap the requests admitted at once (new admissions wait; running ones are never evicted); live with `POST /admin/max-in-flight` | `max-num-seqs` | 1 to 4096 | operator | `core/fleet/config.cpp:710` |
+| `load-timeout` | under `scheduler:`: how long a request waits for its model to load | 120s | duration | operator | `core/fleet/config.cpp:719` |
+| `swap-hold` | under `scheduler:`: while another model waits to load, a busy model that would be evicted is held until it has no active or queued requests, up to this long into the waiter's wait; then eviction proceeds. Must be below `load-timeout`. A pinned or held model is never a candidate anyway | 0 (off) | duration | operator | `core/fleet/config.cpp:721` |
+| `drain-timeout` | under `scheduler:`: how long a model being evicted may finish its requests | 30s | duration | operator | `core/fleet/config.cpp:720` |
+| `keepalive` | under `scheduler:`: the SSE comment interval while a request waits | 10s | duration | operator | `core/fleet/config.cpp:722` |
+| `stuck-exit` | under `scheduler:`: a device stuck this long ends the process; 0 never | 60s | duration | operator | `core/fleet/config.cpp:723` |
+| `warm-up` | under `scheduler:`: fill free VRAM, then host RAM, with models at start | true | true \| false | operator | `core/fleet/config.cpp:724` |
+| `max-in-flight` | under `scheduler:` or on a model: cap the requests admitted at once (new admissions wait; running ones are never evicted); live with `POST /admin/max-in-flight` | `max-num-seqs` | 1 to 4096 | operator | `core/fleet/config.cpp:725` |
 | `defaults` | any model key, merged under every model (not `aliases` or `cards`) |  | map | operator | `core/fleet/config.cpp:78` |
 | `models` | the models, by name: the name is the model id requests use | required | map of name to model keys | user | `core/fleet/config.cpp:78` |
 | `aliases` | on a model: more ids for it | none | list of names | user | `core/fleet/config.cpp:74` |
 | `pool` | on a model with no model source: a virtual id, its members tried in order, the first resident one answering (`via` names the id asked) | none | list of model names | operator | `core/fleet/config.cpp:74` |
 | `balance` | With pool, route to the resident member with the fewest requests in flight. Ties use list order. | false | true \| false | operator | `core/fleet/config.cpp:74` |
+| `pool-spill` | On a virtual pool, start routing to another available member when a resident member is holding this many requests. Zero disables spill. | 0 | whole number | operator | `core/fleet/config.cpp:811` |
 | `preload` | On a model or defaults, control whether it loads before the listener opens. Auto loads a pinned or sole model. | auto | auto \| true \| false | operator | `core/fleet/config.cpp:75` |
 | `priority` | on a model: higher keeps VRAM and takes flex from lower | 0 | whole number | operator | `core/fleet/config.cpp:74` |
 | `pin` | on a model: never leaves VRAM | false | true \| false | operator | `core/fleet/config.cpp:75` |
 | `ttl` | on a model: park after this long without requests | never | duration | operator | `core/fleet/config.cpp:75` |
 | `flex` | on a model: how far its KV and experts may shrink and grow for others: `{kv: {...}, experts: {...}}` | none | map | operator | `core/fleet/config.cpp:75` |
-| `kv` | under `flex:`: the KV range: `min-tokens`, `max-tokens`, `weight` |  | map | operator | `core/fleet/config.cpp:987` |
-| `min-tokens` | under `flex: kv:`: the fewest KV tokens |  | whole number | operator | `core/fleet/config.cpp:993` |
-| `max-tokens` | under `flex: kv:`: the most KV tokens |  | whole number | operator | `core/fleet/config.cpp:994` |
-| `weight` | under `flex: kv:`: its share when KV is divided |  | number | operator | `core/fleet/config.cpp:995` |
-| `experts` | under `flex:`: the expert range: `min-mib`, `max-mib` |  | map | operator | `core/fleet/config.cpp:987` |
-| `min-mib` | under `flex: experts:`: the least expert VRAM |  | MiB | operator | `core/fleet/config.cpp:999` |
-| `max-mib` | under `flex: experts:`: the most expert VRAM |  | MiB | operator | `core/fleet/config.cpp:1000` |
+| `kv` | under `flex:`: the KV range: `min-tokens`, `max-tokens`, `weight` |  | map | operator | `core/fleet/config.cpp:1013` |
+| `min-tokens` | under `flex: kv:`: the fewest KV tokens |  | whole number | operator | `core/fleet/config.cpp:1019` |
+| `max-tokens` | under `flex: kv:`: the most KV tokens |  | whole number | operator | `core/fleet/config.cpp:1020` |
+| `weight` | under `flex: kv:`: its share when KV is divided |  | number | operator | `core/fleet/config.cpp:1021` |
+| `experts` | under `flex:`: the expert range: `min-mib`, `max-mib` |  | map | operator | `core/fleet/config.cpp:1013` |
+| `min-mib` | under `flex: experts:`: the least expert VRAM |  | MiB | operator | `core/fleet/config.cpp:1025` |
+| `max-mib` | under `flex: experts:`: the most expert VRAM |  | MiB | operator | `core/fleet/config.cpp:1026` |
 | `park` | on a model: how it parks: `{vram: ..., ram: ..., restore: ...}` |  | map | operator | `core/fleet/config.cpp:75` |
-| `vram` | under `park:`: what stays on the card | none | `none` \| `statics` \| MiB | operator | `core/fleet/config.cpp:1033` |
-| `ram` | under `park:`: whether a parked model's weights go to host RAM | allowed | `required` \| `allowed` \| `never` | operator | `core/fleet/config.cpp:1033` |
-| `restore` | under `park:`: how it comes back | auto | `auto` \| `full` \| `live` | operator | `core/fleet/config.cpp:1033` |
+| `vram` | under `park:`: what stays on the card | none | `none` \| `statics` \| MiB | operator | `core/fleet/config.cpp:1059` |
+| `ram` | under `park:`: whether a parked model's weights go to host RAM | allowed | `required` \| `allowed` \| `never` | operator | `core/fleet/config.cpp:1059` |
+| `restore` | under `park:`: how it comes back | auto | `auto` \| `full` \| `live` | operator | `core/fleet/config.cpp:1059` |
 | `groups` | named groups of models: `together:` (loaded and parked together) or `exclusive:` (never resident at once) | none | map | operator | `core/fleet/config.cpp:79` |
-| `together` | under a group: models loaded and parked together |  | list of names | operator | `core/fleet/config.cpp:773` |
-| `exclusive` | under a group: models never resident at the same time |  | list of names | operator | `core/fleet/config.cpp:774` |
+| `together` | under a group: models loaded and parked together |  | list of names | operator | `core/fleet/config.cpp:788` |
+| `exclusive` | under a group: models never resident at the same time |  | list of names | operator | `core/fleet/config.cpp:789` |
 
 ### Model, files and chat template
 
@@ -325,14 +380,15 @@ Read by `core/fleet/config.cpp`; durations are `250ms`, `30s`, `30m` or `2h`. A 
 | `model` | a model (or `defaults:`) | the .rad container, a checkpoint served as it stands, or a Hugging Face repo id (owner/name), fetched before startup | none (required) | path | user | `core/config.cpp:639` |
 | `model-revision` | a model (or `defaults:`) | the hub revision -- a branch, tag, full commit sha or refs/pr/N -- a repo id is fetched at; default the repo's moving main branch | main | branch, tag, commit or refs/pr/N | user | `core/config.cpp:646` |
 | `download-dir` | `server:` | where a repo id is fetched to; default $XDG_CACHE_HOME/radiance/hf, else ~/.cache/radiance/hf | $XDG_CACHE_HOME/radiance/hf, else ~/ | folder | user | `core/config.cpp:642` |
-| `radiance-home` | `server:` | where kernels/, architectures/ and quantizers/ live; several homes separated by ':' are searched in order, the first winning | beside the executable (`share\radiance` in a package); else `RADIANCE_HOME` | folders separated by `:` | developer | `core/config.cpp:650` |
+| `radiance-home` | `server:` | where kernels/, architectures/ and quantizers/ live; several homes are searched in order, the first winning (a plugin an earlier home has shadows a later one's) | `RADIANCE_HOME` when it is set; else beside the executable (`share\radiance` in a package, `radiance_home` in a build tree) | folders separated by `;` on Windows (`:` elsewhere) | developer | `core/config.cpp:650` |
 | `kernels` | `server:` | the kernel libraries to use, separated by ',' or ':', first wins; unnamed ones are not loaded. Default: every library found | every library found; else `RADIANCE_KERNELS` | comma-separated list | developer | `core/config.cpp:654` |
-| `terms-file` | `server:` | the terms of use GET /terms serves, a UTF-8 file (.html or .htm as HTML, else plain text); an unreadable or empty file stops startup. Default: the built-in template (TERMS-OF-USE.md) | the built-in template | path | operator | `core/config.cpp:1452` |
-| `generation-config` | a model (or `defaults:`) | a generation_config.json whose sampler settings become the default for requests that send none. Without it a <model>.generation.json beside the container is used, then the container's own generation.* metadata, then the built-in defaults | the container's | path | operator | `core/config.cpp:1508` |
-| `override-chat-template` | a model (or `defaults:`) | a Jinja chat template file, used in place of the one the container carries | the container's template | path | operator | `core/config.cpp:1514` |
-| `override-add-bos` | a model (or `defaults:`) | true or false: whether a raw prompt (`/completion`, `/v1/completions`, infill, `/tokenize`) gets a BOS token in front, in place of the container's tokenizer rule; a prompt that already opens with BOS gets no second one. `deepseek41-*` set it true (DeepSeek-V4.1's tokenizer adds none) | the container's rule | true or false | operator | `core/config.cpp:1517` |
-| `chat-template-kwargs` | a model (or `defaults:`) | variables handed to the chat template on every chat request: a JSON object, or @FILE to read one. Repeatable, a later key replacing an earlier one. A key the request's own chat_template_kwargs names is the request's, and a request that says anything about thinking replaces enable_thinking and reasoning_effort here | none | JSON | operator | `core/config.cpp:1641` |
-| `reasoning-format` | a model (or `defaults:`) | auto (default): a reasoning block comes back as reasoning_content. none: it stays inline in content | auto | a mode | operator | `core/config.cpp:1649` |
+| `terms-file` | `server:` | the terms of use GET /terms serves, a UTF-8 file (.html or .htm as HTML, else plain text); an unreadable or empty file stops startup. Default: the built-in template (TERMS-OF-USE.md) | the built-in template | path | operator | `core/config.cpp:1457` |
+| `generation-config` | a model (or `defaults:`) | a generation_config.json whose sampler settings become the default for requests that send none. Without it a <model>.generation.json beside the container is used, then the container's own generation.* metadata, then the built-in defaults | the container's | path | operator | `core/config.cpp:1513` |
+| `override-chat-template` | a model (or `defaults:`) | a Jinja chat template file, used in place of the one the container carries | the container's template | path | operator | `core/config.cpp:1519` |
+| `override-add-bos` | a model (or `defaults:`) | true or false: whether a raw prompt (`/completion`, `/v1/completions`, infill, `/tokenize`) gets a BOS token in front, in place of the container's tokenizer rule; a prompt that already opens with BOS gets no second one. `deepseek41-*` set it true (DeepSeek-V4.1's tokenizer adds none) | the container's rule | true or false | operator | `core/config.cpp:1522` |
+| `voice-dir` | Directory with named WAV clips and a `prompt_text` transcript file for speech generation. Windows speech synthesis is unavailable. | none | path | operator | `core/config.cpp:1537` |
+| `chat-template-kwargs` | a model (or `defaults:`) | variables handed to the chat template on every chat request: a JSON object, or @FILE to read one. Repeatable, a later key replacing an earlier one. A key the request's own chat_template_kwargs names is the request's, and a request that says anything about thinking replaces enable_thinking and reasoning_effort here | none | JSON | operator | `core/config.cpp:1660` |
+| `reasoning-format` | a model (or `defaults:`) | auto (default): a reasoning block comes back as reasoning_content. none: it stays inline in content | auto | a mode | operator | `core/config.cpp:1668` |
 | `rope-scaling` | a model (or `defaults:`) | yarn:FACTOR[:ORIG]: static YaRN over the container's own rotary keys, no reconvert (docs/YARN.md); none: off | none | spec | operator | `core/config.cpp:814` |
 
 ### Listening, keys and HTTP limits (under `server:`)
@@ -341,23 +397,23 @@ Read by `core/fleet/config.cpp`; durations are `250ms`, `30s`, `30m` or `2h`. A 
 
 | Key | Level | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|---|
-| `host` | `server:` | listen address. Serving beyond loopback requires an explicit address here or `serve.ps1 -Listen`. **Safety:** `0.0.0.0` listens on every IPv4 interface. A keyless listener beyond loopback logs a startup warning. | 127.0.0.1 | IP address or host name | user | `core/config.cpp:1429` |
-| `port` | `server:` | listen port | 8000 | whole number | user | `core/config.cpp:1430` |
-| `api-key` | `server:` | require Authorization: Bearer KEY or X-Api-Key: KEY on every request but /health, /v1/health, /ping (the status alone), the dashboard page and /terms **Safety:** a key written into a file. Prefer `api-key-env`; `serve.ps1 -Install` refuses a profile that holds one. | none | text | operator | `core/config.cpp:1431` |
-| `api-key-env` | `server:` | read the API key from the named environment variable; keeps it off the command line, where every process on the machine can read it An unset or empty variable stops startup rather than serving without a key. | none | name | user | `core/config.cpp:1439` |
-| `allow-host` | `server:` | a Host name the keyless loopback-only routes (/diagnostics, /admin/control-vector, the LoRA and session admin) accept besides localhost; repeatable Widens the keyless loopback-only admin routes to another Host name. | none (localhost only) | name | operator | `core/config.cpp:1443` |
-| `trusted-proxy` | `server:` | a network whose sockets may name the client behind them via X-Forwarded-For, for the log; vouching changes attribution, never access; repeatable Changes log attribution only, never access. | none | network (CIDR) | operator | `core/config.cpp:1474` |
-| `http-threads` | `server:` | HTTP workers kept while idle (default: one per core, at least 4) | one per core, at least 4 | whole number | operator | `core/config.cpp:1654` |
-| `read-timeout` | `server:` | seconds a client may go silent while sending a request (default 30) | 30 | seconds | operator | `core/config.cpp:1656` |
-| `write-timeout` | `server:` | seconds one write to a client may block (default 600) | 600 | seconds | operator | `core/config.cpp:1658` |
-| `keep-alive-timeout` | `server:` | seconds an idle connection is held open between requests (default 5) | 5 | seconds | operator | `core/config.cpp:1660` |
-| `max-body-mib` | `server:` | the largest request body; images and video arrive base64 inside it (default 512) | 512 | whole number | operator | `core/config.cpp:1662` |
-| `retry-after` | `server:` | the Retry-After a 429 carries, in seconds (default 1) | 1 | seconds | operator | `core/config.cpp:1665` |
-| `no-cors` | `server:` | send no CORS headers, so a page on another origin cannot read the API | false (CORS on) | true \| false (a switch) | operator | `core/config.cpp:1667` |
-| `strict-api` | `server:` | refuse a request field the server does not know with a 400 naming it. Off, unknown fields are ignored and named in the `X-Radiance-Ignored-Fields` response header | false (ignored) | true \| false (a switch) | operator | `core/config.cpp:1693` |
-| `process-per-card` | `server:` | serve the model with one process a card under a supervisor that never loads HIP, so each process may pin up to its one card's shared-memory budget less 2 GiB (PPC-1, `win\MEMORY-MANAGEMENT.md`). One model, tp 2 to 8; the model's own drafter (`num-speculative-tokens`, a block drafter's chain or a serial head) is carried; prompt lookup alone (`--spec-ngram`), `--draft-coupling`, tree drafters, the host prefix tier, LoRA, `p2p: on`, `tp-wire: wht6`, control vectors and `--expert-stats` are refused by name. `BRILLIANCE_PPC` overrides it either way | false | true \| false (a switch) | operator | `core/config.cpp:1670` |
-| `ppc-pin-limit-gib` | `server:` | the most a process-per-card job pins over all its processes (the mailbox sections counted once). With `BRILLIANCE_PPC_PIN_LIMIT_GIB` the lower wins; it only lowers: above the default (the ranks' own caps, and Available RAM less the floor and the processes' allowances) it is clamped with a warning. A plan past it is refused before any pin, naming the largest pool a rank that fits | the job's default | GiB above 0 | operator | `core/config.cpp:1676` |
-| `live` | `server:` | the live view: cards, throughput, draft acceptance, the expert plane. Redirected it prints one greppable key=value line instead | false | true \| false (a switch) | user | `core/config.cpp:1904` |
+| `host` | `server:` | listen address. Serving beyond loopback requires an explicit address here or `serve.ps1 -Listen`. **Safety:** `0.0.0.0` listens on every IPv4 interface. A keyless listener beyond loopback logs a startup warning. | 127.0.0.1 | IP address or host name | user | `core/config.cpp:1434` |
+| `port` | `server:` | listen port | 8000 | whole number | user | `core/config.cpp:1435` |
+| `api-key` | `server:` | require Authorization: Bearer KEY or X-Api-Key: KEY on every request but /health, /v1/health, /ping (the status alone), the dashboard page and /terms **Safety:** a key written into a file. Prefer `api-key-env`; `serve.ps1 -Install` refuses a profile that holds one. | none | text | operator | `core/config.cpp:1436` |
+| `api-key-env` | `server:` | read the API key from the named environment variable; keeps it off the command line, where every process on the machine can read it An unset or empty variable stops startup rather than serving without a key. | none | name | user | `core/config.cpp:1444` |
+| `allow-host` | `server:` | a Host name the keyless loopback-only routes (/diagnostics, /admin/control-vector, the LoRA and session admin) accept besides localhost; repeatable Widens the keyless loopback-only admin routes to another Host name. | none (localhost only) | name | operator | `core/config.cpp:1448` |
+| `trusted-proxy` | `server:` | a network whose sockets may name the client behind them via X-Forwarded-For, for the log; vouching changes attribution, never access; repeatable Changes log attribution only, never access. | none | network (CIDR) | operator | `core/config.cpp:1479` |
+| `http-threads` | `server:` | HTTP workers kept while idle (default: one per core, at least 4) | one per core, at least 4 | whole number | operator | `core/config.cpp:1673` |
+| `read-timeout` | `server:` | seconds a client may go silent while sending a request (default 30) | 30 | seconds | operator | `core/config.cpp:1675` |
+| `write-timeout` | `server:` | seconds one write to a client may block (default 600) | 600 | seconds | operator | `core/config.cpp:1677` |
+| `keep-alive-timeout` | `server:` | seconds an idle connection is held open between requests (default 5) | 5 | seconds | operator | `core/config.cpp:1679` |
+| `max-body-mib` | `server:` | the largest request body; images and video arrive base64 inside it (default 512) | 512 | whole number | operator | `core/config.cpp:1681` |
+| `retry-after` | `server:` | the Retry-After a 429 carries, in seconds (default 1) | 1 | seconds | operator | `core/config.cpp:1684` |
+| `no-cors` | `server:` | send no CORS headers, so a page on another origin cannot read the API | false (CORS on) | true \| false (a switch) | operator | `core/config.cpp:1686` |
+| `strict-api` | `server:` | refuse a request field the server does not know with a 400 naming it. Off, unknown fields are ignored and named in the `X-Radiance-Ignored-Fields` response header | false (ignored) | true \| false (a switch) | operator | `core/config.cpp:1712` |
+| `process-per-card` | `server:` | serve the model with one process a card under a supervisor that never loads HIP, so each process may pin up to its one card's shared-memory budget less 2 GiB (PPC-1, `win\MEMORY-MANAGEMENT.md`). One model, tp 2 to 8; the model's own drafter (`num-speculative-tokens`, a block drafter's chain or a serial head) is carried; prompt lookup alone (`--spec-ngram`), `--draft-coupling`, tree drafters, the host prefix tier, LoRA, `p2p: on`, `tp-wire: wht6`, control vectors and `--expert-stats` are refused by name. `BRILLIANCE_PPC` overrides it either way | false | true \| false (a switch) | operator | `core/config.cpp:1689` |
+| `ppc-pin-limit-gib` | `server:` | the most a process-per-card job pins over all its processes (each mailbox section counted once per process registering it). With `BRILLIANCE_PPC_PIN_LIMIT_GIB` the lower wins; it only lowers: above the default (the ranks' own caps, and Available RAM less the floor and the processes' allowances) it is clamped with a warning. A plan past it is refused before any pin, naming the largest equal pool per rank that fits | the job's default | GiB above 0 | operator | `core/config.cpp:1695` |
+| `live` | `server:` | the live view: cards, throughput, draft acceptance, the expert plane. Redirected it prints one greppable key=value line instead | false | true \| false (a switch) | user | `core/config.cpp:1916` |
 
 **A taken port is refused.** The server binds its `host` and `port` exclusively. If another server, or any
 other program, already listens on them, the start stops before serving, with
@@ -403,12 +459,12 @@ on Windows.
 | `vision-tower-placement` | a model (or `defaults:`) | vram (default) \| ram: where the encoder towers live (the vision tower; the audio encoder too). ram pins them in host memory beside host-pool-mib, read over the link once an image, and gives their VRAM to the KV cache | vram | vram \| ram | operator | `core/config.cpp:881` |
 | `ngram-placement` | a model (or `defaults:`) | auto (default) \| vram \| ram \| disk: where an n-gram embedding table lives (Qwen3.8-Flash-Next: 47.7 GiB). vram puts all of it on every card; ram copies it into host memory at load, pinned for the cards to read (locked, where only a host kernel reads it); disk reads its rows from the container on the host. auto takes the first of the three that holds it: a RAM copy only with the larger of 6 GiB and the host headroom left free beside it, and on Windows never for a table larger than a quarter of RAM where the host gather can read the file (its rows are prefetched, so a cold prefill runs at the warm speed). An explicit ram keeps only the host headroom, as before. ram=DIR makes the pinned copy a file in DIR (a tmpfs) mapped shared, so two engines on separate cards hold one table: the first fills it, the last to exit deletes it | auto | auto \| vram \| ram \| disk | operator | `core/config.cpp:896` |
 | `ngram-warm` | a model (or `defaults:`) | read an n-gram table on the disk tier once at load into the OS file cache (Windows, where the gather reads the container's mapping). The cache remains reclaimable. Startup skips warming and logs why unless available memory covers the table plus the larger of 6 GiB and the configured host headroom. | false | true \| false (a switch) | operator | `core/config.cpp:916` |
-| `weights-disk-tier` | a model (or `defaults:`) | read weights that fit neither VRAM nor the host pool from the container on disk (O_DIRECT) -- the file tier, units on Tier::SSD; a routed expert is read a layer at a time, so a step is paced by the drive | false | true \| false (a switch) | operator | `core/config.cpp:923` |
+| `weights-disk-tier` | a model (or `defaults:`) | read weights that fit neither VRAM nor the host pool from the container on disk (O_DIRECT) -- the file tier, units on Tier::SSD; a routed expert is read a layer at a time, so a step is paced by the drive. On Windows, explicitly setting false also prevents the automatic disk fallback on eligible one-card loads | false | true \| false (a switch) | operator | `core/config.cpp:923` |
 | `weights-file-relayout` | a model (or `defaults:`) | with weights-disk-tier, let the file tier take a routed expert whose kernel relays its container planes: read and relaid on every read (one whole, unsharded expert at a time) | false | true \| false (a switch) | operator | `core/config.cpp:929` |
 | `expert-ram-mib` | a model (or `defaults:`) | with weights-disk-tier, keep up to N MiB (all ranks together) of the routed experts the cards and the host pool cannot hold in ordinary RAM, read and relaid once at load; a step copies them through the pinned read windows, and the rest stay on the drive. Refused unless 6 GiB of RAM stays free. | 0 | whole number | operator | `core/config.cpp:934` |
-| `expert-profile` | a model (or `defaults:`) | rank the expert plane by this radiance-expert-stats JSON's decode counts instead of the container's activation profile, which is prefill-heavy: decode-hot experts differ. The planner keeps the hottest resident; expert-pin-top makes a chosen slice unmovable. Brilliance: a relative path is taken from the YAML file's folder (a profile's expert profile ships beside it in `profiles\`) | none | file | operator | `core/config.cpp:1884` |
-| `expert-pin-top` | a model (or `defaults:`) | pin the hottest fraction F of the routed experts (0 < F <= 1) by expert-profile's share: heat never demotes them, so the decode-hot set stays resident while the rest streams. 0 is off | 0 (off) | number | operator | `core/config.cpp:1890` |
-| `draft-expert-placement` | a model (or `defaults:`) | where a draft head's (MTP/DSpark) routed experts live. host pins them in the host pool before any strategy runs, read in place like a pooled expert: the drafter's experts fit beside a trunk that already fills the card, instead of the strategy having to make room on the card. auto (the default) leaves them to the strategy | auto | auto \| host | operator | `core/config.cpp:1896` |
+| `expert-profile` | a model (or `defaults:`) | rank the expert plane by this radiance-expert-stats JSON's decode counts instead of the container's activation profile, which is prefill-heavy: decode-hot experts differ. The planner keeps the hottest resident; expert-pin-top makes a chosen slice unmovable. Brilliance: a relative path is taken from the YAML file's folder (a profile's expert profile ships beside it in `profiles\`) | none | file | operator | `core/config.cpp:1903` |
+| `expert-pin-top` | a model (or `defaults:`) | pin the hottest fraction F of the routed experts (0 < F <= 1) by expert-profile's share: heat never demotes them, so the decode-hot set stays resident while the rest streams. 0 is off | 0 (off) | number | operator | `core/config.cpp:1909` |
+| `draft-expert-placement` | a model (or `defaults:`) | where a draft head's (MTP/DSpark) routed experts live. host pins them in the host pool before any strategy runs, read in place like a pooled expert: the drafter's experts fit beside a trunk that already fills the card, instead of the strategy having to make room on the card. vram (RadianceErnie55) reserves card room for them at bring-up and pins them resident there ahead of the profiled trunk experts (multi-layer DSpark drafters; the start logs how many it pinned). auto (the default) leaves them to the strategy | auto | auto \| vram \| host | operator | `core/config.cpp:1915` |
 | `deterministic` | a model (or `defaults:`) | pin placement to the plan the loader made, so the resident set cannot change under the heat engine. The sampler is already order-independent and needs no pinning; note that this does NOT make the engine bit-reproducible across batch positions Not bit-reproducible across batch positions. | false | true \| false (a switch) | operator | `core/config.cpp:1099` |
 | `prefill-stage` | a model (or `defaults:`) | auto (default) \| on -- on also runs the prefill stager on a static plan (`deterministic: true`): a ring of two layers' pooled experts, kept out of the experts' VRAM, into which a prompt step of more than the largest arena level (1,024 tokens at 2,048 batched tokens) copies each routed layer ahead of it instead of the GEMMs reading the pinned pool in place. Output is bit-identical either way; the ring is refused, with an I line, when the experts it displaces would not fit the host pool. auto runs the stager only on a dynamic plan, as before; on changes nothing on a dynamic plan. Any tiered profile may opt in, process-per-card or one process. With `weights-disk-tier` and the dense weights on the card, on also charges the file tier's staging at the routed experts' width, so the pool holds the experts the ring displaces (placement differs from auto; output does not). | auto | auto \| on | operator | `core/config.cpp:1105` |
 | `copyless-residents` | a model (or `defaults:`) | keep a host copy of every movable expert for life (seeded at load), so demoting one is a drop with no card-to-host copy. The host pool must hold the whole expert plane. New in Radiance 2.6 **Safety:** pinned host memory for the whole expert plane, from the same budget as `host-pool-mib`. | false (the overflow pool) | true \| false (a switch) | operator | `core/config.cpp:1119` |
@@ -449,14 +505,15 @@ on Windows.
 | `prefix-cache-mib` | a model (or `defaults:`) | copy finished conversations' KV to host memory, up to N MiB, so their VRAM can go to experts and a return restores instead of re-prefilling. A full tier drops its least recently used entries. 0 is off. Off while a KV group streams (kv-resident) **Safety:** pinned host memory, from the same budget as `host-pool-mib`. | 0 (off) | whole number | operator | `core/config.cpp:953` |
 | `tier-restore` | a model (or `defaults:`) | how a restore from the host tier (`prefix-cache-mib`) meets the step. `sync`: the step that reads the restored conversation waits for its copy. `async` (upstream #863): the returning request waits while the copy lands and requests already in VRAM keep decoding; it is admitted on the first step after every card's copy has landed. Not used on a handoff prefill end (`handoff-pool-mib`, `handoff-p2p-mib`). Not measured on Windows yet | sync | sync \| async | operator | `core/config.cpp:960` |
 | `prefix-cache-ttl` | a model (or `defaults:`) | seconds a cached conversation no request uses is kept, in VRAM or host memory (default 3600). 0 keeps it until the memory is wanted | 3600 | seconds | operator | `core/config.cpp:967` |
-| `no-prefix-cache` | a model (or `defaults:`) | disable prefix caching | false (prefix caching on) | true \| false (a switch) | operator | `core/config.cpp:1214` |
-| `prefix-resume` | a model (or `defaults:`) | where a prefix hit resumes: exact (default) only where an idle server's cold prefill of the prompt starts a chunk, so the hit answers bit-identically to a cold run; nearest at the deepest snapshot, up to a chunk less to re-prefill | exact | a mode | operator | `core/config.cpp:1223` |
+| `no-prefix-cache` | a model (or `defaults:`) | disable prefix caching | false (prefix caching on) | true \| false (a switch) | operator | `core/config.cpp:1219` |
+| `prefix-resume` | a model (or `defaults:`) | where a prefix hit resumes: exact (default) only where an idle server's cold prefill of the prompt starts a chunk, so the hit answers bit-identically to a cold run; nearest at the deepest snapshot, up to a chunk less to re-prefill | exact | a mode | operator | `core/config.cpp:1228` |
 | `checkpoint-interval` | a model (or `defaults:`) | linear-attention state checkpoint interval, in tokens | 2048 | whole number | operator | `core/config.cpp:1132` |
 | `checkpoint-slots` | a model (or `defaults:`) | linear-state or sliding-window snapshots the server holds in total, in pinned host memory. Default auto: what checkpoint-policy keeps for a max-model-len session, plus one, for each of max-num-seqs, within an eighth of host memory. N fixes the total; 0 keeps none Pinned host memory. | auto | whole number | operator | `core/config.cpp:1174` |
-| `checkpoint-policy` | a model (or `defaults:`) | which snapshots a session retains: geometric-backoff (default), tip-only, keep-all | geometric-backoff | name | operator | `core/config.cpp:1230` |
+| `checkpoint-staging-slots` | Pinned staging ring depth for disk checkpoints. A larger ring holds more pending snapshots and uses more pinned memory. | 2 | 2 to 32 | operator | `core/config.cpp:1214` |
+| `checkpoint-policy` | a model (or `defaults:`) | which snapshots a session retains: geometric-backoff (default), tip-only, keep-all | geometric-backoff | name | operator | `core/config.cpp:1235` |
 | `prefix-cache-save` | a model (or `defaults:`) | keep the prefix cache across a graceful restart: when the server stops cleanly (Ctrl-Break through `tools\stop-server.ps1`) or the model unloads, write the host tier and the checkpoint slots to FILE; at start, load it if the model, build and KV layout match, then delete it. Nothing is written while serving. Needs `prefix-cache-mib`. The file is owner-only and is not read if anyone else can write it. New in Radiance 2.6 | off | file | operator | `core/config.cpp:972` |
 | `checkpoint-dtype` | a model (or `defaults:`) | the precision a snapshot stores an f32 recurrent state in: bf16 and f16 about halve a slot, so the same memory holds about twice the snapshots, and a resume then rounds the state once. The live state is not narrowed. New in Radiance 2.6 | f32 | f32 \| bf16 \| f16 | operator | `core/config.cpp:1188` |
-| `checkpoint-dir` | a model (or `defaults:`) | keep the checkpoint slots in a sparse file `radiance-ckpt-<pid>-<n>.bin` in this folder instead of pinned host memory; only a two-slot pinned staging ring stays in RAM. A stopped server's leftover files are removed at the next start. New in Radiance 2.6 **Windows:** the file is opened unbuffered (`FILE_FLAG_NO_BUFFERING`) and owner-only. | unset (pinned host memory) | folder | operator | `core/config.cpp:1203` |
+| `checkpoint-dir` | a model (or `defaults:`) | keep the checkpoint slots in a sparse file `radiance-ckpt-<pid>-<n>.bin` in this folder instead of pinned host memory; only a two-slot pinned staging ring stays in RAM. A stopped server's leftover files are removed at the next start; that cleanup no longer races another engine in the same server creating its file, also when the folder is spelled another way. New in Radiance 2.6 **Windows:** the file is opened unbuffered (`FILE_FLAG_NO_BUFFERING`) and owner-only. | unset (pinned host memory) | folder | operator | `core/config.cpp:1203` |
 | `checkpoint-io` | a model (or `defaults:`) | with `checkpoint-dir`: direct (default) reads and writes the file unbuffered; buffered goes through the operating system's file cache | direct | direct \| buffered | operator | `core/config.cpp:1210` |
 | `prefill-model` | a model (or `defaults:`) | disaggregated prefill: this model's prompts are computed by the model NAME (the same container on other cards) and generated from here, so a long prompt never holds up the sequences decoding. Needs `prefix-cache-mib` on both and `handoff-pool-mib` on the prefill model. New in Radiance 2.6 | unset | a model name in the fleet | operator | `core/config.cpp:979` |
 | `handoff-pool-mib` | a model (or `defaults:`) | disaggregated prefill, on the prefill model: MiB of pinned host memory for computed prompts on their way to the model that generates from them. 0 is off **Safety:** pinned host memory, from the same budget as `host-pool-mib`. | 0 (off) | MiB | operator | `core/config.cpp:986` |
@@ -470,45 +527,45 @@ on Windows.
 
 | Key | Level | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|---|
-| `num-speculative-tokens` | a model (or `defaults:`) | speculative window; 0 disables. Default auto: the drafter's own operating point, which the plugin states. A container with no draft head is unaffected -- auto resolves to 0. | auto (the drafter's own operating point) | whole number | user | `core/config.cpp:1235` |
-| `spec-ngram` | a model (or `defaults:`) | speculate by prompt lookup alone: up to K drafts a step copied from what followed the latest earlier occurrence of the sequence's last n tokens (no weights, no draft pass). Sets the window to K; a draft head the container carries is not loaded. A proposal is verified only when its record says it pays at the measured step cost. 0 (default) off | 0 | whole number | operator | `core/config.cpp:1240` |
-| `spec-ngram-min` | a model (or `defaults:`) | shortest pattern prompt lookup matches (default 2) | 2 | whole number | operator | `core/config.cpp:1248` |
-| `spec-ngram-max` | a model (or `defaults:`) | longest pattern prompt lookup matches, tried first (default 4, at most 15) | 4, at most 15 | whole number | operator | `core/config.cpp:1250` |
-| `draft-window` | a model (or `defaults:`) | fixed \| adaptive: how many drafts each sequence carries. fixed drafts num-speculative-tokens every step; adaptive makes that the ceiling and follows each sequence's acceptance and the measured step cost | fixed | fixed \| adaptive | operator | `core/config.cpp:1252` |
-| `draft-short-from` | a model (or `defaults:`) | a block drafter that also serves a shorter block runs it from N decoding sequences on (0 never): the long block pays at one sequence, the short one at many. auto (the default): never for a chain, from 2 for a tree drafter | auto | whole number | operator | `core/config.cpp:1260` |
-| `draft-coupling` | a model (or `defaults:`) | off (default) \| on -- a linear MTP drafter or DFlash2's walk samples each proposal from its own shortlist and the sampler couples the target's draw to it: more accepted drafts on sampled requests, the same output law, other tokens than off for a fixed seed | off | off \| on | operator | `core/config.cpp:1322` |
-| `draft-verify` | a model (or `defaults:`) | token (default, alias rowwise) \| block \| traversal -- how a coupled draft chain is verified: token decides each row on its own (maximal coupling); block decides the whole chain at once (Block Verification, arXiv 2403.10444; switches draft-coupling on); traversal decides a root-to-leaf path bottom-up (Traversal Verification, arXiv 2505.12398; needs draft-coupling on). The same output law in every mode, more drafts accepted per step in block and traversal | token | token \| block \| traversal | operator | `core/config.cpp:1329` |
-| `draft-depth` | a model (or `defaults:`) | fixed (default) \| adaptive -- a coupled serial chain stops within the step once the product of the head's probabilities along it falls below draft-depth-stop, and the next verify carries only the drafts made (1 .. draft-depth-max). Same output law (the rule reads the draft's own laws only); switches draft-coupling on (an explicit off is refused) and needs draft-window fixed (both choose the depth, so they are not served together) | fixed | fixed \| adaptive | operator | `core/config.cpp:1339` |
-| `draft-depth0` | a model (or `defaults:`) | off \| on: under `draft-window: adaptive` the window may also choose depth 0 (no query pass and no verify row) where the measured plain step emits more tokens a millisecond. Same output | off | off \| on | operator | `core/config.cpp:1273` |
-| `draft-probe` | a model (or `defaults:`) | with `draft-depth0: on`, a step at the drafting depth every N cycles at depth 0 keeps its estimate measured | 16 | 2-4096 | operator | `core/config.cpp:1280` |
-| `draft-probe-backoff` | a model (or `defaults:`) | with `draft-depth0: on`, each probe that leaves depth 0 in place doubles the probe interval, up to N doublings; a move starts it over | 0 | 0-8 | operator | `core/config.cpp:1284` |
-| `draft-hybrid` | a model (or `defaults:`) | off \| on: beside a chain draft head, a sequence whose prompt lookup matches at least `draft-hybrid-match` tokens back verifies the lookup's proposal instead of the head's. Same output | off | off \| on | operator | `core/config.cpp:1288` |
-| `draft-hybrid-match` | a model (or `defaults:`) | the lookup match `draft-hybrid` needs, in tokens | 8 | 1-256 | operator | `core/config.cpp:1295` |
-| `draft-hybrid-max` | a model (or `defaults:`) | with `draft-hybrid: on`, a prompt-lookup copy proposes up to N drafts and the verify window widens to N rows past the head's depth; the head (a DFlash2 block drafter) keeps its own block. Needs `draft-window: fixed` and a chain (no tree, no `draft-depth: adaptive`, no `draft-suffix`); the start refuses otherwise, and refuses a plugin that sizes its drafter from the window. A window past 8 rows also turns off the fused GDN conv fold on every step | 0 (the head's depth) | 0-15 | developer | `core/config.cpp:1298` |
-| `draft-max-lanes` | a model (or `defaults:`) | a block drafter drafts only while at most K sequences decode; above K the plain target step runs for all of them (counted in `radiance:draft_gated_steps_total`). 0 never gates | 0 | whole number | operator | `core/config.cpp:1266` |
-| `draft-min-accept` | a model (or `defaults:`) | a block drafter stops drafting for a sequence whose smoothed tokens per verify step falls below X, and resumes above X + 0.4. Measure X for the model and load | off | a number above 1 | operator | `core/config.cpp:1310` |
-| `dspark-walk` | a model (or `defaults:`) | off \| on: DeepSeek-V4.1's DSpark drafter walks its Markov tables over the whole vocabulary, as the reference does, instead of re-ranking the head's top candidates. Same output. No shipped profile drafts with DSpark | off | off \| on | developer | `core/config.cpp:1304` |
-| `checkpoint-draft-window` | a model (or `defaults:`) | keep a block drafter's own sliding-window KV in the checkpoint slots of a model with linear state, so a prefix hit restores it. One drafter window more pinned host memory per slot; needs the prefix cache | off | flag | operator | `core/config.cpp:1216` |
+| `num-speculative-tokens` | a model (or `defaults:`) | speculative window; 0 disables. Default auto: the drafter's own operating point, which the plugin states. A container with no draft head is unaffected -- auto resolves to 0. | auto (the drafter's own operating point) | whole number | user | `core/config.cpp:1240` |
+| `spec-ngram` | a model (or `defaults:`) | speculate by prompt lookup alone: up to K drafts a step copied from what followed the latest earlier occurrence of the sequence's last n tokens (no weights, no draft pass). Sets the window to K; a draft head the container carries is not loaded. A proposal is verified only when its record says it pays at the measured step cost. 0 (default) off | 0 | whole number | operator | `core/config.cpp:1245` |
+| `spec-ngram-min` | a model (or `defaults:`) | shortest pattern prompt lookup matches (default 2) | 2 | whole number | operator | `core/config.cpp:1253` |
+| `spec-ngram-max` | a model (or `defaults:`) | longest pattern prompt lookup matches, tried first (default 4, at most 15) | 4, at most 15 | whole number | operator | `core/config.cpp:1255` |
+| `draft-window` | a model (or `defaults:`) | fixed \| adaptive: how many drafts each sequence carries. fixed drafts num-speculative-tokens every step; adaptive makes that the ceiling and follows each sequence's acceptance and the measured step cost | fixed | fixed \| adaptive | operator | `core/config.cpp:1257` |
+| `draft-short-from` | a model (or `defaults:`) | a block drafter that also serves a shorter block runs it from N decoding sequences on (0 never): the long block pays at one sequence, the short one at many. auto (the default): never for a chain, from 2 for a tree drafter | auto | whole number | operator | `core/config.cpp:1265` |
+| `draft-coupling` | a model (or `defaults:`) | off (default) \| on -- a linear MTP drafter or DFlash2's walk samples each proposal from its own shortlist and the sampler couples the target's draw to it: more accepted drafts on sampled requests, the same output law, other tokens than off for a fixed seed | off | off \| on | operator | `core/config.cpp:1327` |
+| `draft-verify` | a model (or `defaults:`) | token (default, alias rowwise) \| block \| traversal -- how a coupled draft chain is verified: token decides each row on its own (maximal coupling); block decides the whole chain at once (Block Verification, arXiv 2403.10444; switches draft-coupling on); traversal decides a root-to-leaf path bottom-up (Traversal Verification, arXiv 2505.12398; needs draft-coupling on). The same output law in every mode, more drafts accepted per step in block and traversal | token | token \| block \| traversal | operator | `core/config.cpp:1334` |
+| `draft-depth` | a model (or `defaults:`) | fixed (default) \| adaptive -- a coupled serial chain stops within the step once the product of the head's probabilities along it falls below draft-depth-stop, and the next verify carries only the drafts made (1 .. draft-depth-max). Same output law (the rule reads the draft's own laws only); switches draft-coupling on (an explicit off is refused) and needs draft-window fixed (both choose the depth, so they are not served together) | fixed | fixed \| adaptive | operator | `core/config.cpp:1344` |
+| `draft-depth0` | a model (or `defaults:`) | off \| on: under `draft-window: adaptive` the window may also choose depth 0 (no query pass and no verify row) where the measured plain step emits more tokens a millisecond. Same output | off | off \| on | operator | `core/config.cpp:1278` |
+| `draft-probe` | a model (or `defaults:`) | with `draft-depth0: on`, a step at the drafting depth every N cycles at depth 0 keeps its estimate measured | 16 | 2-4096 | operator | `core/config.cpp:1285` |
+| `draft-probe-backoff` | a model (or `defaults:`) | with `draft-depth0: on`, each probe that leaves depth 0 in place doubles the probe interval, up to N doublings; a move starts it over | 0 | 0-8 | operator | `core/config.cpp:1289` |
+| `draft-hybrid` | a model (or `defaults:`) | off \| on: beside a chain draft head, a sequence whose prompt lookup matches at least `draft-hybrid-match` tokens back verifies the lookup's proposal instead of the head's. Same output | off | off \| on | operator | `core/config.cpp:1293` |
+| `draft-hybrid-match` | a model (or `defaults:`) | the lookup match `draft-hybrid` needs, in tokens | 8 | 1-256 | operator | `core/config.cpp:1300` |
+| `draft-hybrid-max` | a model (or `defaults:`) | with `draft-hybrid: on`, a prompt-lookup copy proposes up to N drafts and the verify window widens to N rows past the head's depth; the head (a DFlash2 block drafter) keeps its own block. Needs `draft-window: fixed` and a chain (no tree, no `draft-depth: adaptive`, no `draft-suffix`); the start refuses otherwise, and refuses a plugin that sizes its drafter from the window. A window past 8 rows also turns off the fused GDN conv fold on every step | 0 (the head's depth) | 0-15 | developer | `core/config.cpp:1303` |
+| `draft-max-lanes` | a model (or `defaults:`) | a block drafter drafts only while at most K sequences decode; above K the plain target step runs for all of them (counted in `radiance:draft_gated_steps_total`). 0 never gates | 0 | whole number | operator | `core/config.cpp:1271` |
+| `draft-min-accept` | a model (or `defaults:`) | a block drafter stops drafting for a sequence whose smoothed tokens per verify step falls below X, and resumes above X + 0.4. Measure X for the model and load | off | a number above 1 | operator | `core/config.cpp:1315` |
+| `dspark-walk` | a model (or `defaults:`) | off \| on: DeepSeek-V4.1's DSpark drafter walks its Markov tables over the whole vocabulary, as the reference does, instead of re-ranking the head's top candidates. Same output. No shipped profile drafts with DSpark | off | off \| on | developer | `core/config.cpp:1309` |
+| `checkpoint-draft-window` | a model (or `defaults:`) | keep a block drafter's own sliding-window KV in the checkpoint slots of a model with linear state, so a prefix hit restores it. One drafter window more pinned host memory per slot; needs the prefix cache | off | flag | operator | `core/config.cpp:1221` |
 | `draft-depth-max` | a model (or `defaults:`) | draft-depth adaptive: the deepest chain (default 0 = num-speculative-tokens) | 0 (= num-speculative-tokens) | whole number | operator | `core/config.cpp:1348` |
-| `draft-depth-min` | a model (or `defaults:`) | draft-depth adaptive: rounds that always run (default 1) | 1 | whole number | operator | `core/config.cpp:1350` |
-| `draft-depth-stop` | a model (or `defaults:`) | draft-depth adaptive: the chain goes on while its confidence is at least P (default 0.85) | 0.85 | probability (0, 1] | operator | `core/config.cpp:1352` |
-| `draft-depth-lag` | a model (or `defaults:`) | draft-depth adaptive: rounds the decision trails the chain, 0 or 1 (default 1: the host decides while the next round runs) | 1 | whole number | operator | `core/config.cpp:1355` |
-| `draft-depth-stat` | a model (or `defaults:`) | draft-depth adaptive: top (default, each round's largest probability) \| path (the probability of the token it drew) | top | seconds | operator | `core/config.cpp:1358` |
-| `draft-depth-load` | a model (or `defaults:`) | off (default) \| on -- draft-depth adaptive with several sequences in a step: draft round j only for the rows whose expected accepted drafts pay their verify rows, the kernel tile they open and the round, at the measured throughput; fewer sequences than draft-depth-load-from keep the stop rule. Same output law | off | off \| on | operator | `core/config.cpp:1365` |
-| `draft-depth-load-from` | a model (or `defaults:`) | draft-depth-load: the fewest drafting sequences of a step the load-aware rule decides (default 5) | 5 | whole number | operator | `core/config.cpp:1373` |
-| `draft-depth-load-min` | a model (or `defaults:`) | draft-depth-load: rounds a load-aware step always runs (default 2) | 2 | whole number | operator | `core/config.cpp:1382` |
-| `draft-depth-explore` | a model (or `defaults:`) | draft-depth-load: every Nth load-aware step of fewer than five drafting sequences verifies the whole chain, so the acceptance bins the rule never reaches are learnt (0 = never). Same output law | 20 | whole number | operator | `core/config.cpp:1377` |
-| `draft-depth-load-late` | a model (or `defaults:`) | on (default) \| off -- draft-depth-load: choose each row's verified drafts again when the next verify is issued, from the laws read by then | on | on \| off | operator | `core/config.cpp:1385` |
-| `draft-depth-load-calib` | a model (or `defaults:`) | draft-depth-load: online (default; acceptance by confidence, throughput and row/round/tile prices follow the running server) \| static (the built-in or given tables only) | on | a mode | developer | `core/config.cpp:1389` |
-| `draft-depth-load-tok-ms` | a model (or `defaults:`) | draft-depth-load: tokens a millisecond by drafting sequences 1..8, comma-separated (a short list repeats its last; default built in) | built in | comma-separated list | developer | `core/config.cpp:1394` |
-| `draft-depth-load-row-ms` | a model (or `defaults:`) | draft-depth-load: a verify row's milliseconds, by drafting sequences 1..8 | built in | comma-separated list | developer | `core/config.cpp:1397` |
-| `draft-depth-load-round-ms` | a model (or `defaults:`) | draft-depth-load: a draft round's milliseconds, by drafting sequences 1..8 | built in | comma-separated list | developer | `core/config.cpp:1399` |
-| `draft-depth-load-jump-ms` | a model (or `defaults:`) | draft-depth-load: what a verify of more than 16, 32, 48, 64 rows costs on top, in milliseconds (four numbers) | built in | comma-separated list | developer | `core/config.cpp:1401` |
-| `draft-suffix` | a model (or `defaults:`) | off (default) \| on -- SuffixDecoding as a step selector on a serial head's chain: when the sequence's last draft-suffix-min-match tokens occurred earlier in its own prompt ++ output, a host-built step verifies the earlier continuation (a chain, up to draft-suffix-max rows) instead of the head's draft. Lossless; works beside the fixed chain, draft-verify traversal and draft-depth adaptive, not draft-verify block | off | off \| on | operator | `core/config.cpp:1404` |
-| `draft-suffix-min-match` | a model (or `defaults:`) | shortest suffix match that selects a suffix step (default 6) | 6 | whole number | operator | `core/config.cpp:1412` |
-| `draft-suffix-max` | a model (or `defaults:`) | most rows of a suffix step (default 7; the verify window becomes max(num-speculative-tokens, N), the head still drafts its own) | 7 | whole number | operator | `core/config.cpp:1414` |
-| `draft-suffix-min-score` | a model (or `defaults:`) | cut the suffix chain where its path score (the product of the follower frequencies along it, SuffixDecoding's D) falls under D (default 0.3) | 0.3 | number | operator | `core/config.cpp:1418` |
-| `draft-model` | a model (or `defaults:`) | A separate drafter container from `rad-drafter`, such as Mistral Medium 3.5's EAGLE head. It serves beside the model and can coexist with an extension `weight-sidecar`. A replacing `weight-sidecar` and a drafter share a slot, so pick one. `rad-convert --draft-model` embeds the drafter at conversion. `serve.ps1` offers to fetch a missing separate drafter | none | path | operator | `core/config.cpp:1422` |
+| `draft-depth-min` | a model (or `defaults:`) | draft-depth adaptive: rounds that always run (default 1) | 1 | whole number | operator | `core/config.cpp:1355` |
+| `draft-depth-stop` | a model (or `defaults:`) | draft-depth adaptive: the chain goes on while its confidence is at least P (default 0.85) | 0.85 | probability (0, 1] | operator | `core/config.cpp:1357` |
+| `draft-depth-lag` | a model (or `defaults:`) | draft-depth adaptive: rounds the decision trails the chain, 0 or 1 (default 1: the host decides while the next round runs) | 1 | whole number | operator | `core/config.cpp:1360` |
+| `draft-depth-stat` | a model (or `defaults:`) | draft-depth adaptive: top (default, each round's largest probability) \| path (the probability of the token it drew) | top | seconds | operator | `core/config.cpp:1363` |
+| `draft-depth-load` | a model (or `defaults:`) | off (default) \| on -- draft-depth adaptive with several sequences in a step: draft round j only for the rows whose expected accepted drafts pay their verify rows, the kernel tile they open and the round, at the measured throughput; fewer sequences than draft-depth-load-from keep the stop rule. Same output law | off | off \| on | operator | `core/config.cpp:1370` |
+| `draft-depth-load-from` | a model (or `defaults:`) | draft-depth-load: the fewest drafting sequences of a step the load-aware rule decides (default 5) | 5 | whole number | operator | `core/config.cpp:1378` |
+| `draft-depth-load-min` | a model (or `defaults:`) | draft-depth-load: rounds a load-aware step always runs (default 2) | 2 | whole number | operator | `core/config.cpp:1387` |
+| `draft-depth-explore` | a model (or `defaults:`) | draft-depth-load: every Nth load-aware step of fewer than five drafting sequences verifies the whole chain, so the acceptance bins the rule never reaches are learnt (0 = never). Same output law | 20 | whole number | operator | `core/config.cpp:1382` |
+| `draft-depth-load-late` | a model (or `defaults:`) | on (default) \| off -- draft-depth-load: choose each row's verified drafts again when the next verify is issued, from the laws read by then | on | on \| off | operator | `core/config.cpp:1390` |
+| `draft-depth-load-calib` | a model (or `defaults:`) | draft-depth-load: online (default; acceptance by confidence, throughput and row/round/tile prices follow the running server) \| static (the built-in or given tables only) | on | a mode | developer | `core/config.cpp:1394` |
+| `draft-depth-load-tok-ms` | a model (or `defaults:`) | draft-depth-load: tokens a millisecond by drafting sequences 1..8, comma-separated (a short list repeats its last; default built in) | built in | comma-separated list | developer | `core/config.cpp:1399` |
+| `draft-depth-load-row-ms` | a model (or `defaults:`) | draft-depth-load: a verify row's milliseconds, by drafting sequences 1..8 | built in | comma-separated list | developer | `core/config.cpp:1402` |
+| `draft-depth-load-round-ms` | a model (or `defaults:`) | draft-depth-load: a draft round's milliseconds, by drafting sequences 1..8 | built in | comma-separated list | developer | `core/config.cpp:1404` |
+| `draft-depth-load-jump-ms` | a model (or `defaults:`) | draft-depth-load: what a verify of more than 16, 32, 48, 64 rows costs on top, in milliseconds (four numbers) | built in | comma-separated list | developer | `core/config.cpp:1406` |
+| `draft-suffix` | a model (or `defaults:`) | off (default) \| on -- SuffixDecoding as a step selector on a serial head's chain: when the sequence's last draft-suffix-min-match tokens occurred earlier in its own prompt ++ output, a host-built step verifies the earlier continuation (a chain, up to draft-suffix-max rows) instead of the head's draft. Lossless; works beside the fixed chain, draft-verify traversal and draft-depth adaptive, not draft-verify block | off | off \| on | operator | `core/config.cpp:1409` |
+| `draft-suffix-min-match` | a model (or `defaults:`) | shortest suffix match that selects a suffix step (default 6) | 6 | whole number | operator | `core/config.cpp:1417` |
+| `draft-suffix-max` | a model (or `defaults:`) | most rows of a suffix step (default 7; the verify window becomes max(num-speculative-tokens, N), the head still drafts its own) | 7 | whole number | operator | `core/config.cpp:1419` |
+| `draft-suffix-min-score` | a model (or `defaults:`) | cut the suffix chain where its path score (the product of the follower frequencies along it, SuffixDecoding's D) falls under D (default 0.3) | 0.3 | number | operator | `core/config.cpp:1423` |
+| `draft-model` | a model (or `defaults:`) | A separate drafter container from `rad-drafter`, such as Mistral Medium 3.5's EAGLE head. It serves beside the model and can coexist with an extension `weight-sidecar`. A replacing `weight-sidecar` and a drafter share a slot, so pick one. `rad-convert --draft-model` embeds the drafter at conversion. `serve.ps1` offers to fetch a missing separate drafter | none | path | operator | `core/config.cpp:1427` |
 
 ### LoRA adapters and control vectors
 
@@ -533,27 +590,28 @@ GC: the model's generation config: `generation-config:`, else `<model>.generatio
 
 | Key | Level | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|---|
-| `temp` | a model (or `defaults:`) | default temperature for requests that do not set one | GC, else 1.0 | number | user | `core/config.cpp:1532` |
-| `top-k` | a model (or `defaults:`) | default top_k for requests that do not set one; 0 is the 1024 most likely tokens, the sampler's candidate width | GC, else 0 (the 1024 most likely) | whole number | user | `core/config.cpp:1534` |
-| `top-p` | a model (or `defaults:`) | default top_p for requests that do not set one | GC, else 1.0 | number | user | `core/config.cpp:1539` |
-| `min-p` | a model (or `defaults:`) | default min_p (0 = off) for requests that do not set one. These four override whatever the container or its generation config asked for; unset, they are resolved from it | GC, else 0 | number | user | `core/config.cpp:1541` |
-| `typical-p` | a model (or `defaults:`) | default typical_p for requests that do not set one, (0, 1] | GC, else 1 (off) | number | operator | `core/config.cpp:1579` |
-| `presence-penalty` | a model (or `defaults:`) | default presence_penalty, [-2, 2] | GC, else 0 | number | operator | `core/config.cpp:1583` |
-| `frequency-penalty` | a model (or `defaults:`) | default frequency_penalty, [-2, 2] | GC, else 0 | number | operator | `core/config.cpp:1585` |
-| `repetition-penalty` | a model (or `defaults:`) | default repetition_penalty, > 0 | GC, else 1 (off) | number | operator | `core/config.cpp:1587` |
-| `repeat-last-n` | a model (or `defaults:`) | default repeat_last_n, the tokens those penalties look back over; -1 is all | GC, else 64 | whole number | operator | `core/config.cpp:1589` |
-| `dry-multiplier` | a model (or `defaults:`) | default dry_multiplier; 0 is DRY off | GC, else 0 (off) | number | operator | `core/config.cpp:1592` |
-| `dry-base` | a model (or `defaults:`) | default dry_base, >= 1 | GC, else 1.75 | number | operator | `core/config.cpp:1594` |
-| `dry-allowed-length` | a model (or `defaults:`) | default dry_allowed_length, >= 1 | GC, else 2 | whole number | operator | `core/config.cpp:1595` |
-| `dry-penalty-last-n` | a model (or `defaults:`) | default dry_penalty_last_n; -1 is the whole context | GC, else -1 (all) | whole number | operator | `core/config.cpp:1597` |
-| `dry-sequence-breakers` | a model (or `defaults:`) | default dry_sequence_breakers, a JSON array of at most 16 strings | GC, else the sampler's built-in list | JSON | operator | `core/config.cpp:1599` |
-| `xtc-probability` | a model (or `defaults:`) | default xtc_probability, [0, 1] | GC, else 0 (off) | number | operator | `core/config.cpp:1607` |
-| `xtc-threshold` | a model (or `defaults:`) | default xtc_threshold, [0, 1] | GC, else 0.1 | number | operator | `core/config.cpp:1609` |
-| `reasoning-effort` | a model (or `defaults:`) | default reasoning_effort for chat requests that do not set one. The value goes to the model's chat template verbatim, so the legal set is the template's: Qwen3.8 takes xhigh\|medium\|low and defaults to xhigh, which on a short task can spend the whole token budget inside <think> and answer nothing. "none" turns thinking off | none (the template's own) | seconds | user | `core/config.cpp:1546` |
-| `reasoning-effort-map` | a model (or `defaults:`) | FROM=TO[,FROM=TO...]: a reasoning_effort a request sends, replaced before the chat template sees it -- high=xhigh lets a client that always sends OpenAI's top level reach Qwen3.8's. TO is checked against the template at startup; none and minimal turn thinking off. Repeatable | none | FROM=TO list | operator | `core/config.cpp:1554` |
-| `reasoning-effort-budgets` | a model (or `defaults:`) | per effective effort (after `reasoning-effort-map`), the least and the most reasoning tokens: a map of efforts, each `{min-tokens: N, max-tokens: M}`. Before the minimum the reasoning block's close is masked; at the maximum the block is closed. A request's `reasoning.min_tokens` / `reasoning.max_tokens` override it. Needs a reasoning block that ends in one token | none | map of `{min-tokens, max-tokens}` (max -1: none) | operator | `core/config.cpp:1561` |
-| `thinking-token-budget` | a model (or `defaults:`) | default thinking_token_budget for chat requests that do not set one: at N reasoning tokens the reasoning block is closed and the answer follows, so a client's max_tokens is not spent on reasoning alone. Unset is no limit. Needs a reasoning block that ends in one token, as </think> is | none | whole number | operator | `core/config.cpp:1566` |
-| `defer-think-grammar` | a model (or `defaults:`) | keep a JSON-schema or required-tool grammar dormant while the model reasons, and arm it at the token after `</think>` (no grammar mask inside the reasoning block; upstream's tests check the same masks and tokens as the eager grammar). Not applied to a tool call on a format whose reasoning can end at the call's opener (Qwen XML, Hermes, DeepSeek, Gemma 4). Brilliance's default is off (upstream's on). Turn it on with no drafting (`num-speculative-tokens: 0`: replies identical, checked 12-07), or with the caveat stated that drafted replies may then differ at near-ties inside the reasoning, as drafting's own (SUPPORT.md, known issues 5 and 8) | off | on \| off | operator | `core/config.cpp:1573` |
+| `temp` | a model (or `defaults:`) | default temperature for requests that do not set one | GC, else 1.0 | number | user | `core/config.cpp:1542` |
+| `top-k` | a model (or `defaults:`) | default top_k for requests that do not set one; 0 is the 1024 most likely tokens, the sampler's candidate width | GC, else 0 (the 1024 most likely) | whole number | user | `core/config.cpp:1544` |
+| `top-p` | a model (or `defaults:`) | default top_p for requests that do not set one | GC, else 1.0 | number | user | `core/config.cpp:1549` |
+| `min-p` | a model (or `defaults:`) | default min_p (0 = off) for requests that do not set one. These four override whatever the container or its generation config asked for; unset, they are resolved from it | GC, else 0 | number | user | `core/config.cpp:1551` |
+| `typical-p` | a model (or `defaults:`) | default typical_p for requests that do not set one, (0, 1] | GC, else 1 (off) | number | operator | `core/config.cpp:1598` |
+| `presence-penalty` | a model (or `defaults:`) | default presence_penalty, [-2, 2] | GC, else 0 | number | operator | `core/config.cpp:1602` |
+| `frequency-penalty` | a model (or `defaults:`) | default frequency_penalty, [-2, 2] | GC, else 0 | number | operator | `core/config.cpp:1604` |
+| `repetition-penalty` | a model (or `defaults:`) | default repetition_penalty, > 0 | GC, else 1 (off) | number | operator | `core/config.cpp:1606` |
+| `repeat-last-n` | a model (or `defaults:`) | default repeat_last_n, the tokens those penalties look back over; -1 is all | GC, else 64 | whole number | operator | `core/config.cpp:1608` |
+| `dry-multiplier` | a model (or `defaults:`) | default dry_multiplier; 0 is DRY off | GC, else 0 (off) | number | operator | `core/config.cpp:1611` |
+| `dry-base` | a model (or `defaults:`) | default dry_base, >= 1 | GC, else 1.75 | number | operator | `core/config.cpp:1613` |
+| `dry-allowed-length` | a model (or `defaults:`) | default dry_allowed_length, >= 1 | GC, else 2 | whole number | operator | `core/config.cpp:1614` |
+| `dry-penalty-last-n` | a model (or `defaults:`) | default dry_penalty_last_n; -1 is the whole context | GC, else -1 (all) | whole number | operator | `core/config.cpp:1616` |
+| `dry-sequence-breakers` | a model (or `defaults:`) | default dry_sequence_breakers, a JSON array of at most 16 strings | GC, else the sampler's built-in list | JSON | operator | `core/config.cpp:1618` |
+| `xtc-probability` | a model (or `defaults:`) | default xtc_probability, [0, 1] | GC, else 0 (off) | number | operator | `core/config.cpp:1626` |
+| `xtc-threshold` | a model (or `defaults:`) | default xtc_threshold, [0, 1] | GC, else 0.1 | number | operator | `core/config.cpp:1628` |
+| `reasoning-effort` | a model (or `defaults:`) | default reasoning_effort for chat requests that do not set one. The value goes to the model's chat template verbatim, so the legal set is the template's: Qwen3.8 takes xhigh\|medium\|low and defaults to xhigh, which on a short task can spend the whole token budget inside <think> and answer nothing. "none" turns thinking off | none (the template's own) | seconds | user | `core/config.cpp:1556` |
+| `reasoning-effort-map` | a model (or `defaults:`) | FROM=TO[,FROM=TO...]: a reasoning_effort a request sends, replaced before the chat template sees it -- high=xhigh lets a client that always sends OpenAI's top level reach Qwen3.8's. TO is checked against the template at startup; none and minimal turn thinking off. Repeatable | none | FROM=TO list | operator | `core/config.cpp:1564` |
+| `reasoning-effort-budgets` | a model (or `defaults:`) | per effective effort (after `reasoning-effort-map`), the least and the most reasoning tokens: a map of efforts, each `{min-tokens: N, max-tokens: M}`. Before the minimum the reasoning block's close is masked; at the maximum the block is closed. A request's `reasoning.min_tokens` / `reasoning.max_tokens` override it. Needs reasoning tags of up to eight tokens each (`</think>` is one); a request that sets a bound on another model gets a 400 | none | map of `{min-tokens, max-tokens}` (max -1: none) | operator | `core/config.cpp:1571` |
+| `thinking-token-budget` | a model (or `defaults:`) | default thinking_token_budget for chat requests that do not set one: at N reasoning tokens the reasoning block is closed and the answer follows, so a client's max_tokens is not spent on reasoning alone. Unset is no limit. Applies when the reasoning tags are up to eight tokens each (`</think>` is one) | none | whole number | operator | `core/config.cpp:1576` |
+| `defer-think-grammar` | a model (or `defaults:`) | keep a JSON-schema or required-tool grammar dormant while the model reasons, and arm it at the token after `</think>` (no grammar mask inside the reasoning block; upstream's tests check the same masks and tokens as the eager grammar). Not applied to a tool call on a format whose reasoning can end at the call's opener (Qwen XML, Hermes, DeepSeek, Gemma 4). Brilliance's default is off (upstream's on). Turn it on with no drafting (`num-speculative-tokens: 0`: replies identical, checked 12-07), or with the caveat stated that drafted replies may then differ at near-ties inside the reasoning, as drafting's own (SUPPORT.md, known issues 5 and 8) | off | on \| off | operator | `core/config.cpp:1583` |
+| `grammar-mask-limit` | a model (or `defaults:`) | MiB allowed for one compiled grammar's precomputed token masks. A tool grammar over the limit returns HTTP 400 naming this setting. Process-wide: the largest value among the models applies. On `/v1/messages`, tools marked `defer_loading: true` count only when selected by a `tool_reference` in the submitted history or forced by name with `tool_choice` | 64 | 64 to 256 | operator | `core/config.cpp:1592` |
 
 ### Request limits
 
@@ -561,12 +619,12 @@ GC: the model's generation config: `generation-config:`, else `<model>.generatio
 
 | Key | Level | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|---|
-| `default-max-tokens` | a model (or `defaults:`) | max_tokens for requests that do not set one: N, or auto (default), whatever the context leaves after the prompt | auto | whole number | user | `core/config.cpp:1611` |
-| `max-tokens-cap` | a model (or `defaults:`) | the most any request may generate. A larger max_tokens is cut to it rather than refused, and the reply ends with finish_reason "length". 0 is none (default) | none | whole number | operator | `core/config.cpp:1625` |
-| `max-n` | a model (or `defaults:`) | the largest n a request may ask for (default: the larger of 8 and max-num-seqs) | the larger of 8 and max-num-seqs | whole number | operator | `core/config.cpp:1629` |
-| `max-queued-requests` | a model (or `defaults:`) | requests admitted and unfinished at once, past which the answer is 429 (default 8 x max-num-seqs) | 8 x max-num-seqs | whole number | operator | `core/config.cpp:1633` |
-| `max-stop-strings` | a model (or `defaults:`) | stop strings one request may send (default 64) | 64 | whole number | operator | `core/config.cpp:1637` |
-| `max-stop-bytes` | a model (or `defaults:`) | bytes in one stop string (default 4096) | 4096 | whole number | operator | `core/config.cpp:1639` |
+| `default-max-tokens` | a model (or `defaults:`) | max_tokens for requests that do not set one: N, or auto (default), whatever the context leaves after the prompt | auto | whole number | user | `core/config.cpp:1630` |
+| `max-tokens-cap` | a model (or `defaults:`) | the most any request may generate. A larger max_tokens is cut to it rather than refused, and the reply ends with finish_reason "length". 0 is none (default) | none | whole number | operator | `core/config.cpp:1644` |
+| `max-n` | a model (or `defaults:`) | the largest n a request may ask for (default: the larger of 8 and max-num-seqs) | the larger of 8 and max-num-seqs | whole number | operator | `core/config.cpp:1648` |
+| `max-queued-requests` | a model (or `defaults:`) | requests admitted and unfinished at once, past which the answer is 429 (default 8 x max-num-seqs) | 8 x max-num-seqs | whole number | operator | `core/config.cpp:1652` |
+| `max-stop-strings` | a model (or `defaults:`) | stop strings one request may send (default 64) | 64 | whole number | operator | `core/config.cpp:1656` |
+| `max-stop-bytes` | a model (or `defaults:`) | bytes in one stop string (default 4096) | 4096 | whole number | operator | `core/config.cpp:1658` |
 
 ### Images, video and generation
 
@@ -574,19 +632,19 @@ GC: the model's generation config: `generation-config:`, else `<model>.generatio
 
 | Key | Level | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|---|
-| `mm-max-patches` | a model (or `defaults:`) | patches one encoder pass carries, and so the largest image (a patch is 16x16 pixels). Default auto: 16384 when the container carries a vision tower (0 in a build without a media decoder, which would refuse every media part). 0 serves text only and keeps the tower off the card | auto (16384 with a vision tower) | whole number | operator | `core/config.cpp:1494` |
-| `image-min-pixels` | a model (or `defaults:`) | an image is resized to at least N pixels before encoding | the container's | whole number | operator | `core/config.cpp:1703` |
-| `image-max-pixels` | a model (or `defaults:`) | an image is resized to at most N pixels; one encoder pass (mm-max-patches) still bounds it | the container's | whole number | operator | `core/config.cpp:1705` |
-| `image-tokens` | a model (or `defaults:`) | a token-budget processor's image budget (Gemma 4: 70, 140, 280, 560, 1120, which a request's image_tokens overrides; GLM-5.3: the most tokens an image becomes, at most mm-max-patches / 4; default the container's) | the container's | whole number | operator | `core/config.cpp:1726` |
-| `video-min-pixels` | a model (or `defaults:`) | a video frame is resized to at least N pixels | the container's | whole number | operator | `core/config.cpp:1707` |
-| `video-max-pixels` | a model (or `defaults:`) | a video frame is resized to at most N pixels | the container's | whole number | operator | `core/config.cpp:1709` |
-| `video-fps` | a model (or `defaults:`) | frames sampled per second of video | the container's | number | operator | `core/config.cpp:1711` |
-| `video-min-frames` | a model (or `defaults:`) | the fewest frames sampled from a video | the container's | whole number | operator | `core/config.cpp:1718` |
-| `video-max-frames` | a model (or `defaults:`) | the most frames sampled from a video | the container's | whole number | operator | `core/config.cpp:1720` |
-| `video-max-frame-tokens` | a model (or `defaults:`) | the most tokens one video frame becomes | the container's | whole number | operator | `core/config.cpp:1722` |
-| `max-source-pixels` | a model (or `defaults:`) | the largest image or video frame the decoder accepts, before any resize (default 67108864). The media flags above default to what the container states, and do nothing for a model that takes no media | 67108864 | whole number | operator | `core/config.cpp:1731` |
-| `image-gen-max-pixels` | a model (or `defaults:`) | an image generator's largest image, in pixels (1048576: 1024 x 1024). Default: the model's. Its per-image buffers, and the activation arena with them, are sized for it; larger requests are refused | the model's | whole number | operator | `core/config.cpp:1499` |
-| `image-gen-max-refs` | a model (or `defaults:`) | the reference pictures an image generator takes a request. Default: the model's; its conditioning buffers are sized for them | the model's | whole number | operator | `core/config.cpp:1504` |
+| `mm-max-patches` | a model (or `defaults:`) | patches one encoder pass carries, and so the largest image (a patch is 16x16 pixels). Default auto: 16384 when the container carries a vision tower (0 in a build without a media decoder, which would refuse every media part). 0 serves text only and keeps the tower off the card | auto (16384 with a vision tower) | whole number | operator | `core/config.cpp:1499` |
+| `image-min-pixels` | a model (or `defaults:`) | an image is resized to at least N pixels before encoding | the container's | whole number | operator | `core/config.cpp:1722` |
+| `image-max-pixels` | a model (or `defaults:`) | an image is resized to at most N pixels; one encoder pass (mm-max-patches) still bounds it | the container's | whole number | operator | `core/config.cpp:1724` |
+| `image-tokens` | a model (or `defaults:`) | a token-budget processor's image budget (Gemma 4: 70, 140, 280, 560, 1120, which a request's image_tokens overrides; GLM-5.3: the most tokens an image becomes, at most mm-max-patches / 4; default the container's) | the container's | whole number | operator | `core/config.cpp:1745` |
+| `video-min-pixels` | a model (or `defaults:`) | a video frame is resized to at least N pixels | the container's | whole number | operator | `core/config.cpp:1726` |
+| `video-max-pixels` | a model (or `defaults:`) | a video frame is resized to at most N pixels | the container's | whole number | operator | `core/config.cpp:1728` |
+| `video-fps` | a model (or `defaults:`) | frames sampled per second of video | the container's | number | operator | `core/config.cpp:1730` |
+| `video-min-frames` | a model (or `defaults:`) | the fewest frames sampled from a video | the container's | whole number | operator | `core/config.cpp:1737` |
+| `video-max-frames` | a model (or `defaults:`) | the most frames sampled from a video | the container's | whole number | operator | `core/config.cpp:1739` |
+| `video-max-frame-tokens` | a model (or `defaults:`) | the most tokens one video frame becomes | the container's | whole number | operator | `core/config.cpp:1741` |
+| `max-source-pixels` | a model (or `defaults:`) | the largest image or video frame the decoder accepts, before any resize (default 67108864). The media flags above default to what the container states, and do nothing for a model that takes no media | 67108864 | whole number | operator | `core/config.cpp:1750` |
+| `image-gen-max-pixels` | a model (or `defaults:`) | an image generator's largest image, in pixels (1048576: 1024 x 1024). Default: the model's. Its per-image buffers, and the activation arena with them, are sized for it; larger requests are refused | the model's | whole number | operator | `core/config.cpp:1504` |
+| `image-gen-max-refs` | a model (or `defaults:`) | the reference pictures an image generator takes a request. Default: the model's; its conditioning buffers are sized for them | the model's | whole number | operator | `core/config.cpp:1509` |
 
 ### Measurement, calibration and debugging (developer)
 
@@ -595,40 +653,40 @@ GC: the model's generation config: `generation-config:`, else `<model>.generatio
 | Key | Level | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|---|
 | `plan-only` | a model (or `defaults:`) | plan placement and check host memory and pins, print both, and stop before allocating any pool or reading a weight; the start exits 0 when admitted, 1 when refused | false | true \| false (a switch) | developer | `core/config.cpp:948` |
-| `kld-record` | a model (or `defaults:`) | instead of serving, run kld-corpus through prefill and write this model's log-probabilities at every scored position to DIR: the reference a quantised model is measured against | none | folder | developer | `core/config.cpp:1764` |
-| `kld-ref` | a model (or `defaults:`) | instead of serving, score this model against the reference in DIR: mean, median, 99/99.9/99.99th percentile KL divergence and top-1 agreement, over the positions and tokens DIR was recorded at | none | folder | developer | `core/config.cpp:1769` |
-| `kld-corpus` | a model (or `defaults:`) | JSONL, one {"prompt", "score_from"?, "source"?} a line; kld-record only | none | file | developer | `core/config.cpp:1774` |
-| `calib-corpus` | a model (or `defaults:`) | instead of serving, run a JSONL corpus ({"prompt"} a line) through prefill once, every token, and record the calibration statistics the model keeps (each linear's input Gram, GPTQ's Hessian) | none | file | developer | `core/config.cpp:1776` |
-| `calib-dir` | a model (or `defaults:`) | where calib-corpus writes the statistics; beside kld-record, the reference's run records them over the KL corpus too | none | folder | developer | `core/config.cpp:1781` |
-| `calib-layers` | a model (or `defaults:`) | LO:HI, record layers LO..HI-1 only (default every layer), for a model whose statistics do not fit in memory in one run | every layer | LO:HI | developer | `core/config.cpp:1785` |
-| `kld-top` | a model (or `defaults:`) | kld-record keeps each position's N most likely tokens exactly and the mass of the rest, not the whole vocabulary (a corpus too large for full rows); 0 (default) keeps the whole vocabulary | 0 | whole number | developer | `core/config.cpp:1798` |
-| `kld-out` | a model (or `defaults:`) | the kld-ref report as JSON, and every position's numbers in FILE.rows | none | file | developer | `core/config.cpp:1803` |
-| `kld-lora` | a model (or `defaults:`) | run kld-record / kld-ref through the lora adapter NAME | none | name | developer | `core/config.cpp:1805` |
-| `documents` | a model (or `defaults:`) | Accept UTF-8 text file parts in chat. PDF parts require a helper unavailable in the Windows build. | false | true \| false (a switch) | operator | `core/config.cpp:1737` |
-| `document-layers` | a model (or `defaults:`) | PDF page content sent as text, image, or both. Requires the PDF helper. | both | both \| image \| text | operator | `core/config.cpp:1741` |
-| `document-text-order` | a model (or `defaults:`) | PDF text extraction in page layout or drawing order. Requires the PDF helper. | layout | layout \| stream | operator | `core/config.cpp:1745` |
-| `document-max-pages` | a model (or `defaults:`) | Total pages accepted in one request. Requires the PDF helper. | 100 | 1?100000 | operator | `core/config.cpp:1750` |
-| `document-max-mib` | a model (or `defaults:`) | Maximum decoded file size per attachment. | 50 | 1?1048576 MiB | operator | `core/config.cpp:1752` |
-| `document-page-tokens` | a model (or `defaults:`) | Target image-token budget for one PDF page at auto detail. Requires the PDF helper. | 1568 | 64?65536 | operator | `core/config.cpp:1754` |
-| `document-timeout` | a model (or `defaults:`) | Time allowed to read one PDF. Requires the PDF helper. | 60 | 1?3600 seconds | operator | `core/config.cpp:1758` |
-| `document-cache-mib` | a model (or `defaults:`) | Cache budget for already-extracted PDF pages. Requires the PDF helper. | 512 | 0?1048576 MiB | operator | `core/config.cpp:1760` |
-| `kld-lora-sources` | a model (or `defaults:`) | kld-lora only for documents whose source starts with PREFIX; the rest run as the base, in the same steps (a mixed batch) | none | text | developer | `core/config.cpp:1807` |
-| `diagnose` | a model (or `defaults:`) | instead of serving, run a fixed workload on this engine and write diagnose.json and diagnose.md to DIR: decode by prompt category, a concurrency sweep, a prefill sweep with decode at each depth and a prompt arriving into running streams -- step times, tokens a step, draft acceptance, TTFT, emission intervals, jitter. Prompts are salted so the prefix cache serves none of them | none | folder | developer | `core/config.cpp:1812` |
-| `diagnose-tokens` | a model (or `defaults:`) | tokens a diagnose decode stream generates (default 256) | 256 | whole number | developer | `core/config.cpp:1820` |
-| `diagnose-runs` | a model (or `defaults:`) | measured runs of every diagnose point, after one unmeasured (default 3) | 3 | whole number | developer | `core/config.cpp:1822` |
-| `diagnose-concurrency` | a model (or `defaults:`) | stream counts of the concurrency sweep, comma-separated (default 1,2,4,8; counts above max-num-seqs are skipped and reported) | 1,2,4,8; counts above --max-num-seqs are skipped and reported | comma-separated list | developer | `core/config.cpp:1824` |
-| `diagnose-prefill` | a model (or `defaults:`) | prompt lengths of the prefill sweep in tokens, comma-separated (default 1024,4096,16384,65536; lengths the context cannot hold are skipped and reported) | 1024,4096,16384,65536; lengths the context cannot hold are skipped and reported | comma-separated list | developer | `core/config.cpp:1828` |
-| `diagnose-corpus` | a model (or `defaults:`) | JSONL of category prompts, one {"category", "messages" or "prompt", "max_tokens"?} a line; default: a built-in set of code, reasoning, prose, json, file_edit and summarization prompts | a built-in set of code, reasoning, prose, json, file_edit and summarization prompts | file | developer | `core/config.cpp:1833` |
-| `diagnose-baseline` | a model (or `defaults:`) | an earlier diagnose.json of the same workload: compare every request's tokens with it and fail the run on any difference (parity) | none | file | developer | `core/config.cpp:1838` |
-| `debug-graph` | a model (or `defaults:`) | print the entire declared graph and exit-quality detail | false | true \| false (a switch) | developer | `core/config.cpp:1847` |
-| `debug-selection` | a model (or `defaults:`) | print the selection table | false | true \| false (a switch) | developer | `core/config.cpp:1850` |
-| `debug-placement` | a model (or `defaults:`) | print the placement plan | false | true \| false (a switch) | developer | `core/config.cpp:1851` |
-| `debug-draft-oracle` | a model (or `defaults:`) | a verify-path test, not a drafter: with spec-ngram, prompt lookup proposes from the token ids in FILE (a plain greedy run's continuation of the one prompt the test sends), 30% of the drafts corrupted (`RADIANCE_DEBUG_ORACLE_MODE` changes that); the text must stay the plain run's. On a container with a DFlash2 drafter (Qwen4, Qwen3.5) the drafter is left out, so the harness measures the target's verify by rows; without this key `spec-ngram` on such a container is still refused | none | file | developer | `core/config.cpp:1852` |
-| `debug-accept-reference-kernels` | `server:` | serve even when ops resolve only to a reference library. NOT a production configuration: the reference implementation is an oracle and a last resort, and falling back to it is orders of magnitude of speed with nothing to say so. **Safety:** serves on slow reference kernels. Diagnostics only. | false | true \| false (a switch) | developer | `core/config.cpp:1859` |
-| `proceed-with-incompatible-configuration` | `server:` | start on a machine configuration radiance refuses (amdgpu CWSR off where cards serve). UNSUPPORTED: all guarantees are off, and the log and the startup report say so. **Safety:** starts a configuration the engine refuses as incompatible. Never for serving; diagnostics only. | false | true \| false (a switch) | developer | `core/config.cpp:1864` |
-| `profile-ops` | a model (or `defaults:`) | per-op device timing (see the caveat it prints) | false | true \| false (a switch) | developer | `core/config.cpp:1868` |
-| `expert-stats` | a model (or `defaults:`) | count the routed experts every layer selects, apart for prefill, decode, mixed steps and draft-head passes, and write the counts to FILE as JSON every 30 s and at shutdown. From the routing histograms the core already copies back: no device work, no synchronisation | none | file | developer | `core/config.cpp:1869` |
-| `autodiagnose` | a model (or `defaults:`) | run the automated correctness checks (greedy determinism, op repeat, each op against libref, prefix-cache consistency) and exit. Cannot be combined with the other measurement modes. New in Radiance 2.6 | false | true \| false (a switch) | developer | `core/config.cpp:1842` |
+| `kld-record` | a model (or `defaults:`) | instead of serving, run kld-corpus through prefill and write this model's log-probabilities at every scored position to DIR: the reference a quantised model is measured against | none | folder | developer | `core/config.cpp:1783` |
+| `kld-ref` | a model (or `defaults:`) | instead of serving, score this model against the reference in DIR: mean, median, 99/99.9/99.99th percentile KL divergence and top-1 agreement, over the positions and tokens DIR was recorded at | none | folder | developer | `core/config.cpp:1788` |
+| `kld-corpus` | a model (or `defaults:`) | JSONL, one {"prompt", "score_from"?, "source"?} a line; kld-record only | none | file | developer | `core/config.cpp:1784` |
+| `calib-corpus` | a model (or `defaults:`) | instead of serving, run a JSONL corpus ({"prompt"} a line) through prefill once, every token, and record the calibration statistics the model keeps (each linear's input Gram, GPTQ's Hessian) | none | file | developer | `core/config.cpp:1795` |
+| `calib-dir` | a model (or `defaults:`) | where calib-corpus writes the statistics; beside kld-record, the reference's run records them over the KL corpus too | none | folder | developer | `core/config.cpp:1800` |
+| `calib-layers` | a model (or `defaults:`) | LO:HI, record layers LO..HI-1 only (default every layer), for a model whose statistics do not fit in memory in one run | every layer | LO:HI | developer | `core/config.cpp:1804` |
+| `kld-top` | a model (or `defaults:`) | kld-record keeps each position's N most likely tokens exactly and the mass of the rest, not the whole vocabulary (a corpus too large for full rows); 0 (default) keeps the whole vocabulary | 0 | whole number | developer | `core/config.cpp:1817` |
+| `kld-out` | a model (or `defaults:`) | the kld-ref report as JSON, and every position's numbers in FILE.rows | none | file | developer | `core/config.cpp:1822` |
+| `kld-lora` | a model (or `defaults:`) | run kld-record / kld-ref through the lora adapter NAME | none | name | developer | `core/config.cpp:1824` |
+| `documents` | a model (or `defaults:`) | Accept UTF-8 text file parts in chat. PDF parts require a helper unavailable in the Windows build. | false | true \| false (a switch) | operator | `core/config.cpp:1756` |
+| `document-layers` | a model (or `defaults:`) | PDF page content sent as text, image, or both. Requires the PDF helper. | both | both \| image \| text | operator | `core/config.cpp:1760` |
+| `document-text-order` | a model (or `defaults:`) | PDF text extraction in page layout or drawing order. Requires the PDF helper. | layout | layout \| stream | operator | `core/config.cpp:1764` |
+| `document-max-pages` | a model (or `defaults:`) | Total pages accepted in one request. Requires the PDF helper. | 100 | 1 to 100000 | operator | `core/config.cpp:1769` |
+| `document-max-mib` | a model (or `defaults:`) | Maximum decoded file size per attachment. | 50 | 1 to 1048576 MiB | operator | `core/config.cpp:1771` |
+| `document-page-tokens` | a model (or `defaults:`) | Target image-token budget for one PDF page at auto detail. Requires the PDF helper. | 1568 | 64 to 65536 | operator | `core/config.cpp:1773` |
+| `document-timeout` | a model (or `defaults:`) | Time allowed to read one PDF. Requires the PDF helper. | 60 | 1 to 3600 seconds | operator | `core/config.cpp:1777` |
+| `document-cache-mib` | a model (or `defaults:`) | Cache budget for already-extracted PDF pages. Requires the PDF helper. | 512 | 0 to 1048576 MiB | operator | `core/config.cpp:1779` |
+| `kld-lora-sources` | a model (or `defaults:`) | kld-lora only for documents whose source starts with PREFIX; the rest run as the base, in the same steps (a mixed batch) | none | text | developer | `core/config.cpp:1826` |
+| `diagnose` | a model (or `defaults:`) | instead of serving, run a fixed workload on this engine and write diagnose.json and diagnose.md to DIR: decode by prompt category, a concurrency sweep, a prefill sweep with decode at each depth and a prompt arriving into running streams -- step times, tokens a step, draft acceptance, TTFT, emission intervals, jitter. Prompts are salted so the prefix cache serves none of them | none | folder | developer | `core/config.cpp:1831` |
+| `diagnose-tokens` | a model (or `defaults:`) | tokens a diagnose decode stream generates (default 256) | 256 | whole number | developer | `core/config.cpp:1839` |
+| `diagnose-runs` | a model (or `defaults:`) | measured runs of every diagnose point, after one unmeasured (default 3) | 3 | whole number | developer | `core/config.cpp:1841` |
+| `diagnose-concurrency` | a model (or `defaults:`) | stream counts of the concurrency sweep, comma-separated (default 1,2,4,8; counts above max-num-seqs are skipped and reported) | 1,2,4,8; counts above --max-num-seqs are skipped and reported | comma-separated list | developer | `core/config.cpp:1843` |
+| `diagnose-prefill` | a model (or `defaults:`) | prompt lengths of the prefill sweep in tokens, comma-separated (default 1024,4096,16384,65536; lengths the context cannot hold are skipped and reported) | 1024,4096,16384,65536; lengths the context cannot hold are skipped and reported | comma-separated list | developer | `core/config.cpp:1847` |
+| `diagnose-corpus` | a model (or `defaults:`) | JSONL of category prompts, one {"category", "messages" or "prompt", "max_tokens"?} a line; default: a built-in set of code, reasoning, prose, json, file_edit and summarization prompts | a built-in set of code, reasoning, prose, json, file_edit and summarization prompts | file | developer | `core/config.cpp:1852` |
+| `diagnose-baseline` | a model (or `defaults:`) | an earlier diagnose.json of the same workload: compare every request's tokens with it and fail the run on any difference (parity) | none | file | developer | `core/config.cpp:1857` |
+| `debug-graph` | a model (or `defaults:`) | print the entire declared graph and exit-quality detail | false | true \| false (a switch) | developer | `core/config.cpp:1866` |
+| `debug-selection` | a model (or `defaults:`) | print the selection table | false | true \| false (a switch) | developer | `core/config.cpp:1869` |
+| `debug-placement` | a model (or `defaults:`) | print the placement plan | false | true \| false (a switch) | developer | `core/config.cpp:1870` |
+| `debug-draft-oracle` | a model (or `defaults:`) | a verify-path test, not a drafter: with spec-ngram, prompt lookup proposes from the token ids in FILE (a plain greedy run's continuation of the one prompt the test sends), 30% of the drafts corrupted (`RADIANCE_DEBUG_ORACLE_MODE` changes that); the text must stay the plain run's. On a container with a DFlash2 drafter (Qwen4, Qwen3.5) the drafter is left out, so the harness measures the target's verify by rows; without this key `spec-ngram` on such a container is still refused | none | file | developer | `core/config.cpp:1871` |
+| `debug-accept-reference-kernels` | `server:` | serve even when ops resolve only to a reference library. NOT a production configuration: the reference implementation is an oracle and a last resort, and falling back to it is orders of magnitude of speed with nothing to say so. **Safety:** serves on slow reference kernels. Diagnostics only. | false | true \| false (a switch) | developer | `core/config.cpp:1878` |
+| `proceed-with-incompatible-configuration` | `server:` | start on a machine configuration radiance refuses (amdgpu CWSR off where cards serve). UNSUPPORTED: all guarantees are off, and the log and the startup report say so. **Safety:** starts a configuration the engine refuses as incompatible. Never for serving; diagnostics only. | false | true \| false (a switch) | developer | `core/config.cpp:1883` |
+| `profile-ops` | a model (or `defaults:`) | per-op device timing (see the caveat it prints) | false | true \| false (a switch) | developer | `core/config.cpp:1887` |
+| `expert-stats` | a model (or `defaults:`) | count the routed experts every layer selects, apart for prefill, decode, mixed steps and draft-head passes, and write the counts to FILE as JSON every 30 s and at shutdown. From the routing histograms the core already copies back: no device work, no synchronisation | none | file | developer | `core/config.cpp:1888` |
+| `autodiagnose` | a model (or `defaults:`) | run the automated correctness checks (greedy determinism, op repeat, each op against libref, prefix-cache consistency) and exit. Cannot be combined with the other measurement modes. New in Radiance 2.6 | false | true \| false (a switch) | developer | `core/config.cpp:1861` |
 
 ## Environment variables
 
@@ -646,19 +704,20 @@ off when unset, empty, `0`, `off`, `false` or `no`, and on for anything else.
 
 | Variable | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `BRILLIANCE_SERVER_HOST` | the listen address, over `server.host` (`serve.ps1 -Listen`) | unset: the profile's | IP address | launcher | `core/fleet/config.cpp:477` |
-| `BRILLIANCE_SERVER_PORT` | the listen port, over `server.port` (`serve.ps1 -Port`) | unset: the profile's | 1-65535 | launcher | `core/fleet/config.cpp:479` |
-| `BRILLIANCE_SERVER_API_KEY` | the key policy, over `server.api-key`/`api-key-env` (`serve.ps1 -ApiKey`): `off` serves without a key; `env:NAME` reads the key from variable NAME. **Safety:** a key itself is refused, so it never sits in the environment block of a service. | unset: the profile's | `off` \| `env:NAME` | launcher | `core/fleet/config.cpp:483` |
-| `BRILLIANCE_SERVER_KERNELS` | the kernel libraries, over `server.kernels` (`serve.ps1 -Cpu` sets `libavx,libref`) | unset: the profile's | comma-separated library names | launcher | `core/fleet/config.cpp:481` |
-| `BRILLIANCE_MODEL_PATH` | a model file or folder served in place of one model's `model:` (`serve.ps1 -Model`, `-Fetch`); the profile is not edited | unset | path | launcher | `core/fleet/config.cpp:514` |
-| `BRILLIANCE_MODEL_NAME` | which model `BRILLIANCE_MODEL_PATH` replaces when the profile has several (`serve.ps1 -ModelName`); set without `BRILLIANCE_MODEL_PATH` it is refused | unset (the profile's only model) | a name under `models:` | launcher | `core/fleet/config.cpp:515` |
-| `BRILLIANCE_MODEL_PLAN_ONLY` | `1`: every model of the profile starts with `plan-only: true` (`serve.ps1 -Advise`); the profile is not edited | unset | `1` | launcher | `core/fleet/config.cpp:641` |
-| `BRILLIANCE_MODEL_LINK_PROBE` | `on` or `off`: every model of the profile starts with `link-probe` set to it; the profile is not edited | unset (the profile's) | `on` \| `off` | operator | `core/fleet/config.cpp:639` |
-| `BRILLIANCE_MODEL_SPECULATION` | `off` sets every model's `num-speculative-tokens` to 0 and drops `spec-ngram` and `draft-model` (`serve.ps1 -Cpu`) | unset | `off` | launcher | `core/fleet/config.cpp:508` |
+| `BRILLIANCE_SERVER_HOST` | the listen address, over `server.host` (`serve.ps1 -Listen`) | unset: the profile's | IP address | launcher | `core/fleet/config.cpp:483` |
+| `BRILLIANCE_SERVER_PORT` | the listen port, over `server.port` (`serve.ps1 -Port`) | unset: the profile's | 1-65535 | launcher | `core/fleet/config.cpp:485` |
+| `BRILLIANCE_SERVER_API_KEY` | the key policy, over `server.api-key`/`api-key-env` (`serve.ps1 -ApiKey`): `off` serves without a key; `env:NAME` reads the key from variable NAME. **Safety:** a key itself is refused, so it never sits in the environment block of a service. | unset: the profile's | `off` \| `env:NAME` | launcher | `core/fleet/config.cpp:489` |
+| `BRILLIANCE_SERVER_KERNELS` | the kernel libraries, over `server.kernels` (`serve.ps1 -Cpu` sets `libavx,libref`) | unset: the profile's | comma-separated library names | launcher | `core/fleet/config.cpp:487` |
+| `BRILLIANCE_MODEL_PATH` | a model file or folder served in place of one model's `model:` (`serve.ps1 -Model`, `-Fetch`); the profile is not edited | unset | path | launcher | `core/fleet/config.cpp:520` |
+| `BRILLIANCE_MODEL_NAME` | which model `BRILLIANCE_MODEL_PATH` replaces when the profile has several (`serve.ps1 -ModelName`); set without `BRILLIANCE_MODEL_PATH` it is refused | unset (the profile's only model) | a name under `models:` | launcher | `core/fleet/config.cpp:521` |
+| `BRILLIANCE_MODEL_PLAN_ONLY` | `1`: every model of the profile starts with `plan-only: true` (`serve.ps1 -Advise`); the profile is not edited | unset | `1` | launcher | `core/fleet/config.cpp:656` |
+| `BRILLIANCE_MODEL_LINK_PROBE` | `on` or `off`: every model of the profile starts with `link-probe` set to it; the profile is not edited | unset (the profile's) | `on` \| `off` | operator | `core/fleet/config.cpp:654` |
+| `BRILLIANCE_MODEL_SPECULATION` | `off` sets every model's `num-speculative-tokens` to 0 and drops `spec-ngram` and `draft-model` (`serve.ps1 -Cpu`) | unset | `off` | launcher | `core/fleet/config.cpp:514` |
 | `BRILLIANCE_MODEL_DRAFT` | a model's drafter of its own, per model: `NAME=off` serves it with no `draft-model` and `num-speculative-tokens` 0, `NAME=FILE` replaces its `draft-model`; several joined by `\|`, and with one model `NAME=` may be left out (`serve.ps1`'s drafter check: a missing drafter declined, or fetched outside the profile's path). A name that is not a model, or an empty value, is refused. The profile is not edited | unset | `NAME=off` \| `NAME=FILE`, joined by `\|` | launcher | `core/fleet/config.cpp:546` |
-| `BRILLIANCE_MODEL_SIDECAR` | a model's weight sidecar, per model: `NAME=off` serves it without its `weight-sidecar`, `NAME=FILE` replaces it; several joined by `\|`, and with one model `NAME=` may be left out (`serve.ps1 -Sidecar`, or a sidecar fetched outside the profile's path). The profile is not edited | unset | `NAME=off` \| `NAME=FILE`, joined by `\|` | launcher | `core/fleet/config.cpp:548` |
-| `BRILLIANCE_MODEL_TEMPLATE` | a model's chat template file, per model: `NAME=off` serves it with its container's own template, `NAME=FILE` replaces its `override-chat-template`; several joined by `\|`, and with one model `NAME=` may be left out (`serve.ps1`'s template check: the profile's path not there, a copy beside the model or fetched used). The profile is not edited | unset | `NAME=off` \| `NAME=FILE`, joined by `\|` | launcher | `core/fleet/config.cpp:550` |
-| `BRILLIANCE_DEVICE` | `host` serves on the CPU: every card is hidden from HIP and no GPU is touched (`serve.ps1 -Cpu`). Anything else stops startup. | unset (the GPUs) | `host` | launcher | `core/main.cpp:102` |
+| `BRILLIANCE_MODEL_SIDECAR` | a model's weight sidecar, per model: `NAME=off` serves it without its `weight-sidecar`, `NAME=FILE` replaces it; several joined by `\|`, and with one model `NAME=` may be left out (`serve.ps1 -Sidecar`, or a sidecar fetched outside the profile's path). The profile is not edited | unset | `NAME=off` \| `NAME=FILE`, joined by `\|` | launcher | `core/fleet/config.cpp:555` |
+| `BRILLIANCE_MODEL_TEMPLATE` | a model's chat template file, per model: `NAME=off` serves it with its container's own template, `NAME=FILE` replaces its `override-chat-template`; several joined by `\|`, and with one model `NAME=` may be left out (`serve.ps1`'s template check: the profile's path not there, a copy beside the model or fetched used). The profile is not edited | unset | `NAME=off` \| `NAME=FILE`, joined by `\|` | launcher | `core/fleet/config.cpp:557` |
+| `BRILLIANCE_MODEL_ADAPTER` | a Looper model's adapter file, per model: `NAME=FILE` replaces the `looper-adapter:` the model's plugin-options already set; several joined by `\|`, and with one model `NAME=` may be left out (`serve.ps1`'s adapter check: the profile's path not there, a copy found in the model folder or fetched used). A model that sets no `looper-adapter:` is refused. The profile is not edited | unset | `NAME=FILE`, joined by `\|` | launcher | `core/fleet/config.cpp:559` |
+| `BRILLIANCE_DEVICE` | `host` serves on the CPU: every card is hidden from HIP and no GPU is touched (`serve.ps1 -Cpu`). Anything else stops startup. | unset (the GPUs) | `host` | launcher | `core/main.cpp:129` |
 
 ### Models and downloads
 
@@ -669,14 +728,14 @@ Where models are fetched to and how.
 | Variable | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
 | `BRILLIANCE_HF_CACHE` | the model store: where a Hugging Face repo id (`model: owner/name`, `serve.ps1 -Fetch`, `hfget.ps1`) is fetched to, as `<store>\<owner>\<repo>`. `download-dir:` under `server:` and `serve.ps1 -ModelDir` take precedence. | unset: `XDG_CACHE_HOME\radiance\hf`, else `%LOCALAPPDATA%\radiance\hf` | folder | user | `core/hf_model.cpp:122` |
-| `BRILLIANCE_FETCH_STATE` | private progress JSON for the Desktop download that set it | unset | path in the run directory | Desktop | `win/libexec/hfget.ps1:104` |
-| `BRILLIANCE_FETCH_GATE` | private signal file used to decide whether a Desktop download is cancelled or may start Radiance | unset | path in the run directory | Desktop | `win/serve.ps1:1908` |
+| `BRILLIANCE_FETCH_STATE` | private progress JSON for the Desktop download that set it | unset | path in the run directory | Desktop | `win/libexec/hfget.ps1:106` |
+| `BRILLIANCE_FETCH_GATE` | private signal file used to decide whether a Desktop download is cancelled or may start Radiance | unset | path in the run directory | Desktop | `win/serve.ps1:2170` |
 | `XDG_CACHE_HOME` | the cache root used when `BRILLIANCE_HF_CACHE` is unset (`<it>\radiance\hf`) | unset | folder | user | `core/hf_model.cpp:123` |
-| `LOCALAPPDATA` | Windows' per-user data folder; the last fallback for the model store (`%LOCALAPPDATA%\radiance\hf`), and where the launch notice caches its check (`%LOCALAPPDATA%\Brilliance\update-check.json`) | set by Windows | folder | system | `win/serve.ps1:1188` |
+| `LOCALAPPDATA` | Windows' per-user data folder; the last fallback for the model store (`%LOCALAPPDATA%\radiance\hf`), and where the launch notice caches its check (`%LOCALAPPDATA%\Brilliance\update-check.json`) | set by Windows | folder | system | `win/serve.ps1:1260` |
 | `HOME` | the cache root's last fallback on Linux (`~/.cache/radiance/hf`); not reached on Windows | set by the OS | folder | system | `core/hf_model.cpp:129` |
-| `HF_TOKEN` | a Hugging Face token for a gated or private repo. **Safety:** a secret: `hfget.ps1` hands it to curl on stdin, never on a command line; `serve.ps1 -Env` refuses names that look like secrets. | unset (public repos only) | token | user | `win/libexec/hfget.ps1:181` |
-| `HF_ENDPOINT` | the hub to fetch from, for a mirror | `https://huggingface.co` | URL | operator | `win/libexec/hfget.ps1:178` |
-| `HFGET_JOBS` | parallel file transfers in `hfget.ps1` | 4 | 1-16 | operator | `win/libexec/hfget.ps1:173` |
+| `HF_TOKEN` | a Hugging Face token for a gated or private repo. **Safety:** a secret: `hfget.ps1` hands it to curl on stdin, never on a command line; `serve.ps1 -Env` refuses names that look like secrets. | unset (public repos only) | token | user | `win/libexec/hfget.ps1:183` |
+| `HF_ENDPOINT` | the hub to fetch from, for a mirror | `https://huggingface.co` | URL | operator | `win/libexec/hfget.ps1:180` |
+| `HFGET_JOBS` | parallel file transfers in `hfget.ps1` | 4 | 1-16 | operator | `win/libexec/hfget.ps1:175` |
 
 ### Behaviour switches for users and operators
 
@@ -686,32 +745,34 @@ Each one is read once at startup. Put one in a profile with a `# brilliance-env:
 
 | Variable | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `BRILLIANCE_TP2_PIPELINE` | `1` turns on the faster prefill for long prompts on two cards (Flash-Next): a long prompt prefilled alone sends each layer's exchange in pieces beside the next piece's compute. Needs a confirmed host link and an isolated wide span; otherwise it says why and stays off. | unset (off) | `1` | user | `arch/qwen4exp_fp8/qwen4exp_fp8.cpp:1076` |
-| `RADIANCE_PIPE_STAGE` | EXPERIMENTAL (0.4.2): this server is one stage of the 2xTP2 pipeline prototype (hugypufy's pp2xtp2): `0/2` holds the first layers and plans every step, `1/2` the rest, the head and the drafter. `win	ools\serve-pipe.ps1` sets it; refused with one process a card, `--chunk-slices`, or any other value | unset (one whole model) | `0/2` \| `1/2` | operator | `core/engine.cpp:2029` |
-| `RADIANCE_PIPE_CUT` | EXPERIMENTAL: the first layer of the pipeline's stage 1 (the rest of the model). Refused above the DFlash2 drafter's first tap + 1 (20 on Qwen4-35B) | half the layers | 1 up to that bound | operator | `arch/qwen4exp_fp8/qwen4exp_fp8.cpp:964` |
-| `RADIANCE_PIPE_REQUIRED` | EXPERIMENTAL: set by a pipeline profile (`win\profiles\experimental\`): a start without `RADIANCE_PIPE_STAGE` is refused before anything loads, so the profile is never served as a plain server | unset | `1` \| `0` | operator | `core/engine.cpp:2033` |
+| `BRILLIANCE_TP2_PIPELINE` | `1` turns on the faster prefill for long prompts on two cards (Flash-Next): a long prompt prefilled alone sends each layer's exchange in pieces beside the next piece's compute. Needs a confirmed host link and an isolated wide span; otherwise it says why and stays off. | unset (off) | `1` | user | `arch/qwen4exp_fp8/qwen4exp_fp8.cpp:1080` |
+| `RADIANCE_PIPE_STAGE` | EXPERIMENTAL (0.4.2): this server is one stage of the 2xTP2 pipeline prototype (hugypufy's pp2xtp2): `0/2` holds the first layers and plans every step, `1/2` the rest, the head and the drafter. `win	ools\serve-pipe.ps1` sets it; refused with one process a card, `--chunk-slices`, or any other value | unset (one whole model) | `0/2` \| `1/2` | operator | `core/engine.cpp:2060` |
+| `RADIANCE_PIPE_CUT` | EXPERIMENTAL: the first layer of the pipeline's stage 1 (the rest of the model). Refused above the DFlash2 drafter's first tap + 1 (20 on Qwen4-35B) | half the layers | 1 up to that bound | operator | `arch/qwen4exp_fp8/qwen4exp_fp8.cpp:965` |
+| `RADIANCE_PIPE_REQUIRED` | EXPERIMENTAL: set by a pipeline profile (`win\profiles\experimental\`): a start without `RADIANCE_PIPE_STAGE` is refused before anything loads, so the profile is never served as a plain server | unset | `1` \| `0` | operator | `core/engine.cpp:2075` |
 | `RADIANCE_PIPE_WAIT_S` | EXPERIMENTAL: how long any wait of one pipeline stage for the other may last before the pipeline is aborted, naming the wait | 60 | 5-3600 | operator | `arch/common/rad_pipe_link.h:120` |
 | `BRILLIANCE_PIPE_JOB` | EXPERIMENTAL: the pipeline's name in its shared sections and doorbells (`Local\Brilliance-pipe-<job>-*`); `serve-pipe.ps1` makes a new one for each start, and both stages must share it | `default` | letters, digits, `-`, `_`, `.` | operator | `arch/common/rad_pipe_link.h:101` |
-| `BRILLIANCE_PIPE_LOG` | EXPERIMENTAL: where a pipeline stage writes its stacks if it is still running 45 s after it stopped serving (`<value>.stage<N>.stacks.txt`) | `radiance-pipe-<job>` in the working folder | a path without its extension | operator | `core/engine.cpp:2134` |
-| `BRILLIANCE_PIPE_EXIT_GRACE_MS` | EXPERIMENTAL: how long a pipeline stage that stopped serving may stay before its stacks are saved and the operator told | 45000 | whole number, at least 1000 | operator | `core/engine.cpp:2104` |
-| `BRILLIANCE_PIPE_LAST_RESORT` | EXPERIMENTAL: `on` lets a pipeline stage still running past the grace end itself (exit code 3) after its stacks are saved. **Safety:** off by default; a process holding cards that ends itself can leave a card in a bad state, so keep it off unless that risk is accepted | off | `on`/`1` | operator | `core/engine.cpp:2109` |
-| `RADIANCE_PIPE_RING` | EXPERIMENTAL: the slots in the pipeline's row ring | 4 | 2-16 | developer | `arch/qwen4exp_fp8/qwen4exp_fp8.cpp:977` |
+| `BRILLIANCE_PIPE_LOG` | EXPERIMENTAL: where a pipeline stage writes its stacks if it is still running 45 s after it stopped serving (`<value>.stage<N>.stacks.txt`) | `radiance-pipe-<job>` in the working folder | a path without its extension | operator | `core/engine.cpp:2176` |
+| `BRILLIANCE_PIPE_EXIT_GRACE_MS` | EXPERIMENTAL: how long a pipeline stage that stopped serving may stay before its stacks are saved and the operator told | 45000 | whole number, at least 1000 | operator | `core/engine.cpp:2146` |
+| `BRILLIANCE_PIPE_LAST_RESORT` | EXPERIMENTAL: `on` lets a pipeline stage still running past the grace end itself (exit code 3) after its stacks are saved. **Safety:** off by default; a process holding cards that ends itself can leave a card in a bad state, so keep it off unless that risk is accepted | off | `on`/`1` | operator | `core/engine.cpp:2151` |
+| `RADIANCE_PIPE_RING` | EXPERIMENTAL: the slots in the pipeline's row ring | 4 | 2-16 | developer | `arch/qwen4exp_fp8/qwen4exp_fp8.cpp:978` |
 | `RADIANCE_PIPE_SPIN_US` | EXPERIMENTAL: how long a pipeline wait spins before it sleeps on its doorbell | 500 | 0-20000 | developer | `arch/common/rad_pipe_link.h:129` |
 | `RADIANCE_PIPE_SHM` | EXPERIMENTAL, off Windows only: the path base of the pipeline's shared files (on Windows the sections are named, `BRILLIANCE_PIPE_JOB`) | `/dev/shm/radiance-pipe` | a path | developer | `arch/common/rad_pipe_link.h:114` |
-| `RADIANCE_PIPE_DEBUG` | EXPERIMENTAL: `1` logs the pipeline's hand-offs and the step loop's points in time (`PP` and `PPM` lines) | off | `1` | developer | `core/engine.cpp:2165` |
-| `BRILLIANCE_EXACT_VERIFY` | `1` makes speculative decoding verify the 5-bit row-scaled IQR layers exactly, so a drafted run matches plain decoding there; costs DFlash2 decode speed (SUPPORT known issue 5). | unset (off) | `1`/`on`/`true`/`yes`; `0`/`off`/`false`/`no`; anything else is off with a warning | operator | `libr4d/r4d_rows.cpp:6121` |
-| `BRILLIANCE_D09` | `1` turns on D-09 (ported from RadianceHy4Flash, new in 0.4.2, experimental): with adaptive-depth block drafting, the step streams its accepted tokens before the depth decision instead of waiting for the drafter's walk laws. Not measured on Windows; no shipped profile sets it | unset (off) | `1`; anything else is off | developer | `core/engine.cpp:2960` |
-| `BRILLIANCE_SDMA` | `1` keeps the HIP runtime's SDMA copy engines (radiance otherwise sets `PAL_DISABLE_SDMA=1`). With them on, small copies run as kernels (`BRILLIANCE_COPY_KERNELS`). No shipped profile sets it (`flashnext-2card-fast` did until 0.4.1). | off | `1`/`on` (the `env_on` rule: empty, `0`, `off`, `false`, `no` are off) | operator | `win/device/hipnative.cpp:162` |
-| `BRILLIANCE_COPY_KERNELS` | how the engine's small copies and the step batch's uploads run: `auto` follows the copy engines (kernels when SDMA is on), `on` always as kernels, `off` never (the runtime's copies only, for an A/B) | auto | `auto` \| `on`/`1` \| `off`/`0` | developer | `win/device/hipnative.cpp:2054` |
-| `BRILLIANCE_VMM` | HIP virtual memory for the pools (elastic memory, parking): on with one visible card, off with more. `0` turns it off; `1` forces it on, which is not qualified with several cards. | auto | `auto` \| `1` \| `0` (the `env_on` rule) | operator | `win/device/hipnative.cpp:2490` |
+| `RADIANCE_PIPE_DEBUG` | EXPERIMENTAL: `1` logs the pipeline's hand-offs and the step loop's points in time (`PP` and `PPM` lines) | off | `1` | developer | `core/engine.cpp:2207` |
+| `RADIANCE_KTQ_PP2XTP2` | EXPERIMENTAL, off on Windows: `1` lets a ktq model (plugin/ktq, keptn42's radiance-ktq) serve as one stage of the PP2xTP2 pipeline through ktq's shared-memory relay, alongside `RADIANCE_PIPE_STAGE`. Windows builds have the relay off (`KTQ_ENABLE_PP2XTP2=OFF`), so a ktq stage start is refused there | unset (off) | `1` | developer | `plugin/ktq/common/ktq_arch/rad_pipe_relay.h:58` |
+| `RADIANCE_PIPE_SYNC` | EXPERIMENTAL, off on Windows: `1` makes ktq's pipeline relay hand rows over in lockstep instead of staged through the ring (debugging); the relay is off in Windows builds | off (staged) | `1` | developer | `plugin/ktq/common/ktq_arch/rad_pipe_relay.h:63` |
+| `BRILLIANCE_EXACT_VERIFY` | `1` makes speculative decoding verify the 5-bit row-scaled IQR layers exactly, so a drafted run matches plain decoding there; costs DFlash2 decode speed (SUPPORT known issue 5). | unset (off) | `1`/`on`/`true`/`yes`; `0`/`off`/`false`/`no`; anything else is off with a warning | operator | `libr4d/r4d_rows.cpp:6137` |
+| `BRILLIANCE_D09` | `1` turns on D-09 (ported from RadianceHy4Flash, new in 0.4.2, experimental): with adaptive-depth block drafting, the step streams its accepted tokens before the depth decision instead of waiting for the drafter's walk laws. Not measured on Windows; no shipped profile sets it | unset (off) | `1`; anything else is off | developer | `core/engine.cpp:3005` |
+| `BRILLIANCE_SDMA` | `1` keeps the HIP runtime's SDMA copy engines (radiance otherwise sets `PAL_DISABLE_SDMA=1`). With them on, small copies run as kernels (`BRILLIANCE_COPY_KERNELS`). No shipped profile sets it (`flashnext-2card-fast` did until 0.4.1). | off | `1`/`on` (the `env_on` rule: empty, `0`, `off`, `false`, `no` are off) | operator | `win/device/hipnative.cpp:165` |
+| `BRILLIANCE_COPY_KERNELS` | how the engine's small copies and the step batch's uploads run: `auto` follows the copy engines (kernels when SDMA is on), `on` always as kernels, `off` never (the runtime's copies only, for an A/B) | auto | `auto` \| `on`/`1` \| `off`/`0` | developer | `win/device/hipnative.cpp:2037` |
+| `BRILLIANCE_VMM` | HIP virtual memory for the pools (elastic memory, parking): on with one visible card, off with more. `0` turns it off; `1` forces it on, which is not qualified with several cards. | auto | `auto` \| `1` \| `0` (the `env_on` rule) | operator | `win/device/hipnative.cpp:2492` |
 | `BRILLIANCE_PRIORITY` | the server process's Windows priority class. Never realtime. | above (Above Normal) | `high` \| `above` \| `normal`; anything else is `above` with a warning | operator | `win/os/os_win32.cpp:1651` |
 | `BRILLIANCE_CPUS` | the logical processors the process runs on: `l3:N` (the Nth L3 domain), `vcache` (the domain with the largest L3), or a list such as `0-7,16-23` | unset (every processor) | `l3:N` \| `vcache` \| a CPU list | operator | `win/os/os_win32.cpp:1587` |
-| `BRILLIANCE_H264_ENCODER` | the H.264 encoders video generation may use, in order. Only AMD's and Microsoft's are allowed. | `h264_amf,h264_mf` | comma-separated subset of `h264_amf`, `h264_mf` | operator | `core/mm/mp4.cpp:41` |
-| `BRILLIANCE_SERVE_HIP_TIMEOUT_S` | read by `serve.ps1` itself, in the shell that runs it (not a profile's `# brilliance-env:` or `-Env`): the seconds its card probe (the HIP runtime asked for each card's PCI bus) may take. Past it the start stops with an error naming the probe's process, which is left running, never ended by force; a busy graphics driver (a game holding a card) can stall the probe. | 60 | 1-3600 | operator | `win/serve.ps1:902` |
-| `BRILLIANCE_NO_UPDATE_CHECK` | read by `serve.ps1` in the shell that runs it: `1` turns off the launch notice and its once-a-day check of GitHub's release list, over `settings.json`'s `update_check`. The check never downloads anything and is silent offline; `serve.ps1 -Update` is unaffected | unset (the check is on) | `1` | user | `win/libexec/update.ps1:239` |
-| `BRILLIANCE_PIN_LIMIT_GIB` | lowers the per-card limit on pinned host memory, in GiB. The limit is computed from the Windows shared-memory budget (budget / cards - 2 GiB); a value above it is capped with a warning, an invalid one ignored. **Safety:** never raise it, or test where the limit is, without the explicit approval of the machine's owner; pinned memory past the budget pages and can hang the machine. | the computed limit | whole GiB above 0 | operator | `win/device/hipnative.cpp:473` |
-| `BRILLIANCE_PINNED_COHERENT` | `0` allocates every pinned host allocation non-coherent instead of coherent, process-wide, including words the host polls while kernels run; a diagnostic switch (the mailbox's own choice is `BRILLIANCE_MAILBOX_MEM`; the expert pools' is `host-pool-noncoherent`) | on (coherent) | the `env_on` rule | developer | `win/device/hipnative.cpp:585` |
-| `BRILLIANCE_EVENT_SPIN` | `1` makes host waits on events spin instead of blocking (`hipEventBlockingSync` off) | off | the `env_on` rule | developer | `win/device/hipnative.cpp:1905` |
+| `BRILLIANCE_H264_ENCODER` | the H.264 encoders video generation may use, in order. Only AMD's and Microsoft's are allowed. | `h264_amf,h264_mf` | comma-separated subset of `h264_amf`, `h264_mf` | operator | `core/mm/mp4.cpp:42` |
+| `BRILLIANCE_SERVE_HIP_TIMEOUT_S` | read by `serve.ps1` itself, in the shell that runs it (not a profile's `# brilliance-env:` or `-Env`): the seconds its card probe (the HIP runtime asked for each card's PCI bus) may take. Past it the start stops with an error naming the probe's process, which is left running, never ended by force; a busy graphics driver (a game holding a card) can stall the probe. | 60 | 1-3600 | operator | `win/serve.ps1:952` |
+| `BRILLIANCE_NO_UPDATE_CHECK` | read by `serve.ps1` in the shell that runs it: `1` turns off the launch notice and its once-a-day check of GitHub's release list, over `settings.json`'s `update_check`. The check never downloads anything and is silent offline; `serve.ps1 -Update` is unaffected | unset (the check is on) | `1` | user | `win/libexec/update.ps1:249` |
+| `BRILLIANCE_PIN_LIMIT_GIB` | lowers the per-process limit on pinned host memory, in GiB. The limit is computed from the Windows shared-memory budget (budget / visible cards - 2 GiB); a value above it is capped with a warning, an invalid one ignored. **Safety:** never raise it, or test where the limit is, without the explicit approval of the machine's owner; pinned memory past the budget pages and can hang the machine. | the computed limit | whole GiB above 0 | operator | `win/device/hipnative.cpp:466` |
+| `BRILLIANCE_PINNED_COHERENT` | `0` allocates every pinned host allocation non-coherent instead of coherent, process-wide, including words the host polls while kernels run; a diagnostic switch (the mailbox's own choice is `BRILLIANCE_MAILBOX_MEM`; the expert pools' is `host-pool-noncoherent`) | on (coherent) | the `env_on` rule | developer | `win/device/hipnative.cpp:588` |
+| `BRILLIANCE_EVENT_SPIN` | `1` makes host waits on events spin instead of blocking (`hipEventBlockingSync` off) | off | the `env_on` rule | developer | `win/device/hipnative.cpp:1888` |
 | `OMP_NUM_THREADS` | OpenMP's thread count. When set, the CPU kernels (libavx) take it instead of the physical cores in the process's affinity. | unset (the physical cores) | whole number | operator | `libavx/avx_common.h:95` |
 
 ### Two- and four-card collectives: workarounds and diagnostics
@@ -725,20 +786,20 @@ For the host-memory collectives of tensor-parallel runs (SUPPORT known issue 1).
 | `BRILLIANCE_MAILBOX_MEM` | the memory type of the two- and four-rank host mailboxes. Unset, every one takes `noncoherent-slots` (data slots non-coherent, flags coherent); at four ranks any value but `noncoherent-slots` keeps coherent slots. | unset (`noncoherent-slots`) | `default` \| `coherent` \| `wc` \| `noncoherent` \| `uncached` \| `noncoherent-slots`; a bad value is warned and ignored | developer | `libr4d/r4d_ar_entry.hip:513` |
 | `BRILLIANCE_MAILBOX_SECTIONS` | `1` puts every host mailbox (all ranks' slots and flags) in a named section each rank registers for its own card, at fixed offsets (process-per-card groundwork, PPC-1). Slots keep the memory type `BRILLIANCE_MAILBOX_MEM` gives them (non-coherent by default, checked on the card at start); `wc` and `uncached` are refused. Off, the mailboxes are `hipHostMalloc` buffers as before. | off | `1` \| `on` \| `0` \| `off`; another value is warned and ignored | developer | `libr4d/r4d_ar_entry.hip:664` |
 | `BRILLIANCE_PPC_JOB` | the job id in the section mailboxes' names (`Local\Brilliance-<job>-g<group>-w<world>-ar-<k>`), the same for every rank of a process-per-card job. Unset, the process id. | unset (`p<pid>`) | 1-64 of `A-Z a-z 0-9 _ . -`; another value is warned and the process id used | developer | `libr4d/r4d_ar_entry.hip:807` |
-| `BRILLIANCE_PPC` | `1` makes this start a process-per-card job whatever the profile says, `0` keeps one process | unset (the profile's `process-per-card`) | `1` \| `on` \| `true` \| `0` \| `off` \| `false`; another value is warned and ignored | operator | `core/ppc/job.cpp:36` |
-| `BRILLIANCE_PPC_PIN_LIMIT_GIB` | the process-per-card job pin limit; with `ppc-pin-limit-gib` the lower wins, and it only lowers | unset | GiB above 0 | operator | `core/ppc/job.h:56` |
-| `BRILLIANCE_PPC_RAM_FLOOR_GIB` | raises the process-per-card job's host-RAM floor: the ranks' combined host peak must leave this much Available. A lower value is warned and ignored | 6 | GiB, 6 or more | operator | `core/ppc/job.h:58` |
-| `BRILLIANCE_PPC_RING_MIB` | the size of each follower's step-command ring in the job's control section | 4 | 1-256 | developer | `core/ppc/job.h:60` |
-| `BRILLIANCE_PPC_LOG` | where followers' logs go: `<value>.rank<r>.log` | beside the supervisor's log, else `radiance-ppc-<job>` in the working directory | path prefix | operator | `core/ppc/job.h:63` |
+| `BRILLIANCE_PPC` | `1` makes this start a process-per-card job whatever the profile says, `0` keeps one process | unset (the profile's `process-per-card`) | `1` \| `on` \| `true` \| `0` \| `off` \| `false`; another value is warned and ignored | operator | `core/ppc/job.cpp:41` |
+| `BRILLIANCE_PPC_PIN_LIMIT_GIB` | the process-per-card job pin limit; with `ppc-pin-limit-gib` the lower wins, and it only lowers | unset | GiB above 0 | operator | `core/ppc/job.h:57` |
+| `BRILLIANCE_PPC_RAM_FLOOR_GIB` | raises the process-per-card job's host-RAM floor: the ranks' combined host peak must leave this much Available. A lower value is warned and ignored | 6 | GiB, 6 or more | operator | `core/ppc/job.h:59` |
+| `BRILLIANCE_PPC_RING_MIB` | the size of each follower's step-command ring in the job's control section | 4 | 1-256 | developer | `core/ppc/job.h:61` |
+| `BRILLIANCE_PPC_LOG` | where followers' logs go: `<value>.rank<r>.log` | beside the supervisor's log, else `radiance-ppc-<job>` in the working directory | path prefix | operator | `core/ppc/job.h:64` |
 | `BRILLIANCE_PLAN_FIGURES` | a `--plan-only` start (one process or each process-per-card rank) writes what it planned (each rank's routed experts by tier, its pool, the admission and the job's verdict) as JSON to `<value>.rank<r>.json`, r the first rank the process holds; `radiance --ppc-advise` reads them (`serve.ps1 -Advise` sets it) | unset (nothing written) | path prefix | launcher | `core/ppc/advise.h:30` |
 | `BRILLIANCE_PPC_HOSTCOLL_MIB` | the host backend's cross-process collective slots in a process-per-card job (the CPU test loop): MiB a rank of `Local\Brilliance-<job>-hostcoll`; a larger operand is refused by name | 32 | MiB | developer | `libref/ref_collective.cpp:108` |
-| `BRILLIANCE_PPC_RANK`, `BRILLIANCE_PPC_WORLD`, `BRILLIANCE_PPC_SUPERVISOR` | set by the process-per-card supervisor for each rank process: its rank, the world, and the supervisor's process id the rank watches (it leaves on its own when the supervisor is gone). Not for operators | unset | numbers | developer | `core/ppc/job.h:50` |
-| `BRILLIANCE_PPC_STOP_GRACE_MS`, `BRILLIANCE_PPC_ABORT_GRACE_MS` | how long the supervisor waits for the other ranks after rank 0 leaves (stop) or after the job's abort. A stop not obeyed within its grace becomes the abort, with the abort's grace; a rank still running after that is ended by the last resort (`BRILLIANCE_PPC_LAST_RESORT`). The abort grace is above libr4d's 30 s bounded collective wait and below a rank's own 45 s exit bound | 40000, 40000 | 100-3600000 | developer | `core/ppc/supervise.cpp:143` |
+| `BRILLIANCE_PPC_RANK`, `BRILLIANCE_PPC_WORLD`, `BRILLIANCE_PPC_SUPERVISOR` | set by the process-per-card supervisor for each rank process: its rank, the world, and the supervisor's process id the rank watches (it leaves on its own when the supervisor is gone). Not for operators | unset | numbers | developer | `core/ppc/job.h:51` |
+| `BRILLIANCE_PPC_STOP_GRACE_MS`, `BRILLIANCE_PPC_ABORT_GRACE_MS` | how long the supervisor waits for the other ranks after rank 0 leaves (stop) or after the job's abort. A stop not obeyed within its grace becomes the abort, with the abort's grace; a rank still running after that is ended by the last resort (`BRILLIANCE_PPC_LAST_RESORT`). The abort grace is above libr4d's 30 s bounded collective wait and below a rank's own 45 s exit bound | 40000, 40000 | 100-3600000 | developer | `core/ppc/supervise.cpp:141` |
 | `BRILLIANCE_PPC_LAST_RESORT` | what the process-per-card supervisor does with a rank still running after its graces: on, it saves the rank's stacks (`brl-stacks`, to `<log base>.rank<r>.stacks.txt`), ends the rank's job object (exit code 3) and prints the post-checks (the cards' power and voltage settings, `device_test` on that card); off, it reports the rank and leaves it running. A rank still running 45 s after its job's abort ends itself only when on | on | `on` \| `off` (`0`, `false`, `no`) | operator | `core/ppc/life.cpp:207` |
 | `BRILLIANCE_PPC_EXIT_GRACE_MS` | how long a process-per-card rank may stay after its job's abort or its supervisor's death before it ends itself (exit code 3; longer than the supervisor's abort grace, so a living supervisor's last resort comes first) | 45000 | 0-3600000 | developer | `core/ppc/life.cpp:213` |
 | `BRILLIANCE_PPC_TEST_FAIL` | a test hook: `<rank>:<step>` (a bare `<step>`: rank 1) makes that follower fail its step cooperatively, as a step error would, so the job's abort is seen end to end. Rank 0 is refused. Not for serving | unset | `<rank>:<step>`, rank 1-7 | developer | `core/ppc/life.cpp:328` |
-| `BRILLIANCE_PROBE_TIMEOUT_MS` | how long the supervisor waits for its device probe; a probe that does not answer is reported and left running | 60000 | 100-3600000 | developer | `core/ppc/supervise.cpp:592` |
-| `BRILLIANCE_TEST_PPC_FAIL_LAUNCH` | test hook: the supervisor fails to start this rank, to exercise the abandoned launch | unset | a rank | developer | `core/ppc/supervise.cpp:689` |
+| `BRILLIANCE_PROBE_TIMEOUT_MS` | how long the supervisor waits for its device probe; a probe that does not answer is reported and left running | 60000 | 100-3600000 | developer | `core/ppc/supervise.cpp:555` |
+| `BRILLIANCE_TEST_PPC_FAIL_LAUNCH` | test hook: the supervisor fails to start this rank, to exercise the abandoned launch | unset | a rank | developer | `core/ppc/supervise.cpp:677` |
 | `BRILLIANCE_AR_RESEND` | `0` turns off the re-send of a lost host-collective write; only the stop (status 70) is left. **Safety:** with it off a lost write stops the server instead of recovering. | on | `0`/`off` (off); anything else on | developer | `libr4d/r4d_ar_entry.hip:4209` |
 | `BRILLIANCE_AR_RESEND_MAX` | re-send requests for one block of one launch before the collective gives up | 8 (the kernel's) | 1-64 | developer | `libr4d/r4d_ar_entry.hip:1552` |
 | `BRILLIANCE_AR4_SHARD_WEIGHTS` | how four cards share the reduce work of each large exchange (the two-shot, plain and coded) when their PCIe links differ. `auto` times a 32 MiB copy each way over each card's link at load (under 0.1 s a card) and gives the reduce work to the cards on the fastest links, in equal shares; the others reduce nothing and carry each message once each way instead of 1.5 times. With two cards at Gen5 x8 and two on x4 risers, the x8 pair reduces everything (`0,1,1,0` with the risers as ranks 0 and 3): on the test machine both risers cost a prefill step about the same, one at Gen5 x4 and one at Gen4 x4, so neither gets a share. Links within 25% of the fastest count as fast; four fast links, or only one, keep even shares. `off` keeps even shares, the behaviour before this setting. The output is the same bits under every table. The startup log's `four-rank two-shot` line gives the table, each rank's bus and, under `auto`, the measured rates. A table that does not fit a message's slot runs that message even. Not reached: the coded form under `BRILLIANCE_AR_RESEND=0`, and decode-sized messages (`BRILLIANCE_AR4_MIN_ELEMS`). | `auto` | `auto` \| `off`/`even` \| four weights in rank order (`1,1,1,0`) \| `bus:weight` for every card (`3:1,9:1,6:1,32:0`); anything else stops the load by name | operator | `libr4d/r4d_ar_entry.hip:1159` |
@@ -746,17 +807,17 @@ For the host-memory collectives of tensor-parallel runs (SUPPORT known issue 1).
 | `BRILLIANCE_AR4_LEAN` | `1` runs the four-card host one-shot all-reduce without the re-send's acknowledgement: a damaged push is recovered from the redundant copies every push writes, and the collective still stops (status 70) when all copies are bad. Measured no faster on Mistral Medium 3.5 | off | 1, on | developer | `libr4d/r4d_ar_entry.hip:4244` |
 | `BRILLIANCE_AR4_LEAN_SPIN` | with the lean four-card kernels (`BRILLIANCE_AR4_LEAN` or mistral3's junction): `1` polls the handshake without the short sleep. Measured no faster | off | 1, on | developer | `libr4d/r4d_ar_wide_host.hip:561` |
 | `BRILLIANCE_FILE_WHOLE_ROWS` | rows an expert at which a prefill pass reads a routed layer's file-tier experts whole and ahead, instead of exactly after the router's counts; applies only when every file-tier expert is held in the RAM store (`expert-ram-mib`) and placement is fixed. An A/B knob: output is the same either way. 8 (from 410 rows on ERNIE-5.5) measured 13% slower prefill at four cards than the default (ernie-fixab-034) | 64 | 1-1024; anything else is 64 with a warning | developer | `core/place/stager.cpp:425` |
-| `BRILLIANCE_STAGE_MIN_TOKENS` | arms the expert stager for prompt steps of N tokens and up, so pooled experts are copied onto the card instead of read across the link (a TP2 hang workaround, SUPPORT known issue 1) | unset (nothing changes) | 1 up to the arming size | developer | `core/engine_bringup.cpp:4608` |
-| `BRILLIANCE_PPC_SEAM` | `1` runs a multi-card model through the process-per-card seam (PPC-1 stage ppc2) in one process: rank 0 stages each step and its sampler once, and each follower applies the step's commands (`core/ppc/wire.h`) on its own thread. Output is the threaded engine's. Refused at startup, by name, with one card, prompt lookup alone (`--spec-ngram`), `--draft-coupling`, a tree drafter, `prefix-cache-mib` above 0, LoRA, control vectors, `--expert-stats`, the heat engine, KV streaming, `tp-wire: wht6`, `p2p: on`, an n-gram table in RAM or VRAM, uneven worlds, and generator, embedding, KL, calibration and diagnose modes | unset (off) | `1` \| `0` | developer | `core/engine.cpp:5178` |
+| `BRILLIANCE_STAGE_MIN_TOKENS` | arms the expert stager for prompt steps of N tokens and up, so pooled experts are copied onto the card instead of read across the link (a TP2 hang workaround, SUPPORT known issue 1) | unset (nothing changes) | 1 up to the arming size | developer | `core/engine_bringup.cpp:4837` |
+| `BRILLIANCE_PPC_SEAM` | `1` runs a multi-card model through the process-per-card seam (PPC-1 stage ppc2) in one process: rank 0 stages each step and its sampler once, and each follower applies the step's commands (`core/ppc/wire.h`) on its own thread. Output is the threaded engine's. Refused at startup, by name, with one card, prompt lookup alone (`--spec-ngram`), `--draft-coupling`, a tree drafter, `prefix-cache-mib` above 0, LoRA, control vectors, `--expert-stats`, the heat engine, KV streaming, `tp-wire: wht6`, `p2p: on`, an n-gram table in RAM or VRAM, uneven worlds, and generator, embedding, KL, calibration and diagnose modes | unset (off) | `1` \| `0` | developer | `core/engine.cpp:5442` |
 | `BRILLIANCE_PUSH_PACE` | submits around the two-rank host push on steps under 1,024 tokens: N device launches after it each submitted on their own; a trailing `g` (`64g`) treats the gather push the same (a TP2 hang stopgap under test) | unset (off) | 1-4096, optional `g` | developer | `core/runtime/issue.cpp:326` |
 | `BRILLIANCE_PUSH_SHADOW` | with the stall diagnostics on: a shadow of every pushed word (`full`) or a 32-bit hash per word (`hash`) | off | `full` \| `hash` | developer | `libr4d/r4d_ar_entry.hip:96` |
 | `BRILLIANCE_AR_INJECT` | fault injection into the host collectives: `<op>:<mode>:<every>[:<rank>]` (op hc, ghc, exact, gather, wht6, hc6, ghc6; mode lose, dup, stuck, noflag, ctl-flag, pair, late, ctl-ack, ctl-rq). Logged as a W line. **Safety:** an S (stress) run only, never on a server people use; a `stuck` mode can stop the server. | unset (off) | the spec above; `0`/`off` off | developer | `libr4d/r4d_ar_entry.hip:4113` |
-| `BRILLIANCE_TEST_COLL_FAULT` | the fault poll's test stand-in: `N` or `N:late` raises a collective fault at step N. Host backend only; ignored with a warning on a card. | unset | `N` \| `N:late` | developer | `core/engine.cpp:2498` |
+| `BRILLIANCE_TEST_COLL_FAULT` | the fault poll's test stand-in: `N` or `N:late` raises a collective fault at step N. Host backend only; ignored with a warning on a card. | unset | `N` \| `N:late` | developer | `core/engine.cpp:2541` |
 | `BRILLIANCE_SLOG_LAUNCHES` | `1` logs every launch by name with a completion mark behind it (the stall diagnostics). It also changes submission (every launch submitted on its own), which suppresses the TP2 hang; slower. | off | not `0` | developer | `libr4d/r4d_ar_entry.hip:1833` |
-| `BRILLIANCE_SLOG_MARK` | with `BRILLIANCE_SLOG_LAUNCHES`: how a launch's completion is marked: `event`, `write` (a stream write of a serial into pinned memory), or `off` (names only) | event | `event`/`1` \| `write` \| anything else is off | developer | `win/device/hipnative.cpp:1522` |
+| `BRILLIANCE_SLOG_MARK` | with `BRILLIANCE_SLOG_LAUNCHES`: how a launch's completion is marked: `event`, `write` (a stream write of a serial into pinned memory), or `off` (names only) | event | `event`/`1` \| `write` \| anything else is off | developer | `win/device/hipnative.cpp:1506` |
 | `BRILLIANCE_STOP_LOG` | the stop journal: a file, or an existing folder (then `radiance-stop-<pid>.log` in it). Each stop step is written through to disk before the stop goes on, so after a hard lock the file shows the last finished step; nothing is written while the server serves. Check a journal with `win/tools/stop_log_check.py`. See SUPPORT.md, "Stopping a multi-card server". | unset (off) | a file or folder path | operator | `core/util/stoplog.cpp:237` |
 | `BRILLIANCE_STALL_CAPTURE` | `1` records each launch so that the stall watch can capture the device state when a stall is seen | off | the `env_on` rule | developer | `libr4d/r4d_ar_entry.hip:1839` |
-| `BRILLIANCE_STALL_BEACONS` | the stall watch's progress beacons: one behind every Nth op on a stream. `0` turns them off, and then a step that keeps a card busy past 5 s reads as a stall. | 64 | 0-1000000 | developer | `win/device/hipnative.cpp:1151` |
+| `BRILLIANCE_STALL_BEACONS` | the stall watch's progress beacons: one behind every Nth op on a stream. `0` turns them off, and then a step that keeps a card busy past 5 s reads as a stall. | 64 | 0-1000000 | developer | `win/device/hipnative.cpp:1135` |
 | `R4D_AR_MAX_BLOCKS` | caps the blocks one all-reduce launch uses in libr4d (two engines on shared cards) | unset (the library's own) | whole number below the design count | developer | `libr4d/r4d_ar_entry.hip:1383` |
 
 ### Memory and loading diagnostics
@@ -765,14 +826,14 @@ For the host-memory collectives of tensor-parallel runs (SUPPORT known issue 1).
 
 | Variable | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `BRILLIANCE_NGRAM_WARM_IO` | how `ngram-warm` reads the table, for a measurement: `io=pread\|handle\|prefetch,readers=N,piece=SIZE` (any subset) | the built-in reader | readers 1-64; piece 1 MiB-1 GiB (K, M, G suffixes); a bad value is warned and ignored | developer | `core/engine_load.cpp:2312` |
+| `BRILLIANCE_NGRAM_WARM_IO` | how `ngram-warm` reads the table, for a measurement: `io=pread\|handle\|prefetch,readers=N,piece=SIZE` (any subset) | the built-in reader | readers 1-64; piece 1 MiB-1 GiB (K, M, G suffixes); a bad value is warned and ignored | developer | `core/engine_load.cpp:2326` |
 | `BRILLIANCE_NGRAM_PREFETCH` | `off` turns off the Windows prefetch of the disk-tier n-gram table's rows (each gather's rows read in together with `PrefetchVirtualMemory`, the next chunks' by a read-ahead thread; DeepSeek's Engram lookups likewise): the gather as before, a page fault per cold row. For a measurement | on | `off`, `0`, `no`, `false` turn it off | developer | `libavx/avx_ngram.cpp:1354` |
-| `BRILLIANCE_DEBUG_WEIGHTS_MIB` | lowers every rank's VRAM weights pool to N MiB, so experts spill to the host pool and file tier (a test knob, warned) | unset | MiB above 0 | developer | `core/engine_bringup.cpp:3759` |
+| `BRILLIANCE_DEBUG_WEIGHTS_MIB` | lowers every rank's VRAM weights pool to N MiB, so experts spill to the host pool and file tier (a test knob, warned) | unset | MiB above 0 | developer | `core/engine_bringup.cpp:3956` |
 | `RADIANCE_DEBUG_SKIP_OPS` | a timing ablation: ops with these names are skipped on decode-height steps. **The output is wrong while it is set**; for measuring only | unset | op names separated by `,` `+` or `;` | developer | `core/runtime/issue.cpp:347` |
-| `RADIANCE_DEBUG_LOAD_EVERY_MIB` | a load progress note every N MiB read | 8192 (8 GiB) | MiB above 0 | developer | `core/engine_load.cpp:1339` |
-| `RADIANCE_TRACE_ALLOC` | logs every device allocation of at least N bytes | unset (off) | bytes, 0 and up | developer | `core/device/dispatch.cpp:227` |
-| `RADIANCE_DEBUG_POISON_ALLOC` | fills every new device allocation with this byte, to find reads of unwritten memory | unset (off) | 0-255 | developer | `core/device/dispatch.cpp:238` |
-| `RADIANCE_DEBUG_POISON_RANGE` | with `RADIANCE_DEBUG_POISON_ALLOC`: only the allocations with ordinals in [lo, hi) | the whole run | `lo:hi`, 0 <= lo < hi (else the process aborts) | developer | `core/device/dispatch.cpp:254` |
+| `RADIANCE_DEBUG_LOAD_EVERY_MIB` | a load progress note every N MiB read | 8192 (8 GiB) | MiB above 0 | developer | `core/engine_load.cpp:1340` |
+| `RADIANCE_TRACE_ALLOC` | logs every device allocation of at least N bytes | unset (off) | bytes, 0 and up | developer | `core/device/dispatch.cpp:242` |
+| `RADIANCE_DEBUG_POISON_ALLOC` | fills every new device allocation with this byte, to find reads of unwritten memory | unset (off) | 0-255 | developer | `core/device/dispatch.cpp:253` |
+| `RADIANCE_DEBUG_POISON_RANGE` | with `RADIANCE_DEBUG_POISON_ALLOC`: only the allocations with ordinals in [lo, hi) | the whole run | `lo:hi`, 0 <= lo < hi (else the process aborts) | developer | `core/device/dispatch.cpp:269` |
 
 ### HIP runtime (read by AMD's runtime)
 
@@ -782,20 +843,20 @@ radiance sets the first five before the runtime starts, only where they are unse
 
 | Variable | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `GPU_MAX_ALLOC_PERCENT` | the share of a card one allocation may take; radiance's pools are single large allocations | 100 (set by radiance) | percent | developer | `win/device/hipnative.cpp:153` |
-| `GPU_SINGLE_ALLOC_PERCENT` | as above, for a single allocation | 100 (set by radiance) | percent | developer | `win/device/hipnative.cpp:154` |
-| `GPU_MAX_HEAP_SIZE` | the heap share of a card | 100 (set by radiance) | percent | developer | `win/device/hipnative.cpp:155` |
-| `PAL_DISABLE_SDMA` | `1` turns off the SDMA copy engines (a gfx1201 copy-ordering bug, rocm-systems#12571). `BRILLIANCE_SDMA=1` keeps them. | 1 (set by radiance unless `BRILLIANCE_SDMA` is on) | `0` \| `1` | developer | `win/device/hipnative.cpp:162` |
-| `GPU_RESOURCE_CACHE_SIZE` | PAL's cache of freed allocations; radiance turns it off so freed VRAM is free at once (reload, park) | 0 (set by radiance) | bytes | developer | `win/device/hipnative.cpp:188` |
-| `GPU_MAX_HW_QUEUES` | hardware queues per card. The selftests raise it to 16 for eight ranks on one card. | the runtime's | whole number | developer | `libr4d/r4d_selftest.cpp:47573` |
-| `GPU_FLUSH_ON_EXECUTION` | the runtime submits after every launch; logged only | the runtime's | `0` \| `1` | developer | `win/device/hipnative.cpp:194` |
-| `AMD_OPT_FLUSH` | a runtime flush mode; logged only | the runtime's | the runtime's | developer | `win/device/hipnative.cpp:194` |
-| `AMD_SERIALIZE_KERNEL` | the runtime serialises kernels; logged only | the runtime's | the runtime's | developer | `win/device/hipnative.cpp:194` |
-| `AMD_SERIALIZE_COPY` | the runtime serialises copies; logged only | the runtime's | the runtime's | developer | `win/device/hipnative.cpp:195` |
-| `AMD_DIRECT_DISPATCH` | the runtime's direct dispatch; logged only | the runtime's | the runtime's | developer | `win/device/hipnative.cpp:195` |
-| `HIP_VISIBLE_DEVICES` | the cards HIP shows the process, by HIP index. **Safety:** choose cards with `serve.ps1 -Bus` (by PCI bus) instead; HIP's numbering changes across boots, and `serve.ps1 -Env` refuses this name. radiance sets `-1` itself for `BRILLIANCE_DEVICE=host`. | unset: `serve.ps1` sets every discrete card | HIP indices, comma-separated; `-1` none | operator | `core/main.cpp:108` |
+| `GPU_MAX_ALLOC_PERCENT` | the share of a card one allocation may take; radiance's pools are single large allocations | 100 (set by radiance) | percent | developer | `win/device/hipnative.cpp:156` |
+| `GPU_SINGLE_ALLOC_PERCENT` | as above, for a single allocation | 100 (set by radiance) | percent | developer | `win/device/hipnative.cpp:157` |
+| `GPU_MAX_HEAP_SIZE` | the heap share of a card | 100 (set by radiance) | percent | developer | `win/device/hipnative.cpp:158` |
+| `PAL_DISABLE_SDMA` | `1` turns off the SDMA copy engines (a gfx1201 copy-ordering bug, rocm-systems#12571). `BRILLIANCE_SDMA=1` keeps them. | 1 (set by radiance unless `BRILLIANCE_SDMA` is on) | `0` \| `1` | developer | `win/device/hipnative.cpp:165` |
+| `GPU_RESOURCE_CACHE_SIZE` | PAL's cache of freed allocations; radiance turns it off so freed VRAM is free at once (reload, park) | 0 (set by radiance) | bytes | developer | `win/device/hipnative.cpp:191` |
+| `GPU_MAX_HW_QUEUES` | hardware queues per card. The selftests raise it to 16 for eight ranks on one card. | the runtime's | whole number | developer | `libr4d/r4d_selftest.cpp:48029` |
+| `GPU_FLUSH_ON_EXECUTION` | the runtime submits after every launch; logged only | the runtime's | `0` \| `1` | developer | `win/device/hipnative.cpp:197` |
+| `AMD_OPT_FLUSH` | a runtime flush mode; logged only | the runtime's | the runtime's | developer | `win/device/hipnative.cpp:197` |
+| `AMD_SERIALIZE_KERNEL` | the runtime serialises kernels; logged only | the runtime's | the runtime's | developer | `win/device/hipnative.cpp:197` |
+| `AMD_SERIALIZE_COPY` | the runtime serialises copies; logged only | the runtime's | the runtime's | developer | `win/device/hipnative.cpp:198` |
+| `AMD_DIRECT_DISPATCH` | the runtime's direct dispatch; logged only | the runtime's | the runtime's | developer | `win/device/hipnative.cpp:198` |
+| `HIP_VISIBLE_DEVICES` | the cards HIP shows the process, by HIP index. **Safety:** choose cards with `serve.ps1 -Bus` (by PCI bus) instead; HIP's numbering changes across boots, and `serve.ps1 -Env` refuses this name. radiance sets `-1` itself for `BRILLIANCE_DEVICE=host`. | unset: `serve.ps1` sets every discrete card | HIP indices, comma-separated; `-1` none | operator | `core/main.cpp:135` |
 | `ROCR_VISIBLE_DEVICES` | ROCm's device mask on Linux; named in the diagnostics report only | unset | the runtime's | developer | `core/diag/diagnose.cpp:1043` |
-| `CUDA_VISIBLE_DEVICES` | the selftest's fallback when `HIP_VISIBLE_DEVICES` is unset | unset | indices | developer | `libr4d/r4d_selftest.cpp:47190` |
+| `CUDA_VISIBLE_DEVICES` | the selftest's fallback when `HIP_VISIBLE_DEVICES` is unset | unset | indices | developer | `libr4d/r4d_selftest.cpp:47646` |
 
 ### Radiance engine (from upstream)
 
@@ -803,28 +864,103 @@ radiance sets the first five before the runtime starts, only where they are unse
 
 | Variable | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `RADIANCE_HOME` | the plugin home (kernels, architectures, quantizers) when `radiance-home:` is not set | the home beside the executable: `share\radiance` in a package, `radiance_home` in a build tree | folder | developer | `core/config.cpp:2013` |
-| `RADIANCE_KERNELS` | the kernel libraries to load when `kernels:` is not set, first wins | every library found | names separated by `,` or `:` | developer | `core/config.cpp:2026` |
+| `RADIANCE_HOME` | the plugin home (kernels, architectures, quantizers) when `radiance-home:` is not set | the home beside the executable: `share\radiance` in a package, `radiance_home` in a build tree | folder | developer | `core/config.cpp:2034` |
+| `RADIANCE_KERNELS` | the kernel libraries to load when `kernels:` is not set, first wins | every library found | names separated by `,` or `:` | developer | `core/config.cpp:2047` |
 | `RADIANCE_LOG` | the starting log level; the YAML's `server.log` takes over once the file is read | info | `error` \| `warn` \| `info` \| `debug` \| `trace` | operator | `core/util/rad_util.cpp:32` |
-| `RADIANCE_LOG_STEPS` | one log line per step: its phase and each sequence's slot, query length and context | off | set (any value) | developer | `core/engine.cpp:2794` |
-| `RADIANCE_PROFILE_EVERY` | with `profile-ops`: profile one step in N | 32 | whole number above 0 | developer | `core/engine.cpp:3088` |
+| `RADIANCE_LOG_STEPS` | one log line per step: its phase and each sequence's slot, query length and context | off | set (any value) | developer | `core/engine.cpp:2837` |
+| `RADIANCE_PROFILE_EVERY` | with `profile-ops`: profile one step in N | 32 | whole number above 0 | developer | `core/engine.cpp:3133` |
 | `RADIANCE_REL_COMPACT_MIN` | Inkling 2's relative attention: the fewest workgroups of the compact long-verify form | the card's WGP count (32) | whole number above 0 | developer | `libr4d/r4d_attn_rel.hip:2162` |
 | `RADIANCE_REL_VARIANT` | Inkling 2's relative attention: force a split variant | 0 (the measured choice) | 0 to 3 | developer | `libr4d/r4d_attn_rel.hip:2179` |
 | `RADIANCE_TUNE` | pins kernel tuning axes without a rebuild: `op:key=value[,key=value][;op:...]`. An axis a kernel does not offer stops startup. | unset | the spec above | developer | `core/plugin/select.cpp:368` |
 | `RADIANCE_HOST_DEVICES` | fakes N devices on the host backend, to test tensor parallel without cards | 1 | 1 up to the fake-device limit | developer | `core/device/host.cpp:324` |
 | `RADIANCE_HOST_VRAM_MIB` | the host backend's fake per-device VRAM | half of RAM, split over the fake devices | MiB | developer | `core/device/host.cpp:348` |
-| `RADIANCE_PINNED_NUMA_NODE` | `memory.pinned-numa-node` for a tool that reads no YAML. **Windows:** no effect (Linux AQL backend only). | unset | node number | developer | `core/device/aql.cpp:4919` |
-| `RADIANCE_DF2_LAWLESS` | a block drafter (DFlash2) with `draft-depth: adaptive`: a greedy row verifies this many drafts instead of the whole block, and a row whose draft law ends mid-block keeps what the depth rule kept and at least this many. Exact (greedy text is the target's argmax whatever the count). From upstream #898 (vick2djax), opt-in; ignored with a warning on other drafters. Measured (Qwen4-35B-A3B + DFlash2, one card, greedy, n = 4): -9.5% at one stream, +8-12% at four to eight | unset (the whole block) | 1 to 15 | developer | `core/engine_draft.cpp:223` |
-| `RADIANCE_CPU_TAIL` | `1` computes the routed-expert tail of a layer on the host CPU beside the card (`docs\CPU-TAIL.md`). Needs AVX-512 F, BW and VNNI; ignored under `--deterministic`. New in Radiance 2.6, experimental. **Windows:** builds and is wired (WaitOnAddress for the futex, `SetThreadAffinityMask` for the pin) but has not been measured here. | off | `1` | developer | `core/engine_bringup.cpp:4731` |
-| `RADIANCE_CPU_TAIL_THREADS` | with the CPU tail: workers a rank | 7 | 1 to 32 | developer | `core/runtime/cputail.cpp:555` |
-| `RADIANCE_CPU_TAIL_CPU0` | with the CPU tail: the first logical CPU to pin a worker to; rank r takes `CPU0 + r * threads` on | the top cores of CCD `rank` | CPU number (0 to 63 on Windows) | developer | `core/runtime/cputail.cpp:278` |
-| `RADIANCE_CPU_TAIL_MAX` | with the CPU tail: CPU jobs a layer at most; the rest stay on the card | all | whole number | developer | `core/runtime/cputail.cpp:556` |
-| `RADIANCE_CPU_TAIL_CHECK` | with the CPU tail: the card computes the tail experts too and the merge compares them by value | off | `1` | developer | `core/runtime/cputail.cpp:557` |
-| `RADIANCE_CPU_TAIL_IDLE_MS` | with the CPU tail: idle time before the workers sleep | 50 | milliseconds | developer | `core/runtime/cputail.cpp:558` |
-| `RADIANCE_CPU_TAIL_WATCHDOG_MS` | with the CPU tail: how long the merge waits for the CPU before the card recomputes the layer | 2000 | 1 to 5000 ms | developer | `core/runtime/cputail.cpp:561` |
-| `RADIANCE_CPU_TAIL_MAX_TIMEOUTS` | with the CPU tail: watchdog events before the tail switches itself off | 3 | whole number above 0 | developer | `core/runtime/cputail.cpp:562` |
-| `RADIANCE_CPU_TAIL_TEST_STALL` | with the CPU tail: stalls rank 0's workers 2.5 s once at this layer, to prove the watchdog path (tests only) | off | layer number | developer | `core/runtime/cputail.cpp:559` |
-| `RADIANCE_CPU_TAIL_TEST_STALL_AFTER` | with `RADIANCE_CPU_TAIL_TEST_STALL`: the jobs before the stall | 20000 | whole number | developer | `core/runtime/cputail.cpp:560` |
+| `RADIANCE_PINNED_NUMA_NODE` | `memory.pinned-numa-node` for a tool that reads no YAML. **Windows:** no effect (Linux AQL backend only). | unset | node number | developer | `core/device/aql.cpp:5071` |
+| `RADIANCE_DF2_LAWLESS` | a block drafter (DFlash2) with `draft-depth: adaptive`: a greedy row verifies this many drafts instead of the whole block, and a row whose draft law ends mid-block keeps what the depth rule kept and at least this many. Exact (greedy text is the target's argmax whatever the count). From upstream #898 (vick2djax), opt-in; ignored with a warning on other drafters. Measured (Qwen4-35B-A3B + DFlash2, one card, greedy, n = 4): -9.5% at one stream, +8-12% at four to eight | unset (the whole block) | 1 to 15 | developer | `core/engine_draft.cpp:228` |
+| `RADIANCE_CPU_TAIL` | `1` computes the routed-expert tail of a layer on the host CPU beside the card (`docs\CPU-TAIL.md`). Needs AVX-512 F, BW and VNNI; ignored under `--deterministic`. New in Radiance 2.6, experimental. **Windows:** builds and is wired (WaitOnAddress for the futex, `SetThreadAffinityMask` for the pin) but has not been measured here. | off | `1` | developer | `core/engine_bringup.cpp:4960` |
+| `RADIANCE_CPU_TAIL_THREADS` | with the CPU tail: workers a rank | 7 | 1 to 32 | developer | `core/runtime/cputail.cpp:719` |
+| `RADIANCE_CPU_TAIL_CPU0` | with the CPU tail: the first logical CPU to pin a worker to; rank r takes `CPU0 + r * threads` on | the top cores of CCD `rank` | CPU number (0 to 63 on Windows) | developer | `core/runtime/cputail.cpp:436` |
+| `RADIANCE_CPU_TAIL_CORES` | Select efficiency or performance cores using Linux sysfs topology. Linux only. | `e` | `e` or `p` | developer | `core/runtime/cputail.cpp:363` |
+| `RADIANCE_CPU_TAIL_ISA` | Limit the CPU-tail ISA to one supported VNNI implementation. | auto | `avx2` or `avx512` | developer | `core/runtime/cputail.cpp:313` |
+| `RADIANCE_CPU_TAIL_MAX` | with the CPU tail: CPU jobs a layer at most; the rest stay on the card | all | whole number | developer | `core/runtime/cputail.cpp:720` |
+| `RADIANCE_CPU_TAIL_CHECK` | with the CPU tail: the card computes the tail experts too and the merge compares them by value | off | `1` | developer | `core/runtime/cputail.cpp:721` |
+| `RADIANCE_CPU_TAIL_IDLE_MS` | with the CPU tail: idle time before the workers sleep | 50 | milliseconds | developer | `core/runtime/cputail.cpp:722` |
+| `RADIANCE_CPU_TAIL_WATCHDOG_MS` | with the CPU tail: how long the merge waits for the CPU before the card recomputes the layer | 2000 | 1 to 5000 ms | developer | `core/runtime/cputail.cpp:725` |
+| `RADIANCE_CPU_TAIL_MAX_TIMEOUTS` | with the CPU tail: watchdog events before the tail switches itself off | 3 | whole number above 0 | developer | `core/runtime/cputail.cpp:726` |
+| `RADIANCE_CPU_TAIL_TEST_STALL` | with the CPU tail: stalls rank 0's workers 2.5 s once at this layer, to prove the watchdog path (tests only) | off | layer number | developer | `core/runtime/cputail.cpp:723` |
+| `RADIANCE_CPU_TAIL_TEST_STALL_AFTER` | with `RADIANCE_CPU_TAIL_TEST_STALL`: the jobs before the stall | 20000 | whole number | developer | `core/runtime/cputail.cpp:724` |
+
+### Radiance Looper (the `share\radiance-looper` plugin home only)
+
+<!-- settings: env -->
+
+| Variable | Meaning | Default | Values | Who | Read at |
+|---|---|---|---|---|---|
+| `RADIANCE_LOOP_ADAPTER` | the Looper build only (`share\radiance-looper`, `docs/LOOP.md` in the source): a Flash-Next looped adapter for a model whose YAML sets no `looper-mode`. `off` or `none` keeps the stock program | unset | `.safetensors` file \| `off` | developer | `plugin/looper/arch/qwen4exp_fp8/loop/looper_impl.inc.h:36` |
+| `RADIANCE_HC_CASCADE_ADAPTER` | the Looper build only: an HC-Cascade adapter for a model whose YAML sets no `looper-mode` (`docs/HC-CASCADE.md` in the source). `off` or `none` keeps the stock program | unset | `.safetensors` file \| `off` | developer | `plugin/looper/arch/qwen4exp_fp8/loop/looper_impl.inc.h:37` |
+| `RADIANCE_LOOP_PASSES` | with `RADIANCE_LOOP_ADAPTER`: passes through the looped block (`looper-passes` in YAML). 1 is the stock graph | 2 | 1 to 8 | developer | `plugin/looper/arch/qwen4exp_fp8/loop/looper_impl.inc.h:44` |
+| `RADIANCE_LOOP_ONEPASS` | with one pass: load the adapter anyway and run its LoRAs on the single pass (one-pass adapters), instead of the stock graph | 0 | `1` | developer | `plugin/looper/arch/qwen4exp_fp8/loop/loop_qwen4exp.inc.h:114` |
+| `RADIANCE_LOOP_BLOCK_PASSES` | a pass count for each of the adapter's looped blocks, instead of one for all | unset | comma-separated, 1 to 8 each | developer | `plugin/looper/arch/qwen4exp_fp8/loop/loop_qwen4exp.inc.h:82` |
+| `RADIANCE_LOOP_V4` | forces the v4 adapter math on or off, whatever the sidecar says (testing both on one file) | the sidecar's `delta_rms_match` | `0` \| `1` | developer | `plugin/looper/arch/qwen4exp_fp8/loop/loop_adapter.cpp:209` |
+| `RADIANCE_LOOP_TMAX` | overrides the adapter's slot cap (`t_max`) | the adapter's | whole number | developer | `plugin/looper/arch/qwen4exp_fp8/loop/loop_adapter.cpp:501` |
+| `RADIANCE_LOOP_FUSED_ROWS` | steps of at most this many rows use the loop's one-launch fused forms; `0` turns them off | 64 | 0 up to the batch | developer | `plugin/looper/arch/qwen4exp_fp8/loop/loop_qwen4exp.inc.h:237` |
+| `RADIANCE_LOOP_CVEC` | `pass0` applies control vectors on the first pass only | every pass | `pass0` | developer | `plugin/looper/arch/qwen4exp_fp8/loop/loop_qwen4exp.inc.h:240` |
+| `RADIANCE_LOOP_TAPS` | `pass0` reads activation taps from the first pass instead of the last | the last pass | `pass0` | developer | `plugin/looper/arch/qwen4exp_fp8/loop/loop_qwen4exp.inc.h:242` |
+| `RADIANCE_LOOP_PREFILL` | how prompt prefill runs the loop: `off`/`0` one row at a time, `sites` or `mixer` one wide form only | both wide forms | `off` \| `sites` \| `mixer` | developer | `plugin/looper/arch/qwen4exp_fp8/loop/loop_qwen4exp.inc.h:244` |
+| `RADIANCE_LOOP_ABLATE` | leaves parts of the loop out (`lora`, `fuse`, `mix`, `route`); the output is wrong. Timing runs only | unset | names, any separator | developer | `plugin/looper/arch/qwen4exp_fp8/loop/loop_qwen4exp.inc.h:60` |
+| `RADIANCE_LOOP_DUMP` | writes the loop's intermediate tensors for the first steps to this folder | unset (off) | folder | developer | `plugin/looper/arch/qwen4exp_fp8/loop/loop_qwen4exp.inc.h:1090` |
+| `RADIANCE_LOOP_DUMP_STEPS` | with `RADIANCE_LOOP_DUMP`: the steps written | 4 | whole number | developer | `plugin/looper/arch/qwen4exp_fp8/loop/loop_qwen4exp.inc.h:1136` |
+
+### RadianceOpenCast
+
+For a GPU model with CAST support, put `opencast` first in the profile's `server.kernels` list.
+Run `python share\radiance-opencast\python\ocast_cli.py emit-shim model.ocast -o model.shim.gguf`
+from the package root. Set `control-vector: on` and `control-vector-file:` to the full path of
+`model.shim.gguf` under the model. Keep `model.shim.json` beside it. Set the environment before
+starting `serve.ps1`; use one matching model per process and restart to change bundles or profiles.
+
+<!-- settings: env -->
+
+| Variable | Meaning | Default | Values | Who | Read at |
+|---|---|---|---|---|---|
+| `OPENCAST_BUNDLE` | the trusted bundle from which the GGUF/JSON shim was made; an unreadable or incompatible bundle stops plugin loading | unset (no bundle) | `.ocast` path | operator | `plugin/opencast/src/opencast_plugin.cpp:853` |
+| `OPENCAST_PROFILE` | select a profile inside that bundle when the plugin opens; an unknown name is refused | unset (bundle default) | profile name | operator | `plugin/opencast/src/opencast_plugin.cpp:866` |
+
+### ERNIE-5.5 switches (from RadianceErnie55)
+
+Read once at startup. Brilliance ports them from Code000-211's RadianceErnie55 fork with its defaults, except
+`RADIANCE_MLA_PROJECT_WMMA`, Brilliance's own opt-in. Two of the fork's switches have no effect here:
+`RADIANCE_ERNIE_XP` (next-layer expert prefetch, not ported) and `RADIANCE_ERNIE_AR2_MHC_POST` (the two-rank
+push-first all-reduce, not ported).
+
+<!-- settings: env -->
+
+| Variable | Meaning | Default | Values | Who | Read at |
+|---|---|---|---|---|---|
+| `RADIANCE_ERNIE_PIPE` | ERNIE-5.5: the two-piece pipelined prefill (each prompt step of 128 tokens or more split in two, one piece's all_reduce on lane 1 beside the other's compute, through the same exact collectives). Off unless set (Brilliance: RadianceErnie55 turns it on at two and four cards; on the test machine its greedy output left the unpiped path's at a 9,240-token prompt, so it stays an opt-in) | off | `0` \| `1` | operator | `arch/ernie55/ernie55.cpp:63` |
+| `RADIANCE_ERNIE_PIPE_MIN` | ERNIE-5.5 pipe: the fewest rows either piece may have | 1024 | rows | developer | `arch/ernie55/ernie55.cpp:67` |
+| `RADIANCE_ERNIE_PIPE_ROWS` | ERNIE-5.5 pipe: the first piece's rows (rounded up to 64) | half the step | rows | developer | `arch/ernie55/ernie55.cpp:72` |
+| `RADIANCE_ERNIE_PIPE_LANE` | ERNIE-5.5 pipe: `0` issues both pieces on lane 0 | on | `0` \| `1` | developer | `arch/ernie55/ernie55.cpp:83` |
+| `RADIANCE_ERNIE_PIPE_MIN_TOK` | ERNIE-5.5 pipe: the shortest prompt step that is pipelined | 128 | 128-65536 | developer | `arch/ernie55/ernie55.cpp:1432` |
+| `RADIANCE_ERNIE_DEEP_PIPE` | ERNIE-5.5 pipe: carry the two pieces through every layer's attention-to-FFN hand-off; `0` joins them at each layer | on | `0` \| `1` | developer | `arch/ernie55/ernie55.cpp:1510` |
+| `RADIANCE_ERNIE_MOE_HALF_PASS` | ERNIE-5.5 pipe: size the MoE pass for half the step's rows | off | `0` \| `1` | developer | `arch/ernie55/ernie55.cpp:1228` |
+| `RADIANCE_ERNIE_SPLIT_PROJ` | ERNIE-5.5: split the attention down-projections by rows beside the other piece (always on with an experts-only rank) | off | `0` \| `1` | developer | `arch/ernie55/ernie55.cpp:1359` |
+| `RADIANCE_ERNIE_PERSIST_SHRINK` | ERNIE-5.5: keep the final hidden state and the drafter's taps in the transient arena, which shrinks with the step; `0` keeps them persistent | on | `0` \| `1` | developer | `arch/ernie55/ernie55.cpp:254` |
+| `RADIANCE_ERNIE_ARENA_PACK` | ERNIE-5.5: pack the layer wires into the shared arena; `0` gives each its own buffer | on | `0` \| `1` | developer | `arch/ernie55/ernie55.cpp:275` |
+| `RADIANCE_ERNIE_FFN_SKIP_BF16` | ERNIE-5.5: leave out the FFN input's bf16 copy where only its quantized form is read; `0` keeps it | on | `0` \| `1` | developer | `arch/ernie55/ernie55.cpp:281` |
+| `RADIANCE_ERNIE_INPLACE_Q` | ERNIE-5.5: the HCA query's norm and rope in place (`hca_q_norm_rope`); `0` keeps a separate raw query | on | `0` \| `1` | developer | `arch/ernie55/rad_block_ernie_hca.h:248` |
+| `RADIANCE_ERNIE_MULTI_GEMM` | ERNIE-5.5: fuse the DSA and HCA down-projections into one group-256 multi-GEMM launch for decode; `0` launches them apart (the same sums) | on | `0` \| `1` | developer | `arch/ernie55/rad_block_ernie_dsa.h:429` |
+| `RADIANCE_ERNIE_MULTI_MAX_M` | ERNIE-5.5: the most rows the multi-GEMM serves | 32 | 1-64 | developer | `arch/ernie55/rad_block_ernie_dsa.h:115` |
+| `RADIANCE_ERNIE_ROUTER_SCATTER_MAX` | ERNIE-5.5: the most rows the fused router + scatter serves (bit-identical to the two launches) | 1 | 0-64 | developer | `arch/ernie55/rad_block_ernie_moe.h:925` |
+| `RADIANCE_ERNIE_DSA_ONLY_I8` | ERNIE-5.5, opt-in (RadianceErnie55 PR #10): with `kv-cache-dtype: i8`, keep the HCA window and the DSpark drafter's window in bf16 and only the DSA latent cache at int8 | off | `0` \| `1` | operator | `arch/ernie55/rad_block_ernie_dspark.h:353` |
+| `RADIANCE_ERNIE_PART_BF16` | ERNIE-5.5, opt-in (RadianceErnie55 PR #11): exchange the attention partials in bf16 on the exact wire (they are bf16 on a lossy wire anyway). Changes the bits | off | `0` \| `1` | operator | `arch/ernie55/rad_block_ernie_dsa.h:177` |
+| `RADIANCE_ERNIE_DSPARK_QTEMP` | ERNIE-5.5: the DSpark drafter's proposal temperature; a start with a value that is not a positive number is refused | the drafter's own | positive number | developer | `arch/ernie55/ernie55.cpp:816` |
+| `RADIANCE_DSPARK_WALK_FORM` | ERNIE-5.5's DSpark walk: `0` the plain form, else the staged form (the same bits) | 1 | `0` \| `1` | developer | `arch/ernie55/rad_block_ernie_dspark.h:648` |
+| `RADIANCE_DSA_SCORE_MIB` | ERNIE-5.5: the DSA score plane's size cap | 64 | 16-512 (MiB) | developer | `arch/ernie55/rad_block_ernie_dsa.h:143` |
+| `RADIANCE_MHC_STRIP` | ERNIE-5.5 pipe: the row strip that keeps each mHC post/pre pair in the Infinity Cache; below 64 turns strips off | 1024 | rows | developer | `arch/ernie55/ernie55.cpp:1516` |
+| `RADIANCE_HCA_SPLITK_WMMA` | libr4d_ernie55: the HCA attention's multi-row WMMA split-K for 8-64 rows; `0` uses the per-row form | on | `0` \| `1` | developer | `plugin/ernie55/libr4d/r4d_hca.hip:2145` |
+| `RADIANCE_HCA_SPLITK_MIN_M` | libr4d_ernie55: the fewest rows that take the HCA WMMA split-K | 8 | 4-64 | developer | `plugin/ernie55/libr4d/r4d_hca.hip:2149` |
+| `RADIANCE_HCA_SPLITS_NUM` | libr4d_ernie55: the HCA decode's split budget across heads | 512 | 64-2048 | developer | `plugin/ernie55/libr4d/r4d_hca.hip:462` |
+| `RADIANCE_MLA_PROJECT_WMMA` | libr4d_ernie55, opt-in (Brilliance): RadianceErnie55's WMMA prefill form of `mla_project` (16 rows and up). It sums in another order than the row kernels, so it changes bits and is not batch-invariant; off, ERNIE's DSA keeps the row kernels. Other models use libr4d's `mla_project`, which has no WMMA form | off | `0` \| `1` | developer | `plugin/ernie55/libr4d/r4d_mla.hip:263` |
 
 ### Calibration (for converting models)
 
@@ -848,25 +984,26 @@ Each slows the engine or writes large files. Never on a server people use.
 
 | Variable | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `RADIANCE_DEBUG_CKPT_HASH` | `1` hashes each rank's checkpoint snapshots, to compare builds; drains the streams | off | `1` | developer | `core/engine.cpp:3699` |
-| `RADIANCE_DEBUG_CONC_LOG` | writes the adaptive draft depth's online log to this file | unset | file | developer | `core/engine_draft.cpp:271` |
-| `RADIANCE_DEBUG_DRAFT` | counts why draft rounds were or were not scheduled | off | not `0` | developer | `core/sched/scheduler.cpp:5878` |
+| `RADIANCE_DEBUG_CKPT_HASH` | `1` hashes each rank's checkpoint snapshots, to compare builds; drains the streams | off | `1` | developer | `core/engine.cpp:3745` |
+| `RADIANCE_DEBUG_CONC_LOG` | writes the adaptive draft depth's online log to this file | unset | file | developer | `core/engine_draft.cpp:276` |
+| `RADIANCE_DEBUG_DRAFT` | counts why draft rounds were or were not scheduled | off | not `0` | developer | `core/sched/scheduler.cpp:5886` |
 | `RADIANCE_DEBUG_ISSUE` | times weight-table refreshes in the issue path | off | set | developer | `core/runtime/issue.cpp:342` |
 | `RADIANCE_DEBUG_JINJA` | traces every statement of every chat-template render (very verbose) | off | not `0` | developer | `core/text/chat.cpp:63` |
 | `RADIANCE_DEBUG_MM_DUMP` | writes each image's patches and encoder rows as raw bf16 into this folder | unset | folder | developer | `core/engine_mm.cpp:37` |
 | `RADIANCE_DEBUG_MM_BUFFERS` | with `RADIANCE_DEBUG_MM_DUMP`: also these named encoder buffers | unset | comma-separated names | developer | `core/engine_mm.cpp:59` |
 | `RADIANCE_DEBUG_NEMOTRONH_DUMP` | writes Nemotron-H's per-layer hidden states into this folder | unset | folder | developer | `arch/nemotronh/nemotronh.cpp:1136` |
 | `RADIANCE_LING_DUMP` | writes the Ling (bailing hybrid) model's per-layer states into this folder | unset | folder | developer | `arch/bailing_hybrid/bailing_hybrid.cpp:1277` |
-| `BRILLIANCE_COMPOSER_TEST_CHROME` | headless Chromium executable for the Windows Composer browser test | unset | path | developer | `win/tests/goose_composer_test.py:322` |
+| `BRILLIANCE_COMPOSER_TEST_CHROME` | headless Chromium executable for the Windows Dashboard browser tests (Composer, click races, Discover) | unset | path | developer | `win/tests/goose_composer_test.py:322` |
+| `BRILLIANCE_DISCOVER_LIVE` | `1` runs the opt-in live check of the Dashboard's Discover lists against the real Hugging Face Hub (anonymous, downloads nothing) | unset | `1` | developer | `win/tests/discover_live_smoke.py:24` |
 | `BRILLIANCE_RECIPES_RUN_BROWSER` | headless Chromium executable for the Windows Recipes browser test | unset | path | developer | `win/tests/goose_recipe_runs_test.py:235` |
 | `BRILLIANCE_SANDBOX_RELAY_TOKEN` | credential supplied locally to the Sandbox test fixture for its test relay | unset | text | developer | `win/tests/goose_conversation_acp_fixture.py:55` |
 | `RADIANCE_DEBUG_QSA` | prints the first few sparse-attention selections; synchronises the stream | off | set | developer | `arch/qwen4exp_fp8/rad_qsa.h:557` |
 | `RADIANCE_DEBUG_QSA_EAGER` | the eager sparse-attention sequence, to compare with the fused forms | off | set | developer | `arch/common/rad_arch.h:1998` |
 | `RADIANCE_DEBUG_RESID` | prints the residual stream's statistics (rms, median, max) at each layer and site, once | off | set | developer | `arch/common/rad_arch.h:87` |
 | `RADIANCE_DEBUG_ROUTING` | dumps MoE routing for this layer on the first steps | unset | layer number | developer | `core/runtime/ctx.cpp:773` |
-| `RADIANCE_DEBUG_STAGE` | running means of a draft pass's host time | off | set | developer | `core/engine_draft.cpp:818` |
+| `RADIANCE_DEBUG_STAGE` | running means of a draft pass's host time | off | set | developer | `core/engine_draft.cpp:823` |
 | `RADIANCE_DEBUG_TIER_VERIFY` | verifies the tier executor's replicated copies (a debugging check) | off | set | developer | `core/runtime/tierexec.cpp:100` |
-| `RADIANCE_DFLASH_TRACE` | logs each DFlash drafter pass's kind, positions and token ids | off | set | developer | `core/sched/batch.cpp:1314` |
+| `RADIANCE_DFLASH_TRACE` | logs each DFlash drafter pass's kind, positions and token ids | off | set | developer | `core/sched/batch.cpp:1419` |
 | `RADIANCE_DUMP_BUF` | at trace log level: these named buffers after each step | unset | comma-separated names | developer | `core/engine_probe.cpp:172` |
 | `RADIANCE_DUMP_BYTES` | bytes of a row the dump reads back | 8192 | whole number | developer | `core/engine_probe.cpp:44` |
 | `RADIANCE_DUMP_DIR` | also writes each dumped buffer to this folder | unset | folder | developer | `core/engine_probe.cpp:78` |
@@ -884,23 +1021,25 @@ Each slows the engine or writes large files. Never on a server people use.
 | `RADIANCE_OP_REPEAT_MAX` | the most repeat checks | 1000000 | whole number | developer | `core/runtime/oracle.cpp:185` |
 | `RADIANCE_OP_REPEAT_MAXBYTES` | the largest operand the repeat check copies | 8 MiB | bytes | developer | `core/runtime/oracle.cpp:186` |
 | `RADIANCE_KV_STAGE_TRACE` | one line per pass that staged KV from host memory | off | set | developer | `core/kvstream/stage.cpp:94` |
-| `RADIANCE_MLA_CONFLICT_STATS` | collects the MLA attention kernels' conflict statistics | off | not `0` | developer | `libr4d/r4d_mla.hip:1556` |
+| `RADIANCE_MLA_CONFLICT_STATS` | collects the MLA attention kernels' conflict statistics | off | not `0` | developer | `plugin/ernie55/libr4d/r4d_mla.hip:1877` |
 | `RADIANCE_GDN_ANCHOR` | `1`: anchor state in the gated delta net's recurrent update, for the raw C entry vLLM calls; radiance itself declares the form as an op parameter, so it has no effect on radiance | off | `1` | developer | `libr4d/r4d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip:1139` |
-| `RAD_E2E_STOP_RANK_GATE` | a test: with the stop journal on, the last rank waits after its first step release until this file exists (15 s at most), so a stop can begin between a release and that rank's wake-up. Read only in a host build with tests (`RAD_ENABLE_RANK_STOP_TEST_HOOK`), never a shipped one | unset | file | developer | `core/engine.cpp:1653` |
-| `RADIANCE_AQL_STAMP` | times every dispatch of one pass in N on card 0. No effect in the Windows build: the AQL backend that reads it is Linux's. | 0 (off) | whole number | developer | `core/device/aql.cpp:2753` |
-| `RADIANCE_AQL_STAMP_OUT` | where `RADIANCE_AQL_STAMP` writes. No effect in the Windows build: the AQL backend that reads it is Linux's. | `/tmp/radiance-stamps-<pid>.csv` | file | developer | `core/device/aql.cpp:2755` |
-| `RADIANCE_AQL_CHAIN_FENCE` | `1` keeps the fence on chained dispatches. No effect in the Windows build: the AQL backend that reads it is Linux's. | off | `1` | developer | `core/device/aql.cpp:1344` |
-| `RADIANCE_AQL_HOST_CHAIN` | `1` lets launches chain on a queue whose argument ring is in pinned host memory (off there by default: every chained add and spin would cross the link). No effect in the Windows build: the AQL backend that reads it is Linux's. | off | `1` | developer | `core/device/aql.cpp:2152` |
+| `RAD_E2E_STOP_RANK_GATE` | a test: with the stop journal on, the last rank waits after its first step release until this file exists (15 s at most), so a stop can begin between a release and that rank's wake-up. Read only in a host build with tests (`RAD_ENABLE_RANK_STOP_TEST_HOOK`), never a shipped one | unset | file | developer | `core/engine.cpp:1686` |
+| `RADIANCE_AQL_STAMP` | times every dispatch of one pass in N on card 0. No effect in the Windows build: the AQL backend that reads it is Linux's. | 0 (off) | whole number | developer | `core/device/aql.cpp:2879` |
+| `RADIANCE_AQL_STAMP_OUT` | where `RADIANCE_AQL_STAMP` writes. No effect in the Windows build: the AQL backend that reads it is Linux's. | `/tmp/radiance-stamps-<pid>.csv` | file | developer | `core/device/aql.cpp:2881` |
+| `RADIANCE_AQL_CHAIN_FENCE` | `1` keeps the fence on chained dispatches. No effect in the Windows build: the AQL backend that reads it is Linux's. | off | `1` | developer | `core/device/aql.cpp:1467` |
+| `RADIANCE_AQL_HOST_CHAIN` | `1` lets launches chain on a queue whose argument ring is in pinned host memory (off there by default: every chained add and spin would cross the link). No effect in the Windows build: the AQL backend that reads it is Linux's. | off | `1` | developer | `core/device/aql.cpp:2277` |
+| `RADIANCE_AQL_CHAIN` | Disable chaining at the AQL stream layer while retaining kernel arguments in VRAM. Linux AQL only. | on | `0` to disable | developer | `core/device/aql.cpp:5495` |
+| `RADIANCE_NO_STAGER_STREAM` | Disable the dedicated staging stream on a backend that supports it. The Windows native HIP backend uses its existing transfer stream. | off | `1` | developer | `core/place/mover.cpp:651` |
 | `RADIANCE_AQL_HOST_KARGS` | keeps the kernel-argument ring in pinned host memory. No effect in the Windows build: the AQL backend that reads it is Linux's. | the backend's choice | `0` \| `1` | developer | `core/device/aql.cpp:469` |
 | `RADIANCE_DEBUG_ORACLE_MODE` | a drafting test: the scheduler feeds the drafter an oracle of the plain run's tokens, corrupted as the mode says; the text must stay the plain run's | unset | miss \| right \| wrong \| random \| close \| close2 \| after | developer | `core/sched/scheduler.cpp:392` |
-| `RADIANCE_HEAT_DECAY` | expert heat (placement): the per-step decay of an expert's routing heat | built in | number >= 0 | developer | `core/engine_load.cpp:1856` |
-| `RADIANCE_HEAT_HYSTERESIS` | expert heat: how much hotter a candidate must be than the expert it would replace | built in | number >= 0 | developer | `core/engine_load.cpp:1857` |
-| `RADIANCE_HEAT_MIN_GAIN` | expert heat: the smallest expected gain a promotion must show | built in | number >= 0 | developer | `core/engine_load.cpp:1858` |
-| `RADIANCE_HEAT_CREDIT_CAP` | expert heat: the cap on an expert's accumulated credit | built in | number >= 0 | developer | `core/engine_load.cpp:1859` |
-| `RADIANCE_HEAT_MOVES` | expert heat: promotions a step may start | built in | whole number | developer | `core/engine_load.cpp:1861` |
-| `RADIANCE_ROUTE_TRACE` | writes every routed step's expert choices to this file, for rad-heat-replay (needs expert heat on) | unset | file | developer | `core/engine.cpp:5919` |
+| `RADIANCE_HEAT_DECAY` | expert heat (placement): the per-step decay of an expert's routing heat | built in | number >= 0 | developer | `core/engine_load.cpp:1863` |
+| `RADIANCE_HEAT_HYSTERESIS` | expert heat: how much hotter a candidate must be than the expert it would replace | built in | number >= 0 | developer | `core/engine_load.cpp:1864` |
+| `RADIANCE_HEAT_MIN_GAIN` | expert heat: the smallest expected gain a promotion must show | built in | number >= 0 | developer | `core/engine_load.cpp:1865` |
+| `RADIANCE_HEAT_CREDIT_CAP` | expert heat: the cap on an expert's accumulated credit | built in | number >= 0 | developer | `core/engine_load.cpp:1866` |
+| `RADIANCE_HEAT_MOVES` | expert heat: promotions a step may start | built in | whole number | developer | `core/engine_load.cpp:1868` |
+| `RADIANCE_ROUTE_TRACE` | writes every routed step's expert choices to this file, for rad-heat-replay (needs expert heat on) | unset | file | developer | `core/engine.cpp:6211` |
 | `RADIANCE_XS_PACE` | expert streaming: promotion copies started a routed layer; -1 spreads them over the pass | 0 with a drafter, -1 without | whole number | developer | `core/engine_load.cpp:1814` |
-| `RADIANCE_XS_EARLY_PUBLISH` | expert streaming: `0` publishes landed promotions behind the pass instead of before it | on | 0 \| 1 | developer | `core/engine_bringup.cpp:4725` |
+| `RADIANCE_XS_EARLY_PUBLISH` | expert streaming: `0` publishes landed promotions behind the pass instead of before it | on | 0 \| 1 | developer | `core/engine_bringup.cpp:4954` |
 | `RADIANCE_HY4_JUNCTION` | Hy4-flash: the iHC junction in one launch (rmsnorm_ihc_junction). **Off by default on Windows** (the unfused chain); `1` turns the plain row on there; `hy4-4card-dfly-u4` sets it, with the pipelined prefill. The fused all-reduce twin is not built on Windows | Windows: off (on in the Hy4 four-card profiles); Linux: on | 0 \| 1 | developer | `arch/hyv4flash/hyv4flash_common.h:669` |
 | `RADIANCE_HY4_JUNCTION_TP4` | Hy4-flash at four ranks: `1` fuses the all-reduce into the junction at every verify height, `0` never; unset, up to 8 rows. No effect on Windows (the twin is not built) | unset | 0 \| 1 | developer | `arch/hyv4flash/hyv4flash_common.h:702` |
 | `RADIANCE_HY4_PIPE` | Hy4-flash: the pipelined prefill (two row pieces, one junction on the second lane). On in `hy4-4card-dfly-u4` since 0.3.3 (about a third faster prefill from 16K tokens on four cards; greedy text can differ at near-ties); checked on four cards only, so leave it off on two | off (on in the Hy4 four-card profiles) | 0 \| 1 | developer | `arch/hyv4flash/hyv4flash.cpp:89` |
@@ -911,19 +1050,20 @@ Each slows the engine or writes large files. Never on a server people use.
 | `RADIANCE_HY4_PREFILL` | Hy4-flash: `absorbed` runs the prefill through the absorbed attention instead of the expanded keys and values | unset | absorbed | developer | `arch/hyv4flash/hyv4flash.cpp:1031` |
 | `RADIANCE_HY4_INDEXER` | Hy4-flash: the sparse indexer's numerics: HF's (exact, the default), or the FWHT with FP8 or int8 packed keys (an indexer head of 128); any other value refuses the model | exact | exact \| fp8 \| int8 | developer | `arch/hyv4flash/hyv4flash.cpp:1034` |
 | `RADIANCE_HY4_EXPERTS_WHOLE` | Hy4-flash: `1` serves KTQ / EXL3-V3 routed experts (keptn's EXL3 files) whole a rank instead of an even width shard of every expert | off (width-sharded) | 0 \| 1 | developer | `arch/hyv4flash/hyv4flash.cpp:1095` |
-| `RADIANCE_EXPERTS_WHOLE` | KTQ / EXL3-V3 routed experts: `1` serves them whole a rank (any architecture over the ktq bank; RADIANCE_HY4_EXPERTS_WHOLE for Hy4-flash alone) | off | 0 \| 1 | developer | `plugin/ktqi/ktq_arch/ktqi_moe_bank.h:37` |
-| `KTQI_MOE_MODE` | ktqi's routed-expert rows (plugin/ktqi, keptn42's radiance-ktq): the arithmetic form, by the pass's height unless set (benches, A/Bs) | auto | auto \| f16 \| dot \| i8 | developer | `plugin/ktqi/ktqi/moe.c:23` |
-| `EXL3I_MOE_MODE` | ktqi's legacy name for KTQI_MOE_MODE, read when that is unset | unset | as KTQI_MOE_MODE | developer | `plugin/ktqi/ktqi/moe.c:24` |
-| `KTQI_MOE_I8_WIDE` | ktqi's routed-expert rows: `0` keeps the int8 prefill form's tiles at the f16 form's unit (tests, benches) | on | 0 | developer | `plugin/ktqi/ktqi/moe.c:39` |
-| `KTQI_MOE_H_A8` | ktqi's routed-expert rows: `1` quantises gate_up's output to int8 in its epilogue under the int8 form, so down skips its own preparation | off | 1 | developer | `plugin/ktqi/ktqi/moe.c:47` |
-| `KTQI_MOE_KSN` | ktqi's routed-expert rows: the decode form's K split (benches); unset, a heuristic | unset | 0 \| 1 \| 2 \| 4 | developer | `plugin/ktqi/ktqi/moe.c:71` |
-| `KTQI_MOE_FORM` | ktqi's routed-expert rows: force the decode or prefill tile form whatever the pass's tokens (tests, benches) | unset (by the pass) | decode \| prefill | developer | `plugin/ktqi/ktqi/moe.c:86` |
-| `EXL3I_MOE_FORM` | ktqi's legacy name for KTQI_MOE_FORM, read when that is unset | unset | as KTQI_MOE_FORM | developer | `plugin/ktqi/ktqi/moe.c:87` |
-| `KTQ_FUSE_HC_JUNCTION` | Qwen4 KTQ (`qwen4_ktq`, keptn42's radiance-ktq): `0` turns off the fused HyperConn junction (the unfused chain; A/B tests) | on | 0 | developer | `plugin/ktqi/qwen4_ktq/qwen4_ktq.cpp:633` |
-| `KTQ_FUSE_QSA_WPT` | Qwen4 KTQ: `0` turns off the plugin's QSA key-tail fusion. This tree's stock QSA indexer declares the same fusion itself, so it serves whatever this says | on | 0 | developer | `plugin/ktqi/qwen4_ktq/rad_qsa_ktq.h:35` |
-| `KTQ_FUSE_DFLASH_CONV` | KTQ architectures' DFlash2 drafter: `0` turns off the fused conv-delta ops (the unfused chain; A/B tests) | on | 0 | developer | `plugin/ktqi/ktq_arch/rad_block_dflash2_ktq.h:1000` |
-| `KTQ_FUSE_MULTI_GEMM` | KTQ architectures: `0` turns off the multi-row rotated int8 GEMM (M up to 16; A/B tests) | on | 0 | developer | `plugin/ktqi/ktq_arch/ktq_fuse.h:46` |
-| `RADIANCE_HC_WRITE_READ` | Qwen4-35B-A3B: `0` keeps each hyper-connection write apart from the next connection's read; on, a decode step folds the write into the read (hc_write_read, upstream PR #844) | on | 0 \| 1 | developer | `arch/qwen4exp_fp8/qwen4exp_fp8.cpp:365` |
+| `RADIANCE_EXPERTS_WHOLE` | KTQ / EXL3-V3 routed experts: `1` serves them whole a rank (any architecture over the ktq bank; RADIANCE_HY4_EXPERTS_WHOLE for Hy4-flash alone) | off | 0 \| 1 | developer | `plugin/ktq/common/ktq_arch/ktqi_moe_bank.h:40` |
+| `RADIANCE_KTQ_DOWN_GATHER` | KTQ / EXL3-V3 routed experts: `0` turns off the fused down-projection and gather step (one op for down, the fixed-point gather and the shared-expert write), so the separate ops run instead. The fused step is used only with a single expert cohort | on where it applies | 0 | developer | `plugin/ktq/common/ktq_arch/ktqi_moe_bank.h:588` |
+| `KTQI_MOE_MODE` | ktqi's routed-expert rows (plugin/ktq, keptn42's radiance-ktq): the arithmetic form, by the pass's height unless set (benches, A/Bs) | auto | auto \| f16 \| dot \| i8 | developer | `plugin/ktq/plugins/ktqi/moe.c:38` |
+| `EXL3I_MOE_MODE` | ktqi's legacy name for KTQI_MOE_MODE, read when that is unset | unset | as KTQI_MOE_MODE | developer | `plugin/ktq/plugins/ktqi/moe.c:39` |
+| `KTQI_MOE_I8_WIDE` | ktqi's routed-expert rows: `0` keeps the int8 prefill form's tiles at the f16 form's unit (tests, benches) | on | 0 | developer | `plugin/ktq/plugins/ktqi/moe.c:59` |
+| `KTQI_MOE_H_A8` | ktqi's routed-expert rows: `1` quantises gate_up's output to int8 in its epilogue under the int8 form, so down skips its own preparation | off | 1 | developer | `plugin/ktq/plugins/ktqi/moe.c:66` |
+| `KTQI_MOE_KSN` | ktqi's routed-expert rows: the decode form's K split (benches); unset, a heuristic | unset | 0 \| 1 \| 2 \| 4 | developer | `plugin/ktq/plugins/ktqi/moe.c:70` |
+| `KTQI_MOE_FORM` | ktqi's routed-expert rows: force the decode or prefill tile form whatever the pass's tokens (tests, benches) | unset (by the pass) | decode \| prefill | developer | `plugin/ktq/plugins/ktqi/moe.c:52` |
+| `EXL3I_MOE_FORM` | ktqi's legacy name for KTQI_MOE_FORM, read when that is unset | unset | as KTQI_MOE_FORM | developer | `plugin/ktq/plugins/ktqi/moe.c:53` |
+| `KTQ_FUSE_HC_JUNCTION` | Qwen4 KTQ (`qwen4_ktq`, keptn42's radiance-ktq): `0` turns off the fused HyperConn junction (the unfused chain; A/B tests) | on | 0 | developer | `plugin/ktq/plugins/qwen4_ktq/qwen4_ktq.cpp:664` |
+| `KTQ_FUSE_QSA_WPT` | Qwen4 KTQ: `0` turns off the plugin's QSA key-tail fusion. This tree's stock QSA indexer declares the same fusion itself, so it serves whatever this says | on | 0 | developer | `plugin/ktq/plugins/qwen4_ktq/rad_qsa_ktq.h:24` |
+| `KTQ_FUSE_DFLASH_CONV` | KTQ architectures' DFlash2 drafter: `0` turns off the fused conv-delta ops (the unfused chain; A/B tests) | on | 0 | developer | `plugin/ktq/common/ktq_arch/rad_block_dflash2_ktq.h:1086` |
+| `KTQ_FUSE_MULTI_GEMM` | KTQ architectures: `0` turns off the multi-row rotated int8 GEMM (M up to 16; A/B tests) | on | 0 | developer | `plugin/ktq/common/ktq_arch/ktq_fuse.h:49` |
+| `RADIANCE_HC_WRITE_READ` | Qwen4-35B-A3B: `0` keeps each hyper-connection write apart from the next connection's read; on, a decode step folds the write into the read (hc_write_read, upstream PR #844) | on | 0 \| 1 | developer | `arch/qwen4exp_fp8/qwen4exp_fp8.cpp:366` |
 | `RADIANCE_HY4_SHARE_CODES` | Hy4-flash: `0` quantises each linear's input itself instead of sharing a leader's codes | on | 0 \| 1 | developer | `arch/hyv4flash/hyv4flash_common.h:311` |
 | `RADIANCE_HY4_FUSED_QUANT` | Hy4-flash: `0` keeps the producers and their rotated int8 quantisers apart | on | 0 \| 1 | developer | `arch/hyv4flash/hyv4flash_common.h:319` |
 | `RADIANCE_HY4_CHAIN_Q8` | Hy4-flash: `0` keeps the 128-group int8 quantisers plain instead of chained | on | 0 \| 1 | developer | `arch/hyv4flash/hyv4flash_common.h:325` |
@@ -939,8 +1079,8 @@ Each slows the engine or writes large files. Never on a server people use.
 | `RADIANCE_HY4_TEST_RING` | Hy4-flash, a test only: the indexer ring larger or smaller by this many rows, to show the rollback gate's probes can fail. Never set in service | unset | whole number | developer | `arch/hyv4flash/hyv4flash_indexer.h:67` |
 | `RADIANCE_HY4_DFLY_SABOTAGE` | Hy4-flash, a test only: corrupts DFly2's drafts (the output must not change) | off | 0 \| 1 | developer | `arch/hyv4flash/hyv4flash_dfly.h:135` |
 | `RADIANCE_HY4_DFLY_TEST_BREAK` | Hy4-flash, a test only: breaks DFly2's store order (`store_late`, `nsel_keep`) to show the checks catch it | unset | comma-separated names | developer | `arch/hyv4flash/hyv4flash_dfly.h:137` |
-| `RADIANCE_CAST_TRACE` | Trace CAST control-vector steering. | off | 0 \| 1 | developer | `core/cvec.cpp:1951` |
-| `RADIANCE_QWEN35_MOE_CHAIN` | Opt in to the Qwen3.5 MoE AQL chain on a backend that supports it. | off | 1 | developer | `arch/qwen35_fp8/qwen35_fp8.cpp:2044` |
+| `RADIANCE_CAST_TRACE` | Trace CAST control-vector steering. | off | 0 \| 1 | developer | `core/cvec.cpp:1990` |
+| `RADIANCE_QWEN35_MOE_CHAIN` | Opt in to the Qwen3.5 MoE AQL chain on a backend that supports it. | off | 1 | developer | `arch/qwen35_fp8/qwen35_fp8.cpp:2072` |
 | `RADIANCE_HY4_FUSE_EXPAND_QUANT` | Hy4-flash: `0` keeps the expansion and o_proj's quantiser apart (G-3c) | on | 0 \| 1 | developer | `arch/hyv4flash/hyv4flash_attn.h:550` |
 | `RADIANCE_HY4_FUSE_SWIGLU` | Hy4-flash: `0` keeps the clamped SwiGLU and its int8 quantiser apart (G-3a) | on | 0 \| 1 | developer | `arch/hyv4flash/hyv4flash_moe.h:202` |
 | `RADIANCE_HY4_ENGRAM_EPS` | Hy4-flash: the Engram norm's epsilon | f32 | f32 \| bf16 \| number | developer | `arch/hyv4flash/hyv4flash_engram.h:40` |
@@ -954,15 +1094,16 @@ Each slows the engine or writes large files. Never on a server people use.
 | `RADIANCE_MISTRAL3_EAGLE_MM` | The Mistral EAGLE drafter reads Pixtral picture embeddings when the model runs with an encoder pass. `0` or `off` uses the `[IMG]` token embedding in the drafter at those positions | on | 0, off | developer | `arch/mistral3/mistral3.cpp:431` |
 | `RADIANCE_HY4_DFLY` | Hy4-flash: `0` turns the file's DFly2 drafter off | on | 0 | developer | `arch/hyv4flash/hyv4flash_dfly.h:134` |
 | `RADIANCE_HY4_DFLY_QTEMP` | Hy4-flash: the temperature of DFly2's draft distribution; outside the range the drafter is refused | built in | 0.05-20 | developer | `arch/hyv4flash/hyv4flash_dfly.h:153` |
-| `RADIANCE_AQL_PROFILE` | turns on the AQL backend's command-processor profiler, as `--profile` does. No effect in the Windows build: the AQL backend that reads it is Linux's. | off | set (anything but `0`) | developer | `core/device/aql.cpp:1401` |
-| `RADIANCE_DF2_REPL` | `0` turns off Qwen4's DFlash2 drafter replicating its layers at a world above one (small drafters only) | on | `0` | developer | `arch/qwen4exp_fp8/qwen4exp_fp8.cpp:449` |
-| `RADIANCE_DS41_AR_PCN3` | `1` lets DeepSeek V4.1 fuse its all-reduce with the mHC collapse and norm at three ranks on the exact wire (four ranks always do) | off | `1` | developer | `arch/deepseek41/deepseek41.cpp:2151` |
-| `RADIANCE_DS41_STEP_TRIM` | DeepSeek V4.1 step trims, a bit mask: 1 the shared router's rows, 2 the route table, 4 one fill of the shared arm's ones plane a step | 0 | 0 to 7 | developer | `arch/deepseek41/deepseek41.cpp:2152` |
-| `RADIANCE_DS41_CHAIN` | `1` chains DeepSeek V4.1's decode rows (the GGML-coded linears, the lm_head and the embedding) | off | `1` | developer | `libr4d/r4d_rows.cpp:6560` |
+| `RADIANCE_AQL_PROFILE` | turns on the AQL backend's command-processor profiler, as `--profile` does. No effect in the Windows build: the AQL backend that reads it is Linux's. | off | set (anything but `0`) | developer | `core/device/aql.cpp:1524` |
+| `RADIANCE_DF2_REPL` | `0` turns off Qwen4's DFlash2 drafter replicating its layers at a world above one (small drafters only) | on | `0` | developer | `arch/qwen4exp_fp8/qwen4exp_fp8.cpp:450` |
+| `RADIANCE_DS41_AR_PCN3` | `1` lets DeepSeek V4.1 fuse its all-reduce with the mHC collapse and norm at three ranks on the exact wire (four ranks always do) | off | `1` | developer | `arch/deepseek41/deepseek41.cpp:2170` |
+| `RADIANCE_DS41_STEP_TRIM` | DeepSeek V4.1 step trims, a bit mask: 1 the shared router's rows, 2 the route table, 4 one fill of the shared arm's ones plane a step | 0 | 0 to 7 | developer | `arch/deepseek41/deepseek41.cpp:2171` |
+| `RADIANCE_DS41_CHAIN` | `1` chains DeepSeek V4.1's decode rows (the GGML-coded linears, the lm_head and the embedding) | off | `1` | developer | `libr4d/r4d_rows.cpp:6585` |
 | `RADIANCE_DS41_ATTN_WIDE` | `1` runs DeepSeek V4.1's decode attention over an E4M3 latent (`kv-cache-dtype: fp8`) in 1024-thread tiled forms instead of the 512-thread ones, each falling back to its 512-thread twin on an LDS refusal; byte-identical (upstream PR #899) | off | `1` | developer | `libr4d/r4d_ds41_sparse.hip:2032` |
-| `RADIANCE_R4D_CHAIN_SKIP` | rows kept plain (not chained) for one run, to measure a row's chained form against its plain one without a rebuild | unset | row names separated by `,` | developer | `libr4d/r4d_rows.cpp:6347` |
-| `RADIANCE_R4D_MOE_LIVE` | the routed GGML MoE product walks only the experts that have rows, with at least N blocks of rows; measured on one shape (three cards) | 0 (off) | whole number | developer | `libr4d/r4d_ggml_wmma.hip:483` |
-| `RADIANCE_HC_G` | `0` turns off the mHC fused kernel's eight-group form (n = 8 x the block) | on | `0` | developer | `libr4d/r4d_hc_bf16.hip:7061` |
+| `RADIANCE_R4D_CHAIN_SKIP` | rows kept plain (not chained) for one run, to measure a row's chained form against its plain one without a rebuild | unset | row names separated by `,` | developer | `libr4d/r4d_rows.cpp:6363` |
+| `RADIANCE_R4D_MOE_LIVE` | the routed GGML MoE product walks only the experts that have rows, with at least N blocks of rows; measured on one shape (three cards) | 0 (off) | whole number | developer | `libr4d/r4d_ggml_wmma.hip:730` |
+| `RADIANCE_HC_G` | `0` turns off the mHC fused kernel's eight-group form (n = 8 x the block) | on | `0` | developer | `libr4d/r4d_hc_bf16.hip:7089` |
+| `RADIANCE_HC_BF16_G` | libr4d_qwen4 only (plugin/qwen4, RadianceQwen4): `0` turns off the fused hyper-connection read (Forms G/S/B3) on bf16 mixers, so bf16-mixer models take the unfused read as stock libr4d does. E4M3 mixers are not affected | on | `0` | developer | `plugin/qwen4/libr4d/r4d_hc_bf16.hip:7152` |
 | `RADIANCE_HC_QUANT_E4M3` | `1` quantizes bf16 mHC mixing matrices to E4M3 at load, where the kernel declares E4M3 | off | `1` | developer | `core/build/rad_builder.cpp:216` |
 
 ### Kernel libraries and their selftests (developer only)
@@ -975,30 +1116,30 @@ Each slows the engine or writes large files. Never on a server people use.
 | `R4D_F8_MWLOG` | libr4d prints each distinct FP8 GEMM shape once | off | not `0` | developer | `libr4d/r4d_gemm_i8a8.hip:804` |
 | `RADIANCE_GLM_MLA_WAVE` | plugin/glm (GLM-5.3-Flash): the wave form of `mla_attn` over an int8 latent cache even at sixteen heads, where the matrix form is the default | off | set (any value) | developer | `plugin/glm/glm_mla.hip:467` |
 | `RAD_R4D_TRACE` | libr4d says where it refuses an op (file:line) | off | not `0` | developer | `libr4d/r4d_args.h:194` |
-| `R4D_SELFTEST_ONE_CARD` | `r4d_selftest` runs every rank on one card | off | not `0` | developer | `libr4d/r4d_selftest.cpp:620` |
-| `R4D_PERF_POINTS` | `r4d_selftest`: points an interactive tuning sweep walks | 64 | whole number | developer | `libr4d/r4d_selftest.cpp:901` |
-| `R4D_PERF_ONLY` | `r4d_selftest`: time this row alone | unset | row name | developer | `libr4d/r4d_selftest.cpp:19355` |
-| `R4D_PERF_ARM` | `r4d_selftest`: pin the row's tile arm | unset | whole number | developer | `libr4d/r4d_selftest.cpp:7783` |
-| `R4D_PERF_RAND_SCRATCH` | `r4d_selftest`: fill scratch with random bytes | off | set | developer | `libr4d/r4d_selftest.cpp:19372` |
-| `R4D_PERF_ROUTE_FILE` | `r4d_selftest`: draw experts by a measured routing histogram (one weight a line) | uniform | file | developer | `libr4d/r4d_selftest.cpp:9469` |
-| `R4D_PERF_IQR_B` | `r4d_selftest`: time only this IQR batch | 0 (all) | whole number | developer | `libr4d/r4d_selftest.cpp:9538` |
-| `R4D_PERF_IQR_PROJ` | `r4d_selftest`: time only this IQR projection | -1 (all) | whole number | developer | `libr4d/r4d_selftest.cpp:9539` |
-| `R4D_PERF_IQR_PINS` | `r4d_selftest`: the IQR prefill maps timed in turn | `4,0` | comma-separated values | developer | `libr4d/r4d_selftest.cpp:9550` |
-| `R4D_PERF_IQR_TPW` | `r4d_selftest`: the decode grid's weight tiles a narrow-K wave takes (r4d_moe_iqr_pin_tpw), timed in turn instead of the prefill maps, each output compared byte for byte with the first | unset (the maps) | comma-separated 0 (the rule), 1, 2, 4 | developer | `libr4d/r4d_selftest.cpp:9547` |
-| `R4D_PERF_IQR_SHAPE` | `r4d_selftest`: `qwen4` times Qwen4-35B-A3B's expert shapes (gate_up 1024 x 2048 in two parts, down 2048 x 512) instead of Flash-Next's | Flash-Next's | `qwen4` | developer | `libr4d/r4d_selftest.cpp:9567` |
-| `R4D_PERF_IQR_COLD` | `r4d_selftest`: flush the cache between IQR launches, so each reads its weights from VRAM as a decode step does | off | set | developer | `libr4d/r4d_selftest.cpp:9736` |
-| `R4D_PERF_HC_ITERS` | `r4d_selftest`: time hc_read's rows too, over 16 copies of the mixers in turn (read cold), this many iterations, and print the times | 0 (not timed) | whole number | developer | `libr4d/r4d_selftest.cpp:23775` |
-| `R4D_PERF_IQR_ALIAS` | `r4d_selftest`: every IQR expert the same bytes (launch cost without weight traffic) | off | set | developer | `libr4d/r4d_selftest.cpp:9628` |
-| `R4D_PERF_IQR_GAP_MS` | `r4d_selftest`: a pause between IQR launches, in ms | unset (back to back) | whole number | developer | `libr4d/r4d_selftest.cpp:9717` |
-| `R4D_PERF_MOE_ONLY` | `r4d_selftest`: only the MoE rows of this name | unset | row name | developer | `libr4d/r4d_selftest.cpp:20279` |
-| `R4D_PERF_MOE_MT` | `r4d_selftest`: the MoE down tile's M tiles a block | `2` | comma-separated 2, 4 | developer | `libr4d/r4d_selftest.cpp:20286` |
-| `R4D_PERF_MOE_ALIAS` | `r4d_selftest`: `1` every expert the first one's bytes, `0` each its own | unset | `0` \| `1` | developer | `libr4d/r4d_selftest.cpp:20374` |
-| `R4D_USEL_KIND` | `r4d_selftest --perfusel`: `2` rows of unrelated sequences | unset | `2` | developer | `libr4d/r4d_selftest.cpp:5231` |
-| `R4D_USEL_SEL` | `r4d_selftest --perfusel`: a selection table file (with `R4D_USEL_SEQU`) | unset | file | developer | `libr4d/r4d_selftest.cpp:5207` |
-| `R4D_USEL_SEQU` | `r4d_selftest --perfusel`: the sequence file that goes with `R4D_USEL_SEL` | unset | file | developer | `libr4d/r4d_selftest.cpp:5208` |
-| `R4D_WFAULT_KEEP` | `r4d_selftest`: `1` keeps the four-rank fault record between launches | off | `1` | developer | `libr4d/r4d_selftest.cpp:37268` |
-| `R4D_ATTN_GQ_CHAIN` | `1` runs the gated split-KV merge in its chained form (r4d_attn_paged_gqa8.hip). No effect in the Windows build, whose backend never chains launches. | off | `1` | developer | `libr4d/r4d_rows.cpp:6328` |
-| `BRL_SELFTEST_CRASH_PROBE` | `r4d_selftest` on Windows, `--case` children only: `1` prints how far the main thread got and, on the first access violation in any thread, runs `brl-stacks` on the process so the log holds every thread's stack | off | `1` | developer | `libr4d/r4d_selftest.cpp:48282` |
+| `R4D_SELFTEST_ONE_CARD` | `r4d_selftest` runs every rank on one card | off | not `0` | developer | `libr4d/r4d_selftest.cpp:623` |
+| `R4D_PERF_POINTS` | `r4d_selftest`: points an interactive tuning sweep walks | 64 | whole number | developer | `libr4d/r4d_selftest.cpp:904` |
+| `R4D_PERF_ONLY` | `r4d_selftest`: time this row alone | unset | row name | developer | `libr4d/r4d_selftest.cpp:19540` |
+| `R4D_PERF_ARM` | `r4d_selftest`: pin the row's tile arm | unset | whole number | developer | `libr4d/r4d_selftest.cpp:7799` |
+| `R4D_PERF_RAND_SCRATCH` | `r4d_selftest`: fill scratch with random bytes | off | set | developer | `libr4d/r4d_selftest.cpp:19557` |
+| `R4D_PERF_ROUTE_FILE` | `r4d_selftest`: draw experts by a measured routing histogram (one weight a line) | uniform | file | developer | `libr4d/r4d_selftest.cpp:9489` |
+| `R4D_PERF_IQR_B` | `r4d_selftest`: time only this IQR batch | 0 (all) | whole number | developer | `libr4d/r4d_selftest.cpp:9558` |
+| `R4D_PERF_IQR_PROJ` | `r4d_selftest`: time only this IQR projection | -1 (all) | whole number | developer | `libr4d/r4d_selftest.cpp:9559` |
+| `R4D_PERF_IQR_PINS` | `r4d_selftest`: the IQR prefill maps timed in turn | `4,0` | comma-separated values | developer | `libr4d/r4d_selftest.cpp:9570` |
+| `R4D_PERF_IQR_TPW` | `r4d_selftest`: the decode grid's weight tiles a narrow-K wave takes (r4d_moe_iqr_pin_tpw), timed in turn instead of the prefill maps, each output compared byte for byte with the first | unset (the maps) | comma-separated 0 (the rule), 1, 2, 4 | developer | `libr4d/r4d_selftest.cpp:9567` |
+| `R4D_PERF_IQR_SHAPE` | `r4d_selftest`: `qwen4` times Qwen4-35B-A3B's expert shapes (gate_up 1024 x 2048 in two parts, down 2048 x 512) instead of Flash-Next's | Flash-Next's | `qwen4` | developer | `libr4d/r4d_selftest.cpp:9587` |
+| `R4D_PERF_IQR_COLD` | `r4d_selftest`: flush the cache between IQR launches, so each reads its weights from VRAM as a decode step does | off | set | developer | `libr4d/r4d_selftest.cpp:9756` |
+| `R4D_PERF_HC_ITERS` | `r4d_selftest`: time hc_read's rows too, over 16 copies of the mixers in turn (read cold), this many iterations, and print the times | 0 (not timed) | whole number | developer | `libr4d/r4d_selftest.cpp:23960` |
+| `R4D_PERF_IQR_ALIAS` | `r4d_selftest`: every IQR expert the same bytes (launch cost without weight traffic) | off | set | developer | `libr4d/r4d_selftest.cpp:9648` |
+| `R4D_PERF_IQR_GAP_MS` | `r4d_selftest`: a pause between IQR launches, in ms | unset (back to back) | whole number | developer | `libr4d/r4d_selftest.cpp:9737` |
+| `R4D_PERF_MOE_ONLY` | `r4d_selftest`: only the MoE rows of this name | unset | row name | developer | `libr4d/r4d_selftest.cpp:20464` |
+| `R4D_PERF_MOE_MT` | `r4d_selftest`: the MoE down tile's M tiles a block | `2` | comma-separated 2, 4 | developer | `libr4d/r4d_selftest.cpp:20471` |
+| `R4D_PERF_MOE_ALIAS` | `r4d_selftest`: `1` every expert the first one's bytes, `0` each its own | unset | `0` \| `1` | developer | `libr4d/r4d_selftest.cpp:20559` |
+| `R4D_USEL_KIND` | `r4d_selftest --perfusel`: `2` rows of unrelated sequences | unset | `2` | developer | `libr4d/r4d_selftest.cpp:5247` |
+| `R4D_USEL_SEL` | `r4d_selftest --perfusel`: a selection table file (with `R4D_USEL_SEQU`) | unset | file | developer | `libr4d/r4d_selftest.cpp:5223` |
+| `R4D_USEL_SEQU` | `r4d_selftest --perfusel`: the sequence file that goes with `R4D_USEL_SEL` | unset | file | developer | `libr4d/r4d_selftest.cpp:5224` |
+| `R4D_WFAULT_KEEP` | `r4d_selftest`: `1` keeps the four-rank fault record between launches | off | `1` | developer | `libr4d/r4d_selftest.cpp:37701` |
+| `R4D_ATTN_GQ_CHAIN` | `1` runs the gated split-KV merge in its chained form (r4d_attn_paged_gqa8.hip). No effect in the Windows build, whose backend never chains launches. | off | `1` | developer | `libr4d/r4d_rows.cpp:6344` |
+| `BRL_SELFTEST_CRASH_PROBE` | `r4d_selftest` on Windows, `--case` children only: `1` prints how far the main thread got and, on the first access violation in any thread, runs `brl-stacks` on the process so the log holds every thread's stack | off | `1` | developer | `libr4d/r4d_selftest.cpp:48738` |
 | `HALO_GEMMCFG` | prints each distinct GEMM tuning resolution once. No effect in the Windows build: the libhalo library is built for other GPUs only (gfx11), not the R9700's gfx12. | off | not `0` | developer | `libhalo/halo_gemm_args.h:186` |
 | `RAD_HALO_TRACE` | says where the library refuses an op. No effect in the Windows build: the libhalo/libr3d library is built for other GPUs only (gfx11), not the R9700's gfx12. | off | not `0` | developer | `libhalo/halo_args.h:194` |
 | `RAD_R3D_TRACE` | says where libr3d refuses an op. No effect in the Windows build: the libr3d library is built for other GPUs only (gfx11), not the R9700's gfx12. | off | not `0` | developer | `libr3d/r3d_args.h:203` |
@@ -1007,7 +1148,7 @@ Each slows the engine or writes large files. Never on a server people use.
 | `R3DH_GEMMCFG` | prints each distinct GEMM tuning resolution once. No effect in the Windows build: the libr3d library is built for other GPUs only (gfx11), not the R9700's gfx12. | off | `1` | developer | `libr3d/r3dh_gemm_args.h:186` |
 | `R3DH_VOCAB_GEMV` | `0` turns the vocabulary GEMV off (A/B). No effect in the Windows build: the libr3d library is built for other GPUs only (gfx11), not the R9700's gfx12. | on | `0` | developer | `libr3d/r3dh_logits_vocab.hip:583` |
 | `R3D_MOE_GEMV_P2` | `0` sends the stacked gate and up back to the WMMA arm (A/B). No effect in the Windows build: the libr3d library is built for other GPUs only (gfx11), not the R9700's gfx12. | on | `0` | developer | `libr3d/r3dh_moe_gemv.hip:277` |
-| `TMPDIR` | `avx_check` (libavx's checker) writes its gather case here | `/tmp` | folder | developer | `libavx/avx_check.cpp:824` |
+| `TMPDIR` | `avx_check` (libavx's checker) writes its gather case here | `/tmp` | folder | developer | `libavx/avx_check.cpp:826` |
 | `RADIANCE_R3D_MXFP4_M16_LEGACY` | `1` keeps libr3d's MXFP4 x A8 GEMM in its one-row-a-lane form instead of the weight-stationary row, for A/B | off | `1` | developer | `libr3d/r3d_gemm_mxfp4a8.hip:613` |
 
 ### Building (`win\env.ps1` sets these)
@@ -1018,21 +1159,27 @@ Each slows the engine or writes large files. Never on a server people use.
 
 | Variable | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `BRILLIANCE_GPU_TARGETS` | the GPU targets a HIP build compiles for (`RAD_GPU_TARGETS`) | the manifest's (`gfx1201`) | gfx names | build | `win/build.ps1:45` |
-| `BRILLIANCE_FFMPEG_ROOT` | the FFmpeg build the configure links | the manifest's (`.toolchain\ffmpeg`) | folder | build | `win/cmake/RadWindows.cmake:190` |
+| `BRILLIANCE_GPU_TARGETS` | the GPU targets a HIP build compiles for (`RAD_GPU_TARGETS`), a semicolon list | the manifest's (`gfx1201;gfx1200`), or `win\build.ps1 -GpuTargets` | gfx names | build | `win/build.ps1:52` |
+| `BRILLIANCE_FFMPEG_ROOT` | the FFmpeg build the configure links | the manifest's (`.toolchain\ffmpeg`) | folder | build | `win/cmake/RadWindows.cmake:222` |
 | `BRILLIANCE_LIBOMP_DIR` | the folder holding `lib\libomp.lib` and `bin\libomp.dll` | the manifest's | folder | build | `win/cmake/RadWindowsPlugin.cmake:78` |
 | `BRILLIANCE_VCVARS_DONE` | marks a shell where the pinned MSVC toolset's vcvars already ran | unset | the toolset version | build | `win/env.ps1:30` |
-| `HIP_PATH` | the HIP SDK; `env.ps1` sets it per shell, and `setup.ps1` warns about a machine-wide one | set by `env.ps1` | folder | build | `win/setup.ps1:152` |
+| `HIP_PATH` | the HIP SDK; `env.ps1` sets it per shell, and `setup.ps1` warns about a machine-wide one | set by `env.ps1` | folder | build | `win/setup.ps1:199` |
 | `VCToolsInstallDir` | the MSVC toolset (from vcvars) | set by vcvars | folder | build | `win/env.ps1:37` |
 | `VCToolsVersion` | the MSVC toolset version (from vcvars) | set by vcvars | version | build | `win/env.ps1:37` |
-| `VCToolsRedistDir` | where `package.ps1` takes the VC++ runtime DLLs (from vcvars) | set by vcvars | folder | build | `win/package.ps1:168` |
+| `VCToolsRedistDir` | where `package.ps1` takes the VC++ runtime DLLs (from vcvars) | set by vcvars | folder | build | `win/package.ps1:207` |
 | `VCINSTALLDIR` | Visual Studio's VC folder, where the plugin build looks for libomp (from vcvars) | set by vcvars | folder | build | `win/cmake/RadWindowsPlugin.cmake:80` |
 | `VSINSTALLDIR` | Visual Studio's folder (from vcvars) | set by vcvars | folder | build | `win/cmake/RadWindowsPlugin.cmake:80` |
-| `WindowsSDKVersion` | the Windows SDK version (from vcvars) | set by vcvars | version | build | `win/env.ps1:62` |
-| `ProgramW6432` | the 64-bit Program Files folder: the default install prefix (`Program Files\Brilliance`) | set by Windows | folder | system | `win/cmake/RadWindows.cmake:25` |
-| `ProgramFiles` | Program Files; `serve.ps1 -Install` notes a service run from outside it, and `build.ps1` finds tools there | set by Windows | folder | system | `win/serve.ps1:1742` |
-| `PATH` | the search path; `env.ps1` and `build.ps1` put the toolchain first, `serve.ps1` the HIP runtime | set by Windows | folders | system | `win/serve.ps1:717` |
-| `COMPUTERNAME` | recorded in the toolchain manifest by `setup.ps1` | set by Windows | name | system | `win/setup.ps1:324` |
+| `WindowsSDKVersion` | the Windows SDK version (from vcvars) | set by vcvars | version | build | `win/env.ps1:65` |
+| `ProgramW6432` | the 64-bit Program Files folder: the default install prefix (`Program Files\Brilliance`) | set by Windows | folder | system | `win/cmake/RadWindows.cmake:54` |
+| `ProgramFiles` | Program Files; `serve.ps1 -Install` notes a service run from outside it, and `build.ps1` finds tools there | set by Windows | folder | system | `win/serve.ps1:1945` |
+| `SEE_MASK_NOZONECHECKS` | set to 1 by `serve.ps1`, `stop-server.ps1` and `-Setup` only around their shell start of `radiance.exe`, so a package unzipped from a downloaded ZIP raises no hidden "Open File - Security Warning" (issue #22); the caller's value is put back | unset | 1 | internal | `win/serve.ps1:979` |
+| `PATH` | the search path; `env.ps1` and `build.ps1` put the toolchain first, `serve.ps1` the HIP runtime | set by Windows | folders | system | `win/serve.ps1:750` |
+| `COMPUTERNAME` | recorded in the toolchain manifest by `setup.ps1` | set by Windows | name | system | `win/setup.ps1:384` |
+| `USERPROFILE` | the user's home folder; `validate-rdna4.ps1` replaces it with `<home>` in its report | set by Windows | folder | system | `win/rdna4/validate-rdna4.ps1:133` |
+| `APPDATA` | the roaming data folder; `validate-rdna4.ps1` replaces it with `<appdata>` in its report | set by Windows | folder | system | `win/rdna4/validate-rdna4.ps1:132` |
+| `OneDrive` | the OneDrive folder, when set; `validate-rdna4.ps1` replaces it with `<onedrive>` in its report | set by Windows | folder | system | `win/rdna4/validate-rdna4.ps1:133` |
+| `USERNAME` | the signed-in user; `validate-rdna4.ps1` replaces it with `<user>` in its report | set by Windows | name | system | `win/rdna4/validate-rdna4.ps1:149` |
+| `USERDOMAIN` | the user's domain or computer; `validate-rdna4.ps1` replaces it with `<domain>` in its report | set by Windows | name | system | `win/rdna4/validate-rdna4.ps1:151` |
 
 ### rad-export
 
@@ -1061,16 +1208,16 @@ Set by Windows or by the scripts themselves. Never set these.
 
 | Variable | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `SystemRoot` | the Windows folder; the scripts run `System32` tools from it (sc.exe, icacls, curl, cmd) | set by Windows | folder | system | `win/serve.ps1:400` |
-| `ProgramData` | `serve.ps1 -Install` keeps a service's YAML, logs and key files under `%ProgramData%\Brilliance` | set by Windows | folder | system | `win/serve.ps1:403` |
+| `SystemRoot` | the Windows folder; the scripts run `System32` tools from it (sc.exe, icacls, curl, cmd) | set by Windows | folder | system | `win/serve.ps1:433` |
+| `ProgramData` | `serve.ps1 -Install` keeps a service's YAML, logs and key files under `%ProgramData%\Brilliance` | set by Windows | folder | system | `win/serve.ps1:436` |
 | `TEMP` | `reload-server.ps1` recognises an older `serve.ps1`'s temporary profile copy here | set by Windows | folder | system | `win/tools/reload-server.ps1:32` |
-| `BRILLIANCE_SERVE_TEST_DEVICES` | tests only: replaces `serve.ps1`'s card probe with a fixed table, so the tests touch no card | unset | `INDEX:BUS:INTEGRATED,...` \| `none` | developer | `win/serve.ps1:876` |
-| `BRILLIANCE_SERVE_TEST_INTERACTIVE` | tests only: `1` makes `serve.ps1`'s drafter check, `-Setup` and the first-run line ask even without a console, reading the answers from the redirected input (and `-Setup` never sets the account's variables) | unset | `1` | developer | `win/serve.ps1:1319` |
-| `BRILLIANCE_SERVE_TEST_NO_START` | tests only: `1` makes a start decide everything (the cards, the drafter answers, the variables), print it as `-WhatIf` does and start nothing | unset | `1` | developer | `win/serve.ps1:1621` |
+| `BRILLIANCE_SERVE_TEST_DEVICES` | tests only: replaces `serve.ps1`'s card probe with a fixed table, so the tests touch no card | unset | `INDEX:BUS:INTEGRATED,...` \| `none` | developer | `win/serve.ps1:926` |
+| `BRILLIANCE_SERVE_TEST_INTERACTIVE` | tests only: `1` makes `serve.ps1`'s drafter check, `-Setup` and the first-run line ask even without a console, reading the answers from the redirected input (and `-Setup` never sets the account's variables) | unset | `1` | developer | `win/serve.ps1:1392` |
+| `BRILLIANCE_SERVE_TEST_NO_START` | tests only: `1` makes a start decide everything (the cards, the drafter answers, the variables), print it as `-WhatIf` does and start nothing | unset | `1` | developer | `win/serve.ps1:1824` |
 | `BRILLIANCE_SUPPORT_ENDPOINT` | test and maintainer override for the private support service base URL. The reserved production URL is `https://brilliance.azhang.me/api/support/v1/`. | unset (private upload dormant in 0.4.2) | HTTPS base URL or HTTP loopback URL | developer | `win/tools/support-report.ps1:520` |
-| `BRILLIANCE_UPDATE_API` | tests only: the release list `serve.ps1 -Update` and the notice read in place of GitHub's API (a `file:` URI works) | unset (`api.github.com`) | URL | developer | `win/libexec/update.ps1:283` |
-| `BRILLIANCE_UPDATE_TEST_PROCS` | tests only: stands in for the running processes `-Update` checks (`none`, or `pid\|path;...`, `?` for a path that cannot be read) | unset | list | developer | `win/libexec/update.ps1:495` |
-| `BRILLIANCE_SERVE_TEST_HIP_PROBE` | tests only: a program `serve.ps1` runs in place of `radiance --list-cards` (its card probe), with the same arguments, so a test can stand in a probe that answers or stalls without loading the HIP runtime | unset | path | developer | `win/serve.ps1:896` |
+| `BRILLIANCE_UPDATE_API` | tests only: the release list `serve.ps1 -Update` and the notice read in place of GitHub's API (a `file:` URI works) | unset (`api.github.com`) | URL | developer | `win/libexec/update.ps1:293` |
+| `BRILLIANCE_UPDATE_TEST_PROCS` | tests only: stands in for the running processes `-Update` checks (`none`, or `pid\|path;...`, `?` for a path that cannot be read) | unset | list | developer | `win/libexec/update.ps1:508` |
+| `BRILLIANCE_SERVE_TEST_HIP_PROBE` | tests only: a program `serve.ps1` runs in place of `radiance --list-cards` (its card probe), with the same arguments, so a test can stand in a probe that answers or stalls without loading the HIP runtime | unset | path | developer | `win/serve.ps1:946` |
 
 ## Tools
 
@@ -1082,24 +1229,24 @@ radiance takes its settings from a YAML file. Any other flag is refused, and the
 
 | Setting | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `--config` | the YAML file naming every model the process serves | required | path | user | `core/main.cpp:76` |
-| `--check` | read and validate the file, print what it configures, serve nothing | off | flag | user | `core/main.cpp:74` |
-| `--help`, `-h` | print the YAML key reference and exit |  | flag | user | `core/main.cpp:60` |
-| `--plan-only` | accepted only to explain itself: with `--config`, radiance exits 2 and says to set `plan-only: true` in a copy of the model's YAML instead (see PREVIEW.md, DeepSeek two-card) | off | flag | user | `core/main.cpp:75` |
-| `--machine-report` | print the process-per-card advisor's machine report and exit: RAM, the cards (DXGI, no GPU touched), each card's shared-memory budget, what one process may pin by card count, the job's room, and one process or one a card | off | flag | user | `core/main.cpp:57` |
-| `--ppc-advise` | `--ppc-advise DIR --config FILE`: the process-per-card advisor's profile half. Reads the `--plan-only` figures in DIR (`plan-one.rank*.json`, `plan-ppc.rank*.json`, from `BRILLIANCE_PLAN_FIGURES`), the machine (DXGI, no GPU) and the profile, and prints one process against one process a card and a recommendation (`serve.ps1 -Advise` runs it) |  | folder | user | `core/main.cpp:58` |
-| `--ppc-probe` | the process-per-card supervisor's device probe child: print the usable cards as one `ppc-probe ...` line and exit. Not for operators |  | flag | developer | `core/main.cpp:56` |
-| `--ppc-rank` | a process-per-card job's rank process: the supervisor starts each rank with `--ppc-rank r`; rank 0 serves, a follower runs the leader's steps. Not for operators |  | rank number | developer | `core/main.cpp:64` |
-| `--json` | with `--machine-report` or `--ppc-advise`: the report as one JSON object | off | flag | user | `core/main.cpp:59` |
+| `--config` | the YAML file naming every model the process serves | required | path | user | `core/main.cpp:103` |
+| `--check` | read and validate the file, print what it configures, serve nothing | off | flag | user | `core/main.cpp:101` |
+| `--help`, `-h` | print the YAML key reference and exit |  | flag | user | `core/main.cpp:87` |
+| `--plan-only` | accepted only to explain itself: with `--config`, radiance exits 2 and says to set `plan-only: true` in a copy of the model's YAML instead (see PREVIEW.md, DeepSeek two-card) | off | flag | user | `core/main.cpp:102` |
+| `--machine-report` | print the process-per-card advisor's machine report and exit: RAM, the cards (DXGI, no GPU touched), each card's shared-memory budget, what one process may pin by card count, the job's room, and one process or one a card | off | flag | user | `core/main.cpp:84` |
+| `--ppc-advise` | `--ppc-advise DIR --config FILE`: the process-per-card advisor's profile half. Reads the `--plan-only` figures in DIR (`plan-one.rank*.json`, `plan-ppc.rank*.json`, from `BRILLIANCE_PLAN_FIGURES`), the machine (DXGI, no GPU) and the profile, and prints one process against one process a card and a recommendation (`serve.ps1 -Advise` runs it) |  | folder | user | `core/main.cpp:85` |
+| `--ppc-probe` | the process-per-card supervisor's device probe child: print the usable cards as one `ppc-probe ...` line and exit. Not for operators |  | flag | developer | `core/main.cpp:83` |
+| `--ppc-rank` | a process-per-card job's rank process: the supervisor starts each rank with `--ppc-rank r`; rank 0 serves, a follower runs the leader's steps. Not for operators |  | rank number | developer | `core/main.cpp:91` |
+| `--json` | with `--machine-report` or `--ppc-advise`: the report as one JSON object | off | flag | user | `core/main.cpp:86` |
 | `--service` | run as the Windows service of this name (written by `serve.ps1 -Install`) |  | service name, no `/` or `\` | operator | `win/os/service_win32.cpp:48` |
 | `--log` | with `--service`: the log file | beside the YAML | path | operator | `win/os/service_win32.cpp:80` |
 | `--env-from-file` | with `--service`: set variable VAR to the one line in FILE before the YAML is read (a key kept out of the registry). Repeatable. | none | `VAR=FILE` | operator | `win/os/service_win32.cpp:82` |
 | `--stop-timeout` | with `--service`: seconds a stop's drain may take before it is reported | 180 | 1-86400 | operator | `win/os/service_win32.cpp:91` |
-| `--send-ctrl-break` | `radiance --send-ctrl-break PID`: send Ctrl-Break (only that; never a kill) to the console of process PID, which a server takes as SIGTERM and drains; what `tools\stop-server.ps1` runs. Exit 0 sent, 2 that console could not be attached, 4 not sent, 5 this process could not shield itself, 1 not one process id. The command line's first word |  | process id | operator | `core/main.cpp:321` |
-| `--list-cards` | `radiance --list-cards [--out FILE [--for-pid PID]]`: the HIP runtime's devices with their PCI addresses and integrated flag (`count N`, then `device D <PCI address> <0/1>` a line; no queue, memory or kernel on any card), what `serve.ps1 -Bus` reads. The command line's first word |  | flag | operator | `core/main.cpp:322` |
+| `--send-ctrl-break` | `radiance --send-ctrl-break PID`: send Ctrl-Break (only that; never a kill) to the console of process PID, which a server takes as SIGTERM and drains; what `tools\stop-server.ps1` runs. Exit 0 sent, 2 that console could not be attached, 4 not sent, 5 this process could not shield itself, 1 not one process id. The command line's first word |  | process id | operator | `core/main.cpp:402` |
+| `--list-cards` | `radiance --list-cards [--out FILE [--for-pid PID]]`: the HIP runtime's devices with their PCI addresses and integrated flag (`count N`, then `device D <PCI address> <0/1>` a line; no queue, memory or kernel on any card), what `serve.ps1 -Bus` reads. The command line's first word |  | flag | operator | `core/main.cpp:403` |
 | `--out` | with `--list-cards`: write the answer to FILE (through FILE.part) instead of stdout |  | path | internal | `win/device/list_cards.cpp:59` |
 | `--for-pid` | with `--list-cards --out`: an answer that comes after process PID has gone is deleted, not written |  | process id | internal | `win/device/list_cards.cpp:61` |
-| `--service-config` | `radiance --service-config NAME SETTING VALUE...`: one of the service settings sc.exe cannot make, on an installed service (what `serve.ps1 -Install` runs; an elevated shell). Exit 0 made, 1 the SCM refused it (the error printed), 2 a command line it does not take. The command line's first word |  | service name | operator | `core/main.cpp:323` |
+| `--service-config` | `radiance --service-config NAME SETTING VALUE...`: one of the service settings sc.exe cannot make, on an installed service (what `serve.ps1 -Install` runs; an elevated shell). Exit 0 made, 1 the SCM refused it (the error printed), 2 a command line it does not take. The command line's first word |  | service name | operator | `core/main.cpp:404` |
 | `--failure-actions` | with `--service-config`: `RESET_SECONDS ACTIONS`, the recovery actions in failure order, ACTIONS a comma-separated list of `restart/MS` and `none/MS` (end with `none/0`: the SCM repeats the last action) |  | seconds, actions | operator | `win/os/service_win32.cpp:145` |
 | `--failure-actions-flag` | with `--service-config`: `1` counts a non-zero exit nobody asked for as a failure (FAILURE_ACTIONS_ON_NONCRASH_FAILURES), `0` only a crash |  | 0, 1 | operator | `win/os/service_win32.cpp:177` |
 | `--preshutdown-ms` | with `--service-config`: how long the SCM waits at shutdown (PRESHUTDOWN) for the drain |  | milliseconds | operator | `win/os/service_win32.cpp:184` |
@@ -1112,51 +1259,52 @@ radiance takes its settings from a YAML file. Any other flag is refused, and the
 
 | Setting | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `-o`, `--out` | the container to write | required | path | user | `tools/rad_convert.cpp:486` |
-| `--recipe` | the quantisation recipe file: one rule a line, `PATTERN QUANTISER key=value ...`; `$NAME` in a value is the environment's | none (the checkpoint's encodings) | file | user | `tools/rad_convert.cpp:487` |
-| `--quant` | a rule `PATTERN=QUANTISER:key=value,...`, ahead of the recipe's. Repeatable. | none | rule | user | `tools/rad_convert.cpp:488` |
-| `--list-quantizers` | list every quantiser and its options, then exit |  | flag | user | `tools/rad_convert.cpp:489` |
-| `--arch` | override the architecture id from the checkpoint | the checkpoint's | id | developer | `tools/rad_convert.cpp:490` |
-| `--home` | the plugin home (as `RADIANCE_HOME`) | `RADIANCE_HOME`, else beside the executable | folder | developer | `tools/rad_convert.cpp:491` |
-| `--kernels` | the kernel libraries to load, first wins | `RADIANCE_KERNELS`, else every library found | `A:B` list | developer | `tools/rad_convert.cpp:492` |
-| `--tokenizer` | a tokenizer.json whose declared chain is baked in | the checkpoint's | file | user | `tools/rad_convert.cpp:493` |
-| `--tokenizer2` | a second tokenizer.json, the container's second vocabulary (a generator with two) | none | file | user | `tools/rad_convert.cpp:494` |
-| `--allow-unset-special-ids` | write the container even when `--tokenizer`'s tokenizer_config.json is missing or its eos_token does not resolve (by default rad-convert refuses) | off | flag | developer | `tools/rad_convert.cpp:495` |
-| `--add` | one more .safetensors file merged in, names kept. Repeatable. | none | file | user | `tools/rad_convert.cpp:496` |
-| `--config` | read config.json, generation_config.json and tokenizer.json from this folder | the checkpoint's own | folder | user | `tools/rad_convert.cpp:497` |
-| `--imatrix` | a llama.cpp imatrix: expert popularity, column importances, error weighting | none | file | user | `tools/rad_convert.cpp:498` |
-| `--chat-template` | a Jinja chat template baked in, over the checkpoint's | the checkpoint's | file | user | `tools/rad_convert.cpp:499` |
-| `--set` | a metadata key `K=V`, seen by declare and written into the container. Repeatable. | none | `K=V` | user | `tools/rad_convert.cpp:500` |
-| `--max-tok` | the max_tok declare runs at | 8192, or a generator's largest pass | whole number | developer | `tools/rad_convert.cpp:509` |
-| `--max-ctx` | the context bound declare runs at | the checkpoint's training context | whole number | developer | `tools/rad_convert.cpp:513` |
-| `--draft-model` | a drafter that ships as its own repository (DFlash2), merged under `draft.` | none | folder | user | `tools/rad_convert.cpp:516` |
-| `--kv-cache-dtype` | the cache width declare runs at (picks the kernels it checks; the container is the same) | the first of bf16, i8 that resolves | `bf16` \| `i8` | developer | `tools/rad_convert.cpp:581` |
-| `--max-spec` | the max_spec declare runs at; 0 leaves a draft head out | 4, or the drafter's block | whole number | developer | `tools/rad_convert.cpp:514` |
-| `--reuse` | a container converted earlier from the same checkpoint; matching weights are copied. Repeatable. | none | file | user | `tools/rad_convert.cpp:544` |
-| `--reuse-only` | with `--reuse` (not `--in-place`): refuse any selected weight that has no matching source, so the run only assembles | off | flag | user | `tools/rad_convert.cpp:549` |
-| `--cpu` | force every quantiser's host path, even with `--gpus` (on Windows the conversion is host-only anyway) | off | flag | user | `tools/rad_convert.cpp:566` |
-| `--large-f32-bytes` | a weight of N f32 bytes or more is quantised across every thread, a smaller one on one thread | 33554432 (32 MiB) | bytes | developer | `tools/rad_convert.cpp:567` |
-| `--sources` | write one JSON line a planned weight: its logical shape, the encoding planned, how it is stored, and the checkpoint tensors its pieces and scales read | none | path | developer | `tools/rad_convert.cpp:530` |
-| `--dump-f32` | SPEC:OUT -- the f32 rows a quantiser is handed for each `NAME ROW0 NROWS` line of SPEC, appended to OUT as raw little-endian | none | SPEC:OUT | developer | `tools/rad_convert.cpp:531` |
-| `--no-error` | skip the error report: no quantised weight is decoded back to measure it (the container's bytes are unchanged) | off | flag | user | `tools/rad_convert.cpp:543` |
-| `--resume` | continue a killed write from its journal (`<out>.journal`): finished large weights are kept, unfinished ones re-quantised | on when the journal is there | flag | user | `tools/rad_convert.cpp:527` |
-| `--no-resume` | ignore a journal and truncate the output, a fresh write | off | flag | user | `tools/rad_convert.cpp:528` |
-| `--checkpoint-at` | keep the files after N large weights (a test of `--resume`) | off | whole number | developer | `tools/rad_convert.cpp:529` |
-| `--add-vision` | add a Gemma 4 MoE vision tower to a text-only container (input: the vision safetensors) | none | base `.rad` | user | `tools/rad_convert.cpp:517` |
-| `--changed` | with `--reuse`: checkpoint tensors (one a line) that differ; weights reading them are converted | none | file | user | `tools/rad_convert.cpp:550` |
-| `--lora` | a PEFT adapter merged into the weights before conversion. Repeatable. | none | file or folder | user | `tools/rad_convert.cpp:551` |
-| `--lora-strength` | the strength of every `--lora` | 1 | number | user | `tools/rad_convert.cpp:552` |
-| `--lora-map` | with `--lora`: a JSON map of the adapter's module names onto this checkpoint's | none | file | user | `tools/rad_convert.cpp:562` |
-| `--in-place` | with `--reuse`: extend that container instead of writing a new one (`<file>.pre-append` keeps the old header) | off | flag | user | `tools/rad_convert.cpp:563` |
-| `--replace` | with `--in-place`: write a weight the glob matches again. Repeatable. | none | glob | user | `tools/rad_convert.cpp:565` |
-| `--defer` | leave weights the glob matches out, for a later `--in-place` run. Repeatable. | none | glob | user | `tools/rad_convert.cpp:564` |
-| `--gpus` | **Refused on Windows:** rad-convert uses no GPU here. |  |  | user | `tools/rad_convert.cpp:569` |
-| `--gpu-workers` | with `--gpus`: OpenMP workers kept for small trellis GPTQ jobs. **Refused on Windows,** as `--gpus` is. |  | whole number | user | `tools/rad_convert.cpp:580` |
-| `--plan-only` | plan every weight's encoding, print it, write nothing | off | flag | user | `tools/rad_convert.cpp:525` |
-| `--skeleton` | write the container's structure with every weight's planes left as holes (no checkpoint data read); on Linux a sparse file, on Windows a full-length one | off | flag | user | `tools/rad_convert.cpp:526` |
-| `--report` | the worst N quantisation errors to print | 20 | whole number | user | `tools/rad_convert.cpp:542` |
-| `-v`, `--verbose` | debug logging | off | flag | user | `tools/rad_convert.cpp:589` |
-| `-h`, `--help` | the usage text |  | flag | user | `tools/rad_convert.cpp:485` |
+| `-o`, `--out` | the container to write | required | path | user | `tools/rad_convert.cpp:494` |
+| `--recipe` | the quantisation recipe file: one rule a line, `PATTERN QUANTISER key=value ...`; `$NAME` in a value is the environment's | none (the checkpoint's encodings) | file | user | `tools/rad_convert.cpp:495` |
+| `--quant` | a rule `PATTERN=QUANTISER:key=value,...`, ahead of the recipe's. Repeatable. | none | rule | user | `tools/rad_convert.cpp:496` |
+| `--list-quantizers` | list every quantiser and its options, then exit |  | flag | user | `tools/rad_convert.cpp:498` |
+| `--arch` | override the architecture id from the checkpoint | the checkpoint's | id | developer | `tools/rad_convert.cpp:499` |
+| `--home` | the plugin home (as `RADIANCE_HOME`) | `RADIANCE_HOME`, else beside the executable | folder | developer | `tools/rad_convert.cpp:500` |
+| `--kernels` | the kernel libraries to load, first wins | `RADIANCE_KERNELS`, else every library found | `A:B` list | developer | `tools/rad_convert.cpp:501` |
+| `--tokenizer` | a tokenizer.json whose declared chain is baked in | the checkpoint's | file | user | `tools/rad_convert.cpp:502` |
+| `--tokenizer2` | a second tokenizer.json, the container's second vocabulary (a generator with two) | none | file | user | `tools/rad_convert.cpp:503` |
+| `--allow-unset-special-ids` | write the container even when `--tokenizer`'s tokenizer_config.json is missing or its eos_token does not resolve (by default rad-convert refuses) | off | flag | developer | `tools/rad_convert.cpp:504` |
+| `--add` | one more .safetensors file merged in, names kept. Repeatable. | none | file | user | `tools/rad_convert.cpp:505` |
+| `--config` | read config.json, generation_config.json and tokenizer.json from this folder | the checkpoint's own | folder | user | `tools/rad_convert.cpp:506` |
+| `--imatrix` | a llama.cpp imatrix: expert popularity, column importances, error weighting | none | file | user | `tools/rad_convert.cpp:507` |
+| `--chat-template` | a Jinja chat template baked in, over the checkpoint's | the checkpoint's | file | user | `tools/rad_convert.cpp:508` |
+| `--set` | a metadata key `K=V`, seen by declare and written into the container. Repeatable. | none | `K=V` | user | `tools/rad_convert.cpp:509` |
+| `--max-tok` | the max_tok declare runs at | 8192, or a generator's largest pass | whole number | developer | `tools/rad_convert.cpp:518` |
+| `--max-ctx` | the context bound declare runs at | the checkpoint's training context | whole number | developer | `tools/rad_convert.cpp:522` |
+| `--draft-model` | a drafter that ships as its own repository (DFlash2), merged under `draft.` | none | folder | user | `tools/rad_convert.cpp:525` |
+| `--kv-cache-dtype` | the cache width declare runs at (picks the kernels it checks; the container is the same) | the first of bf16, i8 that resolves | `bf16` \| `i8` | developer | `tools/rad_convert.cpp:590` |
+| `--max-spec` | the max_spec declare runs at; 0 leaves a draft head out | 4, or the drafter's block | whole number | developer | `tools/rad_convert.cpp:523` |
+| `--reuse` | a container converted earlier from the same checkpoint; matching weights are copied. Repeatable. | none | file | user | `tools/rad_convert.cpp:553` |
+| `--reuse-only` | with `--reuse` (not `--in-place`): refuse any selected weight that has no matching source, so the run only assembles | off | flag | user | `tools/rad_convert.cpp:558` |
+| `--cpu` | force every quantiser's host path, even with `--gpus` (on Windows the conversion is host-only anyway) | off | flag | user | `tools/rad_convert.cpp:575` |
+| `--large-f32-bytes` | a weight of N f32 bytes or more is quantised across every thread, a smaller one on one thread | 33554432 (32 MiB) | bytes | developer | `tools/rad_convert.cpp:576` |
+| `--sources` | write one JSON line a planned weight: its logical shape, the encoding planned, how it is stored, and the checkpoint tensors its pieces and scales read | none | path | developer | `tools/rad_convert.cpp:539` |
+| `--dump-f32` | SPEC:OUT -- the f32 rows a quantiser is handed for each `NAME ROW0 NROWS` line of SPEC, appended to OUT as raw little-endian | none | SPEC:OUT | developer | `tools/rad_convert.cpp:540` |
+| `--no-error` | skip the error report: no quantised weight is decoded back to measure it (the container's bytes are unchanged) | off | flag | user | `tools/rad_convert.cpp:552` |
+| `--resume` | continue a killed write from its journal (`<out>.journal`): finished large weights are kept, unfinished ones re-quantised | on when the journal is there | flag | user | `tools/rad_convert.cpp:536` |
+| `--no-resume` | ignore a journal and truncate the output, a fresh write | off | flag | user | `tools/rad_convert.cpp:537` |
+| `--checkpoint-at` | keep the files after N large weights (a test of `--resume`) | off | whole number | developer | `tools/rad_convert.cpp:538` |
+| `--add-vision` | add a Gemma 4 MoE vision tower to a text-only container (input: the vision safetensors) | none | base `.rad` | user | `tools/rad_convert.cpp:526` |
+| `--changed` | with `--reuse`: checkpoint tensors (one a line) that differ; weights reading them are converted | none | file | user | `tools/rad_convert.cpp:559` |
+| `--lora` | a PEFT adapter merged into the weights before conversion. Repeatable. | none | file or folder | user | `tools/rad_convert.cpp:560` |
+| `--lora-strength` | the strength of every `--lora` | 1 | number | user | `tools/rad_convert.cpp:561` |
+| `--lora-map` | with `--lora`: a JSON map of the adapter's module names onto this checkpoint's | none | file | user | `tools/rad_convert.cpp:571` |
+| `--in-place` | with `--reuse`: extend that container instead of writing a new one (`<file>.pre-append` keeps the old header) | off | flag | user | `tools/rad_convert.cpp:572` |
+| `--replace` | with `--in-place`: write a weight the glob matches again. Repeatable. | none | glob | user | `tools/rad_convert.cpp:574` |
+| `--defer` | leave weights the glob matches out, for a later `--in-place` run. Repeatable. | none | glob | user | `tools/rad_convert.cpp:573` |
+| `--gpus` | **Refused on Windows:** rad-convert uses no GPU here. |  |  | user | `tools/rad_convert.cpp:578` |
+| `--gpu-workers` | with `--gpus`: OpenMP workers kept for small trellis GPTQ jobs. **Refused on Windows,** as `--gpus` is. |  | whole number | user | `tools/rad_convert.cpp:589` |
+| `--plan-only` | plan every weight's encoding, print it, write nothing | off | flag | user | `tools/rad_convert.cpp:534` |
+| `--skeleton` | write the container's structure with every weight's planes left as holes (no checkpoint data read); on Linux a sparse file, on Windows a full-length one | off | flag | user | `tools/rad_convert.cpp:535` |
+| `--expert-stats` | Read the recorded per-expert decode counts for `rank:` rules in a conversion recipe. | none | JSON file | operator | `tools/rad_convert.cpp:497` |
+| `--report` | the worst N quantisation errors to print | 20 | whole number | user | `tools/rad_convert.cpp:551` |
+| `-v`, `--verbose` | debug logging | off | flag | user | `tools/rad_convert.cpp:598` |
+| `-h`, `--help` | the usage text |  | flag | user | `tools/rad_convert.cpp:493` |
 
 ### `rad-export`: a fine-tune's output to a `.rad`
 
@@ -1199,8 +1347,9 @@ Checks the machine and installs the build toolchain into `.toolchain\`, each arc
 
 | Setting | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `-CheckOnly` | report only: download, install and change nothing | off | switch | developer | `win/setup.ps1:43` |
-| `-Force` | re-extract and recreate everything under `.toolchain\` (matching downloads are kept) | off | switch | developer | `win/setup.ps1:44` |
+| `-CheckOnly` | report only: download, install and change nothing | off | switch | developer | `win/setup.ps1:51` |
+| `-Force` | re-extract and recreate everything under `.toolchain\` (matching downloads are kept) | off | switch | developer | `win/setup.ps1:52` |
+| `-GpuTarget` | the card architectures the ROCm device libraries and the kernels are built for: `gfx1201` (Radeon AI PRO R9700, RX 9070 series) and `gfx1200` (RX 9060 series, preview), one or both. One pinned device wheel is installed per target. The list goes into the toolchain manifest (`gpu_targets`), so `win\env.ps1` sets `BRILLIANCE_GPU_TARGETS` from it; a venv made for another list is rebuilt. The package needs both; one target makes a smaller developer toolchain. Re-run without it and the toolchain keeps its targets | the toolchain's current targets; both on a fresh setup | `gfx1201`, `gfx1200`, or both (`gfx1201,gfx1200`) | developer | `win/setup.ps1:53` |
 
 ### `win\build.ps1`: configure and build (source checkout)
 
@@ -1210,28 +1359,29 @@ Makes the shell a build shell (`win\env.ps1`), configures `build-win\<flavor>` a
 
 | Setting | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `-Flavor` | `host` (no GPU: the host backend, tools and host tests) or `hip` (the GPU build) | host | `host` \| `hip` | developer | `win/build.ps1:28` |
-| `-Test` | run ctest afterwards | off | switch | developer | `win/build.ps1:29` |
-| `-Jobs` | parallel jobs for the build and the tests | the logical processor count | whole number | developer | `win/build.ps1:30` |
-| `-Reconfigure` | delete the CMake cache first | off | switch | developer | `win/build.ps1:31` |
-| `-Target` | build only these targets | all | target names | developer | `win/build.ps1:32` |
-| `-KeepGoing` | keep building past failures (`ninja -k 0`) | off | switch | developer | `win/build.ps1:33` |
+| `-Flavor` | `host` (no GPU: the host backend, tools and host tests) or `hip` (the GPU build) | host | `host` \| `hip` | developer | `win/build.ps1:32` |
+| `-Test` | run ctest afterwards | off | switch | developer | `win/build.ps1:33` |
+| `-Jobs` | parallel jobs for the build and the tests | the logical processor count | whole number | developer | `win/build.ps1:34` |
+| `-Reconfigure` | delete the CMake cache first | off | switch | developer | `win/build.ps1:35` |
+| `-Target` | build only these targets | all | target names | developer | `win/build.ps1:36` |
+| `-KeepGoing` | keep building past failures (`ninja -k 0`) | off | switch | developer | `win/build.ps1:37` |
+| `-GpuTargets` | `hip` only: build device code for these targets instead of the toolchain's, for example `gfx1201` for a faster one-chip developer build. `win\package.ps1` refuses such a tree | the toolchain's targets | gfx names, comma or semicolon separated | developer | `win/build.ps1:38` |
 
 ### `win\package.ps1`: zip a built tree (source checkout)
 
-Builds the desktop host from the checkout and packages the engine built in the supplied tree. Refuses a tree whose binaries report another commit, a missing DLL, unpinned FFmpeg, or an audit error.
+Builds the desktop host from the checkout and packages the engine built in the supplied tree. Refuses a tree whose binaries report another commit, a missing DLL, unpinned FFmpeg, or an audit error. The GPU tree must be built for exactly `gfx1201` and `gfx1200`, as the toolchain is set up (one package for both chips; `MANIFEST.json` lists them as `toolchain.gpu_targets`); a one-chip tree, or one whose targets differ from the toolchain's, is refused. The GPU package carries the RDNA4 validation kit (RX 9060 and RX 9070 series): `docs\VALIDATE-RDNA4.md`, `tools\validate-rdna4.ps1`, their 0.4.5 names `docs\VALIDATE-GFX1200.md` and `tools\validate-gfx1200.ps1`, and `bin\device_test.exe`.
 
 <!-- settings: ps:package.ps1 -->
 
 | Setting | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `-BuildDir` | the built tree | `build-win\hip` | folder | developer | `win/package.ps1:63` |
-| `-Out` | where the zip goes | `dist\` | folder | developer | `win/package.ps1:64` |
-| `-WebView2Sdk` | extracted WebView2 SDK used for the desktop host and loader | `.toolchain/webview2` | folder | developer | `win/package.ps1:65` |
-| `-GooseAcp` | pinned Windows x64 Goose ACP executable | `.toolchain/goose/goose-acp.exe` | path | developer | `win/package.ps1:66` |
-| `-GooseServerArchive` | pinned Goose server runtime archive | pinned archive under `.toolchain/goose` | path | developer | `win/package.ps1:69` |
-| `-GooseLicense` | the pinned Goose ACP license text | `LICENSE.txt` beside Goose ACP | path | developer | `win/package.ps1:67` |
-| `-BetterBenchDir` | local checkout with the pinned BetterBench source and its NumPy install | `BetterBench` beside the Brilliance checkout | folder | developer | `win/package.ps1:68` |
+| `-BuildDir` | the built tree | `build-win\hip` | folder | developer | `win/package.ps1:81` |
+| `-Out` | where the zip goes | `dist\` | folder | developer | `win/package.ps1:82` |
+| `-WebView2Sdk` | extracted WebView2 SDK used for the desktop host and loader | `.toolchain/webview2` | folder | developer | `win/package.ps1:83` |
+| `-GooseAcp` | pinned Windows x64 Goose ACP executable | `.toolchain/goose/goose-acp.exe` | path | developer | `win/package.ps1:84` |
+| `-GooseServerArchive` | pinned Goose server runtime archive | pinned archive under `.toolchain/goose` | path | developer | `win/package.ps1:87` |
+| `-GooseLicense` | the pinned Goose ACP license text | `LICENSE.txt` beside Goose ACP | path | developer | `win/package.ps1:85` |
+| `-BetterBenchDir` | local checkout with the pinned BetterBench source and its NumPy install | `BetterBench` beside the Brilliance checkout | folder | developer | `win/package.ps1:86` |
 
 ## Keeping this page right
 

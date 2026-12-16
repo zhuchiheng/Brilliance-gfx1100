@@ -24,6 +24,7 @@
  * instead would differ in the last bits.
  */
 #include "avx_gemm.h"
+#include "avx_isa.h"
 #include "rad_planes.h"
 
 #include <algorithm>
@@ -1246,7 +1247,7 @@ AVX_KERNEL(moe_gemm_q_mod4) { return moe_gemm_impl(a, true, 4); }
 /* ------------------------------------------------------------------ moe_gather */
 /* y[t] = sum over the token's slots of expert_w[t, j] * y_expert[position of (t, j)], summed in
  * ascending slot j (see the file header). The inverse permutation is built once per batch. */
-AVX_KERNEL(moe_gather) {
+static int moe_gather_impl(const RadArgs* a, bool given) {
     /* NOT `rad_args_have(a, 6)`: the required operands are not a prefix -- the shared pair at 3
      * and 4 is a NULL SLOTS form for a layer whose shared arm runs beside the block, and the
      * prefix test reads a legal unfolded call as a missing operand. */
@@ -1267,11 +1268,14 @@ AVX_KERNEL(moe_gather) {
     const int64_t T = M * top_k;
     if (M <= 0 || numel(sorted) < T || numel(ew) < T || numel(ye) < T * n) return RAD_E_SHAPE;
 
-    int32_t* inv = (int32_t*)scratch_raw((size_t)T * sizeof(int32_t) + 64);
-    for (int64_t i = 0; i < T; ++i) inv[i] = -1;
-    for (int64_t i = 0; i < T; ++i) {
-        const int64_t f = ldi(sorted, offlin(sorted, i));
-        if (f >= 0 && f < T) inv[f] = (int32_t)i;
+    int32_t* inv = nullptr;
+    if (!given) {
+        inv = (int32_t*)scratch_raw((size_t)T * sizeof(int32_t) + 64);
+        for (int64_t i = 0; i < T; ++i) inv[i] = -1;
+        for (int64_t i = 0; i < T; ++i) {
+            const int64_t f = ldi(sorted, offlin(sorted, i));
+            if (f >= 0 && f < T) inv[f] = (int32_t)i;
+        }
     }
 
     const int64_t ye_rs = ye->rank >= 2 ? ye->stride[ye->rank - 2] : n;
@@ -1288,15 +1292,17 @@ AVX_KERNEL(moe_gather) {
         float* row = scratch_f32_b((size_t)n);
         for (int64_t c = 0; c < n; ++c) acc[c] = 0.0f;
         for (int64_t j = 0; j < top_k; ++j) {
-            const int32_t i = inv[t * top_k + j];
+            const int64_t i = given
+                ? ldi(sorted, offlin(sorted, t * top_k + j))
+                : (int64_t)inv[t * top_k + j];
             if (i < 0) continue;
             const float w = ldt(ew, rowoff(ew, t, top_k) + j * laststride(ew));
             const float* v;
             if (ye_cs == 1) {
-                v = row_f32_in(ye->dtype, byte_at(ye->data, ye->dtype, (int64_t)i * ye_rs), row, n);
+                v = row_f32_in(ye->dtype, byte_at(ye->data, ye->dtype, i * ye_rs), row, n);
             } else {
                 for (int64_t c = 0; c < n; ++c)
-                    row[c] = rad_load_f32(ye->data, ye->dtype, (int64_t)i * ye_rs + c * ye_cs);
+                    row[c] = rad_load_f32(ye->data, ye->dtype, i * ye_rs + c * ye_cs);
                 v = row;
             }
             const vf vw = vf_set1(w);
@@ -1324,6 +1330,48 @@ AVX_KERNEL(moe_gather) {
         }
     }
     return RAD_OK;
+}
+
+AVX_KERNEL(moe_gather) {
+    return moe_gather_impl(a, false);
+}
+
+AVX_KERNEL(moe_gather_inv) {
+    return moe_gather_impl(a, true);
+}
+
+AVX_KERNEL(moe_gather_inv_i8g) {
+    if (!a || !a->t || a->n_t < 6 || !rad_args_have(a, 6)) return RAD_E_INVAL;
+    const RadTensor *ye = &a->t[0], *ew = &a->t[1], *inv = &a->t[2];
+    const RadTensor *q8 = &a->t[3], *s8 = &a->t[4], *Y = &a->t[5];
+    const int64_t n = p_int(a, "n", 0), top_k = p_int(a, "top_k", 0), g = p_int(a, "group", 0);
+    if (n <= 0 || top_k <= 0 || g <= 0 || n % g != 0) return RAD_E_SHAPE;
+    const int64_t M = numel(Y) / n;
+    if (M <= 0 || numel(q8) < M * n || numel(s8) < M * (n / g)) return RAD_E_SHAPE;
+
+    RadTensor gt[6] = { *ye, *ew, *inv, RadTensor{}, RadTensor{}, *Y };
+    const char* dt = p_str(a, "dtype", "bf16");
+    RadParam gp[4] = {
+        { "M", RAD_P_INT, M, 0, nullptr, 0.0 },
+        { "n", RAD_P_INT, n, 0, nullptr, 0.0 },
+        { "top_k", RAD_P_INT, top_k, 0, nullptr, 0.0 },
+        { "dtype", RAD_P_STR, 0, 0, dt, 0.0 },
+    };
+    RadArgs ga{};
+    ga.t = gt; ga.n_t = 6; ga.p = gp; ga.n_p = 4; ga.world_size = a->world_size;
+    int rc = moe_gather_impl(&ga, true);
+    if (rc != RAD_OK) return rc;
+
+    RadTensor qt[3] = { *Y, *q8, *s8 };
+    RadParam qp[4] = {
+        { "M", RAD_P_INT, M, 0, nullptr, 0.0 },
+        { "n", RAD_P_INT, n, 0, nullptr, 0.0 },
+        { "group", RAD_P_INT, g, 0, nullptr, 0.0 },
+        { "dtype", RAD_P_STR, 0, 0, dt, 0.0 },
+    };
+    RadArgs qa{};
+    qa.t = qt; qa.n_t = 3; qa.p = qp; qa.n_p = 4; qa.world_size = a->world_size;
+    return avx_table_live()->had_quant_act_i8g(&qa, nullptr);
 }
 
 /* ------------------------------------------------------------------ logit_rerank */
@@ -1441,6 +1489,146 @@ AVX_KERNEL(row_topk) {
                 const int32_t i32 = (int32_t)id;
                 std::memcpy(q, &i32, sizeof i32);
                 q[1] = ok ? pv : -INFINITY;
+            }
+        }
+    }
+    return RAD_OK;
+}
+
+/* ---------------------------------------------------------- dspark_walk_topk */
+/* One step of DSpark's Markov walk returning the top-k (<= 8) descending global vocabulary ids,
+ * exact f32 scores, and optional [M, top_k, 2] packed (id, val) pairs over [vocab_off, vocab_off + N).
+ * libref's ref_dspark_walk_topk, scalar (RadianceErnie55 9f94d63 / 1f3094f; Brilliance carries it so the
+ * CPU backend covers every op libref does). Bit-identical to libr4d's dspark_walk_topk_stage1/2 kernels: pred[prev][r] * succ[v][r] is
+ * accumulated with fmaf(r ascending), added to logits[s * steps + step][j] + optional multimax,
+ * ranked by ordered score bits (ties to lower global id, -0.0f == +0.0f preserving exact winning
+ * float bits, NaN never chosen), unfilled slots (-1, -INFINITY). */
+AVX_KERNEL(dspark_walk_topk) {
+    if (!a || a->n_t < 9) return RAD_E_INVAL;
+    const RadTensor *logits = &a->t[0], *anchor = &a->t[1], *prev = rad_arg_in(a, 2);
+    const RadTensor *pred = &a->t[3], *succ = &a->t[4];
+    const RadTensor *mm_r = rad_arg_in(a, 5), *mm_t = rad_arg_in(a, 6);
+    const RadTensor *idx = &a->t[7], *val = &a->t[8], *pairs = rad_arg_in(a, 9);
+    if (!logits->data || !anchor->data || !pred->data || !succ->data || !idx->data || !val->data)
+        return RAD_E_INVAL;
+    if ((mm_r == nullptr) != (mm_t == nullptr)) return RAD_E_INVAL;
+
+    const char* dt = p_str(a, "dtype", "f32");
+    if (std::strcmp(dt, "f32") != 0) return RAD_E_DTYPE;
+    const int64_t step = p_int(a, "step", -1), steps = p_int(a, "steps", 0);
+    const int64_t top_k = p_int(a, "top_k", 0), R = p_int(a, "rank", 0);
+    const int64_t V = p_int(a, "n_vocab", 0), N = p_int(a, "N", 0);
+    const int64_t voff = p_int(a, "vocab_off", 0), astr = p_int(a, "anchor_stride", 1);
+    const int64_t form = p_int(a, "form", 0), succ_sharded = p_int(a, "succ_sharded", 0);
+    if (form < 0 || form > 1 || succ_sharded < 0 || succ_sharded > 1) return RAD_E_INVAL;
+    if (steps < 1 || step < 0 || step >= steps || top_k < 1 || top_k > 8 ||
+        R < 32 || R > 512 || (R % 32) != 0 || V < 1 || N < 0 || voff < 0 || voff + N > V ||
+        astr < 1)
+        return RAD_E_SHAPE;
+
+    const int64_t live_m = idx->rank >= 2 ? idx->shape[0] : (top_k > 0 ? numel(idx) / top_k : 0);
+    const int64_t M = rad_host::band_rows(live_m, p_int(a, "M", 0));
+    if (M < 1) return RAD_E_SHAPE;
+    if (step > 0 && !prev) return RAD_E_INVAL;
+
+    if (logits->dtype != RAD_F32 || anchor->dtype != RAD_I32 || pred->dtype != RAD_BF16 ||
+        succ->dtype != RAD_BF16 || idx->dtype != RAD_I32 || val->dtype != RAD_F32)
+        return RAD_E_DTYPE;
+    if (prev && prev->dtype != RAD_I32) return RAD_E_DTYPE;
+    if (pairs && pairs->dtype != RAD_F32) return RAD_E_DTYPE;
+    if (mm_r && ((mm_r->dtype != RAD_F32 && mm_r->dtype != RAD_BF16) ||
+                 (mm_t->dtype != RAD_F32 && mm_t->dtype != RAD_BF16)))
+        return RAD_E_DTYPE;
+
+    if ((idx->rank >= 2 ? (idx->shape[0] < M || idx->shape[1] < top_k) : numel(idx) < M * top_k) ||
+        (val->rank >= 2 ? (val->shape[0] < M || val->shape[1] < top_k) : numel(val) < M * top_k) ||
+        numel(anchor) < (M - 1) * astr + 1 || numel(pred) < V * R ||
+        numel(succ) < (succ_sharded ? N : V) * R)
+        return RAD_E_SHAPE;
+    if (step > 0 && (prev->rank >= 2 ? (prev->shape[0] < M || prev->shape[1] < 1) : numel(prev) < M))
+        return RAD_E_SHAPE;
+    if (N > 0 && (logits->rank >= 2 ? (logits->shape[0] < M * steps || logits->shape[1] < N)
+                                   : numel(logits) < M * steps * N))
+        return RAD_E_SHAPE;
+    if (mm_r && (numel(mm_r) < 4 || numel(mm_t) < 4)) return RAD_E_SHAPE;
+    if (pairs && numel(pairs) < M * top_k * 2) return RAD_E_SHAPE;
+
+    float mr0 = 0, mr1 = 0, mr2 = 0, mr3 = 0, mt0 = 0, mt1 = 0, mt2 = 0, mt3 = 0;
+    if (mm_r) {
+        mr0 = ldt(mm_r, offlin(mm_r, 0)); mr1 = ldt(mm_r, offlin(mm_r, 1));
+        mr2 = ldt(mm_r, offlin(mm_r, 2)); mr3 = ldt(mm_r, offlin(mm_r, 3));
+        mt0 = ldt(mm_t, offlin(mm_t, 0)); mt1 = ldt(mm_t, offlin(mm_t, 1));
+        mt2 = ldt(mm_t, offlin(mm_t, 2)); mt3 = ldt(mm_t, offlin(mm_t, 3));
+    }
+
+    auto walk_key = [](float score, int32_t gid) -> uint64_t {
+        uint32_t b = 0;
+        std::memcpy(&b, &score, 4);
+        if ((b & 0x7fffffffu) > 0x7f800000u) return 0ull;
+        const uint32_t kb = ((b << 1) == 0u) ? 0u : b;
+        const uint32_t ord = (kb & 0x80000000u) ? ~kb : (kb | 0x80000000u);
+        return ((uint64_t)ord << 32) | (uint64_t)(~(uint32_t)gid);
+    };
+
+    const int64_t ls = laststride(logits), ps = laststride(pred), ss = laststride(succ);
+    const int64_t is = laststride(idx), vs = laststride(val);
+    const int64_t succ_voff = succ_sharded ? 0 : voff;
+
+    AVX_PARALLEL_FOR_IF(M * std::max<int64_t>(N, 1) * R >= AVX_PAR_MIN)
+    for (int64_t s = 0; s < M; ++s) {
+        const int64_t pid = (step == 0)
+                                ? ldi(anchor, offlin(anchor, s * astr))
+                                : ldi(prev, offlin(prev, s));
+        const bool pid_ok = pid >= 0 && pid < V;
+        std::vector<float> previous((size_t)R, 0.0f);
+        if (pid_ok) {
+            const int64_t pb = rowoff(pred, pid, R);
+            for (int64_t r = 0; r < R; ++r) previous[(size_t)r] = ldt(pred, pb + r * ps);
+        }
+
+        uint64_t bk[8]{};
+        float bv[8];
+        for (int64_t r = 0; r < top_k; ++r) bv[r] = -INFINITY;
+
+        const int64_t lrow = logits->rank >= 2 ? (s * steps + step) * logits->stride[0]
+                                             : (s * steps + step) * N;
+        for (int64_t j = 0; j < N; ++j) {
+            float acc = 0.0f;
+            const int64_t sb = rowoff(succ, succ_voff + j, R);
+            for (int64_t r = 0; r < R; ++r)
+                acc = std::fmaf(previous[(size_t)r], ldt(succ, sb + r * ss), acc);
+            float score = ldt(logits, lrow + j * ls) + acc;
+            if (mm_r) {
+                const float d0 = std::fmaxf(0.0f, mr0 - score);
+                const float d1 = std::fmaxf(0.0f, score - mr1);
+                const float d2 = std::fmaxf(0.0f, mr2 - score);
+                const float d3 = std::fmaxf(0.0f, score - mr3);
+                score = score + mt0 * d0 + mt1 * d1 + mt2 * d2 * d2 + mt3 * d3 * d3;
+            }
+            const uint64_t k = walk_key(score, (int32_t)(voff + j));
+            if (k > bk[top_k - 1]) {
+                uint64_t ck = k;
+                float cv = score;
+                for (int64_t r = 0; r < top_k; ++r) {
+                    if (ck > bk[r]) {
+                        std::swap(ck, bk[r]);
+                        std::swap(cv, bv[r]);
+                    }
+                }
+            }
+        }
+
+        const int64_t irow = idx->rank >= 2 ? s * idx->stride[0] : s * top_k;
+        const int64_t vrow = val->rank >= 2 ? s * val->stride[0] : s * top_k;
+        for (int64_t r = 0; r < top_k; ++r) {
+            const int32_t id32 = bk[r] ? (int32_t)(~(uint32_t)(bk[r] & 0xffffffffull)) : -1;
+            const float outv = bk[r] ? bv[r] : -INFINITY;
+            st_int_dt(idx->dtype, idx->data, irow + r * is, id32);
+            stt(val, vrow + r * vs, outv);
+            if (pairs) {
+                float* const q = (float*)pairs->data + (s * top_k + r) * 2;
+                std::memcpy(q, &id32, sizeof id32);
+                q[1] = outv;
             }
         }
     }

@@ -68,7 +68,7 @@ def write_relay(config, url, relay, fallback, *, local, legacy=False):
     definitions = checked_path(config, "custom_providers")
     definitions.mkdir(exist_ok=True)
     provider = {
-        "engine": "openai", "display_name": "Local Radiance",
+        "engine": "openai", "display_name": "Brilliance (local)",
         "base_url": url, "base_path": PROVIDER_COMPLETIONS.lstrip("/"),
         "api_key_env": RELAY_KEY, "dynamic_models": False, "preserves_thinking": True,
         "models": relay.declaration(fallback),
@@ -185,12 +185,12 @@ class ModelRoutes:
         app = self.app
         with app.lock:
             app.refresh()
-            generation, key = app.generation, app.key
+            generation, key, port = app.generation, app.key, app.engine_port
             running = not app.closing and (app.observe or app.process) and app.stage != "stopping"
         cards = None
         if running:
             try:
-                cards = app.model_cards(app.read_engine("/v1/models", key))
+                cards = app.model_cards(app.read_engine("/v1/models", key, port))
             except (OSError, ValueError):
                 pass
         with app.lock:
@@ -219,13 +219,13 @@ class ModelRoutes:
                 providers[requested]["models"] = list(entries.values())
         relay = self.relay()
         return {"providers": [
-            {"id": LOCAL_PROVIDER, "label": "Local Radiance", "default_model": next(iter(relay.models), ""),
+            {"id": LOCAL_PROVIDER, "label": "Brilliance (local)", "default_model": next(iter(relay.models), ""),
              "models": [{"id": model, "label": model} for model in relay.models]}, *providers.values()]}
 
     def target(self, selection, relay):
         if selection.local:
             if selection.model not in relay.models:
-                raise GooseError("That model is no longer served by Radiance. Load it before choosing it.")
+                raise GooseError("That model is no longer loaded. Load it before choosing it.")
             return relay.capabilities(selection.model).get("media", ())
         settings = self.app.chat.settings
         with settings.client() as acp:
@@ -241,9 +241,14 @@ class ModelRoutes:
         effort = body.get("effort")
         selected = Selection(model_id(body.get("provider"), "provider"), model_id(body.get("model"), "model"),
                              model_id(effort, "thinking effort") if effort is not None else None)
+        engine = body.get("local_engine")
+        if "local_engine" in body and (type(engine) is not int or not selected.local):
+            raise GooseError("Choose the current local model.")
 
         def operation(session):
             relay = self.relay()
+            if engine is not None and (not session.local or engine != relay.generation):
+                raise GooseError("The chat or running model changed. Review it before continuing.")
             media = self.target(selected, relay)
             validate_transition(session.messages, selected, media, confirmed=body.get("confirmed") is True,
                                 old=session.selection())
@@ -264,4 +269,4 @@ class ModelRoutes:
             current = self.relay()
             if ((current.generation, current.key) != (relay.generation, relay.key)
                     or current.models.get(selected.model) != relay.models.get(selected.model)):
-                raise GooseError("Radiance changed while applying the model. Choose the model again.")
+                raise GooseError("The server changed while applying the model. Choose the model again.")

@@ -4,12 +4,12 @@ Copyright 2026 keptn42 and the radiance contributors
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 This repository packages out-of-tree KTQ (and legacy EXL3-V3 compatible)
-plugins targeting the Radiance Plugin ABI 48 SDK. It builds on software from
+plugins targeting the Radiance Plugin ABI 50 SDK. It builds on software from
 the following projects:
 
-Brilliance ships bailing_ktq from ktq-2.6.0-r0.6.1
-(53da394ab78cd1ae3ab0383e3a45cbe5e4981b77), the ABI 48 successor to
-bailing_exl3 at exl3-2.4.1-r3.1 (09d77fc18ff38d6928e073b4c6503e548e6fc92a).
+Brilliance ships bailing_ktq from ktq-2.9.0-r0.6.10
+(88e744bb18c0c86fde17f93665071b08603797f6), the ABI 50 successor to bailing_exl3 at exl3-2.4.1-r3.1
+(09d77fc18ff38d6928e073b4c6503e548e6fc92a); it keeps that plugin's claim.
 
 Radiance
 --------
@@ -19,8 +19,9 @@ Licensed under the Apache License, Version 2.0.
 
 The architecture plugins, shared block helpers, and host test harness in this
 repository derive from Radiance's plugin ABI and reference architectures
-(qwen35, qwen4exp_fp8, gemma4_bf16, bailing_hybrid, rad_block_moe_q,
-rad_block_dflash2), with upstream EXL3 foundations contributed by:
+(qwen35, qwen4exp_fp8, gemma4_bf16, bailing_hybrid, nemotronh, mistral3,
+ricursive, deepseek41, hyv4flash, rad_block_moe_q, rad_block_dflash2),
+with upstream EXL3 and KTQ foundations contributed by:
 
 - Deadcode and the Radiance contributors: Radiance inference engine, plugin
   ABI, out-of-tree SDK, and stock model architectures
@@ -34,14 +35,20 @@ rad_block_dflash2), with upstream EXL3 foundations contributed by:
   (RadianceHy4Flash, adapted to OOT and KTQ by keptn42), initial qwen35_exl3
   skeleton, and upstream draft-coupling and GPU kernel-chaining foundations
 - keptn42: Out-of-tree plugin monorepo and KTQ architecture, RDNA 4 MoE
-  kernel extensions and optimizations, and multi-architecture MoE plugins
-  (Qwen 4, Qwen 3.5 MoE, Gemma 4, Hy4-flash, Ling, Nemotron-H)
-- rkcth: Ripple-65B / DFlash2 fixes (PR #3) and Qwen4 DFlash2 review and
-  hardening feedback
+  kernel extensions and optimizations, and multi-architecture plugins
+  (Qwen 4, Qwen 3.5 MoE, Gemma 4, Hy4-flash, Ling, Ripple-65B, Nemotron-H,
+  Nemotron-3.5-Embed/Rerank)
+- Nunze: ktqi 4-class _mod4 ETP MoE ops, zero-spill kernarg planes_of,
+  RateFrac JOIN 3-load path, and gfx1201 perf improvements (PR #217 / #228)
+- rkcth: ktqi RDNA 4 MoE decode/prefill optimizations (PR #167), Ripple-65B /
+  DFlash2 fixes and libr4d_ricursive fusions (PRs #3, #58), multi-architecture
+  hardening patches (PRs #121-#126), and Qwen4 DFlash2 review catches
+- corndog2000: Stock Radiance schema-compatibility and Dockerfile.overlay build
+  reports (Issues #1, #2)
 - krisf: Hy4-flash i8 latent KV cache report and diagnosis (Issue #4)
 
-For individual per-release fixes, kernel optimizations, and bug reports, see
-CHANGELOG.md.
+For the full contributor list, see CONTRIBUTORS.md. For individual per-release
+fixes, kernel optimizations, and bug reports, see CHANGELOG.md.
 
 radiance-exl3
 -------------
@@ -66,3 +73,14 @@ The EXL3 trellis wire format and Hadamard decode algorithms in
 common/ktqimport/common/ktq_decode.c,
 common/ktqimport/common/ktqi_decode.c, and plugins/ktqi/ are a clean-room
 C/HIP transcription of exllamav3's EXL3 decoding specification.
+
+ggml (llama.cpp)
+----------------
+
+Copyright (c) 2023-2026 The ggml authors
+Licensed under the MIT License (see LICENSES/MIT-ggml.txt).
+
+The GGUF block layout descriptions and I-quant lookup tables in
+plugins/deepseek41_ktq/ggml/ (lq_ggml_port.h, lq_ggml_tables.cpp,
+lq_ggml_planes.h, lq_ggml_planes.cpp) derive from
+llama.cpp's ggml library via Radiance's libquant.

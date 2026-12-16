@@ -6,12 +6,16 @@
 #   draft-window: adaptive        the verify window follows the measured acceptance. Not yet measured in
 #                                 one process; one process a card measured it faster than the fixed
 #                                 window (81.0 against 76.6 tok/s on IQ3R-S, 49 against 45 on MXFP4).
-#                                 The figures below are the fixed window's. It changes no token: the
-#                                 verify accepts only what greedy decoding takes.
+#                                 The figures below are the fixed window's. The verify accepts only
+#                                 what its own greedy pass takes; a wide verify step can still word an
+#                                 answer differently from drafting off (SUPPORT.md, known issue 5).
 #   shard-trunk: on, shard-attn: on
 #                                 pinned to what drafting off chooses, so drafting on and off sum the
-#                                 trunk in the same order: greedy tokens and log-probabilities are
-#                                 byte-identical to drafting off (10 of 10 golden prompts).
+#                                 trunk in the same order: greedy tokens and log-probabilities were
+#                                 byte-identical to drafting off (10 of 10 golden prompts, 2026-12-06,
+#                                 Brilliance 0.4.1, the fixed window). Not rechecked since; the
+#                                 one-process-a-card profile parted from drafting off on 2026-12-13
+#                                 (SUPPORT.md, known issue 5).
 #                                 (Since pm/ernie-041 80e63233, deterministic: true makes the auto choice
 #                                 ignore the drafter too.)
 #
@@ -46,7 +50,7 @@
 server:
   host: 127.0.0.1
   port: 8000
-  kernels: libr4d
+  kernels: libr4d_ernie55,libr4d
 scheduler:
   load-timeout: 1200s
 models:

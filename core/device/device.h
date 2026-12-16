@@ -501,7 +501,7 @@ struct DeviceBackend {
     void*   (*alloc_host_readonly)(int64_t bytes);
     /* ---- Brilliance (0.4.2, the 2xTP2 pipeline prototype): see rad_dev_map_shared. Null on a
      * backend that cannot pin a named section; the call is then refused. */
-    void*   (*map_shared)(const char* name, int64_t bytes, int* created);
+    void*   (*map_shared)(const char* name, int64_t bytes, int* created);  // PP2XTP2: Brilliance
 };
 
 
@@ -929,6 +929,11 @@ int64_t dev_page_fill_host(int owner, int64_t max_bytes);
 /* Bytes backed by every VMem in the process, for Engine::start's receipt. VMem commits bypass the
  * rad_dev_alloc ledger, so without this the engine's accounting would miss the elastic pools. */
 int64_t rad_dev_vmem_committed(void);
+
+/* Write and close any buffered RADIANCE_AQL_STAMP timing rows -- the same work that backend's
+ * atexit handler does. std::_Exit() skips atexit handlers, so a process exiting that way calls
+ * this first when it may have stamped. No-op when nothing was stamped; safe twice. */
+void rad_dev_flush_stamps(void);
 
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
 /* Null when the build has HIP but the machine shows no device, so a machine with ROCm installed

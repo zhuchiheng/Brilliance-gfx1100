@@ -905,7 +905,7 @@ void PrefixCache::drop_offdevice(const BlockHash& key) {
 }
 
 void PrefixCache::begin_step() {
-    begin_step_keep(0, 0);
+    begin_step_keep(0, 0);  // PP2XTP2: hugypufy
 }
 
 void PrefixCache::begin_step_keep(size_t keep_handed, size_t keep_reserved) {
@@ -934,7 +934,7 @@ void PrefixCache::begin_step_keep(size_t keep_handed, size_t keep_reserved) {
     }
 }
 
-void PrefixCache::step_holds(size_t* handed, size_t* reserved) const {
+void PrefixCache::step_holds(size_t* handed, size_t* reserved) const {  // PP2XTP2: hugypufy
     if (handed) *handed = handed_.size();
     if (reserved) *reserved = reserved_.size();
 }

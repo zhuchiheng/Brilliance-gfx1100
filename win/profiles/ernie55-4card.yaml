@@ -92,7 +92,7 @@
 server:
   host: 127.0.0.1
   port: 8000
-  kernels: libr4d
+  kernels: libr4d_ernie55,libr4d
 scheduler:
   load-timeout: 1200s
 models:

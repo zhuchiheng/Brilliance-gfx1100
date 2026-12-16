@@ -20,7 +20,7 @@
 # gives m300 a mean KL of 0.02393 and 95.60% top-1 agreement against bf16 over 160 documents, and
 # the IQR u3 file 0.01777 and 96.37%. hy4-2card (u3, drafter off) stays for the closer file.
 #
-# The routed experts are served by the ktqi kernels (plugin/ktqi, keptn42's radiance-ktq, built into
+# The routed experts are served by the ktqi kernels (plugin/ktq, keptn42's radiance-ktq, built into
 # Brilliance since 0.4.1): each card holds a 768-column share of each expert it keeps, read by
 # moe_ktq_gate_up / moe_ktq_down over the bf16 activation.
 #

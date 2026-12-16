@@ -22,6 +22,9 @@
 #include <algorithm>
 #include <cstdint>
 
+#include "../../core/device/pin_cap.h"
+#include "../os/host_budget.h"
+
 namespace rad {
 
 struct PinLedger {
@@ -34,12 +37,19 @@ struct PinLedger {
     /* What counts against the limit. */
     int64_t charged() const { return engine + lib_excess(); }
 
-    /* `limit` below zero is "no limit known". */
-    bool reserve_engine(int64_t bytes, int64_t limit) {
-        if (bytes < 0) return false;
-        if (limit >= 0 && charged() + bytes > limit) return false;
+    template<class ReserveJob>
+    hb::Verdict reserve_engine(const hb::Snapshot& machine, int64_t bytes, ReserveJob reserve_job) {
+        hb::Charges claim;
+        claim.pinned_now = charged();
+        claim.pins_new = bytes;
+        auto verdict = hb::admit_pin(machine, claim);
+        if (!verdict.ok) return verdict;
+        if (bytes > INT64_MAX - charged())
+            return {false, hb::Reason::ProcPinCap, "the reservation overflows the process pin ledger", verdict.b};
         engine += bytes;
-        return true;
+        if (reserve_job()) return verdict;
+        release_engine(bytes);
+        return {false, hb::Reason::JobPinLimit, "the process-per-card job refused the reservation", verdict.b};
     }
     void release_engine(int64_t bytes) { engine = std::max<int64_t>(engine - bytes, 0); }
 
@@ -53,59 +63,12 @@ struct PinLedger {
     void release_lib(int64_t bytes) { lib = std::max<int64_t>(lib - bytes, 0); }
 };
 
-/* The process's pin limit from the shared-memory budget the OS states, the devices it sees and
- * BRILLIANCE_PIN_LIMIT_GIB (`env`, null when unset). Pure, so a host test can hand it any budget.
- *
- *   computed  budget / devices - margin, at least 0; -1 when the budget or the devices are unknown
- *   limit     the variable's value where it is at or below `computed` (it lowers the limit), else
- *             `computed`: past that budget a pin does not fail, the next GPU operation hangs, so
- *             the variable never raises the limit (2026-11-19, the multicard robustness run F3: 100
- *             on a 47.83 GiB limit stalled rank 1's pin with no log line). With no budget known
- *             the variable is all there is and is used as given.
- *   clamped   the variable asked for more than `computed`
- *   invalid   the variable is set but not a whole number of GiB above 0; it is ignored, as before
- *   requested the variable's value in bytes, 0 when unset or invalid */
-struct PinLimitChoice {
-    int64_t computed = -1;
-    int64_t limit = -1;
-    int64_t requested = 0;
-    bool    from_env = false;
-    bool    clamped = false;
-    bool    invalid = false;
-};
+/* PinLimitChoice and choose_pin_limit (the process's limit from the budget, the devices and
+ * BRILLIANCE_PIN_LIMIT_GIB) are in core/device/pin_cap.h, shared with the PPC advisor and job limit
+ * so the prediction and this enforcement compute the same figure. A limit of 0 is no room. */
 
 /* The physical memory a pin leaves available, at least: a GiB for the system and the pin's own
  * page tables. */
-constexpr int64_t kPinPhysReserve = (int64_t)1 << 30;
-
-/* The check after the limit, made at the moment of the pin: a pin stays resident, so one larger
- * than the physical memory available now less `reserve` can only be made by paging other memory
- * out. On 2026-11-22 a 47.68 GiB n-gram copy was pinned under the limit while about 12 GiB was
- * available (two other servers had started in the same second), and the next GPU call
- * (hipStreamCreateWithFlags) never returned. True when the pin must be refused. Unreadable memory
- * (`avail` < 0) refuses nothing. */
-inline bool pin_past_physical(int64_t bytes, int64_t avail, int64_t reserve) {
-    return avail >= 0 && bytes > avail - reserve;
-}
-
-inline PinLimitChoice choose_pin_limit(int64_t budget, int devices, int64_t margin, const char* env) {
-    PinLimitChoice c;
-    if (budget > 0 && devices > 0) c.computed = std::max<int64_t>(budget / devices - margin, 0);
-    c.limit = c.computed;
-    if (!env || !*env) return c;
-    int64_t gib = 0;
-    const char* p = env;
-    while (*p == ' ' || *p == '\t') ++p;
-    const char* digits = p;
-    constexpr int64_t kMaxGib = INT64_MAX >> 30;
-    for (; *p >= '0' && *p <= '9'; ++p) gib = std::min<int64_t>(gib * 10 + (*p - '0'), kMaxGib);
-    while (*p == ' ' || *p == '\t') ++p;
-    if (p == digits || *p || gib <= 0) { c.invalid = true; return c; }
-    c.requested = gib << 30;
-    if (c.computed >= 0 && c.requested > c.computed) { c.clamped = true; return c; }
-    c.limit = c.requested;
-    c.from_env = true;
-    return c;
-}
+constexpr int64_t kPinPhysReserve = hb::Policy{}.phys_reserve;
 
 }  /* namespace rad */

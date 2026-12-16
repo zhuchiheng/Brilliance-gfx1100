@@ -215,6 +215,25 @@ class UpdateCheckTests(unittest.TestCase):
         self.assertFalse((self.package / "versions").exists())
         self.assertFalse((self.package / ".update-tmp").exists())
 
+    def test_date_versions_rank_above_semantic_versions(self):
+        # Releases after 0.4.6 are named by their ship date (README, "Version names").
+        identity(self.package, "0.4.6")
+        write_json(self.feed, [release(self.root, "0.3.0-alpha.5"), release(self.root, "0.4.6"),
+                               release(self.root, "2026.12.13"), release(self.root, "0.4.7")])
+        offer = self.status()
+        self.assertEqual((offer["outcome"], offer["current"], offer["candidate"]["version"]),
+                         ("available", "0.4.6", "2026.12.13"))
+        self.assertEqual(offer["candidate"]["asset"], "Brilliance-2026.12.13-1234abc-win64.zip")
+        write_json(self.feed, [release(self.root, "2026.12.31"), release(self.root, "2027.01.05"),
+                               release(self.root, "2027.01.06-rc1")])
+        self.assertEqual(self.status()["candidate"]["version"], "2027.01.05")
+        write_json(self.settings, {"update_channel": "prerelease"})
+        self.assertEqual(self.status()["candidate"]["version"], "2027.01.06-rc1")
+        self.settings.unlink()
+        identity(self.package, "2027.01.05")
+        write_json(self.feed, [release(self.root, "2027.01.05"), release(self.root, "0.4.9")])
+        self.assertEqual(self.status()["outcome"], "current")
+
     def test_current_missing_checksum_ownership_and_offer_change(self):
         write_json(self.feed, [release(self.root, "0.4.2")])
         self.assertEqual(self.status()["outcome"], "current")

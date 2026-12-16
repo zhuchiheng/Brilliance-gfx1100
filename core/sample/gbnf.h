@@ -329,6 +329,26 @@ GbnfCacheStats gbnf_cache_stats(const VocabView* vocab);
 void           gbnf_cache_configure(const VocabView* vocab, size_t max_entries, size_t max_bytes);
 void           gbnf_cache_clear(const VocabView* vocab);
 
+/* Brilliance (issue #26): the bytes one compiled grammar's mask plan may hold, process-wide
+ * (`--grammar-mask-limit`, in MiB). The default is upstream's fixed 64 MiB (gbnf_internal.h,
+ * kMaxPlanBytes). The ceiling is measured (2026-12-13, Qwen4-35B's 248K-piece vocabulary,
+ * MCP-style tool sets with oneOf schemas): a plan grows about 0.26 MiB per such tool (300 tools:
+ * 79 MiB) and the compile's work grows with it, about 8.1 million units per MiB, so kMaxCompileWork
+ * refuses past about 265 MiB whatever this limit is; the largest tool grammar the JSON Schema
+ * converter's own rule budget lets through held 201 MiB. A compile's peak memory is about 3.6
+ * times its plan above the process's baseline. A value outside [default, ceiling] is clamped.
+ * A grammar refused at the old limit is not cached, so a raised limit applies to the next
+ * request. */
+inline constexpr int kGbnfMaskLimitDefaultMiB = 64;
+inline constexpr int kGbnfMaskLimitMaxMiB     = 256;
+void   gbnf_set_mask_limit_mib(int mib);
+int    gbnf_mask_limit_mib();
+/* Raise the limit to `mib` (clamped as above) if that is higher, never lowering it, as one atomic
+ * maximum: two engines' bring-ups that overlap in a fleet each raise it, and the larger wins
+ * whatever the order (a load followed by a store could let the smaller one's store land last; the
+ * architecture review, 2026-12-13). Returns the limit afterwards, in MiB. */
+int    gbnf_raise_mask_limit_mib(int mib);
+
 /* Build the vocabulary index every grammar's plan is compiled against, if not built yet. Call
  * once at startup, or the first grammar to arrive pays for it. */
 int gbnf_prepare_vocab(const VocabView* vocab, GbnfVocabInfo* info);

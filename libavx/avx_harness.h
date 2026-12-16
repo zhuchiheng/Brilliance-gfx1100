@@ -13,7 +13,7 @@
 #include "rad_sample.h"
 #include "avx_common.h"
 
-#include <dlfcn.h>
+#include "../core/plugin/plugin_dlopen.h"
 
 #include <algorithm>
 #include <cmath>
@@ -42,7 +42,7 @@ struct Lib {
 
     bool open(const char* p) {
         path = p;
-        h = dlopen(p, RTLD_NOW | RTLD_LOCAL);
+        h = rad::plugin_dlopen(p, RTLD_NOW | RTLD_LOCAL);
         if (!h) { std::fprintf(stderr, "dlopen %s: %s\n", p, dlerror()); return false; }
         auto sym = [&](const char* n) { return dlsym(h, n); };
         auto abi = (uint32_t (*)())sym("rad_plugin_abi_version");

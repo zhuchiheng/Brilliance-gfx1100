@@ -15,6 +15,9 @@
 #include "rad_core.h"
 #include "fleet/config.h"
 #include "fleet/policy.h"
+#if defined(_WIN32)
+#include "os/host_budget.h"
+#endif
 #include "plugin/registry.h"
 #include "util/json.h"
 
@@ -47,6 +50,23 @@ std::string yaml_of(std::vector<std::string> args) {
 }  // namespace
 
 /* ------------------------------------------------------------------ taken */
+
+#if defined(_WIN32)
+TEST(fleet_configured_memory_cannot_bypass_the_pin_cap_or_park_reserve) {
+    fleet::FleetConfig config;
+    REQUIRE_EQ(yload("memory: {host-mib: 4096}\nmodels:\n  a: {model: /m/a.rad}\n", &config), RAD_OK);
+    using hb::Bytes;
+    constexpr int64_t gib = int64_t{1} << 30;
+    const auto host = Bytes::known(64 * gib);
+    const auto unlimited = Bytes::unbounded();
+    CHECK(hb::fleet_budget(host, unlimited, config.host_mib, Bytes::known(0)) == Bytes::known(0));
+    CHECK(hb::fleet_budget(host, unlimited, config.host_mib, Bytes::unknown()) == Bytes::unknown());
+    const auto capacity = hb::fleet_budget(host, unlimited, config.host_mib, unlimited);
+    CHECK(capacity == Bytes::known(4 * gib));
+    CHECK(hb::fleet_room(capacity, 0, Bytes::unknown(), 0) == Bytes::unknown());
+    CHECK(hb::fleet_room(capacity, 0, Bytes::known(8 * gib + 1), 0) == Bytes::known(1));
+}
+#endif
 
 TEST(one_model_is_an_engine_config) {
     fleet::FleetConfig fc;
@@ -801,6 +821,33 @@ TEST(the_launchers_draft_off_clears_coupled_and_prompt_lookup_settings) {
     CHECK(!all_models.models[1].cfg.given.count("--spec-ngram-min"));
 }
 
+/* Brilliance (plugload-2612): serve.ps1 hands radiance a Looper adapter it found in the model folder or
+ * fetched, when the profile's looper-adapter: path is not there. It replaces only the file's own key. */
+TEST(the_launchers_adapter_replaces_the_looper_adapter_the_model_sets) {
+    const std::string yaml =
+        "models:\n  a:\n    model: /m/a.rad\n    plugin-options:\n      qwen4exp_fp8:\n"
+        "        looper-mode: hc-cascade\n        looper-adapter: D:/models/hf/x/y/ad.safetensors\n"
+        "  b:\n    model: /m/b.rad\n";
+    fleet::FleetConfig fc;
+    setenv("BRILLIANCE_MODEL_ADAPTER", "a=C:/store/x/y/ad.safetensors", 1);
+    const int st = yload(yaml, &fc);
+    REQUIRE_EQ(st, RAD_OK);
+    REQUIRE_EQ(fc.models.size(), 2u);
+    const auto& opts = fc.models[0].cfg.plugin_options.at("qwen4exp_fp8");
+    CHECK_EQ(opts.at("looper-adapter").value, "C:/store/x/y/ad.safetensors");
+    CHECK_EQ(opts.at("looper-adapter").path, "BRILLIANCE_MODEL_ADAPTER");
+    CHECK_EQ(opts.at("looper-mode").value, "hc-cascade");
+    CHECK(fc.models[1].cfg.plugin_options.empty());
+
+    /* A model with no looper-adapter: is refused, not given one; 'off' is refused too. */
+    fleet::FleetConfig none, off;
+    setenv("BRILLIANCE_MODEL_ADAPTER", "b=C:/store/x/y/ad.safetensors", 1);
+    CHECK(yload(yaml, &none) != RAD_OK);
+    setenv("BRILLIANCE_MODEL_ADAPTER", "a=off", 1);
+    CHECK(yload(yaml, &off) != RAD_OK);
+    unsetenv("BRILLIANCE_MODEL_ADAPTER");
+}
+
 TEST(the_listener_defaults_to_loopback_and_keeps_an_explicit_host) {
     ServerEnv none(nullptr, nullptr, nullptr);
     fleet::FleetConfig defaulted;
@@ -975,6 +1022,15 @@ TEST(a_pooled_entry_is_a_virtual_id_not_a_model) {
     CHECK_EQ(yload("models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n"
                    "  one: {pool: [a, b]}\n  two: {pool: [b, a]}\n", &o), RAD_OK);
     CHECK_EQ(o.virtuals.size(), 2u);
+    /* pool-spill is off unless set, and belongs to a pool alone. */
+    CHECK_EQ(v.spill, 0);
+    fleet::FleetConfig sp;
+    CHECK_EQ(yload("models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n"
+                   "  v: {pool: [a, b], pool-spill: 2}\n", &sp), RAD_OK);
+    if (!sp.virtuals.empty()) CHECK_EQ(sp.virtuals[0].spill, 2);
+    CHECK(refused("models:\n  a: {model: /m/a.rad, pool-spill: 2}\n"));
+    CHECK(refused("defaults: {pool-spill: 2}\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [a], pool-spill: -1}\n"));
 }
 
 TEST(virtual_ids_that_could_never_route_are_refused) {

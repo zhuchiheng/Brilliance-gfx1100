@@ -129,6 +129,7 @@ public:
     int         declare_scores(rad_buf hidden, rad_weight table);
     int         declare_pooled(rad_buf b);
     int         declare_plugin_words(int64_t max_words);
+    int         declare_reasoning_rows();   /* Brilliance: abi/rad_reasoning_rows.h */
     int         declare_drafter(const RadDrafterDecl* d);
     int         drafter_shared_kv(int pos_offset);
     int         lora_root(const char* native, const char* spellings);
@@ -141,6 +142,7 @@ public:
     int         route_table(rad_buf table);
     int         declare_encoder(const RadEncoderDecl* d);
     int         declare_generator(const RadGeneratorDecl* d);
+    int         declare_restoration(const RadRestorationDecl* d);
     int         declare_audio_generator(const RadAudioGenDecl* d);
     int         declare_video_generator(const RadVideoGenDecl* d);
     int         declare_shape_generator(const RadShapeGenDecl* d);

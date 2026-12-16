@@ -747,6 +747,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--prefill-span-min", { "4096", "--prefill-span", "2" } },
         { "--checkpoint-slots", { "4" } }, { "--checkpoint-dir", { "/tmp/ckpts" } },
         { "--checkpoint-io", { "buffered" } },
+        { "--checkpoint-staging-slots", { "8" } },
         { "--checkpoint-policy", { "tip-only" } },
         { "--checkpoint-dtype", { "bf16" } },
         { "--prefix-resume", { "nearest" } },
@@ -784,12 +785,14 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--control-vector-variant", { "uncensored", "--control-vector", "off" } },
         { "--generation-config", { "/g.json" } }, { "--override-chat-template", { "/t.jinja" } },
         { "--override-add-bos", { "true" } },
+        { "--voice-dir", { "/v" } },
         { "--temp", { "0.7" } }, { "--top-k", { "40" } }, { "--top-p", { "0.9" } },
         { "--min-p", { "0.05" } }, { "--reasoning-effort", { "low" } },
         { "--reasoning-effort-map", { "high=xhigh" } },
         { "--reasoning-effort-budgets", { R"({"low":{"min-tokens":32,"max-tokens":256}})" } },
         { "--thinking-token-budget", { "128" } },
         { "--defer-think-grammar", { "off" } },
+        { "--grammar-mask-limit", { "160" } },
         { "--tier-restore", { "async" } },
         { "--typical-p", { "0.9" } }, { "--presence-penalty", { "0.5" } },
         { "--frequency-penalty", { "0.5" } }, { "--repetition-penalty", { "1.1" } },
@@ -1340,6 +1343,25 @@ TEST(the_embedding_is_ram_or_vram_and_the_ngram_table_takes_four) {
     CHECK_EQ(parse({ "--ngram-placement" }, &c), RAD_E_INVAL);
 }
 
+/* RadianceErnie55 043aff6: --draft-expert-placement takes vram beside auto and host; auto stays
+ * the default, and anything else is refused. */
+TEST(the_draft_expert_placement_is_auto_vram_or_host) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK(d.draft_expert_placement == "auto");
+    CHECK(!d.draft_expert_placement_given);
+    for (const char* ok : { "auto", "vram", "host" }) {
+        Config c;
+        CHECK_EQ(parse({ "--draft-expert-placement", ok }, &c), RAD_OK);
+        CHECK(c.draft_expert_placement == ok);
+        CHECK(c.draft_expert_placement_given);
+    }
+    for (const char* bad : { "VRAM", "ram", "disk", "" }) {
+        Config c;
+        CHECK_EQ(parse({ "--draft-expert-placement", bad }, &c), RAD_E_INVAL);
+    }
+}
+
 /* ram=DIR is ram whose pinned copy is a shared file in DIR; a later plain placement drops the
  * directory, and no other tier takes one. */
 TEST(the_ngram_table_takes_a_directory_for_a_shared_ram_copy) {
@@ -1476,6 +1498,7 @@ TEST(draft_depth_load_parses_and_needs_the_adaptive_chain) {
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-depth-load", "on", "--draft-depth-stat", "path" }),
              RAD_E_INVAL);
     /* the knobs alone change nothing and are taken */
+    CHECK_EQ(parse_fresh({ "--draft-depth-load-from", "1" }), RAD_OK);
     CHECK_EQ(parse_fresh({ "--draft-depth-load-from", "8" }), RAD_OK);
     CHECK_EQ(parse_fresh({ "--draft-depth-load-from", "1" }), RAD_OK);
     for (const char* bad : { "auto", "1", "" }) CHECK_EQ(parse_fresh({ "--draft-depth-load", bad }), RAD_E_INVAL);
@@ -1697,6 +1720,24 @@ TEST(the_checkpoint_io_flag_accepts_direct_or_buffered_and_refuses_others) {
         const std::string log = stderr_of([&] { st = parse({ "--checkpoint-io", bad }, &c); });
         CHECK_EQ(st, (int)RAD_E_INVAL);
         CHECK(has(log, "--checkpoint-io"));
+    }
+}
+
+TEST(the_checkpoint_staging_slots_flag_bounds_the_ring_depth) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK_EQ(d.checkpoint_staging_slots, 2);
+
+    Config ok;
+    CHECK_EQ(parse({ "--checkpoint-staging-slots", "8" }, &ok), RAD_OK);
+    CHECK_EQ(ok.checkpoint_staging_slots, 8);
+
+    for (const char* bad : { "0", "1", "33" }) {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] { st = parse({ "--checkpoint-staging-slots", bad }, &c); });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(has(log, "--checkpoint-staging-slots"));
     }
 }
 
@@ -2321,6 +2362,20 @@ TEST(defer_think_grammar_config_flag) {
     CHECK_EQ(parse({ "--defer-think-grammar", "on" }, &c), RAD_OK);
     CHECK(c.defer_think_grammar);
     CHECK_EQ(parse_fresh({ "--defer-think-grammar", "maybe" }), RAD_E_INVAL);
+}
+
+/* Brilliance (issue #26): --grammar-mask-limit, upstream's fixed 64 MiB precomputed-mask limit as a
+ * setting, from the default to the measured ceiling. */
+TEST(grammar_mask_limit_config_flag) {
+    Config c;
+    CHECK_EQ(c.grammar_mask_limit, 64);
+    CHECK_EQ(parse({ "--grammar-mask-limit", "160" }, &c), RAD_OK);
+    CHECK_EQ(c.grammar_mask_limit, 160);
+    CHECK_EQ(parse({ "--grammar-mask-limit", "256" }, &c), RAD_OK);
+    CHECK_EQ(c.grammar_mask_limit, 256);
+    CHECK_EQ(parse_fresh({ "--grammar-mask-limit", "63" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--grammar-mask-limit", "257" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--grammar-mask-limit", "lots" }), RAD_E_INVAL);
 }
 
 RAD_TEST_MAIN()

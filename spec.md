@@ -111,6 +111,13 @@ uint64_t rad_plugin_abi_layout(void);    /* structural layout fingerprint (abi/r
 const RadPluginInfo* rad_plugin_info(void);
 ```
 
+Brilliance on Windows additionally requires `uint32_t brl_plugin_sdk_v1(void*, uint32_t)`
+between the version and layout checks, before metadata. The 28-byte little-endian reply contains
+seven 32-bit words: `BRL1`, byte length, Windows SDK epoch (1), Radiance ABI (50), and byte sizes
+of `RadArchProbe`, `RadBuildCtx` and `RadBatch`. A null or short buffer gets the required length
+without writes. The SDK identity is separate from the unmodified layout fingerprint. Use
+`RAD_PLUGIN_ABI_LAYOUT_EXPORT` for both; untagged DLLs are refused even if the layout matches.
+
 Kernel plugins may also export `rad_plugin_open` and `rad_plugin_close` to decline unsupported
 devices at load.
 
@@ -1628,10 +1635,13 @@ states.
 OpenAI's API: `/v1/chat/completions` (streaming and not, plus `/input_tokens`), `/v1/completions`,
 `/v1/models` and `/v1/models/*id`, `/v1/embeddings`, `/v1/rerank`, `/v1/classify` (vLLM's, for
 sequence classifiers), `/v1/images/generations` and `/v1/images/edits`, `/v1/audio/speech` (plus
-`/v1/audio/speech/stream` WebSocket), `/v1/audio/transcriptions`, `/v1/realtime` (WebSocket), and
+`/v1/audio/speech/stream` WebSocket and `/v1/audio/voices`, a voice library's names), `/v1/audio/transcriptions`, `/v1/realtime` (WebSocket), and
 `/v1/videos` (`GET`/`POST`/`DELETE` and `/content`), with tool calls in and out and logprobs.
 `/v1/systemone` (alias `/v1/decisions`) serves decision models when the container declares it;
-`/generate`, `/send` and `/status/:uid` serve 3D shape generation (Hunyuan3D-2). A Prometheus
+`/generate`, `/send` and `/status/:uid` serve 3D shape generation (Hunyuan3D-2). A restoration
+model (`rad_declare_restoration`) is served as an image filter (`rad_declare_image_filter`):
+`/v1/images/edits` answers with the picture upscaled, and one that declares clips answers
+`/v1/videos` with the clip in `input_reference` upscaled, as a video job. A Prometheus
 `/metrics` endpoint uses vLLM's metric names, so existing dashboards work.
 
 Other clients' APIs are translated onto the same chat request rather than served by a second path:
@@ -1643,7 +1653,11 @@ native endpoint. A request field this server does not implement is ignored when 
 the output and refused by name when it would, unless it carries its off value (GUIDE §5.8).
 
 `/v1/messages` lowers Anthropic's request onto the chat request: `tool_use` to tool calls,
-`tool_result` to tool messages, thinking blocks to `reasoning_content`, the `system` field and the
+`tool_result` to tool messages (a `tool_reference` block inside one, a client-side tool search
+naming a tool to load, to a line naming that tool; a tool marked `defer_loading` joins the chat
+request's tools, and so the prompt and the call grammar, only once such a reference or a forced
+`tool_choice` names it, after the other tools in the order first named; every tool deferred is
+refused; Brilliance, issue #26), thinking blocks to `reasoning_content`, the `system` field and the
 system messages at the head of the conversation to one system message, and the text of a later
 system message into the user message beside it, so the roles still alternate (templates read a
 system message only at the head, and some refuse two user turns in a row). The answer,

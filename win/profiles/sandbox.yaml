@@ -65,6 +65,12 @@ models:
     max-num-seqs: 2
     max-model-len: 32768
     chat-template-kwargs: {"enable_thinking": false}
+  ideogram-46-dev-iq8r-v4-1card:              # profiles/ideogram-46-dev-iq8r-v4-1card.yaml (its model: ideogram-4.6-dev), 1 card
+    model: D:/models/hf/dad-vibes/Ideogram-4.6-dev-IQ8R-V4-Radiance/ideogram-4.6-dev-iq8r-v4-radiance-2.9.rad
+    tp: 1
+    max-num-seqs: 1
+    image-gen-max-pixels: 1048576
+    image-gen-max-refs: 1
   inkling2-mini-iqr-v4-1card:              # profiles/inkling2-mini-iqr-v4-1card.yaml (its model: inkling2-mini), 1 card
     model: D:/models/hf/StillDeadcode/inkling-2-mini-iq4r-v4/inkling-2-mini-iq4r-v4.rad
     tp: 1
@@ -76,6 +82,21 @@ models:
     draft-hybrid: off
     checkpoint-draft-window: true
     chat-template-kwargs: {"reasoning_effort": "none"}
+  inkling2-mini-iqr-v4-1card-16g:              # profiles/inkling2-mini-iqr-v4-1card-16g.yaml (its model: inkling2-mini), 1 card
+    model: D:/models/hf/StillDeadcode/inkling-2-mini-iq4r-v4/inkling-2-mini-iq4r-v4.rad
+    tp: 1
+    max-num-seqs: 2
+    placement: expert_tiered
+    host-pool-mib: 6144
+    max-model-len: 32768
+    kv-cache-dtype: i8
+    num-speculative-tokens: 7
+    draft-window: adaptive
+    draft-hybrid: off
+    checkpoint-draft-window: true
+    chat-template-kwargs: {"reasoning_effort": "none"}
+    # memory: from the profile
+    gpu-memory-mib: 14336
   krea2-turbo-1card:              # profiles/krea2-turbo-1card.yaml (its model: krea-2), 1 card
     model: D:/models/hf/StillDeadcode/krea-2-turbo-radiance-iq8r/krea-2-turbo-iq8r.rad
     tp: 1
@@ -126,6 +147,22 @@ models:
     top-p: 0.95
     top-k: 64
     chat-template-kwargs: {"enable_thinking": false}
+  nemotron-bolt-e4b-i8g-1card-16g:              # profiles/nemotron-bolt-e4b-i8g-1card-16g.yaml (its model: nemotron-3.5-bolt-e4b-i8g), 1 card
+    model: D:/models/hf/keptn/nemotron-3.5-bolt-e4b-i8g/nemotron-3.5-bolt-e4b-i8g.rad
+    tp: 1
+    max-model-len: 32768
+    max-num-seqs: 2
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 7
+    draft-window: fixed
+    mm-max-patches: 2520
+    vision-tower-placement: ram
+    temp: 1.0
+    top-p: 0.95
+    top-k: 64
+    chat-template-kwargs: {"enable_thinking": false}
+    # memory: from the profile
+    gpu-memory-mib: 14336
   nemotron-rerank-1card:              # profiles/nemotron-rerank-1card.yaml (its model: nemotron-rerank), 1 card
     model: D:/models/hf/nvidia/Nemotron-3.5-Rerank-8B-BF16
     tp: 1
@@ -147,6 +184,24 @@ models:
     presence-penalty: 1.5
     # memory: from the profile
     gpu-headroom-mib: 768
+  ornith-1.5-35b-1card-16g:              # profiles/ornith-1.5-35b-1card-16g.yaml (its model: ornith-1.5-35b-a3b), 1 card
+    model: D:/models/hf/keptn/ornith-1.5-35b-a3b-w4a8/ornith-1.5-35b-a3b-w4a8.rad
+    tp: 1
+    host-pool-mib: 9728
+    placement: expert_tiered
+    checkpoint-slots: 4
+    max-model-len: 65536
+    max-num-seqs: 2
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: i8
+    num-speculative-tokens: 3
+    draft-window: fixed
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
+    presence-penalty: 1.5
+    # memory: from the profile
+    gpu-memory-mib: 14336
   ornith-1.5-9b-1card:              # profiles/ornith-1.5-9b-1card.yaml (its model: ornith-1.5-9b), 1 card
     model: D:/models/hf/keptn/ornith-1.5-9b-iq8r/ornith-1.5-9b-iq8r.rad
     tp: 1
@@ -162,6 +217,21 @@ models:
     presence-penalty: 1.5
     # memory: from the profile
     gpu-headroom-mib: 768
+  ornith-1.5-9b-1card-16g:              # profiles/ornith-1.5-9b-1card-16g.yaml (its model: ornith-1.5-9b), 1 card
+    model: D:/models/hf/keptn/ornith-1.5-9b-iq8r/ornith-1.5-9b-iq8r.rad
+    tp: 1
+    max-model-len: 65536
+    max-num-seqs: 2
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: i8
+    num-speculative-tokens: 3
+    draft-window: fixed
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
+    presence-penalty: 1.5
+    # memory: from the profile
+    gpu-memory-mib: 14336
   qwen-image-1card:              # profiles/qwen-image-1card.yaml (its model: qwen-image), 1 card
     model: D:/models/hf/StillDeadcode/radiance-qwen-image-2.1-iq8r/qwen-image-2.1-iq8r.rad
     tp: 1
@@ -181,6 +251,24 @@ models:
     model: D:/models/hf/Qwen/Qwen3-ASR-1.7B-hf
     tp: 1
     max-num-seqs: 16
+  qwen4-35b-1card-16g:              # profiles/qwen4-35b-1card-16g.yaml (its model: qwen4-35b-a3b), 1 card
+    model: D:/models/hf/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2/qwen4-35b-a3b-iq4r-v4-df2.rad
+    tp: 1
+    max-num-seqs: 2
+    max-model-len: 65536
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    host-pool-mib: 8960
+    prefix-cache-mib: 0
+    checkpoint-slots: 4
+    num-speculative-tokens: auto
+    draft-window: adaptive
+    draft-hybrid: on
+    checkpoint-draft-window: true
+    vision-tower-placement: ram
+    ngram-placement: disk
+    # memory: from the profile
+    gpu-memory-mib: 14336
   qwen4-35b-1card-df2:              # profiles/qwen4-35b-1card-df2.yaml (its model: qwen4-35b-a3b), 1 card
     model: D:/models/hf/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2/qwen4-35b-a3b-iq4r-v4-df2.rad
     tp: 1
@@ -237,7 +325,7 @@ models:
     host-pool-mib: 40960
     weights-disk-tier: true
     expert-ram-mib: 24576
-    max-model-len: 4096
+    max-model-len: 32768
     max-num-seqs: 1
     max-num-batched-tokens: 512
     kv-cache-dtype: bf16
@@ -246,31 +334,6 @@ models:
     deterministic: true
     override-add-bos: true
     # weight-prefetch off: Windows TP2 A/B on flashnext-2card's wht6 form (prefetch-ab, 2026-11-22): update p50 18.2 -> 13.1 ms, combined decode +37%, greedy output identical; same host-staged collective path.
-    weight-prefetch: off
-  ernie55-2card-iqr:              # profiles/ernie55-2card-iqr.yaml (its model: ernie-5.5-flash-iqr), 2 cards
-    model: D:/models/hf/eniga/ernie-5.5-flash-iqr-v4/ernie55-iqr-v4-u3.rad
-    override-chat-template: D:/models/hf/eniga/ernie-5.5-flash-iqr-v4/ernie55-chat-template.jinja
-    # brilliance-fetch-template: eniga/ernie-5.5-flash-iqr-v4 4bc4c697c62567188c59dd3d77f0566039d6f695 ernie55-chat-template.jinja
-    tp: 2
-    tp-wire: exact
-    p2p: off
-    placement: expert_tiered
-    shard-trunk: on
-    shard-attn: on
-    host-pool-mib: 40960
-    weights-disk-tier: true
-    expert-ram-mib: 36864
-    kv-cache-dtype: i8
-    max-num-seqs: 4
-    max-model-len: 131072
-    max-num-batched-tokens: 2048
-    prefix-cache-mib: 2048
-    num-speculative-tokens: 7
-    draft-window: adaptive
-    deterministic: true
-    prefill-stage: on
-    expert-profile: ernie55-expert-profile.json
-    # weight-prefetch off: the setting ernie55-4card was checked with; not measured for this container.
     weight-prefetch: off
   flashnext-2card:              # profiles/flashnext-2card.yaml (its model: qwen3.8-next-flash), 2 cards
     model: D:/models/hf/StillDeadcode/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad
@@ -503,7 +566,7 @@ models:
     p2p: off
     placement: expert_tiered
     host-pool-mib: 16384
-    max-model-len: 4096
+    max-model-len: 32768
     max-num-seqs: 2
     max-num-batched-tokens: 512
     kv-cache-dtype: bf16
@@ -512,51 +575,6 @@ models:
     deterministic: true
     override-add-bos: true
     # weight-prefetch off: not measured at TP4; same host-staged collective path as TP2, where an A/B (prefetch-ab, 2026-11-22) measured update p50 18.2 -> 13.1 ms, combined decode +37%, greedy output identical. The G6 gate measures it.
-    weight-prefetch: off
-  ernie55-4card:              # profiles/ernie55-4card.yaml (its model: ernie-5.5-flash), 4 cards
-    model: D:/models/hf/gostar77/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-iq8r-dspark.rad
-    tp: 4
-    tp-wire: exact
-    p2p: off
-    placement: expert_tiered
-    host-pool-mib: 18432
-    weights-disk-tier: true
-    expert-ram-mib: 49152
-    max-num-seqs: 1
-    max-model-len: 16384
-    max-num-batched-tokens: 2048
-    prefix-cache-mib: 2048
-    override-chat-template: D:/models/hf/gostar77/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-chat-template.jinja
-    # brilliance-fetch-template: gostar77/ernie-5.5-flash-iq8r-dspark-radiance fa3a97b1a3ee093a904118d3a0632a1bac165f2e ernie55-chat-template.jinja
-    num-speculative-tokens: 0
-    deterministic: true
-    prefill-stage: on
-    expert-profile: ernie55-expert-profile.json
-    # weight-prefetch off: the setting this profile was checked with, as the other host-tiered profiles; not measured for this model.
-    weight-prefetch: off
-  ernie55-4card-iq3rs-dspark:              # profiles/ernie55-4card-iq3rs-dspark.yaml (its model: ernie-5.5-flash), 4 cards
-    model: D:/models/hf/gostar77/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-iq3rs-iq8r-h8-dspark-experimental.rad
-    tp: 4
-    tp-wire: exact
-    p2p: off
-    placement: expert_tiered
-    host-pool-mib: 18432
-    weights-disk-tier: true
-    expert-ram-mib: 49152
-    max-num-seqs: 1
-    max-model-len: 16384
-    max-num-batched-tokens: 2048
-    prefix-cache-mib: 2048
-    override-chat-template: D:/models/hf/gostar77/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-chat-template.jinja
-    # brilliance-fetch-template: gostar77/ernie-5.5-flash-iq8r-dspark-radiance c5ed006bd22b94e3162513807f0399b931117da0 ernie55-chat-template.jinja
-    num-speculative-tokens: 7
-    draft-window: adaptive
-    shard-trunk: on
-    shard-attn: on
-    deterministic: true
-    prefill-stage: on
-    expert-profile: ernie55-expert-profile.json
-    # weight-prefetch off: the setting this profile was checked with, as the other host-tiered profiles; not measured for this model.
     weight-prefetch: off
   flashnext-4card:              # profiles/flashnext-4card.yaml (its model: qwen3.8-next-flash), 4 cards
     model: D:/models/hf/StillDeadcode/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad

@@ -128,6 +128,11 @@ int dlclose(void* handle) {
     return 0;
 }
 
+void brl_set_dlerror(const char* message) {
+    t_dlerr = message;
+    t_dlerr_set = true;
+}
+
 char* dlerror(void) {
     if (!t_dlerr_set) return nullptr;
     t_dlerr_set = false;

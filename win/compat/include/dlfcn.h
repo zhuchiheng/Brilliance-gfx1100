@@ -31,6 +31,7 @@ void*       dlopen(const char* path, int flags);
 void*       dlsym(void* handle, const char* name);
 int         dlclose(void* handle);
 char*       dlerror(void);
+void        brl_set_dlerror(const char* message);
 
 typedef struct {
     const char* dli_fname;

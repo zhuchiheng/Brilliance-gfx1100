@@ -6,8 +6,8 @@ param(
   [Parameter(Mandatory)][string]$Notices
 )
 $ErrorActionPreference = 'Stop'
-$benchVersion = '0.6.1'
-$benchCommit = 'f72bb9011a830fd98e82ab89d01e549efa76e9c5'
+$benchVersion = '26.12.1.1'
+$benchCommit = '2e6e42a0d8257c3777d11a6e98a6697edad3d822'
 $numpyVersion = '2.5.5'
 $numpyTag = 'cp313-cp313-win_amd64'
 $distName = "numpy-$numpyVersion.dist-info"

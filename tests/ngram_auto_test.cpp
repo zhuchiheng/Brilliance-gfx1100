@@ -100,7 +100,11 @@ TEST(the_pin_limit_allowed_it_on_one_card_and_refuses_it_on_two) {
     CHECK(pin_cap_short(kCapTwoCards, 0, 0, aligned(kTable)));
     /* No limit known (Linux, or a backend with none): never short. */
     CHECK(!pin_cap_short(-1, 0, kStill, aligned(kTable)));
-    CHECK(!pin_cap_short(0, 0, kStill, aligned(kTable)));
+    /* A cap of 0 is no room, never "no limit" (core/device/pin_cap.h; the architecture review's
+     * zero-cap finding): the backend refuses every pin at 0, so `auto` must not choose one. */
+    CHECK(pin_cap_short(0, 0, kStill, aligned(kTable)));
+    CHECK(pin_cap_short(0, 0, 0, 1));
+    CHECK(!pin_cap_short(0, 0, 0, 0));
 }
 
 TEST(on_windows_a_table_over_a_quarter_of_ram_is_read_from_the_file_even_where_it_fits) {
@@ -145,8 +149,12 @@ TEST(the_card_comes_first) {
     CHECK(ngram_auto_choose(in) == NgramAutoTier::Disk);
 }
 
-TEST(unreadable_memory_is_not_short) {
+TEST(unreadable_memory_follows_platform_policy) {
+#if defined(_WIN32)
+    CHECK(host_mem_short(-1, kStill, 6 * kGiB, aligned(kTable)));
+#else
     CHECK(!host_mem_short(-1, kStill, 6 * kGiB, aligned(kTable)));
+#endif
 }
 
 TEST(the_load_time_recheck_on_11_22_figures) {

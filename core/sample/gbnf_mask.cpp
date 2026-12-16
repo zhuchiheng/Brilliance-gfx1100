@@ -55,6 +55,7 @@
 #include "gbnf_internal.h"
 #include "rad_internal.h"
 
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstring>
@@ -1562,9 +1563,34 @@ private:
 
 }  /* namespace */
 
+/* Brilliance (issue #26): kMaxPlanBytes made a setting (gbnf.h, gbnf_set_mask_limit_mib). */
+static std::atomic<size_t> g_max_plan_bytes{ kMaxPlanBytes };
+
+}  /* namespace gbnf */
+
+void gbnf_set_mask_limit_mib(int mib) {
+    mib = std::clamp(mib, kGbnfMaskLimitDefaultMiB, kGbnfMaskLimitMaxMiB);
+    gbnf::g_max_plan_bytes.store((size_t)mib << 20, std::memory_order_relaxed);
+}
+
+int gbnf_raise_mask_limit_mib(int mib) {
+    const size_t want = (size_t)std::clamp(mib, kGbnfMaskLimitDefaultMiB, kGbnfMaskLimitMaxMiB) << 20;
+    size_t cur = gbnf::g_max_plan_bytes.load(std::memory_order_relaxed);
+    while (cur < want &&
+           !gbnf::g_max_plan_bytes.compare_exchange_weak(cur, want, std::memory_order_relaxed)) {}
+    return (int)(std::max(cur, want) >> 20);
+}
+
+int gbnf_mask_limit_mib() {
+    return (int)(gbnf::g_max_plan_bytes.load(std::memory_order_relaxed) >> 20);
+}
+
+namespace gbnf {
+
 int plan_build(const GbnfRuleSet& R, uint32_t root, const std::shared_ptr<const VocabIndex>& vxp,
                const std::vector<std::string>* rule_names, MaskPlanPtr* out, PlanStats* stats,
                std::string* err) {
+    const size_t max_plan_bytes = g_max_plan_bytes.load(std::memory_order_relaxed);
     const auto t0 = std::chrono::steady_clock::now();
     MaskPlanPtr pp(new MaskPlan());
     MaskPlan& P = *pp;
@@ -1669,10 +1695,17 @@ int plan_build(const GbnfRuleSet& R, uint32_t root, const std::shared_ptr<const 
         }
         kpos[(size_t)ki] = {};
         st.bytes += sizeof(KeyNode);
-        if (st.bytes > kMaxPlanBytes) {
-            if (err)
+        if (st.bytes > max_plan_bytes) {
+            /* Brilliance (issue #26): the refusal names the setting that raises the limit. */
+            if (err) {
                 *err = "the grammar's precomputed masks need more than " +
-                       std::to_string(kMaxPlanBytes >> 20) + " MiB";
+                       std::to_string(max_plan_bytes >> 20) + " MiB";
+                if (max_plan_bytes < ((size_t)kGbnfMaskLimitMaxMiB << 20))
+                    *err += " (the server's grammar-mask-limit; it can be raised up to " +
+                            std::to_string(kGbnfMaskLimitMaxMiB) + " MiB)";
+                else
+                    *err += " (the most grammar-mask-limit allows)";
+            }
             return RAD_E_UNSUPPORTED;
         }
     }

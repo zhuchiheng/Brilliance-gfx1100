@@ -46,6 +46,9 @@ struct VramHolder {
 struct VramHolders {
     bool                    known = false;
     std::vector<VramHolder> procs;
+    /* This process's own use of the card, from the same counters at the same moment (0 where it
+     * holds nothing there, or where `known` is false). Only vram_held_call reads it. */
+    int64_t                 self = 0;
 };
 
 /* The cards' readings: Windows' counters (os::gpu_vram_holders), one per PCI address in `bdfs` (the
@@ -58,6 +61,53 @@ int64_t vram_holders_total(const VramHolders& h);
  * first, at most `most` named, the rest as "and N more (X)". "none" for an empty known reading,
  * "unknown" for an unknown one. */
 std::string vram_holders_text(const VramHolders& h, size_t most = 6);
+
+/* THE CASE (Brilliance, issue #22, 2026-12-13). An RX 9070 XT that drives the display (iGPU off):
+ * Windows' counters had dwm.exe, firefox.exe, explorer.exe and others holding 1.73 GiB of it, yet
+ * capacity minus HIP's free reading, the budget's `already held`, came to 1.01 GiB: the same as on
+ * the tester's other card, which nobody else used. The free reading had not seen the other
+ * processes. The budget planned 14.43 GiB claimable with an 11.75 GiB cache, the 96 MiB headroom
+ * could not absorb the 1.73 GiB, and the cache's backing failed at startup ("out of memory").
+ * On the R9700 of 11-22 (the top of this file) the reading did include the 720 MiB app.
+ *
+ * What the budget counts as `already held` on one card, given the free reading and Windows' counters:
+ *
+ *   measured  capacity - free: what the free reading accounts for.
+ *   own       this process's use, from the counters (VramHolders::self).
+ *   others    every other process's use, from the counters.
+ *
+ * measured also holds a driver reserve no counter attributes to any process: on an idle R9700 the
+ * free reading accounted for 1.04 GiB while the counters had this process at 183 MiB and the whole
+ * adapter at 0 (disp22's F check, 2026-12-13). So measured = reserve + own when the reading leaves
+ * the others out, and reserve + own + others when it includes them.
+ *
+ * Included, measured is at least own + others, always. So when own + others exceeds measured by
+ * more than kVramHiddenSlack (the counters' and the reading's noise), the reading cannot have
+ * included them, and everything they hold is `hidden`: counted on top of measured. (Counting only
+ * own + others - measured, max(measured, own + others), would leave out the reserve's worth of
+ * them: about 0.86 GiB of #22's 1.73.) Nothing is counted twice: a reading that includes them never
+ * gets there. The limit: others smaller than measured - own (about the reserve) cannot be told
+ * apart by size; on a card where dwm.exe holds memory (it drives a display: #22's case, and on the test
+ * machine dwm holds memory on the iGPU alone) they are all counted anyway. Elsewhere they are not added,
+ * and the --gpu-headroom-mib, the settle check and the out-of-memory hint cover what is left.
+ * With no other process on the card, or no counters (not Windows, an adapter the kernel does not
+ * report), nothing changes. `why` says which figure was used and why, for the startup log. */
+constexpr int64_t kVramHiddenSlack = 64ll << 20;
+struct VramHeldCall {
+    int64_t     measured = 0;   /* capacity - free */
+    int64_t     own = 0;        /* this process, Windows' counters */
+    int64_t     others = 0;     /* every other process, Windows' counters */
+    int64_t     hidden = 0;     /* what the budget adds to measured: all of `others` when the reading
+                                 * left them out, 0 when it saw them (or could have) */
+    std::string why;            /* "" when the counters are unknown */
+};
+VramHeldCall vram_held_call(int64_t capacity, int64_t free, const VramHolders& h);
+
+/* A start that ran out of VRAM on cards other processes hold memory on: one line naming them per
+ * card and what to do (close them, move their graphics preference, or ask for a smaller cache with
+ * --max-num-seqs or --max-model-len). "" when no serving card is known to hold any. */
+std::string vram_others_nomem_hint(const std::vector<int>& cards, const std::vector<std::string>& bdfs,
+                                   const std::vector<VramHolders>& h);
 
 /* One process's growth between two readings of a card: its use now, and how much more than at the
  * first reading (a process absent then grew by all of its use). */

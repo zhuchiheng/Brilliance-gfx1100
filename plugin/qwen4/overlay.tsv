@@ -1,0 +1,94 @@
+role	path	reason
+base	libr4d/r4d.h	Transitive header
+base	libr4d/r4d_args.h	Transitive header
+base	libr4d/r4d_ds41_elem.h	Transitive header
+base	libr4d/r4d_ds41_elem.inc	Included declarations or shapes
+base	libr4d/r4d_ds41_elem_shapes.inc	Included declarations or shapes
+base	libr4d/r4d_ds41_ggml.h	Transitive header
+base	libr4d/r4d_ds41_ggml.inc	Included declarations or shapes
+base	libr4d/r4d_ds41_ggml_shapes.inc	Included declarations or shapes
+base	libr4d/r4d_ds41_sparse.h	Transitive header
+base	libr4d/r4d_ds41_sparse.inc	Included declarations or shapes
+base	libr4d/r4d_ds41_sparse_shapes.inc	Included declarations or shapes
+base	libr4d/r4d_ds41_walk.h	Transitive header
+base	libr4d/r4d_ds41_walk.inc	Included declarations or shapes
+base	libr4d/r4d_ds41_walk_shapes.inc	Included declarations or shapes
+base	libr4d/r4d_enc.h	Transitive header
+base	libr4d/r4d_fp8_frag.h	Transitive header
+base	libr4d/r4d_fp8_layout.cpp	Host declaration
+base	libr4d/r4d_fp8_wmma.h	Transitive header
+base	libr4d/r4d_fuse.cpp	Host declaration
+base	libr4d/r4d_fwht.h	Transitive header
+base	libr4d/r4d_gdn_args.h	Transitive header
+base	libr4d/r4d_gdn_wmma.h	Transitive header
+base	libr4d/r4d_gemm_8a8_prefill.h	Transitive header
+base	libr4d/r4d_hc_fp8.h	Transitive header
+base	libr4d/r4d_hsimd.cpp	Host SIMD
+base	libr4d/r4d_hsimd.h	Transitive header
+base	libr4d/r4d_hsimd_kernels.cpp	Host SIMD
+base	libr4d/r4d_iqr.h	Transitive header
+base	libr4d/r4d_iqr_layout.cpp	Host declaration
+base	libr4d/r4d_keyed.h	Transitive header
+base	libr4d/r4d_keyed.hip	Keyed split finisher and cleanup
+base	libr4d/r4d_layout.cpp	Host declaration
+base	libr4d/r4d_lm_row.h	Transitive header
+base	libr4d/r4d_log.h	Transitive header
+base	libr4d/r4d_par.h	Transitive header
+base	libr4d/r4d_plugin.h	Transitive header
+base	libr4d/r4d_q8.h	Transitive header
+base	libr4d/r4d_quant_args.h	Transitive header
+base	libr4d/r4d_row_i8_geom.h	Transitive header
+base	libr4d/r4d_shapes.cpp	Host declaration
+dependency	CMakeLists.txt	Compiler and SDK wiring
+dependency	abi/brl_plugin_sdk.h	Transitive header
+dependency	abi/rad_abi.h	Transitive header
+dependency	abi/rad_abi_layout.h	Transitive header
+dependency	abi/rad_abi_layout_rows.h	Transitive header
+dependency	abi/rad_builder.h	Transitive header
+dependency	abi/rad_device.h	Transitive header
+dependency	abi/rad_encoding.h	Transitive header
+dependency	abi/rad_format.h	Transitive header
+dependency	abi/rad_kv_fp8.h	Transitive header
+dependency	abi/rad_kv_i4r.h	Transitive header
+dependency	abi/rad_op_schemas.h	Transitive header
+dependency	abi/rad_philox.h	Transitive header
+dependency	abi/rad_planes.h	Transitive header
+dependency	abi/rad_plugin.h	Transitive header
+dependency	abi/rad_quant.h	Transitive header
+dependency	abi/rad_runtime.h	Transitive header
+dependency	abi/rad_sample.h	Transitive header
+dependency	abi/rad_spechub.h	Transitive header
+dependency	abi/rad_types.h	Transitive header
+dependency	abi/rad_yarn.h	Transitive header
+dependency	cmake/RadAddPlugin.cmake	Compiler and SDK wiring
+dependency	cmake/RadSimdLevels.cmake	Compiler and SDK wiring
+dependency	cmake/radiance-config.cmake.in	Installed SDK defaults
+dependency	kernelcommon/rad_gpu_enc.h	Transitive header
+dependency	kernelcommon/rad_gpu_fp8_frag.h	Transitive header
+dependency	kernelcommon/rad_gpu_fp8_layout.h	Transitive header
+dependency	kernelcommon/rad_gpu_fuse.h	Transitive header
+dependency	kernelcommon/rad_gpu_hc_fp8.h	Transitive header
+dependency	kernelcommon/rad_gpu_iqr.h	Transitive header
+dependency	kernelcommon/rad_gpu_layout.h	Transitive header
+dependency	kernelcommon/rad_gpu_shapes.h	Transitive header
+dependency	kernelcommon/rad_iqr_layout.h	Transitive header
+dependency	kernelcommon/rad_row_macros.h	Transitive header
+dependency	libr4d/r4d_rows.cpp	Row generation
+dependency	plugin/qwen4/libr4d_qwen4/CMakeLists.txt	Compiler and SDK wiring
+dependency	plugin/qwen4/make_rows.py	Row generation
+dependency	win/cmake/BrillianceOverlay.cmake	Staging and compiler record
+dependency	win/cmake/RadWindows.cmake	Compiler and SDK wiring
+dependency	win/cmake/RadWindowsPlugin.cmake	Compiler and SDK wiring
+dependency	win/cmake/private_overlay.py	Staging and review implementation
+dependency	win/cmake/rad_delayload_hook.cpp	Compiler and SDK wiring
+dependency	win/cmake/windows-rocm.cmake	Compiler and SDK wiring
+dependency	win/compat/include/brl_compat.h	Transitive header
+dependency	win/compat/include/brl_prelude.h	Transitive header
+dependency	win/compat/include/dirent.h	Transitive header
+dependency	win/compat/include/sys/stat.h	Transitive header
+override	plugin/qwen4/libr4d/r4d_chain.h	Chained scalar cache flush
+override	plugin/qwen4/libr4d/r4d_common.h	gfx12 LDS barrier
+override	plugin/qwen4/libr4d/r4d_emit.h	Clear kernel argument padding
+override	plugin/qwen4/libr4d/r4d_gemm_i8a8.hip	KW=8 and M <= 64 int8 GEMMs
+override	plugin/qwen4/libr4d/r4d_hc_bf16.hip	Fused bf16 hyper-connection reads
+rows	plugin/qwen4/libr4d_qwen4/r4d_qwen4_rows.cpp	Generated delta table

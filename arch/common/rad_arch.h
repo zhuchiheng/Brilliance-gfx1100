@@ -2144,7 +2144,7 @@ inline int drafter_kv_group(RadBuilder* b, Names& nm, const RadBuildCtx* ctx, Ge
         NS::step(c, batch);                                                                    \
     }                                                                                          \
     extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }               \
-    extern "C" uint64_t rad_plugin_abi_layout(void) { return rad_abi_layout(); }               \
+    RAD_PLUGIN_ABI_LAYOUT_EXPORT                                                               \
     extern "C" const RadPluginInfo* rad_plugin_info(void) {                                    \
         /* The plugin's name (rad_abi.h: "qwen3_dense_bf16"), not the architecture id: plugin   \
          * names must be unique and one architecture can have several plugins. */               \
@@ -2171,7 +2171,7 @@ inline int drafter_kv_group(RadBuilder* b, Names& nm, const RadBuildCtx* ctx, Ge
         NS::step(c, batch);                                                                    \
     }                                                                                          \
     extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }               \
-    extern "C" uint64_t rad_plugin_abi_layout(void) { return rad_abi_layout(); }               \
+    RAD_PLUGIN_ABI_LAYOUT_EXPORT                                                               \
     extern "C" const RadPluginInfo* rad_plugin_info(void) {                                    \
         static const RadPluginInfo info = { RAD_PLUGIN_ARCH, NAME, VERSION, DESC, "" };        \
         return &info;                                                                          \

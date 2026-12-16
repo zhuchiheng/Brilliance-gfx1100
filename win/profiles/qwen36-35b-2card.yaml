@@ -10,10 +10,12 @@
 #   .\serve.ps1 qwen36-35b-2card -Bus 3,9
 #   bin\radiance.exe --config profiles\qwen36-35b-2card.yaml
 #
-# The model file: StillDeadcode/qwen3.6-35b-a3b-iq8r on Hugging Face, qwen3.6-35b-a3b-iq8r.rad,
-# 35.04 GiB (37,625,835,520 bytes), SHA-256
+# The model file: StillDeadcode/qwen3.6-35b-a3b-iq8r on Hugging Face (revision 38301faf),
+# qwen3.6-35b-a3b-iq8r.rad, 35.04 GiB (37,625,835,520 bytes), SHA-256
 # 3f3dffb91b4584227b958d244846b3f951df4e5b2ae80bc60a92494056cc112e. Point `model:` at where it is.
+# Or use -Fetch to download the file and check its SHA-256 without editing this profile.
 # Apache 2.0, as Qwen's Qwen3.6-35B-A3B.
+# brilliance-fetch: StillDeadcode/qwen3.6-35b-a3b-iq8r 38301fafc3e711759dfd207b995cddda874a54b9 qwen3.6-35b-a3b-iq8r.rad
 #
 # The cards: name TWO with serve.ps1's -Bus (PCI buses) or -Device (HIP indices). Windows HIP
 # determines device order. The startup report lists the ranks. Without -Bus the first two discrete

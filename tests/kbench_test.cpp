@@ -17,7 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
+#include "../core/plugin/plugin_dlopen.h"
 #include <set>
 #include <string>
 #include <sys/stat.h>
@@ -637,7 +637,7 @@ TEST(the_cache_keeps_only_recent_identities) {
  * cached at all rather than cached under a name. */
 TEST(the_code_identity_follows_build_ids) {
     const std::string ref = home() + "/kernels/libref.so";
-    void* h = ::dlopen(ref.c_str(), RTLD_NOW | RTLD_LOCAL);
+    void* h = ::rad::plugin_dlopen(ref.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!h) ARTIFACT_MISSING(ref + " (does not load: " + dlerror() + ")");
     CHECK(kb::build_id_of(ref).size() >= 16);
     const uint64_t id = kb::code_identity(ref, {});

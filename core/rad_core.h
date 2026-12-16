@@ -428,6 +428,9 @@ public:
     /* The most words one request hands the plugin (rad_declare_plugin_words,
      * RadBatch::plugin_words); 0 when the plugin reads none. */
     int64_t plugin_words = 0;
+    /* Brilliance: the plugin reads each row's reasoning phase (rad_declare_reasoning_rows,
+     * abi/rad_reasoning_rows.h). Off: the core builds no mask and tracks no interval. */
+    bool reasoning_rows = false;
 
     /* Runtime LoRA (core/lora/), empty unless the engine was started with adapters enabled. */
     std::vector<LoraIssueSite> lora_sites;
@@ -530,10 +533,13 @@ public:
     RadImageFilterDecl filter{};
     std::string        filt_name;
     bool is_image_filter() const { return filter.scale != 0; }
-    /* Driven by passes, not token steps: any generator, and the image filter. */
+    /* A native restoration engine (rad_declare_restoration), served as an image filter. */
+    RadRestorationDecl restoration{};
+    bool is_restoration() const { return restoration.output != RAD_NULL_HANDLE; }
+    /* Driven by passes, not token steps: any generator, the image filter and restoration. */
     bool is_pass_driven() const {
         return is_generator() || is_audio_generator() || is_video_generator() ||
-               is_shape_generator() || is_image_filter();
+               is_shape_generator() || is_image_filter() || is_restoration();
     }
 
     /* Two arenas, because a host-site activation cannot index device memory. The buffer plan
@@ -681,11 +687,12 @@ enum class ReqState { Waiting, Running, Preempted, Finished, Failed, Cancelled }
  * starts any other way has no block. */
 /* Maximum token count of a multi-token BPE/SPM `<think>` or `</think>` sequence. */
 static constexpr int kReasoningMaxSeq = 16;
+static constexpr int kReasoningBudgetMaxSeq = 8;
 static constexpr int kReasoningMaxAlt = 8;
 
 /* The reasoning block's marker tokens, resolved once per request from the chat template's
  * reasoning_open / reasoning_close. A single-token marker sets `close >= 0` (`known() == true`,
- * preserving single-token thinking_budget contracts); a multi-token BPE/SPM marker leaves
+ * preserving single-token device contracts); a multi-token BPE/SPM marker leaves
  * `close == -1` while `close_len > 1` carries `close_seq[0..close_len-1]` (plus optional
  * boundary-glued first/last token variants such as `>\n`, `>\n\n`, `\n</`). */
 struct ReasoningSpan {
@@ -709,6 +716,11 @@ struct ReasoningSpan {
     uint8_t close_last_alt_n  = 0;
 
     bool known() const { return close >= 0; }
+    bool countable() const {
+        return known() || (effective_close_len() > 0 && effective_close_len() <= kReasoningBudgetMaxSeq &&
+                           (starts_open || (effective_open_len() > 0 &&
+                                            effective_open_len() <= kReasoningBudgetMaxSeq)));
+    }
     bool has_close_seq() const { return close >= 0 || close_len > 0; }
     int  effective_close_len() const {
         if (close_len > 0) return (int)close_len <= kReasoningMaxSeq ? (int)close_len : kReasoningMaxSeq;
@@ -850,7 +862,7 @@ struct ReasoningCount {
     int32_t close_hist[kReasoningMaxSeq] = {};
 
     void start(const ReasoningSpan& s, bool allow_multitoken = false) {
-        const bool ok = allow_multitoken ? s.has_close_seq() : s.known();
+        const bool ok = allow_multitoken ? s.has_close_seq() : s.countable();
         st = !ok ? Done : s.starts_open ? Think : Lead;
         tokens = body = 0;
         open_matched = close_matched = 0;
@@ -1052,6 +1064,11 @@ struct SamplingParams {
     bool                        grammar_defer_think = false;
     std::vector<std::string>    grammar_defer_think_breaks;
     std::vector<GrammarTrigger> grammar_triggers;
+    /* A lazy grammar does not see the reply while its reasoning block (`reasoning`) is open, so a
+     * trigger word written while thinking (a call quoted in the reasoning) arms nothing, as in
+     * llama.cpp's sampler. Set by the server for a reply format that holds a call opener in an
+     * open block until the block's fate is known (ReplyParser::holds_calls_in_reasoning). */
+    bool                        grammar_after_reasoning = false;
 
     /* Text the grammar has already seen: a chat template's grammar describes the whole assistant
      * turn, generation prompt included, but those bytes are in the prompt rather than in what is
@@ -1126,9 +1143,30 @@ struct Request {
     int32_t              cvec_offset2 = 0;
     bool                 cvec_add2 = false;
     std::shared_ptr<void> cvec_hold2;
+    /* Per-request reasoning_effort (e.g. "low", "medium", "high") for think_exit_by_effort;
+     * empty falls back to server-global Config::reasoning_effort. */
+    std::string          reasoning_effort;
+    /* True when the request supplied non-empty `tools`; used by CAST to bypass Answer-phase
+     * (phase 4) expert steering while keeping <think>-phase (phase 2/3) steering active. */
+    bool                 has_tools = false;
     std::vector<int32_t> prompt;
     std::vector<int32_t> output;
     SamplingParams       sp;
+    /* Brilliance (the Radiance Looper's HC-Cascade, abi/rad_reasoning_rows.h): the generated-
+     * token interval inside the reasoning span, for a program that reads rows' reasoning phase.
+     * Committed tokens only, so a rejected draft cannot move its boundaries. The scheduler calls
+     * note_reasoning with each committed token, before it is appended, only for such a program. */
+    int64_t              reasoning_start = -1;
+    int64_t              reasoning_end = -1;
+    ReasoningCount       reasoning_state;
+    void note_reasoning(int32_t token) {
+        if (!sp.reasoning.known()) return;
+        if (output.empty()) reasoning_state.start(sp.reasoning);
+        const auto i = (int64_t)output.size();
+        reasoning_state.push(sp.reasoning, token);
+        if (reasoning_state.inside() && reasoning_start < 0) reasoning_start = i;
+        if (reasoning_state.st == ReasoningCount::Done && reasoning_end < 0) reasoning_end = i;
+    }
     int32_t              max_tokens = 0;
     std::vector<std::string> stop;
     /* Generate past the end-of-text token, up to max_tokens, so the output length is fixed (for
@@ -1560,6 +1598,10 @@ struct Config {
     /* --checkpoint-io direct|buffered: I/O mode for --checkpoint-dir. direct (default) uses
      * O_DIRECT to bypass the page cache; buffered intentionally uses the Linux page cache. */
     std::string checkpoint_io = "direct";
+    /* --checkpoint-staging-slots N: pinned staging ring depth for --checkpoint-dir (default 2,
+     * range 2..32). Larger rings avoid dropped disk checkpoints under fast prefill or concurrent
+     * requests when the background writer is busy. */
+    int64_t checkpoint_staging_slots = 2;
     /* --checkpoint-dtype f32|bf16|f16: the precision a snapshot stores an f32 recurrent state in.
      * f32 (the default) stores it as it is; bf16 and f16 halve a slot's bytes for that state, so
      * the same pinned memory holds about twice the snapshots, at one rounding of the state per
@@ -1770,6 +1812,11 @@ struct Config {
     /* The head's own rounds when --draft-suffix raised `n_spec` (the verify window) past them; 0 =
      * `n_spec` (set by the engine, not a flag). */
     int         n_spec_head = 0;
+    /* Set by the engine on pipeline stage 0 when stage 1 owns a draft head and relays its
+     * proposals over PipeTokens: keeps stage 0 from enabling the prompt-lookup-only verify gate
+     * (`lookup_gate_on_`), which would disagree with stage 1 and disable the batch split.
+     * PP2XTP2 (hugypufy). */
+    bool        pipe_remote_drafter = false;
 
     /* ---------------- KL DIVERGENCE AGAINST A REFERENCE (core/kld.h) ----------------
      *
@@ -1848,6 +1895,10 @@ struct Config {
      * Brilliance: off by default (upstream: on) until an identity check on a served reasoning
      * model; opt in with `on`. */
     bool        defer_think_grammar = false;
+    /* Brilliance (issue #26) --grammar-mask-limit: the MiB one compiled grammar's precomputed
+     * masks may hold (sample/gbnf.h, kGbnfMaskLimitDefaultMiB..kGbnfMaskLimitMaxMiB); upstream's
+     * fixed limit is the default. */
+    int         grammar_mask_limit = 64;
     int         port = 8000;
     /* --api-key: the bearer key every request but the probes and the dashboard page must carry.
      * Empty serves without one. */
@@ -1988,6 +2039,10 @@ struct Config {
     /* Brilliance: --override-add-bos true|false. -1 (not given) keeps the container's add-BOS rule;
      * 0 or 1 replaces it at load (vocab_override_add_bos, core/text/tokenizer.h). */
     int     override_add_bos = -1;
+    /* --voice-dir: a speech model's voice library, audio.cpp's layout: `<name>.wav` clips and a
+     * `prompt_text` file of `<name>|<transcript>` lines. A request's `voice` naming one clips the
+     * voice from it (server/audio_gen.cpp). Empty: none. */
+    std::string voice_dir;
 
     bool    debug_graph = false;
     bool    debug_selection = false;

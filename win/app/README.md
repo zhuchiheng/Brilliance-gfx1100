@@ -10,6 +10,11 @@ It opens the sandbox, prepares a prompt for a local coding agent, and opens the 
 The checkbox lives in `user/dashboard/preferences.json`, shared by updated and rolled-back packages.
 The sidebar **Welcome** button always opens the screen.
 
+In **Local Models**, **Switch to …** checks the new profile and its files, port, API key reference and
+estimated host RAM before asking the current server to stop. A failed check leaves it running.
+If an update fails after shutdown preparation, Desktop resumes accepting Sandbox and scheduled work;
+it does not restart cancelled requests or reload a stopped model.
+
 The bootstrap is a small C++20 Win32 executable. The versioned host uses Microsoft's WebView2 COM interfaces through `WebView2Loader.dll`. Both executables use the project's pinned clang and Windows toolchain with a static C++ runtime. WebView2 owns rendering. The bundled Python companion owns the loopback HTTP server, Goose, and managed Radiance.
 
 ## Portable layout
@@ -68,6 +73,18 @@ chat history until that chat is deleted. Requests to open a URL from an MCP form
 unsupported. A supported keyed provider needs its own **Provider access** opt-in for schedules.
 The keyed schedule check uses a credential stand-in. Live keyed execution with Windows Credential
 Manager remains unverified. Providers requiring browser sign-in are unavailable for schedules.
+
+**Local Models → Discover on Hugging Face** lists popular Hugging Face repos with a Radiance `.rad`
+container. The companion asks Hugging Face anonymously, only when the section opens or **Refresh** is
+pressed, and saves the lists for an hour in `user/dashboard/discover-cache.json`. Download opens the
+usual download review; a community container is marked untested there. **Settings → Show Discover**
+turns it off. [Discover models on Hugging Face](../DASHBOARD.md#discover-models-on-hugging-face)
+
+On a PC with no model yet, the Sandbox suggests a first model that matches the largest graphics card
+and opens its download review; after the download, the app loads it and opens the chat. Local Models
+shows a fit hint on every profile, the load's progress, and a plain-language cause when a load fails.
+**Help** in the sidebar opens the desktop guide's glossary, and ⓘ buttons explain terms in place.
+[Start with a first model](../DASHBOARD.md#start-with-a-first-model)
 
 ## Build and check
 

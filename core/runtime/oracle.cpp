@@ -834,16 +834,8 @@ const IssuePlan* Ctx::oracle_reference(rad_op h, int band) {
     };
     Resolved r = registry_->resolve(oi.op, g, RAD_DOMAIN_HOST, nullptr, &only_reference);
     if (!r || !r.row->info || !r.row->info->launch) return nullptr;
-    if (r.row->info->scratch) {
-        RadArgs a{};
-        a.p          = r.geom.params();
-        a.n_p        = r.geom.n_params();
-        a.rank       = rank_;
-        a.world_size = world_size_;
-        const int64_t s = r.row->info->scratch(&a);
-        if (s < 0) return nullptr;
-        r.scratch_bytes = s;
-    }
+    r.scratch_bytes = registry_->scratch_size(r, rank_, world_size_);
+    if (r.scratch_bytes < 0) return nullptr;
     if (registry_->init_instance(r, rank_, world_size_) < 0) return nullptr;
 
     o.ref_res.push_back(std::move(r));

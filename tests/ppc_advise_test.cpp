@@ -214,6 +214,7 @@ TEST(advise_fits_one_process) {
 /* A suggested pool past the job limit: not process per card. */
 TEST(advise_suggestion_past_the_limit) {
     AdviseIn in = red("big.yaml");
+    CHECK(has(advise_profile(in).lines.front(), "assuming only the chosen cards are visible, as serve.ps1 and the supervisor arrange"));
     in.job_limit = 40 * G;
     in.have_one = true;
     in.one = ernie_one();
@@ -223,6 +224,29 @@ TEST(advise_suggestion_past_the_limit) {
     CHECK(has(o.verdict_text, "job limit"));
     const std::string j = advise_json(in, o);
     CHECK(has(j, "\"verdict\":\"one-process\""));
+}
+
+/* The architecture review's zero-cap finding (2026-12-13): a rank cap or job limit of 0 is no room,
+ * so the advisor does not suggest a process-per-card pool that the ranks would refuse. Read as "none"
+ * (> 0 tests), both used to pass the suggestion. */
+TEST(advise_a_zero_cap_or_limit_suggests_no_pool) {
+    AdviseIn in = red("small.yaml");
+    in.have_one = true;
+    in.one = ernie_one();
+    in.ppc_refusals = { "set prefix-cache-mib: 0" };
+    in.card_cap = 0;
+    AdviseOut o = advise_profile(in);
+    CHECK(o.verdict == Verdict::OneProcess);
+    CHECK(has(o.verdict_text, "a rank process may pin (0.00 GiB)"));
+    in.card_cap = (int64_t)(97.67 * G);
+    in.job_limit = 0;
+    o = advise_profile(in);
+    CHECK(o.verdict == Verdict::OneProcess);
+    CHECK(has(o.verdict_text, "job limit (0.00 GiB)"));
+    /* -1 is no limit: the suggestion stands. */
+    in.job_limit = -1;
+    o = advise_profile(in);
+    CHECK(o.verdict == Verdict::PpcAfterChanges);
 }
 
 RAD_TEST_MAIN()

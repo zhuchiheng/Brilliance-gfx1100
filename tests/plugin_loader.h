@@ -6,7 +6,7 @@
 
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
+#include "../core/plugin/plugin_dlopen.h"
 #include <initializer_list>
 #include <map>
 #include <stdexcept>
@@ -28,7 +28,7 @@ inline LoadedSchemas load_kernel_schemas(
     if (!home) return s;
     for (const char* lib : libs) {
         const std::string path = std::string(home) + "/kernels/" + lib;
-        void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        void* h = rad::plugin_dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!h) continue;
         auto count = (int (*)(void))dlsym(h, "rad_kernel_schema_count");
         auto at    = (const RadOpSchema* (*)(int))dlsym(h, "rad_kernel_schema_at");
@@ -60,12 +60,31 @@ inline const LoadedSchemas& loaded_schemas() {
     return s;
 }
 
+/* Brilliance: ERNIE-5.5's card ops live in their own kernel plugin, libr4d_ernie55 (plugin/ernie55), which its
+ * profiles load ahead of libr4d. It is built into a plugin home of its own beside the stock one
+ * (<build>/radiance_home_ernie55, so a model that names no kernels: list never loads it); the path below reaches
+ * it from $RADIANCE_HOME/kernels. Read it first, as the profiles do; an op is required to exist only when that
+ * plugin was built (an RDNA4 build), since libr4d alone does not carry ERNIE's ops. */
+#define RAD_TEST_ERNIE55_LIB "../../radiance_home_ernie55/kernels/libr4d_ernie55.so"
+inline LoadedSchemas load_ernie55_schemas(bool spechub = false) {
+    LoadedSchemas s = spechub
+        ? load_kernel_schemas({ RAD_TEST_ERNIE55_LIB, "libr4d.so", "libgeneric.so", "libref.so", "spechub.so" })
+        : load_kernel_schemas({ RAD_TEST_ERNIE55_LIB, "libr4d.so", "libgeneric.so", "libref.so" });
+    s.r4d = s.r4d && !load_kernel_schemas({ RAD_TEST_ERNIE55_LIB }).ops.empty();
+    return s;
+}
+
+inline const LoadedSchemas& ernie55_schemas() {
+    static const LoadedSchemas s = load_ernie55_schemas();
+    return s;
+}
+
 inline std::map<std::string, const RadOpSchema*> load_raw_schemas(const char* lib_name) {
     std::map<std::string, const RadOpSchema*> out;
     const char* home = std::getenv("RADIANCE_HOME");
     if (!home) return out;
     const std::string path = std::string(home) + "/kernels/" + lib_name;
-    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    void* h = rad::plugin_dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!h) return out;
     auto count = (int (*)(void))dlsym(h, "rad_kernel_schema_count");
     auto at    = (const RadOpSchema* (*)(int))dlsym(h, "rad_kernel_schema_at");
@@ -95,7 +114,7 @@ struct KernelPlugin {
 
     bool open(const char* path, bool load_generic = true) {
         if (!path || !*path) return false;
-        handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        handle = rad::plugin_dlopen(path, RTLD_NOW | RTLD_LOCAL);
         if (!handle) return false;
         count = (int (*)())dlsym(handle, "rad_kernel_count");
         at    = (const RadKernelInfo* (*)(int))dlsym(handle, "rad_kernel_at");
@@ -104,7 +123,7 @@ struct KernelPlugin {
             const size_t sl = p.find_last_of('/');
             const std::string gp =
                 (sl == std::string::npos ? std::string() : p.substr(0, sl + 1)) + "libgeneric.so";
-            if ((h_gen = dlopen(gp.c_str(), RTLD_NOW | RTLD_LOCAL))) {
+            if ((h_gen = rad::plugin_dlopen(gp.c_str(), RTLD_NOW | RTLD_LOCAL))) {
                 gen_count = (int (*)())dlsym(h_gen, "rad_kernel_count");
                 gen_at    = (const RadKernelInfo* (*)(int))dlsym(h_gen, "rad_kernel_at");
             }
@@ -132,7 +151,7 @@ struct KernelPlugin {
 
     bool open_raw(const char* path) {
         if (!path || !*path) return false;
-        handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        handle = rad::plugin_dlopen(path, RTLD_NOW | RTLD_LOCAL);
         return handle != nullptr;
     }
 

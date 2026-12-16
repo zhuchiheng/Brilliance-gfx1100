@@ -1,0 +1,316 @@
+"""New-user quality of life in the Desktop app: profile fit hints, load progress, plain-language load
+failures. Host only: no GPU, no network, no radiance process."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dashboard"))
+from dashboard import Dashboard, load_state  # noqa: E402
+from discover import GIB, describe, normalize, profile_fit  # noqa: E402
+from load_failures import explain  # noqa: E402
+
+R9700 = {"bus": 3, "name": "AMD Radeon AI PRO R9700", "bytes": int(31.86 * GIB), "integrated": False}
+RX9070 = {"bus": 3, "name": "AMD Radeon RX 9070", "bytes": 16 * GIB, "integrated": False}
+CHROME = os.getenv("BRILLIANCE_COMPOSER_TEST_CHROME")
+SHA = "a" * 40
+IGPU = {"bus": 33, "name": "AMD Radeon(TM) Graphics", "bytes": 2 * GIB, "integrated": True}
+
+
+def item(profile, tp, download_gib, placement=None, host_bytes=None, repo=None, file=None):
+    downloads = [{"kind": "model", "repo": repo, "file": file, "url": f"https://huggingface.co/{repo}"}] if repo else []
+    return {"profile": profile, "title": profile, "source": "Built-in", "recommended": True,
+            "download_gib": download_gib, "host_bytes": host_bytes, "downloads": downloads,
+            "entries": [{"id": profile, "capability": None, "configured": f"D:/models/hf/{repo}/{file}",
+                         "detected": None, "detected_bytes": None, "placement": placement,
+                         "defaults": {"tp": str(tp)}}]}
+
+
+class ProfileFitTests(unittest.TestCase):
+    def test_card_count_first(self):
+        fit = profile_fit(item("big-4card", 4, 250), [R9700])
+        self.assertEqual((fit["state"], fit["cards_needed"], fit["cards"]), ("short", 4, 1))
+        self.assertEqual(fit["reason"], "Needs 4 GPUs (this PC has 1).")
+        self.assertEqual(profile_fit(item("big-4card", 4, 250), [{**R9700, "bus": b} for b in (3, 6, 9, 32)])["state"],
+                         "short")  # 250 GiB over 4 cards is more than 1.5 x 31.9 GiB each
+
+    def test_vram_rule_tells_16_from_32_gb_cards(self):
+        qwen = item("qwen4-35b-1card-mtp", 1, 39.85)
+        self.assertEqual(profile_fit(qwen, [R9700])["state"], "fits")
+        short = profile_fit(qwen, [RX9070])
+        self.assertEqual(short["state"], "short")
+        self.assertIn("GPU memory", short["reason"])
+        self.assertEqual(profile_fit(item("minicpm5-2b-1card", 1, 3.0), [RX9070])["state"], "fits")
+
+    def test_host_ram_profiles(self):
+        flash = item("flashnext-1card", 1, 113.3, placement="expert_tiered", host_bytes=60 * GIB)
+        self.assertEqual(profile_fit(flash, [R9700], host_total=128 * GIB)["state"], "fits")
+        short = profile_fit(flash, [R9700], host_total=32 * GIB)
+        self.assertEqual(short["state"], "short")
+        self.assertEqual(short["reason"], "Needs about 60 GiB of system RAM (this PC has 32 GiB).")
+        # Unknown host RAM: the card count decides.
+        self.assertEqual(profile_fit(flash, [R9700])["state"], "fits")
+
+    def test_integrated_graphics_and_no_cards_are_unknown(self):
+        for adapters in ([], [IGPU], None):
+            with self.subTest(adapters=adapters):
+                fit = profile_fit(item("minicpm5-2b-1card", 1, 3.0), adapters)
+                self.assertEqual(fit["state"], "unknown")
+                self.assertEqual(fit["cards"], 0)
+
+    def test_discover_uses_the_same_hint_for_a_shipped_profile(self):
+        profile = item("qwen4-35b-1card-mtp", 1, 39.85, repo="davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4",
+                       file="qwen4-35b-a3b-iq4r-v4.rad")
+        repo = normalize({"id": "davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4", "sha": "a" * 40, "downloads": 5, "likes": 3,
+                          "lastModified": "2026-12-01T00:00:00.000Z", "tags": [],
+                          "siblings": [{"rfilename": "qwen4-35b-a3b-iq4r-v4.rad", "size": int(39.85 * GIB)}]})
+        for card in (R9700, RX9070):
+            with self.subTest(card=card["name"]):
+                row = describe(repo, [profile], {"qwen4exp_fp8"}, [card])
+                self.assertEqual(row["action"]["mode"], "profile")
+                self.assertEqual(row["fit"]["state"], profile_fit(profile, [card])["state"])
+
+
+class CatalogFitTests(unittest.TestCase):
+    def test_catalog_rows_carry_the_fit_hint(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        app = Dashboard(SimpleNamespace(desktop=True, user_dir=Path(scratch.name) / "user", state_dir=None,
+                                        observe=None, engine_port=8001, port=1, exe=None, goose=None, model_dir=[]))
+        app.catalog.list = Mock(return_value={"profiles": [item("minicpm5-2b-1card", 1, 3.0),
+                                                           item("big-4card", 4, 250)], "local_models": []})
+        app.adapters = [R9700, IGPU]
+        with patch("dashboard.host_memory", return_value={"total": 128 * GIB, "available": 90 * GIB}):
+            view = app.catalog_view()
+        self.assertEqual([p["fit"]["state"] for p in view["profiles"]], ["fits", "short"])
+        self.assertEqual(view["profiles"][0]["fit"]["cards"], 1)
+
+
+class FailureCauseTests(unittest.TestCase):
+    def test_known_causes(self):
+        cases = {
+            "port": "E server: cannot bind 127.0.0.1:8000: the port is already in use; another server is listening",
+            "path": "serve-bg: stopped: Brilliance can't start from a folder whose path contains ! or %: "
+                    "C:\\Apps\\Brilliance!\\bin. Move or rename the folder.",
+            "key": "-ApiKey takes 'off', 'env:NAME' or 'file:PATH' (a key itself does not belong on a command line)",
+            "architecture": "E no architecture plugin claims 'qwen9'. C:/b/share/radiance/architectures offers: gemma4",
+            "missing-file": "throw: -Model D:/x/model.rad: no such file",
+            "host-ram": "E load refused: a load needs the host memory it pins, and 3 GiB is not enough",
+            "vram": "E hip: out of memory allocating the KV cache on card 0",
+        }
+        for cause, line in cases.items():
+            with self.subTest(cause=cause):
+                tail = "\nAt C:\\b\\serve.ps1:855 char:5\n" if cause == "key" else "\nI exiting\n"
+                found = explain("I starting\nI reading weights\n" + line + tail)
+                self.assertEqual(found["cause"], cause)
+                self.assertTrue(found["summary"] and found["next"])
+                self.assertEqual(found["line"], line)
+
+    def test_a_missing_plugin_is_named(self):
+        """plugload-2612: serve.ps1's plugin checks and the engine's plugin refusals name the plugin."""
+        cases = [
+            ("profile ling-sante-exl3-m300-2card needs the kernel plugin ktqi (ktqi.dll in its kernels: list), "
+             "which is not in this Brilliance's plugin homes (C:\\b\\share\\radiance\\kernels).", "ktqi plugin"),
+            ("W --kernels (or RADIANCE_KERNELS) names 'glm', which is no kernel library in C:/b/share/radiance/kernels, "
+             "so nothing loads in its place; the kernel libraries there are: libr4d", "glm plugin"),
+            ("profile ernie55-2card-iqr names libr4d_ernie55 in kernels:, and this Brilliance has no ERNIE-5.5 plugin "
+             "home (share\\radiance-ernie55 beside bin\\, with kernels\\libr4d_ernie55.dll)", "ERNIE-5.5 plugin home"),
+            ("profile qwen4-35b-1card-df2-hc-cascade sets looper options, and this Brilliance has no Looper plugin home "
+             "(share\\radiance-looper beside bin\\, with architectures\\qwen4exp_fp8.dll); see docs\\LOOP.md", "Looper plugin home"),
+            ("E plugin 'C:/b/share/radiance/kernels/ktqi.dll' was built against ABI version 48; this engine is version "
+             "50 -- refused", "ktqi plugin"),
+        ]
+        for line, name in cases:
+            with self.subTest(name=name):
+                tail = "\nAt C:\\b\\serve.ps1:930 char:5\n"
+                found = explain("I starting\n" + line + tail)
+                self.assertEqual(found["cause"], "plugin")
+                self.assertIn(name, found["summary"])
+                self.assertIn("Extract the whole Brilliance ZIP again", found["next"])
+        adapter = explain("stopped: the Looper adapter of 'qwen4-35b-a3b' is missing: D:/models/hf/0xBakeer/x/a.safetensors "
+                          "is not there, and no copy of 0xBakeer/x/a.safetensors is in the model folders (C:\\m); "
+                          ".\\serve.ps1 p -Fetch fetches it\nAt C:\\b\\serve.ps1:1850 char:5\n")
+        self.assertEqual(adapter["cause"], "plugin")
+        self.assertIn("adapter file isn't on this PC", adapter["summary"])
+        self.assertIn("looper-adapter", adapter["next"])
+
+    def test_a_wrapped_launcher_stop_is_read_whole(self):
+        """plugload-2612 (b307): serve.ps1 started by the app (-Background) writes its thrown message wrapped
+        at the console width, the phrase split over lines; the At line wraps too. The cause still names
+        the plugin and the next step."""
+        log = ("serve: settings: model folder D:\\models\\hf (BRILLIANCE_HF_CACHE)\r\n"
+               "profile D:\\Apps\\Brilliance \r\n"
+               "2\\profiles\\ling-sante-exl3-m300-2card.yaml needs \r\n"
+               "the kernel plugin ktqi (ktqi.dll in its kernels: list), which is not in this Brilliance's plugin homes \r\n"
+               "(D:\\Apps\\Brilliance \r\n"
+               "2\\bin\\..\\share\\radiance\\kernels). Extract the whole \r\n"
+               "Brilliance ZIP again into a new folder; security software may have removed the file\r\n"
+               "At D:\\Apps\\Brilliance \r\n"
+               "2\\serve.ps1:975 char:86\r\n"
+               "+ ... { Write-Warning \"$why; a start would stop here\" } else { throw $why }\r\n"
+               "+                                                              ~~~~~~~~~~\r\n"
+               "    + CategoryInfo          : OperationStopped: (profile C:\\User...emoved the file:String) [], RuntimeException\r\n"
+               "    + FullyQualifiedErrorId : profile D:\\Apps\\Brilliance 2\\profiles\\ling-sante-exl3-m300-2card.yaml needs the kernel plugin ktqi (ktqi.dll in  \r\n"
+               "   its kernels: list), which is not in this Brilliance's plugin homes (D:\\Apps\\Brilliance 2\\   \r\n"
+               " bin\\..\\share\\radiance\\kernels). Extract the who    \r\n"
+               "le Brilliance ZIP again into a new folder; security software may have removed the file\r\n")
+        cause = explain(log)
+        self.assertIsNotNone(cause)
+        self.assertEqual(cause["cause"], "plugin")
+        self.assertEqual(cause["summary"], "This model needs the ktqi plugin, which this Brilliance is missing.")
+        self.assertIn("Extract the whole Brilliance ZIP again", cause["next"])
+        # A wrapped Looper adapter stop is read whole too.
+        adapter = explain("serve: cards (-Bus 3): HIP_VISIBLE_DEVICES=2\n"
+                          "stopped: the Looper adapter of 'qwen4' is missing: C:/x/hf/a/b/ad.safetensors is \n"
+                          "not there; .\\serve.ps1 p -Fetch fetches it\nAt C:\\Program Files\\Brilliance \n"
+                          "0.4\\serve.ps1:1850 char:5\n+     throw \"stopped\"\n")
+        self.assertEqual(adapter["cause"], "plugin")
+        self.assertIn("adapter file isn't on this PC", adapter["summary"])
+
+    def test_information_lines_never_decide(self):
+        self.assertIsNone(explain("I pinned host memory: 12 GiB\nI the model file is not open yet\n"))
+        self.assertIsNone(explain(""))
+        self.assertIsNone(explain(None))
+        self.assertIsNone(explain("E something new went wrong\n"))
+
+
+class LoadStatusTests(unittest.TestCase):
+    def dashboard(self):
+        app = Dashboard(SimpleNamespace(model_dir=[], state_dir=Path("unused"), exe=None, observe=None,
+                                        engine_port=18111, goose="missing-goose-acp.exe", port=18110))
+        app.process = SimpleNamespace(running=lambda: True)
+        app.stage = "starting"
+        app.profile_model = "tiny"
+        app.launch_started = 0.0
+        return app
+
+    def test_refused_connection_while_starting_is_not_an_error(self):
+        app = self.dashboard()
+        app.read_engine = Mock(side_effect=ValueError("Could not connect to the server at 127.0.0.1:18111."))
+        with patch("dashboard.time.monotonic", return_value=42.0):
+            status = app.status()
+        self.assertEqual(status["stage"], "loading")
+        self.assertNotIn("Could not connect", status["message"])
+        self.assertEqual(status["load_elapsed"], 42)
+        self.assertIsNone(status["cause"])
+
+    def test_refused_connection_after_ready_is_reported(self):
+        app = self.dashboard()
+        app.read_engine = Mock(return_value={"data": [{"id": "tiny", "state": "resident"}]})
+        self.assertEqual(app.status()["stage"], "ready")
+        app.read_engine = Mock(side_effect=ValueError("Could not connect to the server at 127.0.0.1:18111."))
+        status = app.status()
+        self.assertEqual(status["stage"], "unavailable")
+        self.assertIn("Could not connect", status["message"])
+
+    def test_load_progress_comes_from_the_fleet(self):
+        app = self.dashboard()
+        fleet = {"models": [{"id": "tiny", "load_progress": {"phase": "reading", "read_bytes": 3 << 30,
+                                                             "total_bytes": 12 << 30}}]}
+        app.read_engine = Mock(side_effect=lambda path, *_: {"data": [{"id": "tiny", "state": "loading"}]}
+                               if path == "/v1/models" else fleet)
+        status = app.status()
+        self.assertEqual(status["stage"], "loading")
+        self.assertEqual(status["load_progress"], {"phase": "reading", "read_bytes": 3 << 30, "total_bytes": 12 << 30})
+
+    def test_load_state_is_checked(self):
+        self.assertIsNone(load_state({"phase": "<b>"}))
+        self.assertIsNone(load_state("reading"))
+        self.assertEqual(load_state({"phase": "reading", "read_bytes": 9, "total_bytes": 4}), {"phase": "reading"})
+        self.assertEqual(load_state({"phase": "starting", "read_bytes": True, "total_bytes": 4}), {"phase": "starting"})
+
+    def test_failed_load_names_its_cause(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        log = Path(scratch.name) / "server.log"
+        log.write_text("I loading\nE hip: out of memory allocating the KV cache on card 0\n", encoding="utf-8")
+        app = self.dashboard()
+        app.process = None
+        app.stage, app.message, app.logs = "failed", "The server exited. See the server log.", (log,)
+        status = app.status()
+        self.assertEqual(status["cause"]["cause"], "vram")
+        self.assertEqual(status["message"], "The server exited. See the server log.")
+
+
+def fixture_profile(name, repo, file, tp, extra=""):
+    return (f"# brilliance-fetch: {repo} {SHA} {file}\n"
+            f"models:\n  {name}:\n    model: D:/absent/{file}\n    tp: {tp}\n{extra}")
+
+
+@unittest.skipUnless(CHROME, "BRILLIANCE_COMPOSER_TEST_CHROME is not set")
+class QolBrowserTests(unittest.TestCase):
+    """The new-user help at desktop width and 390 px, over a three-profile package on a one-card PC."""
+
+    def test_new_user_help_in_browser(self):
+        sys.modules.pop("dashboard", None)
+        from dashboard import Dashboard as Fresh, Server
+        scratch = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        package = root / "package"
+        (package / "profiles").mkdir(parents=True)
+        (package / "docs").mkdir()
+        (package / "libexec/brilliance").mkdir(parents=True)
+        shutil.copyfile(Path(__file__).resolve().parents[1] / "DASHBOARD.md", package / "docs/DASHBOARD.md")
+        profiles = {
+            "minicpm5-2b-1card": ("openbmb/MiniCPM5-2B-rad", "minicpm5-2b-iq8r.rad", 1, "MiniCPM5-2B", 3.04),
+            "qwen4-35b-1card-df2": ("davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2", "qwen4-35b-a3b-iq4r-v4-df2.rad", 1,
+                                    "Qwen4-35B-A3B", 39.85),
+            # Not in recommended.json, so no download size: the first-run card must not offer it.
+            "qwen4-35b-1card-mtp": ("davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4", "qwen4-35b-a3b-iq4r-v4.rad", 1, None, None),
+            "flashnext-4card": ("keptn/flash-next-rad", "flash-next.rad", 4, "Flash-Next", 120.0),
+        }
+        for name, (repo, file, tp, _, _) in profiles.items():
+            (package / f"profiles/{name}.yaml").write_text(fixture_profile(name, repo, file, tp), encoding="utf-8")
+        (package / "libexec/brilliance/recommended.json").write_text(json.dumps({"recommended": [
+            {"profile": name, "family": family, "download_gib": size}
+            for name, (_, _, _, family, size) in profiles.items() if size]}), encoding="utf-8")
+        state = root / "user/dashboard"
+        state.mkdir(parents=True)
+        (state / "preferences.json").write_text(json.dumps(
+            {"schema": 1, "view": "chat", "welcome_hidden": True, "theme": "dark", "model_scan": {}}), encoding="utf-8")
+        for patcher in (patch("dashboard.WIN", package),
+                        patch("dashboard.windows_adapters", return_value=[R9700, IGPU]),
+                        patch("dashboard.host_memory", return_value={"total": 64 * GIB, "available": 40 * GIB}),
+                        patch.dict(os.environ, {"BRILLIANCE_HF_CACHE": str(root / "store"), "XDG_CACHE_HOME": "",
+                                                "LOCALAPPDATA": str(root / "local")})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        app = Fresh(SimpleNamespace(desktop=True, user_dir=root / "user", state_dir=root / "runs", observe=None,
+                                    engine_port=0, port=1, exe=None, goose=None, model_dir=[]))
+        self.addCleanup(app.chat.shutdown)
+        sizes = lambda files, _path: {"files": [{**f, "bytes": int(3.04 * GIB)} for f in files],  # noqa: E731
+                                      "known_bytes": len(files) * int(3.04 * GIB), "unknown_sources": 0}
+        patcher = patch.object(app, "download_sizes", side_effect=sizes)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        server = Server(0, app)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        script = Path(__file__).with_name("dashboard_qol_browser_test.mjs")
+        call = subprocess.run(["node", str(script), CHROME, f"http://127.0.0.1:{server.server_port}/",
+                               str(root / "browser")], capture_output=True, text=True, encoding="utf-8",
+                              timeout=240, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        print(call.stderr, file=sys.stderr)
+        self.assertEqual(call.returncode, 0, call.stdout + call.stderr)
+        report = json.loads(call.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(report["results"]), 16, report)
+        self.assertEqual(report["launch_calls"], 0)
+        self.assertTrue(all(report[f"screenshot_{where}_{width}"] for where in ("chat", "models") for width in (1280, 390)))
+        # Nothing was downloaded or started.
+        self.assertEqual(app.stage, "idle")
+        self.assertFalse((root / "store").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

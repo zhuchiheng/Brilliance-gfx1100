@@ -7,7 +7,7 @@
 #include "cdna_codecs.h"
 #include "cdna_plugin.h"
 
-#include <dlfcn.h>
+#include "../core/plugin/plugin_dlopen.h"
 
 #include <cstdarg>
 #include <cmath>
@@ -149,7 +149,7 @@ static void check_reference_schemas()
     std::string path(g_plugin);
     const size_t slash = path.find_last_of('/');
     path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
-    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    void* h = rad::plugin_dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
     auto rc = (int (*)(void))dlsym(h, "rad_kernel_schema_count");
     auto ra = (const RadOpSchema* (*)(int))dlsym(h, "rad_kernel_schema_at");
@@ -274,7 +274,7 @@ int main(int argc, char** argv)
     }
     g_plugin = path;
 
-    void* h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    void* h = rad::plugin_dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!h) {
         std::fprintf(stderr, "cdna_selftest: %s\n", dlerror());
         return 2;

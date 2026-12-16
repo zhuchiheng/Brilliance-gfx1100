@@ -1,4 +1,4 @@
-import { chooseWorkingFolder, findModelProfile, json, preferences } from "./dashboard.js";
+import { chooseWorkingFolder, findModelProfile, json, loadAndContinue, loadableProfile, modelTitle, preferences } from "./dashboard.js";
 import { SandboxComposer } from "./goose_composer.js";
 import { renderContextMessage, renderContextNotices } from "./goose_context.js";
 import { modelLabel, mountModelPicker } from "./goose_models.js";
@@ -17,6 +17,10 @@ const composer = $("chat-form");
 const previews = $("attachment-previews");
 const thread = $("conversation");
 const conversation = thread.parentElement;
+const newChat = $("clear-chat");
+const newChatDialog = $("new-chat-dialog");
+const stopReply = $("cancel-chat");
+const stopContextNote = $("stop-context-note");
 const state = { chat: null, models: [], localModels: [], acting: false, workspace: "", configuring: false,
   defaults: { local: true }, attachmentModels: {}, sending: false };
 const attachmentFormats = {
@@ -35,12 +39,19 @@ let refreshing;
 
 let savedChat;
 let deletePending = false;
+let transcriptStale = false;
+let detailRequest = 0;
 let historyUI;
 let findPage;
 const gooseSettings = $("goose-settings");
 const gooseProvider = $("goose-provider");
 const gooseMode = $("goose-mode");
-let settingsData;
+const autoNaming = $("goose-auto-naming");
+const modeLabels = {
+  approve: "Ask before using tools",
+  smart_approve: "Ask before sensitive tool use",
+  auto: "Allow tools without asking",
+};
 let settingsRequest = 0;
 const updateModelPicker = mountModelPicker({
   refresh: () => refresh(true),
@@ -67,12 +78,14 @@ function renderModelChoices() {
     state.models = choices;
     model.replaceChildren();
     if (!choices.length) model.add(new Option(state.defaults.local ? "No model loaded" : "Choose a provider model", ""));
-    for (const name of choices) model.add(new Option(name, name));
+    for (const name of choices) model.add(new Option(state.defaults.local ? modelTitle(name) : name, name));
     if (choices.includes(old)) model.value = old;
     else if (choices.includes(state.chat?.model)) model.value = state.chat.model;
     else if (choices.includes(state.defaults.model)) model.value = state.defaults.model;
     if (!state.chat?.messages.length) renderMessages([]);
   }
+  // Titles arrive with the catalog, which can come after the first list.
+  if (state.defaults.local) for (const option of model.options) if (option.value) option.text = modelTitle(option.value);
   controls();
 }
 
@@ -86,8 +99,9 @@ async function loadDefaults() {
 }
 
 function describeMode() {
-  $("goose-mode-description").textContent = (settingsData?.modes[gooseMode.value] || "") +
-    (gooseMode.value === "auto" ? ". Goose can write files and run commands without asking." : ".");
+  const text = $("goose-mode-description");
+  text.textContent = gooseMode.value === "auto" ? "Goose can write files and run commands without asking." : "";
+  text.hidden = !text.textContent;
 }
 
 async function saveSetting(action, fields, reload = true) {
@@ -107,8 +121,13 @@ async function saveSetting(action, fields, reload = true) {
 function renderProvider(data) {
   const definition = data.providers.find((entry) => entry.providerId === gooseProvider.value);
   $("goose-provider-description").textContent = definition?.description || "";
-  $("goose-default-model").value = gooseProvider.value === data.defaults.provider ? data.defaults.model :
+  // Brilliance (local) chats use the model loaded in Local Models, so it has no default model to choose.
+  const local = gooseProvider.value === data.local_provider;
+  $("goose-model-label").hidden = local;
+  $("goose-default-model").required = !local;
+  $("goose-default-model").value = local ? "" : gooseProvider.value === data.defaults.provider ? data.defaults.model :
     definition?.defaultModel || "";
+  if (local) $("goose-provider-description").textContent = "Chats use the model loaded in Local Models.";
   const models = $("goose-model-options");
   models.replaceChildren();
   for (const item of definition?.models || []) models.append(new Option(item.name || item.id, item.id));
@@ -146,13 +165,13 @@ async function loadSettings(provider = "") {
   try {
     const data = await json(`/api/goose/settings?provider=${encodeURIComponent(provider)}`);
     if (request !== settingsRequest || !gooseSettings.open) return;
-    settingsData = data;
     gooseProvider.replaceChildren();
     for (const item of data.providers) gooseProvider.add(new Option(item.providerName, item.providerId));
     gooseProvider.value = data.providers.some((item) => item.providerId === provider) ? provider : data.defaults.provider;
-    gooseMode.replaceChildren(...Object.keys(data.modes).map((id) => new Option(id, id)));
+    gooseMode.replaceChildren(...Object.entries(data.modes)
+      .map(([id, description]) => new Option(modeLabels[id] || description, id)));
     gooseMode.value = data.mode;
-    $("goose-disable-naming").checked = data.disable_naming;
+    autoNaming.checked = !data.disable_naming;
     describeMode();
     renderProvider(data);
     renderSettingsForms(data, saveSetting, settingsStatus);
@@ -173,13 +192,17 @@ $("open-goose-settings").addEventListener("click", () => {
   settingsStatus("Reading Goose settings…");
   void loadSettings();
 });
-gooseSettings.addEventListener("close", () => { ++settingsRequest; $("open-goose-settings").focus(); });
+gooseSettings.addEventListener("close", () => {
+  if (gooseSettings.open) return;
+  ++settingsRequest;
+  if (document.activeElement === document.body) $("open-goose-settings").focus();
+});
 gooseMode.addEventListener("change", describeMode);
 gooseProvider.addEventListener("change", () => void loadSettings(gooseProvider.value));
 $("goose-mode-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  if (gooseMode.value !== "auto" || window.confirm("Goose will automatically approve tool calls in Auto mode. Continue?")) {
-    void saveSetting("mode", { mode: gooseMode.value, disable_naming: $("goose-disable-naming").checked });
+  if (gooseMode.value !== "auto" || window.confirm("Allow Goose to use tools without asking? Goose can write files and run commands automatically.")) {
+    void saveSetting("mode", { mode: gooseMode.value, disable_naming: !autoNaming.checked });
   }
 });
 $("goose-defaults-form").addEventListener("submit", (event) => {
@@ -325,18 +348,44 @@ function messageText(message) {
   return message.text.endsWith("\n\n" + suffix) ? message.text.slice(0, -suffix.length - 2) : message.text;
 }
 
+function updateHistoryActions(locked, available) {
+  const choosing = savedChat?.needs_provider === true;
+  $("resume-chat").disabled = Boolean(locked || !savedChat || (choosing && (!available || !state.defaults.provider)));
+  $("resume-chat").textContent = savedChat?.resumable === false ? "Continue with fresh context" : "Continue chat";
+  $("history-choose-provider").hidden = !choosing;
+  $("history-load-model").hidden = !savedChat || choosing || savedChat.local === false ||
+    state.localModels.includes(savedChat.model);
+  // A model on this PC with nothing loaded: one click loads it and continues this chat; otherwise Find model.
+  const loadable = savedChat && !$("history-load-model").hidden ? loadableProfile(savedChat.model) : null;
+  $("history-load-model").textContent = loadable ? `Load ${modelTitle(savedChat.model)} and continue` : "Find model";
+  $("history-load-model").className = loadable ? "primary" : "secondary";
+  $("resume-chat").className = loadable ? "secondary" : "primary";
+  $("history-load-model").disabled = Boolean(locked && loadable);
+  $("delete-chat").disabled = Boolean(state.acting || !savedChat || savedChat.id === state.chat?.session);
+  $("rename-saved-chat").disabled = $("export-saved-chat").disabled = !savedChat;
+}
+
 function controls() {
   const { chat, acting } = state;
   const available = Boolean(model.value) && state.models.includes(model.value);
+  const missing = chat?.state === "missing";
   const starting = chat?.state === "starting";
   const active = Boolean(chat?.session);
   const usable = active ? chat.state === "ready" && !chat.model_blocked && !chat.engine_unavailable :
-    available && chat?.state !== "missing";
+    available && !missing;
   const locked = acting || starting || chat?.busy || chat?.operating || state.configuring || state.sending;
+  const emptyTitle = $("chat-empty-title");
+  const title = missing ? "Set up Goose to start chatting" :
+    chat?.model_blocked || chat?.engine_unavailable ? "Choose a model to continue this chat" :
+    available || active ? "Start a conversation with Goose" :
+    state.defaults.local ? "Load a model to start chatting" : "Choose a model to start chatting";
+  if (emptyTitle.textContent !== title) emptyTitle.textContent = title;
+  $("goose-setup").hidden = !missing;
+  $("chat-open-models").hidden = !state.defaults.local || available;
   model.hidden = active;
   model.disabled = !state.models.length || locked;
   updateModelPicker(chat, locked);
-  $("clear-chat").disabled = !available || chat?.state === "missing" || locked;
+  newChat.disabled = !available || missing || locked;
   prompt.disabled = !usable || starting || chat?.operating || state.configuring || chat?.state === "failed" || state.sending;
   const types = attachmentTypes();
   picker.accept = types.flatMap(kind => Object.entries(attachmentFormats[kind])
@@ -347,44 +396,47 @@ function controls() {
   for (const { row } of attachments) row.querySelector("button").disabled = state.sending;
   $("send").disabled = inputLocked;
   $("send").textContent = chat?.busy ? "Queue draft" : "Send";
+  // The mode choice shows the open chat's mode and switches it, or picks the mode of the next chat.
+  const modeChoice = $("chat-mode");
+  if (active && chat.mode && !state.modeSwitching) modeChoice.value = chat.mode;
+  modeChoice.disabled = Boolean(state.modeSwitching || (active && (!usable || locked || chat.state !== "ready")));
+  // Chat mode is a plain chat without Goose's extensions, so the composer doesn't offer / commands and @ files.
+  const chatMode = (active ? chat.mode : modeChoice.value) === "chat";
+  prompt.placeholder = chatMode ? `Message ${chat?.model || model.value || "the model"}` : "Message Goose · / commands · @ files";
   composerFeature?.render(chat, inputLocked);
   renderAttachmentStatus(types);
   for (const id of ["workspace-path", "workspace-browse", "workspace-apply"]) $(id).disabled = Boolean(locked);
   $("workspace-apply").textContent = chat?.session ? "Start chat in folder" : "Use folder";
   for (const edit of thread.querySelectorAll(".edit-prompt")) edit.disabled = prompt.disabled || acting || chat?.busy;
-  $("cancel-chat").hidden = !chat?.busy;
-  $("cancel-chat").disabled = acting || chat?.cancelling;
-  const choosing = savedChat?.needs_provider === true;
-  $("resume-chat").disabled = Boolean(locked || !savedChat || (choosing && (!available || !state.defaults.provider)));
-  $("resume-chat").textContent = savedChat?.resumable === false ? "Continue with fresh context" : "Continue chat";
-  $("history-choose-provider").hidden = !choosing;
-  $("history-load-model").hidden = !savedChat || choosing || savedChat.local === false ||
-    state.localModels.includes(savedChat.model);
+  stopReply.hidden = !chat?.busy;
+  stopReply.disabled = acting || chat?.cancelling;
+  stopContextNote.hidden = !chat?.cancel_resets_context;
+  if (stopContextNote.hidden) stopReply.removeAttribute("aria-describedby");
+  else stopReply.setAttribute("aria-describedby", stopContextNote.id);
+  updateHistoryActions(locked, available);
   historyUI?.update(chat, Boolean(locked));
-  $("delete-chat").disabled = Boolean(acting || !savedChat || savedChat.id === chat?.session);
-  $("chat-state").textContent = (chat?.failure === "disconnected") ? "Goose disconnected. Reopen this chat from History." :
-    (chat?.state === "missing" || chat?.state === "failed") ? "Goose unavailable" :
+  const chatStatus = $("chat-state");
+  const status = (chat?.failure === "disconnected") ? "Goose disconnected. Reopen this chat from History." :
+    (missing || chat?.state === "failed") ? "Goose unavailable" :
     chat?.cancelling ? "Cancelling reply…" :
     chat?.busy ? "Goose is working…" :
     starting ? "Starting Goose…" :
     chat?.operating ? "Applying chat changes…" :
-    chat?.engine_unavailable ? "The Radiance model stopped. Choose a loaded model to continue this chat." :
+    chat?.engine_unavailable ? "The model stopped. Choose a loaded model to continue this chat." :
     chat?.model_blocked ? "Apply a model before sending another message." :
-    chat?.stop_reason === "cancelled" ? "Reply cancelled. Goose will start the next turn with fresh context." :
+    chat?.stop_reason === "cancelled" ? (chat.context_reset ? "Reply cancelled. The next turn starts with fresh context." :
+      "Reply cancelled.") :
     chat?.context_reset ? "Goose will start the next turn with fresh context." :
     chat?.stop_reason === "max_tokens" ? "Goose reached the model’s reply limit." :
     chat?.state === "ready" && usable ? "Goose is ready." :
-    available ? "Send a message to start a Goose session." : "Waiting for Radiance.";
+    available ? "Send a message to start a Goose session." :
+    state.defaults.local ? "Load a model to enable chat." : "Choose a default model in Goose settings to enable chat.";
+  if (chatStatus.textContent !== status) chatStatus.textContent = status;
 }
 
 function renderMessages(messages) {
   const nearEnd = conversation.scrollHeight - conversation.scrollTop - conversation.clientHeight < 45;
   $("chat-empty").hidden = messages.length > 0;
-  const missing = state.chat?.state === "missing";
-  $("chat-empty-title").textContent = missing ? "Set up Goose to start chatting" :
-    model.value ? "Start a conversation with Goose" : "Load a model to start chatting";
-  $("goose-setup").hidden = !missing;
-  $("chat-open-models").hidden = Boolean(model.value) || !state.defaults.local;
   $("older-messages").hidden = !state.chat?.older_messages;
   const keep = new Set(messages.map(({ id }) => id));
   for (const [id, row] of rows) {
@@ -404,7 +456,6 @@ function renderMessages(messages) {
       if (message.role === "goose") add(heading, "span", "", "hint message-model");
       heading.dataset.sandboxMessage = message.id;
       add(row, "div", "", "message-text formatted");
-      add(row, "p", "", "hint turn-metrics");
       rows.set(message.id, row);
     }
     row.classList.toggle("display-only", Boolean(message.display_only && (!state.chat?.busy || message.status)));
@@ -429,12 +480,6 @@ function renderMessages(messages) {
       row.querySelector(".message-attachments")?.remove();
       recordAttachments(row, message);
     }
-    const usage = message.metrics;
-    row.querySelector(".turn-metrics").textContent = usage ? [
-      usage.decode ? `${usage.decode.toFixed(1)} tok/s` : "",
-      Number.isInteger(usage.prompt) ? `${usage.prompt.toLocaleString()}${usage.context ? ` / ${usage.context.toLocaleString()}` : ""} prompt tokens` : "",
-      Number.isInteger(usage.completion) ? `${usage.completion.toLocaleString()} generated` : "",
-    ].filter(Boolean).join(" · ") : "";
     renderContextMessage(row, message);
     conversationUI.actions(row.querySelector(".message-heading"), message, state.chat);
     if (message.status && !row.querySelector(".edit-prompt")) {
@@ -479,15 +524,34 @@ function historyStatus(message, failed = false) {
   node.classList.toggle("error", failed);
 }
 
-async function showHistory(id) {
+function resetHistoryDetail() {
+  detailRequest++;
+  clearHistoryDetail();
+}
+
+// Drop the shown chat as an action target, synchronously. Resume, Delete (and its pending
+// confirmation), Rename, Export and Find model then can't reach it while another chat loads,
+// or after that load fails.
+function clearHistoryDetail() {
   savedChat = undefined;
   deletePending = false;
   historyUI.select(null);
   $("history-detail").hidden = true;
+  $("saved-title").textContent = "";
+  $("saved-model").textContent = "";
+  $("saved-messages").replaceChildren();
+  $("delete-chat").textContent = "Delete chat";
+  updateHistoryActions();
+}
+
+async function showHistory(id) {
+  if (!$("history").open) return;
+  resetHistoryDetail();
+  const request = detailRequest;
   $("history-list").replaceChildren();
   historyStatus("Loading saved chats…");
   await historyUI.refreshList();
-  if (id && $("history").open) await showSavedChat(id);
+  if (id && request === detailRequest && $("history").open) await showSavedChat(id);
 }
 
 function openHistory(id) {
@@ -532,10 +596,16 @@ function highlightFind(body, { text, ordinal }) {
   return range;
 }
 
-let detailRequest = 0;
 async function showSavedChat(id, { start, anchor } = {}) {
+  if (!$("history").open) return;
   const request = ++detailRequest;
   historyStatus("");
+  if (savedChat?.id !== id) {
+    clearHistoryDetail();
+    for (const row of $("history-list").querySelectorAll("button")) {
+      row.setAttribute("aria-pressed", String(row.dataset.chat === id));
+    }
+  }
   try {
     const params = new URLSearchParams({ id });
     if (anchor) params.set("anchor", anchor);
@@ -550,7 +620,7 @@ async function showSavedChat(id, { start, anchor } = {}) {
       [chat.model, chat.resumable ? "Choose a provider and model to resume." :
         "Choose a provider and model to continue with fresh context."].filter(Boolean).join(" · ") :
       chat.local === false ? `${chat.model} · ${chat.provider}` :
-        state.localModels.includes(chat.model) ? chat.model : `Load ${chat.model} to continue this chat.`;
+        state.localModels.includes(chat.model) ? modelTitle(chat.model) : `Load ${modelTitle(chat.model)} to continue this chat.`;
     if (chat.working_folder) $("saved-model").textContent += ` · ${chat.working_folder}`;
     const messages = $("saved-messages");
     messages.replaceChildren();
@@ -592,7 +662,7 @@ async function showSavedChat(id, { start, anchor } = {}) {
     messages.querySelector(".history-hit")?.scrollIntoView({ block: "center" });
     controls();
   } catch (error) {
-    if (request === detailRequest) historyStatus(error.message, true);
+    if (request === detailRequest && $("history").open) historyStatus(error.message, true);
   }
 }
 
@@ -618,8 +688,10 @@ function render(chat) {
     workspaceStatus(`Goose is working in ${chat.workspace}`);
   }
   if (chat.session !== previous?.session) findPage = null;
-  renderMessages(findPage?.messages || chat.messages);
-  toolPermissionEditor.refresh();
+  // State, controls and listeners stay current (Stop and cancellation work from any page), but
+  // the transcript is painted only while Sandbox is on screen. paintSandbox catches up on return.
+  if (sandboxShown()) paintTranscript();
+  else transcriptStale = true;
   conversationUI.update(chat);
   controls();
   $("chat").dispatchEvent(new CustomEvent("sandboxchange", { detail: chat }));
@@ -638,13 +710,39 @@ async function refresh(fresh = false) {
 
 $("chat").addEventListener("sandboxrefresh", () => void refresh(true));
 
+function sandboxShown() {
+  return !document.hidden && !$("chat").hidden;
+}
+
+function paintTranscript() {
+  transcriptStale = false;
+  renderMessages(findPage?.messages || state.chat.messages);
+  toolPermissionEditor.refresh();
+}
+
+function paintSandbox() {
+  if (!sandboxShown()) return;
+  if (transcriptStale && state.chat) {
+    paintTranscript();
+    controls();
+  }
+  void refresh();
+}
+new MutationObserver(paintSandbox).observe($("chat"), { attributes: true, attributeFilter: ["hidden"] });
+document.addEventListener("visibilitychange", paintSandbox);
+
+// The fast cadence is only for a reply streaming on screen. Hidden, chat state still refreshes
+// at the idle rate so cancellation and busy state stay current for the other pages.
 async function poll() {
   if (!document.hidden) await refresh();
-  setTimeout(poll, state.chat?.busy || state.chat?.state === "starting" ? 220 : 1_100);
+  const fast = sandboxShown() && (state.chat?.busy || state.chat?.state === "starting");
+  setTimeout(poll, fast ? 220 : 1_100);
 }
 
 async function bind(workspace = state.workspace) {
-  if (!model.value || !await command("session", { model: model.value, workspace })) return false;
+  // From an open chat, a new chat starts in Chat; otherwise it takes the chosen mode.
+  const mode = state.chat?.session ? "chat" : $("chat-mode").value;
+  if (!model.value || !await command("session", { model: model.value, workspace, mode })) return false;
   const deadline = performance.now() + 45_000;
   while (state.chat?.state === "starting" && performance.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 220));
@@ -655,6 +753,8 @@ async function bind(workspace = state.workspace) {
 
 function workspaceStatus(message, failed = false) {
   const status = $("workspace-status");
+  const field = $("workspace-path").value.trim();
+  if (!failed && field && /^(?:Goose is working in|The next chat will use) /.test(message) && message.endsWith(field)) message = "";
   status.textContent = message;
   status.classList.toggle("error", failed);
   const current = state.chat?.workspace || state.workspace;
@@ -662,7 +762,8 @@ function workspaceStatus(message, failed = false) {
   $("workspace-summary").title = current || "";
 }
 
-async function applyWorkspace(raw) {
+async function applyWorkspace(raw, opener) {
+  let restoreFocus = false;
   state.configuring = true;
   controls();
   try {
@@ -670,7 +771,10 @@ async function applyWorkspace(raw) {
     const { path } = await json(`/api/working-folder?path=${encodeURIComponent(folder)}`);
     const existing = state.chat?.session;
     if (existing && path !== state.workspace) {
-      if (!confirmNewChat()) return;
+      if (!await confirmNewChat() || state.chat?.session !== existing) {
+        restoreFocus = true;
+        return;
+      }
       if (!await bind(path)) throw new Error("Could not start a chat in this folder. Check that the model is ready.");
       workspaceStatus(`Started a new chat in ${state.chat.workspace}`);
     } else {
@@ -686,6 +790,7 @@ async function applyWorkspace(raw) {
   } finally {
     state.configuring = false;
     controls();
+    if (restoreFocus) (opener.disabled ? $("chat-title") : opener).focus();
   }
 }
 
@@ -694,8 +799,14 @@ function statusMessage(path) {
   return path ? `The next chat will use ${path}` : "The next chat will use a desktop session folder.";
 }
 
-function confirmNewChat() {
-  return !state.chat?.messages.length || window.confirm("Start a new chat? The current chat is saved in History.");
+// The current conversation is saved in History, so New chat asks only when an unsent draft would be cleared.
+async function confirmNewChat() {
+  if (!prompt.value.trim() && !attachments.length && !composerFeature?.refs.length) return true;
+  if (newChatDialog.open) return false;
+  newChatDialog.returnValue = "";
+  newChatDialog.showModal();
+  await new Promise((resolve) => newChatDialog.addEventListener("close", resolve, { once: true }));
+  return newChatDialog.returnValue === "start";
 }
 
 void preferences.then((saved) => {
@@ -714,18 +825,41 @@ document.addEventListener("brilliance:status", ({ detail }) => {
 });
 void loadDefaults();
 model.addEventListener("change", controls);
+$("chat-mode").addEventListener("change", async () => {
+  const chat = state.chat, mode = $("chat-mode").value;
+  if (!chat?.session || chat.mode === mode) return controls();
+  // Applies from the next message; the model re-reads the conversation once.
+  state.modeSwitching = true;
+  try {
+    if (!await command("mode", { session: chat.session, mode })) $("chat-mode").value = chat.mode;
+  } finally {
+    state.modeSwitching = false;
+    controls();
+  }
+});
 historyUI = createHistory({
   showSaved: showSavedChat, openHistory, historyStatus, refreshChat: () => refresh(true), showFound,
 });
 const conversationUI = createConversation({ openHistory, refreshChat: () => refresh(true) });
 $("open-history").addEventListener("click", () => void openHistory());
 $("close-history").addEventListener("click", () => $("history").close());
-$("history").addEventListener("close", () => { detailRequest++; $("open-history").focus(); });
+$("history").addEventListener("close", () => {
+  if ($("history").open) return;
+  resetHistoryDetail();
+  historyStatus("");
+  $("open-history").focus();
+});
 $("history-load-model").addEventListener("click", () => {
   if (!savedChat) return;
-  const id = savedChat.model;
+  const { id, model: chatModel } = savedChat;
+  const loadable = loadableProfile(chatModel);
   $("history").close();
-  void findModelProfile(id);
+  if (!loadable) {
+    void findModelProfile(chatModel);
+    return;
+  }
+  location.hash = "chat";
+  void loadAndContinue(chatModel, () => command("resume", { id }));
 });
 $("history-choose-provider").addEventListener("click", () => {
   $("history").close();
@@ -758,17 +892,24 @@ $("delete-chat").addEventListener("click", async () => {
     void historyUI.refreshRecent();
   } else historyStatus($("chat-error").textContent, true);
 });
-$("clear-chat").addEventListener("click", () => { if (confirmNewChat()) void bind(); });
+newChat.addEventListener("click", async () => {
+  const existing = state.chat?.session;
+  if (await confirmNewChat() && !newChat.disabled && state.chat?.session === existing && await bind()) {
+    prompt.focus();
+  } else {
+    (newChat.disabled ? $("chat-title") : newChat).focus();
+  }
+});
 $("workspace-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  void applyWorkspace($("workspace-path").value);
+  void applyWorkspace($("workspace-path").value, $("workspace-apply"));
 });
 $("workspace-browse").addEventListener("click", () => {
   chooseWorkingFolder($("workspace-path").value, (path) => {
-    void applyWorkspace(path);
+    void applyWorkspace(path, $("workspace-browse"));
   });
 });
-$("cancel-chat").addEventListener("click", () => void command("cancel", { session: state.chat?.session }));
+stopReply.addEventListener("click", () => void command("cancel", { session: state.chat?.session }));
 attachButton.addEventListener("click", () => picker.click());
 picker.addEventListener("change", () => {
   addAttachments([...picker.files]);

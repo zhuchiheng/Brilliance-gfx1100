@@ -39,7 +39,10 @@
 #
 # The model file: StillDeadcode/qwen3.8-next-flash-iqr-v4 on Hugging Face (revision 679c9432),
 # qwen3.8-next-flash-iqr-v4.rad, 113.32 GiB, SHA-256
-# 25aff8c950f4b823bc8b77c8184ed48827cb47058ffce08ae2c83b12e021fea0. Point `model:` at where it is.
+# 25aff8c950f4b823bc8b77c8184ed48827cb47058ffce08ae2c83b12e021fea0. Point `model:` at where it is,
+# or `.\serve.ps1 flashnext-2card -Fetch` downloads it (the line below), checks the SHA-256 and
+# serves it without an edit here.
+# brilliance-fetch: StillDeadcode/qwen3.8-next-flash-iqr-v4 679c943216e5a33da5f458b5da378586219e874b qwen3.8-next-flash-iqr-v4.rad
 # The timeout below allows a 10-minute load.
 #
 # The cards: name TWO with serve.ps1's -Bus (PCI buses) or -Device (HIP indices). Windows HIP

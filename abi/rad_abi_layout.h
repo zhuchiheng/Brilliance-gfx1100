@@ -5,7 +5,8 @@
  * RAD_ABI_VERSION names a layout, but two trees can give the same number to different layouts, and
  * a plugin built against one then reads the other's structs at the wrong offsets, with no error. A
  * plugin exports its own fingerprint (RAD_PLUGIN_ABI_LAYOUT_EXPORT, once in the plugin), and the
- * loader refuses one whose fingerprint differs from the engine's under the same version. C and C++.
+ * loader refuses one whose fingerprint differs from the engine's under the same version. On
+ * Windows the same C/C++ macro emits brl_plugin_sdk_v1 separately; it never alters this hash.
  */
 #ifndef RAD_ABI_LAYOUT_H
 #define RAD_ABI_LAYOUT_H
@@ -24,6 +25,12 @@
 #include "rad_spechub.h"
 #include "rad_types.h"
 #include "rad_yarn.h"
+
+#ifdef _WIN32
+#include "brl_plugin_sdk.h"
+#else
+#define BRL_PLUGIN_SDK_EXPORT
+#endif
 
 #include <stddef.h>
 #include <stdint.h>
@@ -55,9 +62,13 @@ static inline uint64_t rad_abi_layout(void) {
  * scope. */
 #ifdef __cplusplus
 #define RAD_PLUGIN_ABI_LAYOUT_EXPORT \
-    extern "C" uint64_t rad_plugin_abi_layout(void) { return rad_abi_layout(); }
+    extern "C" { \
+        BRL_PLUGIN_SDK_EXPORT \
+        uint64_t rad_plugin_abi_layout(void) { return rad_abi_layout(); } \
+    }
 #else
 #define RAD_PLUGIN_ABI_LAYOUT_EXPORT \
+    BRL_PLUGIN_SDK_EXPORT \
     uint64_t rad_plugin_abi_layout(void) { return rad_abi_layout(); }
 #endif
 
