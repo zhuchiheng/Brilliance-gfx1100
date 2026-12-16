@@ -226,6 +226,7 @@ public:
      * so engines on cards of different architectures share one loaded plugin set without dropping
      * another architecture's device kernels. */
     void set_code_device(int device);
+    void set_code_devices(const std::vector<int>& devices);
     int  code_device() const { return code_device_; }
     /* Whether plugin `plugin_idx` (index in plugins()) has device code runnable on this registry's
      * code_device_. True when code_device_ < 0 or the plugin registered no fat binaries. */
@@ -355,8 +356,9 @@ public:
      * rank and world size, off the hot path: e.g. libr4d's all-reduce sets up peer signal buffers
      * and IPC handles here. A negative return aborts startup; the caller names the kernel. */
     int  init_instance(Resolved& r, int rank, int world_size);
+    int64_t scratch_size(const Resolved& resolved, int rank, int world_size);
     /* The resolved options init_instance hands each kernel plugin, as `option.<key>` parameters
-     * (rad_abi.h). Set once per engine before its first init_instance; unset, every plugin gets
+     * (rad_abi.h). Set once per engine before sizing or initialization; unset, every plugin gets
      * its declared defaults, which is what a tool that runs no model delivers. */
     void set_plugin_options(std::shared_ptr<const ResolvedPluginOptions> o) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -396,6 +398,7 @@ public:
     void        clear_selections();
 
 private:
+    std::shared_ptr<const ResolvedPluginOptions> resolved_options_();
     struct Staged {
         void*                handle = nullptr;
         std::string          path, file, name;
@@ -440,6 +443,7 @@ private:
     std::shared_ptr<Set> set_;
 
     int       code_device_ = -1;
+    std::vector<int> code_devices_;
     bool      has_own_tune_ = false;
     TuneCache own_tune_;
     std::vector<int8_t> plugin_runs_;

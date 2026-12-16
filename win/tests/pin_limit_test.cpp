@@ -10,8 +10,12 @@
 #include "rad_test.h"
 
 #include "pin_ledger.h"
+#include "place/host_admit.h"
+#include "place/ngram_auto.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <string>
 
 namespace {
 
@@ -98,15 +102,157 @@ TEST(a_pin_larger_than_the_ram_available_now_is_refused) {
     /* 2026-11-22: the 47.68 GiB n-gram copy was pinned under a 97.67 GiB limit while the RAM log
      * read 12.40 GiB available; the next GPU call hung. The check after the limit refuses it. */
     const int64_t table = (int64_t)(47.68 * (double)kGiB);
-    CHECK(rad::pin_past_physical(table, (int64_t)(12.40 * (double)kGiB), rad::kPinPhysReserve));
-    /* With the machine idle there is room. */
-    CHECK(!rad::pin_past_physical(table, (int64_t)(99.79 * (double)kGiB), rad::kPinPhysReserve));
-    /* The reserve is kept: exactly available less a GiB passes, a byte more is refused. */
-    CHECK(!rad::pin_past_physical(9 * kGiB, 10 * kGiB, rad::kPinPhysReserve));
-    CHECK(rad::pin_past_physical(9 * kGiB + 1, 10 * kGiB, rad::kPinPhysReserve));
-    /* Unreadable memory refuses nothing; the limit still applies. */
-    CHECK(!rad::pin_past_physical(table, -1, rad::kPinPhysReserve));
+    using namespace rad::hb;
+    Snapshot machine;
+    machine.visible = 1;
+    machine.shared_budget = Bytes::known(kBudget);
+    machine.ram_avail = Bytes::known(kBudget);
+    machine.commit_avail = machine.job_object = Bytes::unbounded();
+    Charges claim;
+    claim.pins_new = table;
+    REQUIRE(admit(machine, claim).ok);
+    rad::PinLedger ledger{0, 0, kMargin};
+    int64_t job = 0;
+    auto attempt = [&](int64_t amount, int64_t available) {
+        machine.ram_avail = reading(available);
+        return ledger.reserve_engine(machine, amount, [&] { job += amount; return true; });
+    };
+    CHECK(attempt(table, 12 * kGiB).why == Reason::PhysicalNow);
+    CHECK(attempt(table, -1).why == Reason::UnknownRam);
+    CHECK(attempt(9 * kGiB + 1, 10 * kGiB).why == Reason::PhysicalNow);
+    CHECK_EQ(ledger.engine, int64_t{0});
+    CHECK_EQ(job, int64_t{0});
+    CHECK(attempt(9 * kGiB, 10 * kGiB).ok);
+    CHECK_EQ(ledger.engine, job);
+    CHECK(attempt(table, kBudget).ok);
+    CHECK_EQ(ledger.engine, job);
     CHECK_EQ(rad::kPinPhysReserve, kGiB);
+}
+
+TEST(a_refused_job_rolls_back_the_process_and_preserves_library_charges) {
+    using namespace rad::hb;
+    Snapshot machine;
+    machine.visible = 1;
+    machine.shared_budget = Bytes::known(4 * kGiB);
+    machine.ram_avail = Bytes::known(16 * kGiB);
+    rad::PinLedger ledger{0, 0, kMargin};
+    REQUIRE(ledger.reserve_lib(kMargin, 2 * kGiB));
+    CHECK_EQ(ledger.charged(), int64_t{0});
+    REQUIRE(ledger.reserve_lib(kGiB, 2 * kGiB));
+    int64_t job = kGiB;
+    auto reserve = [&](int64_t amount) {
+        return ledger.reserve_engine(machine, amount, [&] {
+            CHECK_EQ(ledger.engine, amount);
+            if (job + amount > kGiB) return false;
+            job += amount;
+            return true;
+        });
+    };
+    CHECK(reserve(kGiB + 1).why == Reason::ProcPinCap);
+    CHECK(reserve(kGiB).why == Reason::JobPinLimit);
+    CHECK_EQ(job, kGiB);
+    CHECK_EQ(ledger.engine, int64_t{0});
+    CHECK_EQ(ledger.lib, 3 * kGiB);
+    CHECK_EQ(ledger.charged(), kGiB);
+    CHECK(!ledger.reserve_lib(kGiB + 1, 2 * kGiB));
+    ledger.release_lib(3 * kGiB);
+    CHECK_EQ(ledger.charged(), int64_t{0});
+}
+
+/* The architecture review's zero-cap chain (2026-12-13), end to end on fake figures, nothing
+ * pinned: a budget that leaves nothing above the margin gives a limit of 0; the ledger refuses a
+ * positive pin at 0; and every reader of that limit -- the planner's cap (hb::planning_cap), the pinned-copy test (pin_cap_short) and the host admission -- refuses
+ * the plan first, by name, instead of reading 0 as "no limit". -1 stays "no limit" all the way. */
+TEST(a_zero_limit_is_no_room_from_the_ledger_to_the_admission) {
+    /* 3 GiB of budget over two cards: 1.5 GiB each, under the 2 GiB margin. */
+    const rad::PinLimitChoice c = rad::choose_pin_limit(3 * kGiB, 2, kMargin, nullptr);
+    CHECK_EQ(c.computed, (int64_t)0);
+    CHECK_EQ(c.limit, (int64_t)0);
+    CHECK(!c.invalid);
+
+    /* The allocator: nothing positive fits at 0; a zero-byte reservation is not a pin. */
+    rad::PinLedger L{ 0, 0, kMargin };
+    rad::hb::Snapshot machine;
+    machine.visible = 2;
+    machine.shared_budget = rad::hb::Bytes::known(3 * kGiB);
+    machine.ram_avail = rad::hb::Bytes::known(100 * kGiB);
+    const auto accept = [] { return true; };
+    CHECK(!L.reserve_engine(machine, 1, accept).ok);
+    CHECK(!L.reserve_engine(machine, 64 << 20, accept).ok);
+    CHECK(L.reserve_engine(machine, 0, accept).ok);
+    CHECK_EQ(L.charged(), (int64_t)0);
+
+    /* The planner's cap: 0 stays 0 (before the fix amdgpu_pin_cap returned -1 here). */
+    const int64_t cap = rad::hb::to_legacy_cap(rad::hb::planning_cap(machine).bytes);
+    CHECK_EQ(cap, (int64_t)0);
+    CHECK(rad::pin_cap_short(cap, 0, 0, 1));
+
+    /* The host admission refuses a plan with pinned pools, naming the reason, before allocation. */
+    rad::HostAdmitIn in;
+    in.avail = 100 * kGiB;
+    in.commit_avail = 200 * kGiB;
+    in.pin_cap = cap;
+    in.pins = 4 * kGiB;
+    const rad::HostAdmitOut o = rad::host_admit(in);
+    CHECK(!o.ok);
+    CHECK(o.why.find("may pin no host memory") != std::string::npos);
+    /* A plan with nothing to pin is not refused for it. */
+    in.pins = 0;
+    in.pinned_now = 256 << 20;
+    CHECK(rad::host_admit(in).ok);
+
+    /* -1 is still "no limit" at every step. */
+    machine.shared_budget = rad::hb::Bytes::unbounded();
+    CHECK_EQ(rad::hb::to_legacy_cap(rad::hb::planning_cap(machine).bytes), int64_t{-1});
+    CHECK(!rad::pin_cap_short(-1, 0, 0, 100 * kGiB));
+    in.pin_cap = -1;
+    in.pins = 40 * kGiB;
+    CHECK(rad::host_admit(in).ok);
+    rad::PinLedger U{ 0, 0, kMargin };
+    machine.shared_budget = rad::hb::Bytes::unknown();
+    const auto allowed = U.reserve_engine(machine, 40 * kGiB, accept);
+    CHECK(allowed.ok && !allowed.text.empty());
+}
+
+TEST(a_limit_under_the_staging_gib_leaves_the_planner_no_room) {
+    /* A limit of half a GiB: the load's staging windows take the GiB it keeps, so the planner gets
+     * 0 (it used to get 1 byte), and a positive limit is that limit less the GiB. */
+    const auto planned = [](int64_t limit) {
+        rad::hb::Snapshot machine;
+        machine.visible = 1;
+        machine.shared_budget = rad::hb::Bytes::known(limit + kMargin);
+        return rad::hb::to_legacy_cap(rad::hb::planning_cap(machine).bytes);
+    };
+    CHECK_EQ(planned(kGiB / 2), (int64_t)0);
+    CHECK_EQ(planned(kGiB), (int64_t)0);
+    CHECK_EQ(planned(kLimit), kLimit - kGiB);
+    /* The admission and the ledger agree at the edge: exactly the cap passes, a byte more fails. */
+    rad::HostAdmitIn in;
+    in.avail = 200 * kGiB;
+    in.commit_avail = 200 * kGiB;
+    in.pin_cap = planned(kLimit);
+    in.pins = in.pin_cap;
+    CHECK(rad::host_admit(in).ok);
+    in.pins += 1;
+    CHECK(!rad::host_admit(in).ok);
+}
+
+TEST(the_runtime_limit_and_its_fallback_come_from_one_function) {
+    /* process_pin_limit is what hipnative.cpp and the PPC advisor both call. A stated budget is
+     * used as is; none stated falls back to WDDM's rule from RAM; the variable lowers either. */
+    CHECK_EQ(rad::process_pin_limit(kBudget, 0, 2, nullptr).limit, kLimit);
+    const int64_t ram = (int64_t)(125.52 * (double)kGiB);
+    int64_t used = 0;
+    const rad::PinLimitChoice f = rad::process_pin_limit(-1, ram, 4, nullptr, &used);
+    CHECK_EQ(used, rad::wddm_shared_budget(ram));
+    CHECK_EQ(used, std::min(ram / 5 * 4, std::max(ram - 16 * kGiB, ram / 2)));
+    CHECK_EQ(f.limit, used / 4 - kMargin);
+    CHECK_EQ(rad::process_pin_limit(kBudget, ram, 2, "8").limit, 8 * kGiB);
+    CHECK_EQ(rad::process_pin_limit(-1, -1, 2, nullptr).limit, (int64_t)-1);
+    CHECK_EQ(rad::process_pin_limit(0, -1, 2, nullptr).limit, (int64_t)-1);
+    /* A 7 GiB budget (a small-RAM PC) over four visible devices: no room, as the allocator sees it. */
+    CHECK_EQ(rad::process_pin_limit(7 * kGiB, 0, 4, nullptr).limit, (int64_t)0);
+    CHECK_EQ(rad::kPinMarginBytes, kMargin);
 }
 
 RAD_TEST_MAIN()

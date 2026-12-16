@@ -21,6 +21,20 @@ def manifest_identity(package):
     return {"version": version, "commit": commit, "dirty": dirty, "kind": "package"}
 
 
+def manifest_variant(package):
+    """MANIFEST.json's "variant" ("" for the normal package): update.ps1 keeps a variant's check cache
+    in update-check-<variant>.json, and treats a malformed name as "invalid-variant" as here."""
+    try:
+        variant = json.loads((package / "MANIFEST.json").read_text(encoding="utf-8-sig")).get("variant", "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    if not variant:
+        return ""
+    if not isinstance(variant, str) or not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", variant):
+        return "invalid-variant"
+    return variant
+
+
 def app_identity(package):
     checkout = package.parent
     if not (checkout / ".git").exists():
@@ -58,7 +72,9 @@ class Updates:
         self.updater = package / "libexec/brilliance/update.ps1"
         self.settings_file = self.root / "user/settings.json"
         local = app.user / "dashboard/cache" if desktop else os.environ.get("LOCALAPPDATA")
-        self.cache_file = Path(local) / "Brilliance/update-check.json" if local else None
+        variant = manifest_variant(package)
+        leaf = "update-check-%s.json" % variant if variant else "update-check.json"
+        self.cache_file = Path(local) / "Brilliance" / leaf if local else None
         self.offer_stamp = None
         self.install_progress = ""
 
@@ -205,10 +221,10 @@ class Updates:
                         raise ValueError("Finish or cancel the active BetterBench run before updating.")
                     self.app.refresh()
                     if not drain and (self.app.process or self.app.stage in ("launching", "downloading", "stopping")):
-                        raise ValueError("Confirm that Brilliance may stop its managed model before installing.")
+                        raise ValueError("Confirm that Brilliance may stop the running model before installing.")
                     self.app.closing = gated = True
                 if not self.app.start_drain():
-                    raise ValueError(self.app.message or "Radiance is still running. Retry after it stops.")
+                    raise ValueError(self.app.message or "A model is still running. Retry after it stops.")
                 result = self.install_package(offered["confirmation"])
                 if result.returncode == 3:
                     with self.lock:
@@ -230,8 +246,7 @@ class Updates:
                     self.phase = "installed"
             except (OSError, ValueError, subprocess.TimeoutExpired) as error:
                 if gated:
-                    with self.app.lock:
-                        self.app.closing = False
+                    self.app.resume_after_failed_update()
                 self.failed(error)
 
     def install_package(self, confirmation):

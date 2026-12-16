@@ -1211,6 +1211,11 @@ const std::vector<ConfigOpt>& config_opts() {
                 "I/O mode for --checkpoint-dir: direct (default, O_DIRECT)\n"
                 "                                    or buffered (Linux page cache)",
                 &Config::checkpoint_io, { "direct", "buffered" }, "direct or buffered"),
+        opt_int("--checkpoint-staging-slots", "N",
+                "pinned staging ring depth for --checkpoint-dir (2..32,\n"
+                "                                    default 2); larger rings prevent dropped checkpoints under\n"
+                "                                    fast prefill or concurrent requests",
+                &Config::checkpoint_staging_slots, 2, 32),
         opt_flag("--no-prefix-cache", "disable prefix caching", &Config::prefix_cache, false,
                 [](const Config& c) { return std::string(c.prefix_cache ? "not given: prefix caching on" : "prefix caching off"); }),
         opt_flag("--checkpoint-draft-window",
@@ -1529,6 +1534,11 @@ const std::vector<ConfigOpt>& config_opts() {
                     return c.override_add_bos < 0 ? std::string("the container's")
                                                   : std::string(c.override_add_bos ? "true" : "false");
                 }),
+        opt_str("--voice-dir", "PATH",
+                "a speech model's voice library: <name>.wav clips and a prompt_text file\n"
+                "                                    of <name>|<transcript> lines. A request's `voice` naming one\n"
+                "                                    clones it; GET /v1/audio/voices lists them",
+                &Config::voice_dir, "none"),
         opt_samp_f("--temp", "F", "default temperature for requests that do not set one",
                 "temperature", &Config::sample_temp),
         opt_custom("--top-k", "N",
@@ -1567,7 +1577,7 @@ const std::vector<ConfigOpt>& config_opts() {
                 "default `thinking_token_budget` for chat requests that do not set one: at\n"
                 "                                    N reasoning tokens the reasoning block is closed and the answer follows,\n"
                 "                                    so a client's max_tokens is not spent on reasoning alone. Unset is no\n"
-                "                                    limit. Needs a reasoning block that ends in one token, as </think> is",
+                "                                    limit. Needs a reasoning block that ends in 1 to 8 tokens; </think> is one",
                 &Config::thinking_token_budget, 0, INT32_MAX,
                 [](const Config& c) { return c.thinking_token_budget < 0 ? std::string("none") : num_s(c.thinking_token_budget); }),
         opt_bool("--defer-think-grammar", "MODE",
@@ -1576,6 +1586,15 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    GBNF mask walks while reasoning, O(1) EOG suppression, bit-exact\n"
                 "                                    parity with eager masking); off forces eager masking from token 0",
                 &Config::defer_think_grammar, "on", "off"),
+        /* Brilliance (issue #26): upstream's fixed 64 MiB (gbnf_internal.h, kMaxPlanBytes) as a
+         * setting; the ceiling is measured (REFERENCE.md). Kept in step with sample/gbnf.h by a
+         * static_assert in engine_bringup.cpp. */
+        opt_int("--grammar-mask-limit", "MIB",
+                "the MiB one compiled grammar's precomputed token masks may hold, 64 (default)\n"
+                "                                    to 256. A tool-calling request whose tool grammar needs more is refused\n"
+                "                                    naming this setting. Each compiled grammar stays cached: a raised limit\n"
+                "                                    lets the cache hold two such grammars (twice the limit)",
+                &Config::grammar_mask_limit, 64, 256),
         opt_samp_of("--typical-p", "F",
                 "default typical_p, (0, 1]. This flag and the eleven below set the default\n"
                 "                                    for requests that do not name the field; a request that names it wins",
@@ -1895,12 +1914,14 @@ const std::vector<ConfigOpt>& config_opts() {
                 [](const Config& c) { return fmt("%.4g", c.expert_pin_top); }),
         opt_str_enum("--draft-expert-placement", "PLACEMENT",
                 "where a draft head's (MTP/DSpark) routed experts live.\n"
+                "                                    `vram` pins all drafter experts permanently resident on the card\n"
+                "                                    (heat and KV lending never demote them to PCIe).\n"
                 "                                    `host` pins them in the host pool before any strategy runs, read in\n"
                 "                                    place like a pooled expert: the drafter's experts fit beside a trunk\n"
                 "                                    that already fills the card, instead of the strategy having to make\n"
                 "                                    room on the card. `auto` (the default) leaves them to the strategy",
-                &Config::draft_expert_placement, { "auto", "host" },
-                "auto or host", &Config::draft_expert_placement_given),
+                &Config::draft_expert_placement, { "auto", "vram", "host" },
+                "auto, vram or host", &Config::draft_expert_placement_given),
         opt_flag("--live",
                 "the live view: cards, throughput, draft acceptance, the expert plane.\n"
                 "                                    Redirected it prints one greppable key=value line instead",

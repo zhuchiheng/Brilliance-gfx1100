@@ -11,8 +11,9 @@
 #include "rad_builder.h"
 
 #include <cstring>
-#include <dlfcn.h>
+#include "../core/plugin/plugin_dlopen.h"
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <set>
 #include <string>
@@ -110,20 +111,35 @@ TEST(the_shipped_architectures_load_with_distinct_selection_keys) {
 /* Every built plugin module across kernels, architectures and quantizers must resolve symbols
  * eagerly under dlopen(RTLD_NOW | RTLD_LOCAL) and pass ABI version checks. */
 TEST(every_built_plugin_dlopens_eagerly_with_rtld_now) {
+    std::map<std::string, std::set<std::string>> directories;
 #if defined(_WIN32)
     constexpr const char* extension = ".dll";
+    std::ifstream manifest(home() + "/../shipped-plugins.txt");
+    REQUIRE(manifest);
+    for (std::string line; std::getline(manifest, line); ) {
+        const std::filesystem::path file(line);
+        CHECK(directories[file.parent_path().string()].insert(file.filename().string()).second);
+    }
+    REQUIRE(!directories.empty());
 #else
     constexpr const char* extension = ".so";
+    for (const char* sub : { "kernels", "architectures", "quantizers" }) directories[dir_of(sub)];
 #endif
     int opened = 0;
-    for (const char* sub : { "kernels", "architectures", "quantizers" }) {
-        const std::string dir = dir_of(sub);
+    for (auto& [dir, expected] : directories) {
+#ifdef _WIN32
+        fprintf(stderr, "    checking %zu Windows SDK plugins under %s\n", expected.size(), dir.c_str());
+        REQUIRE(std::filesystem::is_directory(dir));
+#endif
         if (!std::filesystem::is_directory(dir)) continue;
         for (const auto& entry : std::filesystem::directory_iterator(dir)) {
             if (!entry.is_regular_file() || entry.path().extension() != extension) continue;
+#ifdef _WIN32
+            CHECK_EQ(expected.erase(entry.path().filename().string()), size_t(1));
+#endif
             const std::string path = entry.path().string();
             dlerror();
-            void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+            void* h = rad::plugin_dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
             if (!h) {
                 const char* err = dlerror();
                 fprintf(stderr, "    dlopen(RTLD_NOW) failed for %s: %s\n",
@@ -149,10 +165,26 @@ TEST(every_built_plugin_dlopens_eagerly_with_rtld_now) {
             dlclose(h);
             ++opened;
         }
+        for (const auto& missing : expected) fprintf(stderr, "    missing %s/%s\n", dir.c_str(), missing.c_str());
+        CHECK(expected.empty());
     }
     if (opened == 0) ARTIFACT_MISSING("no plugin modules under " + home());
     CHECK(opened >= 50);
 }
+
+#ifdef _WIN32
+TEST(looper_and_stock_report_distinct_versions_in_first_home_order) {
+    const std::string looper = home() + "/../radiance_home_looper/architectures";
+    const std::string stock = dir_of("architectures");
+    for (bool first : {true, false}) {
+        Registry registry;
+        CHECK_OK(registry.load_dirs({first ? looper : stock, first ? stock : looper}, {}));
+        const auto* plugin = registry.plugin("qwen4exp_fp8");
+        REQUIRE(plugin);
+        CHECK((plugin->version.find("+looper") != std::string::npos) == first);
+    }
+}
+#endif
 
 /* Real Builder + Registry resolution across shipped kernel plugins: verifies that every op row
  * in libref/libavx has a valid schema, that Builder::decl_op(..., optional=true) returns
@@ -452,11 +484,129 @@ TEST(libr4ds_rows_that_chain_acquire_for_themselves) {
     }
 }
 
+/* Brilliance: libr4d_ernie55 (plugin/ernie55, RadianceErnie55's library) is built into a plugin home of its
+ * own (radiance_home_ernie55 beside radiance_home), so the stock home never holds it; win\serve.ps1 puts that
+ * home first for a profile whose kernels: list names it. Over that search path it loads beside libr4d in the
+ * order the ERNIE profiles name them (kernels: libr4d_ernie55,libr4d,...): its rows come first, an op only it
+ * implements is served by it, and it declares no collective: ERNIE's all-reduce stays libr4d's, whose DLL
+ * core finds by name. */
+TEST(libr4d_ernie55_ranks_ahead_of_libr4d_and_leaves_it_the_collectives) {
+#ifndef RAD_TEST_HAS_LIBR4D_ERNIE55
+    SKIP("this build makes no libr4d_ernie55");
+#endif
+    namespace fs = std::filesystem;
+    CHECK(!fs::exists(dir_of("kernels") + "/libr4d_ernie55.dll") && !fs::exists(dir_of("kernels") + "/libr4d_ernie55.so"));
+    const std::string ernie = home() + "/../radiance_home_ernie55/kernels";
+    Registry r;
+    const int st = r.load_dirs({ ernie, dir_of("kernels") }, { "libr4d_ernie55", "libr4d", "libref" });
+    if (!r.plugin("libr4d_ernie55") || !r.plugin("libr4d")) {
+        (void)st;
+        ARTIFACT_MISSING("libr4d_ernie55 under " + ernie + " and libr4d under " + dir_of("kernels"));
+    }
+    CHECK(r.plugin("libr4d_ernie55")->order < r.plugin("libr4d")->order);
+    int own = 0;
+    for (const KernelRow& k : r.rows()) {
+        if (k.plugin != "libr4d_ernie55") continue;
+        ++own;
+        CHECK(!k.collective);
+        if (k.collective) fprintf(stderr, "    %s is a collective row\n", k.info->name);
+    }
+    CHECK(own > 0);
+    for (const char* op : { "hca_q_norm_rope", "hca_irope_vha_partial", "vha_finish_had_quant_i8g" }) {
+        const std::vector<const KernelRow*>* rows = r.rows_for(op);
+        REQUIRE(rows != nullptr);
+        REQUIRE(!rows->empty());
+        CHECK_EQ(rows->front()->plugin, std::string("libr4d_ernie55"));
+    }
+    const std::vector<const KernelRow*>* ar = r.rows_for("all_reduce");
+    REQUIRE(ar != nullptr);
+    for (const KernelRow* k : *ar) CHECK(k->plugin != "libr4d_ernie55");
+}
+
+/* Brilliance: libr4d_qwen4 (plugin/qwen4, RadianceQwen4's two libr4d units) is built into a plugin home of its
+ * own (radiance_home_qwen4), which win\serve.ps1 puts first only for a profile whose kernels: list names it.
+ * It is a delta library: every row it declares is one of libr4d's, with the same name, op and priority, so a
+ * call either takes the plugin's build of the row libr4d would have offered or falls through to libr4d. It
+ * declares no collective (the all-reduce stays libr4d's), and the hyper-connection ops come from it first. */
+TEST(libr4d_qwen4_is_a_subset_of_libr4d_ranked_ahead_of_it) {
+#ifndef RAD_TEST_HAS_LIBR4D_QWEN4
+    SKIP("this build makes no libr4d_qwen4");
+#endif
+    namespace fs = std::filesystem;
+    CHECK(!fs::exists(dir_of("kernels") + "/libr4d_qwen4.dll") && !fs::exists(dir_of("kernels") + "/libr4d_qwen4.so"));
+    const std::string qwen4 = home() + "/../radiance_home_qwen4/kernels";
+    Registry r;
+    const int st = r.load_dirs({ qwen4, dir_of("kernels") }, { "libr4d_qwen4", "libr4d", "libref" });
+    if (!r.plugin("libr4d_qwen4") || !r.plugin("libr4d")) {
+        (void)st;
+        ARTIFACT_MISSING("libr4d_qwen4 under " + qwen4 + " and libr4d under " + dir_of("kernels"));
+    }
+    CHECK(r.plugin("libr4d_qwen4")->order < r.plugin("libr4d")->order);
+    int own = 0;
+    for (const KernelRow& k : r.rows()) {
+        if (k.plugin != "libr4d_qwen4") continue;
+        ++own;
+        CHECK(!k.collective);
+        bool twin = false;
+        for (const KernelRow& s : r.rows())
+            if (s.plugin == "libr4d" && !strcmp(s.info->name, k.info->name)) {
+                twin = !strcmp(s.info->op, k.info->op) && s.info->priority == k.info->priority;
+                break;
+            }
+        CHECK(twin);
+        if (!twin) fprintf(stderr, "    %s (%s) has no libr4d row of the same name, op and priority\n", k.info->name, k.info->op);
+    }
+    CHECK(own > 0);
+    for (const char* op : { "hc_read", "hc_write_read", "hc_enter", "gemm_nt_q_multi" }) {
+        const std::vector<const KernelRow*>* rows = r.rows_for(op);
+        REQUIRE(rows != nullptr);
+        REQUIRE(!rows->empty());
+        CHECK_EQ(rows->front()->plugin, std::string("libr4d_qwen4"));
+    }
+    const std::vector<const KernelRow*>* ar = r.rows_for("all_reduce");
+    REQUIRE(ar != nullptr);
+    for (const KernelRow* k : *ar) CHECK(k->plugin != "libr4d_qwen4");
+}
+
+#ifdef RAD_TEST_HAS_OPENCAST
+TEST(opencast_is_isolated_and_registers_cast_rows) {
+    CHECK(!std::filesystem::exists(dir_of("kernels") + "/opencast.dll"));
+    Registry registry;
+    std::vector<std::string> libraries = {"opencast", "libref"};
+#ifdef RAD_TEST_HAS_LIBR4D
+    libraries.insert(libraries.begin() + 1, "libr4d");
+#endif
+    CHECK_OK(registry.load_dirs({home() + "/../radiance_home_opencast/kernels", dir_of("kernels")}, libraries));
+    REQUIRE(registry.plugin("opencast") != nullptr);
+    REQUIRE(registry.plugin("libref") != nullptr);
+    CHECK(registry.plugin("opencast")->order < registry.plugin("libref")->order);
+    for (const char* op : {"hc_cast_route", "hc_cast_add", "hc_token_gate_eval", "hc_token_gate_add", "hc_cast_tgate_add"}) {
+        REQUIRE(registry.schema(op) != nullptr);
+        const auto* rows = registry.rows_for(op);
+        REQUIRE(rows != nullptr);
+        int hosts = 0, devices = 0;
+        for (const auto* row : *rows) {
+            if (row->plugin != "opencast") continue;
+            CHECK(!row->collective);
+            CHECK_EQ(row->info->priority, 200);
+            hosts += row->info->domain == RAD_DOMAIN_HOST;
+            devices += row->info->domain == RAD_DOMAIN_DEVICE;
+        }
+        CHECK_EQ(hosts, 1);
+#ifdef RAD_TEST_OPENCAST_DEVICE
+        CHECK_EQ(devices, 1);
+#else
+        CHECK_EQ(devices, 0);
+#endif
+    }
+}
+#endif
+
 /* Host-side parameter and alignment guards on HIP kernel plugins must refuse unsupported
  * parameters and misaligned buffers before launching any device kernel. */
 TEST(hip_kernel_plugins_reject_unsupported_params_and_misaligned_inputs) {
     auto find_launch = [](const std::string& so, const char* kname) -> std::pair<void*, RadLaunchFn> {
-        void* h = dlopen(so.c_str(), RTLD_NOW | RTLD_LOCAL);
+        void* h = rad::plugin_dlopen(so.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!h) return { nullptr, nullptr };
         auto cnt_fn = (int (*)(void))dlsym(h, "rad_kernel_count");
         auto at_fn  = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
@@ -622,6 +772,155 @@ TEST(hip_kernel_plugins_reject_unsupported_params_and_misaligned_inputs) {
         ++checked;
     }
     if (checked == 0) SKIP("no HIP kernel plugins built here");
+}
+
+TEST(qwenimageeditplus_shipped_graph_matches_host_collective_schema) {
+    Registry registry;
+    REQUIRE_OK(registry.load_dir(dir_of("kernels"), { "libavx", "libref" }));
+    REQUIRE_OK(registry.load_dir(dir_of("architectures"), { "qwenimageeditplus" }));
+    const Plugin* plugin = registry.plugin("qwenimageeditplus");
+    REQUIRE(plugin && plugin->arch_declare);
+    const char* keys[] = {
+        "text_config.rope_scaling.mrope_section", "vision_config.depth", "vision_config.hidden_size",
+        "vision_config.intermediate_size", "vision_config.num_heads", "vision_config.patch_size",
+        "vision_config.temporal_patch_size", "vision_config.spatial_merge_size", "vision_config.window_size",
+        "vision_config.out_hidden_size", "transformer.num_layers", "transformer.attention_head_dim",
+        "transformer.num_attention_heads", "transformer.intermediate_size", "transformer.in_channels",
+        "transformer.axes_dims_rope", "pipeline.default_steps", "pipeline.default_cfg", "scheduler.shift",
+        "scheduler.use_dynamic_shifting", "scheduler.time_shift_type", "scheduler.base_shift",
+        "scheduler.max_shift", "scheduler.base_image_seq_len", "scheduler.max_image_seq_len",
+        "scheduler.shift_terminal", "vae.latents_mean", "vae.latents_std"
+    };
+    const char* values[] = {
+        "16 24 24", "2", "256", "512", "4", "14", "2", "2", "112", "1792", "2", "128", "2", "512",
+        "64", "16 56 56", "40", "4.0", "1.0", "1", "exponential", "0.5", "0.9", "256", "8192", "0.02",
+        "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0", "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+    };
+    static_assert(sizeof(keys) == sizeof(values));
+    RadModelMeta meta{};
+    meta.arch_id = "qwenimageeditplus";
+    meta.name = "test-qwen-image-edit-plus";
+    meta.quant = "";
+    meta.n_layers = 2;
+    meta.n_head = 14;
+    meta.n_head_kv = 2;
+    meta.head_dim = 128;
+    meta.n_embd = 1792;
+    meta.n_ff = 512;
+    meta.n_vocab = 152064;
+    meta.n_ctx_train = 128000;
+    meta.rms_eps = 1e-6f;
+    meta.rope_theta = 1e6f;
+    meta.rope_scale = 1.0f;
+    meta.n_kv = (int)(sizeof(keys) / sizeof(keys[0]));
+    meta.kv_key = keys;
+    meta.kv_val = values;
+    for (int world : {1, 2}) for (int rank = 0; rank < world; ++rank) {
+        RadBuildCtx ctx{};
+        ctx.rank = rank;
+        ctx.world_size = world;
+        ctx.max_tok = 16384;
+        ctx.max_seqs = 2;
+        ctx.max_ctx = 2048;
+        ctx.gen_max_pixels = 1024 * 1024;
+        ctx.gen_max_refs = 1;
+        ctx.max_enc_patches = 1024;
+        Builder builder(registry, meta, ctx);
+        builder.set_instances(false);
+        builder.set_sources([](const std::string& name, const Program&, WeightSource* out) -> int {
+            const bool text = name == "te.blk.0.attn_qkv.weight";
+            if (!text && name != "dit.blk.0.img_qkv.weight") return RAD_E_NOTFOUND;
+            out->enc = rad_enc_plain(RAD_BF16);
+            out->rank = 2;
+            out->shape[0] = text ? 2304 : 768;
+            out->shape[1] = text ? 1792 : 256;
+            return RAD_OK;
+        });
+        REQUIRE_OK(plugin->arch_declare((RadBuilder*)&builder, &meta, &ctx));
+        REQUIRE_OK(builder.finish());
+        CHECK(builder.errors().empty());
+        int reductions = 0;
+        for (const auto& op : builder.program().ops) {
+            if (op.op != "all_reduce") continue;
+            CHECK(op.schema == registry.schema("all_reduce"));
+            ++reductions;
+        }
+        CHECK_EQ(reductions, world == 1 ? 0 : 12);
+    }
+}
+
+TEST(qwen4exp_unfused_injections_have_private_space_in_the_packed_arena) {
+    Registry registry;
+    REQUIRE_OK(registry.load_dir(dir_of("kernels"), { "libref" }));
+    REQUIRE_OK(registry.load_dir(dir_of("architectures"), { "qwen4exp_fp8" }));
+    const Plugin* plugin = registry.plugin("qwen4exp_fp8");
+    REQUIRE(plugin && plugin->arch_declare);
+    const char* keys[] = {
+        "full_attention_interval", "hc_count", "hc_lowrank", "linear_conv_kernel_dim",
+        "linear_key_head_dim", "linear_num_key_heads", "linear_num_value_heads",
+        "linear_value_head_dim", "num_experts", "num_experts_per_tok", "partial_rotary_factor",
+        "shared_expert_intermediate_size", "output_gate_type", "indexer_budget",
+        "indexer_compress_ratio", "indexer_head_dim", "indexer_n_heads",
+    };
+    const char* values[] = {
+        "4", "4", "256", "4", "128", "16", "32", "128", "32", "8", "0.25", "512", "sigmoid",
+        "2048", "4", "128", "4",
+    };
+    static_assert(std::size(keys) == std::size(values));
+    RadModelMeta meta{};
+    meta.arch_id = "qwen4exp";
+    meta.name = "test-qwen4";
+    meta.quant = "";
+    meta.n_layers = 4;
+    meta.n_embd = 2048;
+    meta.n_head = 16;
+    meta.n_head_kv = 2;
+    meta.head_dim = 256;
+    meta.n_ff = 512;
+    meta.n_vocab = 248320;
+    meta.n_ctx_train = 262144;
+    meta.rms_eps = 1e-6f;
+    meta.rope_theta = 1e7f;
+    meta.rope_scale = 1.0f;
+    meta.n_kv = (int)std::size(keys);
+    meta.kv_key = keys;
+    meta.kv_val = values;
+    RadBuildCtx ctx{};
+    ctx.world_size = 1;
+    ctx.max_tok = 64;
+    ctx.max_seqs = 2;
+    ctx.max_ctx = 65536;
+    Builder builder(registry, meta, ctx);
+    builder.set_instances(false);
+    const char* key = "RADIANCE_HC_WRITE_READ";
+    const char* previous = std::getenv(key);
+    const std::string saved = previous ? previous : "";
+    REQUIRE_EQ(::setenv(key, "0", 1), 0);
+    const int status = plugin->arch_declare(&builder, &meta, &ctx);
+    REQUIRE_EQ(previous ? ::setenv(key, saved.c_str(), 1) : ::unsetenv(key), 0);
+    REQUIRE_OK(status);
+    REQUIRE_OK(builder.finish());
+    auto& program = builder.program();
+    for (const auto& op : program.ops) CHECK(op.op != "hc_write_read");
+    BufPlanReport plan;
+    REQUIRE_OK(plan_buffers(program, &plan));
+    CHECK_EQ(plan.peak_live, 20280576LL);
+    CHECK_EQ(plan.transient_bytes, plan.peak_live);
+    CHECK_EQ(program.arena_bytes, 20281344LL);
+    int injections = 0;
+    for (const auto& gain : program.buffers) {
+        if (gain.name != "hc_inj" && gain.name != "hc_inj2") continue;
+        ++injections;
+        CHECK_EQ(gain.first_def, 0);
+        CHECK_EQ(gain.last_use, (int)program.ops.size() - 1);
+        CHECK_EQ(gain.bytes, 512);
+        for (const auto& other : program.buffers) {
+            if (&other == &gain || !other.bytes || other.decl.domain != gain.decl.domain) continue;
+            CHECK(gain.arena_offset + gain.bytes <= other.arena_offset ||
+                  other.arena_offset + other.bytes <= gain.arena_offset);
+        }
+    }
+    CHECK_EQ(injections, 2);
 }
 
 /* Every shipped quantiser plugin loads with no clash: quantiser names are unique across plugins,

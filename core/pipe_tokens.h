@@ -1,4 +1,4 @@
-/* core/pipe_tokens.h -- the committed tokens of a pipeline-parallel PROTOTYPE's decode, from the
+/* core/pipe_tokens.h -- PP2XTP2 (hugypufy), whole file: the committed tokens of a pipeline-parallel PROTOTYPE's decode, from the
  * engine that holds a model's last layers to the one that holds its first (RADIANCE_PIPE_STAGE).
  *
  * Ported from hugypufy/radiance, branch pp2xtp2 (Apache-2.0), the work of hugypufy; Brilliance
@@ -47,7 +47,7 @@ struct PipeTokens {
     static constexpr uint64_t kMagic = 0x524144544f4b454eull;   /* "RADTOKEN" */
     static constexpr int      kRing  = 64;
     static constexpr int      kMax   = 256;                     /* a step's logit rows at most */
-    static constexpr int kDraft = 8; /* a draft chain's maximum length for the next step */
+    static constexpr int kDraft = 16; /* max drafts per sequence per step (DFlash1/2 block 16, MTP <= 15) */
     struct Out {
         int32_t tok;                  /* the token committed after the accepted drafts */
         int32_t acc;                  /* drafts accepted */
@@ -60,7 +60,7 @@ struct PipeTokens {
         Out               e[kMax];
     };
     struct Header {
-        uint64_t           magic, ring, max;
+        uint64_t           magic, ring, max, draft;
         volatile uint64_t  taken;      /* records the first stage has read */
         volatile uint64_t  plan_taken; /* plans the mirror has applied */
     };
@@ -152,8 +152,9 @@ struct PipeTokens {
             return RAD_E_IO;
         }
         if (sec.created && __atomic_load_n(&h()->magic, __ATOMIC_ACQUIRE) == 0) {
-            h()->ring = (uint64_t)kRing;
-            h()->max  = (uint64_t)kMax;
+            h()->ring  = (uint64_t)kRing;
+            h()->max   = (uint64_t)kMax;
+            h()->draft = (uint64_t)kDraft;
             __atomic_store_n(&h()->taken, (uint64_t)0, __ATOMIC_RELEASE);
             __atomic_store_n(&h()->plan_taken, (uint64_t)0, __ATOMIC_RELEASE);
             __atomic_store_n(&h()->magic, kMagic, __ATOMIC_RELEASE);
@@ -162,7 +163,8 @@ struct PipeTokens {
             while (__atomic_load_n(&h()->magic, __ATOMIC_ACQUIRE) != kMagic && pipe::now_ms() - t0 < 2000)
                 std::this_thread::yield();
         }
-        if (h()->magic != kMagic || h()->ring != (uint64_t)kRing || h()->max != (uint64_t)kMax) {
+        if (h()->magic != kMagic || h()->ring != (uint64_t)kRing ||
+            h()->max != (uint64_t)kMax || h()->draft != (uint64_t)kDraft) {
             std::snprintf(why, sizeof why, "%s holds another layout", pipe::object_name("tok").c_str());
             return RAD_E_STATE;
         }

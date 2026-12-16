@@ -14,7 +14,7 @@
 # gives m300 a mean KL of 0.02393 and 95.60% top-1 agreement against bf16 over 160 documents, and
 # the IQR u3 file 0.01777 and 96.37%. hy4-2card (u3, drafter off) stays for the closer file.
 #
-# The routed experts are served by the ktqi kernels (plugin/ktqi, keptn42's radiance-ktq, built into
+# The routed experts are served by the ktqi kernels (plugin/ktq, keptn42's radiance-ktq, built into
 # Brilliance since 0.4.1): each card holds a 768-column share of each expert it keeps, read by
 # moe_ktq_gate_up / moe_ktq_down over the bf16 activation.
 #
@@ -31,9 +31,10 @@
 #   num-speculative-tokens 5 ...  DFly2, the container's block drafter: five draft positions, coupled
 #                                 to the verify, traversal verify, an adaptive and load-aware depth,
 #                                 and SuffixDecoding beside it. Drafting changes greedy text (SUPPORT.md,
-#                                 known issues): the verify's kernel forms round differently from a
-#                                 one-row step; BRILLIANCE_EXACT_VERIFY=1 makes it identical at a
-#                                 decode cost.
+#                                 known issue 5): the verify's kernel forms round differently from a
+#                                 one-row step. On two cards BRILLIANCE_EXACT_VERIFY=1 does not make
+#                                 it identical (2026-12-13; it does on hy4-4card-m410); for text that
+#                                 matches plain decoding, use -Draft off.
 #   tp-wire: exact, p2p: off      the collectives carry exact bf16 through pinned host memory (no
 #                                 peer-to-peer on Windows). The iHC junction runs unfused on Windows.
 #   ngram-placement: disk         the 60.24 GiB Engram tables stay in the container's file mapping

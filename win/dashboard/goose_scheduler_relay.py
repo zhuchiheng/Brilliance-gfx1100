@@ -37,7 +37,7 @@ class SchedulerRadianceRelay:
         config = checked_path(root, "config", "custom_providers", SCHEDULER_RADIANCE_PROVIDER + ".json")
         config.parent.mkdir(parents=True, exist_ok=True)
         store_json(config, {
-            "name": SCHEDULER_RADIANCE_PROVIDER, "engine": "openai", "display_name": "Brilliance Radiance (scheduled)",
+            "name": SCHEDULER_RADIANCE_PROVIDER, "engine": "openai", "display_name": "Brilliance (local, scheduled)",
             "base_url": f"http://127.0.0.1:{self.port}", "base_path": SCHEDULER_RADIANCE_PATH.lstrip("/"),
             "api_key_env": RELAY_KEY, "requires_auth": True, "dynamic_models": False,
             "supports_streaming": False,
@@ -111,14 +111,14 @@ class SchedulerRadianceRelay:
         session = handler.headers.get(SCHEDULER_SESSION_HEADER, "")
         auth = handler.headers.get("Authorization", "")
         if not handler.allowed(False) or not self.authenticated(auth) or not SESSION_ID.fullmatch(session):
-            self.message(handler, 403, "Scheduled Radiance access is unavailable.")
+            self.message(handler, 403, "Scheduled local model access is unavailable.")
             return
         try:
             binding = self.app.scheduler.local_run(session, SCHEDULER_RADIANCE_PROVIDER)
         except GooseError:
             binding = None
         if binding is None:
-            self.message(handler, 403, "There is no active approved Radiance schedule for this session.")
+            self.message(handler, 403, "There is no active approved local schedule for this session.")
             return
         schedule_id, model, active_sessions = binding
         body = handler.read_body(BODY_LIMIT)
@@ -164,7 +164,7 @@ class SchedulerRadianceRelay:
             conn.request("POST", "/v1/chat/completions", json.dumps(body).encode(), headers)
             with conn.getresponse() as response:
                 if response.status != 200:
-                    self.message(handler, response.status, "Radiance rejected the scheduled request.")
+                    self.message(handler, response.status, "The local server rejected the scheduled request.")
                     return
                 handler.respond(200, None, response.getheader("Content-Type") or "application/json")
                 started = True
@@ -176,7 +176,7 @@ class SchedulerRadianceRelay:
             if changed:
                 self.skip(schedule_id, session, model, "engine_changed")
             if not started:
-                self.message(handler, 409 if changed else 502, "Radiance disconnected during the scheduled run.")
+                self.message(handler, 409 if changed else 502, "The local server disconnected during the scheduled run.")
         finally:
             conn.close()
             with self.app.lock:

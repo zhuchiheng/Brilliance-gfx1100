@@ -29,7 +29,12 @@
 #   num-speculative-tokens: 7,    DSpark proposes one block of seven tokens (the only depth the plugin runs);
 #   draft-window: adaptive        the window follows each sequence's acceptance (eniga's setting; greedy
 #                                 text is then not repeatable token for token between runs).
-#   deterministic: true           placement fixed at load.
+#   deterministic: true           placement fixed at load. It does not make drafted greedy text repeat:
+#                                 while the adaptive window settles, the first few answers of a load can
+#                                 differ from each other, from later ones and from -Draft off (on the
+#                                 checks of 2026-12-13 the first three answers to one prompt varied, and
+#                                 later ones matched -Draft off's text; SUPPORT.md, known issue 5). For
+#                                 text that repeats from the first request, use -Draft off.
 #   prefill-stage: on, expert-profile: ernie55-expert-profile.json (beside this file), weight-prefetch: off
 #                                 as ernie55-4card (the expert profile was recorded on gostar77's container
 #                                 of the same model; placement only).
@@ -54,7 +59,7 @@
 server:
   host: 127.0.0.1
   port: 8000
-  kernels: libr4d
+  kernels: libr4d_ernie55,libr4d
 scheduler:
   load-timeout: 1200s
 models:

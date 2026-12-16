@@ -224,7 +224,7 @@ struct IPrefixCache {
      * releases everything the cache held before `step_holds` counted, and keeps the last
      * `keep_handed` snapshots handed out and `keep_reserved` save targets: the step in flight
      * restores from the ones and saves into the others. The default is begin_step(). */
-    virtual void begin_step_keep(size_t keep_handed, size_t keep_reserved) {
+    virtual void begin_step_keep(size_t keep_handed, size_t keep_reserved) {  // PP2XTP2: hugypufy
         (void)keep_handed;
         (void)keep_reserved;
         begin_step();
@@ -691,7 +691,7 @@ struct PCBinding final : IPrefixCache {
         return want;
     }
     void begin_step() override { m->begin_step(); }
-    void begin_step_keep(size_t keep_handed, size_t keep_reserved) override {
+    void begin_step_keep(size_t keep_handed, size_t keep_reserved) override {  // PP2XTP2: hugypufy
         m->begin_step_keep(keep_handed, keep_reserved);
     }
     void step_holds(size_t* handed, size_t* reserved) const override { m->step_holds(handed, reserved); }

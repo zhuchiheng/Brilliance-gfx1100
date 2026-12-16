@@ -73,6 +73,22 @@ run() {   # run LOG CMD... -- quiet unless it fails
 
 say "installing $B into $P"
 run "$W/logs/install.log" cmake --install "$B" --prefix "$P"
+sdk_dir=
+if [ -n "$WIN" ]; then
+  run "$W/logs/sdk.log" cmake -S "$S/tests/oot_sdk" -B "$W/sdk" -G "$GEN" -DSDK_PREFIX="$P" -DCMAKE_PREFIX_PATH="$P;$ROCM_PATH"
+  sdk_dir=$(cat "$W/sdk/sdk-dir.txt")
+  mkdir -p "$W/vanilla"
+  if cmake -S "$S/tests/oot_sdk" -B "$W/sdk" -G "$GEN" -DSDK_PREFIX="$W/vanilla" > "$W/logs/stale-sdk.log" 2>&1 ||
+     ! grep -q 'Expected Brilliance SDK ABI 1' "$W/logs/stale-sdk.log"; then
+    fail "cached radiance_DIR outside the requested prefix was accepted"
+  fi
+  cp "$sdk_dir/radiance-config-version.cmake" "$W/vanilla/"
+  echo 'set(RADIANCE_ABI_VERSION 50)' > "$W/vanilla/radiance-config.cmake"
+  if cmake -S "$S/tests/oot_sdk" -B "$W/bad-sdk" -G "$GEN" -DSDK_PREFIX="$W/vanilla" > "$W/logs/bad-sdk.log" 2>&1 ||
+     ! grep -q 'Expected Brilliance SDK ABI 1' "$W/logs/bad-sdk.log"; then
+    fail "vanilla Radiance 50 prefix did not trigger Brilliance SDK refusal"
+  fi
+fi
 
 # The libraries have many sources and build one at a time at the build's full width. An
 # architecture or a bundled plugin is one or two large translation units, which no -j speeds up, and
@@ -111,14 +127,15 @@ for d in "$S"/arch/*/ "$S"/plugin/*/; do
   # not compared: the tree's home has no copy of it. A device library there is built with the
   # others below.
   case "$d" in
-    # The KTQ bundle also makes qwen4_ktq on host builds, where ktqi itself is absent.
-    "$S"/plugin/ktqi/)
+    # The KTQ bundle (radiance-ktq, plugin/ktq: named for the project, not a plugin) makes ktqi,
+    # qwen4_ktq and bailing_ktq. A host build makes qwen4_ktq, where ktqi itself is absent.
+    "$S"/plugin/ktq/)
       in_tree_home ktqi || in_tree_home qwen4_ktq || continue ;;
     "$S"/plugin/*)
       name=$(basename "$d")
       if ! in_tree_home "$name"; then
         # The KTQ directory also builds the Qwen4 architecture on host-only configurations.
-        [ "$name" = ktqi ] && in_tree_home qwen4_ktq || continue
+        [ "$name" = ktq ] && in_tree_home qwen4_ktq || continue
       fi
       is_dev "$name" && continue ;;
   esac
@@ -137,8 +154,8 @@ PP="$P"
 # Brilliance: on Windows the HIP compiler arrives through HIPCXX (above), not on the command line.
 HIPX=""
 [ -n "$HIPC" ] && [ -z "$WIN" ] && HIPX="-DCMAKE_HIP_COMPILER=$HIPC"
-build_one() {   # build_one DIR JOBS -- configure and build one plugin directory
-  d=$1; n=$(basename "$d")
+build_one() {   # build_one DIR JOBS [HOME] -- configure and build one plugin directory (installed under HOME, default $H)
+  d=$1; n=$(basename "$d"); home=${3:-$H}
   extra="$CCXX"
   is_dev "$n" && extra="$extra $HIPX -DRAD_GPU_TARGETS=$HIPT
                         -DRAD_HIP_VOPD_REPEATABLE=$VOPD"
@@ -147,7 +164,8 @@ build_one() {   # build_one DIR JOBS -- configure and build one plugin directory
   case "$d" in plugin/*) [ -n "$HIPC" ] && extra="$extra $HIPX" ;; esac
   # shellcheck disable=SC2086
   run "$W/logs/$n.configure.log" cmake -S "$S/$d" -B "$W/b/$n" -G "$GEN" \
-      -DCMAKE_PREFIX_PATH="$PP" -DCMAKE_INSTALL_PREFIX="$P" -DRAD_PLUGIN_INSTALL_HOME="$H" $extra
+      -DCMAKE_PREFIX_PATH="$PP" -DCMAKE_INSTALL_PREFIX="$P" -DRAD_PLUGIN_INSTALL_HOME="$home" \
+      ${sdk_dir:+"-Dradiance_DIR=$sdk_dir"} $extra
   run "$W/logs/$n.build.log" cmake --build "$W/b/$n" -j "$2"
 }
 install_one() {   # install_one DIR
@@ -220,6 +238,57 @@ for so in "$H"/kernels/*.$SO; do
     fail "$n declares a different vocabulary out of tree (diff $W/schemas.*.$n.txt)"
 done
 say "2. same schemas"
+
+# Brilliance: libr4d_ernie55 (plugin/ernie55, RadianceErnie55's ERNIE-5.5 library) ships in a plugin home of its
+# own (radiance_home_ernie55 in the tree, share/radiance-ernie55 in a package), never in the stock one compared
+# above. With the tree's HIP compiler it is built against the installed package into a home of its own here,
+# and that home must hold the same files as the tree's, each declaring the same vocabulary.
+E="$B/radiance_home_ernie55"
+if [ -n "$HIPC" ] && [ -f "$E/kernels/libr4d_ernie55.$SO" ]; then
+  EH="$W/ernie55home"
+  say "building plugin/ernie55/libr4d_ernie55 against the installed package, into a home of its own"
+  build_one plugin/ernie55/libr4d_ernie55 "$J" "$EH"
+  install_one plugin/ernie55/libr4d_ernie55
+  [ "$(sets "$E")" = "$(sets "$EH")" ] ||
+    fail "the ERNIE-5.5 home differs out of tree: in-tree $(sets "$E" | tr '\n' ' '); out of tree $(sets "$EH" | tr '\n' ' ')"
+  for so in "$EH"/kernels/*.$SO; do
+    n=$(basename "$so")
+    "$B/bin/rad-schemas" "$E/kernels/$n" > "$W/schemas.tree.$n.txt"
+    "$B/bin/rad-schemas" "$so" > "$W/schemas.oot.$n.txt"
+    cmp -s "$W/schemas.tree.$n.txt" "$W/schemas.oot.$n.txt" ||
+      fail "$n declares a different vocabulary out of tree (diff $W/schemas.*.$n.txt)"
+  done
+  say "2b. the ERNIE-5.5 home: the same plugins and schemas out of tree"
+fi
+
+if [ -n "$WIN" ]; then
+  Q="$B/radiance_home_qwen4"
+  if [ -n "$HIPC" ] && [ -f "$Q/kernels/libr4d_qwen4.dll" ]; then
+    QH="$W/qwen4home"
+    build_one plugin/qwen4/libr4d_qwen4 "$J" "$QH"
+    install_one plugin/qwen4/libr4d_qwen4
+    [ "$(sets "$Q")" = "$(sets "$QH")" ] || fail "Qwen4 home differs out of tree"
+    "$B/bin/rad-schemas" "$Q/kernels/libr4d_qwen4.dll" > "$W/qwen4.tree.schemas"
+    "$B/bin/rad-schemas" "$QH/kernels/libr4d_qwen4.dll" > "$W/qwen4.oot.schemas"
+    cmp -s "$W/qwen4.tree.schemas" "$W/qwen4.oot.schemas" || fail "Qwen4 schemas differ out of tree"
+    say "2c. the Qwen4 home: the same plugins and schemas out of tree"
+  fi
+  cast_home="$B/radiance_home_opencast"
+  cast_oot="$W/opencasthome"
+  build_one plugin/opencast "$J" "$cast_oot"
+  install_one plugin/opencast
+  [ "$(sets "$cast_home")" = "$(sets "$cast_oot")" ] || fail "OpenCast home differs out of tree"
+  "$B/bin/rad-schemas" "$cast_home/kernels/opencast.dll" > "$W/opencast.tree.schemas"
+  "$B/bin/rad-schemas" "$cast_oot/kernels/opencast.dll" > "$W/opencast.oot.schemas"
+  cmp -s "$W/opencast.tree.schemas" "$W/opencast.oot.schemas" || fail "OpenCast schemas differ out of tree"
+  L="$P/share/radiance-looper"
+  [ -f "$L/kernels/loopk.dll" ] && [ -f "$L/architectures/qwen4exp_fp8.dll" ] || fail "incomplete installed Looper home"
+  [ "$(sets "$B/radiance_home_looper")" = "$(sets "$L")" ] || fail "installed Looper home differs"
+  "$P/bin/rad-schemas" "$L/kernels/loopk.dll" > "$W/loopk.schemas"
+  run "$W/logs/looper.log" env HIP_VISIBLE_DEVICES=-1 "$P/bin/rad-info" --plugins --home "$L;$P/share/radiance"
+  grep -q 'qwen4exp_fp8.*+looper' "$W/logs/looper.log" || fail "installed Looper architecture did not shadow stock"
+  say "2d. installed Looper home: loopk and the shadowing Qwen4 architecture"
+fi
 
 # 3. The same registration, from each home alone. No card: the test must not depend on one, and
 # must not touch one a server is using.

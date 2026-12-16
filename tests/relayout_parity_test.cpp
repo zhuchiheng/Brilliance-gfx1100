@@ -18,7 +18,7 @@
 #include "opshapes.h"
 
 #include <array>
-#include <dlfcn.h>
+#include "../core/plugin/plugin_dlopen.h"
 #include <unistd.h>
 
 using namespace qfix;
@@ -1014,7 +1014,7 @@ TEST(the_ngram_table_is_the_canonical_plane) {
 #endif
     NEED_LIBQUANT();
     const std::string avx = home() + "/kernels/libavx.so";
-    void* so = dlopen(avx.c_str(), RTLD_NOW | RTLD_LOCAL);
+    void* so = rad::plugin_dlopen(avx.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!so) ARTIFACT_MISSING(avx + " (does not load: " + dlerror() + ")");
     Hooks nf;
     nf.layout = (RadLayoutFn)dlsym(so, "avx_layout_ngram");

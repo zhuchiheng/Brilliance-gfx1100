@@ -5,6 +5,7 @@
  * arithmetic; no device, no Win32. */
 #include "rad_test.h"
 #include "ppc/job.h"
+#include "device/pin_cap.h"
 
 #include <string>
 #include <vector>
@@ -59,6 +60,77 @@ TEST(one_process_cap_is_budget_over_cards_less_two) {
     CHECK_EQ(one_process_cap(100 * G, 4), 23 * G);
     CHECK_EQ(one_process_cap(3 * G, 2), (int64_t)0);
     CHECK_EQ(one_process_cap(-1, 2), (int64_t)-1);
+}
+
+/* The architecture review's zero-cap finding (2026-12-13): the advisor's and supervisor's caps are
+ * the runtime's own arithmetic (core/device/pin_cap.h, what hipnative.cpp enforces), at every
+ * budget and card count, including the budgets that leave 0 (no room) and the unknown one (-1). */
+TEST(one_process_cap_is_the_runtimes_arithmetic) {
+    for (int64_t budget : { (int64_t)-1, (int64_t)0, G, 3 * G, 4 * G, 7 * G, 16 * G, (int64_t)(99.67 * (double)G), 153 * G })
+        for (int k = 1; k <= 8; ++k) {
+            CHECK_EQ(one_process_cap(budget, k), rad::choose_pin_limit(budget, k, rad::kPinMarginBytes, nullptr).limit);
+            CHECK_EQ(one_process_cap(budget, k), rad::process_pin_limit(budget, 0, k, nullptr).limit);
+        }
+    CHECK_EQ(kPinMargin, rad::kPinMarginBytes);
+    /* An unknown budget is unknown (-1), as at run time, not 0. */
+    CHECK_EQ(one_process_cap(0, 2), (int64_t)-1);
+    /* With no adapter stating a budget, the runtime uses WDDM's rule; the advisor's call does too. */
+    const int64_t ram = 125 * G;
+    CHECK_EQ(rad::process_pin_limit(-1, ram, 1, nullptr).limit, one_process_cap(rad::wddm_shared_budget(ram), 1));
+    /* BRILLIANCE_PIN_LIMIT_GIB lowers a rank's cap in the advisor exactly as in the rank. */
+    CHECK_EQ(rad::process_pin_limit(100 * G, 0, 1, "20").limit, 20 * G);
+    CHECK_EQ(rad::process_pin_limit(100 * G, 0, 1, "200").limit, 98 * G);
+}
+
+/* A rank cap or a job limit of 0 is no room: refused by name before any pool is pinned (it used
+ * to read as "none" here while the pin path refused every pin). -1 stays "none". */
+TEST(admission_reads_a_zero_cap_or_limit_as_no_room) {
+    JobAdmitIn in;
+    in.ranks.push_back(plan(1 * G, 0, kLeaderMisc, 0));
+    in.ranks.push_back(plan(1 * G, 0, kFollowerMisc, 0));
+    in.avail = 400 * G;
+    JobAdmitOut o = admit_job(in);
+    CHECK(!o.ok);
+    CHECK_EQ(o.what, std::string("proc-cap"));
+    CHECK_EQ(o.rank, 0);
+    CHECK_EQ(o.max_pool, (int64_t)0);
+    CHECK(has(o.why, "0.00 GiB its process may pin"));
+    CHECK(has(o.why, "no pool fits"));
+
+    in.ranks[0].proc_cap = in.ranks[1].proc_cap = -1;
+    in.limit = 0;
+    o = admit_job(in);
+    CHECK(!o.ok);
+    CHECK_EQ(o.what, std::string("job-limit"));
+    CHECK_EQ(o.max_pool, (int64_t)0);
+    CHECK(has(o.why, "0.00 GiB job limit"));
+
+    in.limit = -1;
+    o = admit_job(in);
+    CHECK(o.ok);
+    /* A zero pool on a zero cap pins nothing and passes. */
+    in.ranks[0].proc_cap = in.ranks[1].proc_cap = 0;
+    in.ranks[0].pool = in.ranks[1].pool = 0;
+    in.limit = 0;
+    CHECK(admit_job(in).ok);
+}
+
+TEST(a_job_limit_with_no_room_resolves_to_zero_not_none) {
+    PinLimitIn in;
+    in.sum_caps = 0;          /* every rank's cap is 0 */
+    in.avail = 100 * G;
+    PinLimit l = resolve_pin_limit(in);
+    CHECK_EQ(l.bytes, (int64_t)0);
+    CHECK_EQ(l.source, std::string("default"));
+    in.sum_caps = 32 * G;
+    in.avail = in.floor + 8 * G;
+    in.pageable = 8 * G;      /* Available less the floor and the allowances is 0 */
+    l = resolve_pin_limit(in);
+    CHECK_EQ(l.bytes, (int64_t)0);
+    in.sum_caps = -1;
+    in.avail = -1;
+    l = resolve_pin_limit(in);
+    CHECK_EQ(l.bytes, (int64_t)-1);
 }
 
 TEST(the_floor_only_rises) {
@@ -119,12 +191,20 @@ TEST(pin_limit_never_raises_past_the_default) {
     CHECK_EQ(l.bytes, 92 * G);
     CHECK(has(l.warn, "not a positive number"));
 
-    /* Nothing known: no default, and an operator value stands. */
     PinLimitIn none;
     none.env = "100";
     l = resolve_pin_limit(none);
     CHECK_EQ(l.deflt, (int64_t)-1);
+#if defined(_WIN32)
+    CHECK_EQ(l.bytes, (int64_t)-1);
+    CHECK(has(l.warn, "unknown-ram"));
+    none.avail = 120 * G;
+    CHECK(has(resolve_pin_limit(none).warn, "unknown-budget"));
+    none.unbounded_caps = true;
+    CHECK_EQ(resolve_pin_limit(none).bytes, 100 * G);
+#else
     CHECK_EQ(l.bytes, 100 * G);
+#endif
 }
 
 TEST(admission_passes_a_plan_that_fits) {
@@ -223,6 +303,25 @@ TEST(admission_refuses_unknown_ram) {
     const JobAdmitOut o = admit_job(in);
     CHECK(!o.ok);
     CHECK_EQ(o.what, std::string("unknown-ram"));
+}
+
+TEST(rank_zero_reading_sets_the_exact_equal_pool_boundary) {
+    JobAdmitIn in;
+    in.ranks = {plan(9 * G, G, G, 12 * G), plan(9 * G, G, G, 12 * G)};
+    in.ranks[0].avail = 28 * G;
+    in.ranks[1].avail = -1;
+    in.avail = in.ranks[0].avail;
+    in.limit = 22 * G;
+    const auto fit = admit_job(in);
+    CHECK(fit.ok);
+    CHECK_EQ(fit.max_pool, 9 * G);
+    for (auto& rank : in.ranks) ++rank.pool;
+    CHECK_EQ(admit_job(in).what, std::string("host-floor"));
+#if defined(_WIN32)
+    in.ranks[1].proc_cap = kUnknownRankCap;
+    CHECK_EQ(admit_job(in).what, std::string("unknown-budget"));
+    CHECK_EQ(admit_job(in).rank, 1);
+#endif
 }
 
 TEST(rank_plan_is_a_fixed_layout) { CHECK_EQ(sizeof(RankPlan), (size_t)64); }

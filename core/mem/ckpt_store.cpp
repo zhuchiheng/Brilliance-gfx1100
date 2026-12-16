@@ -32,11 +32,31 @@ std::atomic<uint64_t>           g_ckpt_seq{0};
 std::mutex                      g_open_ckpt_mu;
 std::unordered_set<std::string> g_open_ckpt_paths;
 
-std::string ckpt_path_key(const std::string& p) {
+std::filesystem::path ckpt_path(const std::string& path) {
+#if defined(_WIN32)
+    return os::widen(path);
+#else
+    return path;
+#endif
+}
+
+std::string ckpt_path_key(const std::filesystem::path& path) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    const fs::path c = fs::weakly_canonical(p, ec);
-    return ec ? p : c.string();
+    const fs::path canonical = fs::weakly_canonical(path, ec);
+#if defined(_WIN32)
+    return os::narrow((ec ? path : canonical).native());
+#else
+    return (ec ? path : canonical).string();
+#endif
+}
+
+void remove_ckpt(const std::string& path) {
+#if defined(_WIN32)
+    os::remove_file(path);
+#else
+    ::unlink(path.c_str());
+#endif
 }
 
 std::string new_ckpt_file(const char* dir) {
@@ -55,16 +75,22 @@ void sweep_stale_ckpt_files(const char* dir) {
     namespace fs = std::filesystem;
     std::error_code ec;
     const long long self_pid = (long long)::getpid();
-    for (const auto& f : fs::directory_iterator(dir, ec)) {
+    for (const auto& f : fs::directory_iterator(ckpt_path(dir), ec)) {
         const std::string n = f.path().filename().string();
         long long pid = 0;
         unsigned long long seq = 0;
         if (std::sscanf(n.c_str(), "radiance-ckpt-%lld-%llu.bin", &pid, &seq) != 2 || pid <= 0)
             continue;
         if (pid == self_pid) {
-            const std::string key = ckpt_path_key(f.path().string());
             std::lock_guard<std::mutex> lk(g_open_ckpt_mu);
+            const std::string key = ckpt_path_key(f.path());
             if (g_open_ckpt_paths.count(key)) continue;   /* live file owned by this process */
+#if defined(_WIN32)
+            if (std::any_of(g_open_ckpt_paths.begin(), g_open_ckpt_paths.end(),
+                            [&](const std::string& live) {
+                                return fs::equivalent(f.path(), ckpt_path(live), ec);
+                            })) continue;
+#endif
             fs::remove(f.path(), ec);
         } else {
 #if defined(_WIN32)
@@ -113,13 +139,21 @@ int CheckpointStore::open_disk(const char* dir, int64_t slot_bytes, int64_t n_sl
                           (force_buffered ? RAD_DIO_BUFFERED
                                           : (allow_buffered ? RAD_DIO_ALLOW_BUFFERED : 0));
     std::string path;
+    std::string path_key;
     int frc = RAD_E_IO;
-    for (int attempt = 0; attempt < kMaxOpenRetries; ++attempt) {
-        path = new_ckpt_file(dir);
-        errno = 0;
-        frc = file_.open_named(path.c_str(), dio_flags);
-        if (frc == RAD_OK) break;
-        if (errno != EEXIST) return frc;
+    {
+        std::lock_guard<std::mutex> lock(g_open_ckpt_mu);
+        for (int attempt = 0; attempt < kMaxOpenRetries; ++attempt) {
+            path = new_ckpt_file(dir);
+            errno = 0;
+            frc = file_.open_named(path.c_str(), dio_flags);
+            if (frc == RAD_OK) {
+                path_key = ckpt_path_key(ckpt_path(path));
+                g_open_ckpt_paths.insert(path_key);
+                break;
+            }
+            if (errno != EEXIST) return frc;
+        }
     }
     if (frc != RAD_OK) {
         RAD_ERR("checkpoint store: could not create unique checkpoint file in %s after %d attempts",
@@ -127,11 +161,17 @@ int CheckpointStore::open_disk(const char* dir, int64_t slot_bytes, int64_t n_sl
         return frc;
     }
 
+    auto release_open_path = [&]() {
+        file_.close();
+        remove_ckpt(path);
+        std::lock_guard<std::mutex> lk(g_open_ckpt_mu);
+        g_open_ckpt_paths.erase(path_key);
+    };
+
     const int64_t stage_total = stride * (int64_t)staging_slots;
     staging_base_ = rad_dev_alloc(stage_total, RAD_MEM_HOST_PINNED);
     if (!staging_base_) {
-        file_.close();
-        ::unlink(path.c_str());
+        release_open_path();
         return RAD_E_NOMEM;
     }
     if (((uintptr_t)staging_base_ % (uintptr_t)DirectFile::alignment()) != 0) {
@@ -139,18 +179,13 @@ int CheckpointStore::open_disk(const char* dir, int64_t slot_bytes, int64_t n_sl
                 staging_base_, (long long)DirectFile::alignment());
         rad_dev_free(staging_base_, RAD_MEM_HOST_PINNED);
         staging_base_ = nullptr;
-        file_.close();
-        ::unlink(path.c_str());
+        release_open_path();
         return RAD_E_INVAL;
     }
     std::memset(staging_base_, 0, (size_t)stage_total);
 
     disk_path_     = std::move(path);
-    open_path_key_ = ckpt_path_key(disk_path_);
-    {
-        std::lock_guard<std::mutex> lk(g_open_ckpt_mu);
-        g_open_ckpt_paths.insert(open_path_key_);
-    }
+    open_path_key_ = path_key;
     disk_mode_    = true;
     slot_bytes_   = slot_bytes;
     stride_bytes_ = stride;
@@ -208,7 +243,7 @@ void CheckpointStore::close() {
     }
     file_.close();
     if (!disk_path_.empty()) {
-        ::unlink(disk_path_.c_str());
+        remove_ckpt(disk_path_);
         disk_path_.clear();
     }
     if (!open_path_key_.empty()) {

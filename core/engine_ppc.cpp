@@ -37,6 +37,8 @@
 #include <thread>
 
 #if defined(_WIN32)
+#include "device/pin_snapshot.h"
+#include "device/transport.h"
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -138,21 +140,26 @@ static void ppc_gate_watch(ppc::Ctl* c, int rank) {
     std::thread([c, rank] {
         while (!c->aborted() && !ppc::link_abort_requested())
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        using OpenFn = int (*)(void);
-        OpenFn r4d = nullptr, ref = nullptr;
-        if (HMODULE m = GetModuleHandleA("libr4d.dll")) r4d = (OpenFn)GetProcAddress(m, "r4d_ar_open_gates");
-        if (HMODULE m = GetModuleHandleA("libref.dll")) ref = (OpenFn)GetProcAddress(m, "ref_collective_abort");
         const auto t0 = std::chrono::steady_clock::now();
-        const long long words = r4d ? r4d() : 0;
-        const int broke = ref ? ref() : 0;
+        uint64_t generation;
+        long long words;
+        int broke;
+        {
+            const transport::View hooks;
+            generation = hooks->generation;
+            words = hooks->open_gates ? hooks->open_gates() : 0;
+            broke = hooks->abort_ref ? hooks->abort_ref() : 0;
+        }
         RAD_WARN("process-per-card: rank %d: the job was aborted; its collective waits are opened "
                  "(%lld mailbox flag words%s), so a pass inside a collective ends now", rank, words,
                  broke ? ", the host group broken" : "");
         for (;;) {
             const bool early = std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5);
             std::this_thread::sleep_for(std::chrono::milliseconds(early ? 5 : 50));
-            if (r4d) (void)r4d();
-            if (ref) (void)ref();
+            const transport::View hooks;
+            if (hooks->generation != generation) return;
+            if (hooks->open_gates) (void)hooks->open_gates();
+            if (hooks->abort_ref) (void)hooks->abort_ref();
         }
     }).detach();
 #else
@@ -312,6 +319,7 @@ int Engine::ppc_fold_facts(std::vector<VramFacts>* facts) {
     for (size_t i = 1; i < all.size(); ++i) {
         const VramFacts& o = all[i];
         f.capacity = std::min(f.capacity, o.capacity);
+        if (o.free < f.free) f.others_hidden = o.others_hidden;   /* the card that binds (issue #22) */
         f.free = std::min(f.free, o.free);
         f.arena = std::max(f.arena, o.arena);
         f.staging = std::max(f.staging, o.staging);
@@ -354,7 +362,10 @@ int Engine::ppc_admit(int64_t pool, int64_t pinned_other, int64_t ram_store, int
     mine.ram_store = ram_store;
     mine.scratch = scratch;
     mine.misc = cfg_.ppc_rank == 0 ? ppc::kLeaderMisc : ppc::kFollowerMisc;
-    mine.proc_cap = -1;
+#if defined(_WIN32)
+    const auto cap = hb::budget(device_pin_snapshot(), {}).proc_pin_cap;
+    mine.proc_cap = cap.state == hb::State::Unknown ? ppc::kUnknownRankCap : hb::to_legacy_cap(cap);
+#endif
     mine.pinned_now = 0;
     /* The mailbox sections (libr4d, ppc3) are counted once, by the ledger; the host backend has
      * none. */

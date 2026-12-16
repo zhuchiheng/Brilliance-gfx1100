@@ -1,0 +1,302 @@
+"""Desktop profile and settings selection (the B2 audit): fit hints for profiles made for smaller cards
+and for profiles with no known size, one profile per shared model file for Discover and Local files,
+pipeline profiles, the GPU count, each profile's remembered load settings, and Goose's default model.
+Host only: no GPU, no network, no radiance process."""
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dashboard"))
+from catalog import Catalog  # noqa: E402
+from dashboard import Dashboard  # noqa: E402
+from discover import GIB, best_profile, profile_fit  # noqa: E402
+from goose_models import LOCAL_PROVIDER  # noqa: E402
+from goose_settings import GooseSettings  # noqa: E402
+from user_data import UserData  # noqa: E402
+
+R9700 = {"bus": 3, "name": "AMD Radeon AI PRO R9700", "bytes": int(31.86 * GIB), "integrated": False}
+RX9060 = {"bus": 3, "name": "AMD Radeon RX 9060 XT", "bytes": 16 * GIB, "integrated": False}
+RX7600 = {"bus": 3, "name": "AMD Radeon RX 7600", "bytes": 8 * GIB, "integrated": False}
+SHA = "a" * 40
+FILE = "qwen4-35b-a3b-iq4r-v4-df2.rad"
+REPO = "davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2"
+
+
+def profile_text(name, tp=1, extra="", memory="", head=""):
+    return (f"{head}# brilliance-fetch: {REPO} {SHA} {FILE}\n{memory}"
+            f"models:\n  {name}:\n    model: D:/absent/{FILE}\n    tp: {tp}\n{extra}")
+
+
+FULL = profile_text("qwen4-35b-a3b", extra="    max-num-seqs: 4\n    max-model-len: 200000\n")
+SMALL = profile_text("qwen4-35b-a3b", memory="memory:\n  # for 16 GB cards\n  gpu-memory-mib: 14336\n",
+                     extra="    max-num-seqs: 2\n    placement: expert_tiered\n    host-pool-mib: 10240\n")
+PIPE = profile_text("qwen4-35b-a3b", tp=2, head="# brilliance-env: RADIANCE_PIPE_REQUIRED=1,RADIANCE_PIPE_CUT=24\n")
+
+
+def entry(profile, tp=1, download_gib=None, placement=None, host_bytes=None, cap=None, detected_bytes=None,
+          recommended=True, source="Built-in", pipeline=False):
+    return {"profile": profile, "title": profile, "source": source, "recommended": recommended,
+            "download_gib": download_gib, "host_bytes": host_bytes, "gpu_memory_mib": cap, "pipeline": pipeline,
+            "downloads": [{"kind": "model", "repo": REPO, "file": FILE, "url": "https://huggingface.co/x"}],
+            "entries": [{"id": "qwen4-35b-a3b", "capability": None, "configured": f"D:/absent/{FILE}",
+                         "detected": None, "detected_bytes": detected_bytes, "placement": placement,
+                         "defaults": {"tp": str(tp)}}]}
+
+
+DF2 = entry("qwen4-35b-1card-df2", download_gib=39.85)
+G16 = entry("qwen4-35b-1card-16g", download_gib=39.85, placement="expert_tiered", host_bytes=25 * GIB, cap=14336)
+
+
+class FitTests(unittest.TestCase):
+    def test_gpu_cap_needs_a_card_that_large(self):
+        short = profile_fit(G16, [RX7600], 64 * GIB)
+        self.assertEqual(short["state"], "short")
+        self.assertIn("up to 14 GiB per card on 8 GiB cards", short["reason"])
+        self.assertEqual(profile_fit(G16, [RX9060], 64 * GIB)["state"], "fits")
+        larger = profile_fit(G16, [R9700], 64 * GIB)
+        self.assertEqual(larger["state"], "fits")
+        self.assertIn("Made for smaller cards", larger["reason"])
+        self.assertNotIn("Made for smaller cards", profile_fit(G16, [RX9060], 64 * GIB)["reason"])
+
+    def test_no_size_is_unknown_and_a_detected_file_counts(self):
+        mtp = entry("qwen4-35b-1card-mtp", recommended=False)
+        unknown = profile_fit(mtp, [RX7600])
+        self.assertEqual((unknown["state"], unknown["reason"]), ("unknown", "Download size unknown."))
+        found = entry("qwen4-35b-1card-mtp", recommended=False, detected_bytes=int(39.85 * GIB))
+        self.assertEqual(profile_fit(found, [RX7600])["state"], "short")
+        self.assertEqual(profile_fit(found, [R9700])["state"], "fits")
+        # The card count still decides first.
+        self.assertEqual(profile_fit(entry("x-4card", tp=4), [R9700])["state"], "short")
+
+    def test_a_pipeline_profile_counts_stages_times_tp(self):
+        # PP2xTP2: two TP2 stages on four cards, so the weights split four ways (113.32 / 4 = 28.3 GiB a card).
+        pipe = entry("experimental/flashnext-pp2tp2", tp=2, download_gib=113.32, source="Experimental", pipeline=True)
+        four = [{**R9700, "bus": bus} for bus in (3, 6, 9, 32)]
+        fit = profile_fit(pipe, four)
+        self.assertEqual((fit["state"], fit["cards_needed"]), ("fits", 4))
+        short = profile_fit(pipe, four[:2])
+        self.assertEqual((short["state"], short["reason"]), ("short", "Needs 4 GPUs (this PC has 2)."))
+        # The same file as one TP2 server would need about 57 GiB a card: the old reading of a pipeline row.
+        self.assertIn("57 GiB of weights per card", profile_fit({**pipe, "pipeline": False}, four)["reason"])
+
+
+class SharedFileTests(unittest.TestCase):
+    def test_inkling_full_download_looks_small_enough_but_needs_the_capped_layout(self):
+        full = entry("inkling2-mini-iqr-v4-1card", download_gib=14.43)
+        small = entry("inkling2-mini-iqr-v4-1card-16g", download_gib=14.43, placement="expert_tiered",
+                      host_bytes=16 * GIB, cap=14336, recommended=False)
+        for entries in ([full, small], [small, full]):
+            self.assertIs(best_profile(entries, [RX9060], 32 * GIB), small)
+            self.assertIs(best_profile(entries, [R9700], 32 * GIB), full)
+
+    def test_the_layout_that_suits_the_card(self):
+        for cards, wanted in (([R9700], "qwen4-35b-1card-df2"), ([RX9060], "qwen4-35b-1card-16g")):
+            with self.subTest(card=cards[0]["name"]):
+                # Name order puts -16g first; the ranking must not depend on it.
+                self.assertEqual(best_profile([G16, DF2], cards, 64 * GIB)["profile"], wanted)
+                self.assertEqual(best_profile([DF2, G16], cards, 64 * GIB)["profile"], wanted)
+        # Neither fits an 8 GB card: the pick is still the same whatever the order.
+        self.assertEqual(best_profile([G16, DF2], [RX7600])["profile"], best_profile([DF2, G16], [RX7600])["profile"])
+
+    def test_pipeline_and_unrecommended_rank_last(self):
+        pipe = entry("experimental/qwen4-pp2tp2", tp=2, download_gib=39.85, source="Experimental", pipeline=True)
+        other = entry("qwen4-35b-1card-df2-fixed", download_gib=39.85, recommended=False)
+        cards = [R9700, {**R9700, "bus": 9}]
+        self.assertEqual(best_profile([pipe, other, DF2], cards, 64 * GIB)["profile"], "qwen4-35b-1card-df2")
+        self.assertEqual(best_profile([pipe, other], cards, 64 * GIB)["profile"], "qwen4-35b-1card-df2-fixed")
+        self.assertIsNone(best_profile([], cards))
+
+
+@contextmanager
+def package(profiles):
+    with tempfile.TemporaryDirectory(dir=os.environ.get("RAD_TEST_TMPDIR")) as scratch:
+        root = Path(scratch)
+        win = root / "package"
+        (win / "profiles/experimental").mkdir(parents=True)
+        (win / "libexec/brilliance").mkdir(parents=True)
+        for name, text in profiles.items():
+            (win / f"profiles/{name}.yaml").write_text(text, encoding="utf-8")
+        (win / "libexec/brilliance/recommended.json").write_text(json.dumps({"recommended": [
+            {"profile": "qwen4-35b-1card-df2", "family": "Qwen4-35B-A3B", "download_gib": 39.85},
+            {"profile": "qwen4-35b-1card-16g", "family": "Qwen4-35B-A3B, 16 GB cards", "download_gib": 39.85}]}),
+            encoding="utf-8")
+        yield root, win
+
+
+class CatalogTests(unittest.TestCase):
+    def test_catalog_reads_the_gpu_cap_and_pipeline_marker(self):
+        with package({"qwen4-35b-1card-df2": FULL, "qwen4-35b-1card-16g": SMALL,
+                      "experimental/qwen4-35b-pp2tp2": PIPE}) as (root, win):
+            with patch.dict(os.environ, {"BRILLIANCE_HF_CACHE": str(root / "store")}):
+                items = {item["profile"]: item for item in Catalog(win, root / "user").list()["profiles"]}
+        self.assertEqual(items["qwen4-35b-1card-16g"]["gpu_memory_mib"], 14336)
+        self.assertIsNone(items["qwen4-35b-1card-df2"]["gpu_memory_mib"])
+        self.assertTrue(items["experimental/qwen4-35b-pp2tp2"]["pipeline"])
+        self.assertFalse(items["qwen4-35b-1card-df2"]["pipeline"])
+        # Two TP2 stages: four GPUs (catalog.profile_gpus); a plain profile uses its tp.
+        self.assertEqual((items["experimental/qwen4-35b-pp2tp2"]["gpus"], items["qwen4-35b-1card-df2"]["gpus"]), (4, 1))
+
+
+class DashboardTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = package({"qwen4-35b-1card-df2": FULL, "qwen4-35b-1card-16g": SMALL,
+                              "experimental/qwen4-35b-pp2tp2": PIPE})
+        self.root, self.win = self.stack.__enter__()
+        self.addCleanup(self.stack.__exit__, None, None, None)
+        self.model = self.root / "store" / REPO / FILE
+        self.model.parent.mkdir(parents=True)
+        self.model.write_bytes(b"RAD0" + b"\0" * 64)
+        self.adapters = [R9700]
+        for patcher in (patch("dashboard.WIN", self.win),
+                        patch("dashboard.windows_adapters", side_effect=lambda: self.adapters),
+                        patch("dashboard.host_memory", return_value={"total": 64 * GIB, "available": 40 * GIB}),
+                        patch("dashboard.check_engine_port", lambda port: None),
+                        patch.dict(os.environ, {"BRILLIANCE_HF_CACHE": str(self.root / "store"), "XDG_CACHE_HOME": "",
+                                                "LOCALAPPDATA": str(self.root / "local")})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.app = Dashboard(SimpleNamespace(desktop=True, user_dir=self.root / "user", state_dir=self.root / "runs",
+                                             observe=None, engine_port=18338, port=1, exe=None,
+                                             goose="missing-goose-acp.exe", model_dir=[]))
+        self.addCleanup(self.app.chat.shutdown)
+        self.launched = []
+        patcher = patch.object(Dashboard, "launch", lambda app, args, log, download=None: self.launched.append(args))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.app.model_scan.catalog = lambda: [{"name": FILE, "path": str(self.model), "bytes": 68}]
+
+    def body(self, **changes):
+        return {"profile": "qwen4-35b-1card-df2", "model_path": "", "buses": "", "context": None,
+                "parallel": None, "engine_port": None, "drafting": "default", "api": False, "api_auth": "", **changes}
+
+    def start(self, **changes):
+        self.app.start(self.body(**changes))
+        self.app.worker.join()
+        self.app.stage, self.app.process = "idle", None
+
+    def test_local_file_opens_the_profile_for_this_pc(self):
+        view = self.app.catalog_view()
+        self.assertEqual(view["local_models"][0]["profile"], "qwen4-35b-1card-df2")
+        self.adapters = [RX9060]
+        view = self.app.catalog_view()
+        self.assertEqual(view["local_models"][0]["profile"], "qwen4-35b-1card-16g")
+        self.assertEqual([item["profile"] for item in view["profiles"] if item["recommended"]],
+                         ["qwen4-35b-1card-16g"])
+
+    def test_16g_recommendation_preserves_unknown_pin_room_and_respects_shortages(self):
+        self.adapters = [RX9060]
+        for estimated, room, need, state in ((True, None, 16, "unknown"), (False, None, 16, "unknown"),
+                                             (False, 0, 16, "short"), (True, None, 80, "short")):
+            with self.subTest(estimated=estimated, room=room, need=need):
+                full = entry("inkling2-mini-iqr-v4-1card", download_gib=14.43)
+                small = entry("inkling2-mini-iqr-v4-1card-16g", placement="expert_tiered", cap=14336,
+                              host_bytes=need * GIB, recommended=False)
+                small.update(host_pool_mib=6144, host_estimated=estimated, pin_room=room)
+                data = {"profiles": [full, small], "local_models": [{"name": FILE}]}
+                with patch.object(self.app.catalog, "list", return_value=data):
+                    view = self.app.catalog_view()
+                self.assertEqual(small["fit"]["state"], state)
+                if state == "unknown":
+                    self.assertIn("Pin cap unknown", small["fit"]["reason"])
+                expected = full if state == "short" else small
+                self.assertEqual(view["local_models"][0]["profile"], expected["profile"])
+                self.assertEqual([item for item in view["profiles"] if item["recommended"]], [expected])
+
+    def test_recommended_inkling_uses_the_same_layout_as_local_files(self):
+        full = entry("inkling2-mini-iqr-v4-1card", download_gib=14.43)
+        small = entry("inkling2-mini-iqr-v4-1card-16g", placement="expert_tiered", cap=14336, recommended=False)
+        self.adapters = [RX9060]
+        data = {"profiles": [full, small], "local_models": [{"name": FILE}]}
+        with patch.object(self.app.catalog, "list", return_value=data):
+            view = self.app.catalog_view()
+        self.assertEqual(view["local_models"][0]["profile"], small["profile"])
+        self.assertEqual([item for item in view["profiles"] if item["recommended"]], [small])
+
+    def test_pipeline_profiles_and_wrong_gpu_counts_are_refused(self):
+        with self.assertRaisesRegex(ValueError, "serve-pipe"):
+            self.app.launch_options(self.body(profile="experimental/qwen4-35b-pp2tp2"))
+        with self.assertRaisesRegex(ValueError, "runs on 1 GPU. Choose 1"):
+            self.app.launch_options(self.body(buses="3,9"))
+        self.assertEqual(self.app.launch_options(self.body(buses="0x03"))[4], "3")
+        self.assertEqual(self.launched, [])
+
+    def test_load_settings_are_remembered_per_profile(self):
+        self.start(buses="3", context=8192, parallel=3, drafting="off")
+        args = self.launched[-1]
+        self.assertEqual(args[args.index("-Bus") + 1], "3")
+        self.assertIn("-Draft", args)
+        tuned = Path(args[args.index("-Profile") + 1]).read_text(encoding="utf-8")
+        self.assertIn("    max-num-seqs: 3\n", tuned)
+        self.assertIn("    max-model-len: 8192\n", tuned)
+        self.start(profile="qwen4-35b-1card-16g")
+        saved = self.app.catalog_view()["load_settings"]
+        self.assertEqual(saved["qwen4-35b-1card-df2"],
+                         {"buses": "3", "context": 8192, "parallel": 3, "drafting": "off"})
+        self.assertEqual(saved["qwen4-35b-1card-16g"],
+                         {"buses": "", "context": None, "parallel": None, "drafting": "default"})
+        # The detected file is found again, so it isn't remembered as a chosen file; another file is.
+        models = json.loads((self.root / "user/dashboard/models.json").read_text(encoding="utf-8"))
+        self.assertEqual(models["selected"], {"profile": "qwen4-35b-1card-16g", "path": ""})
+        other = self.root / "elsewhere" / FILE
+        other.parent.mkdir()
+        other.write_bytes(b"RAD0")
+        self.start(model_path=str(other))
+        models = json.loads((self.root / "user/dashboard/models.json").read_text(encoding="utf-8"))
+        self.assertEqual(models["selected"]["path"], str(other.resolve()))
+        self.assertEqual(self.app.catalog_view()["load_settings"]["qwen4-35b-1card-df2"]["context"], None)
+
+
+class UserDataTests(unittest.TestCase):
+    def test_damaged_saved_settings_are_dropped(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("RAD_TEST_TMPDIR")) as scratch:
+            data = UserData(Path(scratch))
+            data.remember_load({"profile": "a", "path": ""},
+                               {"buses": "3", "context": 4096, "parallel": None, "drafting": "off"})
+            path = Path(scratch) / "models.json"
+            value = json.loads(path.read_text(encoding="utf-8"))
+            value["settings"].update({"b": {"buses": 3}, "c": {"buses": "", "context": True, "parallel": None,
+                                                                "drafting": "default"},
+                                      "d": {"buses": "", "context": None, "parallel": None, "drafting": "fast"}})
+            path.write_text(json.dumps(value), encoding="utf-8")
+            self.assertEqual(data.load_settings(),
+                             {"a": {"buses": "3", "context": 4096, "parallel": None, "drafting": "off"}})
+            for i in range(70):
+                data.remember_load({"profile": f"p{i}", "path": ""},
+                                   {"buses": "", "context": None, "parallel": None, "drafting": "default"})
+            saved = data.load_settings()
+            self.assertLessEqual(len(saved), 64)
+            self.assertIn("p69", saved)
+            self.assertEqual(data.read()["models"]["selected"], {"profile": "p69", "path": ""})
+
+
+class GooseDefaultModelTests(unittest.TestCase):
+    def update(self, provider, model):
+        writes = []
+        settings = GooseSettings.__new__(GooseSettings)
+
+        @contextmanager
+        def client():
+            yield object()
+        settings.client = client
+        with patch("goose_settings.write_config", side_effect=lambda _acp, key, value: writes.append((key, value))), \
+                patch.object(GooseSettings, "providers", staticmethod(lambda _acp: [{"providerId": "openai"}])):
+            settings.update({"action": "defaults", "provider": provider, "model": model}, None)
+        return writes
+
+    def test_an_external_provider_needs_a_model(self):
+        with self.assertRaisesRegex(ValueError, "model ID for this provider"):
+            self.update("openai", "  ")
+        self.assertEqual(self.update("openai", " gpt-x "), [("GOOSE_PROVIDER", "openai"), ("GOOSE_MODEL", "gpt-x")])
+
+    def test_local_radiance_saves_no_model(self):
+        self.assertEqual(self.update(LOCAL_PROVIDER, "left-over"), [("GOOSE_PROVIDER", LOCAL_PROVIDER)])
+
+
+if __name__ == "__main__":
+    unittest.main()

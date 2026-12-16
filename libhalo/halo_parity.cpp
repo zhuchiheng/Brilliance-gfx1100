@@ -12,7 +12,7 @@
 // Built only when one build produces both plugins (RAD_GPU_TARGETS naming a gfx12 and gfx1151).
 #include "rad_abi.h"
 
-#include <dlfcn.h>
+#include "../core/plugin/plugin_dlopen.h"
 #include <cstdio>
 #include <map>
 #include <string>
@@ -31,7 +31,7 @@ struct Plugin {
     int (*coll)(int) = nullptr;
 
     bool open(const char* path) {
-        h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        h = rad::plugin_dlopen(path, RTLD_NOW | RTLD_LOCAL);
         if (!h) { std::fprintf(stderr, "halo_parity: %s\n", dlerror()); return false; }
         kc = (int (*)(void))dlsym(h, "rad_kernel_count");
         ka = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");

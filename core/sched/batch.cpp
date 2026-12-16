@@ -6,12 +6,15 @@
 #include "device/device.h"
 #include "kvstream/bind.h"
 #include "util/simd.h"
+#include "rad_reasoning_rows.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cstring>
 #include <cstdlib>
+#include <mutex>
+#include <vector>
 
 namespace rad {
 
@@ -25,6 +28,19 @@ static constexpr int64_t k_ahead_chunks = 2;
 /* Alignment of each staging array carved from a set's slab. One slab per set means a couple of
  * allocations at init instead of two dozen, with every array sharing one mapping. */
 static const int64_t k_carve_align = 256;
+
+/* The reasoning-row registry (Brilliance; rad_batch_reasoning_rows, at the end of this file). */
+namespace {
+std::mutex                       g_rr_mu;
+std::vector<const BatchBuilder*> g_rr_builders;
+std::atomic<int>                 g_rr_n{0};
+void rr_drop(const BatchBuilder* bb) {
+    std::lock_guard<std::mutex> lk(g_rr_mu);
+    g_rr_builders.erase(std::remove(g_rr_builders.begin(), g_rr_builders.end(), bb),
+                        g_rr_builders.end());
+    g_rr_n.store((int)g_rr_builders.size(), std::memory_order_release);
+}
+}  /* namespace */
 
 /* Longest range in a build's upload: one round of the copying workgroup, which issues all its
  * loads before its first store (rad_memcpy_ranges_async). */
@@ -204,6 +220,17 @@ void BatchBuilder::size_set(Set& s, const std::vector<KVGroupInfo>& groups) {
     carve(s, nullptr);
 }
 
+int64_t BatchBuilder::ring_bytes(const Set& set, int64_t* ranges) const {
+    int64_t worst_pay = 0;
+    for (const Group& group : set.groups)
+        worst_pay += max_seqs_ * group.max_blocks * (int64_t)sizeof(int32_t);
+    const int64_t worst_ranges = worst_pay / k_range_max + max_seqs_ * (int64_t)set.groups.size() + 1;
+    if (ranges) *ranges = worst_ranges;
+    const int64_t overhead = worst_ranges * (int64_t)sizeof(RadCopyRange) + k_carve_align;
+    if (set.host_bytes > INT64_MAX / kRingBuilds - overhead) return -1;
+    return kRingBuilds * (set.host_bytes + overhead);
+}
+
 int BatchBuilder::alloc_set(Set& s, const std::vector<KVGroupInfo>& groups) {
     size_set(s, groups);
 
@@ -226,11 +253,10 @@ int BatchBuilder::alloc_set(Set& s, const std::vector<KVGroupInfo>& groups) {
      * uploads): two steps of builds fit with room over. A decode build's span is far smaller than
      * the worst case, so many more fit; this is pinned host memory only, the device slab stays
      * one build. */
-    int64_t worst_pay = 0;
-    for (const Group& g : s.groups) worst_pay += max_seqs_ * g.max_blocks * (int64_t)sizeof(int32_t);
-    const int64_t worst_ranges = worst_pay / k_range_max + max_seqs_ * (int64_t)s.groups.size() + 1;
+    int64_t worst_ranges = 0;
+    ring_.bytes = ring_bytes(s, &worst_ranges);
+    if (ring_.bytes < 0) return RAD_E_INVAL;
     ranges_.reserve((size_t)worst_ranges);
-    ring_.bytes = kRingBuilds * (s.host_bytes + worst_ranges * (int64_t)sizeof(RadCopyRange) + k_carve_align);
     ring_.host = static_cast<char*>(rad_dev_alloc(ring_.bytes, RAD_MEM_HOST_PINNED));
     if (!ring_.host) {
         RAD_ERR("step batch staging: could not reserve %s of pinned host staging",
@@ -360,6 +386,14 @@ int BatchBuilder::init(Program& prog, const Config& cfg, const ChunkGeometry& ge
     RAD_TRY(alloc_set(set_, prog.kv_groups));
     out_next_ = 0;
     out_last_ = -1;
+    reasoning_rows_on_ = prog.reasoning_rows;   /* rad_declare_reasoning_rows */
+    rr_drop(this);
+    if (reasoning_rows_on_) {
+        for (auto& out : out_) { out.reasoning.assign((size_t)max_tok_, 0); out.reasoning_live = false; }
+        std::lock_guard<std::mutex> lk(g_rr_mu);
+        g_rr_builders.push_back(this);
+        g_rr_n.store((int)g_rr_builders.size(), std::memory_order_release);
+    }
     if (mm_on_) RAD_TRY(alloc_media());
 
     /* Report both the reservation and the block-table share of it: tables are carved for the
@@ -376,7 +410,8 @@ int BatchBuilder::init(Program& prog, const Config& cfg, const ChunkGeometry& ge
  * the builder. An uncharged reservation would eat --gpu-headroom-mib, where running out faults
  * inside the HIP runtime; the block tables grow with --max-num-seqs and the media staging with
  * --max-num-batched-tokens. Uses the same layout() and carve as init(). */
-int64_t BatchBuilder::device_bytes(Program& prog, const Config& cfg, const KVGeom& kvg) {
+int64_t BatchBuilder::device_bytes(Program& prog, const Config& cfg, const KVGeom& kvg,
+                                   int64_t* shared_host_bytes) {
     BatchBuilder b;
     b.prog_ = &prog;
     b.cfg_ = cfg;
@@ -385,7 +420,16 @@ int64_t BatchBuilder::device_bytes(Program& prog, const Config& cfg, const KVGeo
     b.size_set(b.set_, prog.kv_groups);
     const MediaBytes m = b.mm_on_ ? b.media_bytes() : MediaBytes{};
     if (m.mm < 0) return -1;
-    return b.set_.dev_bytes + m.mm + m.pix + m.crd + m.cu;
+    const int64_t ring = b.ring_bytes(b.set_);
+    if (ring < 0) return -1;
+    int64_t media = 0;
+    for (int64_t bytes : {m.mm, m.pix, m.crd, m.cu}) {
+        if (bytes < 0 || bytes > INT64_MAX - media) return -1;
+        media += bytes;
+    }
+    if (std::max(ring, b.set_.dev_bytes) > INT64_MAX - media) return -1;
+    if (shared_host_bytes) *shared_host_bytes = ring + media;
+    return b.set_.dev_bytes + media;
 }
 
 int BatchBuilder::layout(Program& prog, const Config& cfg) {
@@ -693,7 +737,34 @@ int64_t BatchBuilder::stage_mm_rows(const StepEntry& e, int64_t k, int64_t shift
     return added;
 }
 
+/* ---------------------------------------------------------------- reasoning rows (Brilliance)
+ * rad_batch_reasoning_rows (abi/rad_reasoning_rows.h) finds the builder whose batch the plugin is
+ * issuing. Only builders of a program that declared reasoning rows are listed, so on every other
+ * program the lookup is one atomic load. */
+
+bool BatchBuilder::reasoning_for(const RadBatch* b, const uint8_t** mask) const {
+    for (const Out& o : out_) {
+        if (o.batch.empty() || b < o.batch.data() || b >= o.batch.data() + o.batch.size()) continue;
+        *mask = o.reasoning_live ? o.reasoning.data() : nullptr;
+        return true;
+    }
+    return false;
+}
+
+extern "C" const uint8_t* rad_batch_reasoning_rows(const RadBatch* b) {
+    if (!b || g_rr_n.load(std::memory_order_acquire) == 0) return nullptr;
+    std::lock_guard<std::mutex> lk(g_rr_mu);
+    for (const BatchBuilder* bb : g_rr_builders) {
+        const uint8_t* mask = nullptr;
+        if (bb->reasoning_for(b, &mask)) return mask;
+    }
+    return nullptr;
+}
+
+BatchBuilder::~BatchBuilder() { rr_drop(this); }
+
 void BatchBuilder::fini() {
+    rr_drop(this);
     free_media();
     free_set(set_);
     derived_.clear();
@@ -701,20 +772,20 @@ void BatchBuilder::fini() {
 
 /* ------------------------------------------------------------------ derivations */
 int BatchBuilder::run_derivations(const StepPlan& plan, Set& s, int32_t step, int64_t n_out,
-                                  const int32_t*& tail) {
+                                  int32_t ckpt_cut, const int32_t*& tail) {
     if (derived_.empty()) return RAD_OK;
 
     DeriveInput in;
     in.plan = &plan;
-    in.n_out = n_out;
-    in.out_ids = s.h_out;
-    in.rope_pos = mm_on_ ? s.h_rope : nullptr;
-    in.ckpt_cut = s.h_ckcu[1];
     in.cu_seqlens = s.h_cu;
     in.positions = s.h_pos;
+    in.out_ids = s.h_out;
+    in.rope_pos = mm_on_ ? s.h_rope : nullptr;
     in.n_tok = plan.n_tok;
     in.n_seq = (int64_t)plan.e.size();
+    in.n_out = n_out;
     in.state_chunk = geo_.state_chunk;
+    in.ckpt_cut = ckpt_cut;
     in.cvec_cast = cvec_cast_;
     in.step = step;
 
@@ -1104,6 +1175,9 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     int64_t n_mm = 0;
     int64_t n_bidi = 0, vl_rows = 0;
     if (mm_on_ && s.h_vl) std::memset(s.h_vl, 0, (size_t)max_tok_ * sizeof(int32_t));
+    bool reasoning_rows = false;
+    uint8_t* reasoning = reasoning_rows_on_ && !plan.draft_pass ? o.reasoning.data() : nullptr;
+    if (reasoning) std::fill_n(reasoning, n_tok, uint8_t{0});
     bool lora_rows = false;
     int32_t cvec_rows = 0;
     int64_t n_pw = 0;
@@ -1155,6 +1229,37 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
                     s.h_parent[k + a0 + j] = a0 + p;
                     s.h_pos[k + a0 + j] = e.ctx_len + a0 + dep[j];
                 }
+            }
+        }
+        if (reasoning && !e.dev && e.req && e.req->sp.reasoning.known()) {
+            const Request& req = *e.req;
+            const auto prompt_size = (int64_t)req.prompt.size();
+            /* For a verify tree, inherit the phase of the parent, never a sibling. For
+             * preempted sequences use the original committed interval when replaying output. */
+            ReasoningCount branch[1 + RAD_SCHED_MAX_SPEC];
+            const int32_t anchor = e.n_tokens - 1 - e.n_spec;
+            auto phase = [&](int64_t pos) {
+                ReasoningCount state;
+                state.start(req.sp.reasoning);
+                if (req.reasoning_end >= 0 && pos >= req.reasoning_end)
+                    state.st = ReasoningCount::Done;
+                else if (req.reasoning_start >= 0 && pos >= req.reasoning_start)
+                    state.st = ReasoningCount::Think;
+                return state;
+            };
+            for (int32_t j = std::max<int64_t>(0, prompt_size - e.ctx_len); j < e.n_tokens; ++j) {
+                const auto pos = (int64_t)e.ctx_len + j - prompt_size;
+                ReasoningCount state;
+                if (j <= anchor) {
+                    state = phase(pos);
+                } else {
+                    const int parent = plan.spec_is_tree ? s.h_parent[k + j] : j - 1;
+                    state = branch[parent - anchor];
+                    state.push(req.sp.reasoning, s.h_tok[k + j]);
+                }
+                if (j >= anchor) branch[j - anchor] = state;
+                reasoning[k + j] = state.inside();
+                reasoning_rows |= state.inside();
             }
         }
         /* Every row of a sequence runs with its request's adapter (RadBatch::lora_slot), fixed at
@@ -1441,7 +1546,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
 
     /* Derivations read the host staging: after the fills, before the event. */
     const int32_t* tail = nullptr;
-    if (const int st = run_derivations(plan, s, step, n_out, tail); st < 0) {
+    if (const int st = run_derivations(plan, s, step, n_out, ck_cut, tail); st < 0) {
         drain_staged_ranks(ranks_.size());
         RAD_ERR("step batch: run_derivations -> %s", rad_strerror(st));
         return fail(st, 0, "step derivations failed");
@@ -1503,6 +1608,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         score_only = scored == n_out;
     }
 
+    o.reasoning_live = reasoning_rows;   /* rad_batch_reasoning_rows */
     /* ---------------------------------------------------------- the batch, one per rank */
     for (size_t r = 0; r < ranks_.size(); ++r) {
         void* const base = s.dev[r];

@@ -1401,16 +1401,28 @@ TEST(gbnf_a_length_bound_past_two_thousand_is_held_exactly) {
         CHECK(err.find("must be a non-negative number") != std::string::npos);
     }
 
-    /* A bound beyond the compile budget is refused naming the property's rule and the count, so
-     * a client can find it in its tool list. */
+    /* Large finite upper bounds past 65536 (e.g. 1 MiB file-content tool fields) relax to
+     * unbounded instead of blowing past the 32 MiB compile budget, while preserving minLength. */
+    {
+        std::shared_ptr<const GbnfProgram> p;
+        std::string err;
+        const std::string g = from_schema(R"({"type":"object","properties":{"content":)"
+                                          R"({"type":"string","minLength":1,"maxLength":1048576},)"
+                                          R"("lines":{"type":"array","items":{"type":"string"},)"
+                                          R"("maxItems":200000}}})");
+        CHECK(gbnf_compile(g, "root", &bv->v, &p, &err) >= 0);
+        CHECK(whole(g, R"({"content":"hello","lines":["a","b"]})"));
+        CHECK(!whole(g, R"({"content":"","lines":[]})"));
+    }
+    /* An excessive minLength still exceeds the compile budget and is refused naming the rule. */
     {
         std::shared_ptr<const GbnfProgram> p;
         std::string err;
         CHECK(gbnf_compile(from_schema(R"({"type":"object","properties":{"content":)"
-                                       R"({"type":"string","maxLength":1000000}}})"),
+                                       R"({"type":"string","minLength":10000000}}})"),
                            "root", &bv->v, &p, &err) < 0);
         CHECK(err.find("rule 'content'") != std::string::npos);
-        CHECK(err.find("{0,1000000}") != std::string::npos);
+        CHECK(err.find("{10000000,}") != std::string::npos);
     }
 
     /* What exceeds the budget is refused by rule, and so is a count past 2^64 - 2; none wraps into
@@ -1493,6 +1505,53 @@ TEST(gbnf_rule_copies_share_one_plan) {
         dense.push_back(gbnf_program_info(*p).dense_masks);
     }
     CHECK_EQ(dense[0], dense[1]);
+}
+
+/* Brilliance (issue #26): the mask plan's byte limit is the server's --grammar-mask-limit, upstream's
+ * fixed 64 MiB by default, clamped to [64, kGbnfMaskLimitMaxMiB]. */
+TEST(gbnf_the_mask_limit_setting_is_clamped_to_its_range) {
+    const int was = gbnf_mask_limit_mib();
+    CHECK_EQ(was, kGbnfMaskLimitDefaultMiB);
+    gbnf_set_mask_limit_mib(160);
+    CHECK_EQ(gbnf_mask_limit_mib(), 160);
+    gbnf_set_mask_limit_mib(1);
+    CHECK_EQ(gbnf_mask_limit_mib(), kGbnfMaskLimitDefaultMiB);
+    gbnf_set_mask_limit_mib(1 << 20);
+    CHECK_EQ(gbnf_mask_limit_mib(), kGbnfMaskLimitMaxMiB);
+    gbnf_set_mask_limit_mib(was);
+    CHECK_EQ(gbnf_mask_limit_mib(), was);
+}
+
+/* The limit is process-wide and each engine's bring-up raises it (a fleet's largest applies). The
+ * raise is one atomic maximum: bring-ups that overlap, in any order, leave the largest value; a
+ * smaller raise never lowers it (the architecture review, 2026-12-13: a read followed by a store
+ * could let the smaller one land last). */
+TEST(gbnf_the_mask_limit_raise_is_an_atomic_maximum) {
+    const int was = gbnf_mask_limit_mib();
+    CHECK_EQ(gbnf_raise_mask_limit_mib(96), 96);
+    CHECK_EQ(gbnf_raise_mask_limit_mib(80), 96);         /* never lowers */
+    CHECK_EQ(gbnf_mask_limit_mib(), 96);
+    CHECK_EQ(gbnf_raise_mask_limit_mib(1 << 20), kGbnfMaskLimitMaxMiB);   /* clamped */
+    gbnf_set_mask_limit_mib(kGbnfMaskLimitDefaultMiB);
+    CHECK_EQ(gbnf_raise_mask_limit_mib(1), kGbnfMaskLimitDefaultMiB);
+    for (int round = 0; round < 50; ++round) {
+        gbnf_set_mask_limit_mib(kGbnfMaskLimitDefaultMiB);
+        std::atomic<int> go{ 0 };
+        std::vector<std::thread> ts;
+        /* Eight bring-ups, each with its own limit; 64 + 8 * 24 = 256 is the largest. */
+        for (int t = 1; t <= 8; ++t)
+            ts.emplace_back([&go, t, round] {
+                while (!go.load(std::memory_order_acquire)) {}
+                const int mine = kGbnfMaskLimitDefaultMiB + ((t + round) % 8 + 1) * 24;
+                const int after = gbnf_raise_mask_limit_mib(mine);
+                CHECK(after >= mine);
+            });
+        go.store(1, std::memory_order_release);
+        for (std::thread& t : ts) t.join();
+        CHECK_EQ(gbnf_mask_limit_mib(), kGbnfMaskLimitDefaultMiB + 8 * 24);
+    }
+    gbnf_set_mask_limit_mib(was);
+    CHECK_EQ(gbnf_mask_limit_mib(), was);
 }
 
 /* A grammar whose mask needs unbounded context is refused at compile time, by name. Here each
@@ -1799,6 +1858,8 @@ TEST(json_schema_grammars_admit_exactly_their_instances) {
           { R"("a.b@c.io")", R"("x-y@d-e.org")" }, { R"("a@b")", R"("a b@c.io")" } },
         { R"({"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":3})",
           { "[1]", "[1,2,3]", "[-4,0]" }, { "[]", "[1,2,3,4]", R"(["a"])" } },
+        { R"({"$defs":{"n":{"not":{}}},"type":"array","minItems":0,"maxItems":0,"items":{"$ref":"#/$defs/n"}})",
+          { "[]", "[ ]" }, { "[1]", R"(["a"])" } },
         { R"({"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"string"}},)"
           R"("required":["a"]})",
           { R"({"a":1})", R"({"a":1,"b":"x"})" }, { R"({"b":"x"})", "{}", R"({"a":"1"})" } },

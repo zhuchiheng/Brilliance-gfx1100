@@ -612,7 +612,7 @@ class RecipeRuns:
                 # Stop and model changes take the Dashboard lock before the chat
                 # lock. The relay also checks the engine generation at dispatch.
                 if session.local and self.app.generation != session.engine_generation:
-                    raise GooseError("Radiance changed while starting the recipe. Review it again.")
+                    raise GooseError("The server changed while starting the recipe. Review it again.")
                 source = review.source
                 session.launch_setup = None
                 session.client_handlers.pop(PARAMETER_METHOD, None)

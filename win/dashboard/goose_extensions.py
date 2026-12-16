@@ -19,6 +19,12 @@ CATALOG = {
     "developer": ("Developer", "Read and change files and run commands in the working folder.", "platform"),
 }
 PREFIX = "_goose/unstable/"
+# A Sandbox chat's mode: Chat (the default for new chats) is a plain chat with Goose's four default extensions
+# left out (the owner, 2026-12-13); Agent keeps Goose's configured extensions. Recipes and schedules keep their
+# own extension settings. On MiniCPM5-2B the first turn is 5,932 prompt tokens without them, 8,360 with them.
+CHAT_MODE = "chat"
+AGENT_MODE = "agent"
+CHAT_MODE_DROPS = ("developer", "summon", "tom", "extensionmanager")
 KEY = re.compile(r"[a-z0-9_-]{1,128}")
 ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 HEADER = re.compile(r"[!#$%&'*+.^_0-9A-Za-z`|~-]{1,128}")
@@ -352,6 +358,52 @@ class GooseExtensions:
         response = self.request(acp, "session/extensions/list", {"sessionId": session_id}, timeout)
         return {row["key"]: row for entry in sequence(response.get("extensions")) if isinstance(entry, dict)
                 if (row := display_extension(entry, key_field="extensionKey")) is not None}
+
+    def drop(self, acp, session_id, keys, live, restore=None):
+        """Remove extensions from a session (Chat mode) and return the verified live set.
+
+        `restore`, when given, collects each removed extension's setup so a switch to Agent can add it back."""
+        try:
+            if restore is not None:
+                listed = self.request(acp, "session/extensions/list", {"sessionId": session_id}, 5)
+                for entry in sequence(listed.get("extensions")):
+                    if (isinstance(entry, dict) and entry.get("extensionKey") in keys and entry["extensionKey"] in live
+                            and isinstance(entry.get("extension"), dict)):
+                        restore[entry["extensionKey"]] = entry["extension"]
+            for key in keys:
+                if key in live:
+                    self.request(acp, "session/extensions/remove", {"sessionId": session_id, "extensionKey": key})
+            live = self.session_entries(acp, session_id, 5)
+        except GooseError:
+            return live, "Goose could not turn off the tools for this Chat-mode chat. Open Extensions to remove them."
+        if any(key in live for key in keys):
+            return live, "Goose kept some tools in this Chat-mode chat. Open Extensions to remove them."
+        return live, ""
+
+    def restore(self, acp, session_id, keys, live, saved, installed):
+        """Add Goose's default extensions back to a session (a switch to Agent) and return the verified live set.
+
+        Each comes back with the setup Chat mode removed (`saved`). Otherwise Goose's saved entry is used if it
+        is enabled, and a default extension with no saved entry is Goose's built-in platform extension."""
+        wanted = []
+        for key in keys:
+            if key in live:
+                continue
+            entry = installed.get(key)
+            wire = saved.get(key) or (entry["extension"] if entry else {"type": "platform", "name": key})
+            if key in saved or not entry or entry.get("enabled") is True:
+                wanted.append((key, wire))
+        try:
+            for key, wire in wanted:
+                configured_timeout = wire.get("timeout")
+                timeout = min(3600, configured_timeout) if type(configured_timeout) is int and configured_timeout > 0 else 300
+                self.request(acp, "session/extensions/add", {"sessionId": session_id, "extension": wire}, timeout + 5)
+            live = self.session_entries(acp, session_id, 5)
+        except GooseError:
+            return live, "Goose could not turn the tools back on for this chat. Open Extensions to add them."
+        if any(key not in live for key, _ in wanted):
+            return live, "Goose did not turn all the tools back on for this chat. Open Extensions to add them."
+        return live, ""
 
     def initial(self, acp, session_id, result):
         failed = {extension_key(item["name"]) for item in sequence(mapping(result.get("_meta")).get("extensionResults"))

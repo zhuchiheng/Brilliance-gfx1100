@@ -29,6 +29,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include "os/host_budget.h"
+#include "util/json.h"
 #endif
 
 using namespace rad;
@@ -149,7 +151,13 @@ TEST(the_advisor_recommends_by_card_count) {
     CHECK(has(t, "(integrated)"));
     CHECK(has(t, "4 cards 22.92 GiB"));
     CHECK(has(t, "recommendation:"));
+#if defined(_WIN32)
+    hb::Snapshot sample;
+    sample.shared_budget = hb::Bytes::known(a.budget);
+    const std::string j = machine_report_json(m, a, &sample);
+#else
     const std::string j = machine_report_json(m, a);
+#endif
     CHECK(has(j, "\"one_process_cap\":["));
     CHECK(has(j, "\"integrated\":true"));
 
@@ -162,6 +170,41 @@ TEST(the_advisor_recommends_by_card_count) {
 }
 
 #if defined(_WIN32)
+
+TEST(machine_budget_distinguishes_zero_unknown_and_override) {
+    MachineInfo machine;
+    machine.cards.resize(4);
+    const auto advice = advise(machine, 9 * kGiB, -1);
+    hb::Snapshot sample;
+    sample.ram_avail = sample.commit_avail = hb::Bytes::known(64 * kGiB);
+    sample.job_object = hb::Bytes::unbounded();
+    auto report = [&] { return Json::parse(machine_report_json(machine, advice, &sample))["budget"]; };
+    const auto missing = report();
+    CHECK(missing["shared_budget"].is_null());
+    CHECK(missing["caps"][0]["proc_pin_cap"].is_null());
+    CHECK(missing["caps"][0]["pin_room"].is_null());
+    CHECK(missing["caps"][0]["limiting"] == "unknown-budget");
+    sample.visible = 4;
+    hb::set_pin_inputs(sample, {8 * kGiB, 16 * kGiB}, "5");
+    const auto block = report();
+    CHECK(block["floor"] == 6 * kGiB);
+    CHECK(block["ppc_floor"] == 9 * kGiB);
+    CHECK(block["fleet_reserve"] == 8 * kGiB);
+    CHECK(block["staging_reserve"] == kGiB);
+    CHECK(block["misc"] == 8 * kGiB);
+    CHECK(block["leader_misc"] == kLeaderMisc);
+    CHECK(block["follower_misc"] == kFollowerMisc);
+    const auto& caps = block["caps"];
+    REQUIRE_EQ(caps.size(), size_t{4});
+    CHECK(caps[0]["proc_pin_cap"] == 5 * kGiB);
+    CHECK(caps[0]["limiting"] == "pin-override");
+    CHECK(caps[1]["visible"] == 2);
+    CHECK(caps[1]["proc_pin_cap"] == 2 * kGiB);
+    CHECK(caps[1]["pin_room"] == kGiB);
+    CHECK(caps[3]["proc_pin_cap"] == 0);
+    CHECK(caps[3]["pin_room"] == 0);
+    CHECK(caps[3]["limiting"] == "proc-cap");
+}
 
 namespace {
 

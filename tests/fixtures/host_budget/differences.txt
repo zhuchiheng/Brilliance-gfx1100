@@ -1,0 +1,19 @@
+A/G/J.known-zero raw-no-reading -> zero-cap | A typed zero is already resolved, not a failed DXGI probe. Both paths still fall back on a raw zero.
+A/J.missing-with-override override-only -> unknown | An operator ceiling cannot prove fit without a shared budget. Live pins retain the ceiling.
+A/G/J.no-devices default-or-override -> unknown | With no visible device there is no divisor; do not invent a one-card process.
+J.extra-visible selected-cap -> visible-cap | Divide by the cards the process sees even when tp is smaller.
+B.missing-available skip-physical -> unknown-ram | The live exception covers a missing pin budget only, not missing physical memory.
+B.no-devices ledger-only -> no-devices | With physical room but no visible device this is not a missing DXGI reading for an existing device.
+D.missing-available optimistic -> refuse | An automatic RAM copy cannot show fit without Available.
+D.missing-cap optimistic -> refuse | An automatic pin cannot show fit without a device and a budget.
+E.no-devices skip-cap -> no-devices | New pins require a visible device before checking the host peak.
+E.missing-cap skip-cap -> unknown-budget | New pins require evidence of room, not an absent cap.
+E.lower-override proc-cap -> pin-override | Keep the refusal and identify the lower operator ceiling.
+E.missing-commit skip-commit -> commit | When earlier checks pass, do not promise a peak against unreadable commit.
+E/F.missing-room partial-maximum -> unknown | A maximum cannot be promised when any contributing room is missing.
+F.missing-process-commit zero -> job-object | With a job limit, unreadable private commit is not evidence of zero usage. No limit still passes.
+H.missing-bound remaining-bound -> unknown | A job default requires both the sum of rank caps and agreed RAM.
+I.missing-rank-cap skip-cap -> unknown-budget | Every registering rank must demonstrate fit before the job checks.
+I.missing-room partial-maximum -> unknown | The equal-pool recommendation requires every rank, the job ceiling and agreed RAM.
+K.missing-cap host-only -> unknown | Fleet cannot substitute 75 percent of RAM for an unreadable pin ceiling.
+K.missing-available unlimited -> unknown | Fleet checks Available independently of its own 8 GiB reserve.

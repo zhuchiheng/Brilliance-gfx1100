@@ -7,12 +7,12 @@
 #
 #   bin\radiance.exe --config profiles\qwen27-preview.yaml
 #
-# The model file: StillDeadcode/qwen3.8-27b-iqr-v4 on Hugging Face, qwen3.8-27b-iq4r-l-v4.rad,
+# The model file: StillDeadcode/qwen3.8-27b-iqr-v4 on Hugging Face (revision e5f1b3ef), qwen3.8-27b-iq4r-l-v4.rad,
 # 17.42 GiB, SHA-256 d57d1428218e20a4cd578c3e286f30a2e566e589c832bf5004f49e164cb48ae4.
 # `.\serve.ps1 qwen27-preview -Fetch -Bus 3` fetches that one file (the line below; the repository
 # holds several containers) and serves it without an edit here; `-Model <path>` serves a copy you
 # have. Or point `model:` at where it is. With several cards, choose one with serve.ps1's -Bus.
-# brilliance-fetch: StillDeadcode/qwen3.8-27b-iqr-v4 main qwen3.8-27b-iq4r-l-v4.rad
+# brilliance-fetch: StillDeadcode/qwen3.8-27b-iqr-v4 e5f1b3ef70741d705a64a28b852acf3fcefcead7 qwen3.8-27b-iq4r-l-v4.rad
 #
 # Loopback only and no key. To serve the local network, set `host: 0.0.0.0`, allow the port in the
 # firewall for the private network only, and decide on a key (`api-key-env: NAME`).

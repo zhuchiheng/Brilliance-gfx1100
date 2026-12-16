@@ -10,6 +10,10 @@ from pathlib import Path
 def main():
     from betterbench.cli import main as betterbench
     from betterbench.report import combined_score, concurrency_rows, prefill_rows, single_rows
+    try:
+        from betterbench.report import hardware_summary
+    except ImportError:  # BetterBench before 26.12, through BRILLIANCE_BETTERBENCH_PYTHON
+        hardware_summary = None
 
     out = Path(sys.argv[1])
     betterbench(sys.argv[2:])
@@ -25,6 +29,9 @@ def main():
         "decode": single, "prefill": prefill, "concurrency": concurrency,
         "combined": combined_score(results, single),
     }
+    if hardware_summary:
+        # Additive to schema 1: the recorded host's CPU, GPU and memory, as BetterBench's report shows them.
+        summary["hardware"] = hardware_summary(results.get("env") or {})
     # BetterBench reports an unavailable sample as NaN in some result sets.
     def finite(value):
         if isinstance(value, dict):

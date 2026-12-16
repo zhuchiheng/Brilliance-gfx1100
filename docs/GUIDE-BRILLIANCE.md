@@ -456,8 +456,10 @@ models:
 Before the minimum the sampler masks the reasoning block's close; at the maximum it closes the block,
 as `thinking-token-budget` does. A request overrides either bound with
 `"reasoning": {"min_tokens": 128, "max_tokens": 2048}`; `thinking_token_budget` and its spellings
-still set the maximum. Bounds need a reasoning block that ends in one token (`</think>`); a request
-that names one on another model gets a 400. `/server_info` lists the configured ranges under
+still set the maximum. Bounds and the reasoning-token usage breakdown now work with delimiters
+such as `</think>` split across up to eight tokens each. The opener only matters when the reply
+must write it. The bounds count the body, not the markers; usage includes markers the reply wrote.
+An explicit bound without a countable block still returns 400. `/server_info` lists the ranges under
 `reasoning_effort_budgets`.
 
 ### Grammars that wait for the reasoning to end (`defer-think-grammar`)
@@ -481,6 +483,77 @@ In practice the switch speeds up JSON-schema replies (`response_format`) on reas
   replies can then differ where two tokens are nearly tied, as drafted replies already can (SUPPORT.md, known
   issues 5 and 8). The checked tool calls came out the same. Turn it on only with that caveat stated.
 
+### Hermes tool calls
+
+Chat Completions and Messages accept templates that write a call as
+`<tool_call>{"name":"read","arguments":{"path":"/a"}}</tool_call>`. The grammar selects a
+declared tool and requires a JSON object for its arguments. In a streamed reply the server waits
+for the complete envelope before reporting the call, so a partial or malformed object does not
+start a tool. Without tools these tags are ordinary text.
+
+### Claude Code with many tools: `tool_reference`, `defer_loading` and `grammar-mask-limit`
+
+Three changes for Claude Code and other clients with large MCP tool sets (GitHub issue #26):
+
+- **Tool search results are served.** Claude Code's ToolSearch answers with a `tool_result` that
+  holds `tool_reference` blocks (`{"type": "tool_reference", "tool_name": "..."}`), Anthropic's custom
+  tool search shape. Each reference reaches the model as a line naming the tool ("Tool "X" is loaded
+  and can now be called."). A reference to a tool the request doesn't carry says so instead of
+  being refused (Anthropic's API refuses it): the block stays in the session's history, and a refusal
+  would fail every later turn. Other unknown blocks inside a tool result are still refused by name.
+- **`defer_loading` is honoured** on `/v1/messages`, as in Anthropic's tool search. A tool marked
+  `"defer_loading": true` is not in the prompt's tool list or the tool-call grammar until a
+  `tool_reference` in the conversation names it; from then on it is in both, so the model can call it
+  on the turn after the search. Tools without the flag (or with `false`) are offered as before, and a
+  client that never sends it sees no change.
+  - Loaded tools follow the others, in the order they were first referenced, so a newly loaded tool
+    only lengthens the end of the tool list. The prompt cache still reuses everything before that
+    point, but the conversation after it is read again once, on the turn after each search that loads
+    something new. (Anthropic expands a reference where it stands in the conversation instead; here
+    the tool list is where the chat template and the grammar read tools from.)
+  - Every tool deferred is refused with a 400, as Anthropic refuses it: at least one tool, normally the
+    search tool, must stay loaded.
+  - A forced `tool_choice` (`{"type": "tool", "name": ...}`) naming a deferred tool loads it.
+  - On a model whose reply format has a tool-call grammar (Qwen, for example), a deferred tool cannot be
+    called before a reference names it: the grammar holds only loaded tools. MiniCPM5's format has no
+    tool-call grammar, so there the tool is only kept out of the prompt: if the model calls it anyway (it
+    can know the name from the conversation), the call comes back like a call to any tool the request
+    doesn't offer (seen on MiniCPM5-2B, 12-13).
+  - OpenAI's APIs are unaffected. Chat Completions has no such field. The Responses API's
+    `defer_loading` works together with its `tool_search` tool, which this server refuses, so a
+    Responses function tool is always offered.
+  - Measured host-only (12-13) on Qwen4-35B's vocabulary, a Claude Code-shaped request of 301 tools:
+    ToolSearch, 20 plain tools, and 280 MCP-style tools with `oneOf` schemas:
+
+    | The 280 MCP tools | Tools offered | Masks | Prompt |
+    |---|---|---|---|
+    | not deferred | 301 | over 64 MiB: refused | |
+    | deferred, none referenced yet | 21 | 2.2 MiB | 2,800 tokens |
+    | deferred, 5 referenced | 26 | 4.6 MiB | 4,881 tokens |
+    | deferred, 50 referenced | 71 | 14.8 MiB | 21,375 tokens |
+- **The tool grammar's mask limit is a setting.** A tool-calling request's grammar has its token masks
+  precomputed, and upstream caps them at 64 MiB. Measured on Qwen4-35B's vocabulary (12-13, host
+  only) with MCP-style tools that use `oneOf` schemas, each tool adds about 0.26 MiB:
+
+  | Tools | Masks | Compile | Compile's peak host memory |
+  |---|---|---|---|
+  | 15 | 6.6 MiB | 0.4 s | +50 MiB |
+  | 100 | 28 MiB | 1.2 s | +140 MiB |
+  | 200 | 54 MiB | 2.0 s | +240 MiB |
+  | 300 | 79 MiB | 3.4 s | +340 MiB |
+  | 300, one with a 180 KB schema | 140 MiB | 5.5 s | +550 MiB |
+  | 300, two with 180 KB schemas | 201 MiB | 4.9 s | +720 MiB |
+
+  Past the limit the request gets a 400 naming `grammar-mask-limit`. Raise it in the profile, up to
+  256 (`grammar-mask-limit: 160` covers every row above but the last). The ceiling is 256 because the
+  compile's own work bound refuses at about 265 MiB whatever this setting says, and the JSON Schema
+  converter's rule budget stops larger tool sets before that (800 such tools are refused there). Each
+  distinct tool set compiles once and is then cached; above the default the cache may hold twice the
+  limit, so a large grammar isn't evicted by the next small one. The limit is process-wide: in a fleet
+  the largest value a model sets applies. Each such tool also costs about 370 prompt tokens (300 tools
+  are about 111K tokens), so keeping Claude Code's tool search on, with its MCP tools deferred, stays
+  the lighter choice: the default limit then holds.
+
 ### Restoring from the host tier without stalling (`tier-restore`)
 
 From upstream pull request #863 (rkcth). With `prefix-cache-mib`, a finished conversation's KV moves to
@@ -497,6 +570,11 @@ Outputs are the same either way. Only the order in which waiting requests reach 
 It has not been measured on Windows yet.
 
 ### The dashboard: drafts by request (guide §6.1)
+
+For a Desktop-managed server, use **Local Models → Open live monitor** to open the Fleet page
+on loopback. **Loopback monitor access** explains how to authenticate. The Fleet model page
+includes **Engine Sandbox** for quick requests. The Desktop app's **Sandbox** manages Goose chats
+and their history. [Desktop guide](../win/DASHBOARD.md#load-a-model)
 
 **Drafts by request**: each row of the request table (`requests` on `/stats`) carries
 `draft`, the drafts standing for its next step, and `draft_steps`, `draft_tokens` and

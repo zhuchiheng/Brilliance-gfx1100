@@ -391,6 +391,46 @@ TEST(template_renders_the_xml_tool_preamble) {
     CHECK(qwen().t->caps().tool_calls);
 }
 
+/* Brilliance (issue #26): an Anthropic tool marked defer_loading reaches neither Qwen's tool
+ * preamble nor its call grammar until a tool_reference names it, and from the turn after the
+ * reference it is in both, so the model can call it. */
+TEST(a_deferred_anthropic_tool_is_rendered_and_callable_once_referenced) {
+    if (!qwen().need()) return;
+    const std::string head = R"({"model":"x","max_tokens":9,"tools":[
+        {"name":"ToolSearch","description":"find tools",
+         "input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},
+        {"name":"mcp__rea__compare_web_captures","description":"compare two captures",
+         "defer_loading":true,"input_schema":{"type":"object","properties":{
+           "a":{"oneOf":[{"type":"string"},{"type":"integer"}]}},"required":["a"]}}],
+        "messages":[{"role":"user","content":"compare the captures"})";
+    const std::string after = R"(,{"role":"assistant","content":[{"type":"tool_use","id":"t1",
+          "name":"ToolSearch","input":{"query":"compare"}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[
+          {"type":"tool_reference","tool_name":"mcp__rea__compare_web_captures"}]}]})";
+    auto render_turn = [&](const std::string& body, ChatPrompt* p) {
+        server::OaiLimits lim;
+        std::string chat, label;
+        server::ApiError e;
+        REQUIRE_OK(server::anthropic_to_chat(body, lim, &chat, &label, &e));
+        const json c = json::parse(chat);
+        ChatOptions opt;
+        REQUIRE_OK(qwen().t->apply(c["messages"], c["tools"], opt, p));
+    };
+    const char* name = "mcp__rea__compare_web_captures";
+    ChatPrompt before, then;
+    render_turn(head + "]}", &before);
+    CHECK(has(before.prompt, "ToolSearch"));
+    CHECK(!has(before.prompt, name));
+    CHECK(has(before.grammar, "ToolSearch"));
+    CHECK(!has(before.grammar, name));
+    render_turn(head + after + "]}", &then);
+    /* Its definition (the description is only there) joins the preamble. */
+    CHECK(!has(before.prompt, "compare two captures"));
+    CHECK(has(then.prompt, "compare two captures"));
+    CHECK(has(then.grammar, name));
+    CHECK(has(then.prompt, std::string("Tool \"") + name + "\" is loaded"));
+}
+
 /* A tool call the client sends back has `arguments` as a JSON string, per the OpenAI schema. The
  * stock template applies `|items` to it, a type error on a string. A multi-turn tool loop must
  * still render the parameter XML the model was trained on. */
@@ -1685,9 +1725,13 @@ TEST(a_schema_nested_past_the_limit_is_refused_before_it_is_rendered) {
     CHECK_EQ(t.apply(msgs, json(), opt, &p), RAD_E_INVAL);
     CHECK(p.error.find("levels deep") != std::string::npos);
 
+    std::string deep_tool;
+    for (int i = 0; i < 1000; ++i) deep_tool += R"({"type":"array","items":)";
+    deep_tool += R"({"type":"integer"})";
+    for (int i = 0; i < 1000; ++i) deep_tool += "}";
     json tools = json::array();
     tools.push_back({{"type", "function"},
-                     {"function", {{"name", "f"}, {"parameters", json::parse(deep)}}}});
+                     {"function", {{"name", "f"}, {"parameters", json::parse(deep_tool)}}}});
     ChatPrompt q;
     CHECK_EQ(t.apply(msgs, tools, ChatOptions{}, &q), RAD_E_INVAL);
 }

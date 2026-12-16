@@ -40,8 +40,16 @@ if ($ranks.Count) { "stop: $ProcessId supervises $($ranks.Count) rank process(es
 # Each runs hidden in a console of its own, as the helper did: radiance leaves it before attaching to
 # the server's. Asked with no process id, a radiance that takes --send-ctrl-break exits 1 (usage);
 # an older one refuses the flag with 2.
+# The shell start makes no zone check (SEE_MASK_NOZONECHECKS=1, issue #22): a package unpacked with
+# Explorer from a downloaded ZIP marks radiance.exe as from the internet, and the check's "Open File -
+# Security Warning" would be created hidden in a hidden caller (the validation kit's stop step) and
+# wait forever, with the server never told to stop.
 function Start-Radiance([string]$exe, [string]$argLine) {
-  $p = Start-Process -FilePath $exe -ArgumentList $argLine -WindowStyle Hidden -PassThru -Wait
+  $savedZone = [Environment]::GetEnvironmentVariable('SEE_MASK_NOZONECHECKS', 'Process')
+  [Environment]::SetEnvironmentVariable('SEE_MASK_NOZONECHECKS', '1', 'Process')
+  try {
+    $p = Start-Process -FilePath $exe -ArgumentList $argLine -WindowStyle Hidden -PassThru -Wait
+  } finally { [Environment]::SetEnvironmentVariable('SEE_MASK_NOZONECHECKS', $savedZone, 'Process') }
   return $p.ExitCode
 }
 $candidates = New-Object System.Collections.Generic.List[string]

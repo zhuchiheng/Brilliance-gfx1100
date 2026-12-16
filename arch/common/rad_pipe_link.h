@@ -1,4 +1,4 @@
-/* rad_pipe_link.h -- Brilliance: the shared control of the 2xTP2 pipeline prototype's two stages
+/* rad_pipe_link.h -- PP2XTP2 (Brilliance), whole file: the shared control of the 2xTP2 pipeline prototype's two stages
  * (RADIANCE_PIPE_STAGE; the prototype is hugypufy's pp2xtp2, arch/common/rad_pipe_relay.h and
  * core/pipe_tokens.h), on Windows.
  *

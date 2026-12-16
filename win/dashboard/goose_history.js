@@ -1,8 +1,19 @@
-import { json, dashboardMount } from "./dashboard.js";
+import { json, dashboardMount, modelTitle } from "./dashboard.js";
 
 const base = "/api/goose/history";
 const fileLimit = 48 * 1024 * 1024;
 const el = (id) => document.getElementById(id);
+
+// A chat's last activity: the time today, else the date and time (short: today's time, else the date).
+function when(ms, short = false) {
+  if (typeof ms !== "number") return "";
+  const date = new Date(ms);
+  const today = date.toDateString() === new Date().toDateString();
+  const time = date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  if (today) return time;
+  const day = date.toLocaleDateString([], { month: "short", day: "numeric" });
+  return short ? day : `${day}, ${time}`;
+}
 
 function node(parent, tag, text = "", className = "") {
   const item = document.createElement(tag);
@@ -149,7 +160,7 @@ export function createHistory({ showSaved, openHistory, historyStatus, refreshCh
         row.dataset.chat = session.id;
         row.setAttribute("aria-pressed", String(selected?.id === session.id));
         node(row, "strong", session.title);
-        const detail = [session.model, new Date(session.updated).toLocaleDateString()];
+        const detail = [modelTitle(session.model), when(session.updated)];
         if (session.matches) detail.push(session.matches + (session.matches === 1 ? " matching message" : " matching messages"));
         node(row, "small", detail.filter(Boolean).join(" · "));
         if (session.snippet) node(row, "small", session.snippet, "history-snippet");
@@ -166,8 +177,10 @@ export function createHistory({ showSaved, openHistory, historyStatus, refreshCh
     searchTimer = setTimeout(() => void refreshList(), 180);
   });
   dialog.addEventListener("close", () => {
+    if (dialog.open) return;
     clearTimeout(searchTimer);
     historyRequest++;
+    list.replaceChildren();
   });
 
   async function refreshRecent() {
@@ -175,7 +188,7 @@ export function createHistory({ showSaved, openHistory, historyStatus, refreshCh
     try {
       const { sessions } = await json(url("", { recent: "1" }));
       if (request !== recentRequest) return;
-      const fingerprint = JSON.stringify([active?.session, sessions]);
+      const fingerprint = JSON.stringify([active?.session, sessions, sessions.map((session) => modelTitle(session.model))]);
       if (fingerprint === recentFingerprint) return;
       recentFingerprint = fingerprint;
       recent.replaceChildren();
@@ -183,8 +196,12 @@ export function createHistory({ showSaved, openHistory, historyStatus, refreshCh
       if (!sessions.length) return;
       node(recent, "span", "Recent chats", "hint");
       for (const session of sessions) {
-        const row = button(recent, session.title, () => void openHistory(session.id));
-        row.title = session.title;
+        // The time first, so a cut-off title keeps it (the model is in the tooltip): it tells apart chats that
+        // start with the same words.
+        const row = button(recent, "", () => void openHistory(session.id));
+        node(row, "small", when(session.updated, true), "recent-time");
+        row.append(" " + session.title);
+        row.title = [session.title, modelTitle(session.model), when(session.updated)].filter(Boolean).join(" · ");
         if (session.id === active?.session) row.setAttribute("aria-current", "true");
       }
     } catch {
@@ -383,5 +400,7 @@ export function createHistory({ showSaved, openHistory, historyStatus, refreshCh
 
   clearFind();
   void refreshRecent();
+  // Model titles come with the catalog, which can arrive after the first list.
+  document.addEventListener("brilliance:catalog", () => void refreshRecent());
   return { refreshList, refreshRecent, select, update };
 }

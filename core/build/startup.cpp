@@ -7,6 +7,9 @@
 #include "lora/declare.h"
 #include "format/tunecache.h"
 #include "plugin/registry.h"
+#if defined(_WIN32)
+#include "device/transport.h"
+#endif
 
 #include <sys/stat.h>
 
@@ -318,6 +321,9 @@ int rad_tools_load_plugins(const std::string& home, const std::vector<std::strin
 
     s = r.check_complete();
     if (s < 0) return reset_on_fail(s);
+#if defined(_WIN32)
+    transport::bind(r.plugins());
+#endif
 
     /* The tuning cache, once the kernel set is known. A missing file leaves every shape on its
      * plugin's first variant. Logged when it has rows; --debug-graph shows the per-shape

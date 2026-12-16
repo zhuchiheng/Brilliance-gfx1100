@@ -38,6 +38,10 @@ struct RankFigures {
     int64_t ram_budget = 0;    /* this rank's share of expert-ram-mib */
     bool    planned = false;   /* the planner ran for this rank (false: refused before it) */
     int64_t off_card() const { return pool + ram + drive + mapped; }
+    std::string bdf;
+    bool integrated = false;
+    int64_t weights_pool_bytes = 0, kv_budget_bytes = 0, arena_and_scratch_bytes = 0;
+    int64_t batch_and_tier_staging_bytes = 0, expert_prefetch_bytes = 0;
 };
 
 /* What one --plan-only process saw. */
@@ -46,7 +50,7 @@ struct PlanFigures {
     int         world = 0;      /* the model's tp */
     bool        admitted = false;
     std::string refusal;        /* why the plan was refused, when it was */
-    int64_t     proc_cap = -1;  /* this process's own pin cap; <= 0 unknown */
+    int64_t     proc_cap = -1;  /* this process's own pin cap; < 0 unknown, 0 no room */
     int64_t     avail = -1;     /* Available RAM when the process planned */
     int64_t     pins = 0;       /* the pools this process pins (every rank it holds) */
     int64_t     prefix_tier = 0;/* the prefix cache's host tier (prefix-cache-mib) */
@@ -56,6 +60,7 @@ struct PlanFigures {
     int64_t     job_pins = 0, job_peak = 0, job_left = -1, job_limit = -1;
     std::string job_why;
     std::vector<RankFigures> ranks;
+    int64_t max_model_len = 0, max_num_seqs = 0;
 };
 
 std::string plan_figures_json(const PlanFigures& f);
@@ -70,7 +75,7 @@ struct AdviseIn {
     int64_t     floor = 0;             /* the owner's host-RAM floor (job.h ram_floor) */
     int64_t     one_cap = -1;          /* what one process that sees `world` cards may pin */
     int64_t     card_cap = -1;         /* what a one-card process may pin */
-    int64_t     job_limit = -1;        /* the resolved job pin limit; <= 0 none */
+    int64_t     job_limit = -1;        /* the resolved job pin limit; < 0 none, 0 no room */
     std::string job_limit_source;
     std::vector<std::string> ppc_refusals;   /* config_refusals: the settings PPC refuses */
     bool        have_one = false, have_ppc = false;

@@ -14,10 +14,10 @@
 #   fast     every test with none of slow, gpu, oot, perf, e2e, kbench or parity, set at the end
 #            of this file: the inner loop (`ctest --preset fast`, or `ctest -L fast`)
 #
-# Brilliance: arch/common/rad_block_moe_q.h reads plugin/ktqi's header-only KTQ expert contract and
+# Brilliance: arch/common/rad_block_moe_q.h reads the ktqi plugin's header-only KTQ expert contract and
 # bank (rad_abi carries the path for plugins); the tests that compile architectures without linking
 # rad_abi find them here, with the build's arch/ include root the bank's <arch/rad_arch.h> names.
-include_directories(${CMAKE_SOURCE_DIR}/plugin/ktqi/ktqimport/include ${CMAKE_SOURCE_DIR}/plugin/ktqi/ktq_arch
+include_directories(${CMAKE_SOURCE_DIR}/plugin/ktq/common/ktqimport/include ${CMAKE_SOURCE_DIR}/plugin/ktq/common/ktq_arch
                     ${CMAKE_BINARY_DIR}/rad_include)
 
 # The tests named in RAD_TESTS_NO_CORE below do not link rad_core: they supply
@@ -43,7 +43,7 @@ target_include_directories(rad_test_util PRIVATE ${CMAKE_SOURCE_DIR}/core ${CMAK
 set(RAD_SUITE_CORE_TESTS
     abi_layout_test advance_test async_dma_guard_test build_test caps_cache_test ckpt_store_test
     config_test cputail_test cvec_test diag_test diagnose_test engine_base_refill_test
-    engine_memory_guard_test engine_quiet_test fleet_config_test gguf_pair_test hostbench_test
+    engine_memory_guard_test engine_quiet_test fleet_config_test gguf_pair_test gpu_family_test hostbench_test
     hostmem_test issue_div_test kernel_contract_test kld_test kv_i4r_test kv_prefix_state_test
     kv_window_test mtp_block_test mtp_rrs_test p4b_kv_ring_test place_test plugin_options_test
     plugin_test shard_auto_test share_test spechub_wiring_test systemone_test xstats_test yarn_test)
@@ -56,7 +56,7 @@ set(RAD_SUITE_FORMAT_TESTS
     lora_ops_test lora_test quant_algo_test quant_ggml_test quant_m2xfp_test quant_test
     radfile_keep_test recipe_test torch_zip_test)
 set(RAD_SUITE_MISC_TESTS
-    clef_test history_test inkling2_vision_test laya_test mica_test mm_test mtp_couple_plan_test
+    clef_test history_test hsdecide_test inkling2_vision_test laya_test mica_test mm_test mtp_couple_plan_test
     projection_test spechub_accept_test spechub_cooperative_test spechub_couple_test
     spechub_dflash_couple_test)
 set(RAD_SUITE_SERVER_TESTS
@@ -66,7 +66,7 @@ set(RAD_SUITE_SCHED_TESTS
     audio_gen_test gen_test sched_test shape_test video_gen_test)
 set(RAD_SUITE_E2E_TESTS
     engine_e2e_test convert_test clef_decision_test laya_decision_test readout_decision_test
-    spark25_convert_test)
+    spark25_convert_test modernbert_e2e_test)
 set(RAD_SUITE_LEGACY_TESTS
     chatparse_test chatparse_gemma4_test chatparse_inkling2_test)
 set(RAD_SUITE_TOOLS_TESTS
@@ -245,6 +245,7 @@ set(RAD_TEST_CPU_BUDGET_arch_test 15)  # every plugin's graph declared; ~10.8 s 
 set(RAD_TEST_CPU_BUDGET_device_test 30)  # on a card, the paging and remap cases spin in stream waits: ~10 s; with no card (the image's test stage) they copy, write and compare on the host: 17-19 s
 set(RAD_TEST_CPU_BUDGET_glm5next_test 20)  # GLM-5.3-Flash's graphs and op schemas: ~4.8 s built by GCC 16, ~10.1 s by GCC 14 (the image's Ubuntu)
 set(RAD_TEST_CPU_BUDGET_museglimmer_test 10)  # Muse Glimmer's trunk and tower graphs and steps: ~2 s built by GCC 14
+set(RAD_TEST_CPU_BUDGET_ernie55_test 40)  # Brilliance: ERNIE-5.5's graphs plus the prefill lint sweep (TP1/2/4 x pipe x span x experts, over 300 step lints): 13.0 s alone (2026-12-12; 4.8-5.0 s before the sweep, 10.1-11.7 s at -j 32)
 if(WIN32)
   # Brilliance: built by AMD clang 24 with LLVM's libomp, quant_ggml_test spends ~24.0 s of CPU alone
   # on the machine (its four threads busy for the whole 6.3 s run; measured 2026-11-16), which leaves
@@ -456,14 +457,32 @@ foreach(t ${RAD_TESTS})
     endif()
   elseif(n STREQUAL "r3d_iqr_test")
     add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/libr3d/r3d_iqr_layout.cpp
-                             ${CMAKE_SOURCE_DIR}/libr3d/r3dh_iqr_layout.cpp)
+                             ${CMAKE_SOURCE_DIR}/libr3d/r3dh_iqr_layout.cpp
+                             ${CMAKE_SOURCE_DIR}/libr3d/r3dh_hsimd.cpp)
     target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr3d)
+    # GFX1100-FORK: r3dh_iqr_layout.cpp sets RAD_IQR_USE_HSIMD_PAR 1 (eb6b4cd) and calls the
+    # r3dh_hsimd dispatcher, which needs the per-CPU-level kernel objects just as libr3d itself
+    # compiles them (libr3d/CMakeLists.txt). A full `ninja` build links this test; the earlier
+    # per-target builds did not, so the gap went unseen until the upstream merge's full build.
+    include(${CMAKE_SOURCE_DIR}/cmake/RadSimdLevels.cmake)
+    rad_simd_level_objects(r3d_iqr_test_hsimd ${CMAKE_SOURCE_DIR}/libr3d/r3dh_hsimd_kernels.cpp
+                           R3D_IQR_TEST_HSIMD_OBJS DEFINE R3DH_HSIMD_LEVEL
+                           INCLUDES ${CMAKE_SOURCE_DIR}/libr3d)
+    target_sources(${n} PRIVATE ${R3D_IQR_TEST_HSIMD_OBJS})
   elseif(n STREQUAL "r3d_iqr_selection_test")
     add_library(r3d_iqr_fixture MODULE r3d_iqr_fixture.cpp)
     target_link_libraries(r3d_iqr_fixture PRIVATE radiance::abi)
     if(TARGET libr3d)
       target_compile_definitions(r3d_iqr_fixture PRIVATE R3D_IQR_SHIPPED_CATALOGUE)
-      target_link_libraries(r3d_iqr_fixture PRIVATE -Wl,--no-as-needed $<TARGET_FILE:libr3d> -Wl,--as-needed)
+      if(WIN32)
+        # GFX1100-FORK: the GNU-ld form below hands lld-link the runtime DLL and it stops
+        # with "bad file type", and libr3d is a MODULE target (cmake/RadAddPlugin.cmake) so
+        # $<TARGET_LINKER_FILE:...> falls back to the DLL too. lld-link still writes the import
+        # library beside the target's binary dir; name that file.
+        target_link_libraries(r3d_iqr_fixture PRIVATE ${CMAKE_BINARY_DIR}/libr3d/libr3d.lib)
+      else()
+        target_link_libraries(r3d_iqr_fixture PRIVATE -Wl,--no-as-needed $<TARGET_FILE:libr3d> -Wl,--as-needed)
+      endif()
       add_dependencies(r3d_iqr_fixture libr3d)
     else()
       target_sources(r3d_iqr_fixture PRIVATE ${CMAKE_SOURCE_DIR}/libr3d/r3d_iqr_layout.cpp
@@ -799,6 +818,11 @@ if(TARGET libr4d)
   add_dependencies(rad_suite_core libr4d)
 endif()
 
+if(WIN32)
+  include(${CMAKE_SOURCE_DIR}/win/cmake/BrillianceTests.cmake)
+  brl_register_plugin_tests()
+endif()
+
 if(TARGET rad_suite_core)
   add_dependencies(rad_suite_core radtest_opts radtest_opts_noopen radtest_opts_arch
                    radtest_base radtest_over radtest_conflict radtest_badabi radtest_badlayout
@@ -832,7 +856,7 @@ endif()
 
 # ================================================================== whole models on the CPU
 set(RAD_E2E_DEPS radiance rad-convert rad-sidecar libref libquant nemotron35_embed qwen35_bf16 lfm2_bf16 gemma4 gemma4_bf16
-                 llama_fp8 qwenimage21 qwen3_embed spark25_bf16 clef laya readout_bf16)
+                 llama_fp8 qwenimage21 qwen3_embed spark25_bf16 clef laya readout_bf16 modernbert)
 if(TARGET libavx)
   list(APPEND RAD_E2E_DEPS libavx)
 endif()
@@ -854,7 +878,8 @@ if(TARGET rad_suite_e2e)
     RAD_E2E_HOME="${RAD_PLUGIN_OUT}" RAD_E2E_RECIPES="${CMAKE_SOURCE_DIR}/data/recipes"
     RAD_CLEF_GOLDEN="${CMAKE_CURRENT_SOURCE_DIR}/data/golden/clef_tiny.json"
     RAD_LAYA_GOLDEN="${CMAKE_CURRENT_SOURCE_DIR}/data/golden/laya_tiny.json"
-    RAD_READOUT_GOLDEN="${CMAKE_CURRENT_SOURCE_DIR}/data/golden/readout_tiny.json")
+    RAD_READOUT_GOLDEN="${CMAKE_CURRENT_SOURCE_DIR}/data/golden/readout_tiny.json"
+    RAD_MODERNBERT_GOLDENS="${CMAKE_CURRENT_SOURCE_DIR}/data/golden")
   foreach(_dep ${RAD_E2E_DEPS})
     if(TARGET ${_dep})
       add_dependencies(rad_suite_e2e ${_dep})
@@ -868,7 +893,7 @@ if(TARGET generator_lora_engine_test)
   set_tests_properties(generator_lora_engine_test PROPERTIES LABELS "e2e" TIMEOUT 90)
 endif()
 foreach(_e2e engine_e2e_test convert_test spark25_convert_test
-             clef_decision_test laya_decision_test readout_decision_test)
+             clef_decision_test laya_decision_test readout_decision_test modernbert_e2e_test)
   if(TEST ${_e2e})
     set_tests_properties(${_e2e} PROPERTIES LABELS "e2e" TIMEOUT 300)
   endif()
@@ -896,6 +921,28 @@ foreach(t arch_test breeze_arch_test glm5next_test deepseek41_test ernie55_test 
     add_dependencies(${t} libref)
   endif()
 endforeach()
+# Brilliance: the ERNIE tests read ERNIE's ops from libr4d_ernie55 (plugin/ernie55) ahead of libr4d, as its
+# profiles load them (tests/plugin_loader.h, load_ernie55_schemas).
+if(TARGET libr4d_ernie55)
+  foreach(t ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test)
+    if(TARGET ${t})
+      add_dependencies(${t} libr4d_ernie55)
+    endif()
+  endforeach()
+  target_compile_definitions(shipped_plugins_test PRIVATE RAD_TEST_HAS_LIBR4D_ERNIE55=1)
+endif()
+# Brilliance: libr4d_qwen4 (plugin/qwen4), RadianceQwen4's delta library, in its own plugin home.
+if(TARGET libr4d_qwen4)
+  add_dependencies(shipped_plugins_test libr4d_qwen4)
+  target_compile_definitions(shipped_plugins_test PRIVATE RAD_TEST_HAS_LIBR4D_QWEN4=1)
+endif()
+if(TARGET opencast)
+  target_compile_definitions(shipped_plugins_test PRIVATE RAD_TEST_HAS_OPENCAST=1)
+  get_target_property(_opencast_defs opencast COMPILE_DEFINITIONS)
+  if("OCAST_WITH_HIP=1" IN_LIST _opencast_defs)
+    target_compile_definitions(shipped_plugins_test PRIVATE RAD_TEST_OPENCAST_DEVICE=1)
+  endif()
+endif()
 if(TARGET libavx AND TARGET glm5next_test)
   add_dependencies(glm5next_test libavx)
 endif()
@@ -1108,277 +1155,7 @@ endif()
 add_test(NAME isa_tools COMMAND sh ${CMAKE_SOURCE_DIR}/libr4d/isa/selftest.sh)
 set_tests_properties(isa_tools PROPERTIES TIMEOUT ${RAD_TEST_TIMEOUT})
 
-# ================================================================== libr4d's kernels, on the host
-#
-# Some libr4d ops (the sandwich-norm joins, expert_scale) have no libref oracle by design
-# (docs/OPS.md), so rad-kbench never checks them. r4d_emu runs the source of eighteen units
-# written against r4d_launch.h on the host: the windowed paged attention, pair_argmax, the joins,
-# expert_scale, the QSA block selection, the runtime-LoRA pair, the F32 routing projection's tile
-# forms, GLM's mHC read with its chunk split, the F32-scale E4M3 GEMM's forms, GLM's KDA
-# recurrence, the MXFP4 expert GEMM's forms, the MLA matrix row's pairings and its sink, the KV
-# resolve, the buffer-keyed device blocks, LiLiCorr's candidate correlator, Muse Glimmer's
-# vision-tower taps, GLM's MoE decode fusions and its gather's quantising forms (r4d_moe.hip: the
-# publish entry points themselves, so the launcher's choice of wave form and its refusals run too)
-# GLM's DSA scoring split by query rows, and the rotated int6 cache's store with the MLA row that
-# reads it, whose kernels a card-less build otherwise never runs.
-# emu/hip/hip_runtime.h supplies the HIP names, each GPU thread is a fiber, and
-# __syncthreads and cross-lane ops are barriers (one not reached uniformly is reported as a
-# deadlock). Checked against ports of libref's ref_attn_paged and ref_qsa_select, the host
-# arithmetic in ref_host.cpp, for the joins the unfused chain bit for bit, for the LoRA pair libref
-# itself when the test can load it, for KDA libref itself, and for the DSA split the unsplit
-# kernels. The other two, the M2XFP4 decode and tiled GEMMs, are checked against an f64 decode of
-# the weight.
-#
-# Requires clang (ext_vector_type) and x86-64 (SysV fiber switch in inline assembly). With a clang
-# C++ compiler the .hip files build here as C++ (`-x c++`; the property is per directory, so
-# libr4d's HIP build is unaffected). Otherwise a clang++ builds them through custom commands: the
-# HIP compiler (ROCm's clang++) when there is one, else RAD_EMU_CLANG, the clang++ on PATH. A
-# sanitised build also takes that route, since the emulator's fiber switches would confuse the
-# sanitiser. With no clang at all the tests are not registered.
-set(R4D_DIR ${CMAKE_SOURCE_DIR}/libr4d)
-set(GEN_DIR ${CMAKE_SOURCE_DIR}/libgeneric)
-set(R4D_EMU ${CMAKE_CURRENT_SOURCE_DIR}/r4d_emu)
-set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${GEN_DIR}/gen_pair_argmax_f32.hip
-                ${GEN_DIR}/gen_norm_join_bf16.hip ${GEN_DIR}/gen_expert_scale_bf16.hip
-                ${GEN_DIR}/gen_qsa_select_bf16.hip ${R4D_DIR}/r4d_lora_bf16.hip
-                ${GEN_DIR}/gen_glm.hip ${GEN_DIR}/gen_router.hip
-                ${GEN_DIR}/gen_mhc.hip ${GEN_DIR}/gen_kda.hip
-                ${R4D_DIR}/r4d_mla.hip ${R4D_DIR}/r4d_quant_act_fp8.hip
-                ${R4D_DIR}/r4d_mla_sink.hip
-                ${GEN_DIR}/gen_kv_resolve.hip ${R4D_DIR}/r4d_dsa.hip
-                ${R4D_DIR}/r4d_keyed.hip ${GEN_DIR}/gen_lili.hip
-                ${GEN_DIR}/gen_vit_muse.hip ${GEN_DIR}/gen_vision_cold.hip ${GEN_DIR}/gen_ple_conv_bf16.hip
-                ${GEN_DIR}/gen_l2_clip_bf16.hip ${R4D_DIR}/r4d_attn_rel.hip ${GEN_DIR}/gen_attn_res.hip ${GEN_DIR}/gen_situ.hip
-                ${R4D_DIR}/r4d_inkling.hip ${R4D_DIR}/r4d_ds41_ggml_mr.hip
-                ${R4D_DIR}/r4d_ds41_walk.hip ${R4D_DIR}/r4d_attn_paged_h256_gqa1.hip
-                # GLM's MLA row, the only attention that reads the rotated int6 cache.
-                ${CMAKE_SOURCE_DIR}/plugin/glm/glm_mla.hip)
-set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc kda mla moefuse kvres
-                  dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvi6r kvr)
-# Brilliance: the Hy4-flash port's moefuse cases call r4d_moe.hip's gather forms (K-19).
-list(APPEND R4D_EMU_HIP ${R4D_DIR}/r4d_moe.hip)
-list(APPEND R4D_EMU_HIP ${R4D_DIR}/r4d_attn_kv_sink_h256.hip)
-list(APPEND R4D_EMU_HIP ${R4D_DIR}/r4d_ihc_bf16.hip ${R4D_DIR}/r4d_engram_bf16.hip
-                        ${R4D_DIR}/r4d_mla_kv_bf16.hip ${R4D_DIR}/r4d_dfly.hip)
-list(APPEND R4D_EMU_TESTS attn_kv_sink hy4 mla_sink mla_kv)
-# Shared compiler discovery and build helper for r4d_emu and halo_emu.
-set(RAD_EMU_NATIVE_CLANG OFF)
-set(RAD_EMU_CXX "")
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
-  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT RAD_ASAN AND NOT RAD_TSAN)
-    set(RAD_EMU_NATIVE_CLANG ON)
-  elseif(RAD_HIP_FOUND AND CMAKE_HIP_COMPILER_ID MATCHES "Clang")
-    set(RAD_EMU_CXX ${CMAKE_HIP_COMPILER})
-  elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    set(RAD_EMU_CXX ${CMAKE_CXX_COMPILER})
-  else()
-    find_program(RAD_EMU_CLANG NAMES clang++
-                 DOC "clang++ that builds emulator suites when the C++ compiler is not clang")
-    set(RAD_EMU_CXX ${RAD_EMU_CLANG})
-  endif()
-endif()
-
-function(rad_add_emu_suite prefix)
-  cmake_parse_arguments(P "" "SUITE_DIR;SHARED_DIR;BACKEND_DIR;BACKEND_DEF;OUT_BUILT"
-                        "HIP_SOURCES;EXTRA_HOST;TESTS" ${ARGN})
-  set(${P_OUT_BUILT} OFF PARENT_SCOPE)
-  if(NOT RAD_EMU_NATIVE_CLANG AND NOT RAD_EMU_CXX)
-    return()
-  endif()
-  if(RAD_EMU_NATIVE_CLANG)
-    set_source_files_properties(${P_HIP_SOURCES} PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-x;c++")
-    add_library(${prefix}_kernels OBJECT ${P_HIP_SOURCES} ${P_EXTRA_HOST}
-                                         ${P_SHARED_DIR}/ref_host.cpp ${P_SHARED_DIR}/emu/emu.cpp)
-    target_include_directories(${prefix}_kernels PUBLIC ${P_SHARED_DIR}/emu ${P_SHARED_DIR} ${P_BACKEND_DIR} ${CMAKE_SOURCE_DIR}/libgeneric)
-    target_link_libraries(${prefix}_kernels PUBLIC rad_abi)
-    target_compile_options(${prefix}_kernels PRIVATE -ffp-contract=off -Wno-psabi)
-    foreach(t ${P_TESTS})
-      set(_tsrc ${P_SUITE_DIR}/test_${t}.cpp)
-      if(NOT EXISTS ${_tsrc})
-        set(_tsrc ${P_SHARED_DIR}/test_${t}.cpp)
-      endif()
-      add_executable(${prefix}_${t} ${_tsrc})
-      target_link_libraries(${prefix}_${t} PRIVATE ${prefix}_kernels ${CMAKE_DL_LIBS})
-      target_compile_options(${prefix}_${t} PRIVATE -ffp-contract=off -Wno-psabi)
-      if(P_BACKEND_DEF)
-        target_compile_definitions(${prefix}_${t} PRIVATE ${P_BACKEND_DEF})
-      endif()
-      set_target_properties(${prefix}_${t} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
-    endforeach()
-  else()
-    set(dir ${CMAKE_CURRENT_BINARY_DIR}/${prefix})
-    file(MAKE_DIRECTORY ${dir})
-    set(flags -std=c++20 -O2 -ffp-contract=off -Wno-psabi -I${P_SHARED_DIR}/emu -I${P_SHARED_DIR}
-              -I${P_BACKEND_DIR} -I${CMAKE_SOURCE_DIR}/libgeneric -I${CMAKE_SOURCE_DIR}/abi)
-    if(P_BACKEND_DEF)
-      list(APPEND flags -D${P_BACKEND_DEF})
-    endif()
-    set(objs "")
-    set(srcs ${P_HIP_SOURCES} ${P_EXTRA_HOST} ${P_SHARED_DIR}/ref_host.cpp ${P_SHARED_DIR}/emu/emu.cpp)
-    foreach(t ${P_TESTS})
-      set(_tsrc ${P_SUITE_DIR}/test_${t}.cpp)
-      if(NOT EXISTS ${_tsrc})
-        set(_tsrc ${P_SHARED_DIR}/test_${t}.cpp)
-      endif()
-      list(APPEND srcs ${_tsrc})
-    endforeach()
-    foreach(src ${srcs})
-      get_filename_component(stem ${src} NAME_WE)
-      set(lang "")
-      if(src MATCHES "\\.hip$")
-        set(lang -x c++)
-      endif()
-      add_custom_command(OUTPUT ${dir}/${stem}.o
-        COMMAND ${RAD_EMU_CXX} ${flags} -MD -MF ${dir}/${stem}.o.d ${lang} -c ${src}
-                -o ${dir}/${stem}.o
-        DEPENDS ${src}
-        DEPFILE ${dir}/${stem}.o.d
-        COMMENT "Building ${prefix} ${stem}.o with ${RAD_EMU_CXX}"
-        VERBATIM)
-      if(NOT stem MATCHES "^test_")
-        list(APPEND objs ${dir}/${stem}.o)
-      endif()
-    endforeach()
-    set(dl "")
-    foreach(l ${CMAKE_DL_LIBS})
-      list(APPEND dl -l${l})
-    endforeach()
-    set(exes "")
-    foreach(t ${P_TESTS})
-      set(exe ${CMAKE_BINARY_DIR}/tests/${prefix}_${t})
-      add_custom_command(OUTPUT ${exe}
-        COMMAND ${RAD_EMU_CXX} ${dir}/test_${t}.o ${objs} ${dl} -o ${exe}
-        DEPENDS ${dir}/test_${t}.o ${objs}
-        COMMENT "Linking ${prefix}_${t}"
-        VERBATIM)
-      list(APPEND exes ${exe})
-    endforeach()
-    add_custom_target(${prefix} ALL DEPENDS ${exes})
-  endif()
-  set(${P_OUT_BUILT} ON PARENT_SCOPE)
-endfunction()
-
-rad_add_emu_suite(r4d_emu
-  SUITE_DIR   ${R4D_EMU}
-  SHARED_DIR  ${R4D_EMU}
-  BACKEND_DIR ${R4D_DIR}
-  HIP_SOURCES ${R4D_EMU_HIP}
-  EXTRA_HOST  ${R4D_EMU}/emu/tune_defaults.cpp   # Brilliance (the Hy4 port's tuned defaults)
-  TESTS       ${R4D_EMU_TESTS}
-  OUT_BUILT   R4D_EMU_BUILT)
-if(R4D_EMU_BUILT)
-  foreach(t pick norm escale qsa lora f32 mhc kda mla moefuse kvres dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvi6r kvr hy4 mla_sink mla_kv)
-    add_test(NAME r4d_emu_${t} COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_${t})
-  endforeach()
-  # Hy4-flash's non-absorbed prefill (attn_kv_sink_h256): about 4 s.
-  add_test(NAME r4d_emu_attn_kv_sink COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_attn_kv_sink)
-  set_tests_properties(r4d_emu_attn_kv_sink PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
-  # The attention cases take about 11 s, 7 of them in the two long prefills on the WMMA kernel,
-  # which three shards put in different entries.
-  foreach(k 0 1 2)
-    add_test(NAME r4d_emu_attn_shard${k}
-             COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_attn --shard ${k}/3)
-  endforeach()
-  set_tests_properties(r4d_emu_attn_shard0 r4d_emu_attn_shard1 r4d_emu_attn_shard2 r4d_emu_pick
-                       r4d_emu_norm r4d_emu_escale r4d_emu_qsa r4d_emu_lora r4d_emu_f32 r4d_emu_mhc
-                       r4d_emu_kda r4d_emu_moefuse r4d_emu_kvres r4d_emu_kvi6r
-                       r4d_emu_dsa r4d_emu_lili r4d_emu_vit r4d_emu_sconv r4d_emu_l2clip r4d_emu_rel r4d_emu_attnres
-                       r4d_emu_inkling r4d_emu_ds41mr r4d_emu_kvr r4d_emu_mla_sink
-                       PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
-  # The expand, q pack and expand rows cases run the f64 references at the card geometry:
-  # a few minutes on the emulator (the matrix row cases run in well under RAD_TEST_TIMEOUT).
-  set_tests_properties(r4d_emu_mla PROPERTIES LABELS "r4d_emu" TIMEOUT 600)
-  # The DSpark walk (both kernel forms, 1-4 shards, the key gather's admission): a few minutes on the emulator.
-  set_tests_properties(r4d_emu_ds41walk PROPERTIES LABELS "r4d_emu" TIMEOUT 900)
-  # The LoRA pair has a libref oracle, and the test holds the emulated kernels to it when it can
-  # load one -- expand bit for bit, shrink to its bound. kda_update is held to libref's within
-  # rounding, and that test needs it.
-  # r4d_emu_mla_kv: the kv_b projections on WMMA against libref, their law and the fused gate.
-  set_tests_properties(r4d_emu_mla_kv PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
-  set_tests_properties(r4d_emu_lora r4d_emu_kda r4d_emu_hy4 r4d_emu_mla_kv PROPERTIES
-                       ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home")
-  # A seeded random sweep, mostly prefill shapes on the WMMA kernel, which the emulator runs at
-  # about 2 s a case: `slow`. `r4d_emu_attn sweep 200` is a longer run by hand, a superset of it.
-  add_test(NAME r4d_emu_attn_sweep COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_attn sweep 40)
-  set_tests_properties(r4d_emu_attn_sweep PROPERTIES LABELS "r4d_emu;slow" TIMEOUT 900)
-  # QSA selection at serving sizes, seeded: about 15 s.
-  add_test(NAME r4d_emu_qsa_sweep COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_qsa sweep 100)
-  set_tests_properties(r4d_emu_qsa_sweep PROPERTIES LABELS "r4d_emu;slow" TIMEOUT 900)
-endif()
-
-# ================================================================== libhalo on the emulator
-#
-# tests/halo_emu runs libhalo units (gfx1151) on the same SIMT emulator through its gfx11 WMMA
-# forms: the LDS-tiled prefill GEMMs against the narrow rows whose bytes they promise, and the
-# MXFP4 decode's activation plane against its in-kernel decode (test_gemm.cpp says which). The
-# units are the plugin's own sources, compiled as C++ the way r4d_emu compiles libr4d's, so a
-# card-less build checks them on every run. Same toolchain rules as r4d_emu above.
-set(HALO_DIR ${CMAKE_SOURCE_DIR}/libhalo)
-set(HALO_EMU ${CMAKE_CURRENT_SOURCE_DIR}/halo_emu)
-set(HALO_EMU_HIP ${HALO_DIR}/halo_gemm_fp8a8.hip ${HALO_DIR}/halo_gemm_mxfp4a8_tiled.hip
-                 ${HALO_DIR}/halo_gemm_mxfp4a8_nt_m64.hip ${HALO_DIR}/halo_gemm_mxfp4a8_decode.hip
-                 ${GEN_DIR}/gen_norm_join_bf16.hip ${GEN_DIR}/gen_expert_scale_bf16.hip
-                 ${GEN_DIR}/gen_pair_argmax_f32.hip ${HALO_DIR}/halo_attn_paged_window.hip
-                 ${GEN_DIR}/gen_qsa_select_bf16.hip ${HALO_DIR}/halo_lora_bf16.hip
-                 ${GEN_DIR}/gen_glm.hip ${GEN_DIR}/gen_router.hip ${GEN_DIR}/gen_mhc.hip
-                 ${HALO_DIR}/halo_gemm_fp8_f32scale.hip ${GEN_DIR}/gen_kda.hip
-                 ${HALO_DIR}/halo_moe_mxfp4.hip ${HALO_DIR}/halo_mla.hip
-                 ${HALO_DIR}/halo_quant_act_fp8.hip ${GEN_DIR}/gen_kv_resolve.hip
-                 ${HALO_DIR}/halo_dsa.hip ${GEN_DIR}/gen_model_bf16.hip
-                 ${GEN_DIR}/gen_image.hip ${GEN_DIR}/gen_audio.hip ${GEN_DIR}/gen_encoder_bf16.hip
-                 ${HALO_DIR}/halo_model_bf16.hip ${HALO_DIR}/halo_hc_bf16.hip
-                 ${HALO_DIR}/halo_p2p_copy2d.hip
-                 ${HALO_DIR}/halo_attn_paged_gqa8.hip ${HALO_DIR}/halo_attn_paged_h128_gqa1.hip
-                 ${HALO_DIR}/halo_attn_paged_h128_gqa2.hip ${HALO_DIR}/halo_attn_paged_h128_gqa2w.hip
-                 ${HALO_DIR}/halo_attn_paged_h128_gqa4.hip ${HALO_DIR}/halo_attn_paged_h256_gqa2.hip
-                 ${HALO_DIR}/halo_attn_paged_h256_gqa4.hip ${HALO_DIR}/halo_attn_paged_h256_gqa6.hip
-                 ${HALO_DIR}/halo_gemm_bf16_nt_tiled.hip ${HALO_DIR}/halo_gemm_bf16_nt_m64.hip)
-# gemm: test_gemm.cpp above. norm, escale, pick: r4d_emu's tests of the same three ops, renamed --
-# the sandwich-norm joins, expert_scale and pair_argmax have no libref oracle by design (Gemma 4's
-# trunk runs the joins every layer), so the unfused chain bit for bit is the only check they get.
-# attn: r4d_emu's windowed paged attention test against its port of libref's ref_attn_paged --
-# the h128/h256/h512 window rows Gemma 4 runs, prefill and decode, plus a seeded shape sweep.
-# The rest are r4d_emu's other tests by the rename transform, over the libhalo ports of the same
-# units: QSA selection, the LoRA pair, GLM's F32 routing projection and MoE decode fusions, mHC,
-# the F32-scale E4M3 GEMM, KDA, the MXFP4 expert GEMM, MLA, kv_resolve and DSA's split.
-# ref: the elementwise and data-movement rows no model fixture reaches and halo_selftest has no
-# case for, each held to libref's row on operands drawn from libref's own descriptions.
-# paged: every block-size-16 attn_paged decode and prefill row (the decode and prefill bodies through
-# the units that own each geometry) against test_attn's reference.
-set(HALO_EMU_TESTS gemm norm escale pick attn qsa lora f32 mhc fp8f32 kda moemx mla moefuse kvres
-                   dsa ref paged)
-rad_add_emu_suite(halo_emu
-  SUITE_DIR   ${HALO_EMU}
-  SHARED_DIR  ${R4D_EMU}
-  BACKEND_DIR ${HALO_DIR}
-  BACKEND_DEF RAD_EMU_BACKEND_HALO
-  HIP_SOURCES ${HALO_EMU_HIP}
-  EXTRA_HOST  ${HALO_EMU}/cfg_host.cpp
-  TESTS       ${HALO_EMU_TESTS}
-  OUT_BUILT   HALO_EMU_BUILT)
-if(HALO_EMU_BUILT)
-  foreach(t gemm norm escale pick qsa lora f32 mhc fp8f32 kda mla moefuse kvres dsa ref paged)
-    add_test(NAME halo_emu_${t} COMMAND ${CMAKE_BINARY_DIR}/tests/halo_emu_${t})
-    set_tests_properties(halo_emu_${t} PROPERTIES LABELS "halo_emu;fast" TIMEOUT ${RAD_TEST_TIMEOUT})
-  endforeach()
-  # As r4d_emu: the LoRA pair and KDA are held to libref itself when the test can load it.
-  set_tests_properties(halo_emu_lora halo_emu_kda halo_emu_ref PROPERTIES
-                       ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home")
-  # As r4d_emu_attn: three shards of the fixed cases, and the seeded sweep as `slow`.
-  foreach(k 0 1 2)
-    add_test(NAME halo_emu_attn_shard${k} COMMAND ${CMAKE_BINARY_DIR}/tests/halo_emu_attn --shard ${k}/3)
-    set_tests_properties(halo_emu_attn_shard${k} PROPERTIES LABELS "halo_emu;fast"
-                         TIMEOUT ${RAD_TEST_TIMEOUT})
-  endforeach()
-  # libhalo's one MXFP4 expert kernel takes about 250 s here over the cases (libr4d's
-  # shape-specialised forms 30 s), so eight shards hold a case or two each.
-  foreach(k 0 1 2 3 4 5 6 7)
-    add_test(NAME halo_emu_moemx_shard${k} COMMAND ${CMAKE_BINARY_DIR}/tests/halo_emu_moemx --shard ${k}/8)
-    set_tests_properties(halo_emu_moemx_shard${k} PROPERTIES LABELS "halo_emu;slow" TIMEOUT 900)
-  endforeach()
-  add_test(NAME halo_emu_attn_sweep COMMAND ${CMAKE_BINARY_DIR}/tests/halo_emu_attn sweep 40)
-  set_tests_properties(halo_emu_attn_sweep PROPERTIES LABELS "halo_emu;slow" TIMEOUT 900)
-endif()
+include(${CMAKE_SOURCE_DIR}/win/cmake/BrillianceEmulation.cmake)
 
 # ================================================================== the document as a test
 #
@@ -1537,26 +1314,7 @@ if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libr3d OR TARGET libr2d OR TARGET 
   set(RAD_OOT_TARGETS "${RAD_OOT_ALL_ARCH}")
 endif()
 if(WIN32)
-  # Brilliance: the PATH above cannot be built that way here. A Windows PATH is a ;-list, so in a
-  # test's ENVIRONMENT (itself a ;-list) the entry ended at the configure shell's first folder, and
-  # the ROCm folders were joined with `:`, which Windows does not split on: the script's `sh` saw no
-  # usable PATH and found no `uname` or `rm`, whatever the shell running ctest had. So: `sh` by its
-  # full path (BRL_SH, Git for Windows' usr\bin, as vendor_sums below), and the test's own PATH with
-  # that folder and then the ROCm root's tools put first. Git's tools must come before System32,
-  # whose sort.exe and find.exe are other programs. Without BRL_SH the test is not registered: the
-  # tree has no other POSIX shell.
-  set(RAD_OOT_ENV "")
-  set(RAD_OOT_PATH "")
-  if(BRL_SH)
-    get_filename_component(_brl_sh_dir "${BRL_SH}" DIRECTORY)
-    list(APPEND RAD_OOT_PATH "PATH=path_list_prepend:${_brl_sh_dir}")
-  endif()
-  if(RAD_HIP_FOUND AND RAD_HIP_RUNTIME)
-    set(RAD_OOT_ENV "ROCM_PATH=${RAD_OOT_ROCM}" "HIP_PATH=${RAD_OOT_ROCM}")
-    list(APPEND RAD_OOT_PATH "PATH=path_list_prepend:${RAD_OOT_ROCM}/lib/llvm/bin"
-                             "PATH=path_list_prepend:${RAD_OOT_ROCM}/bin")
-  endif()
-  set(RAD_OOT_SH "${BRL_SH}")
+  brl_oot_environment()
 else()
   set(RAD_OOT_SH sh)
 endif()
@@ -1721,92 +1479,14 @@ endif()
 # exists to prevent and nothing else notices. It reads the source tree only: no build inputs, no
 # machine state, so it runs wherever the suite runs.
 if(WIN32)
-  # Brilliance: `sh` by its full path, Git for Windows' usr\bin, with that folder first on the test's
-  # PATH: ctest finds a bare `sh` only when the shell that runs it has Git's tools on PATH, and the
-  # script's `find`, `sort` and `sha256sum` must be the ones beside that `sh` -- from a PowerShell
-  # PATH, System32 comes first, and its find.exe is another tool entirely (found in an
-  # upstream merge's host suite). BRL_SH is the sh win/cmake/RadWindows.cmake finds; without it the test is not
-  # registered, as the tree has no other POSIX shell.
-  if(BRL_SH)
-    get_filename_component(_brl_sh_dir "${BRL_SH}" DIRECTORY)
-    add_test(NAME vendor_sums
-             COMMAND ${BRL_SH} ${CMAKE_CURRENT_SOURCE_DIR}/vendor_sums.sh ${CMAKE_SOURCE_DIR})
-    set_tests_properties(vendor_sums PROPERTIES LABELS "fast;unit" TIMEOUT ${RAD_TEST_TIMEOUT}
-                         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_brl_sh_dir}")
-  endif()
+  brl_finalize_tests()
 else()
 add_test(NAME vendor_sums
          COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/vendor_sums.sh ${CMAKE_SOURCE_DIR})
 set_tests_properties(vendor_sums PROPERTIES LABELS "unit" TIMEOUT ${RAD_TEST_TIMEOUT})
 endif()
 
-# Brilliance: EVERY CATCH IN THE SHIPPED CODE CAN RETURN. AMD clang 24 was seen to compile a catch
-# funclet whose every exit is a trap (the server_test note above), which turns a caught exception
-# into a crash. win/tools/scan_catch_funclets.py lists any funclet with neither a return nor a
-# rethrow over the objects of the engine, the tools and every plugin -- not the tests, where the
-# known instance lives -- so a compiler update or a code change that brings the miscompile into
-# production fails here instead of in a server.
-if(WIN32)
-  get_filename_component(_brl_llvm_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
-  find_program(BRL_OBJDUMP llvm-objdump HINTS "${_brl_llvm_dir}" NO_DEFAULT_PATH)
-  find_program(BRL_PYTHON NAMES python HINTS "${CMAKE_SOURCE_DIR}/.toolchain/python" NO_DEFAULT_PATH)
-  if(BRL_OBJDUMP AND BRL_PYTHON)
-    add_test(NAME catch_funclets
-             COMMAND ${BRL_PYTHON} -I ${CMAKE_SOURCE_DIR}/win/tools/scan_catch_funclets.py ${BRL_OBJDUMP}
-                     ${CMAKE_BINARY_DIR}/core ${CMAKE_BINARY_DIR}/vendor ${CMAKE_BINARY_DIR}/tools
-                     ${CMAKE_BINARY_DIR}/arch ${CMAKE_BINARY_DIR}/libavx ${CMAKE_BINARY_DIR}/libref
-                     ${CMAKE_BINARY_DIR}/libquant ${CMAKE_BINARY_DIR}/libr4d ${CMAKE_BINARY_DIR}/libgeneric ${CMAKE_BINARY_DIR}/plugin
-                     ${CMAKE_BINARY_DIR}/CMakeFiles/brl_compat.dir ${CMAKE_BINARY_DIR}/CMakeFiles/brl_os.dir)
-    set_tests_properties(catch_funclets PROPERTIES LABELS "unit" TIMEOUT 900)
-  endif()
-endif()
-
-# Brilliance: a Windows build without the pinned FFmpeg (win/setup.ps1, .toolchain\ffmpeg) encodes
-# no picture and no video, and the cases that check a finished one cannot pass; disabled rather than
-# dropped, so ctest lists them as not run. With it (the default since 2026-11-17) they run and pass.
-if(WIN32 AND NOT RAD_FFMPEG_FOUND)
-  set_tests_properties(images_test videos_test PROPERTIES DISABLED TRUE)
-endif()
-
-
-# Brilliance: the unit entries whose timing checks hold alone but not beside a parallel ctest on
-# this machine (16 cores, 32 threads) run alone, so the checks keep measuring the tests themselves
-# and stay as strict as they are. Threads sharing a core with other tests' threads, at the all-core
-# clock, are charged more CPU time and more cycles for the same work; a thread that yields in a loop
-# until another thread gets round to it is charged for the whole wait. Two kinds of check:
-#   - the CPU-time budget (RAD_TEST_CPU_BUDGET, rad_test.h), on every entry. Run alone here are the
-#     entries it has failed in a parallel run and those over 40% of their budget at -j 16, where
-#     -j 32 has been seen to double a binary's CPU time. Measured: gbnf_test_shard2 7.4 s alone
-#     (budget 10), 12.7 s at -j 8 (2026-11-16); quant_ggml_test 24.0 s alone, 25.4 s at -j 8
-#     (2026-11-16); gbnf_test_shard0 5.2 s alone, 10.2 s at -j 32 (2026-11-19); lora_test 10.34 s
-#     beside a HIP build (2026-11-19; 1.9 s at -j 16); server_test 13.59 s at -j 32 (2026-11-20;
-#     1.0 s at -j 16, 2.7 s wall alone): both have threads that yield in a loop while they wait.
-#     At -j 16 on 2026-11-20: gbnf_test_shard1 6.4 s, gbnf_test_shard3 4.5 s,
-#     bailing_hybrid_arch_test 5.2 s, shape_test 4.6 s, each against 10.
-#   - a ratio or bound of cycles or wall time inside a unit case (perf_ cases already run alone in
-#     <bin>_perf). On Windows radtest::work() counts the thread's cycles (work_counter.h), not
-#     instructions, so a neighbour on the core moves it: trigger_test (scanner work linear in the
-#     stream; a lazy grammar's waiting work, 1.44 against 1.25 at -j 24 on 2026-11-20, 1.00 alone),
-#     stream_test (a drain's work against long stop strings), tokenizer_perf_test (the encoder's
-#     work: linear, a fraction of the reference's, a resent turn's), gbnf_test's mask against a
-#     vocabulary pass and its 2 s compile bound (all four shards, with the budgets above),
-#     chatparse_test (re-read bytes in wall time), sched_test (1000 lookups against the index's
-#     build) and runtime_test (rad_issue's cost per call).
-# What they add to the suite's wall time is their own, about 30 s at -j 16's figures.
-# Left beside the others: transport_test's 4-9 s window is a deadline the server keeps, not a
-# cost; the tests that wait on a deadline (images_test, place_test, speech_stream_test) check what
-# happened, not how long it took.
-if(WIN32)
-  set_tests_properties(
-    # CPU-time budgets
-    gbnf_test_shard0 gbnf_test_shard1 gbnf_test_shard2 gbnf_test_shard3 quant_ggml_test
-    lora_test server_test bailing_hybrid_arch_test shape_test
-    # cycle and wall-time checks in unit cases
-    trigger_test stream_test tokenizer_perf_test chatparse_test sched_test runtime_test
-    PROPERTIES RUN_SERIAL TRUE)
-endif()
-
-
+include(${CMAKE_SOURCE_DIR}/plugin/looper/arch/qwen4exp_fp8/loop/tests/loop_tests.cmake)   # LOOP: docs/LOOP.md
 # ================================================================== tiers
 #
 # `fast` goes on every test registered above that carries none of slow, gpu, oot, perf, e2e and

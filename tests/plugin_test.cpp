@@ -17,6 +17,7 @@
 #include "util/json.h"
 
 #if defined(_WIN32)
+#include "build/startup.h"
 #include "diag/diag.h"   /* Brilliance: the FINDINGS line, for the W-line count */
 #include "os/os.h"
 #ifndef NOMINMAX
@@ -32,7 +33,7 @@
 #include <utility>
 #endif
 
-#include <dlfcn.h>
+#include "../core/plugin/plugin_dlopen.h"
 #include <sys/stat.h>
 #include <unistd.h>
 #include <cstdlib>
@@ -217,6 +218,83 @@ TEST(the_reference_library_sorts_last_with_no_hierarchy) {
     CHECK(r3.plugin("radtest_reference") == nullptr);
 }
 
+#ifdef _WIN32
+TEST(windows_sdk_refusals_precede_all_metadata_and_release_the_module) {
+    const struct { const char* variant; const char* reason; } cases[] = {
+        {"vanilla", "reports Radiance ABI 50 but lacks brl_plugin_sdk_v1"},
+        {"untagged", "reports Radiance ABI 50 but lacks brl_plugin_sdk_v1"},
+        {"magic", "invalid Brilliance SDK magic"},
+        {"short", "Brilliance SDK descriptor is 12 bytes; expected 28"},
+        {"probe", "RadArchProbe is 192 bytes; expected 200"},
+        {"batch", "RadBatch is 552 bytes; expected 568"},
+        {"padding", "fingerprint 9590ed9d8b3fea05, this engine's 1d3608c1c82e614d"}
+    };
+    for (const auto& fixture : cases) {
+        const std::string path = kernels_dir() + "/sdk/radtest_" + fixture.variant + ".dll";
+        void* spy = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        REQUIRE(spy);
+        const auto calls = reinterpret_cast<int (*)()>(dlsym(spy, "radtest_metadata_calls"));
+        REQUIRE(calls);
+        Registry registry;
+        CHECK_EQ(registry.load_plugin(path, 0), RAD_E_ABI);
+        CHECK(registry.plugins().empty());
+        CHECK(registry.rows().empty());
+        const std::string error = errs(registry);
+        CHECK(has(error, path));
+        CHECK(has(error, fixture.reason));
+        CHECK(has(error, "need Brilliance SDK ABI 1 (Radiance 50)"));
+        CHECK(has(error, "Rebuild with this engine's Windows SDK or remove this DLL."));
+        std::vector<PluginOptionSchema> options;
+        CHECK_EQ(registry.scan_options({kernels_dir() + "/sdk"}, {}, &options), RAD_E_ABI);
+        CHECK(options.empty());
+        CHECK(!rad::plugin_dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL));
+        const char* diagnostic = dlerror();
+        CHECK(diagnostic && has(diagnostic, fixture.reason));
+        CHECK_EQ(calls(), 0);
+        CHECK_EQ(dlclose(spy), 0);
+        CHECK(!dlopen(path.c_str(), RTLD_NOLOAD));
+    }
+}
+
+TEST(a_bad_first_home_shadows_the_good_copy_and_startup_can_retry) {
+    radtest::TempDir overlay;
+    REQUIRE(overlay.ok());
+    const auto bad = overlay / "radtest_over.dll";
+    REQUIRE(std::filesystem::copy_file(kernels_dir() + "/sdk/radtest_untagged.dll", bad));
+    REQUIRE(std::filesystem::copy_file(kernels_dir() + "/radtest_base.dll", overlay / "radtest_base.dll"));
+    Registry mixed;
+    CHECK_EQ(mixed.load_dirs({overlay.path, kernels_dir()}, {}), RAD_E_ABI);
+    CHECK(has(errs(mixed), bad));
+    CHECK(mixed.plugin("radtest_base"));
+    CHECK(!mixed.plugin("radtest_over"));
+    CHECK(!mixed.plugin("sdk_spy"));
+    mixed.close();
+
+    radtest::TempDir root;
+    REQUIRE(root.ok());
+    for (const auto* kind : {"kernels", "architectures", "quantizers"})
+        REQUIRE(std::filesystem::create_directory(root / kind));
+    REQUIRE(std::filesystem::copy_file(kernels_dir() + "/radtest_base.dll", root / "kernels/radtest_base.dll"));
+    REQUIRE(std::filesystem::copy_file(arch_dir() + "/radtest_arch.dll", root / "architectures/radtest_arch.dll"));
+    const auto replacement = root / "quantizers/radtest_quant.dll";
+    REQUIRE(std::filesystem::copy_file(bad, replacement));
+    LoadedPlugins loaded;
+    auto& registry = rad_tools_registry();
+    registry.close();
+    const auto start = [&] { return rad_tools_load_plugins(root.path, {}, "", "", &loaded, false, false); };
+    CHECK_EQ(start(), RAD_E_ABI);
+    CHECK(registry.plugins().empty());
+    CHECK(registry.rows().empty());
+    REQUIRE(std::filesystem::copy_file(home() + "/testquant/radtest_quant.dll", replacement,
+                                       std::filesystem::copy_options::overwrite_existing));
+    CHECK_OK(start());
+    CHECK(registry.plugin("radtest_base"));
+    CHECK(registry.plugin("radtest_arch"));
+    CHECK(registry.plugin("radtest_quant"));
+    registry.close();
+}
+#endif
+
 TEST(abi_mismatch_is_refused_by_name_with_both_versions) {
     Registry r;
     const int st = r.load_plugin(bad_dir() + "/radtest_badabi.so", 0);
@@ -224,6 +302,10 @@ TEST(abi_mismatch_is_refused_by_name_with_both_versions) {
     CHECK_EQ(r.plugins().size(), (size_t)0);
     const std::string e = errs(r);
     CHECK(has(e, "radtest_badabi.so"));
+#ifdef _WIN32
+    CHECK(has(e, "resolved to"));
+    CHECK(has(e, "radtest_badabi.dll"));
+#endif
     CHECK(has(e, fmt("ABI version %u", (unsigned)RAD_ABI_VERSION + 7u)));
     CHECK(has(e, fmt("this engine is version %u", (unsigned)RAD_ABI_VERSION)));
 }
@@ -1724,7 +1806,7 @@ TEST(every_w_line_of_process_init_and_libr4d_is_counted_into_findings) {
     CHECK_EQ(log_warn_lines(0), before + 4);
 
     /* libr4d reads each switch once a process, at open: its test hooks make it read them again. */
-    void* h = dlopen(so.c_str(), RTLD_NOW);
+    void* h = rad::plugin_dlopen(so.c_str(), RTLD_NOW);
     CHECK(h != nullptr);
     if (!h) return;
     using PinFn = void (*)(int);
@@ -1806,6 +1888,28 @@ TEST(registry_close_resets_state_for_clean_reuse) {
     REQUIRE(over != nullptr);
     CHECK_EQ(over->order, 0);
     CHECK(r.plugin("radtest_base") == nullptr);
+}
+
+TEST(registry_share_preserves_multi_device_code_filter) {
+    Registry base;
+    base.set_device_code_probe([](const Plugin&, int dev, std::string* why) {
+        if (dev == 1) {
+            if (why) *why = "missing gfx1201 on device 1";
+            return false;
+        }
+        return true;
+    });
+    CHECK_OK(base.load_dir(kernels_dir(), { "radtest_base" }));
+    base.set_code_devices({ 0, 1 });
+    REQUIRE(!base.plugins().empty());
+    CHECK(!base.plugin_runs_on_device(0));
+
+    auto shared = base.share();
+    CHECK(!shared->plugin_runs_on_device(0));
+
+    base.close();
+    CHECK_OK(base.load_dir(kernels_dir(), { "radtest_base" }));
+    CHECK(base.plugin_runs_on_device(0));
 }
 
 RAD_TEST_MAIN()

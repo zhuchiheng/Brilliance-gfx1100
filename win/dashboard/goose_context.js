@@ -1,4 +1,5 @@
-import { json } from "./dashboard.js";
+import { findModelProfile, json } from "./dashboard.js";
+import { termButton } from "./glossary.js";
 
 function add(parent, tag, text = "", className = "") {
   const node = document.createElement(tag);
@@ -46,18 +47,46 @@ export function renderContextMessage(row, message) {
   } else {
     thought?.remove();
   }
-  let usage = row.querySelector(".context-message-usage");
-  if (!usage && message.message_usage) usage = add(row, "p", "", "hint context-message-usage");
-  if (!usage) return;
+  renderReplyDetails(row, message);
+}
+
+function renderReplyDetails(row, message) {
+  const metrics = message.metrics || {};
   const stats = message.message_usage || {};
-  const format = (field, label) => tokenCount(stats[field]) && tokenCount(stats[field]) + " " + label;
-  const price = money({ amount: stats.cost, currency: "USD", source: stats.costSource });
-  const parts = [format("inputTokens", "input tokens"), format("outputTokens", "output tokens"),
-    format("totalTokens", "total tokens"), format("cacheReadTokens", "cache-read tokens"),
-    format("cacheWriteTokens", "cache-write tokens"), price].filter(Boolean);
-  const text = (parts.length && stats.isCompaction ? "Compaction · " : "") + parts.join(" · ");
-  if (usage.textContent !== text) usage.textContent = text;
-  usage.hidden = !text;
+  const rate = Number.isFinite(metrics.decode) && metrics.decode >= 0 ? `${metrics.decode.toFixed(1)} tok/s` : "";
+  const budget = tokenCount(metrics.context);
+  const entries = [
+    ["Generation rate", rate],
+    ["Prompt tokens", tokenCount(metrics.prompt)],
+    ["Prompt budget", budget && `${budget} tokens`],
+    ["Generated tokens", tokenCount(metrics.completion)],
+    ["Input tokens", tokenCount(stats.inputTokens)],
+    ["Output tokens", tokenCount(stats.outputTokens)],
+    ["Total tokens", tokenCount(stats.totalTokens)],
+    ["Cache-read tokens", tokenCount(stats.cacheReadTokens)],
+    ["Cache-write tokens", tokenCount(stats.cacheWriteTokens)],
+    ["Cost", money({ amount: stats.cost, currency: "USD", source: stats.costSource })],
+  ].filter(([, value]) => value);
+  let details = row.querySelector(".context-message-details");
+  if (!entries.length) {
+    details?.remove();
+    return;
+  }
+  if (stats.isCompaction) entries.unshift(["Turn", "Compaction"]);
+  if (!details) {
+    details = add(row, "details", "", "context-message-details hint");
+    add(details, "summary", "Details").setAttribute("aria-label", "Reply details");
+    add(details, "dl");
+  }
+  const values = JSON.stringify(entries);
+  if (details.dataset.values === values) return;
+  details.dataset.values = values;
+  const list = details.lastElementChild;
+  list.replaceChildren();
+  for (const [label, value] of entries) {
+    add(list, "dt", label);
+    add(list, "dd", value);
+  }
 }
 
 export function renderContextNotices(thread, messages, notices, rows) {
@@ -125,14 +154,53 @@ function renderReport(parent, report) {
   }
 }
 
+// Goose spends about 9K tokens on instructions and tools before the first message.
+export const CONTEXT_CANT_CHAT = 12288;
+export const CONTEXT_SHORT_CHAT = 20480;
+
+export function smallContextNotice(chat) {
+  const tokens = chat?.local ? chat.model_context : null;
+  if (!Number.isSafeInteger(tokens) || tokens <= 0 || tokens >= CONTEXT_SHORT_CHAT) return "";
+  return tokens < CONTEXT_CANT_CHAT ?
+    `This model is loaded with ${tokens.toLocaleString()} tokens of context. Sandbox chat needs about 9K before your first message, so replies will fail. Raise Context tokens and load again.` :
+    `This model is loaded with ${tokens.toLocaleString()} tokens of context, enough for short chats only. Raise Context tokens for longer ones.`;
+}
+
+const sizeMount = document.querySelector('[data-sandbox-mount="context"]');
+if (sizeMount) {
+  const note = document.createElement("p");
+  note.id = "context-size-note";
+  note.className = "hint context-size-note";
+  note.hidden = true;
+  const text = add(note, "span");
+  const open = add(note, "button", "Open Local Models", "secondary");
+  open.type = "button";
+  let shown = null;
+  open.addEventListener("click", async () => {
+    await findModelProfile(shown?.model);
+    const settings = document.getElementById("load-settings");
+    if (settings) settings.open = true;
+    document.getElementById("context")?.focus();
+  });
+  sizeMount.before(note);
+  document.getElementById("chat").addEventListener("sandboxchange", ({ detail }) => {
+    shown = detail;
+    const message = smallContextNotice(detail);
+    note.hidden = !message;
+    if (text.textContent !== message) text.textContent = message ? message + " " : "";
+  });
+}
+
 const mount = document.querySelector('[data-sandbox-mount="context"]');
 if (mount) {
   mount.classList.add("sandbox-context");
   const meterButton = button(mount, "", openDialog);
   meterButton.setAttribute("aria-haspopup", "dialog");
   const meter = add(meterButton, "meter");
-  meter.setAttribute("aria-label", "Context tokens used");
+  meter.setAttribute("aria-hidden", "true");
   const label = add(meterButton, "span");
+  add(meterButton, "span", "Details", "hint");
+  termButton(mount, "sandbox");
   const dialog = add(document.body, "dialog", "", "context-xray");
   dialog.setAttribute("aria-labelledby", "context-xray-title");
   const header = add(dialog, "div", "", "panel-head");
@@ -158,11 +226,14 @@ if (mount) {
     if (!meter.hidden) {
       meter.max = usage.limit;
       meter.value = Math.min(usage.used, usage.limit);
-      meter.setAttribute("aria-valuetext", used + " of " + limit + " tokens used");
     }
     const known = used ? used + (limit ? " / " + limit : "") + " tokens" :
       limit ? limit + " token limit · usage unavailable" : "Usage unavailable";
-    label.textContent = "Context · " + (context.report === "managed" ? "Provider managed" : known);
+    const text = "Context · " + (context.report === "managed" ? "Provider managed" : known);
+    if (label.textContent !== text) {
+      label.textContent = text;
+      meterButton.setAttribute("aria-label", text + ". Details");
+    }
     meterButton.disabled = chat.state !== "ready";
     const cost = money(usage.cost);
     const input = tokenCount(usage.totals.accumulatedInputTokens);

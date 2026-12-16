@@ -61,8 +61,13 @@ int Engine::step_state_init() {
     /* --draft-coupling: the head's two planes, found by name in the declared program, and the
      * pinned staging beside them. A program without them is refused rather than served
      * uncoupled. */
-    mtp_couple_ = cfg_.draft_coupling;
-    if (cfg_.draft_verify_traversal && !mtp_couple_) {
+    const bool stage0_pipe = pipe_is_first_stage();  // PP2XTP2: hugypufy
+    mtp_couple_ = cfg_.draft_coupling && !stage0_pipe;
+    if (stage0_pipe && (cfg_.draft_coupling || cfg_.draft_depth_adaptive)) {
+        RAD_INFO("pipeline stage 0: skipping local draft-coupling/adaptive-depth setup "
+                 "(stage 1 owns the drafter and relays proposals over PipeTokens)");
+    }
+    if (!stage0_pipe && cfg_.draft_verify_traversal && !mtp_couple_) {
         RAD_ERR("--draft-verify traversal requires --draft-coupling on: the walk needs the draft's "
                 "law Q, which only a coupled draft carries");
         return RAD_E_INVAL;
@@ -174,7 +179,7 @@ int Engine::depth_rule_setup(const Config& c, int64_t n_slot, bool alloc) {
     depth_last_ = 0;
     depth_block_ = false;
     df2_lawless_ = 0;
-    if (!c.draft_depth_adaptive) return RAD_OK;
+    if (!c.draft_depth_adaptive || pipe_is_first_stage()) return RAD_OK;  // PP2XTP2: hugypufy
     /* A serial head's chain, or a block drafter's (DFlash2's coupled walk): the block is one
      * pass, so its depth is the prefix of the block the next verify carries, chosen from all
      * of the block's laws at once (sched/draft_depth.h, draft_depth_block_stop). */

@@ -6,20 +6,22 @@
 # 128K tokens of context, four requests at once, an int8 KV cache. DFlash2 speculation at depth 7,
 # each sequence verifying its block up to the first draft unlikely to be kept (draft-window
 # adaptive), as upstream serves this container. Text, tool calls and pictures. Reasoning effort
-# "none" by default: the model still writes a short reasoning block before its answer, which a
-# client's token limit counts. A request raises it with
+# "none" by default, but the model still reasons before it answers, and a client's token limit
+# counts that reasoning: about 30 tokens before a short sum, and 290-760 before a 150-word
+# explanation (2026-12-13). With max_tokens 400 such a request can end at the limit (finish
+# "length") with no answer text at all; send max_tokens 2000 or more. A request raises the effort with
 # "chat_template_kwargs": {"reasoning_effort": "high"} (none, minimal, low, medium, high, xhigh or
 # max, or a number from 0 to 0.99; the template's own default is 0.9).
 #
 #   .\serve.ps1 inkling2-mini-iqr-v4-1card -Bus 6
 #   bin\radiance.exe --config profiles\inkling2-mini-iqr-v4-1card.yaml
 #
-# The model file: StillDeadcode/inkling-2-mini-iq4r-v4 on Hugging Face, inkling-2-mini-iq4r-v4.rad,
+# The model file: StillDeadcode/inkling-2-mini-iq4r-v4 on Hugging Face (revision e1eca628), inkling-2-mini-iq4r-v4.rad,
 # 14.43 GiB (15,496,360,448 bytes), SHA-256
 # 1522e6d7e0432cd8308ba0478a969d678648d0245983d05e964caecb4b03dcc9. Point `model:` at where it is,
 # or `.\serve.ps1 inkling2-mini-iqr-v4-1card -Fetch -Bus 6` fetches it (the line below), checks the
 # SHA-256 and serves it without an edit here.
-# brilliance-fetch: StillDeadcode/inkling-2-mini-iq4r-v4 main inkling-2-mini-iq4r-v4.rad
+# brilliance-fetch: StillDeadcode/inkling-2-mini-iq4r-v4 e1eca628d2c9b855d82e0e402a0f1e2d1c54f49e inkling-2-mini-iq4r-v4.rad
 # Apache 2.0, as Thinking Machines' Inkling 2 Mini and incoai's DFlash2 drafter; Thinking Machines'
 # acceptable use policy applies.
 #

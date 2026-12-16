@@ -13970,3 +13970,81 @@ CI 核对脚本可作为后续小任务（上游脚本在 12-14 的 plugin 层�
 **「按版本挑合入」路线被预演证实**：文本冲突面比 HANDOVER 预估更小（2 处、都是
 一行级），真正工作量在 qwen4exp_fp8.cpp 的哈希基线裁决与三步验证的机时。
 层 B 顺序建议不变：内存预算(12-14) → tool_reference → #22 → J1/J2/J4/J5/J7。
+## 二百五十三、上游 5 个发布一次合入完成，golden 哈希无损（2026-12-16 15:52）
+
+### 一、合并方式（改了 HANDOVER 的顺序方案）
+
+HANDOVER §5 步骤 2 原计划「按版本逐个 cherry-pick」。实测级联 cherry-pick 冲突递增
+（0.4.4→0.4.5 十个、0.4.6→25、12-13→30、12-14→46），因为 5 个发布共享大量文件。
+**改为一次 merge upstream/main**（等价于把 5 个 squash 全收，冲突只有预演说好的 2 处），
+在 exp/up-merge-20261216 分支：
+    46aa660  merge upstream/main
+    ed608de  构建修复（见下）
+
+### 二、两处真冲突的解法
+
+    core/runtime/issue.cpp  同一行：main 的 last_op_=h（诊断）与上游的 g_last_issued_op=h
+                            注释并存，两条都留
+    win/setup.ps1           gfx1100 从硬编码 $GpuTarget 改进上游新的按-target $DeviceSha
+                            表（device wheel 的 sha 走 $DeviceSha[$t]，-GpuTarget gfx1100 解析）
+
+### 三、合并后全量构建暴露的 2 个 fork 潜伏缺口（非合并引入）
+
+之前所有构建都 `ninja <指定 target>`，从不链 tests；这次 `ninja`（全量）才把它们逼出来：
+    ① r3d_iqr_fixture：GNU-ld 式 `-Wl,--no-as-needed $<TARGET_FILE:libr3d>` 把运行时 DLL
+       喂给 lld-link → "bad file type"。libr3d 是 MODULE target，TARGET_LINKER_FILE 也回退到
+       DLL。Windows 分支直接点名 lld 产的导入库 libr3d\libr3d.lib。
+    ② r3d_iqr_test：eb6b4cd（本 fork 给 libr3d 补 hsimd）让 r3dh_iqr_layout.cpp
+       #define RAD_IQR_USE_HSIMD_PAR 1 调 r3dh_hsimd dispatcher，但该 test 源里没链
+       r3dh_hsimd.cpp + per-CPU-level objects → undefined symbol。照 libr3d 自己补上。
+
+### 四、验证三步（合并版引擎，生产 8099 同路径）
+
+    kbench   2242 checked / 2242 passed / 0 diverged, worst rel_l2 4.270e-03
+             （合并前 2117，上游新增 125 kernel 行全过）
+    哈希     E7E46DAD1DEA982B —— 无损。§4.2 的「上游改数值路径→改基线」风险未兑现，
+             版本虽 2.8.0→2.9.0，Qwen4 8K decode 数值路径逐字节不变
+    速度     427.0/427.0/437.0 tps（合并前 433-442，同方差带内）
+    version  2.9.0 / Brilliance 2026.12.14 / abi 50
+
+### 五、结论
+
+**层 B 六项（tool_reference+hsdecide、内存预算增强、#22、J1、J2/J4/J5/J7）随这次
+全量 merge 一次性进来了**，且三步验证证明对 gfx1100 数值路径无损。HANDOVER 担心的
+「语义冲突」在 hash 层没有发生。生产 8099 已运行合并版（DF2 默认）。
+## 二百五十四、更正 251 的 400K 数字：那是容量断崖，且首值是幸运采样（2026-12-16 16:02）
+
+### 一、两处更正
+
+1. **没截断**。引擎真实分词：_d8k=6964、_d384k=334324、_d400k=399077，全 < 409600。
+   我之前按「中文 0.71 token/字」估成 626K/685K 是高估——这批文件实际约 0.38 token/字
+   （混排内容）。docs 251「400K 首跑 423.9 是截断废值」的归因作废。
+2. **400K 的 292.4/298 是刚重启的首个热缓存值，不是稳态中位数**。8 秒连发 4 跑，
+   第一次 298.9（cache 还热），随后退化到 100-132。单跑采样 = 误导。
+
+### 二、真发现：399K 处投机解码容量断崖
+
+合并版引擎，同一 800-tok 协议连测：
+
+    档位      prompt tok   kv_util   tok/step   ms/step   热态 tps      稳定性
+    384K      334324       ~0.82      ~7.6       ~18       315.8        极稳(312-319)
+    400K      399077       0.97       3.28       24.8      ~130(100-299) 剧烈退化
+
+电源=高性能（铁律零已排除）；preemptions=0；hit_cuts.resumed_below=3。
+
+机理：**400K prompt 把 KV 顶到 0.97 占用**，VRAM 常驻环只有 kv-resident=98304，
+30 万 token 的 KV 每步经 USB4 从 host 流式；接受率从 7.69 腰斩到 3.28（投机在
+KV 抖动下验不稳），每步成本从 18ms 涨到 24.8ms —— 二者相乘 = 130 tps。
+这是 240-246 节「DFlash2 × KV 流式」在窗口最顶端的复发：不是 bug 回归，
+是容量边界。384K（0.82 占用）还在安全区。
+
+### 三、对目标「400K decode >200 tps」的影响
+
+384K（真·大文档档）稳过 315，达标。但**贴着 409600 上限跑（399K）会退化到 ~130**，
+因为余量不足 + ring 太小。若真要 400K 稳态 >200，方向是**加大 kv-resident**
+（现 98304，受 VRAM 挤占 experts 限制）或**降低 max-model-len 留头寸**，
+不是再调投机深度。作为后续项。
+
+### 四、阶梯重测（合并版，热态中位）
+
+    8K 440 | 32K 425.9 | 64K 381.3 | 256K 338.7 | 320K 335.3 | 384K 315.8 | 400K ~130(断崖)

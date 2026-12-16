@@ -1,0 +1,10 @@
+{
+  "source": "MEMORY-MANAGEMENT section 1; test-machine startup budgets (rounded GiB), 2026-12-13",
+  "usable_gib": 125.52,
+  "budget_gib": 99.67,
+  "readings": [
+    {"visible": 1, "limit_gib": 97.67, "planner_gib": 96.67},
+    {"visible": 2, "limit_gib": 47.83, "planner_gib": 46.83},
+    {"visible": 4, "limit_gib": 22.92, "planner_gib": 21.92}
+  ]
+}

@@ -163,7 +163,7 @@ class GooseSettings:
             mode = read_config(acp, "GOOSE_MODE") or "auto"
             extensions = self.extensions.public_config(acp)
             chosen = provider or defaults["provider"]
-            providers = [{"providerId": LOCAL_PROVIDER, "providerName": "Local Radiance", "models": []},
+            providers = [{"providerId": LOCAL_PROVIDER, "providerName": "Brilliance (local)", "models": []},
                          *self.providers(acp)]
             fields = self.fields(acp, chosen) if chosen != LOCAL_PROVIDER and any(
                 entry["providerId"] == chosen for entry in providers) else []
@@ -200,8 +200,12 @@ class GooseSettings:
                     raise ValueError("Choose a provider listed by Goose.")
                 if not isinstance(model, str) or len(model) > 1024:
                     raise ValueError("Enter a Goose model ID.")
+                if provider != LOCAL_PROVIDER and not model.strip():
+                    # A blank model would keep the previous provider's model ID under the new provider.
+                    raise ValueError("Enter a model ID for this provider.")
                 write_config(acp, "GOOSE_PROVIDER", provider)
-                if model.strip():
+                # Brilliance (local) chats use the model loaded in Local Models, so no model ID is saved for it.
+                if provider != LOCAL_PROVIDER:
                     write_config(acp, "GOOSE_MODEL", model.strip())
             elif action in ("field", "remove-secret"):
                 self.update_field(acp, body)

@@ -1,11 +1,13 @@
-import { json } from "./dashboard.js";
+import { json, modelTitle } from "./dashboard.js";
 
 const LOCAL = "brilliance-radiance";
 
 export function modelLabel(selection) {
   if (!selection?.model) return "";
   const { provider, model, effort } = selection;
-  return [provider === LOCAL ? "Local Radiance" : provider, model, effort === "off" ? "" : effort]
+  // A local model shows its catalog title; the served ID stays Goose's model name.
+  return [provider === LOCAL ? "Brilliance (local)" : provider, provider === LOCAL ? modelTitle(model) : model,
+    effort === "off" ? "" : effort]
     .filter(Boolean).join(" · ");
 }
 

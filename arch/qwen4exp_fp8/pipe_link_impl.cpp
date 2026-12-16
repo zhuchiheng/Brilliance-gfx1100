@@ -2,4 +2,4 @@
  * arch/common/rad_pipe_link.h (the plugin is a DLL and reaches the engine only through the ABI). A
  * source of its own: it includes <windows.h>, which qwen4exp_fp8.cpp's headers must not see. */
 #define RAD_PIPE_LINK_IMPL
-#include <arch/rad_pipe_link.h>
+#include <arch/rad_pipe_link.h>  // PP2XTP2: Brilliance

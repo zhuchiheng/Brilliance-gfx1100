@@ -8,9 +8,11 @@
 #   .\serve.ps1 gemma4-12b-1card -Bus 6
 #   bin\radiance.exe --config profiles\gemma4-12b-1card.yaml
 #
-# The model file: keptn/gemma4-12b-i8g on Hugging Face, gemma4-12b-i8g.rad, 13.79 GiB
+# The model file: keptn/gemma4-12b-i8g on Hugging Face (revision 57aaf828), gemma4-12b-i8g.rad, 13.79 GiB
 # (14,804,865,024 bytes), SHA-256 258fee3b0498faa8ce20e8c045eade497d45c2c5c959ccf9e53b846b531c4ceb.
-# Point `model:` at where it is. Apache 2.0, as Google's Gemma 4.
+# The repository was archived. Pass a local copy with -Model or point `model:` at it.
+# Apache 2.0, as Google's Gemma 4.
+# brilliance-fetch: keptn/gemma4-12b-i8g 57aaf8285ba2180c41493cde90ac14c333ba7954 gemma4-12b-i8g.rad [archived]
 #
 # The card: name ONE card with serve.ps1's -Bus (its PCI bus) or -Device (its HIP index). With exactly
 # one card visible, HIP virtual memory is on and the KV cache is elastic; without -Bus every discrete

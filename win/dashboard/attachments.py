@@ -175,7 +175,7 @@ def restore_media(messages, folder, refs, allowed, *, legacy=None):
                     continue
                 kind = attachment["kind"]
                 if kind not in allowed:
-                    raise GooseError(f"The loaded Radiance model does not accept {kind} from this chat.")
+                    raise GooseError(f"The loaded model does not accept {kind} from this chat.")
                 try:
                     path = checked_path(folder, ref)
                     if not path.is_file() and legacy:

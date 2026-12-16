@@ -7,6 +7,10 @@
  * with ROCm headers and no /dev/kfd); the chosen backend is logged at Info.
  */
 #include "device.h"
+#if defined(_WIN32)
+#include "device/pin_snapshot.h"
+#endif
+#include "aql.h"
 #include "directio.h"
 #include "../rad_internal.h"
 
@@ -146,6 +150,17 @@ static inline const DeviceBackend* dev() {
 
 bool        device_is_host()      { return std::strcmp(dev()->name, "host") == 0; }
 const char* device_backend_name() { return dev()->name; }
+
+#if defined(_WIN32)
+hb::Snapshot device_pin_snapshot() {
+#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+    if (std::strcmp(device_backend_name(), "hipnative") == 0) return hipnative_pin_snapshot();
+#endif
+    hb::Snapshot machine;
+    machine.shared_budget = hb::Bytes::unbounded();
+    return machine;
+}
+#endif
 
 }  /* namespace rad */
 
@@ -325,6 +340,12 @@ static int vmem_owner_of(const VMem* v) {
 }
 
 int64_t rad_dev_vmem_committed(void) { return g_vmem_committed.load(std::memory_order_relaxed); }
+
+void rad_dev_flush_stamps(void) {
+    /* Stamping (RADIANCE_AQL_STAMP) is the AQL backend's debug instrument; the other backend
+     * never fills a row, and the stamp state for an unstamped run is an empty no-op. */
+    aql::stamps_at_exit();
+}
 
 /* Both checks: a backend may have the entries on a driver with no virtual memory manager
  * (granularity 0). Checking only the pointers would reserve a range that can never be backed. */
@@ -1223,7 +1244,7 @@ void* rad_dev_map_file(int fd, int64_t foff, int64_t bytes) {
     }
     return p;
 }
-void* rad_dev_map_shared(const char* name, int64_t bytes, int* created) {
+void* rad_dev_map_shared(const char* name, int64_t bytes, int* created) {  // PP2XTP2: Brilliance
     if (created) *created = 0;
     const auto f = dev()->map_shared;
     if (!f) {

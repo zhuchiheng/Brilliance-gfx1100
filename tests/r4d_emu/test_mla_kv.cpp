@@ -27,7 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
+#include "../../core/plugin/plugin_dlopen.h"
 #include <string>
 #include <vector>
 
@@ -36,7 +36,7 @@ static const RadKernelInfo* libref_op(const char* op) {
     if (!h) {
         const char* home = std::getenv("RADIANCE_HOME");
         if (!home || !*home) return nullptr;
-        h = dlopen((std::string(home) + "/kernels/libref.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+        h = rad::plugin_dlopen((std::string(home) + "/kernels/libref.so").c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!h) return nullptr;
         auto open = (int (*)(void))dlsym(h, "rad_plugin_open");
         if (open && open() < 0) return nullptr;

@@ -358,7 +358,10 @@ try {
   $r = Run $serve @($multi, '-Fetch', '-ModelDir', $store, '-Cpu', '-Check', '-Exe', $Exe)
   Check ($r.Rc -ne 0 -and (Has $r.Out 'holds several containers') -and -not (Test-Path -LiteralPath (Join-Path $store 'brl-test\multi'))) "-Fetch of an ambiguous repo is refused before a transfer:`n$($r.Out)"
   $r = Run $serve @($profile, '-Fetch', '-Model', $served, '-WhatIf', '-Exe', $Exe)
-  Check ($r.Rc -ne 0 -and (Has $r.Out '-Model and -Fetch: one at a time')) "-Fetch with -Model:`n$($r.Out)"
+  # -Fetch with -Model (plugload-2612): the model given is served and only the companions declared beside it
+  # are fetched (this profile declares none), so the profile's model is not planned.
+  Check ($r.Rc -eq 0 -and (Has $r.Out "-Fetch with -Model: the model is $served") -and (Has $r.Out "BRILLIANCE_MODEL_PATH=$served") -and
+         -not (Has $r.Out 'to fetch')) "-Fetch with -Model serves the model given and fetches no model:`n$($r.Out)"
   # A split container served by -Fetch: the profile names the joined file.
   $splitProfile = Join-Path $tmp 'split.yaml'
   [IO.File]::WriteAllText($splitProfile, "# brilliance-fetch: brl-test/split main s.rad`nserver:`n  port: 18392`nmodels:`n  a:`n    model: C:/nowhere/s.rad`n")
@@ -447,6 +450,14 @@ try {
   $r = Run $serve @($both, '-Fetch', '-ModelDir', (Join-Path $tmp 'fetch both plan'), '-WhatIf', '-Exe', $Exe)
   Check ($r.Rc -eq 0 -and (Has $r.Out "-Fetch: the drafter of 'a', brl-test/draft at main") -and (Has $r.Out 'd.rad  65,536 bytes, to fetch') -and
          -not (Test-Path -LiteralPath (Join-Path $tmp 'fetch both plan'))) "-Fetch -WhatIf: the drafter's plan too, nothing created:`n$($r.Out)"
+  # -Fetch with -Model (the Desktop's download of a local model's missing files, plugload-2612): a drafter
+  # already fetched is served from the store, not fetched again; a missing one is planned, and no model.
+  $before = Transfers 'd.rad'
+  $r = Run $serve @($both, '-Fetch', '-ModelDir', $fstore, '-Model', $fm, '-Check', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out "draft-model $fd (environment (BRILLIANCE_MODEL_DRAFT))") -and -not (Has $r.Out "-Fetch: the drafter of 'a'") -and
+         (Transfers 'd.rad') -eq $before) "-Fetch with -Model, the drafter here: used, nothing fetched:`n$($r.Out)"
+  $r = Run $serve @($both, '-Fetch', '-ModelDir', (Join-Path $tmp 'fetch both plan'), '-Model', $fm, '-WhatIf', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'd.rad  65,536 bytes, to fetch') -and -not (Has $r.Out 'm.rad  1,048,576 bytes, to fetch')) "-Fetch with -Model, the drafter missing: the drafter alone is planned:`n$($r.Out)"
   # -Fetch of a profile that declares only its drafter's source
   $r = Run $serve @($dprof, '-Fetch', '-ModelDir', (Join-Path $tmp 'fetch draft only'), '-Check', '-Exe', $Exe)
   Check ($r.Rc -eq 0 -and (Has $r.Out 'names no source for its model') -and (Has $r.Out "draft-model $(Join-Path $tmp 'fetch draft only\brl-test\draft\d.rad') (environment (BRILLIANCE_MODEL_DRAFT))")) "-Fetch, a drafter source only: the drafter is fetched:`n$($r.Out)"
@@ -555,6 +566,11 @@ try {
   $r = Run $serve @($tprof, '-Check', '-Exe', $Exe)
   Check ($r.Rc -eq 0 -and (Has $r.Out "using the copy a complete fetch left, $tgot")) "a fetched template is used later without -Fetch:`n$($r.Out)"
   $env:BRILLIANCE_HF_CACHE = $null
+  # -Fetch with -Model (plugload-2612): a template a complete fetch left in the store is used, not fetched again.
+  $before = Transfers 't.jinja'
+  $r = Run $serve @($tprof, '-Fetch', '-ModelDir', $tstore, '-Model', (Join-Path $bdir 'm.rad'), '-Check', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out "using the copy a complete fetch left, $tgot") -and -not (Has $r.Out "-Fetch: the chat template of 'a'") -and
+         (Transfers 't.jinja') -eq $before) "-Fetch with -Model, the template in the store: used, nothing fetched:`n$($r.Out)"
   Copy-Item -LiteralPath $th (Join-Path $bdir 't.jinja')
   $r = Run $serve @($tprof, '-Model', (Join-Path $bdir 'm.rad'), '-Check', '-Exe', $Exe)
   Check ($r.Rc -eq 0 -and (Has $r.Out "using $(Join-Path $bdir 't.jinja'), beside the model") -and
@@ -568,6 +584,67 @@ try {
   Check ($r.Rc -eq 0 -and -not (Has $r.Out 'BRILLIANCE_MODEL_TEMPLATE') -and -not (Has $r.Out 'beside the model')) "the profile's own template wins when it is there:`n$($r.Out)"
   $r = Run $serve @($tprof, '-Bus', '3', '-Env', 'BRILLIANCE_MODEL_TEMPLATE=x', '-WhatIf', '-Exe', $Exe)
   Check ($r.Rc -ne 0 -and (Has $r.Out 'the chat template check sets it')) "-Env BRILLIANCE_MODEL_TEMPLATE is refused:`n$($r.Out)"
+  # ======================================================================= the Looper adapter (THE LOOPER ADAPTER)
+  # plugin-options looper-adapter: at a path that is not there: a copy found by its repository in the model
+  # folders, else -Fetch's from the brilliance-fetch-adapter line (the .safetensors and its .json); missing,
+  # -Check warns and a start stops naming the line. The profile's own path wins when it is there. radiance
+  # reads the substitute as BRILLIANCE_MODEL_ADAPTER. A build without the Looper's home skips these.
+  $looperHome = @('..\radiance_home_looper', '..\share\radiance-looper') | ForEach-Object { Join-Path (Split-Path -Parent $Exe) $_ } |
+    Where-Object { Test-Path -LiteralPath (Join-Path $_ 'architectures\qwen4exp_fp8.dll') } | Select-Object -First 1
+  if (-not $looperHome) { Write-Host 'fetch_launch_test: no Looper plugin home beside radiance.exe; the adapter checks are skipped' }
+  else {
+    $ah = Join-Path $tmp 'hub\brl-test\adapt\a.safetensors'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $ah))
+    $b = New-Object byte[] 4096; $rng.NextBytes($b); [IO.File]::WriteAllBytes($ah, $b)
+    [IO.File]::WriteAllText([IO.Path]::ChangeExtension($ah, '.json'), '{"passes": 2}')
+    $aprofText = "server:`n  port: 18399`nmodels:`n  a:`n    model: C:/nowhere/m.rad`n    plugin-options:`n      qwen4exp_fp8:`n        looper-mode: hc-cascade`n" +
+      "        looper-adapter: C:/brl-no-such-root/hf/brl-test/adapt/a.safetensors`n        # brilliance-fetch-adapter: brl-test/adapt main a.safetensors`n"
+    $aprof = Join-Path $tmp 'adapter.yaml'
+    [IO.File]::WriteAllText($aprof, $aprofText)
+    $astore = Join-Path $tmp 'adapter store'
+    $agot = Join-Path $astore 'brl-test\adapt\a.safetensors'
+    $env:BRILLIANCE_HF_CACHE = $astore
+    $r = Run $serve @($aprof, '-Check', '-Exe', $Exe)
+    Check ((Has $r.Out "WARNING: the Looper adapter of 'a' is missing: C:/brl-no-such-root/hf/brl-test/adapt/a.safetensors is not there") -and
+           (Has $r.Out '-Fetch fetches it from brl-test/adapt at main, the file a.safetensors and its .json') -and -not (Test-Path -LiteralPath $astore)) "missing adapter, -Check: warned, the line named, nothing fetched:`n$($r.Out)"
+    $r = RunAsked '' @($aprof, '-Bus', '3', '-NoPrompt', '-Exe', $Exe) -NoStart
+    Check ($r.Rc -ne 0 -and (Has $r.Out "stopped: the Looper adapter of 'a' is missing") -and (Has $r.Out 'brl-test/adapt') -and (Has $r.Out 'docs\LOOP.md')) "missing adapter, no console: the start stops, naming the repository:`n$($r.Out)"
+    $r = Run $serve @($aprof, '-Bus', '3', '-Env', 'BRILLIANCE_MODEL_ADAPTER=x', '-WhatIf', '-Exe', $Exe)
+    Check ($r.Rc -ne 0 -and (Has $r.Out 'the Looper adapter check sets it')) "-Env BRILLIANCE_MODEL_ADAPTER is refused:`n$($r.Out)"
+    $env:BRILLIANCE_HF_CACHE = $null
+    $r = Run $serve @($aprof, '-Fetch', '-ModelDir', $astore, '-Check', '-Exe', $Exe)
+    Check ($r.Rc -eq 0 -and (Test-Path -LiteralPath $agot) -and (Sha $agot) -eq (Sha $ah) -and (Test-Path -LiteralPath ([IO.Path]::ChangeExtension($agot, '.json'))) -and
+           (Has $r.Out "looper-adapter=$agot (model)")) "-Fetch fetches the adapter and its .json, and radiance reads it:`n$($r.Out)"
+    # Already in the model folder (BRILLIANCE_HF_CACHE), by its repository: found without -Fetch, no transfer.
+    $before = Transfers 'a.safetensors'
+    $env:BRILLIANCE_HF_CACHE = $astore
+    $r = Run $serve @($aprof, '-Check', '-Exe', $Exe)
+    Check ($r.Rc -eq 0 -and (Has $r.Out "using $agot (found by its repository, brl-test/adapt, in the model folder)") -and (Has $r.Out "looper-adapter=$agot (model)") -and
+           (Transfers 'a.safetensors') -eq $before) "an adapter in the model folder is found by its repository:`n$($r.Out)"
+    $env:BRILLIANCE_HF_CACHE = $null
+    # In the folder the model sits in (<folder>\<owner>\<repo>\m.rad), with -Model: found there.
+    $mdir = Join-Path $astore 'brl-test\base'
+    [void][IO.Directory]::CreateDirectory($mdir)
+    [IO.File]::WriteAllBytes((Join-Path $mdir 'm.rad'), [byte[]](1, 2, 3))
+    $r = Run $serve @($aprof, '-Model', (Join-Path $mdir 'm.rad'), '-Check', '-Exe', $Exe)
+    Check ($r.Rc -eq 0 -and (Has $r.Out "looper-adapter=$agot (model)")) "an adapter beside the model's repository folder is found:`n$($r.Out)"
+    # -Model with -Fetch: the model given (in a folder with no adapter), only the adapter fetched (the
+    # Desktop's companion download for a model that is here).
+    $ldir = Join-Path $tmp 'lone\brl-test\base'
+    [void][IO.Directory]::CreateDirectory($ldir)
+    $lm = Join-Path $ldir 'm.rad'
+    [IO.File]::WriteAllBytes($lm, [byte[]](1, 2, 3))
+    $astore2 = Join-Path $tmp 'adapter store 2'
+    $agot2 = Join-Path $astore2 'brl-test\adapt\a.safetensors'
+    $r = Run $serve @($aprof, '-Model', $lm, '-Fetch', '-ModelDir', $astore2, '-Check', '-Exe', $Exe)
+    Check ($r.Rc -eq 0 -and (Has $r.Out "-Fetch with -Model: the model is $lm") -and (Test-Path -LiteralPath $agot2) -and
+           -not (Test-Path -LiteralPath (Join-Path $astore2 'brl-test\base')) -and (Has $r.Out "looper-adapter=$agot2 (model)")) "-Model with -Fetch: the model given, the adapter fetched:`n$($r.Out)"
+    # The profile's own path wins when it is there.
+    $oprof = Join-Path $tmp 'adapter-own.yaml'
+    [IO.File]::WriteAllText($oprof, $aprofText.Replace('C:/brl-no-such-root/hf/brl-test/adapt/a.safetensors', $agot.Replace('\', '/')))
+    $r = Run $serve @($oprof, '-Check', '-Exe', $Exe)
+    Check ($r.Rc -eq 0 -and -not (Has $r.Out 'BRILLIANCE_MODEL_ADAPTER') -and -not (Has $r.Out 'is not there')) "the profile's own adapter wins when it is there:`n$($r.Out)"
+  }
   # An ERNIE profile as shipped, its model fetched to a store that is not D:\models\hf: the template comes
   # with it (the 0.4.1 bug: only the .rad was fetched, and the server could not read the template).
   Stop-Hub

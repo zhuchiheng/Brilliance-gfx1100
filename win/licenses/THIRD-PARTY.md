@@ -49,15 +49,15 @@ Goose ACP 1.62.0 for Windows x64 is covered by Apache-2.0 in `tools/goose/LICENS
 The bundled WebView2 loader uses the installed Evergreen runtime or a private
 Fixed Version runtime supplied by the user.
 
-BetterBench 0.6.1 is bundled in private Python from commit
-`f72bb9011a830fd98e82ab89d01e549efa76e9c5` under Apache-2.0. Its notice is
+BetterBench 26.12.1.1 is bundled in private Python from commit
+`2e6e42a0d8257c3777d11a6e98a6697edad3d822` under Apache-2.0. Its notice is
 `betterbench.LICENSE`. NumPy 2.5.5 is the Windows x64 CPython 3.13 build.
 Its BSD-3-Clause license and bundled notices are in `numpy.LICENSE.txt` and
 the NumPy distribution metadata. The Windows NumPy binary includes BSD-licensed
 OpenBLAS and LAPACK, GCC libgfortran under GPL-3.0-or-later with the GCC Runtime
 Library Exception 3.1, and Microsoft Visual C++ Distributable Code.
 The package manifest records the local wheel installation's RECORD hash.
-[BetterBench source](https://github.com/GGZ14/BetterBench/tree/f72bb9011a830fd98e82ab89d01e549efa76e9c5) · [NumPy 2.5.5](https://pypi.org/project/numpy/2.5.5/) · [OpenBLAS](https://github.com/OpenMathLib/OpenBLAS/) · [GCC libgfortran](https://gcc.gnu.org/git/?p=gcc.git;a=tree;f=libgfortran)
+[BetterBench source](https://github.com/GGZ14/BetterBench/tree/2e6e42a0d8257c3777d11a6e98a6697edad3d822) · [NumPy 2.5.5](https://pypi.org/project/numpy/2.5.5/) · [OpenBLAS](https://github.com/OpenMathLib/OpenBLAS/) · [GCC libgfortran](https://gcc.gnu.org/git/?p=gcc.git;a=tree;f=libgfortran)
 
 ## H.264
 
@@ -266,18 +266,28 @@ https://github.com/turboderp-org/exllamav3).
 
 Since 0.4.1 the package ships `ktqi` (`share\radiance\kernels\ktqi.dll`), the KTQ / EXL3-V3 trellis
 kernels that serve keptn's Hy4-flash EXL3 files, built from keptn42's radiance-ktq
-(https://codeberg.org/keptn42/radiance-ktq, tag `ktq-2.6.0-r0.6.1`), Apache-2.0: `radiance-ktq.LICENSE`
+(https://codeberg.org/keptn42/radiance-ktq, `main` at `163ff57d0d677fc889b97dfb99e4397939b945a8`, 11
+commits past tag `ktq-2.9.0-r0.6.10`), Apache-2.0: `radiance-ktq.LICENSE`
 and its notice `radiance-ktq.NOTICE` (Copyright 2026 keptn42 and the radiance contributors; its
 routed-expert rows derive from radiance-exl3, Copyright 2026 Dylan Johnston; its decode is a
 clean-room transcription of exllamav3's EXL3 format), with exllamav3's MIT text as
-`radiance-ktq-exllamav3.LICENSE`.
+`radiance-ktq-exllamav3.LICENSE`. Since the `ktq-2.9.0` tags the notice also names ggml (llama.cpp,
+MIT, Copyright (c) 2023-2026 The ggml authors) for keptn's `deepseek41_ktq` GGUF tables; Brilliance
+does not build that plugin, but ships the notice whole with ggml's MIT text as
+`radiance-ktq-ggml.LICENSE`.
 
 Since 0.4.2 the package also ships `qwen4_ktq` (`share\radiance\architectures\qwen4_ktq.dll`), keptn's
 Qwen4 KTQ architecture plugin from the same radiance-ktq tag, under the same licence and notice.
-`bailing_ktq.dll` in the same directory comes from `ktq-2.6.0-r0.6.1`
-(`53da394ab78cd1ae3ab0383e3a45cbe5e4981b77`). It serves the legacy Ling EXL3 containers made for
-`bailing_exl3` at `exl3-2.4.1-r3.1` (`09d77fc18ff38d6928e073b4c6503e548e6fc92a`) under ABI 48.
+`bailing_ktq.dll` in the same directory comes from the same commit (`163ff57d`; its bailing_ktq
+sources are unchanged since `ktq-2.9.0-r0.6.10`, `88e744bb18c0c86fde17f93665071b08603797f6`). It serves the legacy Ling EXL3 containers made for
+`bailing_exl3` at `exl3-2.4.1-r3.1` (`09d77fc18ff38d6928e073b4c6503e548e6fc92a`) under ABI 50.
 Its Apache-2.0 licence and notices are in the same packaged files.
+
+The `opencast` kernel plugin (CAST v4 steering) and `ocast_cli.py` are built from Code000-211's
+RadianceOpenCast (https://github.com/Code000-211/RadianceOpenCast, `main` at
+`ce0fb9c0e37c67378bfcb88e82a08be2e23bef59`), Apache-2.0: `RadianceOpenCast.LICENSE` (Copyright 2026
+RadianceOpenCast Contributors). The upstream has no separate notice; `NOTICE`, one directory up,
+credits it.
 
 ## Attribution these licences ask for in the documentation
 

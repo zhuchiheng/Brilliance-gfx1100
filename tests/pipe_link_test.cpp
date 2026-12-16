@@ -355,6 +355,50 @@ TEST(a_record_of_another_size_aborts_the_pipeline) {
     CHECK(last.get_plan(0, &p, std::chrono::microseconds(500000)) < 0);
 }
 
+/* keptn42's c91e71c1 through hugypufy's pp2xtp2 (upstream's sched_test case, on the Windows
+ * section): PipeTokens::kDraft is 16, so a 15-draft block (DFlash1 / DFlash2 block_size 16) and a
+ * 6-draft serial chain cross the relay whole, and a section whose header states another draft
+ * capacity is refused as another layout. */
+TEST(the_token_relay_carries_15_block_drafts_and_6_serial_drafts_and_checks_its_draft_capacity) {
+    fresh_job();
+    pipe::Link a, b;
+    CHECK_EQ(a.open(0, 2, true), RAD_OK);
+    CHECK_EQ(b.open(1, 2, true), RAD_OK);
+    PipeTokens first, last;
+    CHECK_EQ(PipeTokens::kDraft, 16);
+    CHECK_EQ(first.open(&a), RAD_OK);
+    CHECK_EQ(last.open(&b), RAD_OK);
+    CHECK_EQ(first.h()->draft, (uint64_t)PipeTokens::kDraft);
+
+    PipeTokens::Out out[2];
+    std::memset(out, 0, sizeof out);
+    out[0].tok = 42; out[0].acc = 3; out[0].n_draft = 15;
+    for (int j = 0; j < 15; ++j) out[0].draft[j] = 1000 + j;
+    out[1].tok = 99; out[1].acc = 1; out[1].n_draft = 6;
+    for (int j = 0; j < 6; ++j) out[1].draft[j] = 2000 + j;
+    CHECK_EQ(last.put(2, out), RAD_OK);
+    PipeTokens::Out in[2];
+    std::memset(in, 0, sizeof in);
+    CHECK_EQ(first.get(2, in), RAD_OK);
+    CHECK_EQ(in[0].tok, 42);
+    CHECK_EQ(in[0].acc, 3);
+    CHECK_EQ(in[0].n_draft, 15);
+    for (int j = 0; j < 15; ++j) CHECK_EQ(in[0].draft[j], 1000 + j);
+    CHECK_EQ(in[1].tok, 99);
+    CHECK_EQ(in[1].acc, 1);
+    CHECK_EQ(in[1].n_draft, 6);
+    for (int j = 0; j < 6; ++j) CHECK_EQ(in[1].draft[j], 2000 + j);
+
+    /* A section laid out for 8 drafts (the relay before c91e71c1) is another layout. */
+    first.h()->draft = 8;
+    pipe::Link c;
+    CHECK_EQ(c.open(1, 2, false), RAD_OK);
+    PipeTokens bad;
+    CHECK_EQ(bad.open(&c), RAD_E_STATE);
+    CHECK(std::strstr(bad.why, "another layout") != nullptr);
+    first.h()->draft = (uint64_t)PipeTokens::kDraft;
+}
+
 /* Logprobs (the F window of 12-07: every request asking for them failed in stage 0, which computes
  * no head): the first stage's copy of a request asks for none, and nothing else of it changes --
  * the sampling, the stop rules and the prompt, which decide the plan and Engine::pipe_hash, stay. */

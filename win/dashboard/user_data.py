@@ -5,6 +5,7 @@ import os
 import stat
 import sys
 import tempfile
+import threading
 from contextlib import contextmanager
 
 
@@ -86,13 +87,17 @@ def load_json(path, default, *, versions=(1,)):
 
 class UserData:
     defaults = {
-        "preferences": {"view": "chat", "welcome_hidden": False, "theme": "dark", "model_scan": {}},
+        "preferences": {"view": "chat", "welcome_hidden": False, "theme": "dark", "model_scan": {},
+                        "discover_hidden": False},
         "models": {"selected": None, "recent": []},
         "workspaces": {"selected": "", "recent": []},
     }
 
     def __init__(self, folder):
         self.folder = folder
+        # The newest navigation sequence seen from each open Dashboard page.
+        self.view_lock = threading.Lock()
+        self.view_sequences = {}
 
     def load(self, name):
         path = self.folder / f"{name}.json"
@@ -132,11 +137,33 @@ class UserData:
             prefs["welcome_hidden"] = hidden
             store_json(self.folder / "preferences.json", prefs)
 
+    def set_discover_hidden(self, hidden):
+        if type(hidden) is not bool:
+            raise ValueError("Choose whether to show Discover.")
+        with disk_lock(self.folder):
+            prefs = self.load("preferences")
+            prefs["discover_hidden"] = hidden
+            store_json(self.folder / "preferences.json", prefs)
+
     def set_scan(self, settings):
         with disk_lock(self.folder):
             prefs = self.load("preferences")
             prefs["model_scan"] = settings
             store_json(self.folder / "preferences.json", prefs)
+
+    def first_start_of_build(self, build):
+        """Whether this is the first model start of `build` on this PC, recording it. The first start after
+        installing a build can take about two minutes while Windows security checks its new files (once per
+        build per machine). An unknown build ("") is never a first start."""
+        if not isinstance(build, str) or not build:
+            return False
+        with disk_lock(self.folder):
+            prefs = self.load("preferences")
+            if prefs.get("started_build") == build:
+                return False
+            prefs["started_build"] = build
+            store_json(self.folder / "preferences.json", prefs)
+            return True
 
     def theme(self, value):
         if value not in ("system", "dark", "light"):
@@ -146,22 +173,60 @@ class UserData:
             prefs["theme"] = value
             store_json(self.folder / "preferences.json", prefs)
 
-    def mark_first_scan(self):
-        with disk_lock(self.folder):
-            prefs = self.load("preferences")
-            if prefs.get("model_scan_started"):
-                return False
-            prefs["model_scan_started"] = True
-            store_json(self.folder / "preferences.json", prefs)
-            return True
+    def view(self, page, client=None, sequence=None):
+        """Remember the last page. Returns whether preferences.json was rewritten.
 
-    def view(self, page):
-        if page not in ("chat", "models", "monitor", "updates", "benchmarks", "recipes"):
+        A page sends its own client token and an increasing sequence. Requests can reach the
+        companion's threads out of order, so a lower sequence than one already applied is stale
+        and ignored. Choosing the page that is already saved writes nothing.
+        """
+        if page not in ("chat", "models", "monitor", "running-model", "updates", "benchmarks", "recipes"):
             raise ValueError("Choose a Dashboard page.")
+        if (client is None) != (sequence is None) or client is not None and (
+                not isinstance(client, str) or not 1 <= len(client) <= 64 or not client.isalnum()
+                or type(sequence) is not int or sequence < 0):
+            raise ValueError("Choose a Dashboard page.")
+        with self.view_lock:
+            if client is not None:
+                if sequence <= self.view_sequences.get(client, -1):
+                    return False
+                self.view_sequences.pop(client, None)
+                self.view_sequences[client] = sequence
+                while len(self.view_sequences) > 64:
+                    self.view_sequences.pop(next(iter(self.view_sequences)))
+            with disk_lock(self.folder):
+                prefs = self.load("preferences")
+                if prefs.get("view") == page:
+                    return False
+                prefs["view"] = page
+                store_json(self.folder / "preferences.json", prefs)
+                return True
+
+    LOAD_KEYS = {"buses": str, "context": (int, type(None)), "parallel": (int, type(None)), "drafting": str}
+
+    def load_settings(self):
+        """Each profile's last Advanced load settings and GPU buses, checked; damaged entries are dropped."""
+        saved = self.read()["models"].get("settings")
+        result = {}
+        for profile, value in (saved.items() if isinstance(saved, dict) else ()):
+            if (isinstance(profile, str) and isinstance(value, dict) and value.keys() == self.LOAD_KEYS.keys()
+                    and all(type(value[k]) in (t if isinstance(t, tuple) else (t,)) for k, t in self.LOAD_KEYS.items())
+                    and value["drafting"] in ("default", "off")):
+                result[profile] = value
+        return result
+
+    def remember_load(self, choice, settings):
+        """The model selection and that profile's load settings, in one write. Keeps the 64 most recent."""
         with disk_lock(self.folder):
-            prefs = self.load("preferences")
-            prefs["view"] = page
-            store_json(self.folder / "preferences.json", prefs)
+            value = self.load("models")
+            recent = [item for item in value["recent"] if item != choice]
+            value["selected"] = choice
+            value["recent"] = [choice, *recent][:10]
+            saved = value.get("settings") if isinstance(value.get("settings"), dict) else {}
+            saved.pop(choice["profile"], None)
+            saved[choice["profile"]] = settings
+            value["settings"] = dict(list(saved.items())[-64:])
+            store_json(self.folder / "models.json", value)
 
     def remember(self, name, choice):
         with disk_lock(self.folder):

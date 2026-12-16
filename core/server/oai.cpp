@@ -2051,10 +2051,12 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
 
         auto cit = msg.find("content");
         if (cit == msg.end() || cit->is_null()) {
-            if (role == "assistant" && msg.contains("tool_calls")) continue;
+            if (role == "assistant") {
+                if (!msg.contains("tool_calls")) msg["content"] = "";
+                continue;
+            }
             *err = err_bad("messages[].content",
-                           "required for every message except an assistant message that carries "
-                           "tool_calls");
+                           "required for every message except an assistant message");
             return RAD_E_INVAL;
         }
         if (cit->is_string()) continue;
@@ -2303,8 +2305,8 @@ static int clamp_max_tokens(size_t n_prompt, const OaiLimits& lim, const char* f
 /* The reasoning block by token id, and its budget.
  *
  * The render names the markers as text; the engine counts and closes the block by token, so the
- * markers are encoded here once per request. A marker that is not one token leaves the span
- * unknown: reasoning is still split out, but not counted and not closable by forcing a token.
+ * markers are encoded here once per request. Beyond the budget limit reasoning is still split
+ * out, but not counted or forced closed.
  * The opener matters only when the reply must open its own block.
  *
  * Budget spellings: vLLM's `thinking_token_budget`, Qwen's `thinking_budget`, and llama.cpp's.
@@ -2343,10 +2345,9 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
                    (render.think_starts_open ||
                     (!o.empty() && o.size() <= (size_t)kReasoningMaxSeq))) {
             /* Multi-token BPE / SPM `<think>` / `</think>` sequence: keep `span.close == -1`
-             * (`update_single = false`) so single-token `span.known()` contracts
-             * (`thinking_token_budget` and usage breakdown) stay unchanged, strip any BOS
+             * (`update_single = false`) so single-token device contracts stay unchanged, strip any BOS
              * metaspace prefix via mid-text encoding, and collect boundary-glued whitespace
-             * variants (`>\n`, `>\n\n`, `\n</`) for `<think>`-deferred grammar tracking. */
+             * variants (`>\n`, `>\n\n`, `\n</`) for bounds, usage and deferred grammar tracking. */
             const std::vector<int32_t> nl_ids = d.tok->encode("\n", false, true);
             const std::vector<int32_t> a_ids  = d.tok->encode("a", false, true);
             auto resolve_mt = [&](const std::string& raw, const std::vector<int32_t>& raw_ids,
@@ -2473,6 +2474,11 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
                     for (int32_t t : ol) span.add_open_last_alt(t);
                 }
             }
+            if (span.countable() && !render.think_frame.empty()) {
+                const auto frame = d.tok->encode(render.think_frame, false, true);
+                if (frame.size() == 1 && !span.matches_open_pos(0, frame[0]) &&
+                    !span.matches_close_pos(0, frame[0])) span.frame = frame[0];
+            }
         }
     }
     sp->reasoning = span;
@@ -2556,19 +2562,18 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
     std::string configured = "reasoning-effort-budgets." + effective_effort;
     const char* field = min_named ? min_named : named ? named : configured.c_str();
     /* Deployment defaults are conditional on a countable block, as the existing maximum is. */
-    if (!span.known() && !min_named && !named) return RAD_OK;
-    if (!span.known()) {
+    if (!span.countable() && !min_named && !named) return RAD_OK;
+    if (!span.countable()) {
         std::string why;
         if (render.think_close.empty())
             why = "this model's chat template has no reasoning block to hold bounds on";
-        else if (n_close != 1)
-            why = "this model's reasoning block ends in `" + render.think_close + "`, which is " +
-                  std::to_string(n_close) + " tokens, and bounds are held by masking that end "
-                  "as one token";
-        else
-            why = "this reply has to open its own reasoning block, and the opener `" +
-                  render.think_open + "` is " + std::to_string(n_open) + " tokens and does not "
-                  "start with a lone control token, so the block cannot be found by token";
+        else {
+            const bool closing = n_close == 0 || n_close > kReasoningBudgetMaxSeq;
+            why = std::string("this model's reasoning ") + (closing ? "closer `" : "opener `") +
+                  (closing ? render.think_close : render.think_open) + "` is " +
+                  std::to_string(closing ? n_close : n_open) + " tokens; bounds require 1 to " +
+                  std::to_string(kReasoningBudgetMaxSeq) + " tokens per delimiter";
+        }
         *err = err_unsupported(field, why);
         return RAD_E_UNSUPPORTED;
     }
@@ -2969,6 +2974,14 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
 
     std::string effective_effort;
     RAD_TRY(parse_thinking(b, lim, &opt, &effective_effort, err));
+    out->reasoning_effort = effective_effort;
+    if (out->reasoning_effort.empty()) {
+        if (auto it = opt.template_kwargs.find("reasoning_effort"); it != opt.template_kwargs.end()) {
+            bool over = false, deep = false;
+            const json v = parse_json_bounded(it->second, 0, &over, &deep);
+            if (!over && !deep && v.is_string()) out->reasoning_effort = v.get<std::string>();
+        }
+    }
     /* The request's reasoning_format overrides the deployment's (--reasoning-format), applied by
      * parse_thinking's template defaults. */
     if (!rfmt.empty()) opt.reasoning_format = rfmt;
@@ -3053,6 +3066,9 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
         out->preserved_tokens       = render.preserved_tokens;
         out->parse_tools            = out->tools_present && render.parser != nullptr;
     }
+    /* A call quoted while thinking arms no lazy call grammar; the parser decides it later. */
+    out->sp.grammar_after_reasoning = render.grammar_after_reasoning && out->sp.grammar_lazy &&
+                                      out->sp.reasoning.countable();
 
     /* The format's end-of-turn markers join the caller's stop strings; both end generation with
      * `finish_reason: "stop"` (sink.cpp). n_client_stops records where the caller's end. */
@@ -3122,8 +3138,8 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     if (out->sp.thinking_min_tokens > 0) {
         /* The body minimum still needs its closer and at least one answer token. A reply that has
          * to open its own block also spends the opener (and, on Inkling, its frame) here. */
-        int64_t need = (int64_t)out->sp.thinking_min_tokens + 2;
-        if (!out->sp.reasoning.starts_open && out->sp.reasoning.open >= 0) ++need;
+        int64_t need = (int64_t)out->sp.thinking_min_tokens + out->sp.reasoning.effective_close_len() + 1;
+        if (!out->sp.reasoning.starts_open) need += out->sp.reasoning.effective_open_len();
         if (!out->sp.reasoning.starts_open && out->sp.reasoning.frame >= 0) ++need;
         if (out->max_tokens < need) {
             *err = err_bad("reasoning.min_tokens",
@@ -3656,9 +3672,18 @@ static bool qwen3_rerank_meta(const RadModelMeta* meta) {
            !std::strcmp(rad_meta_gets(meta, "retrieval.type", ""), "rerank");
 }
 
+/* A ModernBERT cross-encoder: a sequence classifier of one logit that its conversion declared a
+ * reranker (--set retrieval.type=rerank). Never inferred from the architecture: a single-label
+ * classifier is not a reranker, and stays on /classify. */
+static bool modernbert_rerank_meta(const RadModelMeta* meta) {
+    return meta && meta->arch_id && !std::strcmp(meta->arch_id, "modernbert") &&
+           !std::strcmp(rad_meta_gets(meta, "retrieval.type", ""), "rerank");
+}
+
 bool is_reranker(const IEmbedder* embed) {
     return embed && (nemotron35_rerank_meta(embed->metadata()) ||
-                     qwen3_rerank_meta(embed->metadata()));
+                     qwen3_rerank_meta(embed->metadata()) ||
+                     (modernbert_rerank_meta(embed->metadata()) && embed->dim() == 1));
 }
 
 int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
@@ -3670,6 +3695,14 @@ int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLim
     json b;
     RAD_TRY(parse_request_object(body, lim, &b, err));
     const bool qwen3 = qwen3_rerank_meta(d.embed->metadata());
+    const bool xenc = modernbert_rerank_meta(d.embed->metadata());
+    /* A pair ends on the tokenizer's EOS. Refuse containers whose tokenizer names none upfront. */
+    if (xenc && (!d.tok || d.tok->eos() < 0)) {
+        *err = err_not_implemented("this ModernBERT reranker's tokenizer names no EOS token, and a "
+                                   "query-document pair ends on one (tokenizer_config.json's "
+                                   "eos_token)");
+        return RAD_E_UNSUPPORTED;
+    }
     for (auto it = b.begin(); it != b.end(); ++it)
         if (it.key() != "model" && it.key() != "query" && it.key() != "documents" &&
             it.key() != "top_n" && it.key() != "return_documents" && it.key() != "use_activation" &&
@@ -3702,7 +3735,7 @@ int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLim
         return RAD_E_INVAL;
     }
     if (!batch_within_limit(b["documents"].size(), 1, lim, "documents", err)) return RAD_E_INVAL;
-    const int64_t model_cap = qwen3 ? d.embed->metadata()->n_ctx_train : 32768;
+    const int64_t model_cap = qwen3 || xenc ? d.embed->metadata()->n_ctx_train : 32768;
     int64_t cap = lim.max_ctx > 0 ? std::min<int64_t>(lim.max_ctx, model_cap) : model_cap;
     if (d.embed->max_input() > 0)
         cap = std::min(cap, d.embed->max_input());
@@ -3724,7 +3757,21 @@ int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLim
         }
         const json messages = json::array({{{"role", "query"}, {"content", b["query"]}},
                                            {{"role", "document"}, {"content", content}}});
-        if (qwen3) {
+        if (xenc) {
+            if (!doc.is_string()) {
+                *err = err_bad("documents", "a cross-encoder reranks text strings");
+                return RAD_E_INVAL;
+            }
+            /* The tokenizer's pair template: <bos> query <eos> document <eos>. Encode untrusted
+             * query and document text with parse_special=false so control tokens cannot be injected. */
+            PromptInput p;
+            p.tokens = d.tok->encode(b["query"].get<std::string>(), true, /*parse_special=*/false);
+            const std::vector<int32_t> dt =
+                d.tok->encode(doc.get<std::string>(), false, /*parse_special=*/false);
+            p.tokens.insert(p.tokens.end(), dt.begin(), dt.end());
+            p.tokens.push_back(d.tok->eos());
+            out->prompts.push_back(std::move(p));
+        } else if (qwen3) {
             if (!doc.is_string()) {
                 *err = err_bad("documents", "Qwen3 reranking requires text strings");
                 return RAD_E_INVAL;
@@ -4535,6 +4582,15 @@ std::string ChatDeltaStream::final_chunk(Finish f, const TimingsOut& t, const Us
     out += chunk(json::object(), legacy_ && a == Finish::ToolCalls ? "function_call"
                                                                    : finish_reason_oai(a), &t);
     return out;
+}
+
+std::string ChatDeltaStream::error_chunk(const ApiError& e, const TimingsOut& t, const UsageOut& u) {
+    /* Before any token is sent (e.g. eviction or failure during prefill), emit only the SSE error
+     * frame so proxies and strict OpenAI clients see a clean zero-token failure rather than a
+     * synthetic assistant message with finish_reason:"error". Once partial content has gone out,
+     * close the open choice with finish_reason:"error" before the error event. */
+    if (!role_sent_) return sse_error(e);
+    return final_chunk(Finish::Error, t, u) + sse_error(e);
 }
 
 

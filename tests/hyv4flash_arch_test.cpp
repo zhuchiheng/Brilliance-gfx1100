@@ -3293,9 +3293,9 @@ TEST(g3_junctions_write_the_codes_their_readers_take) {
 }
 
 /* Brilliance (exl3-041): keptn's Hy4-flash EXL3 containers. Their routed experts are KTQ / EXL3-V3
- * trellis records (plugin/ktqi's `ktqi` encoding, written by keptn's converter under the legacy
+ * trellis records (the ktqi plugin's `ktqi` encoding, written by keptn's converter under the legacy
  * scheme name `exl3i`), gate_up stacked with suh.1 and down plain, a rate a projection; the trunk is
- * the IQR files'. They are served by plugin/ktqi's moe_ktq_gate_up / moe_ktq_down over the bf16
+ * the IQR files'. They are served by the ktqi plugin's moe_ktq_gate_up / moe_ktq_down over the bf16
  * latent (no rotated codes of the latent), each rank holding an even width shard of every expert,
  * or whole experts under RADIANCE_HY4_EXPERTS_WHOLE=1. */
 namespace {
