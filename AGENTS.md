@@ -7,6 +7,30 @@ Radiance 2.8.0（Brilliance gfx1100 fork）+ Qwen4-35B-A3B，单卡 RX 7900 XTX 
 **400K 上下文下 chat decode 超过 200 tps，不设上限。**
 这张卡、这套硬件不能有任何浪费。
 
+## 铁律负二：动 40 GiB 容器之前必须做真副本（2026-12-16 事故）
+
+**`--in-place` 不是「只加不减」。** 它按**新声明**重写目录，声明里没有的权重会被移出目录。
+DFlash2 替换 MTP 头时 `blk.40` / `mtp.*` 从声明里消失，`--in-place` 就把它们从容器里删了。
+
+**后果**：DFlash2 实例仍能跑（237.5 tps、推理哈希无损），所以损伤被隐藏了一整晚，
+直到起 MTP 生产才暴露：`gemm_nt_q i8a8h M=2048 -> no device kernel`。
+
+**恢复过程（代价：约 4 小时 + 40 GiB 重下）**：
+
+    .pre-append 只有 256 字节 header，不含 meta/字符串表 —— 写回后 n_layers 读成 0
+    真正的损伤在字符串表：DFlash2 转换覆盖了 str_off+1..+9（原为 "n_layers\0"），
+      meta[0].key 正指向那里，所以 get_i("n_layers") 查不到，值 40 一直完好
+    手工补回那 9 字节后 n_layers 恢复，但暴露出下一层损伤（ssm_inz 的 dtype 推导变化）
+    最终只能从 HF 重下原容器（davetha 那个仓库的 sha256 与我们原容器逐字节一致）
+
+**纪律**：
+
+    ① 动任何 >1 GiB 的容器前，先 `Copy-Item` 一份真副本（硬链接不算：--in-place 写同一 inode）
+    ② `--in-place` 失败后【不要立刻截断】—— 新 header 写在文件末尾，截断会把它切掉，
+       把「可回滚」变成「不可恢复」
+    ③ 「推理哈希无损」只证明输出正确，不证明容器结构未被修改
+    ④ 已知同款容器的 HF 副本：davetha/Qwen4-35B-A3B-Uncensored-Radiance-IQ4R-V4
+       （sha256 4fd31bc8acc51bae27123b3f3bb301807ed1568717dbe4bdc230a4ff87703095）
 ## 铁律负一：起长驻服务必须脱离 harness 进程树（2026-12-15 两次实证）
 
 **agent 会话里 `Start-Process` 拉起的进程与 DSH 同属一个 Windows Job——harness 一重启整棵树静默死亡**

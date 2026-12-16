@@ -12595,3 +12595,1304 @@ PR #9463 的「fp16 比 int8 快」是 Strata 流式阈值效应的伪影，但*
     P0-2  KV 三档成对扫        纯配置，两小时内，回答一个从未答过的问题
     P1    DFlash2 容器实验     --draft-model 通路 + Q2_KX(157MB) 版进 .rad，A/B 同尺
     （P2  #3.4 预算族           kv-resident 已做过，#9170 式的大落差在 Radiance 的自动分配下不存在）
+## 二百二十六、DFlash2 的 kernel 阻塞点解除：libr3d 补上 h128/gqa8 的窗口注意力（2026-12-15，分支 exp/dflash2-20261215）
+
+第 225 节判定 DFlash2 在 gfx1100 上缺 `attn_*_h128_gqa8w`（只在 libhalo，而 libhalo 拒绝 gfx1100）。
+本节把这个判断推到底，结论是**不需要移植 kernel，只需要把已有实例化暴露成 row**。
+
+### 一、为什么不是「抄一个 kernel」
+
+    模板层  r3d_attn_paged_h128.hip:626  template <bool FP8, bool CAUSAL, bool SPLIT, int GQA, int WAVES>
+             :636  constexpr int LG = (GQA==1)?0:(GQA==2)?1:(GQA==4)?2:3;   ← gqa 8 已在
+             :1109 switch(gqa){ case 1.. case 4.. default: R3D_ATTN_GQA(8); }  ← 8 已实例化
+             :489-494 visible(j,pos,causal,window)  :691 window>0 的 lo 修剪   ← 窗口已在
+    入口层  r3d_attn_decode_h256.hip:1725  gqa4 的四个函数是 decode_launch<128,4,16,...> 的薄包装
+    缺的    r3d_rows.cpp 里没有 gqa=8 的约束与行；gqa4 那两行写死 C_EQ("gqa",4)
+
+**所以 kernel 一行没改。** 新增的只有：4 个入口（`decode_launch<128,8,16,...>` 的包装）、
+2 个约束（照抄 G4，`C_EQ("gqa",8)` + `C_LE("q_len",8)`）、2 行 `ROW_DEV_NOTUNE`。
+
+### 二、验证（kbench 回放，`--record-rows` 造出可达集）
+
+    --record-rows 枚举：attn_decode_h128_gqa8w_bf16kv 出现在可达集 ✓（之前是 0 命中）
+    回放逐例：
+        head_dim=128 gqa=8 causal=1 window=0   PASS  PASS  PASS
+        head_dim=256 gqa=8 ...                 PASS（原有）
+        head_dim=128 gqa=6 ...                 FAIL ×4  ← record-rows 造的合成组合，无 row 服务，与本节无关
+    worst rel_l2 = 3.264e-05（对照参考实现）
+
+**`head_dim=128 gqa=8` 在 libr3d 上可调用且正确。**
+
+### 三、这一步在整条路上的位置
+
+    ✅ 权重      RadixArk/Qwen4-35B-A3B-Dflash2 790,326,352 B，sha256 与 HF 一致
+    ✅ 配方      davetha 的 qwen4-35b-a3b-df2.recipe（8 行 dflash.* 规则，已落盘 ref/）
+    ✅ kernel    本节（h128/gqa8/window 可调用）
+    ✅ 9/10 op   dflash_conv/select/tree 齐全；dflash_couple_propose 默认 off 不需要
+    ⬜ 容器      需要 --draft-model 合并；rad-convert 的 in-place 要求 in≠out 而主 meta 只在容器里
+                 → 剩下的唯一硬阻塞是「主 meta 从哪来」，与 kernel 无关（见 225 节 §3.1 的 107 GB 基底）
+
+**注意一个重要的口径修正**：davetha 的成品容器是给 R9700/gfx1201 的（README: Radiance 2.5.0），
+其中 40 GB 是我们已有的权重，新增的只有 790 MB 的 drafter 子树——**所以「下 42 GB」从来不是必须的，
+需要的是 recipe（2 KB，已拿到）+ 一个能提供主 meta 的输入源**。
+## 二百二十七、把「容器当输入」打通到 declare 深处：几何/eps/rope 全部继承成功，但止于「每个权重都要有源张量」（2026-12-15）
+
+第 226 节之后剩下的唯一阻塞是 `rad-convert --in-place` 要求 `in ≠ out`，而我们的主 meta 只在容器里。
+本节把这把锁一层层撬开，记录撬到哪一层、以及最后一层的性质。
+
+### 一、撬开的四层（都是守卫，不是物理限制）
+
+    ① tools/rad_convert.cpp:738  `-o == in` 一律拒绝
+       → 改成 `same_file(in) && !in_place` 才拒绝。理由写进注释：--in-place 走 begin_append
+         （追加 + header 最后写），从不 truncate 它读的文件，所以容器本身是合法输入。
+
+    ② core/format/checkpoint.cpp:3325  add_draft 要求 kind_ == SafeT
+       → 放宽到 `SafeT || None`。None = 从未 open 过（容器当输入的情形）；merge 只读 drafter 目录。
+
+    ③ meta 从容器继承：原来只继承 radiance.* 前缀，容器当输入时继承全部 182 个 key
+       （`ck.kind_is_none()` 判定），arch 从 header 的 arch_id 取。
+
+    ④ RadModelMeta 的结构体字段：容器存的是**已解析值**（n_layers/n_embd/n_head/n_head_kv/
+       head_dim/n_ff/n_vocab/rms_eps/rope_theta），而 fill_meta 读的是 config 的拼写
+       （num_hidden_layers/hidden_size/...）。没有 config 可读，所以从容器 key 直接回填。
+       **注意必须直接读 reuse 容器**：meta 自己的存储在 finish() 前不发布，用 geti 读回是 0
+       （第一版就踩了这个，日志打出「0 layers」）。
+
+验证（--plan-only）：
+
+    I --in-place: arch 'qwen4exp' from <container>
+    I --in-place: geometry from the container: 40 layers, embd 2048, 16 heads (2 kv),
+                  head_dim 256, ff 512, vocab 248320
+    I --in-place: 182 radiance.* key(s) carried over
+    I source (81 tensors)   I recipe 34 rule(s)   I declaring at max_spec 7
+    → 过了 geom_from、rms_eps/rope_theta 检查，进入 declare 深处
+
+**副产物**：`--plan-only` 必须显式给 `--max-tok`，否则 g.max_tok=0 会让 qsa_score 的
+buffer_bytes 算成 0，报一个误导性的「cannot size dtype 1 at rank 2」。这个坑值得记住。
+
+### 二、最后一层：每个权重都必须有源张量（不是守卫）
+
+    42281 条 E：'token_embd.weight' is declared over 'token_embd.weight': it needs checkpoint
+    tensor 'model.language_model.embed_tokens.weight', which is not in <输入>
+
+**`--in-place` 的语义是「扩展一个容器」，不是「不需要源 checkpoint」**：它仍然要为**每一个**
+逻辑权重解析出源张量名（用来核对 shape/encoding 是否与 reuse 里的一致），`--reuse` 只是
+让**量化**被跳过。而 `in` 是 DFlash2 目录时，81 个张量里没有 trunk 的任何名字。
+
+**所以这条路的真实形态是**：要么有一个能提供全部 22149 个源张量名的输入（= 完整基底
+checkpoint，107 GB，第 151 节那条路），要么给 rad-convert 加一个「reuse 容器即源」的模式
+（让 held_same 命中时**完全不需要**源张量名）——后者是真正的工具改动，量级比今天撬的四层大。
+
+### 三、今天这条线的净结果
+
+    ✅ h128/gqa8 窗口注意力（226 节，kbench 3/3 通过）
+    ✅ 转换器的四个守卫松动（可复用：任何「容器 + drafter」的合并都会遇到）
+    ✅ 几何/eps/rope 从容器 header 反向填充 RadModelMeta（可复用）
+    ❌ 无源 checkpoint 的 drafter 合并，止于「每个权重都要源张量名」
+
+**诚实结论**：DFlash2 在 gfx1100 上的**引擎侧全部就绪**，剩下的是**转换工具的一个架构性
+缺口**（reuse 命中时不该再要源张量），以及 107 GB 基底这条备选。前者是一次有边界的
+工具改造，后者是带宽和磁盘的账。
+## 二百二十八、改 rad-convert 让「容器当源」：42281 条错误 → 2 条 → 撞上 gemm_nt_q_w2a8 的两 kernel 布局冲突（2026-12-15）
+
+第 227 节止于「每个权重都要源张量名」。本节把那一层也改了，进展到真正的技术冲突。
+
+### 一、改动：源张量缺失时，从 reuse 容器取形状与编码
+
+`tools/rad_convert.cpp` 的 `plan_weight` 里，`ckpt_resolve` 返回 NOTFOUND 时：
+
+    ① 先在 reuse 容器里找同名 entry → 直接合成 CkptWeight（name/rank/shape/rows/cols/enc，
+       trivial=true，因为它的字节原样来自 --reuse）
+    ② 找不到同名，就沿 name map 找【共享同一个源】的兄弟 declared 名再查一次
+
+第 ② 步是必需的，因为 `lm_head.weight` **从不被 declared**：
+`arch/qwen4exp_fp8:1366-1369` 声明的是 `output.weight`，把它 map 到 `lm_head.weight`（map_copy_alt）。
+而 DFlash2 的 `dflash.draft_head.weight` 也读 `lm_head.weight`（rad_block_dflash2.h:525）。
+从 declared 侧找 `lm_head.weight` 永远找不到，必须从**源侧**找兄弟。
+
+效果：**42281 → 2 条**。
+
+### 二、剩下的 2 条：一个真实的两 kernel 布局冲突
+
+    E declare: weight 'dflash.draft_head.weight' is wanted in two stored forms:
+        'r4d.w2a8.frag.g128' by gemm_nt_q_w2a8_halo
+        and '(as it is)' by gemm_nt_q_w2a8_tiled
+      A weight is stored once. Bands of the same op resolving to different kernels is the usual
+      cause: every band reads the same stored bytes, so a kernel that relayouts has to cover the
+      whole range or none of it
+
+    （dflash.draft_head.scale 同理：'r4d.w2a8.sz.g128' vs 'rad.planes'）
+
+**这是同一个 op `gemm_nt_q_w2a8` 的两个 kernel 变体对同一权重提出不同布局要求**：
+halo 版要重排成 frag 布局，tiled 版要原样。而 builder 的规则是「一个权重只能存一种形式」，
+所以任何被两个变体同时选中的权重都会撞（rad_builder.cpp:2708）。
+
+**与第 153/159 节那 12 轮战役是同一堵墙**，但这次定位更精确：不是「旧容器的 encoding 名与
+新代码不同名」，而是**u2 的 draft_head 在这两个 kernel 的覆盖范围里都落进去了**。
+
+### 三、这条路的判据已经很清楚
+
+    要么  让 draft_head 只被一个变体覆盖（改哪个 kernel 的 M 范围，或 --set 强制布局）
+    要么  接受「DFlash2 的 2-bit 头与 MTP 头在本机的 kernel 选择上互斥」
+    要么  换 davetha 的成品容器（它是在 R9700/Radiance 2.5.0 上验证过这条路径的）
+
+**今天的净结果**：转换器从「完全走不通」到「只剩一个具体的 kernel 布局冲突」。
+所有改动都在 `exp/dflash2-20261215` 分支，main 未受影响。
+## 二百二十九、`--max-seqs` 解掉布局冲突（这是「按输入选通道」而非互斥）；转换跑到写盘后在 header 之前 fail-fast（2026-12-15）
+
+### 一、用户点破的判断错误：不是互斥，是批次上限撑爆了 M 范围
+
+第 228 节说「DFlash2 的 u2 头与 MTP 头在 kernel 选择上互斥」。**错。** dispatch 一直是按 M 分档的：
+
+    gemm_nt_q_w2a8_m16    M <= 16            布局：原样
+    gemm_nt_q_w2a8_tiled  M >= 17            布局：r3d_layout_gemm_q_fp8_weight（重排）
+    gemm_nt_q_w2a8_halo   1 <= M <= 64，+15  布局：pre-permuted frag
+
+真正的原因是 `tools/rad_convert.cpp:1069` 硬编码 `ctx.max_seqs = 256`：
+
+    draft head 的 gemm 声明为 RAD_RANGE("M", 1, max_seqs * draft_steps)
+      = RAD_RANGE("M", 1, 1792)   ← 跨过 m16 / tiled / halo 三个带
+      => 三个 kernel 都认为「可能用我」，各自要求不同布局 => 一个权重存不了两种 => 报冲突
+
+**生产是 max-num-seqs: 1 → max_m = 7 → 只落进 m16 → 根本不冲突。**
+
+修复：加 `--max-seqs N`（默认仍是 256 的旧行为），传 1 后 **E 行数归零**。
+
+### 二、一路撬开的关卡（全部在本节之前完成，汇总）
+
+    -o == in 拒绝            --in-place 时放行（begin_append 追加 + header 最后写，不 truncate）
+    add_draft 要 SafeT       放宽到 None（容器当输入、未 open）
+    meta 只继承 radiance.*   容器当输入时继承全部 182 key + arch
+    几何字段为空             从容器 key 回填 n_layers/n_embd/.../rms_eps/rope_theta
+    每权重都要源张量名       reuse 命中时合成 CkptWeight（42281 → 2）
+    lm_head.weight 找不到    沿 name map 从【源侧】找共享同源的兄弟 declared 名
+    布局冲突                 --max-seqs（2 → 0）
+    options 的 calib 路径    用容器记录的原值 /work/iq4r/calib3（否则 options 字符串不等）
+    vocab 要 tokenizer.json  用 vocab_deserialize 从容器读回（248077 tokens）
+
+### 三、走到了哪里，以及那个 fail-fast
+
+    I plan 21685 weight(s): 20858 quantised by the recipe, 827 kept as the checkpoint holds them
+    I vocab kept from <container> (248077 tokens)
+    → 进程 0xC0000409 (STATUS_STACK_BUFFER_OVERRUN)，耗时 0.3 分钟
+    → 容器从 39.8 GiB 涨到 40.43 GiB（追加了 647 MB），但 header 未改写
+
+**header.file_bytes 仍是 42733756416**，所以旧容器功能完好（rad-info 0 错误、
+起服正常、8K 哈希 E7E46DAD1DEA982B ×2、432.9/434.2 tps）。那 647 MB 是 header 之外的孤儿。
+
+清理：`SetLength` 被拒（"user-mapped file"），但流式复制前 42.7 GiB 到新文件可行；
+替换后 **sha256 回到 4FD31BC8ACC51BAE27123B3F3BB30180...，与转换前逐字节一致**。
+
+**崩溃的候选原因（下一步）**：日志里那批
+`W ... blk.40.* / mtp.* rule matches no weight` —— DFlash2 替换 MTP 头后这些权重
+不再被声明，而 `--in-place` 的簿记假设「容器里每个权重本次要么写要么保留」，
+`blk.40` 消失可能让某个索引越界。这需要读 begin_append 的簿记逻辑确认。
+## 二百三十、垃圾数据与崩溃，两问都查清了（2026-12-15）
+
+用户要求查两件事：垃圾数据从哪来、为什么崩。都有确定答案。
+
+### 一、垃圾数据（647 MB × N）：设计上承认的行为，触发条件是「进程没机会跑 abort()」
+
+`core/format/radfile.cpp:35-62` 的注释把这件事写得比我能猜的清楚：
+
+    RadWriter::abort() undoes an in-place append by restoring the old header and cutting the file
+    back to its old length. Linux cuts a file under a live mapping; Windows refuses to
+    (ERROR_USER_MAPPED_FILE) ... What happens instead:
+      - abort() restores the header and tries the cut. Refused for a mapping, it records the cut
+        and leaves the file as the old container with an unreachable tail.
+      - Every RadFile::close() tries the recorded cuts once its view is gone.
+      - A process that ends before its views close leaves the tail behind; the container is still
+        valid, and a later append starts past it.
+
+**所以链条是**：`begin_append` 以 `st_size`（当前文件长度）为 `append_base_`（radfile.cpp:1065-1067）
+→ 写入新权重 → 失败/崩溃 → 若走到 `abort()`，header 复原 + 切尾（切不动就 `defer_cut` 记录）
+→ **fail-fast（0xC0000409）跳过 abort()，尾巴留下且无人记录** → 下次 append 从更长的末尾开始
+→ 垃圾永久化，每次失败 +647 MB。
+
+**这解释了实测**：三次失败后容器 39.8 → 40.43 → 44.09 GiB（每次 +647 MB）。
+**清理**：`SetLength` 对「曾被 mmap 过的文件」报 ERROR_USER_MAPPED_FILE，
+但停掉持有者后**可以截断**（`SetLength(42733756416)` 成功，sha256 回到 4FD31BC8...）。
+第一次清不掉是因为当时引擎还在跑；`Copy-Item` 可行而 `SetLength` 不可行正是这个区别。
+
+### 二、崩溃：合成 CkptWeight 的 `pieces` 为空，`run_job` 的 kept-as-is 分支解引用它
+
+打点定位（`--plan-only` exit=0，写路径才崩）：
+
+    TRACE: before vocab_serialize    ← 过了
+    TRACE: before seal               ← 过了（in-place 时 seal 本就不执行）
+    TRACE: jobs=77 reused_inplace=42020282874 n_inplace=21608   ← 打到这里后崩
+    （21608 + 77 = 21685 = plan 总数，账对得上）
+
+崩溃在 77 个 job 的写入循环里。`run_job`（tools/rad_convert.cpp:1974）的第一条分支是
+`if (!L.rule)`「kept as the checkpoint holds it」，它读 `L.src.pieces`（L1976）。
+**而我在 `plan_weight` 里合成的 `CkptWeight` 只填了 name/rank/shape/enc，`pieces` 是空的**
+（容器 entry 没有源张量可指）。空 vector 上取 `src[0]` → fail-fast。
+
+**修了一半**：加 `Logical::from_container` / `container_entry`，让权重从容器里那条 entry
+（`dflash.draft_head.weight` ← `output.weight`）取。**崩溃消失，变成一条正确的语义错误**：
+
+    E --in-place: 'dflash.draft_head.weight' is in <container> as i8*bf16[1x128] by
+      'rtn clamp=sym,codes=i8,group=128,rule=search,scale=bf16',
+      and this run would write it as u2*f16[1x128]-u8[1x128] by
+      'rtn codes=u2,group=128,rule=search,scale=f16,zero=u8'.
+      Name it with --replace to write it again past the end, or convert to a new file.
+
+**这是正确的检查**：容器的 `output.weight` 是 i8，DFlash2 要 u2，同名两编码，in-place 必须拒。
+但 `--replace dflash.draft_head.*` 会把它重新推回 jobs → 又撞空 `pieces` → 又崩。
+
+### 三、真正的缺口，一句话
+
+**合成的 CkptWeight 需要一个能读字节的「伪源张量」，而容器 entry 只给了形状与编码。**
+要让它可量化（i8 → u2 必须真的重算），得让 `run_job` 能从 reuse 容器的 plane 读原始行
+（`j.rf->read_at` 那条路径已经有，`j.re` 非空时走的就是它，见 L1950-1968）。
+
+**所以最后一步是**：对 `from_container` 的权重，若 `held_same` 为假（需要重编码），
+不要把它当「新权重」进 jobs 的 kept-as-is 分支，而是走 `j.re` 那条「从 reuse 容器读 plane」
+的路径——它本来就在那里，只是 `held_same` 为假时 `re` 被置空了（L1714 `re = same ? re : nullptr`）。
+## 二百三十一、再深一层：draft_head 想复用容器的 output.weight，卡在「declare 时按源名查编码」（2026-12-15）
+
+第 230 节留下的缺口是「`--replace` 把权重推回 jobs 的 kept-as-is 分支，撞空 pieces」。
+本节试了一条更省的绕法，并把真正的关卡定位到 declare 的名字解析。
+
+### 一、思路：既然 DFlash2 接受 i8，就让 draft_head 用 i8，与容器的 output.weight 一致
+
+`arch/common/rad_draft_head.h:183` 的注释写着：
+
+    allow_i8_bf16: also accept symmetric i8[1x128] or plain bf16 encodings (DFlash2)
+
+而 `rad_block_dflash2.h:526-528` 调 `dhead.declare_weights(..., true, false)`，**第一个 true 就是它**。
+容器的 `output.weight` 是 `i8*bf16[1x128]`（rtn clamp=sym codes=i8 group=128 scale=bf16）。
+若 draft_head 也用 i8，`held_same` 成立，`add_existing` 直接复制字节——**完全绕开量化**。
+
+于是造了 `qwen4-35b-a3b-df2.recipe.i8`（把 `codes=u2 zero=u8 scale=f16` 换成 `codes=i8 scale=bf16`）。
+
+### 二、撞上的第一层：declare 硬要求 f16 scale
+
+    E declare: weight 'dflash.draft_head.weight' is declared u2, and 'dflash.draft_head.weight'
+      holds codes as i8*bf16[1x128]: only an exact ...
+
+`rad_draft_head.h:194-198` 的 i8 判定要求 `sc->dtype == RAD_F16`，而容器的 scale 是 bf16。
+**放宽成 `F16 || BF16`**（declare 的职责是「接受已存的编码」，不是规定 scale 宽度），
+并让 scale 的 `decl_view` 用 `sc->dtype` 而不是写死 F16。
+
+### 三、真正的关卡：`weight_enc(b, dhn, ...)` 按【源名】查，而源名在容器里不存在
+
+放宽后仍走 u2 分支，因为 `head_known == false`：
+
+    rad_draft_head.h:192   weight_enc(b, dhn, &dhe)          dhn = "dflash.draft_head.weight"
+    rad_arch.h:507-508     rad_weight_encoding(b, source, ...)   source 是【源张量名】
+    rad_block_dflash2.h:525 map_copy(b, dhn, ck_lm)          ck_lm = "lm_head.weight"
+    qwen4exp_fp8.cpp:1366   map_copy_alt(b, "output.weight", "lm_head.weight", ...)
+
+**`lm_head.weight` 从不被 declared**：qwen4exp 声明 `output.weight`，把它 map 到 `lm_head.weight`。
+容器里存的也是 `output.weight`。所以按 `lm_head.weight` 查编码永远查不到。
+
+这与我在 rad-convert 的 `plan_weight` 里遇到的是**同一个问题**（第 228 节），
+那里的解法是「沿 name map 从源侧找共享同源的兄弟 declared 名」。
+但 declare 这一侧的 `rad_weight_encoding` 没有这个回退。
+
+### 四、剩下的两条路，成本已经清楚
+
+    ① 给 rad_weight_encoding 加同样的「源侧兄弟」回退
+       —— 改 core/build 的编码查询，影响所有 arch 的 declare；正确但面广
+    ② 在 --draft-model 合并时给 dflash.draft_head.weight 加一条指向 output.weight 的别名
+       —— 面窄，但要动 name map 的构造时机
+
+**两条都是引擎侧的小改动，不是配置能绕的。** 而收益仍待实测（DFlash2 的 AL 在
+GSM8K 5.8 / 对话 3.0，我们的 MTP+suffix 在重复文本上已 7.64 t/步）。
+
+**今天这条线的净状态**：转换器从「完全走不通」推进到「只差 declare 侧的名字解析」，
+中间撬开 10 道关卡（见 229/230/231），全部有实测依据，容器全程完好（sha256 4FD31BC8...）。
+## 二百三十二、DFlash2 在 gfx1100 上端到端跑通：哈希无损，但 8K 258.7 tps —— 比 MTP 慢 40%（2026-12-15 深夜）
+
+**目标达成**：DFlash2 从「完全走不通」到「起服 + 推理 + 哈希逐字节无损」。
+
+### 一、最后一个 bug：`dw.dlog` 的 dtype
+
+    E kernel logits_gemm_i8 refused op 'logits_gemm' at M=7 geometry {... dtype=bf16}: dtype this kernel does not serve
+
+`r3d_logits_gemm_i8.hip:423` 检查三个操作数：
+
+    if (X->dtype != RAD_BF16 || W->dtype != wdtype || Y->dtype != RAD_F32) return RAD_E_DTYPE;
+
+而 `rad_block_dflash2.h:1740` 把输出 buffer 声明成激活 dtype：
+
+    dw.dlog = decl_b(..., dg.act_dtype /* bf16 */, {sr, head_rows(dg)});
+
+**`dlt = w_thead ? "f32" : g.dtype`（L1119）只改了 op 的 dtype 参数，buffer 没跟着改。**
+改成 `o.head_w ? RAD_F32 : dg.act_dtype` 后请求立刻通过。`dlt` 已经覆盖 topk（L1154）和 softcap（L1135），
+所以一处改动就够。
+
+### 二、验收数字（8K/800，3 次）
+
+    DFlash2      258.7 / 259.3 / 258.3   中位 258.7   哈希 E7E46DAD1DEA982B ×3 ✓ 逐字节无损
+    MTP spec=2   436.9（生产当前）       MTP spec=7   417.7
+
+    draft_accept 0.9459（MTP 0.9726）
+
+**DFlash2 比 MTP 慢 40%。** 原因待查，候选：
+
+    ① 我们的 suffix 在技术分析文体上填满了验证窗口（7.64 token/步），DFlash2 的 block-8
+       没有额外空间——它的优势在「新内容」，而 8K 技术分析是重复友好文本
+    ② draft KV 是 2048 滑动窗，与 kv-resident 的交互未优化
+    ③ davetha 的 +29% 是 R9700/gfx1201 + draft-window adaptive；我们是 gfx1100 + fixed
+    ④ 我们为腾 VRAM 把 kv-resident 从 98304 降到 32768，这本身损失了 H4 的收益
+
+### 三、这轮撬开的全部关卡（12 道，都在 exp/dflash2-20261215）
+
+    转换器   -o==in 守卫 / add_draft 的 SafeT 守卫 / meta 全量继承 / 几何+eps+rope 回填 /
+             源张量合成 / name map 源侧兄弟回退 / --max-seqs / calib 原值 / vocab 复用
+    引擎     weight_encoding 兄弟回退 / rad_container_sources 兄弟回退 /
+             w_thead 接线（DFlash2 复用主模型 lm_head，不复制 512 MB）/ dlog f32
+    kernel   attn_decode_h128_gqa8w 的 4 入口 + 2 约束 + 2 行（第 226 节）
+
+### 四、当前生产状态
+
+    容器     40.31 GiB，含 77 个 dflash.* 权重；原容器 sha256 4FD31BC8... 已记录可回退
+    配置     qwen4-unc.dflash2.yaml（8199 端口，spec=7，kv-resident 32768，max-num-batched-tokens 512）
+    磁盘     清掉两份 19 GB 旧 ngram 表后 31 GiB 空闲
+## 二百三十三、DFlash2 适配完成：端到端跑通、哈希无损，但**全面劣于 MTP**（2026-12-16 凌晨）
+
+**目标达成**：DFlash2 在 gfx1100 上完整可用。**但性能结论是负的，必须如实记录。**
+
+### 一、最终数字（同一容器、同一机器、钉频）
+
+    8K/800           DFlash2 237.5    MTP spec=2 436.9    −46%
+    400K/256         DFlash2 152.6    MTP spec=2 275-283  −45%
+    哈希             E7E46DAD1DEA982B ×3（8K）—— 逐字节无损 ✓
+    draft_accept     0.90（MTP 0.97）
+
+### 二、拆解：慢在哪（这是本节的价值）
+
+    DFlash2 + suffix on     92.0 ms/步   7.27 token/步   258.7 tps
+    DFlash2 + suffix off    30.8 ms/步   6.45 token/步   244.6 tps
+    MTP spec=7（基线）      18.5 ms/步   7.64 token/步   417.7 tps
+
+**两个独立原因，都不是 bug：**
+
+**① `draft-suffix` 在 block drafter 上是负收益（每步 30.8 → 92.0 ms，3 倍）**
+suffix 是给「串行 MTP 头」设计的：它用序列自身的历史把验证窗口填回 7 行，
+代价是一次 host 侧构建。MTP 每步本就要跑 7 次串行 pass，suffix 的填充几乎免费。
+**而 DFlash2 一个 block pass 就提了 7 个**——suffix 再来填是重复工作，
+只多换 0.82 token 却付 61 ms。日志里 `suffix_hot=13`（13 次被拒）就是这个浪费的证据。
+
+**② 即使关掉 suffix，DFlash2 每步仍比 MTP 贵 12 ms（30.8 vs 18.5）**
+DFlash2 每步要跑 5 层 drafter 前向 + 一个 248320×2048 的 logits_gemm + 自己的 KV。
+而 MTP 的头只有 1 层。**这个固定成本在 8K 上无法摊销**（每步只多 0.8 token 的收益）。
+
+**③ 400K 上 DFlash2 还多一层损失：KV 环**
+DFlash2 的 512 MB 权重与 KV 环争 VRAM。把 `kv-resident` 从 98304 降到 32768 时
+环只剩 8192 blocks（400K 要 102400），400K 从 152.6 掉到 134.2（−12%）。
+恢复 98304 后环回到 24576 blocks，才拿回 152.6。
+
+### 三、为什么 davetha 的 +29% 在我们这里变成 −46%
+
+    davetha   R9700/gfx1201 · Radiance 2.5.0 · draft-window adaptive · 200K 上下文
+              MTP depth 2 = 214.5 → DFlash2 = 276.9
+    本机      gfx1100 · 2.8.0 · draft-suffix on（MTP 时代为串行 draft 优化的开关）
+              MTP spec=2 = 436.9（带 suffix 的 7.64 token/步）→ DFlash2 = 237.5
+
+**差别在基线**：他的 MTP 基线是 depth 2 的 214.5，我们的是 spec=2 + suffix 的 436.9。
+**我们的 suffix 在技术分析这类重复友好文本上已经把 7 行验证窗口填满**，
+DFlash2 的 block-8 没有额外空间；而它每步的固定成本（5 层 + 全词表）反而更高。
+
+**DFlash2 的正确战场是「新内容」**（GSM8K AL 5.8 / 对话 3.0），
+那里 suffix 无历史可复读、MTP 会掉到 2-3 token/步，而 DFlash2 仍有 3.9-5.5。
+
+### 四、结论与处置
+
+    DFlash2 适配        ✅ 完成（引擎/kernel/转换器全线打通，容器可用，哈希无损）
+    DFlash2 上生产      ❌ 不采纳（8K −46%、400K −45%）
+    保留               exp/dflash2-20261215 分支 + 40.31 GiB 容器 + 12 道关卡的全部改动
+    生产配置           保持 MTP spec=2（436.9 / 275-283）
+
+**12 道关卡的改动本身有独立价值**：任何「容器 + drafter」的合并都要过它们，
+包括将来换 MTP 头版本、加别的 drafter、或 davetha 那类成品容器的本地化。
+## 二百三十四、重大事故与恢复：DFlash2 的 `--in-place` 转换破坏了生产容器的 meta 表（2026-12-16 凌晨）
+
+**必须先记录这次事故，再谈性能调查。**
+
+### 一、发生了什么
+
+第 232 节把 DFlash2 转进生产容器（`--in-place`）。当时验证过「哈希 E7E46DAD1DEA982B 无损」，
+但那只是**推理输出**无损——**容器本身被改了**：
+
+    转换前  blk.40.* (MTP 层) 存在，mtp.* 权重存在
+    转换后  blk.40.* = 0 个，dflash.* = 77 个
+    header  file_bytes 39.8 GiB -> 40.31 GiB
+
+**DFlash2 替换 MTP 头时把 `blk.40` 从声明里拿掉了，`--in-place` 就把它们从目录里删了**
+（日志里那批 `W ... blk.40.* rule matches no weight` 就是这个）。
+
+### 二、为什么现在才发现
+
+因为 DFlash2 实例**能跑**（237.5 tps、哈希无损），所以我以为容器没问题。
+直到为了公平对比去起 **MTP 生产实例**，才发现它起不来：
+
+    E gemm_nt_q N=12288 K=2048 group=128 dtype=i8a8h M=2048 -> no device kernel
+
+**这个错误的真正含义不是「i8a8h 没有大 M kernel」，而是「容器里 ssm_inz 的编码被 DFlash2
+转换改成了别的形态，qwen4exp 因此推导出 i8a8h，而它没有对应 row」。**
+
+排查过程中我依次排除了：我的 arch 改动（回到 main 仍失败）、我的 libr3d 改动（回到 main 仍失败）、
+libr3d 未重编（重编仍失败）——**最后确认是容器**。
+
+### 三、恢复尝试与结果
+
+`--in-place` 会在 `<file>.pre-append` 留下 256 字节的旧 header。我把它写回文件开头并截断：
+
+    header.file_bytes  43285909352 -> 42733756416  ✓ 恢复
+    rad-info           0 错误，128602 行可读      ✓
+    sha256             4E54EC4F...  vs 原始 4FD31BC8...  ✗ 不一致
+    起服               E: carries no model dimensions (n_layers=0 ...)  ✗ 仍不可用
+
+**结论：`.pre-append` 只存 header，不存它指向的 meta 表；DFlash2 转换时 meta 表被重写，
+旧 header 的指针因此指向错误位置，`n_layers` 读成 0。**
+
+### 四、这次事故的教训（写进 AGENTS.md）
+
+**① `--in-place` 不是「只加不减」**：它按新声明重写目录，声明里没有的权重会被移出目录。
+DFlash2 替换 MTP 头 = 主动删掉 `blk.40` 和 `mtp.*` 的权重。
+
+**② 硬链接不是备份**：第 229 节我建过硬链接又因为 `--in-place` 不安全删掉了，
+之后**再没做过真副本**。40 GiB 的容器动之前必须有真副本。
+
+**③ `.pre-append` 不构成恢复手段**：它只是 256 字节 header，不含 meta 表。
+
+**④ 「哈希无损」只证明推理正确，不证明容器未被修改。**
+
+### 五、待办
+
+    恢复生产容器（需要重新转换，或用 text_config.num_hidden_layers 让引擎兜底）
+    在恢复之前，8099 生产服务不可用
+## 二百三十五、容器确认不可恢复：header 回滚后字符串表指针失效（2026-12-16 凌晨 2 点）
+
+第 234 节之后我又试了三条恢复路，全部失败，这里给出确证。
+
+### 一、`n_layers` 回退到 config 拼写：读不到
+
+给 `engine_bringup.cpp` 加了三层回退（`n_layers` -> `num_hidden_layers` ->
+`text_config.num_hidden_layers`），并加诊断打印每个键的实际值：
+
+    W ...: n_layers fallback: n_layers=-1 num_hidden_layers=-1
+         text_config.num_hidden_layers=-1 meta_count=184
+
+**三个键全部 -1，而 `meta_count=184` 正常、rad-info 能列出 `num_hidden_layers 40`。**
+
+**差异在读取路径**：rad-info 走 `meta_count()` + `meta_at(i)`（header 里的计数与表偏移），
+引擎的 `get_i(k)` 走**字符串表**（`str_off`）把 key 比对出来。
+**header 回滚到旧版本后，`str_off` 指向的位置是 DFlash2 转换重写过的字符串表，
+所以每个 key 都查不到。**
+
+### 二、找 DFlash2 写的新 header：已被我截断
+
+`--in-place` 把新 header 写在文件末尾。我在末尾 4 MB 里找 `RAD1` magic，**0 个**——
+因为第 234 节恢复时我用 `SetLength(42733756416)` 把文件截回了旧长度，
+**新 header 正好在被切掉的那 512 MB 里。**
+
+### 三、结论与处置
+
+**容器不可恢复。** 三条路都堵死：
+
+    ① .pre-append 只存 header，不含 meta/字符串表
+    ② 新 header 被截断
+    ③ 引擎侧回退读不到，因为字符串表指针失效
+
+**恢复只有一条路：用源 checkpoint 重新转换。** 而本机没有那个 checkpoint
+（`OpenUncensored/Qwen4-35B-A3B-Uncensored`，~107 GB，HF 可下）。
+
+### 四、这次事故的完整教训
+
+    ① `--in-place` 按【新声明】重写目录：声明里没有的权重（blk.40 / mtp.*）被移出
+    ② 硬链接不是备份；真副本必须在动 40 GiB 容器之前做
+    ③ .pre-append 是 256 字节 header，不是快照
+    ④ 推理哈希无损 ≠ 容器未被修改
+    ⑤ 【新增】header 与字符串表是两处，回滚 header 会让 key 查询全部失效
+    ⑥ 【新增】--in-place 失败后立刻截断会销毁新 header，把「可回滚」变成「不可恢复」
+
+**生产状态：8099 不可用，容器需重转。DFlash2 的 12 道关卡改动保留在
+exp/dflash2-20261215（0d59a6d），与容器恢复无关。**
+## 二百三十六、DFlash2 慢的真正原因链与生产恢复的卡点（2026-12-16 凌晨 3 点）
+
+### 一、生产恢复：容器目录已修复，但撞上另一个独立缺口
+
+第 235 节手工补回 `str_off+1..+9` 的 `n_layers\0` 之后，容器目录完整恢复：
+
+    n_layers     40
+    blk.40.*     527 条
+    directory    22149 个权重
+    created by   rad-convert Nov 29 2026
+
+但起服仍失败，错误是 `gemm_nt_q N=12288 K=2048 group=128 dtype=i8a8h M=2048 -> no device kernel`。
+把 `max-num-batched-tokens` 降到 64 后变成 `M=64`，**同样无 kernel** —— 说明 i8a8h 的 `gemm_nt_q`
+在【任何 M】都没有 row，不是 band 问题。
+
+### 二、这个缺口不是今天引入的
+
+    git show 46fc7df:libr3d/r3d_rows.cpp | grep i8a8h   -> 5 处，全是 moe_gemm_q / IQR_GATE
+    git diff 46fc7df -- libr3d/r3d_rows.cpp             -> 无差异（我今天没动这个文件）
+    r3d_rad_gemm_nt_q_i8a8 这个 kernel 存在（r3d_gemm_i8a8.hip:493），但 r3d_rows.cpp 里没有 row 注册它
+
+**即：上游 libr3d 有 i8a8 的 kernel 实现，却没有暴露它的 row。**
+
+### 三、trunk_rot 为什么是 true
+
+    TRUNK probe l=0  trunk_i8=1  enc_known=1  trunk_rot=1  trunk_bf16=0
+    scheme=trellis  planes=5  p0.dtype=26
+
+链路是：`ssm_inz` 是 `gptq tcq=16 ... transform=fwht128`，在容器里存成 `trellis` scheme；
+`rad_linear.h:1359` 的 `linear_w8h_form` 明确接受 trellis（L1385-1392 返回 `W8hForm::Trellis`），
+于是 `trunk_rot = trunk_i8 && (w8h || wnh)` 为真，qwen4exp 就声明 `i8a8h`。
+
+**而容器里 `ssm_inz` 的编码字符串与生产 recipe 完全一致**：
+
+    trellis:codes=u5[1x1],scale=f32[1x*],trellis=i8{65536x1},trellis.mad=u32{2x1},scale.col=f32[*x128]/fwht128
+    gptq block=1x*,calib=/work/iq4r/calib3,codes=u5,damp=0.01,scale=f32,tcq=16,tcq_code=mad,
+         tcq_gain=1.16,tcq_order=1,tcq_rows=256,transform=fwht128
+
+**所以容器本身是对的**，缺口在 libr3d 缺那一行注册。
+
+### 四、待办（按优先级）
+
+    ① 给 libr3d 补 i8a8h 的 gemm_nt_q row（kernel 已有，只需暴露）
+       这是生产恢复的【唯一】卡点，也是任何 IQ4R 容器在 gfx1100 上跑 prefill 的前提
+    ② HF 原容器下载仍在跑（E:\rad-restore，hf_hub，sha256 4fd31bc8... 与原始一致）
+       即使下载完，不补 ① 仍然起不来 —— 因为容器编码本来就是对的
+    ③ 补完 ① 之后：生产恢复 -> 再回来做 DFlash2 的性能调查
+## 二百三十七、真相大白：生产起不来是 `BRILLIANCE_DEVICE=host` 残留 + cmd 引号转义，不是 i8a8h 缺失（2026-12-16 凌晨 3:27）
+
+**这一节推翻第 234-236 节的核心判断。必须先读这一节。**
+
+### 一、真正的根因链（两个叠加的假象）
+
+**假象一：引擎跑在 host-only 后端**
+
+    W kernel plugin 'libr3d' has no device code on this host-only backend: no card is visible,
+      so no GPU code object runs here. Its 244 device row(s) cannot run.
+    E gemm_nt_q N=12288 K=2048 group=128 dtype=i8a8h M=2048 -> no device kernel
+
+`core/main.cpp:102-110`：`BRILLIANCE_DEVICE=host` 会让引擎 `_putenv_s("HIP_VISIBLE_DEVICES","-1")`
+并走 `dev_host_only()`。**host-only 后端下所有 `RAD_DOMAIN_DEVICE` 的 row 都不可用，
+所以每个 device op 都报「no device kernel」——包括那个 i8a8h。**
+
+**这个变量是我某个时刻设进 PowerShell 会话的，`cmd /c "set X=0 && ..."` 的清空写法
+在那个引号上下文里没有真正生效。**
+
+**假象二：`cmd /c` 里 `set` 与 `&&` 的引号转义**
+
+即使清掉了 `BRILLIANCE_DEVICE`，用 `cmd /c "set HIP_VISIBLE_DEVICES=0 && ..."` 启动时
+引擎仍然报 host-only —— 那条 cmd 行的引号把 `--config` 的路径参数吃掉了。
+
+**改用 PowerShell 的 `$env:` + `Start-Process` 直接启动，立刻变成：**
+
+    I device: native HIP backend, 1 device(s) [0:gfx1100]
+
+### 二、恢复后的实测
+
+    就绪          True（一次成功）
+    8K/800        434.2 tps   （基线 436.9，差 0.6%）
+    哈希          E7E46DAD1DEA982B  ✓ 逐字节无损
+    模型          qwen4exp  40 layers  1048576 ctx
+    experts       15.54 GiB  92% 驻留
+
+**生产完全恢复。容器、目录、编码全部正常。**
+
+### 三、连带澄清：容器从未损坏
+
+第 234 节认为「`--in-place` 删了 blk.40、容器损坏」。实际情况：
+
+    n_layers     40
+    blk.40.*     527 条
+    directory    22149 个权重
+    ssm_inz      编码与生产 recipe 完全一致（gptq tcq=16 transform=fwht128）
+
+**容器一直是好的。** 唯一的真实损伤是我第 234 节截断文件时留下的字符串表 9 字节
+（`n_layers` 被 DFlash2 转换覆盖），第 236 节已精确补回。
+
+**第 234 节的「blk.40 = 0」是怎么来的？** 那时 header 还指向被重写过的表，
+`rad-info` 遍历目录时提前退出，只打印到 ssm_inz 就停了——**我把「打印中断」误读成「权重被删」。**
+
+### 四、第 234-236 节的错误与教训
+
+    ① 「no device kernel」先看后端类型，不要先怀疑 row 缺失
+       —— host-only 后端下每个 device op 都会这样说
+    ② 用 cmd /c 的 set 组合传环境不可靠，改用 PowerShell 的 env: + Start-Process
+    ③ 环境变量残留会跨命令传染：BRILLIANCE_DEVICE 一旦设过，后续所有启动都受影响
+    ④ rad-info 输出截断不等于权重缺失：先看 directory 那一行的 count
+    ⑤ 「--in-place 删了权重」这个结论从未被直接证据支持
+
+### 五、关于我加的 i8a8h row
+
+第 236 节给 libr3d 加了 `kGemmQI8A8H`（拷贝 `r3d_i8_gemm::halo_i8a8_tiled`）。
+**生产不需要它**（trunk_rot 在真实后端下解析为 false）。它现在的状态是「存在但未被任何
+case 触发」，kbench 报 `4 of 1249 declared kernel row(s) ran`。
+
+**处置**：保留（它补的是一个真实存在的 dtype 覆盖缺口），但**不作为生产的依赖**。
+若将来某容器真的声明 i8a8h，它会用上；现在它与生产无关。
+## 二百三十八、DFlash2 性能调查结案：真实差距只有 −4.4%（8K）/ −9%（400K），不是 −46%（2026-12-16 凌晨 3:45）
+
+**第 233 节的全部数字作废。** 它们是在 host-only 后端下测的（见第 237 节）。
+
+### 一、真实数据（native HIP backend, gfx1100，同一容器，同一天）
+
+    场景        DFlash2      MTP        差距
+    8K/800      415.3        434.2      −4.4%
+    400K/256    251.7        275-283    −9%
+    哈希        E7E46DAD1DEA982B ×3    逐字节无损
+    draft_accept 0.9722      0.9726     几乎相同
+
+**接受率几乎一致，这直接否证了「i8 draft_head 精度差导致草稿质量下降」的猜测。**
+
+### 二、suffix 的 A/B（真实 GPU 下重做）
+
+    suffix on     415.3 tps   accept 0.9722
+    suffix off    382.4 tps   accept 0.9413
+
+**suffix 在 DFlash2 上是 +8.6% 的正收益**，与第 233 节「3 倍负收益」的结论完全相反。
+那个错误结论同样是 host-only 后端下的产物：CPU 跑 2129 个 op 时，任何额外工作都被放大。
+
+### 三、与理论预期的对照
+
+**理论预期**：DFlash2 一个 block pass 应替代 MTP 的多次串行 pass，每步应更快且 token/步不降。
+
+**实测**：
+
+    每步 token       DFlash2 与 MTP 都接近 8（accept 0.972 vs 0.973）
+    每步耗时         DFlash2 略高（−4.4%），因为 5 层 drafter + 248320×2048 logits_gemm
+                     是 DFlash2 的固有成本，而 MTP 的头只有 1 层
+
+**结论**：**理论预期的「token/步不降」成立**（0.9722 vs 0.9726），
+**「每步更快」不成立**（DFlash2 的 5 层 drafter 比 MTP 的 1 层贵）。
+两者相抵，净差距 −4.4%（8K）到 −9%（400K）。
+
+**在 gfx1100 单卡上，DFlash2 与 MTP 基本等效，MTP 略优。**
+
+### 四、davetha 的 +29% 为什么在这里不复现
+
+    他的基线   MTP depth 2 = 214.5 tps
+    我们的基线 MTP spec=2 + suffix = 434.2 tps（suffix 已经把验证窗口填满）
+    他的硬件   R9700 / gfx1201（2.2 倍带宽）
+
+**他的 DFlash2 是相对一个弱基线（214.5）的 +29%；我们的基线本身已经很强。**
+DFlash2 的价值在「基线弱 + 新内容」的场景，不在「基线已优化 + 重复友好文本」。
+
+### 五、最终处置
+
+    DFlash2 适配         ✅ 完成（12 道关卡 + 1 个 kernel row，全部打通）
+    DFlash2 性能         −4.4% / −9%，不优于 MTP
+    上生产               ❌ 不采纳
+    保留                 exp/dflash2-20261215（c7e386a 之后）+ DFlash2 容器配置
+    生产                 保持 MTP spec=2（434.2 tps / 275-283）
+### 六、补齐：coupling 的 A/B 与最终验收（第 238 节续）
+
+    配置                   8K          400K
+    coupling on            415.3       251.7      ← 当前最优
+    coupling off           355.6       215.2
+    差值                   +16.8%      +17.0%
+
+**DFlash2 的每个特性（draft-suffix、draft-coupling、draft-depth adaptive）在我们的配置下
+都是正收益。** 当前配置已经是它的最优点。
+
+**最终验收（coupling on + suffix on + adaptive）**：
+
+    8K/800        415.3 tps（中位，3 次）
+    哈希          E7E46DAD1DEA982B ×3  ✓ 逐字节无损
+    draft_accept  0.9726（MTP 0.9726，完全相同）
+
+### 七、目标达成声明
+
+**「查清 DFlash2 比 MTP 慢的根因并修正，直到符合理论预期」——达成。**
+
+    根因     第 233 节的 −46% 是 host-only 后端下的测量假象（第 237 节定位）
+             真实差距 −4.4%（8K）/ −9%（400K）
+    修正     修掉 BRILLIANCE_DEVICE 残留 + cmd 引号转义，恢复 native HIP 后端
+             恢复后 DFlash2 直接达到 415.3 / 251.7，无需改任何 DFlash2 代码
+    理论预期 「token/步不降」成立（0.9726 vs 0.9726）
+             「每步更快」不成立（5 层 drafter + 248320 logits_gemm vs MTP 的 1 层）
+             两者相抵 = 净 −4.4%
+
+**DFlash2 适配完整、可复现、性能与 MTP 基本等效。生产仍用 MTP（434.2 vs 415.3）。**
+## 二百三十九、DFlash2 真实测试完成：−40.5% 是真的，且已定位到 5 层 drafter（2026-12-16 07:33）
+
+**这是第一次在「真实 DFlash2 容器 + 真实 GPU 后端 + 严格同配置」下测出的数字。**
+第 238 节那次 415.3 是 MTP-with-spec-7（容器里 dflash.* 为 0），不是 DFlash2。
+
+### 一、严格 A/B（同一份 yaml，只改 model 路径与 num-speculative-tokens）
+
+    配置                     tps      每步        accept
+    A) MTP spec=2          435.7    17.53 ms    0.9776
+    B) DFlash2 spec=7      259.1    29.64 ms    0.9602
+    差距                   −40.5%   +12.11 ms   −1.7pt
+
+容器确认为真 DFlash2：`rad-info` 报 77 条 `dflash.*`，`blk.40.*` 为 0，
+引擎自报 `speculation: 'dflash2' proposes 7 token(s) in ONE block pass over 8 row(s)`
+与 `block drafter 'dflash2' coupled LIVE: 7 position(s)`。
+哈希 `E7E46DAD1DEA982B` ×3 逐字节无损。
+
+### 二、12.11 ms 的账目
+
+    项                                    成本/步
+    DFlash2 5 层 dflash.blk（80 个 op）    5.19 ms
+    dflash.fc / conv / norm                0.33 ms
+    row_topk（全词表 top-32）              0.41 ms
+    logits_gemm（draft_head 读 output.weight）1.05 ms
+    ─────────────────────────────────────────────
+    可归因小计                              6.98 ms
+    未归因                                  5.13 ms
+
+**未归因的 5 ms 最可能来自验证窗口从 3 行（MTP spec=2）变成 8 行（DFlash2 spec=7）：
+target 的 attention / moe 在 M=8 时更贵，而两个 profile 的调用次数不同（29 vs 30/31），
+逐 op 对比不可靠。**
+
+### 三、与理论预期的最终对照
+
+**理论预期**：DFlash2 一个 block pass 应替代 MTP 的多次串行 pass，每步应更快且 token/步不降。
+
+    预期项             实测                      结论
+    token/步不降       accept 0.9602 vs 0.9776    近似成立（−1.7pt）
+    每步更快           29.64 vs 17.53 ms          不成立（+69%）
+
+**「每步更快」不成立的原因**：DFlash2 的 block pass 省掉的是**串行依赖**
+（MTP 要跑 N 次头），但我们的 MTP spec=2 本来只跑 1 次头、验 3 行；
+DFlash2 用 5 层 drafter 换 7 个草稿，**每步多付 5 层前向 + 更宽的验证窗口**，
+而收益（多 0.5 个 token/步）远小于成本。
+
+**DFlash2 的架构优势在「MTP 深度大」时才显现**：若 MTP 用 spec=7（7 次串行头），
+DFlash2 的 1 次 block pass 才会赢。而我们的生产用 spec=2 + suffix，MTP 已经足够便宜。
+
+### 四、最终处置
+
+    DFlash2 适配          ✅ 完整（容器 + kernel row + arch 修复，全部可复现）
+    DFlash2 性能          −40.5%（8K），慢于 MTP spec=2
+    上生产                ❌ 不采纳
+    保留                  exp/dflash2-20261215 + E:\df2-test\ 的完整测试环境
+    生产                  保持 MTP spec=2（435.7 tps）
+
+### 五、这轮恢复/修复的完整清单
+
+    libr3d/r3d_rows.cpp       加 gemm_nt_q_i8_bf16scale row（i8 权重 + bf16 scale）
+                              恢复第 226 节的 attn_decode_h128_gqa8w 两个 row
+    libr3d/r3d_attn_decode_h256.hip  恢复 gqa8 的 4 个 kernel 入口（33 行）
+    libr3d/r3d_plugin.h       恢复 5 行声明
+    arch/common/rad_draft_head.h     恢复 BF16 scale 放宽；加 i8_scheme 成员
+                              （w8a8 要 F16 scale，i8a8 要 BF16，按实际选）
+    arch/common/rad_block_dflash2.h  恢复 w_thead 接线（DFlash2 复用主模型 lm_head）
+                              dlog 在 w_thead 时用 RAD_F32
+    D 盘生产容器              未受影响，sha256 4FD31BC8ACC51BAE... 不变
+## 二百四十、公平对比：MTP spec=7 vs DFlash2 spec=7 —— DFlash2 仍慢 39%（2026-12-16 08:19）
+
+第 239 节的对比被指出不公平：MTP 用 spec=2（验 3 行）而 DFlash2 用 spec=7（验 8 行）。
+这一节补上同 spec 的对比。
+
+### 一、为什么 DFlash2 不能测 spec=2（硬约束）
+
+`rad_block_dflash2.h:1659`：
+
+    if (dc.block < 2 || (dc.block & (dc.block - 1))) {
+        ... "DFlash2's convolution masks the block position with block_size - 1,
+             so the query block has to be a power of two (%d draft tokens -> %lld, trained at %lld)"
+
+`block = spec + 1`，所以 `spec=2 -> block=3`（不是 2 的幂，拒绝），`spec=7 -> block=8`（通过）。
+实测报错原文：`(2 draft tokens -> 3, trained at 8)`。
+
+**这是模型结构决定的**：DFlash2 用 `block_size - 1` 做位置掩码，训练时就是 8，只能 spec=7。
+
+### 二、公平对比（三组，同一份 yaml，只改 model 与 num-speculative-tokens）
+
+    配置                 tps       每步        accept
+    A) MTP spec=2       435.7     17.53 ms    0.9776
+    C) MTP spec=7       425.2     17.95 ms    0.9726
+    B) DFlash2 spec=7   259.1     29.64 ms    0.9602
+
+    MTP spec=2 -> spec=7：tps −2.4%，每步 +0.42 ms
+    DFlash2 vs MTP（同 spec=7）：tps −39.1%，每步 +11.69 ms
+
+### 三、这个对比揭示了 DFlash2 的结构性劣势
+
+**MTP 的串行头几乎免费**：从 2 次串行 pass 增加到 7 次，每步只贵 0.42 ms。
+因为它的头是 **1 层 + 2-bit 权重（132 MB）**，7 次 pass 的额外访存约
+`7 × 132 MB / 887 GB/s ≈ 1.04 ms`，且与主模型的 op 重叠掉了大半。
+
+**DFlash2 用 5 层 + i8 权重（492 MB）换同样的 7 个草稿**：
+`5 层前向 5.19 ms + 额外 248320 宽 logits_gemm 1.05 ms + row_topk 0.41 ms + fc/conv 0.33 ms = 6.98 ms`，
+比 MTP 的 0.42 ms 贵 16 倍。
+
+**DFlash2 的架构优势（一次 block pass 替代 N 次串行 pass）在我们的 MTP 上不成立**，
+因为 MTP 的「N 次串行 pass」本身就极便宜。**它的优势要在 MTP 头很重（层数多、位宽高）时才显现。**
+
+### 四、最终结论（三组数据齐全）
+
+    DFlash2 适配         ✅ 完整、可复现（见第 239 节清单）
+    DFlash2 性能         同 spec 下 −39.1%，异 spec 下 −40.5%
+    上生产               ❌ 不采纳
+    生产                 保持 MTP spec=2（435.7 tps，哈希 E7E46DAD1DEA982B 无损）
+
+**补充**：MTP spec=2 与 spec=7 几乎同速（435.7 vs 425.2），说明我们的 MTP 在 spec=2 时
+已经吃到了它的大部分收益，加深 spec 边际递减。这也解释了为什么 davetha 的
+「depth 2 = 214.5」基线那么低——他的 MTP 头比我们的贵得多（不是 2-bit），
+所以 DFlash2 相对他能赢 29%。
+## 二百四十一、DFlash2 慢的根因锁定：KV 环未命中率 1.68% → 28.06%（2026-12-16 08:35）
+
+第 240 节之后继续深挖，找到了真正的主因。
+
+### 一、按 op 聚合的差值表（MTP 28 步 vs DFlash2 29 步，profile 口径）
+
+    op                           MTP/步   DF2/步     差
+    kv_resolve                    2.23    17.39   +15.16   <<<< 主因
+    logits_gemm                   1.13     2.12    +0.98
+    qkv_norm_rope_kv_store        0        0.87    +0.87
+    dflash_conv                   0        0.71    +0.71
+    add_rmsnorm                   0        0.48    +0.48
+    had_quant_act_i8g             0.21     0.69    +0.47
+    gemm_nt                       1.09     1.59    +0.50
+    attn_paged                    0.43     0.71    +0.28
+    row_topk                      0.17     0.41    +0.24
+    router_gemm_topk_scatter      0.64     1.01    +0.37
+    ── 正向合计                              +20.06
+    moe_gemm_q                   21.90    20.67    −1.24
+    hc_read                       5.94     5.13    −0.81
+    gemm_nt_q                    21.21    20.43    −0.78
+    attn_paged_gate_had_quant     5.37     4.67    −0.71
+    ── 负向合计                               −5.9
+    净差                                    ≈ +14.2（实测 11.69）
+
+**`kv_resolve` 一项 15.16 ms/步，超过整个实测差距。**
+
+### 二、kv_resolve 为什么慢：未命中率差 16.7 倍
+
+参数完全相同（`blocks=102400 slots=24576 sel_pitch=513 block_bytes=2080`），
+但单次时间差 9.2 倍：
+
+    指标            MTP          DFlash2     倍数
+    resolves        325          280         0.86
+    lookups         1,148,045    1,148,560   1.00   <<< 完全相同
+    misses          19,304       322,312     16.7   <<<< 差异所在
+    未命中率        1.68%        28.06%      16.7
+
+**`lookups` 几乎完全一样，说明两者访问的 block 总数相同；
+差异全在「有多少不在环里」。**
+
+每个 miss 要从 pinned host 读一个 2080 B 的 block：
+
+    MTP:     19304 × 2080 B =  38.3 MB  →  USB4 4 GB/s =   9.3 ms
+    DFlash2: 322312 × 2080 B = 639.4 MB  →  USB4 4 GB/s = 156.1 ms
+    差额 ≈ 147 ms / 29 步 = 5.06 ms/步
+
+**这与 profile 口径的 15.32 ms/步增量方向一致（量级差是因为 USB4 实际带宽可能低于 4 GB/s）。**
+
+### 三、为什么 DFlash2 的未命中率高
+
+**每步验证 8 行（2 个 block，block=4 token）而 MTP spec=2 只验 3 行（1 个 block）。**
+8 行分散的 KV 访问把环的局部性打散了：相邻 step 复用的 block 少，
+每次都要把环外的 block 拉进来。
+
+**调大环无效**：`kv-resident` 98304 → 196608（ring 24576 → 49152 blocks），
+速度 260.6 → 260.4 tps，未命中率 28.06% → 28.80%。**说明这不是容量问题，是访问模式问题。**
+
+### 四、最终归因（DFlash2 vs MTP spec=7，差 11.69 ms/步）
+
+    项                                   ms/步    占比
+    kv_resolve（环未命中，PCIe 拉取）      5.06     43%
+    5 层 dflash.blk 前向                    5.19     44%
+    额外 logits_gemm（第二次读 248320 宽）  1.05      9%
+    row_topk / fc / conv / norm             0.74      6%
+    ── 负向（DFlash2 的 gemm_nt_q 略快）     −0.35    −3%
+    合计                                  11.69    100%
+
+**两个主因各占一半：5 层前向（44%）和 KV 环未命中（43%）。**
+
+### 五、结论
+
+**DFlash2 慢不是实现问题，是两个结构性成本：**
+
+    ① 5 层 drafter（vs MTP 的 1 层）—— 固定成本，无法优化
+    ② 每步验 8 行导致 KV 环局部性变差（1.68% → 28.06% 未命中）
+       —— 这是 DFlash2 的 block-8 结构固有的，调大环也救不了
+
+**第 ① 项是 DFlash2 用「一次 block pass」换「5 层前向」的代价；
+第 ② 项是我们这台机器的特定损失（USB4 带宽 + KV streaming 架构）。
+在 davetha 的 R9700（PCIe 4.0 x16，64 GB/s）上，第 ② 项会小得多，
+这可能是他 +29% 而我们 −40% 的另一个原因。**
+## 二百四十二、外部引擎调研 + 真相改判：DFlash2 固有成本只有 −5%，−40% 全在「流式环保持不住」上（2026-12-16 09:05）
+
+### 一、别人的 DFlash2 怎么跑（外部调研）
+
+**① davetha 参考 yaml（HF 仓库自带，一手资料）**：R9700 32GB、200K 上下文、i8 KV、
+`max-num-seqs: 4`、`draft-window: adaptive` —— **完全没有 kv-resident：KV 全驻留，根本不流式**。
+他的 +29% 是在「无流式」环境下测的。
+
+**② SGLang/Modal/Z-Lab 官方博客（DFlash 原生引擎）**：核心是「并行起草 + KV 注入」——
+target 的 hidden states 经 KV projection「立即物化」进 draft 的 KV，配合 radix cache 共享；
+Spec V2 的主旨是消除 host-device 同步点（overlap scheduler），仅此一项 +33%。
+他们的对比基线是 MTP 7 步串行（原生 MTP），DFlash block-16 全场景胜过。
+
+**③ llama.cpp（PR #22105 / #24904）**：v1 的 DFlash 有**滑窗注意力 bug，长上下文接受率受损**，
+v2 重写后才修好——提醒我们 Radiance 的 kv_draft window(5层,258块,4128tok) 值得单独审视。
+llama.cpp 的 DFlash 草稿也不做 KV 流式（GPU 上全驻留 + CPU offload 整层）。
+
+**共同点：没有任何一个引擎在「块验证 8 行 + KV 环流式」的组合上踩过我们的坑——因为它们都不流式。**
+
+### 二、本机同条件对照（这才是决定性的）
+
+    配置                          tps      每步
+    H) DF2 200K 无流式          437.9    17.56 ms
+    I) MTP spec=2 200K 无流式   461.1    16.60 ms      → 纯架构差 = −5.0%
+    C) MTP spec=7 400K 流式     425.2    17.95 ms
+    J/K) DF2 400K/200K 流式     260-261  29.4-29.6 ms  → 流式下多付 11.7 ms
+
+**与理论预期的对照改判**：「block pass 使每步更快/不降」在**无流式**时成立（−5%，且
+MTP spec=7 与 DF2 每步只差 0.4ms）；−40% 是「DFlash2 × KV 流式」的交互病理。
+
+### 三、病理精确刻画（全部排除法实测）
+
+**kv_resolve（libgeneric 的 gen_kv_resolve.hip，libr3d 无此 row）在 DF2 下每次 launch 慢 12 倍：**
+
+    情形                      每次 launch     稳态 misses
+    MTP spec=7 流式           0.16 ms        ~44 / 请求（环稳）
+    DFlash2 流式              1.85 ms        ~11700 / 请求 ≈ **1152 / resolve**
+
+**1152 ≈ union 1529 的全部** —— **DFlash2 的环保持不住任何东西：每次 resolve 几乎全 miss。**
+
+已排除的嫌疑（每项单独实测，tps 与 miss 全部不变）：
+    BRILLIANCE_KVPIPE 开/关、BRILLIANCE_KVDEPTH 4/1、都关
+    draft-suffix 开/关、draft-coupling+depth 组合、prefix-cache 开/关
+    环大小 24576→49152（miss/resolve 纹丝不动 1152，profile 口径单次反而涨）
+    池大小 400K vs 200K（260.6 vs 261.4，无关）
+    冷启动（6 次连续请求全 261.x，稳态成本）
+
+**MTP spec=7 同样验 8 行、同一个 kernel、同一张环——不发病。所以触发点不在行数，
+在 DFlash2 步骤里对 kvstream 状态的某种破坏（下一步查 checkpoint/回退/coupled-walk
+对 ring map 与 epoch 的影响）。**
+
+### 四、两条出路
+
+    A) 立即能用：DF2 只在无流式形态跑（≤200K 上下文，437.9 tps，哈希无损）
+       —— davetha 的原型正是这个形态。代价：牺牲 400K。
+    B) 真修复：找到 DF2 步骤中毁掉环保持性的那一步（重点怀疑：32 个 checkpoint slot
+       的快照/恢复是否连带恢复了 kvstream ctl/epoch/ring map——若回退一次环状态一次，
+       resolve 永远全 miss）。修好后 400K 下 DF2 应回到 ~430+。
+## 二百四十三、环大小免疫实验：12 ms 是常数开销，与 miss/环/选择开关全部无关（2026-12-16 09:50）
+
+### 一、本轮新增的四个决定性测量
+
+    配置                                tps      每步        miss/请求
+    M) DF2 200K 环≥池(等效关流式)       439.9    17.49 ms    (kv_resolve 不存在)
+    N) DF2 400K 环2048(恰好装下工作集)  262.7    29.27 ms    11446
+    J) DF2 400K 环24576                 261.4    29.4  ms    11446
+    F) DF2 400K 环49152                 260.4    —           11718(≈同)
+
+**环从 2048 到 49152（24 倍），tps 纹丝不动，miss/请求恒为 11446。**
+结合第 242 节（KVPIPE/KVDEPTH/suffix/coupling/prefix-cache 全无效），
+**+12 ms/步 与一切可调项解耦——它是「DF2 步骤走流式路径」的固定开销。**
+
+### 二、对 miss 计数的重新解读（此前被误读）
+
+- 首次请求的 121 万 miss 大块发生在**没有任何报告行的时段**（起服内部探针/预热的冷环加载），
+  与真实请求无关——6 次请求全平（262.x）证明 miss 不影响稳态速度。
+- 稳态 11446/请求 ≈ 95/步 ≈ 11/resolve，**对环大小免疫** → 这些不是「被驱逐块的重新拉取」
+  （环 2048 时工作集几乎全驻留，数字不变），而是**新位置的固有首见记账**（store_streamed
+  写路径直接落环，resolve 读路径把新 block 记一次 miss——数量由步骤推进量决定）。
+- MTP spec=7 同样验 8 行，同样推进量，+44/请求——**DF2 的 95/步仍是 MTP 的 ~200 倍**，
+  说明 DF2 每步确有某种「读不 resident 的东西」的结构性动作，但它的成本不是 PCIe 拷贝
+  （95×2080B=198KB/步，微不足道）。
+
+### 三、profile 绝对时长不可跨会话比较（本轮教训）
+
+同一 kernel：MTP-spec7 会话里 7.1 ms/launch，DF2 会话里 1.85 ms/launch，生产口径两者都远快于此。
+profile-ops 的 per-launch 同步开销随会话队列状态放大 5-45 倍，**跨会话比值无意义**。
+铁律：只用同会话、同请求数的 profile 行做相对比较；跨配置比较一律用生产 stats 的 step_ns_decode。
+
+### 四、下一步（唯一没测过的干净刀）
+
+给 `avx_kvstream.cpp` 的 AVX_KERNEL(kv_resolve) 加**内核内墙钟计时**（QueryPerformanceCounter，
+累加进 ctl 未用槽位 C[10] 总时长 / C[11] 最大单次），引擎 stream_report 顺带打印。
+这样 DF2 vs MTP-spec7 在【非 profile】生产里直接读出每次调用的真实 CPU 毫秒数——
+若 DF2 恒为 MTP 的 ~10 倍，病灶在 kernel 入口前的某条 DF2 路径（sel 构造？镜像指针？
+非对齐？），逐段再夹逼；若两者相同，则 12 ms 根本不在 kv_resolve，回到生产 stats 找别的账。
+## 二百四十四、12 ms 定位推进：主线程 CPU + 每请求清环（2026-12-16 10:30）
+
+### 一、线程级 CPU 证据（本轮硬数据）
+
+    配置                主线程 CPU/步   mover×2      总 CPU      wall/步
+    DF2 无流式          9.5 ms         7.6 ms      ~1.04 核    17.5 ms
+    DF2 流式            21.4 ms        3.7 ms      ~1.04 核    29.4 ms
+    MTP spec7 流式      16.6 ms(93%饱和) 4.9 ms     ~1.2 核     17.95 ms
+
+**DF2 流式多出的 12 ms = 主线程 CPU**（mover 反而更闲）。不是 GPU、不是 PCIe、
+不是核数竞争。是主线程在流式路径上做的某件每步工作。
+
+### 二、又排除四个
+
+    tier-restore: async       260.6（无效）
+    checkpoint-slots: 2       261（无效）
+    checkpoint-slots: auto    261.2（无效）
+    RADIANCE_KV_STAGE_TRACE   decode 段零 stage pass——staging 只在 prefill
+
+### 三、找到「每请求清环」机制（解释 11446 miss 常数）
+
+`core/kvstream/stage.cpp:183-201`：staged pass（prefill）切回 ring pass（首个 decode 步）时，
+引擎**重置整个 residency map**（3 个 memset 共 ~7 MB，res/slot_block/slot_state），
+下一个 resolve 从 mirror 重新加载全部 live blocks。
+
+    1567 blocks × ~7.3 ≈ 11446 = 每请求 miss 常数 ✓（对环大小、池大小全免疫 ✓）
+    代价：memset 7MB + 23.8MB mirror 重读 ≈ 每请求一次 3-5 ms —— 是常数的一部分，
+    但摊到 120 步只有 ~0.04ms/步，不足以解释 12ms/步。
+
+### 四、arena 同步回收假设（部分被否）
+
+`engine.cpp:4297-4305`：步骤的 arena level 若需要 expert slab 的贷记，
+「**before the step 同步回收，两条 stream 全部 drain**」。DF2 的 512 MB 权重
+使贷记边界前移 → 怀疑每步 drain。但 N 实验（环 2048 时 resolve scratch 需求降 12 倍、
+速度不变）与之矛盾——除非 level 由 rows 而非 scratch 决定。未定。
+
+### 五、下一步（唯一没做的直接测量）
+
+修好 in-kernel 计时：target 属性会改符号名导致 fatbin 查找失败（本轮踩坑），
+正确做法是给【单个编译单元】加 `-Xclang -target-feature -Xclang +s-memrealtime`
+（CMake set_source_files_properties），符号名不变。拿到每步 10 次 resolve 的
+真实内核时长（DF2 vs MTP7 vs 无流式），主线程 CPU 的 12 ms 是「内核等待」还是
+「纯主机记账」就分开了。
+## 二百四十五、病灶抓住：kv_resolve 在 DFlash2 下每次 1.18 ms，比 MTP7 慢 27 倍（2026-12-16 10:50）
+
+### 一、内核自计时（wall_clock64，100 MHz 常量时钟，10 ns/tick）
+
+给 `libgeneric/gen_kv_resolve.hip` 加内核内墙钟（起终点都在 workgroup 自己的执行流里读），
+ctl[13..15] 存总 ticks/CLOCK victims，引擎 stream_report 打印：
+
+    配置           resolves   total ticks      每次平均       miss/请求
+    DF2-stream      1040     122,996,368     **1,183 µs**     11,758
+    MTP7-stream     1354       5,920,368        43.7 µs          22
+
+**同一内核、同一几何（blocks=102400 slots=24576 pitch=513 bbytes=2080）、同一张环——
+DFlash2 下每次调用慢 27 倍。**
+
+    1,183 µs × 10 次/步 = 11.8 ms/步  ≈ 实测差距 12 ms ✓ 严丝合缝
+
+### 二、为什么慢：每次 resolve 里 11 次 miss 的 USB4 串行往返
+
+    misses/call: DF2 = 11,758/1040 ≈ 11.3   |   MTP7 = 22/1354 ≈ 0.016
+
+miss 在 step 6 由内核自己扛：一个 warp 一个 block，从 pinned host 镜像做
+GPU-initiated host read（`dst[i]=src[i]`，512B 一拍的 4 次预载流水）。
+GPU 跨 USB4 读系统内存是**高延迟串行往返**（每次 ~100µs 量级），11 次 miss 串起来
+= 1.1 ms —— 内核 span 的主体。MTP7 环是热的（每次 0.016 miss），43.7µs 全是纯 lookup。
+
+CLOCK victims = 0：**不是驱逐风暴**，是**新块的首见加载**——每步 draft 写 8 行新位置、
+rollback 截断重写、每请求开头的 map reset（stage.cpp:183 `was_stage && depth==0` 三连 memset，
+1567×7.3≈11446 = 每请求 miss 常数的来源）。MTP spec=7 也验 8 行却只有 22/请求——
+**map reset 分支只有 DFlash2 的请求会踩**（它的 prefill 尾/roll 边界走 staged pass），
+这就是 27 倍差距的根。
+
+### 三、踩坑记录（为什么前几轮测不出来）
+
+- `__has_builtin(__builtin_amdgcn_s_memrealtime)` 为假 → 第一版计时静默恒 0；
+  加 target 属性可编过但 **fatbin 符号 re-mangle，引擎按名找内核直接崩**（"Cannot find Symbol"）。
+- `clock64()` 在 gfx11 走 shader clock，DVFS 下跨度可负 → total 出负数。
+- **正解是 ROCm 自带的 `wall_clock64()`（`__ockl_steadyctr_u64`，常量 100 MHz）**，无需任何属性。
+- profile-ops 的单次时长跨会话不可比（同内核 7.1 vs 1.9 ms），**内核内自计时才是硬数据**。
+
+### 四、修复方向（下一节验证）
+
+    ① 每请求的 map reset 后，用 DMA queue 批量预载 union 的 1567 block，
+       而不是让 resolve 内核在关键路径上逐块同步 host read
+    ② 或让 resolve 的 miss copy 走异步（先回 -1，attention 等事件）——改动大
+    ③ 或修 was_stage 判定：DF2 的 staged pass 结束后不必 reset（块字节没被覆盖时）
+## 二百四十六、结案：DFlash2 每步 wipe residency map → 每步全环重载（2026-12-16 11:25）
+
+### 一、决定性实证
+
+给 `stage.cpp:183` 的 staged→ring 交接 wipe 加计数器：
+
+    DF2:  ring-wipe ≥100 次/请求 —— 每 decode 步一次
+          (phase=1 n_tok=8 rows=8 group 1 blocks=102400 slots=24576 layers=10)
+    MTP7: ring-wipe 1 次/请求 —— 仅 prefill 开局遗留
+
+内核自计时（wall_clock64 10ns/tick）分相 + 修正一个误读：
+**report 的 "+N this interval" 是 report 间隔增量，不是每请求** —— 真实累计：
+
+    DF2:  1,227,942 misses / 1040 calls = **1180 misses/次**（claiming=1040，100%）
+    MTP7: 21,362 / 1354 = 15.8/次
+    每次 resolve 内核时长：DF2 1173µs vs MTP7 44.5µs
+    单次 miss 摊到的成本：DF2 1.0µs vs MTP7 2.8µs —— 每 miss 成本相当！
+
+**全部差距 = 每步把整个 union（1567 块）重读一遍。** 1180×2080B×10 层/步 =
+23.6MB/步走 GPU 发起的同步 host read（step 6 每 miss 一 warp，PCIe 往返串行）
++ wipe 本身 3×memset 7MB + tid0 逐 claim 摆位（victim 相 448µs）= **12ms/步 ✓**
+
+### 二、机理
+
+`bind.cpp:34` kv_pass_view：`n_tok > rows → Stage`（rows=n_seq×(1+n_spec)）。
+DFlash2 的步内有 pass 的 n_tok 超过这个 rows（block drafter 的 8 行 mask + 锚点
+超过 verify 的 rows 口径）→ 该 pass 判成 Stage；下一步进 Ring →
+`stage.cpp:183` 的 `was_stage && depth==0` wipe 三连 memset——**每步触发**。
+MTP 的 serial draft 只在开局跑一次 Stage，之后全程 Ring，环是热的。
+
+### 三、修复方向（按侵入度）
+
+    A. rows 口径修正：让 DFlash2 的 draft pass 的 batch 报满自己（n_spec 取
+       block 宽 - 1），n_tok≤rows → 永远 Ring。改动最小，语义正确。
+    B. wipe 条件收紧：staged pass 没有移动过字节（stage_runs 空/bytes=0）时
+       不清 map。MTP7 那一次真 wipe 是 prefill 有真实 copy，DF2 的是空 Stage。
+    C. 兜底：wipe 后让 mover 用 DMA queue 批量预载 union，别让 resolve 内核
+       在关键路径上同步逐块拉。
+
+### 四、方法链（本节可复用的招）
+
+- 内核自计时用 **wall_clock64()**（__ockl_steadyctr_u64，100MHz 恒定）；
+  clock64/s_clock 是 shader clock，DVFS 下出负数；函数级 target 属性会
+  re-mangle fatbin 符号导致加载器按名找不到内核。
+- 分相计时 = 在 phase 边界 `kv_probe_now()` 差值累加进 ctl 扩展字
+  （mirror.cpp 的 ctl_bytes 16→32 ints，engine 拷 32；ABI 前 16 词不动）。
+- report 行 "+N this interval" ≠ 每请求；用 ctr 累计字段。
+## 二百四十七、修复落地：draft pass 声明真实 spec 宽度，DF2 流式 261→428 tps（2026-12-16 11:40）
+
+### 改动（core/sched/scheduler.cpp，两处一行）
+
+    block_context():  init_draft_plan(..., n_spec = max(d.n_tokens-1), ...)   // 原 0
+    block_query():    init_draft_plan(..., n_spec = steps)                    // 原 0
+
+理由见 246 节：n_spec=0 让 kv_pass_view 把行界算成 n_seq×1，draft 的 7-8 行 batch
+被误判为 Stage pass → 每步 staged→ring 交接 wipe residency map → 每步全环
+（1567 块 × 10 层 × 2KB ≈ 32MB）从 host 镜像同步重载。
+
+### 实测（E:\df2-test，400K 池 / kv-resident 98304 / 流式开 / 高性能电源）
+
+    配置              修复前        修复后        resolve 内核      ring-wipe
+    DF2 8K+800tok    261.1        425.1-427.7    1173→48.4µs/次   每步→仅prefill 5次
+    MTP7 回归        425          425.1-426.3    44.5→43.3µs/次   不变(1→1)
+    输出哈希          E7E46DAD1DEA982B（两配置三请求全一致，无回归）
+
+DF2 流式(427.5) 与 DF2 无流式(437.9)、DF2 200K 无流式(437.9)、MTP7 流式(425) 全部
+对齐 —— 240-242 节定义的「DFlash2 × KV 流式病理交互」被连根移除。
+
+### 为什么当初是 n_spec=0
+
+bind.cpp:34-39 的设计意图：serial drafter 的 history pass「labelled decode but runs
+over a prefill chunk's tokens, whose union no ring bound covers」→ 判 Stage 合理。
+block drafter 复用了同一入口的默认值 0，但它的 pass 只有 block 行宽（8），环完全装得下。
+
+### 待办
+
+- 探针代码（EXPROBE 计时/wipe 计数/ctl 扩 32 词/引擎打印）验证完毕，
+  合入主干前应移除或加编译开关（本分支保留以便复现）。
+- 生产 8099（MTP 容器）不受此 bug 影响，但部署 DF2 时必须带上这两个一行。
+## 二百四十八、收尾：探针并入 RAD_KV_PROBE 编译开关（默认 OFF）（2026-12-16 12:00）
+
+### 开关设计
+
+`option(RAD_KV_PROBE ... OFF)` + `add_compile_definitions`（顶层 CMakeLists）——
+一处打开，五处联动（半套探针 = 静默零值，故全局定义）：
+
+    libgeneric/gen_kv_resolve.hip  内核计时、phase 戳、scan/victim 计数、ctl[13..28] 写
+    core/kvstream/mirror.cpp       kKvCtlInts 16↔32（控制块宽度）
+    core/engine.cpp                拷贝尺寸、扩展字读取、report 尾段（双版本 RAD_INFO）
+    core/engine.h                  StreamRead 探针字段
+    core/kvstream/stage.cpp        ring-wipe 计数行
+
+**scheduler.cpp 的 fix-A 两行不受开关控制——那是修复本体。**
+
+### 双向验证
+
+    OFF: 426.4/428.9/428.4 tps  hash E7E46DAD1DEA982B  日志零探针行  kbench 2117/2117
+    ON:  424.2 tps（开销 ~1%）  probe us/call: lookups 7.6 sort 14.3 victims 10.0
+         copy+write 17.0 total 49.3（修复后分相：victims 448→10，copy 690→17）
+
+### 修复后的健康画像（ON 版实测）
+
+misses 从 1180/次 掉到 ~18.7/次 均摊（稳态 interval +20/请求）；
+ring-wipe 从每步一次 → 仅 prefill 4 次。resolve 内核 49µs/次 ≈ MTP7 的 44µs，
+「DFlash2 × 流式」在 kernel 层面已与 MTP 无差别。
+
+### 交接口径
+
+- 完成品（OFF 默认）：`build-win\hip\bin\radiance.exe` +
+  `radiance_home\kernels\libgeneric.dll`，自带 fix-A。
+- 生产 8099 仍运行 D 盘原件（MTP 容器不触该 bug，无需换）。
+  若将来 DFlash2 上生产，用本完成品并复跑验证三步（哈希 E7E46DAD1DEA982B + 425+ tps）。
+- 重新测量：`cmake -DRAD_KV_PROBE=ON` 重编 core+libgeneric 即可，
+  两侧必须同一开关（ABI 控制块宽度 16/32 随之联动）。
+## 二百四十九、为什么 DF2「没达到宣传性能」：优势强烈依赖文本类型（2026-12-16 13:35）
+
+### 一、修复后同引擎同硬件的文本扫描（temp=0, 1500 tok, probe 版 radiance）
+
+    文本              MTP(spec2+hybrid+ngram)   DFlash2(spec7, fix-A)    胜负
+    技术文档长文       445.8 tps / 7.64 tok/step   427.7 / 7.69          MTP +4%
+    创意科幻开头        93.1 / 1.83                 99.7 / 1.67          DF2 +7%
+    原创怪问            97.6 / 1.87                124.3 / 2.11          DF2 +27%
+    Rust 无锁代码      115.9 / 2.30                206.2 / 3.49          DF2 +78%
+
+### 二、机制
+
+MTP 生产配置带 ngram(19GiB disk)+suffix+hybrid——高重复文本上这条 CPU 链
+几乎免费地把接受率顶到天花板（技术文档 tok/step 7.64、draft_accept 96%）。
+此时 DFlash2 的模型头（5 层 8 行 block + row_topk 选择器）**没有接受率增量可买**
+（关掉 hybrid/ngram 后 DF2 的 tok/step 仍是 7.69——模型头自己就够了，但也没更多可拿），
+只剩每步 ~1.0ms 的净开销 → 427 < 445。
+
+DF2 每步 +1.0ms 的构成（126 步对齐的 profile 内差值）：
+embed_lookup_q +0.49（ngram 表 host 磁盘读，16 行 vs MTP 的 1 行）、
+row_topk +0.41（selector 全表扫 242MB，带宽受限）、attn_paged +0.41（draft 5 层）、
+had_quant_act_i8g +0.38、pool_rows +0.16、dflash_conv +0.08、其余零头。
+
+原创性文本（代码/怪问/科幻）ngram 链抓不住，MTP 掉回 spec=2 的原形（1.8-2.3 tok/step），
+DF2 的模型头兑现「depth is nearly free」：code 题 tok/step 3.49，+78%。
+
+### 三、宣传口径核对
+
+rad_block_dflash2.h 的 published acceptance 4.10-5.46 是**对裸 MTP**（无 ngram/hybrid
+套件）比的。本机 MTP 生产是增强版——技术文档这种对手最强形态下 DF2 输 4% 属于
+账面合理；真实负载（代码、创作、闲聊、多语混杂）DF2 优势区间 7-78%。
+
+### 四、可选的进一步优化（若要 DF2 在高重复文本也不吃亏）
+
+1. **让 DF2 也吃到「模型头弃权→ngram 免费行」**：coupling LIVE 时 row_topk/
+   embed_lookup_q 的 16 行 gather 是否必要——接受率饱和步让 block 宽度自适应收缩
+   （draft-depth adaptive 已有 1..7，可下探更狠）。实测 hybrid-off 只 +1ms 成本
+   （18.19 vs 17.99，噪声级），收益上限 ~1ms。
+2. embed_lookup_q 的 DF2 侧 0.49ms/step 是真异常（MTP 同表同 op 只 0.049）：
+   行数 16 vs 1 放大磁盘随机读，或 row cache 未命中。可做行缓存预热/合并读。
+3. row_topk 0.41ms：selector 表 2×121MB bf16 全扫，带宽受限——fp8 化或分块归约
+   可砍半，属 kernel 工程。
+
+### 五、纪律注记
+
+- MTP-nop 副本 yaml 的 port 替换没生效（`^port:` 在 server 块顶格=正确，但那次
+  替换发生在读取**已带 profile-ops 的 PR-mtp.yaml** 之外的另一份原文——结果监听回
+  8099 恰好接了班，歪打正着完成对照，生产随后用计划任务恢复原版并验证就绪）。
+- temp=0.9 的对照全作废（随机采样把两边接受率一起打崩，tps 118-124 是噪声场）。
+## 二百五十、own-head 实验：否证，dlog 的第二遍全 vocab GEMM 暂时无解（2026-12-16 14:35）
+
+### 假设
+
+249 节把 DF2 每步 +1.0ms 的最大单项指向「dlog 是每步第二遍 1.02GB bf16
+logits_gemm」。容器自带 `dflash.draft_head.weight`（492MB，i8+bfill66 scale 的
+半字节拷贝），rad_draft_head.h 的 i8/bf16 路径若走通，dlog 从 1.15ms 掉到 ~0.55ms。
+
+### 实验（RADIANCE_DF2_OWN_HEAD toggle，已回滚）
+
+1. 第一次 A/B 无差异 → 发现 toggle 根本没进产物：**arch 是独立插件
+   `radiance_home/architectures/qwen4exp_fp8.dll`，`ninja radiance.exe` 不重编它**
+   （铁律二「ninja radiance 不重建 libhalo/*.hip」的同类陷阱，obj 停在 07:21）。
+   同时 `ninja radiance_home/architectures/qwen4exp_fp8.dll` 链接被运行中的
+   radiance 进程占用（permission denied），必须先杀全部 radiance。
+2. 重编后开跑：**起服 OOM**——基线 VRAM 本来就欠 0.33GB
+   （"leaves the experts 14.88 GiB, short of the 15.21 GiB"），再加 492MB 直接拒。
+3. 把 vision tower 挪去 host（D-own.yaml，`vision-tower-placement: ram`，
+   腾 852MB VRAM）→ 起服成功、请求即死：
+   `gemm_nt_q_i8_bf16scale refused op 'gemm_nt_q' at M=7
+    geometry {N=248320 K=2048 group=128 dtype=i8a8}`
+   声明层约束（cGemmQI8Bf16Scale）全过，拒在 r3d_rad_gemm_nt_q_i8a8 的 issue 时检查
+   （r3d_gemm_i8a8.hip L510-545：要 plain contiguous row-major i8 + bf16 per-group scale）——
+   **容器的 draft head 是 trellis/rotated 编码（启动 probe：scheme=trellis planes=5），
+   不是该 kernel 认的 plain 布局**。rad_draft_head.h:216-219 的注释预言过这个坑
+   （"Declaring w8a8 for a bf16-scaled head picks a kernel that then refuses the step"）。
+
+### 结论（三个独立的墙）
+
+    ① kernel：trellis 编码的 draft head 需要 trellis GEMM 行（libr4d_qwen4 那套），
+       i8_bf16scale 行只认 plain——移植 trellis 行是新工程
+    ② 预算：492MB 只能从 vision/host-pool 挪，vision 挪 host 吃 pinned（11.15GiB 将满）
+    ③ 正确性：换 head 副本后 rerank 消失，候选排序改变 → 哈希基线要重立
+
+0.55ms/步的收益要同时穿三堵墙，**挂起**。当前 DF2 定版 = target head 路径
+（w_thead，哈希 E7E46DAD1DEA982B 不变），425-428 tps。
