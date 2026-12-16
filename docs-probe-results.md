@@ -14099,3 +14099,135 @@ KV 抖动下验不稳），每步成本从 18ms 涨到 24.8ms —— 二者相�
     kbench 2242/2242（worst rel_l2 4.270e-03，与迁移前逐位一致）
     生产 8099（E 路径, PID 43276）: 428.5/428.7/432.6 tps, hash E7E46DAD1DEA982B ✓
     D 盘剩余 187.5 GB；E 盘剩 1653 GB
+
+## 二百五十六、`rad_route_report: layer N is outside the 0 layers` 的根因与修复（2026-12-16 19:40）
+
+用户贴来起服日志里的 13 行 `E rad_route_report: layer 0..12 is outside the 0 layers the model
+declared (or the model has no experts)`，问这是什么。查清后是一个真实的数据缺陷，不是新 bug。
+
+### 一、因果链
+
+    ctx.cpp:631     if (n_layer <= 0 || n_expert <= 0) return RAD_OK;   /* dense: nothing routes */
+                    → route_ 为空
+    ctx.cpp:709     layer >= route_.size() → 每层每 pass 报一次
+    bringup:1679    meta_.n_expert = geti("n_expert", 0);
+    radfile.cpp:820 get_i() 只返回【第一个】同名键
+
+生产容器 `df2-container.rad` 的 meta 表里 `n_expert` 有两个：
+
+    第 1-13 行（DFlash2 转换写的）    n_ctx_train 0        n_expert 0
+    第 70 行起（原主模型，正确）      n_ctx_train 1048576  n_expert 256
+
+**这是 12-16 凌晨那场事故的残留**（第 234-237 节）。`--in-place --draft-model` 把草稿器的
+`n_*` 块写在了主干之前（草稿器是 5 层稠密头，`n_expert` 自然是 0）。第 236 节手工补回了
+`n_layers` 一个键，**`n_ctx_train` / `n_expert` / `n_expert_used` / `n_expert_shared` 四个漏了**。
+
+### 二、影响：日志噪音，不影响推理
+
+    rad_block_moe_q.h:3060   rad_route_report(c_, layer, &r);   返回值被丢弃
+    qwen4exp_fp8.cpp:615     mc.n_expert = meta_int2(meta, "num_experts", ...) = 256   正常
+    arch 内部用自己的 moecfg.n_expert，不依赖 meta_.n_expert
+
+两个容器都没配 expert-profile，placement: auto 解析为静态 → 热引擎本来就没启用，route_ 空着
+也没人读。所以哈希一直无损、速度正常，与此吻合。**真正会致害的场景**：启用 --expert-stats
+或动态专家放置时，专家直方图会全失效。
+
+### 三、修复（fd57840，方案 B：改引擎读取侧）
+
+    core/engine_bringup.cpp   +37 行
+
+目录是仲裁者：`index_experts` 从实际存在的目录项数出每层的专家数，**声明了路由权重的容器
+不可能是稠密的**。取最宽的一组让它赢；没有专家组的容器保留 meta 的说法（真稠密模型就是
+这样）。`n_expert_used` 有同样的键冲突且没有目录见证，回落读 `num_experts_per_tok`。
+
+### 四、A/B 验证（同一 prompt、同一容器、temperature 0）
+
+    基线版（无补丁）  hash 89f487bb847d7e91  1669 字符  **4360 行** route_report 错误
+    修复版（B 方案）  hash 89f487bb847d7e91  1669 字符  **0 行**
+
+三次同 prompt 输出唯一哈希，逐字节一致。**修复不改任何数值路径，只消除噪音并修正元数据。**
+
+### 五、新增诊断行
+
+    I <container>: n_expert 0 from the meta table, 256 from the directory; using the
+      directory's (a drafter's dense block ahead of the trunk's is the usual cause)
+
+### 六、教训
+
+    - 同名 meta 键是 .rad 格式的一个真实弱点：get_i 取首个，而 --in-place 追加会造出重复。
+    - 修一个键时要问「同一批还有哪些键」：第 236 节补 n_layers 时漏掉的四个，今天才暴露。
+    - 目录比 meta 可信：能在目录里数出来的事实，就不要信一个可能撞车的键。
+
+## 二百五十七、同一批事故残留的第二个键：`n_ctx_train`（2026-12-16 20:05，commit 6dab5cb）
+
+第 256 节修完 `n_expert` 后追问「键修正后引擎还兼容吗」，顺带查出同一批残留还有 `n_ctx_train`。
+
+### 一、同一个病，不同的证据
+
+    n_expert      坏值 0，好值 256，第一组是 DFlash2 草稿器（稠密 5 层头）
+    n_ctx_train   坏值 0，好值 1048576，同一组
+
+但两者可用的**独立见证**不同：
+
+    n_expert     目录里的专家组是物理事实（index_experts 数出来的）→ 可以理直气壮覆盖
+    n_ctx_train  只有 max_position_embeddings 这个同源 meta 键 → 不是物理见证
+
+所以修法必须不同。`n_ctx_train` 的依据是**转换器自己的映射规则**：
+`checkpoint.cpp:366` 正是 `m.n_ctx_train = gi("max_position_embeddings", gi("n_positions", 0))`。
+
+### 二、第一版修法为什么无效（值得记）
+
+先写的是「加 fallback」，和 `n_layers` 同款：
+
+    meta_.n_ctx_train = geti("n_ctx_train", geti("max_position_embeddings", ...));
+
+**不生效**：`geti("n_ctx_train")` 取到第一个同名键的值 0，而 0 是「读到了」不是「没读到」，
+fallback 永远不触发。启动日志仍是 `40 layers 0 ctx`。
+
+正确做法是 **`<= 0` 时才回落**，把 0 当作「容器没声明」：
+
+    if (meta_.n_ctx_train <= 0) { ...读 max_position_embeddings... }
+
+### 三、第二版还有个坑：这些键是字符串
+
+`get_i` 只匹配 `RAD_P_INT`，而容器把 `max_position_embeddings` 写成了**字符串**，
+`geti` 读到 0。补上 `get_s` + `strtoll` 才真正读到 1048576。
+
+### 四、最终实现（+53/-12 行）
+
+    if (meta_.n_ctx_train <= 0) {
+        from_cfg = geti("max_position_embeddings", geti("n_positions",
+                       geti("text_config.max_position_embeddings", 0)));
+        if (from_cfg <= 0) { ...get_s + strtoll 读同样的三个键... }
+        if (from_cfg > 0) { 用它；打 INFO }
+        else              { 打 INFO 说「没有可回落的，部署必须设 --max-model-len」 }
+    }
+
+幂等：键修好后 `n_ctx_train > 0`，整块跳过。没有该字段的模型保持 0（各使用点本来就这么理解 0）。
+
+### 五、验证
+
+    修复前  I model: qwen4exp ... 40 layers 0 ctx        server_info n_ctx_train = 0
+    修复后  I model: qwen4exp ... 40 layers 1048576 ctx  server_info n_ctx_train = 1048576
+
+    诊断行  I <container>: n_ctx_train 0 from the meta table, 1048576 from the config
+            spelling; using the latter
+
+    回归    输出 hash 89f487bb847d7e91 / 1669 字符，与 n_expert 修复后逐字节一致
+            rad_route_report 错误 0 行
+
+### 六、实际收益与风险（诚实记录）
+
+**当前收益为零**：yaml 写死了 `max-model-len: 409600`，13 处使用点里 10 处是
+`cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train`，被 cfg 掩盖。
+
+**但它是真隐患**：`engine_bringup.cpp:1825` 的 `want`、`batch.cpp:449` 的 `max_ctx_` 会变 0。
+哪天起服漏写 `--max-model-len`，启动直接失败，而报错指向「上下文为 0」，
+很难联想到「这是 DFlash2 转换的残留」。
+
+### 七、教训（补充第 256 节）
+
+    - 0 是一个合法值，「读到 0」和「没读到」在 geti 里无法区分 —— 修 fallback 前先想清楚
+      到底是哪一种。n_layers 那次能用 geti 嵌套是因为 0 确实等于「没读到」。
+    - 同一个键可能有多种编码（int / str），get_i 只认 int，读不到时要试 get_s。
+    - 修一个事故残留，要把同一批键都过一遍：n_expert 修完还漏着 n_ctx_train。
