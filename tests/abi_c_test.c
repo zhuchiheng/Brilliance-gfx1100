@@ -23,6 +23,10 @@
 #include "rad_yarn.h"
 
 #include "abi_layout.h"
+#ifdef _WIN32
+#include "rad_abi_layout.h"
+RAD_PLUGIN_ABI_LAYOUT_EXPORT
+#endif
 
 const AbiRow abi_c_rows[] = {
 #define ABI_STRUCT(T)   { #T, "", 0, sizeof(T) },

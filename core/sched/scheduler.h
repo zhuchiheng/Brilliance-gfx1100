@@ -133,7 +133,7 @@ struct SchedReq {
      * or 1, fixed at its first admission -- the group of the step that admitted it -- and kept
      * through a preemption, so that it is re-admitted by a step of its own group. -1 while it has
      * none: never admitted, or the split is off. */
-    int32_t  grp = -1;
+    int32_t  grp = -1;  // PP2XTP2: hugypufy
     int32_t  entry = -1;         /* its index in the current StepPlan, or -1 */
     /* Its index in the next step, already issued while this one runs (step_next), or -1; and the
      * drafts the drafter issued for it, which that step verifies. */
@@ -441,7 +441,7 @@ public:
     /* `parents`: a tree drafter's (rad_drafter_tree), node j + 1's parent node, null for a chain. */
     int      set_draft(uint64_t id, const int32_t* tokens, int n, const int32_t* parents = nullptr);
     /* The chain actually published for the next step, after the scheduler's per-request caps. */
-    int      copy_draft_chain(uint64_t id, int32_t* tokens, int capacity) const;
+    int      copy_draft_chain(uint64_t id, int32_t* tokens, int capacity) const;  // PP2XTP2: Brilliance
 
     /* ---------------------------------------------------------- media the encoder owes
      * A request carrying media is admitted only once every item is encoded; until then it keeps
@@ -588,7 +588,7 @@ public:
      * acceptance can reach. Both use plan_next_, entry_next and promote_next. The split runs only
      * where no per-step policy of this scheduler is on (split_allowed): each would be planned one
      * step ahead of the commit it was written for. */
-    bool            set_split(bool on);
+    bool            set_split(bool on);  // PP2XTP2: hugypufy
     const RadBatch* step_sibling(int* status = nullptr);
     void            step_boundary();
     void            mirror_group(int group, bool hold = false);
@@ -705,7 +705,7 @@ public:
     const StepPlan&      next_plan() const { return plan_next_; }
     /* The next step's plan while one is planned ahead (step_next, or the batch split's
      * step_sibling): what that step restores from and what group it carries. */
-    const StepPlan&      plan_next() const { return plan_next_; }
+    const StepPlan&      plan_next() const { return plan_next_; }  // PP2XTP2: hugypufy
     const ChunkGeometry& geometry() const { return geo_; }
     DraftController&     draft() { return draft_; }
     /* Depth 0 and the hybrid (draft.h; hybrid_ below) are set at load from the configuration
@@ -828,7 +828,7 @@ private:
     int64_t       admit_full_ = 0;
     /* The plan step_impl is building, for what admit_one reads of it (busy_cap's `shared`):
      * plan_, or plan_next_ for a step planned behind an open one. Null outside a planning pass. */
-    StepPlan*     planning_ = nullptr;
+    StepPlan*     planning_ = nullptr;  // PP2XTP2: hugypufy
     bool          admit_next_step_ = false;   /* admit_one's refusal is a wait for the next step */
     enum class AdmissionFailure { None, Capacity, ExternalCapacity, Allocator };
     AdmissionFailure admission_failure_ = AdmissionFailure::None;
@@ -1137,7 +1137,7 @@ private:
      * since step_holds() counted before its planning: its lookups' snapshots and its save targets,
      * which stay protected past step_boundary. Everything the cache held before is released there,
      * as begin_step() would release it: the open step has committed, so its forward has read them. */
-    size_t  keep_handed_ = 0, keep_reserved_ = 0;
+    size_t  keep_handed_ = 0, keep_reserved_ = 0;  // PP2XTP2: hugypufy
     /* The one planner of step() and step_sibling(): the plan into `P` -- plan_, or plan_next_ for
      * `next` -- for `group` (-1: every sequence), with the preamble and the per-step state of a
      * step that opens a cycle only when !next. */
@@ -1273,7 +1273,7 @@ private:
     int64_t held_prefill_ = 0;
     /* Whether a planned step leaves a prompt to prefill with the step not its last chunk (so a
      * hold is armed over the decoders of its group), and whether it carried a chunk at all. */
-    bool interleave_continues(const StepPlan& P, bool* any_prefill) const;
+    bool interleave_continues(const StepPlan& P, bool* any_prefill) const;  // PP2XTP2: hugypufy
     /* --prefill-interleave auto: the decode-only steps after a chunk (interleave_steps), sized by
      * the running means of a step that carried a chunk and of a decode step, in seconds, fed by
      * step_finished. */

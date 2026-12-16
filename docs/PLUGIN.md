@@ -1,7 +1,8 @@
 # Writing a plugin
 
-Brilliance 0.4.2 uses plugin ABI 49. Rebuild plugins compiled for Brilliance 0.4.1 (ABI 48)
-against the 0.4.2 SDK headers before loading them.
+Brilliance on Windows requires **Brilliance SDK ABI 1** on **Radiance ABI 50**. Rebuild even
+older Brilliance DLLs reporting 50: they lack the Windows SDK identity. Use one installation's
+engine, headers and plugins together. New DLLs with older engines are unsupported.
 
 Three kinds of plugin extend the engine, each a shared object that exports a few C symbols and
 links nothing of radiance's:
@@ -33,7 +34,7 @@ any kind of plugin.
 #include "rad_plugin.h"       /* optional helpers -- see §6 */
 
 uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
-RAD_PLUGIN_ABI_LAYOUT_EXPORT    /* uint64_t rad_plugin_abi_layout(void) */
+RAD_PLUGIN_ABI_LAYOUT_EXPORT    /* layout fingerprint and, on Windows, brl_plugin_sdk_v1 */
 
 const RadPluginInfo* rad_plugin_info(void) {
     static const RadPluginInfo i = {
@@ -49,17 +50,18 @@ const RadKernelInfo* rad_kernel_at(int i);
 ```
 
 A plugin whose `rad_plugin_abi_version` differs from the engine's is refused at load, by name, with
-both numbers printed. Return the macro, not the integer, and rebuild when it changes; it changes
-with any shape change in a header a plugin compiles against (`rad_abi.h` lists them), a field
-appended to a struct included, and the release that ships the change assigns the number: a tree of
-your own never bumps it for its own fields.
+both numbers printed. Return the macro, not the integer. Radiance assigns that number; it does
+not identify Brilliance's Windows extensions. Before reading metadata the Windows host also
+checks the SDK epoch, Radiance baseline and sizes of `RadArchProbe`, `RadBuildCtx` and `RadBatch`
+via `brl_plugin_sdk_v1` (see `abi/brl_plugin_sdk.h`). Use the export macro in C or C++; do not
+copy a descriptor or fingerprint from another build. The architecture macros include it too.
 
 `rad_plugin_abi_layout` is a fingerprint of those headers' struct layouts as your plugin was
 compiled (every struct's size and every field's offset and size, `rad_abi_layout_rows.h`). A plugin
 whose fingerprint differs from the engine's under the same version -- built against another tree's
 headers that gave a different layout the same number -- is refused with both fingerprints printed,
 and so is one that does not export it. Every kind of plugin (kernel, architecture, quantiser)
-exports both.
+exports both. The fingerprint covers layout only, not SDK identity.
 
 `build_target` is printed, not trusted: the targets the library was built for (`"gfx1100"`,
 `"gfx11-generic"`, several separated by spaces or commas), `"host"` for CPU kernels, or `""` for a
@@ -509,11 +511,23 @@ needs its own kernel library and architecture plugin.
 ```cmake
 cmake_minimum_required(VERSION 3.21)
 project(mykernels LANGUAGES CXX HIP)   # CXX alone for a host-only plugin
-find_package(radiance REQUIRED)
+find_package(radiance 50 CONFIG REQUIRED PATHS "${SDK_PREFIX}" NO_DEFAULT_PATH)
+if(WIN32)
+  file(REAL_PATH "${SDK_PREFIX}" prefix)
+  file(REAL_PATH "${radiance_DIR}" config)
+  cmake_path(IS_PREFIX prefix "${config}" NORMALIZE matched)
+  if(NOT matched OR NOT BRILLIANCE_WINDOWS_SDK OR
+     NOT "${BRILLIANCE_PLUGIN_ABI_VERSION}" STREQUAL "1" OR
+     NOT "${RADIANCE_ABI_VERSION}" STREQUAL "50")
+    message(FATAL_ERROR "Expected Brilliance SDK ABI 1 (Radiance 50) under ${prefix}")
+  endif()
+endif()
 rad_plugin_defaults()                  # C++20, an optimising build type unless one was asked for
 rad_add_plugin(mykernels kernels SOURCES rows.cpp HIP_SOURCES kernels.hip)
 ```
 
+Pass `-DSDK_PREFIX=<absolute install prefix>` from a clean build directory. A cached
+`radiance_DIR` can otherwise select an unrelated installation. See [Windows setup](../win/PLUGINS.md).
 The kind is `kernels`, `architectures` or `quantizers`, the directory the engine loads it from.
 Only `HIP_SOURCES` are compiled as HIP: for `RAD_GPU_TARGETS` (§10) or a `GPU_TARGETS` list,
 optimised with `-DNDEBUG` outside Debug, uncompressed, against the HIP runtime the installed
@@ -521,13 +535,19 @@ radiance found. radiance builds its own plugins with the same `rad_add_plugin`, 
 directory in the tree opens with these lines guarded by `if(NOT COMMAND rad_add_plugin)`, so each
 builds inside the tree or on its own.
 
+On Windows, [RadianceOpenCast](../plugin/opencast/UPSTREAM.md) is an example of a kernel
+plugin with host and HIP rows for existing operations. Its `RAD_PLUGIN_ABI_LAYOUT_EXPORT`
+uses the Brilliance SDK ABI 1 headers (Radiance ABI 50). Build it against the installed SDK,
+not a stock ABI 49 binary. Set `RAD_PLUGIN_INSTALL_HOME` to a separate home when building
+it standalone. The packaged home and activation steps are in [Windows plugins](../win/PLUGINS.md#27-radianceopencast-code000).
+
 `find_package` also sets `RADIANCE_ABI_VERSION` (to refuse at configure time rather than at
 `dlopen`), `RADIANCE_HOME`, `RADIANCE_KERNELS_DIR`, `RADIANCE_ARCHITECTURES_DIR` and
 `RADIANCE_QUANTIZERS_DIR`. `cmake --install` puts the plugin under the home of the radiance you
 built against; `RAD_PLUGIN_INSTALL_HOME` overrides that. Before installing, the build tree's
 `radiance_home/` is a working home for the plugin alone.
 
-**`$RADIANCE_HOME` is a search path**: homes separated by `:`, the first winning. Each may hold
+**`$RADIANCE_HOME` is a search path**: homes separated by `:` (`;` on Windows), the first winning. Each may hold
 `kernels/`, `architectures/` and `quantizers/`, and a plugin file in an earlier home shadows one of
 the same name later. Your plugins go ahead of an installation without copying it:
 

@@ -9,7 +9,7 @@
  *     rad-schemas libr4d.so libref.so          diff them, in hierarchy order
  */
 #include "rad_abi.h"
-#include "../core/plugin/abi_layout_compat.h"
+#include "../core/plugin/plugin_abi_check.h"
 
 #include <dlfcn.h>
 #include <cstdio>
@@ -22,6 +22,10 @@
 namespace {
 
 struct Loaded {
+    Loaded() = default;
+    Loaded(const Loaded&) = delete;
+    Loaded& operator=(const Loaded&) = delete;
+    ~Loaded() { if (h) dlclose(h); }
     std::string name, path;
     void* h = nullptr;
     std::map<std::string, const RadOpSchema*> ops;
@@ -64,24 +68,16 @@ int load(const char* path, Loaded* out) {
     out->h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!out->h) { fprintf(stderr, "dlopen(%s): %s\n", path, dlerror()); return -1; }
 
-    auto abi = (uint32_t (*)(void))dlsym(out->h, "rad_plugin_abi_version");
+    if (const auto check = rad::check_open_plugin(out->h); !check) {
+        fprintf(stderr, "%s\n", check.message(out->h, path).c_str());
+        return -1;
+    }
     auto inf = (const RadPluginInfo* (*)(void))dlsym(out->h, "rad_plugin_info");
     auto cnt = (int (*)(void))dlsym(out->h, "rad_kernel_schema_count");
     auto at  = (const RadOpSchema* (*)(int))dlsym(out->h, "rad_kernel_schema_at");
-    if (!abi || !cnt || !at) { fprintf(stderr, "%s: not a kernel plugin\n", path); return -1; }
-    if (abi() != RAD_ABI_VERSION) {
-        fprintf(stderr, "%s: ABI %u, this build is %u\n", path, abi(), RAD_ABI_VERSION);
-        return -1;
-    }
-    /* One version can name two layouts; the engine refuses a mismatched fingerprint, and so does
-     * this tool, which reads the same structs. */
-    auto layout = (uint64_t (*)(void))dlsym(out->h, "rad_plugin_abi_layout");
-    if (!layout || !rad::plugin_abi_layout_matches(layout())) {
-        fprintf(stderr, "%s: built against another layout of ABI %u, or exports no "
-                        "rad_plugin_abi_layout\n", path, RAD_ABI_VERSION);
-        return -1;
-    }
-    out->name = inf && inf()->name ? inf()->name : path;
+    if (!cnt || !at) { fprintf(stderr, "%s: not a kernel plugin\n", path); return -1; }
+    const auto* info = inf ? inf() : nullptr;
+    out->name = info && info->name ? info->name : path;
     for (int i = 0, n = cnt(); i < n; ++i) {
         const RadOpSchema* s = at(i);
         if (s && s->op) out->ops[s->op] = s;

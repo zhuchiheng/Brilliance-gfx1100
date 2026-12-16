@@ -17,6 +17,7 @@
  * ranks with work on their cards down with it. Each rank watches the supervisor instead. */
 #pragma once
 #include "ppc/job.h"
+#include "../device/host_budget.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -95,20 +96,8 @@ int supervise(int argc, char** argv, const Config& cfg, const std::string& confi
 
 /* ------------------------------------------------------------------ the advisor's machine half */
 
-struct CardInfo {
-    std::string name;
-    int64_t     vram = 0;              /* dedicated video memory */
-    int64_t     shared = 0;            /* the shared-memory budget (DXGI non-local segment) */
-    bool        shared_from_formula = false;   /* WDDM's fallback: half of RAM */
-    int         bus = -1;              /* PCI bus, -1 unknown */
-    uint64_t    luid = 0;
-    bool        integrated = false;
-    uint32_t    vendor = 0, device = 0;
-};
-struct MachineInfo {
-    int64_t ram_total = -1, ram_avail = -1;
-    std::vector<CardInfo> cards;       /* every hardware adapter DXGI lists */
-};
+using hb::CardInfo;
+using hb::MachineInfo;
 /* DXGI + GlobalMemoryStatusEx, no HIP. */
 int machine_read(MachineInfo* out);
 
@@ -124,7 +113,7 @@ struct Advice {
 };
 Advice advise(const MachineInfo& m, int64_t floor, int64_t job_limit);
 std::string machine_report_text(const MachineInfo& m, const Advice& a);
-std::string machine_report_json(const MachineInfo& m, const Advice& a);
+std::string machine_report_json(const MachineInfo& m, const Advice& a, const hb::Snapshot* sample = nullptr);
 /* `radiance --machine-report [--json]`. */
 int machine_report_main(bool json, FILE* out);
 

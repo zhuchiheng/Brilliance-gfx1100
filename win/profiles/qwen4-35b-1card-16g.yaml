@@ -1,0 +1,86 @@
+# Brilliance profile: Qwen4-35B-A3B IQ4R-V4 with the DFlash2 drafter on ONE 16 GB card: a Radeon RX 9070
+# series or RX 9060 XT 16 GB (gfx1201 / gfx1200). The same container as qwen4-35b-1card-df2 (davetha's
+# IQ4R-V4 with RadixArk's DFlash2 drafter merged in), sized for a card with 16 GB of VRAM that may also
+# drive the monitors: the engine holds the card to 14 GiB in all and puts the routed experts that do not
+# fit in a pinned host pool, read by the card over PCIe in place.
+#
+# What the settings do:
+#   gpu-memory-mib: 14336         the card in use is held to 14 GiB, counting what the driver, the
+#                                 desktop and other programs hold on it when the server starts: their
+#                                 share comes out of the engine's pools, and the card keeps about 2 GiB
+#                                 for the desktop to grow. If this card also drives your monitors,
+#                                 close GPU-heavy apps; lower gpu-memory-mib if loading fails.
+#   placement: expert_tiered      the trunk, the drafter, the KV cache and as many routed experts as fit
+#   host-pool-mib: 8960           stay on the card; the rest of the routed experts sit in an 8.75 GiB
+#                                 pinned host pool. Decode reads those over the link, so it is slower
+#                                 than on a 32 GB card; prefill streams them. Experts that fit in neither
+#                                 are read from the model file (Windows' file cache keeps the hot ones
+#                                 in RAM), which is slower still: that happens when the desktop holds
+#                                 more than about 1 GiB of the card (see "Memory" below).
+#   max-model-len 65536 x 2       two requests of up to 64K tokens each share an int8 KV cache (ten of
+#   kv-cache-dtype: i8            the 40 layers keep one, about 10 KiB a token; the rest are
+#                                 linear-attention layers with a fixed state per request).
+#   num-speculative-tokens: auto  DFlash2 at depth 7 with an adaptive window and prompt copies, as in
+#   draft-window: adaptive        qwen4-35b-1card-df2.
+#   draft-hybrid: on
+#   prefix-cache-mib: 0           no prefix cache in host memory (2 GiB in the 32 GB profile): a finished
+#                                 conversation's KV stays in VRAM until the cache needs the room, so a
+#                                 conversation resent after that is prefilled again.
+#   checkpoint-slots: 4           4 linear-state snapshots in all, each with DFlash2's window
+#   checkpoint-draft-window: true (32 in the 32 GB profile), so a conversation resumes from a recent
+#                                 snapshot, not from every earlier 2048-token point.
+#   vision-tower-placement: ram   the vision tower is pinned in host memory and read once a picture,
+#                                 which gives its VRAM to experts.
+#   ngram-placement: disk         the 19.07 GiB n-gram (PLE) table is read from the container's file
+#                                 mapping, a few rows a token.
+#
+# Memory: measured 2026-12-13 on a Radeon AI PRO R9700 held to 14 GiB by this file: it loaded, answered
+# text and a picture, accepted drafts and stopped cleanly with the card's use peaking at 13.23 GiB.
+# 7.46 GiB of routed experts stayed on the card and 7.67 GiB went to the host pool, which leaves room for
+# about 1 GiB more when the desktop holds part of the card; past that, experts are read from the file.
+# The process pins 10.9 GiB of system RAM (the host pool, the token embedding and vision tower beside it,
+# and the checkpoints). Windows lets one process pin about half of RAM less 2.75 GiB, and a load keeps
+# 1 GiB of that for itself, so a PC with 32 GB (31.1-31.9 GiB usable) leaves 11.8-12.2 GiB; this file
+# stays 1 GiB under the low end. The PC needs 32 GB of RAM or more, with about 11 GiB free beyond
+# Windows and its other programs. With 48 GB or more, a larger host-pool-mib (up to 10240) and a
+# prefix-cache-mib keep more experts off the drive on a display card and cache returning conversations.
+#
+#   .\serve.ps1 qwen4-35b-1card-16g -Advise      the plan only: what goes where; loads nothing
+#   .\serve.ps1 qwen4-35b-1card-16g
+#
+# The model file: davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2 on Hugging Face (revision 7cec5d62),
+# qwen4-35b-a3b-iq4r-v4-df2.rad, 39.85 GiB (42,790,420,480 bytes), SHA-256
+# 4c352ed3c09b60c9f5846059f29b21cf05da381ecc34822845ef3a1cf98924d1. Apache 2.0 (Qwen4-35B-A3B); the
+# DFlash2 drafter's own card (RadixArk/Qwen4-35B-A3B-Dflash2) states no licence. Point `model:` at
+# where it is, or let serve.ps1 -Fetch download it (it shows the file and its size first, checks the
+# SHA-256, and serves the verified copy). A 32 GB card (Radeon AI PRO R9700) uses qwen4-35b-1card-df2.
+# brilliance-fetch: davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2 7cec5d629cdc6d933266bef30302212e95e1ba53 qwen4-35b-a3b-iq4r-v4-df2.rad
+#
+# The card: name ONE with serve.ps1's -Bus (PCI bus) or -Device (HIP index).
+#
+# Loopback only and no key. To serve the local network: .\serve.ps1 qwen4-35b-1card-16g
+# -Listen 0.0.0.0 -ApiKey env:NAME (or -ApiKey off), and allow the port for the private network only.
+server:
+  host: 127.0.0.1
+  port: 8000
+memory:
+  gpu-memory-mib: 14336
+scheduler:
+  load-timeout: 600s
+models:
+  qwen4-35b-a3b:
+    model: D:/models/hf/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2/qwen4-35b-a3b-iq4r-v4-df2.rad
+    tp: 1
+    max-num-seqs: 2
+    max-model-len: 65536
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    host-pool-mib: 8960
+    prefix-cache-mib: 0
+    checkpoint-slots: 4
+    num-speculative-tokens: auto
+    draft-window: adaptive
+    draft-hybrid: on
+    checkpoint-draft-window: true
+    vision-tower-placement: ram
+    ngram-placement: disk

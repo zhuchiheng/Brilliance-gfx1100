@@ -97,7 +97,7 @@ struct alignas(64) LedgerRow {
     int64_t              rsv[5];
 };
 struct alignas(64) JobLedger {
-    std::atomic<int64_t>  limit;      /* the job pin limit; <= 0: none */
+    std::atomic<int64_t>  limit;      /* the job pin limit; < 0: none (Ctl::create's -1), 0: no room */
     std::atomic<int64_t>  shared;     /* the mailbox sections' pages, counted once */
     std::atomic<int64_t>  total;      /* every rank's pinned + shared */
     std::atomic<uint64_t> refusals;   /* reserves refused past the limit */

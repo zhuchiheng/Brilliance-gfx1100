@@ -67,7 +67,7 @@ void* rad_dev_device_ptr(void* p);
  * with rad_dev_free(p, RAD_MEM_HOST_MAPPED): unpinned and unmapped. Null, with the reason in
  * rad_dev_last_error(), on a backend without it (the host backend, AQL) or a failure. Additive
  * export: RAD_ABI_VERSION does not move. */
-void* rad_dev_map_shared(const char* name, int64_t bytes, int* created);
+void* rad_dev_map_shared(const char* name, int64_t bytes, int* created);  // PP2XTP2: Brilliance
 
 int  rad_stream_create(RadStream* out, int high_priority);
 void rad_stream_destroy(RadStream s);

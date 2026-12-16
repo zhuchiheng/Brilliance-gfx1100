@@ -31,13 +31,10 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include "os/host_probe.h"
 #include <windows.h>
-#include <winternl.h>
-#include <d3dkmthk.h>
-#include <dxgi1_4.h>
 #include "os/os.h"
-#pragma comment(lib, "dxgi.lib")
-#pragma comment(lib, "gdi32.lib")
+#include "util/json.h"
 #endif
 
 namespace rad {
@@ -205,7 +202,7 @@ Advice advise(const MachineInfo& m, int64_t floor, int64_t job_limit) {
         const int64_t one = a.one_process_cap[(size_t)k - 1];
         int64_t ppc = (int64_t)k * a.ppc_per_card;
         if (a.ppc_room >= 0) ppc = std::min(ppc, a.ppc_room);
-        if (job_limit > 0) ppc = std::min(ppc, job_limit);
+        if (job_limit >= 0) ppc = std::min(ppc, job_limit);
         v += (v.empty() ? "" : "; ") + std::to_string(k) + " cards: ";
         if (ppc > one + 4 * kGiB)
             v += "one process if the profile pins up to " + gib_text(one) + ", else process-per-card (up to " +
@@ -214,7 +211,7 @@ Advice advise(const MachineInfo& m, int64_t floor, int64_t job_limit) {
             v += "one process (process-per-card adds no pinned room: " + gib_text(ppc) + " against " +
                  gib_text(one) + ")";
     }
-    a.verdict = v;
+    a.verdict = v + "; " + kVisibility;
     return a;
 }
 
@@ -235,7 +232,7 @@ std::string machine_report_text(const MachineInfo& m, const Advice& a) {
     s += "  process-per-card: " + gib_text(a.ppc_per_card) + " a card; the job is held to " +
          (a.ppc_room >= 0 ? gib_text(a.ppc_room) + " (RAM - Windows " + gib_text(kWindowsReserve) + " - floor)"
                           : std::string("an unknown room")) +
-         (a.job_limit > 0 ? " and the job pin limit " + gib_text(a.job_limit) : std::string()) + "\n";
+         (a.job_limit >= 0 ? " and the job pin limit " + gib_text(a.job_limit) : std::string()) + "\n";
     s += "  recommendation: " + a.verdict + "\n";
     return s;
 }
@@ -250,7 +247,26 @@ static std::string json_str(const std::string& v) {
     return o + "\"";
 }
 
-std::string machine_report_json(const MachineInfo& m, const Advice& a) {
+#if defined(_WIN32)
+static Json report_budget(hb::Snapshot sample, const Advice& advice) {
+    const hb::Policy policy;
+    auto number = [](hb::Bytes bytes) { return bytes.state == hb::State::Known ? Json(bytes.v) : Json(nullptr); };
+    Json caps = Json::array();
+    for (int count = 1; count <= advice.n; ++count) {
+        sample.visible = sample.selected = count;
+        const auto limits = hb::budget(sample, {}, policy);
+        caps.push_back({{"visible", count}, {"proc_pin_cap", number(limits.proc_pin_cap)},
+                        {"pin_room", number(limits.pin_room)}, {"limiting", hb::reason_code(limits.limiting)}});
+    }
+    return {{"floor", policy.floor}, {"ppc_floor", advice.floor}, {"fleet_reserve", policy.fleet_floor},
+            {"staging_reserve", policy.staging_reserve}, {"misc", kHostMiscAllowance},
+            {"leader_misc", kLeaderMisc}, {"follower_misc", kFollowerMisc},
+            {"shared_budget", number(sample.shared_budget)}, {"shared_from_formula", sample.budget_from_formula},
+            {"caps", caps}};
+}
+#endif
+
+std::string machine_report_json(const MachineInfo& m, const Advice& a, const hb::Snapshot* sample) {
     std::string s = "{\"ram_total\":" + std::to_string(m.ram_total) + ",\"ram_avail\":" + std::to_string(m.ram_avail) +
                     ",\"floor\":" + std::to_string(a.floor) + ",\"cards\":[";
     for (size_t i = 0; i < m.cards.size(); ++i) {
@@ -263,8 +279,13 @@ std::string machine_report_json(const MachineInfo& m, const Advice& a) {
     s += "],\"one_process_cap\":[";
     for (size_t k = 0; k < a.one_process_cap.size(); ++k) s += (k ? "," : "") + std::to_string(a.one_process_cap[k]);
     s += "],\"ppc_per_card\":" + std::to_string(a.ppc_per_card) + ",\"ppc_room\":" + std::to_string(a.ppc_room) +
-         ",\"job_limit\":" + std::to_string(a.job_limit) + ",\"recommendation\":" + json_str(a.verdict) + "}\n";
-    return s;
+         ",\"job_limit\":" + std::to_string(a.job_limit) + ",\"recommendation\":" + json_str(a.verdict);
+#if defined(_WIN32)
+    s += ",\"budget\":" + report_budget(sample ? *sample : hb::probe(a.n, a.n), a).dump();
+#else
+    (void)sample;
+#endif
+    return s + "}\n";
 }
 
 /* What the configuration alone shows process-per-card does not carry (audit section 6); the
@@ -295,67 +316,8 @@ std::vector<std::string> config_refusals(const Config& c) {
 
 #if defined(_WIN32)
 
-/* WDDM's own rule for the shared budget when DXGI states none (hipnative.cpp, pin_limit_locked). */
-static int64_t wddm_shared(int64_t total) {
-    return total > 0 ? std::min(total / 5 * 4, std::max(total - ((int64_t)16 << 30), total / 2)) : -1;
-}
-
-static int adapter_bus(LUID luid) {
-    D3DKMT_OPENADAPTERFROMLUID o{};
-    o.AdapterLuid = luid;
-    if (D3DKMTOpenAdapterFromLuid(&o) != 0) return -1;
-    D3DKMT_ADAPTERADDRESS a{};
-    D3DKMT_QUERYADAPTERINFO q{};
-    q.hAdapter = o.hAdapter;
-    q.Type = KMTQAITYPE_ADAPTERADDRESS;
-    q.pPrivateDriverData = &a;
-    q.PrivateDriverDataSize = sizeof a;
-    const bool ok = D3DKMTQueryAdapterInfo(&q) == 0 && a.BusNumber != ~0u;
-    D3DKMT_CLOSEADAPTER c{ o.hAdapter };
-    (void)D3DKMTCloseAdapter(&c);
-    return ok ? (int)(a.BusNumber & 0xff) : -1;
-}
-
 int machine_read(MachineInfo* out) {
-    *out = MachineInfo{};
-    const os::MemInfo mi = os::mem_info();
-    out->ram_total = mi.total;
-    out->ram_avail = mi.avail;
-    IDXGIFactory1* f = nullptr;
-    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&f)) || !f) return RAD_E_DEVICE;
-    for (UINT i = 0;; ++i) {
-        IDXGIAdapter1* a1 = nullptr;
-        if (f->EnumAdapters1(i, &a1) == DXGI_ERROR_NOT_FOUND) break;
-        if (!a1) break;
-        DXGI_ADAPTER_DESC1 d{};
-        if (FAILED(a1->GetDesc1(&d)) || (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) { a1->Release(); continue; }
-        CardInfo c;
-        char name[256];
-        WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, name, sizeof name, nullptr, nullptr);
-        c.name = name;
-        c.vram = (int64_t)d.DedicatedVideoMemory;
-        c.vendor = d.VendorId;
-        c.device = d.DeviceId;
-        c.luid = (uint64_t)d.AdapterLuid.LowPart | ((uint64_t)(uint32_t)d.AdapterLuid.HighPart << 32);
-        /* An integrated GPU carves a little dedicated memory out of RAM (512 MiB on the test machine's). */
-        c.integrated = c.vram < 2 * kGiB;
-        IDXGIAdapter3* a3 = nullptr;
-        if (SUCCEEDED(a1->QueryInterface(__uuidof(IDXGIAdapter3), (void**)&a3)) && a3) {
-            DXGI_QUERY_VIDEO_MEMORY_INFO q{};
-            if (SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &q)) && q.Budget)
-                c.shared = (int64_t)q.Budget;
-            a3->Release();
-        }
-        if (c.shared <= 0) {
-            c.shared = wddm_shared(mi.total);
-            c.shared_from_formula = true;
-        }
-        c.bus = adapter_bus(d.AdapterLuid);
-        out->cards.push_back(c);
-        a1->Release();
-    }
-    f->Release();
-    return RAD_OK;
+    return hb::read_machine(*out) ? RAD_OK : RAD_E_DEVICE;
 }
 
 int machine_report_main(bool json, FILE* out) {
@@ -368,6 +330,7 @@ int machine_report_main(bool json, FILE* out) {
     const int64_t floor = ram_floor(std::getenv(kEnvRamFloor), &fs);
     PinLimitIn pi;
     pi.env = std::getenv(kEnvPinLimit);
+    pi.unbounded_caps = true;
     pi.avail = m.ram_avail;
     pi.floor = floor;
     const PinLimit pl = resolve_pin_limit(pi);
@@ -612,8 +575,10 @@ int supervise(int argc, char** argv, const Config& cfg, const std::string& confi
     int64_t budget = -1;
     for (const CardInfo& c : mi.cards)
         if (!c.integrated && c.shared > 0 && (budget < 0 || c.shared < budget)) budget = c.shared;
-    const int64_t cap1 = host ? -1 : one_process_cap(budget, 1);
+    /* Each rank's own cap, as its runtime will set it (core/device/pin_cap.h); 0 is no room. */
+    const int64_t cap1 = host ? -1 : one_process_cap(budget, 1, mi.ram_total, std::getenv("BRILLIANCE_PIN_LIMIT_GIB"));
     PinLimitIn pli;
+    pli.unbounded_caps = host;
     pli.yaml_gib = cfg.ppc_pin_limit_gib;
     pli.env = std::getenv(kEnvPinLimit);
     pli.sum_caps = cap1 >= 0 ? (int64_t)world * cap1 : -1;
@@ -621,11 +586,29 @@ int supervise(int argc, char** argv, const Config& cfg, const std::string& confi
     pli.floor = floor;
     pli.pageable = kLeaderMisc + (int64_t)(world - 1) * kFollowerMisc;
     const PinLimit pl = resolve_pin_limit(pli);
+    if (pl.bytes < 0) {
+        RAD_ERR("process-per-card: %s; cannot establish the job pin limit", pl.warn.c_str());
+        return 1;
+    }
     if (!pl.warn.empty()) RAD_WARN("process-per-card: %s", pl.warn.c_str());
     if (mi.ram_avail >= 0 && mi.ram_avail - floor < pli.pageable) {
         RAD_ERR("process-per-card: %s of RAM is available; the %d processes' own allowances (%s) would not "
                 "stay above the %s floor", gib_text(mi.ram_avail).c_str(), world, gib_text(pli.pageable).c_str(),
                 gib_text(floor).c_str());
+        return 1;
+    }
+
+    /* A job limit of 0 is no room: every rank registers mailbox sections and pins pools, and the
+     * ledger would refuse each one after the ranks had started. Refuse it now, by name. */
+    if (pl.bytes == 0) {
+        const std::string why =
+            pl.source != "default" ? pl.source + " is 0"
+            : cap1 == 0 ? "each card's " + gib_text(budget) + " shared-memory budget leaves nothing above the " +
+                              gib_text(kPinMargin) + " margin"
+                        : gib_text(mi.ram_avail) + " of RAM is available, which leaves nothing above the " +
+                              gib_text(floor) + " floor and the processes' own allowances (" +
+                              gib_text(pli.pageable) + ")";
+        RAD_ERR("process-per-card: the job may pin no host memory: %s", why.c_str());
         return 1;
     }
 
@@ -638,7 +621,7 @@ int supervise(int argc, char** argv, const Config& cfg, const std::string& confi
     }
     Ctl ctl;
     if (ctl.create(job, world, ring, GetTickCount64()) < 0) return 1;
-    ctl.ledger_set_limit(pl.bytes > 0 ? pl.bytes : 0);
+    ctl.ledger_set_limit(pl.bytes);   /* -1: none; never 0 here (refused above) */
     ctl.ledger()->floor.store(floor);
     g_sup_ctl = &ctl;
 

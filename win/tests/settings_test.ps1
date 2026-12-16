@@ -65,7 +65,8 @@ WriteText "$P\libexec\brilliance\recommended.json" (@'
 '@)
 Copy-Item (Join-Path $win 'serve.ps1') "$P\serve.ps1"
 [void][IO.Directory]::CreateDirectory("$P\libexec\brilliance")
-foreach ($f in 'settings.ps1', 'update.ps1') { Copy-Item (Join-Path $win "libexec\$f") "$P\libexec\brilliance\$f" }
+foreach ($f in 'settings.ps1', 'update.ps1', 'activation.ps1') { Copy-Item (Join-Path $win "libexec\$f") "$P\libexec\brilliance\$f" }
+Copy-Item (Join-Path $win 'cmake\package.tsv') "$P\libexec\brilliance"
 $serve = "$P\serve.ps1"
 $exe = "$P\bin\radiance.cmd"
 $sf = "$P\user\settings.json"

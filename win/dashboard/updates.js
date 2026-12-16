@@ -22,7 +22,8 @@ function render(data) {
   $("app-version").textContent = app.kind === "checkout" ? `Development checkout ${app.version || ""}` :
     packageApp ? `Brilliance ${app.version}` : "App version unavailable";
   if (packageApp) brandHeading($("app-version"));
-  $("app-commit").textContent = app.commit ? `Commit ${app.commit}${app.dirty ? " · modified source" : ""}` : "";
+  $("app-commit").textContent = app.commit ? `Commit ${app.commit.slice(0, 9)}${app.dirty ? " · modified source" : ""}` : "";
+  $("app-commit").title = app.commit || "";
   $("update-preference").textContent = packageApp && offer.channel ?
     `${offer.channel === "prerelease" ? "Prerelease" : "Stable"} channel · Automatic checks ${offer.automatic ? "on" : "off"}` : "";
   let status = "";
@@ -102,7 +103,7 @@ $("install-update").addEventListener("click", () => {
   const candidate = snapshot.offer.candidate;
   confirmation = { confirmation: candidate.confirmation, drain: snapshot.owned };
   $("update-confirm-details").textContent = `Install Brilliance ${candidate.version} from ${candidate.asset}?` +
-    (confirmation.drain ? " Brilliance will stop its managed model before installing." : "");
+    (confirmation.drain ? " Brilliance will stop the running model before installing." : "");
   $("update-confirm").showModal();
 });
 $("confirm-update").addEventListener("click", () => {

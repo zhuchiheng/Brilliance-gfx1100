@@ -77,7 +77,9 @@
 # qwen4-35b-a3b-iq4r-v4-df2.rad, 39.85 GiB (42,790,420,480 bytes), SHA-256
 # 4c352ed3c09b60c9f5846059f29b21cf05da381ecc34822845ef3a1cf98924d1. Apache 2.0 (Qwen4-35B-A3B); the
 # DFlash2 drafter's own card (RadixArk/Qwen4-35B-A3B-Dflash2) states no licence. Point `model:` at
-# where it is.
+# where it is, or `.\serve.ps1 qwen4-35b-1card-df2 -Fetch` downloads it (the line below), checks the
+# SHA-256 and serves it without an edit here.
+# brilliance-fetch: davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2 7cec5d629cdc6d933266bef30302212e95e1ba53 qwen4-35b-a3b-iq4r-v4-df2.rad
 #
 # The card: name ONE with serve.ps1's -Bus (PCI bus) or -Device (HIP index). With one card visible
 # HIP virtual memory is on and the KV cache is elastic.

@@ -1,16 +1,12 @@
 /* coll_trace.cpp -- Brilliance: see coll_trace.h. */
 #include "coll_trace.h"
+#include "transport.h"
 
 #include <atomic>
 #include <cstdio>
 #include <string>
 
 #include "rad_internal.h"
-
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
 
 namespace rad {
 namespace ctrace {
@@ -89,10 +85,8 @@ void dump() {
     }
     /* libr4d's host mailboxes, read where they live (pinned host memory): each rank's line holds
      * the handshake values its peer's blocks last published (r4d_win_mailbox_dump). */
-    using DumpFn = int (*)(char*, int);
-    HMODULE m = GetModuleHandleA("libr4d.dll");
-    const DumpFn fn = m ? (DumpFn)(void*)GetProcAddress(m, "r4d_win_mailbox_dump") : nullptr;
-    if (fn) {
+    const transport::View hooks;
+    if (const auto fn = hooks->dump) {
         std::string buf(131072, '\0');   /* room for the host-side push check (r4d_ar_entry.hip) */
         const int n = fn(&buf[0], (int)buf.size());
         RAD_WARN("device: libr4d host mailboxes (%d two-rank instance(s)):%s", n, buf.c_str());

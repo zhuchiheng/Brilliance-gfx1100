@@ -18,6 +18,8 @@
 #include "device/device.h"
 #include "plugin/registry.h"
 #include "runtime/tierexec.h"
+#include "place/host_admit.h"
+#include "sched/batch.h"
 #include "sched/mem_iface.h"
 #include "rad_internal.h"
 #include "rad_plugin.h"
@@ -92,6 +94,54 @@ static std::vector<KVGroupInfo> hybrid_groups(bool with_linear = true) {
         g.push_back(k);                /* state = 4*16*16*4*4 = 16 KiB */
     }
     return g;
+}
+
+TEST(batch_host_plan_matches_one_shared_ring_and_media_across_ranks) {
+    Config config = small_config();
+    config.max_tok = 64;
+    config.max_ctx = 4096;
+    Program program;
+    program.kv_groups = hybrid_groups(false);
+    const auto geometry = KVGeom::of(program.kv_groups);
+    ChunkGeometry chunks;
+    REQUIRE_EQ(chunk_geometry_resolve(program, config, &chunks), RAD_OK);
+    int64_t text_only = 0;
+    for (bool media : {false, true}) {
+        if (media) {
+            auto& encoder = program.encoder;
+            encoder.modalities = RAD_MM_IMAGE;
+            encoder.n_embd = 4;
+            encoder.patch_dim = 4;
+            encoder.merge = 1;
+            encoder.max_patches = 32;
+            encoder.n_aux = 3;
+        }
+        int64_t before = 0, planned = 0, live = 0;
+        rad_dev_alloc_totals(RAD_MEM_HOST_PINNED, &before, nullptr);
+        CHECK(BatchBuilder::device_bytes(program, config, geometry, &planned) > 0);
+        CHECK(planned > text_only);
+        if (!media) text_only = planned;
+        rad_dev_alloc_totals(RAD_MEM_HOST_PINNED, &live, nullptr);
+        CHECK_EQ(live, before);
+        for (int count : {1, 2}) {
+            BatchBuilder builder;
+            std::vector<BatchBuilder::RankIO> ranks(count, {0, nullptr, &program});
+            REQUIRE_EQ(builder.init(program, config, chunks, geometry, ranks), RAD_OK);
+            rad_dev_alloc_totals(RAD_MEM_HOST_PINNED, &live, nullptr);
+            CHECK_EQ(live - before, planned);
+            builder.fini();
+            rad_dev_alloc_totals(RAD_MEM_HOST_PINNED, &live, nullptr);
+            CHECK_EQ(live, before);
+        }
+        HostAdmitIn claim;
+        claim.avail = claim.commit_avail = 32ll << 30;
+        claim.pinned_now = 4096;
+        claim.pins = planned;
+        claim.pin_cap = claim.pinned_now + planned;
+        CHECK(host_admit(claim).ok);
+        --claim.pin_cap;
+        CHECK(!host_admit(claim).ok);
+    }
 }
 
 /* Pools over plain malloc for both slabs, as every test here builds them. */

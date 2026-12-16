@@ -9,9 +9,11 @@
 #   .\serve.ps1 qwen-image-1card -Bus 6
 #   bin\radiance.exe --config profiles\qwen-image-1card.yaml
 #
-# The model file: StillDeadcode/radiance-qwen-image-2.1-iq8r on Hugging Face, qwen-image-2.1-iq8r.rad,
-# 16.13 GiB (17,324,531,712 bytes), SHA-256
+# The model file: StillDeadcode/radiance-qwen-image-2.1-iq8r on Hugging Face (revision 6f3ec954),
+# qwen-image-2.1-iq8r.rad, 16.13 GiB (17,324,531,712 bytes), SHA-256
 # 99656ced8317b6dcecddeee2c14c3400c80105cb894ac1e05aec94ca215a7dfb. Point `model:` at where it is.
+# Or use -Fetch to download the file and check its SHA-256 without editing this profile.
+# brilliance-fetch: StillDeadcode/radiance-qwen-image-2.1-iq8r 6f3ec954c804fa20a43c7219e4db83e66dd1cb77 qwen-image-2.1-iq8r.rad
 #
 # LICENCE: Qwen-Image 2.1 is under the Qwen RESEARCH LICENSE AGREEMENT: non-commercial use only
 # (research or evaluation). The server shows it at /terms/licenses/qwen-research, and the terms

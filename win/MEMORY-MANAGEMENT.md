@@ -28,13 +28,18 @@ or a setting here goes there too.
   (`hipError 719: unspecified launch failure`) or hangs. Brilliance's 2 GiB margin is what keeps it
   below that point. After a 719, touch nothing GPU-side and reboot.
 - **`BRILLIANCE_PIN_LIMIT_GIB` only lowers the cap.** A larger value is clamped with a warning.
-  Never try to raise it.
-- **The floor is Windows' "Available" RAM** after everything (Windows, apps, the server), not a
-  reservation on top of Windows. Pinned memory never counts as available.
-- **The engine keeps the same 6 GiB free by itself** (`kHostRamFloor`, the larger of 6 GiB and
-  `--host-headroom-mib`): the host admission of a plan with a pinned pool or RAM store,
-  `ngram-placement: auto`'s RAM test and `ngram-warm` all use it. It was 24 GiB in the engine until
-  `ernie-fixab-034`.
+- **One Windows host budget** (`win/os/host_budget.h` and `.cpp`) serves planning, process per
+  card, Fleet and live HIP pins. `win/os/host_budget_win32.cpp` reads the machine; the decisions
+  use snapshots, the policy in `core/device/host_policy.h` and the cap in `core/device/pin_cap.h`.
+  `Known(0)` means no room. `Unknown` means the reading failed, not `Unbounded` (no such limit).
+  The C pin-limit query still returns -1 when it has no numeric limit. Never try to raise a cap.
+- **The floor is Windows' Available RAM** after Windows, apps and the server. Pins are not available.
+  Engine admission, automatic n-gram placement and warming keep at least 6 GiB free;
+  `--host-headroom-mib` can only raise the floor.
+- **Fleet keeps a separate 8 GiB floor** for loads and parking. Its soft budget is `memory.host-mib`
+  or 75% of host RAM, capped by the process pin limit. A forced load may bypass the soft budget,
+  not the pin limit or the floor. Each wait checks Available again, accounts for outstanding
+  reservations and counts the load's staging space once.
 
 ## 2. Where a model's weights can live
 
@@ -65,6 +70,25 @@ Each GPU has a "shared GPU memory" budget that Windows sets from installed RAM (
 per GPU). Brilliance reads it per card (`DXGI QueryVideoMemoryInfo`, non-local segment) and, if no
 adapter answers, uses WDDM's rule: `min(0.8 x RAM, max(RAM - 16 GiB, RAM / 2))`. On the test machine that is
 99.67 GiB per card. On a 192 GB machine it was 153 GiB.
+
+The figure DXGI states sits about 0.75 GiB under that rule: 99.67 against 100.42 GiB on the test
+machine (125.52 GiB usable), and 15.20 against 15.95 GiB on issue #23's PC (31.9 GiB usable, an
+RX 9070 XT). HIP uses the smallest budget returned for the visible cards matched by adapter LUID.
+Divide by the number **visible**, not just those selected, subtract the 2 GiB margin and apply any
+lower override. `hb::planning_cap` keeps another 1 GiB for the load's staging windows, leaving about
+11.8-12.2 GiB at one card on a 32 GB PC (31.1-31.9 GiB usable). Everything a profile pins counts
+against it: the host pool plus the tables placed in it (token embedding, encoder towers), the prefix
+cache's host tier, the checkpoint slots and the host activation arenas. A `-16g` profile stays at
+least 0.75 GiB under the low end (pin23, `artifacts\pm\r2026-12\pin23\REPORT.md`).
+
+Planning checks system commit as well as Available. Under a Windows job-object limit, the start
+must also fit alongside the process's private commit, including the charge for planned `hipMalloc`
+pools. An unavailable private-commit reading refuses that check; no active limit needs no reading.
+
+At pin time the cap is cached but Available is read again. The live check keeps 1 GiB of physical
+RAM in reserve, distinct from the load floor and staging space. Unreadable Available refuses the
+pin. Only the live path may proceed without either DXGI or a WDDM estimate: it logs a warning
+and still enforces any lower override, physical check and PPC ledger. See [the refusal codes](MEMORY.md#3-the-budget-windows-gives-pinned-memory).
 
 ### 3.2 How a pin is charged (measured 2026-11-30)
 
@@ -140,7 +164,8 @@ opt-in, on named profiles. The user-facing description is `win/SUPPORT.md`, "One
   `serve-bg.ps1 -Ppc`); `BRILLIANCE_PPC=0` keeps one process whatever the profile says. Off, none of
   the PPC code runs (main.cpp's switch is one call).
 - **Per process:** each rank's pin cap is its one card's budget less 2 GiB (97.67 GiB on the test
-  machine).
+  machine). The advisor uses the visible count for its single-process comparison. During PPC
+  agreement each rank posts its actual cap, and all ranks use rank 0's Available reading.
 - **The job pin limit:** `server.ppc-pin-limit-gib` and `BRILLIANCE_PPC_PIN_LIMIT_GIB`, **the lower
   wins**. It only lowers the default (the ranks' caps added up, and Available less the floor and the
   processes' allowances); a larger value is clamped with a warning. Enforced twice: at the PINS
@@ -340,6 +365,19 @@ Across several one-card processes (PPC), the total is set by RAM, not the budget
 - Close games and other GPU applications before loading a big model: they hold VRAM, and on
   2026-11-29 a game on one card stalled a server's card listing.
 
+**When other programs use the serving card.** Desktop prefers the matching `-16g` layout for a
+shared model file on a 16 GB card. If a single discrete card cannot fit a tiered expert profile
+beside other programs, the engine first tries fewer concurrent requests, then a shorter context
+for one request. It keeps at least 16,384 tokens (or the requested length if smaller), enough for
+the Desktop agent's roughly 9K starting prompt and room for a turn. It never edits the profile.
+
+If that still cannot fit, Qwen4-35B and Inkling 2 Mini can read eligible experts directly from the
+original `.rad` file. No second model file is written. With that fallback the engine tries the
+longest context again for one request. **Disk reads can make responses much slower.** To refuse
+instead, put `weights-disk-tier: false` in the model's profile settings. The startup log and Desktop
+report any adjustment. On `/v1/models` the loaded model's `max_model_len` is the actual context;
+`capabilities.max_num_seqs` and `capabilities.vram_fit_notice` describe an adjusted load.
+
 ## 7. Rules for agents
 
 - Never set `BRILLIANCE_PIN_LIMIT_GIB` above the computed cap and never write code that pins past it.
@@ -360,7 +398,7 @@ Across several one-card processes (PPC), the total is set by RAM, not the budget
 - PPC-1: the plan `2026-11-30-1452-ppc-plan-034.md`; the stage reports `2026-11-30-1753-ppc4-procs.md`,
   `2026-11-30-1756-ppc5-life.md`, `2026-11-30-1807-ppc4-engine.md`, `2026-11-30-1905-ppc6-ernie.md`
   and ppc7's; `artifacts\pm\r034\ppc4e\prefill-findings.md`.
-- Code: `win/device/hipnative.cpp` (the pin ledger and cap), `core/config.cpp`
+- Code: `win/os/host_budget.cpp` (decisions), `win/device/hipnative.cpp` (live pins), `core/config.cpp`
   (`--host-headroom-mib`, `--host-pool-mib`); PPC-1 in `core/ppc/` (`job.h` the opt-in, limits and
   admission; `ctl.h` the control section; `supervise.h` the supervisor and machine report; `life.h`
   stops, faults and the last resort; `advise.h` the advisor) and `core/engine_ppc.cpp`.

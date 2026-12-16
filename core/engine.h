@@ -37,7 +37,7 @@
 #include "sched/draft_depth.h"       /* --draft-depth adaptive: the stop rule */
 #include "sample/vocab_view.h"
 #include "runtime/rank_barrier.h"
-#include "pipe_tokens.h"
+#include "pipe_tokens.h"  // PP2XTP2: hugypufy
 #include "text/tokenizer.h"
 #include "format/radfile.h"
 #include "format/table_copy.h"
@@ -60,7 +60,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
-#include <unordered_map>
+#include <unordered_map>  // PP2XTP2: hugypufy
 
 namespace rad {
 
@@ -73,7 +73,7 @@ void sweep_buffers_trim();
 class Kld;
 class StallWatch;
 namespace gen { class Driver; class AudioDriver; class VideoDriver; class ShapeDriver; class FilterDriver;
-                struct IPassDriver; }
+                class RestorationDriver; struct IPassDriver; }
 namespace server { class Sink; class Front; class Server; }
 struct TierPump;
 struct TierJob;
@@ -87,9 +87,18 @@ struct VocabWindow; /* sample/sampler.h */
 struct WeightFootprint;   /* place/planner.h */
 
 struct EngineMemoryTestAccess;
-struct PipeTokens;   /* core/pipe_tokens.h: the pipeline-parallel prototype's token relay */
+struct PipeTokens;   /* PP2XTP2 (hugypufy): core/pipe_tokens.h: the pipeline-parallel prototype's token relay */
 
 class RouteTrace;
+
+/* How far start() has come: preparing until the weights are read, reading them, then starting
+ * (the cache, the contexts, the vocabulary) until it serves. `total` is what the read takes from
+ * the container, or hands its workers from a checkpoint, and is 0 until that is known. */
+struct LoadProgress {
+    enum Phase { kPreparing = 0, kReading, kStarting };
+    std::atomic<int>     phase{ kPreparing };
+    std::atomic<int64_t> read{ 0 }, total{ 0 };
+};
 
 class Engine {
 public:
@@ -215,6 +224,7 @@ public:
     int64_t expert_flex_wanted() const { return xflex_want_.load(std::memory_order_acquire); }
     /* True once serve() has attached to its front (or listens): the model takes requests. */
     bool serving() const { return serving_.load(std::memory_order_acquire); }
+    const LoadProgress& load_progress() const { return load_progress_; }
 
     /* --debug-graph and friends: print everything declare and plan learned, without serving. A
      * first-class mode rather than a verbose-flag side effect, so what runs is always visible. */
@@ -479,6 +489,7 @@ private:
     void phase_done(const char* what, uint64_t since_ns) const;
     /* B-03: " (at y.y s)" since the start, for the lines that give their own duration. */
     std::string at_now() const;
+    LoadProgress          load_progress_;
     std::vector<std::thread>           rank_threads_;
 
     Config cfg_;
@@ -1083,8 +1094,18 @@ private:
         int32_t tok   = -1;
         float   boost = 0.0f;
     };
+    struct TgatePidSlot {
+        uint64_t req_id = 0;
+        bool     valid  = false;
+        float    prev_e[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES] = {};
+        float    pid_u[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES]  = {};
+        float    u_max[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES]  = {};
+    };
     void stage_think_exit_rows(const StepPlan& plan, const StepOut& so);
     int  issue_think_exit_rows(Rank& r);
+    bool think_exit_needs_pid() const;
+    int  tgate_pid_probe_issue(const RadBatch* b, const StepOut& so);
+    void tgate_pid_probe_take(const StepPlan& plan, const StepOut& so);
     int  collect_scored_rows();
 
     /* Gate for the sampler's host work, which runs while the device executes the model.
@@ -1222,6 +1243,7 @@ private:
     gen::VideoDriver*                 vid_gen_ = nullptr;
     gen::ShapeDriver*                 shp_gen_ = nullptr;
     gen::FilterDriver*                flt_gen_ = nullptr;
+    gen::RestorationDriver*           restoration_ = nullptr;
     int  gen_loop();
     /* Zeroes the state slots the KV manager granted since the last step, on every rank's stream,
      * before the step or pass that first reads them: the loop clears for a step it releases
@@ -1236,8 +1258,9 @@ private:
     /* The pipeline-parallel prototype (RADIANCE_PIPE_STAGE): this engine's role -- 0 none, 1 the
      * first stage, which takes the last stage's tokens in place of its own, 2 the last, which
      * gives them -- looked for at the first step with a logit row; negative when it cannot serve
-     * one. */
-    int  pipe_role();
+     * one. pipe_is_first_stage() parses RADIANCE_PIPE_STAGE without opening the token relay. */
+    static bool pipe_is_first_stage();  // PP2XTP2: hugypufy
+    int  pipe_role();  // PP2XTP2: hugypufy
     int                         pipe_role_ = -1;
     std::unique_ptr<PipeTokens> pipe_tok_;
     /* Brilliance (0.4.2): the stages' control on Windows (arch/common/rad_pipe_link.h): this
@@ -1500,7 +1523,7 @@ private:
     int  ckpt_stage_open();
     /* Before a step: a step with a checkpoint inside it arms every rank's Ctx
      * (Ctx::set_ckpt_snap); every other step disarms them. */
-    int  ckpt_stage_arm(const RadBatch* b, const StepPlan& plan);
+    int  ckpt_stage_arm(const RadBatch* b, const StepPlan& plan);  // PP2XTP2: hugypufy
     /* A tree drafter (rad_drafter_tree), driven on the card only: ADV_BTAKE takes its parents,
      * ADV_COMPACT moves the accepted path's K and V after the acceptance, and ADV_CTXTREE stages
      * the context pass by that path. */
@@ -1598,10 +1621,16 @@ private:
      * tiers' copy staging, the second compute lane's queue). Bring-up's final VRAM reading is
      * checked against both. */
     int64_t  late_step_bytes_ = 0;
+    int64_t  late_step_host_bytes_ = 0;
     int64_t  late_lazy_bytes_ = 0;
     /* Brilliance: every other process's use of each rank's card when the budget read it (plan()),
      * rank order; the settle check compares a later reading with it (mem/vram_others.h). */
     std::vector<VramHolders> vram_others_read_;
+    std::string vram_fit_notice_;
+    /* Brilliance (issue #22): per rank, what other processes held beyond the card's free reading at
+     * the budget read (vram_held_call), which the budget counted as already held. The settle check
+     * takes the same figure, read again, off the card's free reading. */
+    std::vector<int64_t> vram_hidden_;
     /* Linear-state snapshot store: pinned host memory (or NVMe sparse file with a 2-slot pinned
      * staging ring when --checkpoint-dir is set), --checkpoint-slots slots, each holding every
      * rank's shard of one snapshot (KVManager::set_checkpoint_store). Off the card because no
@@ -1668,6 +1697,14 @@ private:
     std::vector<RadControlVector>  cvec_views_;
     CvecCastState                  cvec_cast_;
     std::vector<ThinkExitRow>      think_exit_rows_;
+    /* Double-buffered pinned host shadow of rank 0's tgate_pid_state so an issued-ahead step
+     * never races with the async D2H copy of the step being collected. */
+    float*                         tgate_pid_host_[2]      = { nullptr, nullptr };
+    int64_t                        tgate_pid_floats_       = 0;
+    int64_t                        tgate_pid_max_slots_    = 0;
+    int                            tgate_pid_wr_           = 0;
+    bool                           tgate_pid_issued_       = false;
+    std::vector<TgatePidSlot>      tgate_pid_slots_;
     /* Null without --control-vector-slots. With them `cvec_` is the whole [slots, layers, n_embd]
      * table, scale 1 at every layer above 0, and cvec_salt_ is 0: each request carries its own. */
     std::unique_ptr<CvecSlots>     cvec_slots_;

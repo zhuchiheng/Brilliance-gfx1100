@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "../device/host_policy.h"
 
 namespace rad {
 namespace ppc {
@@ -77,8 +78,8 @@ bool ppc_wanted(bool yaml_on, const char* env, std::string* said, std::string* b
 /* ------------------------------------------------------------------ memory figures */
 
 /* hipnative.cpp's per-process pin margin, and the owner's host-RAM floor (2026-11-30). */
-constexpr int64_t kPinMargin    = 2 * kGiB;
-constexpr int64_t kDefaultFloor = 6 * kGiB;
+constexpr int64_t kPinMargin    = hb::Policy{}.pin_margin;
+constexpr int64_t kDefaultFloor = hb::kDefaultHostFloor;
 /* The misc host allowance a rank plans beside its pools: the leader keeps the engine's 8 GiB
  * (place/host_admit.h, kHostMiscAllowance); a follower has no HTTP, no scheduler and no requests
  * (est. 2 GiB, audit R6; ppc6 measures it). */
@@ -88,9 +89,12 @@ constexpr int64_t kFollowerMisc = 2 * kGiB;
 constexpr int64_t kWindowsReserve = 4 * kGiB;
 constexpr int64_t kDefaultRingBytes = 4 * kMiB;
 
-/* What one process that sees `n_cards` cards may pin: the shared-memory budget / n - 2 GiB
- * (hipnative.cpp's PinLedger). 0 when nothing; -1 when the budget is unknown (< 0). */
-int64_t one_process_cap(int64_t budget, int n_cards);
+/* What one process that sees `n_cards` cards may pin: the shared-memory budget / n - 2 GiB, by the
+ * runtime's own arithmetic (core/device/pin_cap.h, choose_pin_limit). 0 when nothing (no room, not
+ * "no limit"); -1 when the budget is unknown (<= 0). */
+int64_t one_process_cap(int64_t budget, int n_cards, int64_t ram_total = -1, const char* override_gib = nullptr);
+inline constexpr int64_t kUnknownRankCap = -2;
+inline constexpr const char* kVisibility = "assuming only the chosen cards are visible, as serve.ps1 and the supervisor arrange";
 
 /* The host-RAM floor: kDefaultFloor, or BRILLIANCE_PPC_RAM_FLOOR_GIB (`env`) when higher. A value
  * lower than the default, or unreadable, is reported in `said` and ignored. */
@@ -110,10 +114,11 @@ struct PinLimitIn {
     int64_t     sum_caps = -1;       /* the ranks' own caps, summed; < 0 unknown */
     int64_t     avail = -1;          /* Available RAM now; < 0 unknown */
     int64_t     floor = kDefaultFloor;
+    bool        unbounded_caps = false;
     int64_t     pageable = 0;        /* the job's pageable plan: RAM stores, scratch, misc */
 };
 struct PinLimit {
-    int64_t     bytes = -1;          /* the job's limit; -1 when nothing bounds it (all unknown) */
+    int64_t     bytes = -1;          /* the job's limit; -1 when a required reading is missing */
     int64_t     deflt = -1;          /* the default before the operator's values */
     std::string source;              /* "default", "ppc-pin-limit-gib", "BRILLIANCE_PPC_PIN_LIMIT_GIB" */
     bool        clamped = false;     /* an operator's value was above the default */
@@ -138,7 +143,7 @@ struct RankPlan {               /* 64 B, posted as-is in the PINS agreement */
     int64_t ram_store = 0;      /* pageable RAM the expert RAM store will hold */
     int64_t scratch = 0;        /* loader and relayout transients (pageable) */
     int64_t misc = 0;           /* the misc allowance (kLeaderMisc / kFollowerMisc) */
-    int64_t proc_cap = -1;      /* this process's own pin cap; <= 0: none known */
+    int64_t proc_cap = -1;      /* -1 unbounded, kUnknownRankCap unreadable, 0 no room */
     int64_t pinned_now = 0;     /* already pinned by THIS process at the agreement: its mailbox
                                  * registrations (charged once per process that registers a
                                  * section) and kernel tables. Counted in the job's pins and the
@@ -152,7 +157,7 @@ struct JobAdmitIn {
     int64_t shared = 0;         /* pins counted once for the whole job (none today: a mailbox
                                  * section is charged to each rank that registers it, so it is
                                  * in each rank's pinned_now) */
-    int64_t limit = -1;         /* the job pin limit (resolve_pin_limit); <= 0: none */
+    int64_t limit = -1;         /* the job pin limit (resolve_pin_limit); < 0: none, 0: no room */
     int64_t avail = -1;         /* Available RAM; < 0: unknown, which refuses */
     int64_t floor = kDefaultFloor;
 };

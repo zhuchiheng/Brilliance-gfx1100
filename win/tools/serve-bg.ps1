@@ -12,6 +12,9 @@
   -Ppc (or server.process-per-card: true in the profile) starts a process-per-card job: the process
   id printed is its supervisor's, rank 0 logs to -Log and rank r to <Log without .log>.rank<r>.log,
   and stop-server.ps1 with that id stops the whole job.
+  Paths: the command runs under cmd /v:on (below), so a '!' or a '%name%' in the -Bin, -Config or -Log
+  path is expanded by cmd and the server would not start. Such a path is refused before the start:
+  exit 2 with "serve-bg: stopped: Brilliance can't start from a folder whose path contains ! or %".
 .EXAMPLE
   powershell -File tools\serve-bg.ps1 -Bin bin -Config profiles\qwen27-preview.yaml -Log logs\serve.log -Devices 2
 #>
@@ -32,6 +35,14 @@ $Config = (Resolve-Path $Config).Path
 # The log's full path first, against this PowerShell's location (a bare `srv.log` has no parent of
 # its own, and New-Item refuses the empty one), then its folder.
 $Log = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Log)
+# cmd /v:on (below) would expand a '!' or '%' in these paths, and the server would not start: refuse
+# before anything runs, in words the Desktop's load-failure reader maps (load_failures.py, "path").
+foreach ($path in @($Bin, $Config, $Log)) {
+  if ($path.IndexOfAny([char[]]'!%') -ge 0) {
+    Write-Host "serve-bg: stopped: Brilliance can't start from a folder whose path contains ! or %: $path. Move or rename the folder."
+    exit 2
+  }
+}
 New-Item -ItemType Directory -Force ([IO.Path]::GetDirectoryName($Log)) | Out-Null
 # Without -RadianceHome the engine finds its plugin home beside itself: share\radiance in a
 # package, radiance_home in a build tree.

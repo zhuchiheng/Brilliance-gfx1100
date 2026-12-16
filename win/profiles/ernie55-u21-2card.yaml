@@ -1,0 +1,90 @@
+# Brilliance profile: ernie55-u21-2card, ERNIE-5.5-Flash-Preview in Changlang1's mixed-rate u21 container
+# on TWO Radeon AI PRO R9700s (TP2), one process, with the bundled DSpark drafter. Preview.
+#
+# The model file: Changlang1/ernie55-u21 on Hugging Face (revision 458a41567d), ernie55-u21.rad,
+# 130,392,658,240 bytes (121.44 GiB), SHA-256
+# 12cd69d098a2dc52c3ce2ddc78d746bed637d95019ba7b6a58cc62f60d9af4a0: 21% of the routed experts' weights
+# as GPTQ u4 and the rest u3 (two rates inside a layer), the router and output head as IQR8, the
+# attention compression projection in bf16, the rest of the trunk i8. The original ERNIE-5.5 licence
+# applies. The container carries no chat template, and neither does Changlang1's repository; Baidu's
+# baidu/ERNIE-5.5-Flash-Preview defines the format in Python (encoding_ernie.py, revision 32b76b6a), with no
+# Jinja file. ernie55-chat-template.jinja from eniga/ernie-5.5-flash-iqr-v4 (ernie55-2card-iqr's) serves
+# it: byte-identical to Radiance's deploy/chat-templates/ernie55-chat-template.jinja (SHA-256 230783d3...),
+# and it renders the same text as Baidu's encoder on ten conversations (system, thinking on, off and low,
+# tools, tool calls and results, history with reasoning, Chinese), with the tool JSON in the caller's key
+# order (Baidu's encoder sorts the keys by default; that is the only difference).
+# brilliance-fetch: Changlang1/ernie55-u21 458a41567d
+#
+# The settings follow RadianceErnie55's 2-card configuration (configs/ernie55_2x_r9700_c1_200k.yaml, by
+# Code000-211), fitted to Windows:
+#   kernels: libr4d_ernie55,libr4d,spechub   ERNIE's own card kernels (RadianceErnie55's libr4d_ernie55),
+#                                 libr4d for the rest and the collectives, and spechub for the drafter's coupled verify
+#                                 (draft-coupling: on needs its mtp_couple_propose).
+#   tp: 2, tp-wire: exact, p2p: off   the collectives through pinned host memory and the acknowledged
+#                                 resend exchange (no peer-to-peer on Windows).
+#   placement: expert_tiered,     attention and half the routed experts on each card; the experts that do
+#   shard-trunk: on, shard-attn: on   not fit go to the pinned pool, then to RAM.
+#   host-pool-mib: 40960          a 40 GiB pinned pool. One process that sees two cards may pin 47.83 GiB on
+#                                 the test machine; the fork's 90 GiB pool cannot be pinned on Windows, and
+#                                 the limit is never raised.
+#   weights-disk-tier: true,      the experts past the pool are held in ordinary RAM and copied to the card
+#   expert-ram-mib: 36864         when a step routes to them (as ernie55-2card-iqr, which the same memory
+#                                 shape served).
+#   embedding-placement: ram      the 1.57 GiB embedding table in host RAM, so the card keeps experts.
+#   kv-cache-dtype: bf16          the fork's default: keeps DSpark's acceptance on long decode.
+#   max-model-len 200000 x 1      the fork's context and one sequence.
+#   max-num-batched-tokens 8192,  the fork's prefill shape (spans of two chunks, a checkpoint every 4096
+#   checkpoint-interval 4096,     tokens).
+#   prefill-span: 2
+#   num-speculative-tokens: 7,    DSpark's seven-token block with the fork's drafting settings: hybrid
+#   draft-hybrid/coupling: on,    drafting, coupled verification, traversal verify and an adaptive depth that
+#   draft-verify: traversal,      stops at 0.65 acceptance.
+#   draft-depth: adaptive, draft-depth-stop: 0.65
+#   deterministic: true           placement fixed at load.
+#
+# Opt-ins this build adds for ERNIE (all off here; SUPPORT.md lists them): RADIANCE_ERNIE_PIPE (the fork's
+# two-piece pipelined prefill, on by default there), RADIANCE_ERNIE_DSA_ONLY_I8, RADIANCE_ERNIE_PART_BF16,
+# RADIANCE_MLA_PROJECT_WMMA.
+#
+# The cards: name the two with -Bus (the pair on the widest links):
+#   .\serve.ps1 ernie55-u21-2card -Bus 3,9
+#   .\serve.ps1 ernie55-u21-2card -Bus 3,9 -Fetch    fetch the repository if it is not whole, then serve
+#
+# Loopback only and no key. To serve the local network: .\serve.ps1 ernie55-u21-2card -Bus 3,9 -Listen 0.0.0.0
+# -ApiKey env:NAME (or -ApiKey off), and allow the port for the private network only.
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d_ernie55,libr4d,spechub
+scheduler:
+  load-timeout: 1200s
+models:
+  ernie-5.5-flash-u21:
+    model: D:/models/hf/Changlang1/ernie55-u21/ernie55-u21.rad
+    override-chat-template: D:/models/hf/eniga/ernie-5.5-flash-iqr-v4/ernie55-chat-template.jinja
+    # brilliance-fetch-template: eniga/ernie-5.5-flash-iqr-v4 4bc4c697c62567188c59dd3d77f0566039d6f695 ernie55-chat-template.jinja
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    shard-trunk: on
+    shard-attn: on
+    host-pool-mib: 40960
+    weights-disk-tier: true
+    expert-ram-mib: 36864
+    embedding-placement: ram
+    kv-cache-dtype: bf16
+    max-num-seqs: 1
+    max-model-len: 200000
+    max-num-batched-tokens: 8192
+    checkpoint-interval: 4096
+    prefill-span: 2
+    prefix-cache-mib: 0
+    num-speculative-tokens: 7
+    draft-hybrid: on
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-stop: 0.65
+    deterministic: true
+    weight-prefetch: off

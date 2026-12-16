@@ -24,6 +24,10 @@ repository's README.md. For each one this checks:
     profile's marked comment lines) and nothing the code no longer reads, each with a `file:line`
     that names it (settings_in_code, reference_findings). --fix-reference-lines rewrites the cited
     lines that have moved.
+  - with --release (release step 2): no `<!-- FILL -->` placeholder is left, and the release version
+    (BRILLIANCE_VERSION in win/cmake/RadWindows.cmake) is a ship date, YYYY.MM.DD after 0.4.6, that
+    README's first "What's new in" heading, README's Status line and PREVIEW's title all name
+    (win/tools/set-version.py --check makes the same check).
 
 Errors exit 1; warnings are printed and exit 0. Reads files only: no GPU, no network. Lowers its
 own priority to below normal on Windows. Standard library only.
@@ -49,14 +53,22 @@ RELEASE_DOCS = [
     ("win/SERVICE.md", "docs/SERVICE.md"),
     ("win/DASHBOARD.md", "docs/DASHBOARD.md"),
     ("win/AGENT-INSTRUCTIONS.md", "docs/AGENT-INSTRUCTIONS.md"),
+    ("win/rdna4/VALIDATE-RDNA4.md", "docs/VALIDATE-RDNA4.md"),
+    ("win/rdna4/VALIDATE-GFX1200.md", "docs/VALIDATE-GFX1200.md"),   # the 0.4.5 name: points at VALIDATE-RDNA4.md
     ("win/SERVER.md", "docs/SERVER.md"),
     ("win/TERMS-OF-USE.md", "docs/TERMS-OF-USE.md"),
+    ("docs/LOOP.md", "docs/LOOP.md"),
+    ("docs/HC-CASCADE.md", "docs/HC-CASCADE.md"),
     ("win/model-licenses/index.md", "share/doc/radiance/model-licenses/index.md"),
     ("win/tools/stacks/README.md", "tools/STACKS.md"),
     ("win/licenses/THIRD-PARTY.md", "share/doc/radiance/third_party/THIRD-PARTY.md"),
     ("NOTICE", "share/doc/radiance/NOTICE"),
 ]
 PACKAGE_DOC_PATHS = {d: pkg for d, pkg in RELEASE_DOCS if pkg}
+# The GPU targets the package is built for (0.4.5 on: one package, a code object per chip in every
+# GPU module; MANIFEST.json's toolchain.gpu_targets). win/tools/package_audit.py holds the package to
+# exactly these. The separate gfx1200 preview ZIP (a "variant") is retired.
+PACKAGE_GPU_TARGETS = ("gfx1201", "gfx1200")
 PROFILE_DIR = "win/profiles"          # shipped as profiles/; their comments are checked too
 
 # What the package carries, by package path, mapped to its source in the repository. Paths under
@@ -74,6 +86,10 @@ PACKAGE_FILES = {
     "tools/pipe_proxy.py": "win/tools/pipe_proxy.py",
     "tools/reload-server.ps1": "win/tools/reload-server.ps1",
     "tools/support-report.ps1": "win/tools/support-report.ps1",
+    # The RDNA4 consumer-card validation kit (its guide is docs/VALIDATE-RDNA4.md, a release document),
+    # and its 0.4.5 name, which runs it with the same arguments.
+    "tools/validate-rdna4.ps1": "win/rdna4/validate-rdna4.ps1",
+    "tools/validate-gfx1200.ps1": "win/rdna4/validate-gfx1200.ps1",
     "tools/goose/LICENSE.txt": None,
     "libexec/brilliance/support-v1.json": "win/support/contract/v1/policy.json",
     "libexec/brilliance/hfget.ps1": "win/libexec/hfget.ps1",
@@ -87,6 +103,13 @@ PACKAGE_FILES = {
     "share/doc/radiance/model-licenses": "win/model-licenses",
     "share/radiance": None,
     "share/radiance/recipes": None,
+    # The Looper's plugin home (docs/LOOP.md): its qwen4exp_fp8 build and loopk, from the build.
+    "share/radiance-looper": None,
+    # ERNIE-5.5's plugin home (plugin/ernie55): libr4d_ernie55, from the build.
+    "share/radiance-ernie55": None,
+    # RadianceQwen4's plugin home (plugin/qwen4): libr4d_qwen4, from the build.
+    "share/radiance-qwen4": None,
+    "share/radiance-opencast": None,
     "profiles": "win/profiles",
     "bin": None,
     "tools": None,
@@ -96,6 +119,7 @@ BIN_NAMES = {
     "radiance.exe", "radiance.map", "brl-stacks.exe", "rad-export", "rad-export.cmd", "rad-convert.exe",
     "amdhip64_7.dll", "amd_comgr.dll", "rocm_kpack.dll", "libomp.dll", "avcodec-62.dll",
     "avformat-62.dll", "avutil-60.dll", "swresample-6.dll", "swscale-9.dll",
+    "device_test.exe",   # the GPU package's RDNA4 validation kit runs it
 }
 
 # Internal material: (pattern, what it is). Matched against each line, case-sensitive.
@@ -244,6 +268,8 @@ def check_tick(root, doc, n, tok, rep):
         return
     if t.startswith("share/radiance/") and not t.startswith("share/radiance/recipes"):
         return
+    if t.startswith(("share/radiance-looper/", "share/radiance-ernie55/", "share/radiance-qwen4/", "share/radiance-opencast/")):
+        return
     if t.startswith("share/radiance/recipes/"):
         # The build installs data/recipes as share/radiance/recipes (win/cmake/RadWindows.cmake),
         # so a recipe a document names must be one in data/recipes.
@@ -304,7 +330,7 @@ REFERENCE_DOC = "REFERENCE.md"
 # the tools are built from), less the test and repro trees, which configure tests, not the product.
 ENV_C_TREES = ("core", "libr4d", "libhalo", "libr3d", "libquant", "libavx", "libref", "arch", "plugin",
                "win/device", "win/os", "win/compat", "win/diag", "tools")
-ENV_C_SKIP_DIRS = ("repro", "tests", "ktq_tests", "investigations", "fixtures")  # ktq_tests: radiance-ktq's vendored test harness (RAD_TEST_*)
+ENV_C_SKIP_DIRS = ("repro", "tests", "investigations", "fixtures")  # "tests" also skips radiance-ktq's vendored test harness (plugin/ktq/common/tests, RAD_TEST_*)
 ENV_TEST_TREES = ("tests", "win/tests")
 # The Windows scripts a user, an operator or a developer runs; the CMake files the build reads;
 # the shipped Python tools.
@@ -318,6 +344,7 @@ SCRIPTS = {
     "serve-pipe.ps1": "win/tools/serve-pipe.ps1",
     "reload-server.ps1": "win/tools/reload-server.ps1",
     "hfget.ps1": "win/libexec/hfget.ps1",
+    "validate-rdna4.ps1": "win/rdna4/validate-rdna4.ps1",
 }
 # serve.ps1's own libraries (-Update and the notice; user/settings.json and -Setup): their parameters
 # are serve.ps1's, but the variables they read are listed like the scripts'.
@@ -663,7 +690,7 @@ def shipped_docs_from_package(root):
     p = os.path.join(root, "win/package.ps1")
     with open(p, encoding="utf-8") as f:
         for line in f:
-            if not line.startswith("Copy-Item"):
+            if not line.lstrip().startswith("Copy-Item"):
                 continue
             m = re.search(r"'([^']+\.md)'", line)    # the first is the source; a second, the name in the package
             if m:
@@ -756,13 +783,37 @@ def check_release_placeholders(doc, numbered_lines, rep):
             rep.err("%s:%d" % (doc, n), "placeholder left for the release: %s" % line.strip()[:110])
 
 
+def check_release_version(root, rep):
+    """--release: the version is a ship date and the release documents name it (date versions after
+    0.4.6; the owner, 2026-12-12). The rule and the places are win/tools/set-version.py's."""
+    sv_path = os.path.join(root, "win", "tools", "set-version.py")
+    if not os.path.isfile(sv_path):
+        return
+    spec = importlib.util.spec_from_file_location("set_version", sv_path)
+    sv = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sv)
+    bv = sv.load_brl_version()
+    try:
+        ver = sv.current_version(root)
+    except SystemExit as e:
+        rep.err(sv.CMAKE, str(e))
+        return
+    if bv.date_of(ver) is None:
+        rep.err(sv.CMAKE, "BRILLIANCE_VERSION %s is not a ship-date version (YYYY.MM.DD); set it with "
+                          "win/tools/set-version.py" % ver)
+    for what, rel, found in sv.doc_versions(root):
+        if found != ver:
+            rep.err(rel, "%s names %s, not the release %s (BRILLIANCE_VERSION)" % (what, found or "no version", ver))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--root", default=".", help="the repository root (default: .)")
     ap.add_argument("--fix-reference-lines", action="store_true",
                     help="rewrite REFERENCE.md's Read at lines that have moved, then check")
     ap.add_argument("--release", action="store_true",
-                    help="also refuse every <!-- FILL --> placeholder in the release documents (release step 2)")
+                    help="also refuse every <!-- FILL --> placeholder in the release documents, and check that "
+                         "README and PREVIEW name the release's ship-date version (release step 2)")
     a = ap.parse_args()
     lower_priority()
     root = os.path.abspath(a.root)
@@ -776,7 +827,8 @@ def main():
     profile_names = {f[:-5] for f in profiles}
     # Every variable the code names, and those the settings scan finds read (the test trees too).
     vars_in_code = code_vars(root) | set(settings_in_code(root).get("env", {}))
-    docs = [(d, False) for d, _ in RELEASE_DOCS] + [("%s/%s" % (PROFILE_DIR, f), True) for f in profiles]
+    docs = [(d, False) for d, _ in RELEASE_DOCS] + \
+        [("%s/%s" % (PROFILE_DIR, f), True) for f in profiles]
     pending_seen = set()
 
     for doc, is_profile in docs:
@@ -820,6 +872,8 @@ def main():
     if os.path.isfile(os.path.join(root, KNOWN_ISSUES_DOC)):
         check_known_issues(lines_of(root, KNOWN_ISSUES_DOC), rep)
     check_reference(root, rep, fix_lines=a.fix_reference_lines)
+    if a.release:
+        check_release_version(root, rep)
 
     # The release's step-4 loads are README's recommended quants (win/tools/recommended_quants.py; the owner,
     # 2026-12-06): every family row must name an existing profile in the shipped profile-scope and directory.

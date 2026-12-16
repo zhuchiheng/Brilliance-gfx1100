@@ -57,6 +57,12 @@
 #   max-num-batched-tokens: 2048  prefill steps of up to 2,048 tokens.
 #   prefix-cache-mib: (unset)     the prefix cache's host tier is not carried between processes yet,
 #                                 so process-per-card refuses it; the prefix cache on the cards stays.
+#   expert-split: (unset)         at TP4 ERNIE's port splits the routed experts by width here too (every rank
+#                                 attends and nothing is on the drive tier), which makes each rank read much
+#                                 more of the container at start; expert-split: 128,128,128,128 gives whole
+#                                 experts. Neither its start nor its decode was measured on this container; on
+#                                 the IQ3R-S container whole experts started in about 26 s against 76-80 s but
+#                                 decoded about 9% slower (ernie55-4card-iq3rs-ppc-dspark).
 #   num-speculative-tokens: 7     the bundled DSpark drafter (process-per-card carries a drafter since
 #   draft-window: adaptive        0.4.1), up to 7 drafts a step, each request's window following its
 #                                 acceptance and the measured step cost. Checked by ppcdraft-041
@@ -108,7 +114,7 @@
 server:
   host: 127.0.0.1
   port: 8000
-  kernels: libr4d
+  kernels: libr4d_ernie55,libr4d
   process-per-card: true
   ppc-pin-limit-gib: 100
 scheduler:

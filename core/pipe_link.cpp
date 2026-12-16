@@ -2,4 +2,4 @@
  * 2xTP2 pipeline prototype's control, doorbells and sections) for the engine and every host of
  * it. A source of its own: it includes <windows.h>, which no engine header may. */
 #define RAD_PIPE_LINK_IMPL
-#include <arch/rad_pipe_link.h>
+#include <arch/rad_pipe_link.h>  // PP2XTP2: Brilliance

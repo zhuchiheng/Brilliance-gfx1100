@@ -99,9 +99,9 @@ def run(folder):
             status("draining", "Stopping the benchmark model.", selected_id)
             while not app.shutdown():
                 waited = True
-                status("draining", "Radiance is still running. The runner will retry graceful stop.", selected_id)
+                status("draining", "The engine is still running. The runner will retry a graceful stop.", selected_id)
                 time.sleep(15)
-    complete = "BetterBench finished. Radiance stopped after a graceful retry." if waited else "BetterBench finished."
+    complete = "BetterBench finished. The engine stopped after a graceful retry." if waited else "BetterBench finished."
     status("failed" if error else "done", error or complete, selected_id)
     print(f"RESULT betterbench {'fail' if error else 'pass'} {error}", flush=True)
     return int(bool(error))

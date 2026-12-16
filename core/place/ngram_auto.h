@@ -43,15 +43,23 @@ constexpr int64_t kNgramPinShareDiv = 4;
 inline int64_t ngram_auto_margin(int64_t headroom) { return std::max(headroom, kHostRamFloor); }
 
 /* True when the memory available now, less what is still to be allocated and the margin, cannot
- * hold `need`. Unreadable memory (`avail` < 0) is not short: the other limits decide. */
+ * hold `need`. Unreadable memory (`avail` < 0) is short on Windows; elsewhere the other limits decide. */
 inline bool host_mem_short(int64_t avail, int64_t still, int64_t margin, int64_t need) {
+#if defined(_WIN32)
+    return !hb::fits(hb::reading(avail), margin, still, need);
+#else
     return avail >= 0 && avail - still - margin < need;
+#endif
 }
 
 /* True when a pin of `need` would pass the process's pin limit `cap` with `pinned` already held
- * and `still` more to be pinned. `cap` <= 0 is no limit. */
+ * and `still` more to be pinned. `cap` < 0 is no limit; 0 is no room (core/device/pin_cap.h). */
 inline bool pin_cap_short(int64_t cap, int64_t pinned, int64_t still, int64_t need) {
-    return cap > 0 && pinned + still + need > cap;
+#if defined(_WIN32)
+    return !hb::fits(hb::from_pin_limit(cap), pinned, still, need);
+#else
+    return cap >= 0 && pinned + still + need > cap;
+#endif
 }
 
 /* True when the table is too large a share of physical RAM to pin when the file would serve

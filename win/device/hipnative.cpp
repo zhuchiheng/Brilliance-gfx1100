@@ -34,13 +34,16 @@
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP && defined(_WIN32)
 
 #include "pin_ledger.h"
+#include "pin_snapshot.h"
 #include "stall_watch.h"
 #include "coll_trace.h"
+#include "transport.h"
 #include "device/aql.h"     /* the AQL test hooks this backend answers in aql.cpp's place */
 #include "device/cvt.h"     /* rad_cvt::pair_ok, for the converting copy */
 #include "rad_format.h"     /* RAD_ALIGN_POOL */
 #include "rad_internal.h"
 #include "os/os.h"
+#include "os/host_probe.h"
 #include "ppc/ctl.h"       /* Brilliance, PPC-1: the job-wide pin ledger */
 
 #include <windows.h>
@@ -439,13 +442,13 @@ bool card_has_room(int dev, int64_t bytes, const char* what) {
  * plugin ABI has no hook for a library to report those, so they are covered by the margin alone;
  * the ledger's library side stays at zero until such a hook exists (Brilliance 0.2.2 had one,
  * rad_kernel_pin_hooks, outside the upstream ABI). */
-constexpr int64_t kPinMargin = (int64_t)2 << 30;
+constexpr int64_t kPinMargin = kPinMarginBytes;   /* core/device/pin_cap.h, shared with the PPC advisor */
+static_assert(kPinMargin == hb::Policy{}.pin_margin);
 
 struct PinLimit {
-    int     devices = 0;
-    int64_t budget = -1;     /* the smallest visible device's shared budget, or Microsoft's formula */
-    int64_t limit = -1;      /* budget / devices - margin, or a lower BRILLIANCE_PIN_LIMIT_GIB; -1 unknown */
-    bool    from_env = false; /* the limit is BRILLIANCE_PIN_LIMIT_GIB's */
+    hb::Snapshot machine;
+    int64_t limit = -1;
+    bool    from_env = false;
     bool    read = false;
 };
 std::mutex g_pin_mu;
@@ -457,39 +460,39 @@ PinLimit   g_pin;
 const PinLimit& pin_limit_locked() {
     if (g_pin.read) return g_pin;
     g_pin.read = true;
-    int n = 0;
-    if (hipGetDeviceCount(&n) != hipSuccess) { clear_sticky(); n = 0; }
-    g_pin.devices = n;
-    int64_t b = -1;
-    for (int d = 0; d < n; ++d) {
-        const int64_t x = shared_budget(d);
-        if (x > 0 && (b < 0 || x < b)) b = x;
-    }
-    if (b < 0) {
-        /* No adapter answered: WDDM's own rule for the shared budget. */
-        const int64_t t = os::mem_info().total;
-        if (t > 0) b = std::min(t / 5 * 4, std::max(t - ((int64_t)16 << 30), t / 2));
-    }
-    g_pin.budget = b;
-    const char* e = std::getenv("BRILLIANCE_PIN_LIMIT_GIB");
-    const PinLimitChoice c = choose_pin_limit(b, n, kPinMargin, e);
-    g_pin.limit = c.limit;
-    g_pin.from_env = c.from_env;
-    if (c.invalid)
+    int devices = 0;
+    if (hipGetDeviceCount(&devices) != hipSuccess) { clear_sticky(); devices = 0; }
+    std::vector<int64_t> budgets;
+    for (int device = 0; device < devices; ++device) budgets.push_back(shared_budget(device));
+    const char* override_gib = std::getenv("BRILLIANCE_PIN_LIMIT_GIB");
+    g_pin.machine = hb::probe(devices, devices, budgets, override_gib);
+    const auto& machine = g_pin.machine;
+    const auto shared = hb::to_legacy_cap(machine.shared_budget);
+    const auto cap = hb::budget(machine, {}).proc_pin_cap;
+    g_pin.limit = hb::to_legacy_cap(cap);
+    if (g_pin.limit < 0 && machine.pin_override > 0) g_pin.limit = machine.pin_override;
+    g_pin.from_env = machine.pin_override > 0 && machine.pin_override == g_pin.limit;
+    if (machine.pin_override_invalid)
         RAD_WARN("device: BRILLIANCE_PIN_LIMIT_GIB=%s is not a whole number of GiB above 0; it is "
-                 "ignored", e);
-    if (c.clamped)
+                 "ignored", override_gib);
+    if (machine.pin_override > 0 && machine.pin_override > g_pin.limit)
         RAD_WARN("device: BRILLIANCE_PIN_LIMIT_GIB=%s asks for more than Windows lets this process "
                  "pin: %s, the %s shared-memory budget / %d device(s) - %s. Past that budget a pin "
                  "does not fail; the next GPU operation hangs. Using %s: the variable can only "
                  "lower the limit",
-                 e, humanb(c.computed).c_str(), humanb(b).c_str(), n, humanb(kPinMargin).c_str(),
-                 humanb(c.computed).c_str());
+                 override_gib, humanb(g_pin.limit).c_str(), humanb(shared).c_str(), devices, humanb(kPinMargin).c_str(),
+                 humanb(g_pin.limit).c_str());
     RAD_INFO("device: this process may pin %s of host memory: %s%s shared-memory budget / %d "
              "device(s) - %s for HIP's and the kernel libraries' own pins",
              g_pin.limit >= 0 ? humanb(g_pin.limit).c_str() : "an unknown amount",
-             c.from_env ? "BRILLIANCE_PIN_LIMIT_GIB; otherwise the " : "the ",
-             humanb(b).c_str(), n, humanb(kPinMargin).c_str());
+             g_pin.from_env ? "BRILLIANCE_PIN_LIMIT_GIB; otherwise the " : "the ",
+             humanb(shared).c_str(), devices, humanb(kPinMargin).c_str());
+    if (g_pin.limit == 0)
+        RAD_WARN("device: the %s shared-memory budget / %d device(s) leaves nothing above the %s "
+                 "margin, so this process may pin no host memory: every pinned pool, table and "
+                 "staging window is refused, and the plan's host admission refuses them first. "
+                 "Hide the devices this process does not use (HIP_VISIBLE_DEVICES), or add RAM",
+                 humanb(shared).c_str(), devices, humanb(kPinMargin).c_str());
     /* Brilliance (issue #1): a job object's memory limit caps commit, and WDDM charges VRAM to
      * commit, so it caps the cards' pools as well as the pins. Engine::plan checks the plan
      * against it; this says it is there. */
@@ -507,40 +510,40 @@ const PinLimit& pin_limit_locked() {
  * back (unpin). */
 bool pin_reserve(int64_t bytes) {
     std::lock_guard<std::mutex> lk(g_pin_mu);
-    const PinLimit& l = pin_limit_locked();
-    const int64_t before = g_pins.charged();
-    /* Brilliance: under the limit a pin still needs the physical memory to stay resident in, now:
-     * other processes may have taken it since the plan was made (pin_past_physical). */
-    if (const os::MemInfo mi = os::mem_info(); pin_past_physical(bytes, mi.avail, kPinPhysReserve)) {
-        device_set_error("rad_dev_alloc(%s pinned): only %s of RAM is available now, and a pin "
+    const auto& limit = pin_limit_locked();
+    auto machine = limit.machine;
+    machine.ram_avail = hb::reading(os::mem_info().avail);
+    std::string job_error;
+    const auto verdict = g_pins.reserve_engine(machine, bytes, [&] {
+        return ppc::job_pin_reserve(bytes, &job_error) == RAD_OK;
+    });
+    if (verdict.ok) {
+        if (!verdict.text.empty()) RAD_WARN("device: %s", verdict.text.c_str());
+        return true;
+    }
+    const auto* reason = hb::reason_code(verdict.why);
+    if (verdict.why == hb::Reason::PhysicalNow) {
+        device_set_error("rad_dev_alloc(%s pinned) [%s]: only %s of RAM is available now, and a pin "
                          "stays resident, so it would page other memory out to fit (with %s kept "
                          "free); past that the next GPU operation can hang instead of failing, so "
                          "the pin is refused. Another process may have taken the memory since this "
                          "one planned its pins: start one large model at a time, or lower "
                          "--host-pool-mib",
-                         humanb(bytes).c_str(), humanb(mi.avail).c_str(),
+                         humanb(bytes).c_str(), reason, humanb(machine.ram_avail.v).c_str(),
                          humanb(kPinPhysReserve).c_str());
-        return false;
-    }
-    if (g_pins.reserve_engine(bytes, l.limit)) {
-        /* Brilliance, PPC-1: in a process-per-card rank the job's limit binds too (core/ppc/ctl.h,
-         * the ledger in the job's control section); outside a job this is RAD_OK and nothing. */
-        std::string why;
-        if (ppc::job_pin_reserve(bytes, &why) == RAD_OK) return true;
-        g_pins.release_engine(bytes);
-        device_set_error("rad_dev_alloc(%s pinned): process-per-card: %s. Lower --host-pool-mib, or "
+    } else if (verdict.why == hb::Reason::JobPinLimit) {
+        device_set_error("rad_dev_alloc(%s pinned) [%s]: process-per-card: %s. Lower --host-pool-mib, or "
                          "raise ppc-pin-limit-gib (never above what the ranks may pin)",
-                         humanb(bytes).c_str(), why.c_str());
-        return false;
+                         humanb(bytes).c_str(), reason, job_error.c_str());
+    } else if (verdict.why == hb::Reason::ProcPinCap || verdict.why == hb::Reason::PinOverride) {
+        device_set_error("rad_dev_alloc(%s pinned) [%s]: this process already pins %s, and Windows lets a "
+                         "process pin about %s for its cards. Past that the next GPU operation hangs "
+                         "instead of failing, so the pin is refused. %s",
+                         humanb(bytes).c_str(), reason, humanb(g_pins.charged()).c_str(),
+                         humanb(limit.limit).c_str(), verdict.text.c_str());
+    } else {
+        device_set_error("rad_dev_alloc(%s pinned) [%s]: %s", humanb(bytes).c_str(), reason, verdict.text.c_str());
     }
-    device_set_error("rad_dev_alloc(%s pinned): this process already pins %s, and Windows lets a "
-                     "process pin about %s for its cards: the %s shared-memory budget divided by "
-                     "the %d device(s) it sees, less %s%s. Past that the next GPU operation hangs "
-                     "instead of failing, so the pin is refused. Lower --host-pool-mib, or hide the "
-                     "devices this process does not use (HIP_VISIBLE_DEVICES)",
-                     humanb(bytes).c_str(), humanb(before).c_str(), humanb(l.limit).c_str(),
-                     humanb(l.budget).c_str(), l.devices, humanb(kPinMargin).c_str(),
-                     l.from_env ? "; BRILLIANCE_PIN_LIMIT_GIB sets it here" : "");
     return false;
 }
 
@@ -787,7 +790,7 @@ void* n_map_file(int fd, int64_t foff, int64_t bytes) {
  * locked in place and count against the pin limit). Two processes that map one name each register
  * their own view, so each card copies straight into and out of the memory both see. The section
  * goes away with its last view. Freed by rad_dev_free(p, RAD_MEM_HOST_MAPPED) through unmap_file. */
-void* n_map_shared(const char* name, int64_t bytes, int* created) {
+void* n_map_shared(const char* name, int64_t bytes, int* created) {  // PP2XTP2: Brilliance
     if (created) *created = 0;
     if (!name || !*name || bytes <= 0) {
         device_set_error("rad_dev_map_shared: a name and a positive size are needed");
@@ -961,9 +964,8 @@ void forget(void* p) {
 
 void hand_over() {
     if (!on()) return;
-    using Fn = void (*)(const long long*, const char* const*, int);
-    HMODULE m = GetModuleHandleA("libr4d.dll");
-    const Fn fn = m ? (Fn)(void*)GetProcAddress(m, "r4d_win_capture_ranges") : nullptr;
+    const transport::View hooks;
+    const auto fn = hooks->capture;
     if (!fn) {
         RAD_WARN("device: stall capture: libr4d's r4d_win_capture_ranges is not available; its origin "
                  "search will cover the collectives' mailboxes only");
@@ -1007,28 +1009,9 @@ std::string copy_overlaps();
 /* THE COLLECTIVES' FAULT RECORDS (fix C1 stage 1; libr4d's r4d_ar_seq.h and r4d_ar_entry.hip). A
  * two-rank host mailbox's block that waited past its deadline (a push that arrived wrong, a flag that
  * never came) records a fault in pinned host memory and ends instead of spinning for ever. The
- * engine polls the records after every step (dev_coll_fault_poll); this finds libr4d's exports by
- * name, as the stall dump does (coll_trace.cpp), and logs the counters once a minute when any moved
+ * engine polls the records after every step (dev_coll_fault_poll) and logs counters when any moved
  * (from the stall watch's thread, never the step path). */
 namespace mbox {
-using PollFn = int (*)(char*, int);
-using CountFn = int (*)(long long*, int);
-std::atomic<void*> g_poll{nullptr}, g_count{nullptr};
-
-/* libr4d's export `name`, cached once found; null while libr4d is not loaded or lacks it. */
-void* find(std::atomic<void*>& slot, const char* name) {
-    void* f = slot.load(std::memory_order_acquire);
-    if (f) return f;
-    HMODULE m = GetModuleHandleA("libr4d.dll");
-    f = m ? (void*)GetProcAddress(m, name) : nullptr;
-    if (f) slot.store(f, std::memory_order_release);
-    return f;
-}
-
-int poll(char* buf, int cap) {
-    const PollFn fn = (PollFn)find(g_poll, "r4d_ar_fault_poll");
-    return fn ? fn(buf, cap) : 0;
-}
 
 /* r4d_ar_mailbox_counters' entries (libr4d's R4D_AR_MB_COUNTERS): the two-rank host twins' 31, then
  * the four-rank host instances' (W1, the wide loud stop) from 31, then their exchange's (W2/W3, the
@@ -1036,7 +1019,8 @@ int poll(char* buf, int cap) {
 constexpr int kCounters = 87;
 
 int counters(int64_t* out, int n) {
-    const CountFn fn = (CountFn)find(g_count, "r4d_ar_mailbox_counters");
+    const transport::View hooks;
+    const auto fn = hooks->counters;
     if (!fn || !out || n <= 0) return 0;
     long long v[kCounters] = { 0 };
     const int k = fn(v, n < kCounters ? n : kCounters);
@@ -1410,7 +1394,7 @@ struct Wait {
 }  // namespace stall
 
 int64_t n_stuck_ms() { return stall::stuck_ms(); }
-int n_coll_fault_poll(char* buf, int cap) { return mbox::poll(buf, cap); }
+int n_coll_fault_poll(char* buf, int cap) { return transport::poll(buf, cap); }
 int n_coll_counters(int64_t* out, int n) { return mbox::counters(out, n); }
 
 /* ------------------------------------------------------------------ streams
@@ -1755,9 +1739,8 @@ void note_copy(const void* dst, int64_t bytes, const void* s, char kind) {
 
 std::string copy_overlaps() {
     if (!copy_log_on()) return "";
-    using RangesFn = int (*)(long long*, int);
-    HMODULE m = GetModuleHandleA("libr4d.dll");
-    const RangesFn fn = m ? (RangesFn)(void*)GetProcAddress(m, "r4d_win_mailbox_ranges") : nullptr;
+    const transport::View hooks;
+    const auto fn = hooks->ranges;
     if (!fn) return " (libr4d's mailbox ranges are not available)";
     long long r[128];
     const int nr = fn(r, 64);
@@ -3029,6 +3012,11 @@ int64_t hipnative_pin_limit() {
     return pin_limit_locked().limit;
 }
 
+hb::Snapshot hipnative_pin_snapshot() {
+    std::lock_guard<std::mutex> lock(g_pin_mu);
+    return pin_limit_locked().machine;
+}
+
 /* rad_dev_note_launch on this backend (device.h): the launch into its stream's op log, only when
  * BRILLIANCE_SLOG_LAUNCHES is set -- a lock and a few stores per launch, plus the completion mark
  * behind it (slog::mark_mode, BRILLIANCE_SLOG_MARK), for hunting a stall. Off, one test of a
@@ -3173,7 +3161,7 @@ const DeviceBackend* hipnative_backend_if_present(void) {
         g_nat.event_dma = n_event_dma;
         g_nat.event_dma_complete = n_event_dma_complete;
         g_nat.map_file = n_map_file;   /* a file view registered with HIP, above */
-        g_nat.map_shared = n_map_shared;   /* a named section registered with HIP, above */
+        g_nat.map_shared = n_map_shared;   /* PP2XTP2 (Brilliance): a named section registered with HIP, above */
         g_nat.stuck_ms = n_stuck_ms;   /* the stall watch, above: reported, never fatal here */
         g_nat.vmem_commit_host = nullptr;
         g_nat.vmem_swap = nullptr;
@@ -3432,6 +3420,9 @@ int chain_marks(void*, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }
 int chain_asks(void*, const void*, void*, uint64_t, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }
 /* Whether a stream's launches chain (upstream 2.5.0): never here. */
 int chains(void*) { return 0; }
+bool chain_env_off() { return false; }
+const char* chain_blocked_why() { return nullptr; }
+void stamps_at_exit() {}
 /* The command-processor profiler --profile turns on (upstream 2.6.0, Ctx's profiling): it lives in
  * the AQL backend's queues, which the native backend has none of; --profile's own timings still
  * run through the stream events. */

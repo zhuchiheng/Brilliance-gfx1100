@@ -26,6 +26,7 @@
 #include <immintrin.h>
 #include <csignal>
 #include "os/os.h"
+#include "os/host_budget.h"
 #endif
 
 namespace rad {
@@ -200,6 +201,8 @@ int Ctl::create(const std::string& job, int world, int64_t ring_bytes, uint64_t 
     hd->total_bytes = lay_.total;
     hd->supervisor_pid = GetCurrentProcessId();
     ledger()->floor.store(kDefaultFloor);
+    /* No job limit until the supervisor sets one: -1. A zeroed limit would be no room. */
+    ledger()->limit.store(-1);
     if (open_events(true) < 0) { close(); return RAD_E_STATE; }
     std::atomic_thread_fence(std::memory_order_release);
     hd->magic = kCtlMagic;
@@ -682,7 +685,7 @@ int Ctl::agree_pins(const RankPlan& mine, int64_t mailbox_bytes, JobAdmitOut* ou
     if (rank_ == 0)
         RAD_INFO("process-per-card: the job plans to pin %s (limit %s), a host peak of %s leaving %s above "
                  "the %s floor", gib_text(out->pins).c_str(),
-                 in.limit > 0 ? gib_text(in.limit).c_str() : "none", gib_text(out->peak).c_str(),
+                 in.limit >= 0 ? gib_text(in.limit).c_str() : "none", gib_text(out->peak).c_str(),
                  gib_text(out->left - in.floor).c_str(), gib_text(in.floor).c_str());
     return RAD_OK;
 }
@@ -696,9 +699,9 @@ int Ctl::ledger_reserve(int64_t bytes, std::string* why) {
     const int64_t limit = L->limit.load(std::memory_order_acquire);
     int64_t cur = L->total.load(std::memory_order_acquire);
     for (;;) {
-        if (limit > 0 && cur + bytes > limit) {
+        if (bytes > INT64_MAX - cur || !hb::fits(hb::from_pin_limit(limit), cur, 0, bytes)) {
             L->refusals.fetch_add(1, std::memory_order_relaxed);
-            const std::string w = "the job would pin " + gib_text(cur + bytes) + " (rank " +
+            const std::string w = "the job would pin " + gib_text(bytes > INT64_MAX - cur ? INT64_MAX : cur + bytes) + " (rank " +
                                   std::to_string(rank_) + " asks " + gib_text(bytes) + "), over its " +
                                   gib_text(limit) + " limit (ppc-pin-limit-gib / BRILLIANCE_PPC_PIN_LIMIT_GIB)";
             if (why) *why = w;

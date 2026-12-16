@@ -445,6 +445,48 @@ TEST(the_job_ledger_holds_the_limit_across_ranks) {
     CHECK_EQ(sup.ledger()->row[1].planned.load(), 5 * G);
 }
 
+/* The architecture review's zero-cap finding (2026-12-13): a new section's job limit is -1 (none),
+ * not 0, and a limit of 0 is no room: the ledger refuses every reserve and the PINS agreement
+ * refuses the job, where 0 used to read as "none" in both. */
+TEST(a_zero_job_limit_is_no_room_and_a_new_section_has_none) {
+    const int64_t G = kGiB;
+    const std::string job = fresh_job();
+    Ctl sup;
+    REQUIRE_OK(sup.create(job, 2, 128 << 10, 12));
+    CHECK_EQ(sup.ledger_limit(), (int64_t)-1);
+    Ctl r0, r1;
+    REQUIRE_OK(r0.open(job, 0, 2));
+    REQUIRE_OK(r1.open(job, 1, 2));
+    CHECK_OK(r0.ledger_reserve(4 * G));                 /* no limit: granted */
+    r0.ledger_release(4 * G);
+    sup.ledger_set_limit(0);
+    std::string why;
+    CHECK_EQ(r0.ledger_reserve(1, &why), (int)RAD_E_NOMEM);
+    CHECK(has(why, "0.00 GiB limit"));
+    CHECK_EQ(sup.ledger()->total.load(), (int64_t)0);
+    CHECK_EQ(sup.ledger()->row[0].pinned.load(), (int64_t)0);
+    CHECK_OK(r0.ledger_reserve(0));                     /* nothing asked, nothing refused */
+    /* The PINS agreement over both ranks: refused on each, before anything is pinned. */
+    std::vector<int> st(2, 1);
+    std::vector<std::string> said(2);
+    std::vector<std::thread> ts;
+    Ctl* rk[2] = { &r0, &r1 };
+    for (int r = 0; r < 2; ++r)
+        ts.emplace_back([&, r] {
+            RankPlan p;
+            p.pool = G / 4;
+            p.proc_cap = -1;
+            JobAdmitOut o;
+            st[(size_t)r] = rk[r]->agree_pins(p, 0, &o);
+            said[(size_t)r] = o.what;
+        });
+    for (auto& t : ts) t.join();
+    for (int r = 0; r < 2; ++r) {
+        CHECK_EQ(st[(size_t)r], (int)RAD_E_NOMEM);
+        CHECK_EQ(said[(size_t)r], std::string("job-limit"));
+    }
+}
+
 TEST(the_pins_agreement_gives_every_rank_one_verdict) {
     const int64_t G = kGiB;
     for (int round = 0; round < 2; ++round) {

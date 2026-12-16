@@ -348,6 +348,12 @@ TEST(environment_names_and_never_their_values) {
     run.environment = n;
     const std::string text = diag::render({}, {}, diag::Facts{}, run, {});
     const std::string json = diag::to_json({}, {}, diag::Facts{}, run, {});
+#ifdef _WIN32
+    const auto product = Json::parse(json).at("hardware").at("run").at("brilliance");
+    CHECK(product.at("plugin_abi") == 50);
+    CHECK(product.at("windows_plugin_abi") == 1);
+    CHECK(text.find("plugin ABI 50, Brilliance SDK ABI 1") != std::string::npos);
+#endif
     CHECK(text.find("  RADIANCE_TUNE\n") != std::string::npos);
     CHECK(json.find("RADIANCE_SECRETISH") != std::string::npos);
     CHECK(text.find("sk-not-for-the-log") == std::string::npos);

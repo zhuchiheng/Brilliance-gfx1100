@@ -25,6 +25,8 @@
 
 # Read from abi/rad_abi.h at radiance's configure time, so the header stays the single source.
 set(RADIANCE_ABI_VERSION @RAD_ABI_VERSION@)
+set(BRILLIANCE_WINDOWS_SDK @WIN32@)
+set(BRILLIANCE_PLUGIN_ABI_VERSION @BRILLIANCE_PLUGIN_ABI_VERSION@)
 
 set_and_check(RADIANCE_INCLUDE_DIR "@PACKAGE_RAD_INCLUDE_RELDIR@")
 

@@ -33,7 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
+#include "../core/plugin/plugin_dlopen.h"
 #include <unistd.h>
 #include <random>
 #include <string>
@@ -47,7 +47,7 @@ struct Lib {
 
 Lib open_lib(const char* path) {
     Lib L;
-    void* h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    void* h = rad::plugin_dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!h) { std::fprintf(stderr, "dlopen %s: %s\n", path, dlerror()); return L; }
     auto open = (int (*)(void))dlsym(h, "rad_plugin_open");
     if (open && open() < 0) { std::fprintf(stderr, "%s: rad_plugin_open refused\n", path); return L; }

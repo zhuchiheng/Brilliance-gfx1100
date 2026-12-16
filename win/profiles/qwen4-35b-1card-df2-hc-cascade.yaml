@@ -1,0 +1,64 @@
+# Brilliance profile: Qwen4-35B-A3B IQ4R-V4 with the DFlash2 drafter and 0xBakeer's HC-Cascade v4.0
+# adapter on ONE Radeon AI PRO R9700: qwen4-35b-1card-df2 with the Looper's hc-cascade mode
+# (docs/HC-CASCADE.md). The adapter refines the MoE router in layers 12-39 and runs a second
+# routed-only expert hop in layers 12-27, during a chat completion's reasoning span only; prompt
+# prefill, vision and the answer after the closing marker follow the stock graph, and the KV cache
+# and recurrent state are the same as without it.
+#
+# It is served with the Looper's plugin home (share\radiance-looper), which the launcher (serve.ps1) puts ahead of
+# the stock one because this file sets looper options. That home's qwen4exp_fp8 replaces the stock
+# plugin for the whole process, so this profile cannot share a process with a stock Qwen4 or
+# Flash-Next profile (docs/LOOP.md, "One plugin set a process"). The Sandbox leaves it out.
+#
+# What differs from qwen4-35b-1card-df2:
+#   plugin-options: qwen4exp_fp8:
+#     looper-mode: hc-cascade     the HC-Cascade v4 mode, one card (TP1) only
+#     looper-adapter              0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B (revision 445767e4),
+#                                 hc_cascade_v40_qwen4_35b_fp32.safetensors, 69.5 MiB, with its
+#                                 same-stem .json beside it. Apache 2.0. The bf16 file also loads;
+#                                 the adapter's arithmetic is FP32 either way.
+#   draft-hybrid: off             as in the Looper's checked HC-Cascade profile.
+# Everything else is qwen4-35b-1card-df2's: 200K tokens x 4 requests, an int8 KV cache, DFlash2 with
+# an adaptive window. While a request is in its reasoning span the host commits each step before
+# issuing the next, so decode is slower than the stock profile there; the Looper's published
+# BigCodeBench numbers are in docs/HC-CASCADE.md with their source.
+#
+#   .\serve.ps1 qwen4-35b-1card-df2-hc-cascade -Bus 3 -Advise      the plan only; loads nothing
+#   .\serve.ps1 qwen4-35b-1card-df2-hc-cascade -Bus 3
+#
+# For the matched stock run of the same build, set looper-mode: off (and keep the adapter line or
+# drop it): the plugin then declares the stock program.
+#
+# The model file: davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2 on Hugging Face (revision 7cec5d62),
+# qwen4-35b-a3b-iq4r-v4-df2.rad, 39.85 GiB. Point `model:` at where it is.
+# The adapter (its brilliance-fetch-adapter line) is found by its repository in the model folder, or
+# fetched with the model (serve.ps1 -Fetch, or the Desktop's download review); no edit is needed.
+#
+# Loopback only and no key. To serve the local network: -Listen 0.0.0.0 -ApiKey env:NAME (or
+# -ApiKey off), and allow the port for the private network only.
+server:
+  host: 127.0.0.1
+  port: 8000
+memory:
+  gpu-headroom-mib: 768
+scheduler:
+  load-timeout: 600s
+models:
+  qwen4-35b-a3b:
+    model: D:/models/hf/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2/qwen4-35b-a3b-iq4r-v4-df2.rad
+    tp: 1
+    max-num-seqs: 4
+    max-model-len: 200000
+    kv-cache-dtype: i8
+    prefix-cache-mib: 2048
+    checkpoint-slots: 32
+    num-speculative-tokens: auto
+    draft-window: adaptive
+    draft-hybrid: "off"
+    checkpoint-draft-window: true
+    ngram-placement: disk
+    plugin-options:
+      qwen4exp_fp8:
+        looper-mode: hc-cascade
+        looper-adapter: D:/models/hf/0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B/hc_cascade_v40_qwen4_35b_fp32.safetensors
+        # brilliance-fetch-adapter: 0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B 445767e42f985083fe0c93cc6f18ea0165af96de hc_cascade_v40_qwen4_35b_fp32.safetensors

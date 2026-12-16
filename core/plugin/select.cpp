@@ -406,8 +406,6 @@ Resolved Registry::resolve(std::string_view op, const Geometry& g, int domain, S
     if (r.row->chain && rad_dev_chain_enabled())
         r.geom.set_i("chain", 1);
 
-    /* scratch_bytes stays 0: the scratch hook needs a RadArgs with the operand tensors, which the
-     * builder owns and sizes the arena with. */
     return r;
 }
 
@@ -479,6 +477,39 @@ std::string Registry::selection_table() const {
 }
 
 /* ------------------------------------------------------------------ instances */
+std::shared_ptr<const ResolvedPluginOptions> Registry::resolved_options_() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!options_) {
+        std::vector<PluginOptionSchema> declared;
+        for (const Plugin& plugin : set_->plugins) declared.push_back({ plugin.name, plugin.options });
+        auto defaults = std::make_shared<ResolvedPluginOptions>();
+        resolve_plugin_options(declared, {}, defaults.get());
+        options_ = std::move(defaults);
+    }
+    return options_;
+}
+
+int64_t Registry::scratch_size(const Resolved& resolved, int rank, int world_size) {
+    if (!resolved.row || !resolved.row->info) return RAD_E_INVAL;
+    const auto scratch = resolved.row->info->scratch;
+    if (!scratch) return 0;
+
+    const auto options = resolved_options_();
+    const Geometry* geometry = &resolved.geom;
+    Geometry extended;
+    if (options->of(resolved.row->plugin)) {
+        extended = resolved.geom;
+        options->add_to(resolved.row->plugin, &extended);
+        geometry = &extended;
+    }
+    RadArgs args{};
+    args.p = geometry->params();
+    args.n_p = geometry->n_params();
+    args.rank = rank;
+    args.world_size = world_size;
+    return scratch(&args);
+}
+
 /* See registry.h: init_instance. */
 int Registry::init_instance(Resolved& r, int rank, int world_size) {
     if (!r.row || !r.row->info) return RAD_E_INVAL;
@@ -494,18 +525,7 @@ int Registry::init_instance(Resolved& r, int rank, int world_size) {
      * defaults. The extended copy lives as long as the instance, as the frozen geometry does, since
      * an init may keep pointers into what it was handed. */
     const Geometry* g = &r.geom;
-    std::shared_ptr<const ResolvedPluginOptions> opts;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (!options_) {
-            std::vector<PluginOptionSchema> declared;
-            for (const Plugin& p : set_->plugins) declared.push_back({ p.name, p.options });
-            auto d = std::make_shared<ResolvedPluginOptions>();
-            resolve_plugin_options(declared, {}, d.get());
-            options_ = std::move(d);
-        }
-        opts = options_;
-    }
+    const auto opts = resolved_options_();
     if (tp_group_ >= 0 || ar_windowed_ || opts->of(r.row->plugin)) {
         std::lock_guard<std::mutex> lk(mu_);
         init_geoms_.push_back(r.geom);

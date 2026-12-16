@@ -4,7 +4,7 @@
  *
  *   rad-chatparse --request REQ.json --rad MODEL.rad [--override-chat-template T.jinja]
  *                 [--chat-template-kwargs JSON] [--reasoning-format auto|none] [--home DIRS]
- *                 [--no-plugin] [--reply FILE ...]
+ *                 [--no-plugin] [--anthropic] [--grammar-mask-limit MIB] [--reply FILE ...]
  *   rad-chatparse --render-raw T.jinja --context CTX.json
  *
  * --request goes through parse_chat_request with the server's own adapters (TokenizerBridge,
@@ -47,6 +47,7 @@
 #include "util/json.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -62,7 +63,8 @@ int usage() {
                  "[--override-chat-template T]\n"
                  "                     [--chat-template-kwargs JSON] "
                  "[--reasoning-format auto|none]\n"
-                 "                     [--home DIRS] [--no-plugin] [--reply FILE ...]\n"
+                 "                     [--home DIRS] [--no-plugin] [--anthropic] [--grammar-mask-limit MIB]\n"
+                 "                     [--reply FILE ...]\n"
                  "       rad-chatparse --render-raw T.jinja --context CTX.json\n");
     return 2;
 }
@@ -174,7 +176,7 @@ int render_raw(const std::string& tpath, const std::string& cpath) {
 int serve_main(int argc, char** argv) {
     std::string req_path, rad_path, tmpl_path, kwargs, rfmt = "auto", home, raw_tmpl, raw_ctx;
     std::vector<std::string> replies;
-    bool plugin = true;
+    bool plugin = true, anthropic = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto val = [&](std::string* dst) {
@@ -190,9 +192,19 @@ int serve_main(int argc, char** argv) {
         else if (a == "--reasoning-format") ok = val(&rfmt);
         else if (a == "--home") ok = val(&home);
         else if (a == "--no-plugin") plugin = false;
+        /* Brilliance (issue #26): the request is an Anthropic Messages body, lowered to a chat
+         * request by anthropic_to_chat as the /v1/messages route does. */
+        else if (a == "--anthropic") anthropic = true;
         else if (a == "--reply") { std::string r; ok = val(&r); replies.push_back(r); }
         else if (a == "--render-raw") ok = val(&raw_tmpl);
         else if (a == "--context") ok = val(&raw_ctx);
+        else if (a == "--grammar-mask-limit") {
+            /* Brilliance (issue #26): the server's --grammar-mask-limit, to measure grammars
+             * past the default. */
+            std::string v;
+            ok = val(&v);
+            if (ok) gbnf_set_mask_limit_mib(std::atoi(v.c_str()));
+        }
         else ok = false;
         if (!ok) return usage();
     }
@@ -306,6 +318,17 @@ int serve_main(int argc, char** argv) {
     out["declared_format"] = declared != nullptr;
     out["tool_refusal"] = chat.tool_refusal();
     out["template_analysis"] = derived;
+    if (anthropic) {
+        std::string chat_body, label;
+        bool cm = false;
+        if (server::anthropic_to_chat(body, lim, &chat_body, &label, &err, &cm) < 0) {
+            out["error"] = { { "status", err.status }, { "message", err.message },
+                             { "param", err.param } };
+            std::printf("%s\n", out.dump(-1, ' ', false, ojson::error_handler_t::replace).c_str());
+            return 1;
+        }
+        body = std::move(chat_body);
+    }
     if (server::parse_chat_request(body, d, lim, &r, &err) < 0) {
         out["error"] = { { "status", err.status }, { "message", err.message },
                          { "param", err.param } };
@@ -316,10 +339,21 @@ int serve_main(int argc, char** argv) {
     r.created = 1761500000;
     out["prompt"] = r.prompts.empty() ? std::string() : r.prompts[0].text;
     out["prompt_tokens"] = r.prompts.empty() ? 0 : r.prompts[0].tokens.size();
+    out["n_tools"] = r.n_tools;
     out["parse_tools"] = r.parse_tools;
     out["preserved_tokens"] = r.preserved_tokens;
     out["grammar_lazy"] = r.sp.grammar_lazy;
     out["grammar_bytes"] = r.sp.grammar.size();
+    /* Brilliance (issue #26): what admission's compile of that grammar holds. */
+    if (r.sp.grammar_program) {
+        const GbnfProgramInfo gi = gbnf_program_info(*r.sp.grammar_program);
+        out["grammar_program"] = { { "bytes", gi.bytes }, { "compile_ms", gi.compile_ms },
+                                   { "plan_ms", gi.plan_ms }, { "plan_work", gi.plan_work },
+                                   { "rules", gi.rules }, { "keys", gi.keys },
+                                   { "dense_masks", gi.dense_masks },
+                                   { "rem_nodes", gi.rem_nodes },
+                                   { "mask_limit_mib", gbnf_mask_limit_mib() } };
+    }
     ojson trig = ojson::array();
     for (const auto& t : r.sp.grammar_triggers) trig.push_back(t.value);
     out["grammar_triggers"] = trig;
@@ -372,7 +406,16 @@ int serve_main(int argc, char** argv) {
             } else {
                 std::vector<uint32_t> mask((size_t)grammar_mask_words(view.n_tokens()));
                 int64_t refused = -1;
+                /* A lazy grammar gated to the answer is offered none of the reasoning while it
+                 * waits for its trigger (SamplingParams::grammar_after_reasoning). */
+                ReasoningCount rc;
+                rc.start(r.sp.reasoning);
                 for (size_t i = 0; i < n && refused < 0; ++i) {
+                    if (r.sp.grammar_after_reasoning) {
+                        const bool before = rc.inside();
+                        rc.push(r.sp.reasoning, ids[i]);
+                        if ((before || rc.inside()) && g->awaiting_trigger()) continue;
+                    }
                     if (g->fill_mask(mask.data(), (int64_t)mask.size()) < 0 ||
                         !(mask[(size_t)ids[i] / 32] >> ((size_t)ids[i] % 32) & 1u) ||
                         g->accept_token(ids[i]) < 0)

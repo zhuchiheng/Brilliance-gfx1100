@@ -442,7 +442,8 @@ std::vector<GpuSample> gpu_samples(const std::vector<std::string>* only = nullpt
  * engine's startup report and its settle check (core/mem/vram_others.h). From the graphics kernel's
  * per-process counters, "\GPU Process Memory(*)\Dedicated Usage" (Task Manager's "dedicated GPU
  * memory"), readable without admin rights; the counter instances name the adapter by LUID, which
- * the adapter enumeration maps to the card's PCI address. This process is left out. Names come from
+ * the adapter enumeration maps to the card's PCI address. This process is left out of `procs` and
+ * given as `self_bytes`. Names come from
  * a process snapshot ("" when a process has exited meanwhile). Nothing here enters a GPU runtime.
  *
  * One entry per address asked, in that order. `known` is false for an address no adapter has, or
@@ -457,6 +458,8 @@ struct GpuHolders {
     std::string              bdf;
     bool                     known = false;
     std::vector<GpuProcVram> procs;     /* those holding more than 0 bytes on the card */
+    int64_t                  self_bytes = 0;   /* this process's own use, from the same reading
+                                                * (core/mem/vram_others.h, vram_held_call) */
 };
 std::vector<GpuHolders> gpu_vram_holders(const std::vector<std::string>& bdfs);
 /* A counter instance's name, "pid_19340_luid_0x00000000_0x000181BB_phys_0", as pid and LUID (high

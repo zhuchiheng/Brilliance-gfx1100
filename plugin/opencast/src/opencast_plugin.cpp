@@ -1,0 +1,902 @@
+/* opencast_plugin.cpp -- Stock Radiance 2.7.0 (ABI-49) op schemas, shape hooks, and GPU-wired `.ocast` runtime. */
+#include "opencast_plugin.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#ifdef OCAST_WITH_HIP
+#include <hip/hip_runtime_api.h>
+#endif
+
+namespace {
+
+#define PI(k)  { k, RAD_P_INT, RAD_REQUIRED, 0 }
+#define PIO(k) { k, RAD_P_INT, RAD_OPTIONAL, 0 }
+#define PF(k)  { k, RAD_P_F64, RAD_REQUIRED, 0 }
+#define PFO(k) { k, RAD_P_F64, RAD_OPTIONAL, 0 }
+#define PS(k)  { k, RAD_P_STR, RAD_REQUIRED, 0 }
+
+/* Exact Stock Radiance 2.7.0 (d6be929:abi/rad_op_schemas.h kRadSp_290..295) parameter specs. */
+const RadParamSpec kRouteParams[] = {
+    PI("M"), PI("n"), PI("hc"), PI("n_routes"), PI("max_slots"),
+    PF("min_margin"), PS("dtype"),
+    PIO("ood_rank"), PFO("ood_max_dist"), PIO("ood_norm"),
+};
+
+const RadParamSpec kCastAddParams[] = {
+    PI("M"), PI("n"), PI("hc"), PI("n_routes"), PI("n_experts"),
+    PI("max_slots"), PF("scale"), PS("dtype"),
+};
+
+const RadParamSpec kTgateEvalParams[] = {
+    PI("M"), PI("n"), PI("hc"), PI("n_gates"), PS("dtype"),
+    PIO("eval_mask"), PIO("raw_mode"),
+};
+
+const RadParamSpec kTgateAddParams[] = {
+    PI("M"), PI("n"), PI("hc"), PI("n_gates"), PF("scale"), PS("dtype"),
+    PIO("gate_mask"),
+};
+
+const RadParamSpec kCastTgateAddParams[] = {
+    PI("M"), PI("n"), PI("hc"), PI("n_routes"), PI("n_experts"),
+    PI("max_slots"), PI("n_gates"), PF("scale"), PF("tscale"), PS("dtype"),
+    PIO("gate_mask"),
+};
+
+#undef PI
+#undef PIO
+#undef PF
+#undef PFO
+#undef PS
+
+/* Exact Stock Radiance 2.7.0 (d6be929:abi/rad_op_schemas.h kRadSo_326..331) operand specs. */
+const RadOperandSpec kRouteOperands[] = {
+    { "h",           RAD_OPD_IN,   0 },
+    { "rtbl",        RAD_OPD_IN,   0 },
+    { "on",          RAD_OPD_IN,   0 },
+    { "seq_route",   RAD_OPD_OUT,  0 },
+    { "ood_basis",   RAD_OPD_IN,   1 },
+    { "ood_inv_std", RAD_OPD_IN,   1 },
+    { "trace_out",   RAD_OPD_OUT,  1 },
+};
+
+const RadOperandSpec kCastAddOperands[] = {
+    { "h",         RAD_OPD_INOUT, 0 },
+    { "v",         RAD_OPD_IN,    0 },
+    { "on",        RAD_OPD_IN,    0 },
+    { "seq_route", RAD_OPD_IN,    0 },
+    { "rmap",      RAD_OPD_IN,    0 },
+    { "ecfg",      RAD_OPD_IN,    1 },
+};
+
+const RadOperandSpec kTgateEvalOperands[] = {
+    { "h",         RAD_OPD_IN,  0 },
+    { "gtbl",      RAD_OPD_IN,  0 },
+    { "gcfg",      RAD_OPD_IN,  0 },
+    { "on",        RAD_OPD_IN,  0 },
+    { "row_gates", RAD_OPD_OUT, 0 },
+};
+
+const RadOperandSpec kTgateAddOperands[] = {
+    { "h",         RAD_OPD_INOUT, 0 },
+    { "v",         RAD_OPD_IN,    0 },
+    { "row_gates", RAD_OPD_IN,    0 },
+    { "gsteer",    RAD_OPD_IN,    1 },
+};
+
+const RadOperandSpec kCastTgateAddOperands[] = {
+    { "h",         RAD_OPD_INOUT, 0 },
+    { "v",         RAD_OPD_IN,    0 },
+    { "on",        RAD_OPD_IN,    0 },
+    { "seq_route", RAD_OPD_IN,    0 },
+    { "rmap",      RAD_OPD_IN,    0 },
+    { "tv",        RAD_OPD_IN,    0 },
+    { "row_gates", RAD_OPD_IN,    0 },
+    { "ecfg",      RAD_OPD_IN,    1 },
+    { "gsteer",    RAD_OPD_IN,    1 },
+};
+
+const RadOpSchema kSchemas[OPENCAST_N_OPS] = {
+    { "hc_cast_route", kRouteParams, (int)(sizeof(kRouteParams)/sizeof(kRouteParams[0])),
+      kRouteOperands, (int)(sizeof(kRouteOperands)/sizeof(kRouteOperands[0])),
+      "CAST v4 deterministic last-row-wins sequence router with optional OOD whitening and subspace guard." },
+    { "hc_cast_add", kCastAddParams, (int)(sizeof(kCastAddParams)/sizeof(kCastAddParams[0])),
+      kCastAddOperands, (int)(sizeof(kCastAddOperands)/sizeof(kCastAddOperands[0])),
+      "CAST v4 sequence-latched steering supporting additive, norm-preserving, geodesic cosine clamp (mode 3), and low-rank geodesic (mode 4, r<=8)." },
+    { "hc_token_gate_eval", kTgateEvalParams, (int)(sizeof(kTgateEvalParams)/sizeof(kTgateEvalParams[0])),
+      kTgateEvalOperands, (int)(sizeof(kTgateEvalOperands)/sizeof(kTgateEvalOperands[0])),
+      "CAST v4 multi-prototype (K<=8) per-stream-mean cosine token-gate evaluator." },
+    { "hc_token_gate_add", kTgateAddParams, (int)(sizeof(kTgateAddParams)/sizeof(kTgateAddParams[0])),
+      kTgateAddOperands, (int)(sizeof(kTgateAddOperands)/sizeof(kTgateAddOperands[0])),
+      "CAST v4 per-token multi-gate steering." },
+    { "hc_cast_tgate_add", kCastTgateAddParams, (int)(sizeof(kCastTgateAddParams)/sizeof(kCastTgateAddParams[0])),
+      kCastTgateAddOperands, (int)(sizeof(kCastTgateAddOperands)/sizeof(kCastTgateAddOperands[0])),
+      "CAST v4 fused sequence-latched (incl. mode 4 low-rank) and per-token multi-gate steering." },
+};
+
+int64_t param_i(const RadParam* p, int n, const char* key, int64_t def = 0) {
+    if (!p || !key) return def;
+    for (int i = 0; i < n; ++i) {
+        if (p[i].key && std::strcmp(p[i].key, key) == 0) {
+            if (p[i].kind == RAD_P_INT) return p[i].ival;
+            if (p[i].kind == RAD_P_RANGE) return p[i].ihi;
+        }
+    }
+    return def;
+}
+
+const char* param_s(const RadParam* p, int n, const char* key) {
+    if (!p || !key) return nullptr;
+    for (int i = 0; i < n; ++i) {
+        if (p[i].key && p[i].kind == RAD_P_STR && std::strcmp(p[i].key, key) == 0)
+            return p[i].sval;
+    }
+    return nullptr;
+}
+
+uint32_t parse_dtype(const RadParam* p, int n) {
+    const char* s = param_s(p, n, "dtype");
+    if (!s || std::strcmp(s, "bf16") == 0) return RAD_BF16;
+    if (std::strcmp(s, "f32") == 0) return RAD_F32;
+    if (std::strcmp(s, "f16") == 0) return RAD_F16;
+    return RAD_DT_INVALID;
+}
+
+int set_opd(RadOpdDesc* out, uint32_t dt, int64_t d0, int64_t d1 = 0,
+            uint32_t fill = RAD_FILL_UNIT_ROW, int64_t idx_max = 0, int64_t idx_const = -1) {
+    *out = RadOpdDesc{};
+    out->dtype     = dt;
+    out->fill      = fill;
+    out->idx_max   = idx_max;
+    out->idx_const = idx_const;
+    if (d1 > 0) {
+        out->rank = 2; out->shape[0] = d0; out->shape[1] = d1;
+    } else {
+        out->rank = 1; out->shape[0] = d0;
+    }
+    return RAD_OK;
+}
+
+int set_absent(RadOpdDesc* out) {
+    *out = RadOpdDesc{};
+    out->flags = RAD_OPD_F_ABSENT;
+    return RAD_OK;
+}
+
+int shape_route(const RadParam* p, int np, int opd, RadOpdDesc* out) {
+    const int64_t M = param_i(p, np, "M"), n = param_i(p, np, "n"), hc = param_i(p, np, "hc", 1);
+    const int64_t nr = param_i(p, np, "n_routes"), ms = param_i(p, np, "max_slots");
+    const int64_t ood_rank = param_i(p, np, "ood_rank", 0);
+    const uint32_t dt = parse_dtype(p, np);
+    if (M < 1 || n < 1 || hc < 1 || nr < 1 || ms < 1 || dt == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
+    switch (opd) {
+        case 0: return set_opd(out, dt, M, hc * n);
+        case 1: return set_opd(out, RAD_F32, (1 + nr) * hc * n + nr);
+        case 2: return set_opd(out, RAD_I32, M, 0, RAD_FILL_INDEX, 1, 0);
+        case 3: return set_opd(out, RAD_I32, ms, 0, RAD_FILL_INDEX, nr, -1);
+        case 4: return ood_rank > 0 ? set_opd(out, RAD_F32, ood_rank, hc * n) : set_absent(out);
+        case 5: return set_absent(out);
+        case 6: return set_absent(out);
+        default: return RAD_E_UNSUPPORTED;
+    }
+}
+
+int shape_cast_add(const RadParam* p, int np, int opd, RadOpdDesc* out) {
+    const int64_t M = param_i(p, np, "M"), n = param_i(p, np, "n"), hc = param_i(p, np, "hc", 1);
+    const int64_t nr = param_i(p, np, "n_routes"), ne = param_i(p, np, "n_experts");
+    const int64_t ms = param_i(p, np, "max_slots");
+    const uint32_t dt = parse_dtype(p, np);
+    if (M < 1 || n < 1 || hc < 1 || nr < 1 || ne < 1 || ms < 1 || dt == RAD_DT_INVALID)
+        return RAD_E_UNSUPPORTED;
+    switch (opd) {
+        case 0: return set_opd(out, dt, M, hc * n);
+        case 1: return set_opd(out, RAD_F32, ne * hc, n);
+        case 2: return set_opd(out, RAD_I32, M, 0, RAD_FILL_INDEX, 1, 0);
+        case 3: return set_opd(out, RAD_I32, ms, 0, RAD_FILL_INDEX, nr, -1);
+        case 4: return set_opd(out, RAD_I32, nr * 3, 0, RAD_FILL_INDEX, ne, -1);
+        case 5: return set_absent(out);
+        default: return RAD_E_UNSUPPORTED;
+    }
+}
+
+int shape_tgate_eval(const RadParam* p, int np, int opd, RadOpdDesc* out) {
+    const int64_t M = param_i(p, np, "M"), n = param_i(p, np, "n"), hc = param_i(p, np, "hc", 1);
+    const int64_t ng = param_i(p, np, "n_gates");
+    const uint32_t dt = parse_dtype(p, np);
+    if (M < 1 || n < 1 || hc < 1 || ng < 1 || ng > 8 || dt == RAD_DT_INVALID)
+        return RAD_E_UNSUPPORTED;
+    switch (opd) {
+        case 0: return set_opd(out, dt, M, hc * n);
+        case 1: return set_opd(out, RAD_F32, 2 * ng * hc * n);
+        case 2: return set_opd(out, RAD_F32, ng, 5);
+        case 3: return set_opd(out, RAD_I32, M, 0, RAD_FILL_INDEX, 1, 0);
+        case 4: return set_opd(out, RAD_F32, M, ng);
+        default: return RAD_E_UNSUPPORTED;
+    }
+}
+
+int shape_tgate_add(const RadParam* p, int np, int opd, RadOpdDesc* out) {
+    const int64_t M = param_i(p, np, "M"), n = param_i(p, np, "n"), hc = param_i(p, np, "hc", 1);
+    const int64_t ng = param_i(p, np, "n_gates");
+    const uint32_t dt = parse_dtype(p, np);
+    if (M < 1 || n < 1 || hc < 1 || ng < 1 || ng > 8 || dt == RAD_DT_INVALID)
+        return RAD_E_UNSUPPORTED;
+    switch (opd) {
+        case 0: return set_opd(out, dt, M, hc * n);
+        case 1: return set_opd(out, RAD_F32, ng * hc, n);
+        case 2: return set_opd(out, RAD_F32, M, ng);
+        case 3: return set_absent(out);
+        default: return RAD_E_UNSUPPORTED;
+    }
+}
+
+int shape_cast_tgate_add(const RadParam* p, int np, int opd, RadOpdDesc* out) {
+    const int64_t M = param_i(p, np, "M"), n = param_i(p, np, "n"), hc = param_i(p, np, "hc", 1);
+    const int64_t nr = param_i(p, np, "n_routes"), ne = param_i(p, np, "n_experts");
+    const int64_t ms = param_i(p, np, "max_slots"), ng = param_i(p, np, "n_gates");
+    const uint32_t dt = parse_dtype(p, np);
+    if (M < 1 || n < 1 || hc < 1 || nr < 1 || ne < 1 || ms < 1 || ng < 1 || ng > 8 ||
+        dt == RAD_DT_INVALID)
+        return RAD_E_UNSUPPORTED;
+    switch (opd) {
+        case 0: return set_opd(out, dt, M, hc * n);
+        case 1: return set_opd(out, RAD_F32, ne * hc, n);
+        case 2: return set_opd(out, RAD_I32, M, 0, RAD_FILL_INDEX, 1, 0);
+        case 3: return set_opd(out, RAD_I32, ms, 0, RAD_FILL_INDEX, nr, -1);
+        case 4: return set_opd(out, RAD_I32, nr * 3, 0, RAD_FILL_INDEX, ne, -1);
+        case 5: return set_opd(out, RAD_F32, ng * hc, n);
+        case 6: return set_opd(out, RAD_F32, M, ng);
+        case 7: return set_absent(out);
+        case 8: return set_absent(out);
+        default: return RAD_E_UNSUPPORTED;
+    }
+}
+
+const RadConstraint kDevBf16Constraints[] = {
+    RAD_CIN("dtype", "bf16"),
+};
+
+/* ================================================================ Per-Device GPU Bundle State */
+
+std::mutex            g_rt_mu;
+ocast::RuntimeBundle  g_rt_bundle;
+
+bool valid_bundle_shapes(const ocast::BundleFile& file) {
+    const auto& policy = file.policy;
+    const auto* mean = file.find("router.mu");
+    if (!mean || !mean->ndim || policy.hc < 1 || policy.hc > 8 ||
+        policy.n_routes < 1 || policy.n_routes > 16 || policy.n_experts < 1 || policy.n_experts > 16 ||
+        policy.low_rank_rank < 0 || policy.low_rank_rank > 8 || policy.ood_rank < 0 ||
+        policy.k_protos < 1 || policy.k_protos > 8 || policy.token_gates.size() > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES)
+        return false;
+    const uint64_t width = mean->dims[mean->ndim - 1] * policy.hc;
+    const auto matches = [&](const std::string& name, uint64_t elements) {
+        const auto* tensor = file.find(name);
+        return tensor && tensor->numel() == elements;
+    };
+    if (mean->numel() != width || !matches("router.w", policy.n_routes * width) ||
+        (policy.ood_rank && !matches("router.ood_basis", policy.ood_rank * width)) ||
+        (file.find("router.ood_inv_std") && !matches("router.ood_inv_std", width))) return false;
+    const auto valid_band = [](int32_t first, int32_t last) {
+        return first >= 0 && first <= last && last < 4096;
+    };
+    if (!valid_band(policy.layer_first, policy.layer_last)) return false;
+    const uint64_t directions = policy.n_experts * width;
+    for (int32_t layer = policy.layer_first; layer <= policy.layer_last; ++layer) {
+        const auto suffix = std::to_string(layer);
+        if (!matches("direction." + suffix, directions)) return false;
+        if (policy.low_rank_rank &&
+            (!matches("lowrank.u." + suffix, directions * policy.low_rank_rank) ||
+             !matches("lowrank.v." + suffix, directions * policy.low_rank_rank) ||
+             !matches("lowrank.b." + suffix, policy.n_experts * policy.hc * policy.low_rank_rank))) return false;
+    }
+    const auto gates = static_cast<int32_t>(policy.token_gates.size());
+    if (gates && ((!matches("tgate.mu", width) && !matches("tgate.mu", gates * width)) ||
+                  !matches(file.find("tgate.c_mp") ? "tgate.c_mp" : "tgate.c", gates * width * policy.k_protos)))
+        return false;
+    for (int32_t gate = 0; gate < gates; ++gate) {
+        int32_t first, last;
+        policy.resolve_gate_bounds(gate, &first, &last);
+        if (!valid_band(first, last)) return false;
+    }
+    return true;
+}
+
+#ifdef OCAST_WITH_HIP
+struct LayerGpuBuffers {
+    float* d_v          = nullptr;
+    float* d_ecfg       = nullptr;
+    float* d_lr_u       = nullptr;
+    float* d_lr_v       = nullptr;
+    float* d_lr_b       = nullptr;
+    float* d_exp_rho    = nullptr;
+    float* d_exp_sscale = nullptr;
+    float* d_tv         = nullptr;
+    float* d_gsteer     = nullptr;
+};
+
+struct DeviceBundle {
+    int                             device_id     = -1;
+    int64_t                         n             = 0;
+    int64_t                         hc            = 1;
+    int32_t                         n_routes      = 0;
+    int32_t                         n_experts     = 0;
+    int32_t                         n_gates       = 0;
+    int32_t                         lr_rank       = 0;
+    int32_t                         k_protos      = 1;
+    int32_t                         ood_rank      = 0;
+    float                           ood_max       = -1.0f;
+    float                           min_margin    = 0.0f;
+    float*                          d_rtbl        = nullptr;
+    float*                          d_ood_b       = nullptr;
+    float*                          d_ood_is      = nullptr;
+    float*                          d_gtbl        = nullptr;
+    float*                          d_gcfg        = nullptr;
+    float*                          d_gate_rho    = nullptr;
+    float*                          d_gate_sscale = nullptr;
+    std::map<int32_t, LayerGpuBuffers> layers;
+    /* Ascending layer schedules per op kind (exact match to Radiance HcProject::declare). */
+    std::vector<int32_t>            op_layers[OPENCAST_N_OPS];
+    /* Per-op layer cursor for ascending-layer declaration order across M-bands. */
+    int32_t                         next_layer_idx[OPENCAST_N_OPS] = { 0, 0, 0, 0, 0 };
+    int64_t                         last_M[OPENCAST_N_OPS]         = { -1, -1, -1, -1, -1 };
+    int                             refcount   = 0;
+};
+
+std::map<int, DeviceBundle*> g_dev_bundles;
+
+float* hip_upload_f32(const std::vector<float>& host) {
+    if (host.empty()) return nullptr;
+    float* d = nullptr;
+    const size_t bytes = host.size() * sizeof(float);
+    if (hipMalloc(&d, bytes) != hipSuccess) return nullptr;
+    if (hipMemcpy(d, host.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) {
+        (void)hipFree(d);
+        return nullptr;
+    }
+    return d;
+}
+
+void free_device_bundle(DeviceBundle* db) {
+    if (!db) return;
+    int prev = -1;
+    (void)hipGetDevice(&prev);
+    if (db->device_id >= 0) (void)hipSetDevice(db->device_id);
+    if (db->d_rtbl)        (void)hipFree(db->d_rtbl);
+    if (db->d_ood_b)       (void)hipFree(db->d_ood_b);
+    if (db->d_ood_is)      (void)hipFree(db->d_ood_is);
+    if (db->d_gtbl)        (void)hipFree(db->d_gtbl);
+    if (db->d_gcfg)        (void)hipFree(db->d_gcfg);
+    if (db->d_gate_rho)    (void)hipFree(db->d_gate_rho);
+    if (db->d_gate_sscale) (void)hipFree(db->d_gate_sscale);
+    for (auto& kv : db->layers) {
+        auto& lb = kv.second;
+        if (lb.d_v)          (void)hipFree(lb.d_v);
+        if (lb.d_ecfg)       (void)hipFree(lb.d_ecfg);
+        if (lb.d_lr_u)       (void)hipFree(lb.d_lr_u);
+        if (lb.d_lr_v)       (void)hipFree(lb.d_lr_v);
+        if (lb.d_lr_b)       (void)hipFree(lb.d_lr_b);
+        if (lb.d_exp_rho)    (void)hipFree(lb.d_exp_rho);
+        if (lb.d_exp_sscale) (void)hipFree(lb.d_exp_sscale);
+        if (lb.d_tv)         (void)hipFree(lb.d_tv);
+        if (lb.d_gsteer)     (void)hipFree(lb.d_gsteer);
+    }
+    if (prev >= 0 && prev != db->device_id) (void)hipSetDevice(prev);
+    delete db;
+}
+
+int parse_inject_mode_code(const std::string& s) {
+    if (s == "lowrank_geodesic")        return 4;
+    if (s == "geodesic_cosine_clamp")   return 3;
+    if (s == "clamped_norm_preserving") return 2;
+    if (s == "cosine_clamp")            return 2;
+    if (s == "norm_preserving")         return 1;
+    return 0;
+}
+
+DeviceBundle* get_or_upload_device_bundle(int dev) {
+    auto it = g_dev_bundles.find(dev);
+    if (it != g_dev_bundles.end()) {
+        it->second->refcount++;
+        return it->second;
+    }
+    if (!g_rt_bundle.loaded) return nullptr;
+    const ocast::BundleFile& bf = g_rt_bundle.file;
+    const ocast::BundlePolicy& pol = bf.policy;
+    const ocast::TensorEntry* r_mu_t = bf.find("router.mu");
+    if (!r_mu_t || r_mu_t->ndim < 1) return nullptr;
+    const int64_t hc = pol.hc > 0 ? pol.hc : 1;
+    const int64_t n  = (int64_t)r_mu_t->dims[r_mu_t->ndim - 1];
+    const int64_t hn = hc * n;
+
+    auto* db = new DeviceBundle();
+    db->device_id  = dev;
+    db->n          = n;
+    db->hc         = hc;
+    db->n_routes   = pol.n_routes;
+    db->n_experts  = pol.n_experts;
+    db->n_gates    = (int32_t)pol.token_gates.size();
+    db->lr_rank    = pol.low_rank_rank;
+    db->k_protos   = pol.k_protos > 0 ? pol.k_protos : 1;
+    db->ood_rank   = pol.ood_rank;
+    db->ood_max    = pol.ood_max_dist;
+    db->min_margin = pol.min_margin;
+    db->refcount   = 1;
+
+    std::string err;
+    /* 1. Upload router table: [mu (hn), w (n_routes * hn), bias (n_routes)] */
+    if (const auto* r_w_t = bf.find("router.w"); r_w_t && db->n_routes > 0) {
+        std::vector<float> mu_v, w_v;
+        if (ocast::read_tensor_f32(bf, *r_mu_t, &mu_v, &err) == 0 &&
+            ocast::read_tensor_f32(bf, *r_w_t, &w_v, &err) == 0) {
+            std::vector<float> rtbl;
+            rtbl.reserve((size_t)((1 + db->n_routes) * hn + db->n_routes));
+            rtbl.insert(rtbl.end(), mu_v.begin(), mu_v.end());
+            rtbl.insert(rtbl.end(), w_v.begin(), w_v.end());
+            for (int32_t r = 0; r < db->n_routes; ++r) {
+                rtbl.push_back(r < (int32_t)pol.router_bias.size() ? pol.router_bias[r] : 0.0f);
+            }
+            db->d_rtbl = hip_upload_f32(rtbl);
+        }
+    }
+    if (const auto* ob = bf.find("router.ood_basis"); ob && db->ood_rank > 0) {
+        std::vector<float> v;
+        if (ocast::read_tensor_f32(bf, *ob, &v, &err) == 0) db->d_ood_b = hip_upload_f32(v);
+    }
+    if (const auto* ois = bf.find("router.ood_inv_std"); ois) {
+        std::vector<float> v;
+        if (ocast::read_tensor_f32(bf, *ois, &v, &err) == 0) db->d_ood_is = hip_upload_f32(v);
+    }
+
+    /* 2. Upload multi-prototype token-gate table: [mu (G, hn), c_mp (K, G, hn)] + gcfg (G, 5) */
+    if (db->n_gates > 0) {
+        const auto* tmu_t = bf.find("tgate.mu");
+        const auto* cmp_t = bf.find("tgate.c_mp");
+        if (!cmp_t) cmp_t = bf.find("tgate.c");
+        if (tmu_t && cmp_t) {
+            std::vector<float> tmu_v, cmp_v;
+            if (ocast::read_tensor_f32(bf, *tmu_t, &tmu_v, &err) == 0 &&
+                ocast::read_tensor_f32(bf, *cmp_t, &cmp_v, &err) == 0) {
+                /* tgate.c_mp in .ocast is stored [G, K, hc, n]; kernel indexes:
+                 *   mu[g]       at gtbl + g * hn
+                 *   proto[g,kp] at gtbl + (G + g * K + kp) * hn  (i.e. [mu (G, hn), c_mp (G, K, hn)]). */
+                const int32_t G = db->n_gates;
+                const int32_t K = db->k_protos;
+                std::vector<float> gtbl((size_t)(1 + K) * (size_t)G * (size_t)hn, 0.0f);
+                if (tmu_v.size() >= (size_t)G * (size_t)hn) {
+                    std::memcpy(gtbl.data(), tmu_v.data(), (size_t)G * (size_t)hn * sizeof(float));
+                } else if (tmu_v.size() == (size_t)hn) {
+                    for (int32_t g = 0; g < G; ++g) {
+                        std::memcpy(gtbl.data() + (size_t)g * (size_t)hn, tmu_v.data(),
+                                    (size_t)hn * sizeof(float));
+                    }
+                }
+                if (cmp_v.size() == (size_t)G * (size_t)K * (size_t)hn) {
+                    std::memcpy(gtbl.data() + (size_t)G * (size_t)hn, cmp_v.data(),
+                                cmp_v.size() * sizeof(float));
+                }
+                db->d_gtbl = hip_upload_f32(gtbl);
+            }
+        }
+        std::vector<float> gcfg((size_t)db->n_gates * 5, 0.0f);
+        for (int32_t g = 0; g < db->n_gates; ++g) {
+            const auto& gp = pol.token_gates[g];
+            gcfg[g * 5 + 0] = gp.tau_lo;
+            gcfg[g * 5 + 1] = gp.tau_hi;
+            gcfg[g * 5 + 2] = gp.scale;
+            gcfg[g * 5 + 3] = gp.sign;
+            gcfg[g * 5 + 4] = (float)gp.phase_mask;
+        }
+        db->d_gcfg = hip_upload_f32(gcfg);
+        /* Optional .ocast v2 per-gate [G, hc] rho & stream_scale tables. */
+        auto load_gate_v2 = [&](const char* tname) -> float* {
+            const auto* t = bf.find(tname);
+            if (!t || t->ndim != 2 || (int64_t)t->dims[0] != db->n_gates || (int64_t)t->dims[1] != hc)
+                return nullptr;
+            std::vector<float> v;
+            if (ocast::read_tensor_f32(bf, *t, &v, &err) != 0 ||
+                v.size() != (size_t)db->n_gates * (size_t)hc)
+                return nullptr;
+            return hip_upload_f32(v);
+        };
+        db->d_gate_rho    = load_gate_v2("gate.rho");
+        db->d_gate_sscale = load_gate_v2("gate.stream_scale");
+    }
+
+    /* Optional .ocast v2 expert [L, X, hc] or [X, hc] rho & stream_scale tensors (sliced per layer below). */
+    std::vector<float> exp_rho_all, exp_ss_all;
+    const ocast::TensorEntry* exp_rho_t = bf.find("exp.rho");
+    const ocast::TensorEntry* exp_ss_t  = bf.find("exp.stream_scale");
+    if (exp_rho_t && ocast::read_tensor_f32(bf, *exp_rho_t, &exp_rho_all, &err) != 0) exp_rho_all.clear();
+    if (exp_ss_t  && ocast::read_tensor_f32(bf, *exp_ss_t,  &exp_ss_all,  &err) != 0) exp_ss_all.clear();
+    const int32_t cast_span = (pol.layer_last >= pol.layer_first) ? (pol.layer_last - pol.layer_first + 1) : 0;
+    auto upload_exp_v2_slice = [&](const ocast::TensorEntry* t, const std::vector<float>& all,
+                                   int32_t lid, int32_t cast_li) -> float* {
+        if (!t || all.empty() || db->n_experts <= 0) return nullptr;
+        const size_t slice_elems = (size_t)db->n_experts * (size_t)hc;
+        if (t->ndim == 2 && (int64_t)t->dims[0] == db->n_experts && (int64_t)t->dims[1] == hc &&
+            all.size() == slice_elems) {
+            return hip_upload_f32(all);
+        }
+        if (t->ndim == 3 && (int64_t)t->dims[1] == db->n_experts && (int64_t)t->dims[2] == hc) {
+            const int32_t L = (int32_t)t->dims[0];
+            int32_t li = -1;
+            if (L == cast_span && cast_li >= 0 && cast_li < L) li = cast_li;
+            else if (lid >= 0 && lid < L) li = lid;
+            else if (cast_li >= 0 && cast_li < L) li = cast_li;
+            if (li >= 0 && (size_t)(li + 1) * slice_elems <= all.size()) {
+                std::vector<float> slice(all.begin() + (ptrdiff_t)((size_t)li * slice_elems),
+                                         all.begin() + (ptrdiff_t)((size_t)(li + 1) * slice_elems));
+                return hip_upload_f32(slice);
+            }
+        }
+        return nullptr;
+    };
+
+    /* 3. Upload per-layer expert directions, low-rank U/V/b, ecfg, and Multi-Band token-gate dirs
+     *    across the full union of CAST layers and per-gate layer ranges. */
+    int32_t min_lid = 0, max_lid = -1;
+    auto expand_range = [&](int32_t lo, int32_t hi) {
+        if (hi < lo) return;
+        if (max_lid < min_lid) { min_lid = lo; max_lid = hi; }
+        else { min_lid = std::min(min_lid, lo); max_lid = std::max(max_lid, hi); }
+    };
+    if (pol.n_routes > 0 && pol.n_experts > 0) expand_range(pol.layer_first, pol.layer_last);
+    int32_t tg_min = 0, tg_max = -1;
+    for (int32_t g = 0; g < db->n_gates; ++g) {
+        int32_t gf = 0, gl = -1;
+        pol.resolve_gate_bounds(g, &gf, &gl);
+        expand_range(gf, gl);
+        if (gl >= gf) {
+            if (tg_max < tg_min) { tg_min = gf; tg_max = gl; }
+            else { tg_min = std::min(tg_min, gf); tg_max = std::max(tg_max, gl); }
+        }
+    }
+
+    for (int32_t lid = min_lid; lid <= max_lid; ++lid) {
+        const bool has_cast = pol.cast_active_for_layer(lid);
+        const int32_t gmask = pol.gate_mask_for_layer(lid);
+        const bool has_tg   = (gmask != 0);
+        if (!has_cast && !has_tg) continue;
+
+        LayerGpuBuffers lb;
+        if (has_cast) {
+            const int32_t cast_li = lid - pol.layer_first;
+            if (const auto* vt = bf.find("direction." + std::to_string(lid))) {
+                std::vector<float> v;
+                if (ocast::read_tensor_f32(bf, *vt, &v, &err) == 0) lb.d_v = hip_upload_f32(v);
+            }
+            if (db->lr_rank > 0) {
+                if (const auto* ut = bf.find("lowrank.u." + std::to_string(lid))) {
+                    std::vector<float> v;
+                    if (ocast::read_tensor_f32(bf, *ut, &v, &err) == 0) lb.d_lr_u = hip_upload_f32(v);
+                }
+                if (const auto* vt = bf.find("lowrank.v." + std::to_string(lid))) {
+                    std::vector<float> v;
+                    if (ocast::read_tensor_f32(bf, *vt, &v, &err) == 0) lb.d_lr_v = hip_upload_f32(v);
+                }
+                if (const auto* bt = bf.find("lowrank.b." + std::to_string(lid))) {
+                    std::vector<float> v;
+                    if (ocast::read_tensor_f32(bf, *bt, &v, &err) == 0) lb.d_lr_b = hip_upload_f32(v);
+                }
+            }
+            if (db->n_experts > 0) {
+                std::vector<float> ecfg((size_t)db->n_experts * 4, 0.0f);
+                for (int32_t e = 0; e < db->n_experts; ++e) {
+                    const int mode = (e < (int32_t)pol.expert_inject_mode.size())
+                                         ? parse_inject_mode_code(pol.expert_inject_mode[e])
+                                         : 0;
+                    float tcos = 0.0f;
+                    if (e < (int32_t)pol.expert_target_cos.size() && !pol.expert_target_cos[e].empty()) {
+                        const auto& row = pol.expert_target_cos[e];
+                        tcos = (cast_li >= 0 && cast_li < (int32_t)row.size()) ? row[cast_li] : row[0];
+                    }
+                    const float ealpha = (e < (int32_t)pol.expert_alpha.size()) ? pol.expert_alpha[e] : 0.06f;
+                    /* Kernel ecfg layout: [mode, target (alpha_eff for mode==4, target_cos for mode==2/3), is_cos, active]. */
+                    const float target = (mode == 4) ? (ealpha * g_rt_bundle.profile.alpha_scale)
+                                                     : ((mode == 2 || mode == 3) ? tcos : 0.0f);
+                    const float is_cos = (mode == 2 || mode == 3) ? 1.0f : 0.0f;
+                    ecfg[e * 4 + 0] = (float)mode;
+                    ecfg[e * 4 + 1] = target;
+                    ecfg[e * 4 + 2] = is_cos;
+                    ecfg[e * 4 + 3] = 1.0f;
+                }
+                lb.d_ecfg = hip_upload_f32(ecfg);
+                lb.d_exp_rho    = upload_exp_v2_slice(exp_rho_t, exp_rho_all, lid, cast_li);
+                lb.d_exp_sscale = upload_exp_v2_slice(exp_ss_t,  exp_ss_all,  lid, cast_li);
+            }
+        }
+        if (has_tg && db->n_gates > 0) {
+            std::vector<float> tv((size_t)db->n_gates * (size_t)hn, 0.0f);
+            std::vector<float> gsteer((size_t)db->n_gates * 4, 0.0f);
+            for (int32_t g = 0; g < db->n_gates; ++g) {
+                const auto& gp = pol.token_gates[g];
+                const bool in_band = ((gmask >> g) & 1) != 0;
+                const auto* dt = in_band
+                                     ? bf.find("tgate.dir.g" + std::to_string(g) + "." + std::to_string(lid))
+                                     : nullptr;
+                bool has_dir = false;
+                if (dt) {
+                    std::vector<float> dv;
+                    if (ocast::read_tensor_f32(bf, *dt, &dv, &err) == 0 && dv.size() == (size_t)hn) {
+                        std::memcpy(tv.data() + (size_t)g * (size_t)hn, dv.data(), (size_t)hn * sizeof(float));
+                        has_dir = true;
+                    }
+                }
+                /* Kernel gsteer layout: [active, mode, target, is_cos]. */
+                const int gmode = parse_inject_mode_code(gp.inject_mode);
+                const bool g_is_cos = (gmode == 2 || gmode == 3) && (gp.has_target_cos || !gp.has_target_proj);
+                gsteer[g * 4 + 0] = (in_band && has_dir) ? 1.0f : 0.0f;
+                gsteer[g * 4 + 1] = (float)gmode;
+                gsteer[g * 4 + 2] = g_is_cos ? gp.target_cos : gp.target_proj;
+                gsteer[g * 4 + 3] = g_is_cos ? 1.0f : 0.0f;
+            }
+            lb.d_tv     = hip_upload_f32(tv);
+            lb.d_gsteer = hip_upload_f32(gsteer);
+        }
+        db->layers[lid] = lb;
+        if ((has_cast && (!lb.d_v || !lb.d_ecfg || (db->lr_rank && (!lb.d_lr_u || !lb.d_lr_v || !lb.d_lr_b)) ||
+                          (exp_rho_t && !lb.d_exp_rho) || (exp_ss_t && !lb.d_exp_sscale))) ||
+            (has_tg && (!lb.d_tv || !lb.d_gsteer))) {
+            free_device_bundle(db);
+            return nullptr;
+        }
+        if (has_cast && has_tg)      db->op_layers[4].push_back(lid);
+        else if (has_cast)           db->op_layers[1].push_back(lid);
+        else if (has_tg)             db->op_layers[3].push_back(lid);
+    }
+
+    if (!db->d_rtbl || (db->ood_rank && !db->d_ood_b) ||
+        (bf.find("router.ood_inv_std") && !db->d_ood_is) ||
+        (db->n_gates && (!db->d_gtbl || !db->d_gcfg || (bf.find("gate.rho") && !db->d_gate_rho) ||
+                         (bf.find("gate.stream_scale") && !db->d_gate_sscale)))) {
+        free_device_bundle(db);
+        return nullptr;
+    }
+    g_dev_bundles[dev] = db;
+    std::fprintf(stderr,
+                 "opencast: uploaded .ocast to GPU %d (n=%lld, hc=%lld, routes=%d, experts=%d, gates=%d, r=%d, K=%d, cast=%d..%d, tgate=%d..%d, layers=%zu, profile=%s)\n",
+                 dev, (long long)n, (long long)hc, db->n_routes, db->n_experts, db->n_gates,
+                 db->lr_rank, db->k_protos, pol.layer_first, pol.layer_last, tg_min, tg_max,
+                 db->layers.size(), g_rt_bundle.active_profile.c_str());
+    return db;
+}
+
+template <int OP_KIND>
+int opencast_init_dev_op(const RadParam* p, int np, int /*rank*/, int /*world*/, void** out_inst) {
+    *out_inst = nullptr;
+    std::lock_guard<std::mutex> lk(g_rt_mu);
+    if (!g_rt_bundle.loaded) return RAD_OK;
+
+    const int64_t M  = param_i(p, np, "M", 0);
+    const int64_t n  = param_i(p, np, "n", 0);
+    const int64_t hc = param_i(p, np, "hc", 1);
+    const auto& pol = g_rt_bundle.file.policy;
+    const auto* r_mu_t = g_rt_bundle.file.find("router.mu");
+    if (!r_mu_t) return RAD_E_SHAPE;
+    const int64_t bn = (int64_t)r_mu_t->dims[r_mu_t->ndim - 1];
+    const auto gates = static_cast<int64_t>(pol.token_gates.size());
+    if (n != bn || hc != pol.hc || param_i(p, np, "n_routes", pol.n_routes) != pol.n_routes ||
+        param_i(p, np, "n_experts", pol.n_experts) != pol.n_experts || param_i(p, np, "n_gates", gates) != gates)
+        return RAD_E_SHAPE;
+
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return RAD_E_DEVICE;
+    DeviceBundle* db = get_or_upload_device_bundle(dev);
+    if (!db) return RAD_E_DEVICE;
+
+    auto* bi = new ocast::BoundOpInstance();
+    bi->op_kind         = OP_KIND;
+    bi->device_id       = dev;
+    bi->lr_rank         = db->lr_rank;
+    bi->k_protos        = db->k_protos;
+    bi->stream_mean_cos = pol.use_stream_mean_cos ? 1 : 0;
+    bi->ood_rank        = db->ood_rank;
+    bi->ood_max_dist    = db->ood_max;
+    bi->min_margin      = db->min_margin;
+    bi->alpha_scale     = g_rt_bundle.profile.alpha_scale;
+    bi->skip_answer     = g_rt_bundle.profile.skip_answer ? 1 : 0;
+    bi->skip_think      = g_rt_bundle.profile.skip_think_steering ? 1 : 0;
+
+    if (OP_KIND == 0) {
+        bi->layer         = pol.router_layer;
+        bi->d_rtbl        = db->d_rtbl;
+        bi->d_ood_basis   = db->d_ood_b;
+        bi->d_ood_inv_std = db->d_ood_is;
+    } else if (OP_KIND == 2) {
+        const int32_t all_mask = (db->n_gates > 0) ? ((1 << db->n_gates) - 1) : 0;
+        const int32_t emask    = (int32_t)param_i(p, np, "eval_mask", all_mask);
+        int32_t ev_lid = pol.tgate_gate_layer > 0 ? pol.tgate_gate_layer : pol.layer_first;
+        for (int32_t g = 0; g < db->n_gates; ++g) {
+            if (((emask >> g) & 1) != 0 && pol.token_gates[g].gate_layer > 0) {
+                ev_lid = pol.token_gates[g].gate_layer;
+                break;
+            }
+        }
+        bi->layer  = ev_lid;
+        bi->d_gtbl = db->d_gtbl;
+        bi->d_gcfg = db->d_gcfg;
+    } else {
+        /* Layer-wise ops (cast_add=1, tgate_add=3, cast_tgate_add=4):
+         * Builder initializes all M-bands of layer l in ascending order before moving to the next
+         * scheduled layer for this op kind, so when M wraps back to <= last_M, advance the cursor.
+         * For tgate_add / cast_tgate_add, also reconcile against `gate_mask` if present. */
+        const auto& sched = db->op_layers[OP_KIND];
+        int32_t lid = pol.layer_first;
+        if (!sched.empty()) {
+            const int32_t n_sched = (int32_t)sched.size();
+            if (db->last_M[OP_KIND] >= 0 && M <= db->last_M[OP_KIND]) {
+                db->next_layer_idx[OP_KIND] = (db->next_layer_idx[OP_KIND] + 1) % n_sched;
+            }
+            db->last_M[OP_KIND] = M;
+            int32_t idx = db->next_layer_idx[OP_KIND];
+            if ((OP_KIND == 3 || OP_KIND == 4) && db->n_gates > 0) {
+                const int32_t all_mask = (1 << db->n_gates) - 1;
+                const int32_t req_mask = (int32_t)param_i(p, np, "gate_mask", all_mask);
+                if (req_mask > 0 && pol.gate_mask_for_layer(sched[idx]) != req_mask) {
+                    for (int32_t off = 1; off < n_sched; ++off) {
+                        const int32_t cand = (idx + off) % n_sched;
+                        if (pol.gate_mask_for_layer(sched[cand]) == req_mask) {
+                            idx = cand;
+                            db->next_layer_idx[OP_KIND] = idx;
+                            break;
+                        }
+                    }
+                }
+            }
+            lid = sched[idx];
+        } else {
+            const int32_t n_layers = std::max<int32_t>(1, pol.layer_last - pol.layer_first + 1);
+            if (db->last_M[OP_KIND] >= 0 && M <= db->last_M[OP_KIND]) {
+                db->next_layer_idx[OP_KIND] = (db->next_layer_idx[OP_KIND] + 1) % n_layers;
+            }
+            db->last_M[OP_KIND] = M;
+            lid = pol.layer_first + db->next_layer_idx[OP_KIND];
+        }
+        bi->layer = lid;
+        const auto lit = db->layers.find(lid);
+        if (lit != db->layers.end()) {
+            bi->d_v          = lit->second.d_v;
+            bi->d_ecfg       = lit->second.d_ecfg;
+            bi->d_lr_u       = lit->second.d_lr_u;
+            bi->d_lr_v       = lit->second.d_lr_v;
+            bi->d_lr_b       = lit->second.d_lr_b;
+            bi->d_exp_rho    = lit->second.d_exp_rho;
+            bi->d_exp_sscale = lit->second.d_exp_sscale;
+            bi->d_tv         = lit->second.d_tv;
+            bi->d_gsteer     = lit->second.d_gsteer;
+        }
+        bi->d_gate_rho    = db->d_gate_rho;
+        bi->d_gate_sscale = db->d_gate_sscale;
+    }
+    *out_inst = bi;
+    return RAD_OK;
+}
+
+void opencast_fini_dev_op(void* inst) {
+    if (!inst) return;
+    auto* bi = static_cast<ocast::BoundOpInstance*>(inst);
+    std::lock_guard<std::mutex> lk(g_rt_mu);
+    auto it = g_dev_bundles.find(bi->device_id);
+    if (it != g_dev_bundles.end()) {
+        if (--(it->second->refcount) <= 0) {
+            free_device_bundle(it->second);
+            g_dev_bundles.erase(it);
+        }
+    }
+    delete bi;
+}
+#endif
+
+}  /* namespace */
+
+int opencast_schema_count() { return OPENCAST_N_OPS; }
+
+const RadOpSchema* opencast_schema_at(int i) {
+    return (i >= 0 && i < OPENCAST_N_OPS) ? &kSchemas[i] : nullptr;
+}
+
+RadKernelInfo opencast_make_row(int op, RadLaunchFn launch, int domain, int priority,
+                                const char* name) {
+    static constexpr const char* kOpNames[OPENCAST_N_OPS] = {
+        "hc_cast_route", "hc_cast_add", "hc_token_gate_eval", "hc_token_gate_add", "hc_cast_tgate_add"
+    };
+    static constexpr const char* kComputes[OPENCAST_N_OPS] = {
+        "CAST v4 deterministic last-row-wins sequence router with OOD whitening",
+        "CAST v4 sequence-latched steering (additive, geodesic mode 3, low-rank mode 4)",
+        "CAST v4 multi-prototype (K<=8) per-stream-mean cosine token-gate evaluator",
+        "CAST v4 per-token multi-gate steering",
+        "CAST v4 fused sequence-latched (incl. mode 4 low-rank) + per-token multi-gate steering",
+    };
+    static const RadShapeFn kShapes[OPENCAST_N_OPS] = {
+        shape_route, shape_cast_add, shape_tgate_eval, shape_tgate_add, shape_cast_tgate_add
+    };
+    RadKernelInfo r{};
+    r.name      = name;
+    r.op        = kOpNames[op];
+    r.family    = "norm";
+    r.computes  = kComputes[op];
+    r.shape     = "any M, any n, hc 1..8";
+    r.dtypes    = (domain == RAD_DOMAIN_DEVICE) ? "bf16" : "bf16/f32/f16";
+    r.domain    = domain;
+    r.priority  = priority;
+    if (domain == RAD_DOMAIN_DEVICE) {
+        r.constraints   = kDevBf16Constraints;
+        r.n_constraints = 1;
+#ifdef OCAST_WITH_HIP
+        static const RadInitFn kInits[OPENCAST_N_OPS] = {
+            opencast_init_dev_op<0>, opencast_init_dev_op<1>, opencast_init_dev_op<2>,
+            opencast_init_dev_op<3>, opencast_init_dev_op<4>,
+        };
+        r.init = kInits[op];
+        r.fini = opencast_fini_dev_op;
+#endif
+    }
+    r.launch    = launch;
+    r.opd_shape = kShapes[op];
+    return r;
+}
+
+namespace ocast {
+
+int plugin_open() {
+    std::lock_guard<std::mutex> lk(g_rt_mu);
+    if (g_rt_bundle.attempted) return g_rt_bundle.loaded || g_rt_bundle.path.empty() ? RAD_OK : RAD_E_INVAL;
+    g_rt_bundle.attempted = true;
+    const char* p = std::getenv("OPENCAST_BUNDLE");
+    if (!p || !*p) return RAD_OK;
+    g_rt_bundle.path = p;
+    std::string err;
+    if (load_file(g_rt_bundle.path, &g_rt_bundle.file, &err) != 0) {
+        std::fprintf(stderr, "opencast: failed to load OPENCAST_BUNDLE=%s: %s\n",
+                     g_rt_bundle.path.c_str(), err.c_str());
+        return RAD_E_INVAL;
+    }
+    if (!valid_bundle_shapes(g_rt_bundle.file)) {
+        std::fprintf(stderr, "opencast: inconsistent CAST policy or tensor dimensions in %s\n", p);
+        return RAD_E_INVAL;
+    }
+    const char* prof_env = std::getenv("OPENCAST_PROFILE");
+    const std::string req_prof = (prof_env && *prof_env) ? std::string(prof_env) : std::string();
+    const ProfilePolicy* pp = g_rt_bundle.file.policy.resolve_profile(req_prof, false, "");
+    if (!req_prof.empty() && !pp) {
+        std::fprintf(stderr, "opencast: unknown OPENCAST_PROFILE=%s\n", prof_env);
+        return RAD_E_INVAL;
+    }
+    if (pp) {
+        g_rt_bundle.profile        = *pp;
+        g_rt_bundle.active_profile = pp->name;
+    } else {
+        g_rt_bundle.active_profile = g_rt_bundle.file.policy.default_profile;
+    }
+    g_rt_bundle.loaded = true;
+    std::fprintf(stderr,
+                 "opencast: loaded bundle %s (%zu tensors, low_rank_rank=%d, k_protos=%d, profile=%s)\n",
+                 g_rt_bundle.path.c_str(), g_rt_bundle.file.tensors.size(),
+                 g_rt_bundle.file.policy.low_rank_rank, g_rt_bundle.file.policy.k_protos,
+                 g_rt_bundle.active_profile.c_str());
+    return RAD_OK;
+}
+
+void plugin_close() {
+    std::lock_guard<std::mutex> lk(g_rt_mu);
+#ifdef OCAST_WITH_HIP
+    for (auto& kv : g_dev_bundles) free_device_bundle(kv.second);
+    g_dev_bundles.clear();
+#endif
+    g_rt_bundle = RuntimeBundle{};
+}
+
+const RuntimeBundle& runtime_bundle() {
+    (void)plugin_open();
+    return g_rt_bundle;
+}
+
+}  /* namespace ocast */

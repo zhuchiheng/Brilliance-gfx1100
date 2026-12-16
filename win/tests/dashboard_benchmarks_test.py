@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -85,7 +86,7 @@ class BenchmarksTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "local scheduler is unavailable"):
             scheduler_script()
         os.environ["BRILLIANCE_DASHBOARD_SCHEDULER"] = str(self.scheduler)
-        with self.assertRaisesRegex(ValueError, "match the profile's GPU count"):
+        with self.assertRaisesRegex(ValueError, "runs on 1 GPU"):
             self.app.queue_benchmark({**self.body, "buses": "6,32"})
         result = self.app.queue_benchmark(self.body)
         folder = self.app.benchmarks.directory(result["id"])
@@ -115,6 +116,63 @@ class BenchmarksTests(unittest.TestCase):
         self.assertFalse(self.app.benchmarks.active())
         with self.assertRaisesRegex(ValueError, "Choose a BetterBench run"):
             self.app.benchmarks.directory("../outside")
+
+
+FAKE_CLI = """import json, sys
+from pathlib import Path
+
+def main(argv):
+    out = Path(argv[argv.index("--out") + 1])
+    out.write_text(json.dumps({"betterbench_version": "fixture", "env": {"cpu": {"model": "Fixture CPU", "logical_cpus": 8},
+                                                                       "memory_bytes": 2 ** 34}}), encoding="utf-8")
+"""
+FAKE_REPORT = """def single_rows(results):
+    return [{"category": "fixture", "runs": 1, "decode_med": 23.0}]
+
+def prefill_rows(results):
+    return []
+
+def concurrency_rows(results):
+    return []
+
+def combined_score(results, single):
+    return {"decode": 23.0, "ttft_p50": float("nan")}
+"""
+FAKE_HARDWARE = """
+def hardware_summary(env):
+    cpu = env.get("cpu") or {}
+    return {"CPU": cpu.get("model", ""), "GPU": "", "Memory": "%d GiB" % (env["memory_bytes"] // 2 ** 30)}
+"""
+
+
+class BenchmarkSummaryTests(unittest.TestCase):
+    """benchmark_cli.py's summary.json against the installed BetterBench's report API."""
+
+    def summary(self, report):
+        with tempfile.TemporaryDirectory(prefix="betterbench summary é ") as scratch:
+            root = Path(scratch)
+            package = root / "site" / "betterbench"
+            package.mkdir(parents=True)
+            (package / "__init__.py").write_text("", encoding="utf-8")
+            (package / "cli.py").write_text(FAKE_CLI, encoding="utf-8")
+            (package / "report.py").write_text(report, encoding="utf-8")
+            out = root / "results.json"
+            cli = Path(__file__).resolve().parents[1] / "dashboard" / "benchmark_cli.py"
+            subprocess.run([sys.executable, "-B", str(cli), str(out), "run", "--out", str(out)], check=True,
+                           env={**os.environ, "PYTHONPATH": str(root / "site")}, stdin=subprocess.DEVNULL,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            return json.loads((root / "summary.json").read_text(encoding="utf-8"))
+
+    def test_hardware_line_from_betterbench_26_12(self):
+        summary = self.summary(FAKE_REPORT + FAKE_HARDWARE)
+        self.assertEqual(summary["schema"], 1)
+        self.assertEqual(summary["hardware"], {"CPU": "Fixture CPU", "GPU": "", "Memory": "16 GiB"})
+        self.assertIsNone(summary["combined"]["ttft_p50"])
+
+    def test_older_betterbench_without_hardware_summary(self):
+        summary = self.summary(FAKE_REPORT)
+        self.assertNotIn("hardware", summary)
+        self.assertEqual(summary["decode"][0]["decode_med"], 23.0)
 
 
 if __name__ == "__main__":

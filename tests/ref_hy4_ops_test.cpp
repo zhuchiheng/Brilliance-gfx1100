@@ -21,7 +21,7 @@
 #include <set>
 #include <string>
 #include <vector>
-#include <dlfcn.h>
+#include "../core/plugin/plugin_dlopen.h"
 
 using namespace ref;
 
@@ -56,7 +56,7 @@ Api load_api() {
     paths.push_back("build/radiance_home/kernels/libref.so");
     paths.push_back("./libref.so");
     for (auto& p : paths) {
-        void* h = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
+        void* h = rad::plugin_dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!h) continue;
         a.kernel_count = (int (*)(void))dlsym(h, "rad_kernel_count");
         a.kernel_at    = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
