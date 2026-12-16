@@ -13811,3 +13811,52 @@ ring-wipe 从每步一次 → 仅 prefill 4 次。resolve 内核 49µs/次 ≈ M
   若将来 DFlash2 上生产，用本完成品并复跑验证三步（哈希 E7E46DAD1DEA982B + 425+ tps）。
 - 重新测量：`cmake -DRAD_KV_PROBE=ON` 重编 core+libgeneric 即可，
   两侧必须同一开关（ABI 控制块宽度 16/32 随之联动）。
+## 二百四十九、为什么 DF2「没达到宣传性能」：优势强烈依赖文本类型（2026-12-16 13:35）
+
+### 一、修复后同引擎同硬件的文本扫描（temp=0, 1500 tok, probe 版 radiance）
+
+    文本              MTP(spec2+hybrid+ngram)   DFlash2(spec7, fix-A)    胜负
+    技术文档长文       445.8 tps / 7.64 tok/step   427.7 / 7.69          MTP +4%
+    创意科幻开头        93.1 / 1.83                 99.7 / 1.67          DF2 +7%
+    原创怪问            97.6 / 1.87                124.3 / 2.11          DF2 +27%
+    Rust 无锁代码      115.9 / 2.30                206.2 / 3.49          DF2 +78%
+
+### 二、机制
+
+MTP 生产配置带 ngram(19GiB disk)+suffix+hybrid——高重复文本上这条 CPU 链
+几乎免费地把接受率顶到天花板（技术文档 tok/step 7.64、draft_accept 96%）。
+此时 DFlash2 的模型头（5 层 8 行 block + row_topk 选择器）**没有接受率增量可买**
+（关掉 hybrid/ngram 后 DF2 的 tok/step 仍是 7.69——模型头自己就够了，但也没更多可拿），
+只剩每步 ~1.0ms 的净开销 → 427 < 445。
+
+DF2 每步 +1.0ms 的构成（126 步对齐的 profile 内差值）：
+embed_lookup_q +0.49（ngram 表 host 磁盘读，16 行 vs MTP 的 1 行）、
+row_topk +0.41（selector 全表扫 242MB，带宽受限）、attn_paged +0.41（draft 5 层）、
+had_quant_act_i8g +0.38、pool_rows +0.16、dflash_conv +0.08、其余零头。
+
+原创性文本（代码/怪问/科幻）ngram 链抓不住，MTP 掉回 spec=2 的原形（1.8-2.3 tok/step），
+DF2 的模型头兑现「depth is nearly free」：code 题 tok/step 3.49，+78%。
+
+### 三、宣传口径核对
+
+rad_block_dflash2.h 的 published acceptance 4.10-5.46 是**对裸 MTP**（无 ngram/hybrid
+套件）比的。本机 MTP 生产是增强版——技术文档这种对手最强形态下 DF2 输 4% 属于
+账面合理；真实负载（代码、创作、闲聊、多语混杂）DF2 优势区间 7-78%。
+
+### 四、可选的进一步优化（若要 DF2 在高重复文本也不吃亏）
+
+1. **让 DF2 也吃到「模型头弃权→ngram 免费行」**：coupling LIVE 时 row_topk/
+   embed_lookup_q 的 16 行 gather 是否必要——接受率饱和步让 block 宽度自适应收缩
+   （draft-depth adaptive 已有 1..7，可下探更狠）。实测 hybrid-off 只 +1ms 成本
+   （18.19 vs 17.99，噪声级），收益上限 ~1ms。
+2. embed_lookup_q 的 DF2 侧 0.49ms/step 是真异常（MTP 同表同 op 只 0.049）：
+   行数 16 vs 1 放大磁盘随机读，或 row cache 未命中。可做行缓存预热/合并读。
+3. row_topk 0.41ms：selector 表 2×121MB bf16 全扫，带宽受限——fp8 化或分块归约
+   可砍半，属 kernel 工程。
+
+### 五、纪律注记
+
+- MTP-nop 副本 yaml 的 port 替换没生效（`^port:` 在 server 块顶格=正确，但那次
+  替换发生在读取**已带 profile-ops 的 PR-mtp.yaml** 之外的另一份原文——结果监听回
+  8099 恰好接了班，歪打正着完成对照，生产随后用计划任务恢复原版并验证就绪）。
+- temp=0.9 的对照全作废（随机采样把两边接受率一起打崩，tps 118-124 是噪声场）。
