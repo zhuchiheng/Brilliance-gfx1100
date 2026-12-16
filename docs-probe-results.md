@@ -13896,3 +13896,40 @@ logits_gemm」。容器自带 `dflash.draft_head.weight`（492MB，i8+bfill66 sc
 
 0.55ms/步的收益要同时穿三堵墙，**挂起**。当前 DF2 定版 = target head 路径
 （w_thead，哈希 E7E46DAD1DEA982B 不变），425-428 tps。
+## 二百五十一、生产切换 DFlash2 + 上下文性能阶梯（2026-12-16 14:58）
+
+### 一、切换动作（全部可逆）
+
+    引擎 = build-win\hip\bin\radiance.exe（main@0d5430b 产物，含 fix-A）
+           —— 生产 bat 的 ENGINE/RAD_HOME 本就指向构建产物，无文件拷贝
+    配置 = qwen4-unc.dflash2.yaml（= E:\df2-test\D-df2-kv98304.yaml，port 8099，
+           model E:/df2-test/df2-container.rad，ngram E:/df2-test/ngram）
+    bat  = L124 CFG 行指 dflash2.yaml；MTP 版存 start-radiance-qwen4.bat.mtp.bak-20261216
+    回滚 = bat 的 CFG 行改回 qwen4-unc.radiance.yaml + 计划任务重启（本次抽查已往返验证）
+
+### 二、DF2 生产阶梯（800 tok, temp0, 冷/热两跑，取热 = prefix 复用后的稳态）
+
+    上下文     DF2 热 tps   MTP 热 tps   Δ
+    8K         440.0        445.8        -1.3%
+    32K        425.9        —            （MTP 未测，内插 ~430）
+    64K        381.3        400.5        -4.8%
+    256K       338.7        342.6        -1.1%
+    320K       335.3        —
+    384K       320.2        —
+    400K       292.4        298.0        -1.9%
+
+验证三步全过：models ✓、3×8K 中位 433.5-442.6 ✓、哈希 E7E46DAD1DEA982B ✓、
+kbench 2117/2117 ✓（OFF 探针版）。
+
+### 三、判读
+
+高重复技术文本（ngram 饱和场景）DF2 全程 -1~-5%，与 249/250 的机理一致
+（dlog 第二遍全 vocab GEMM ~1.1ms + 5 层 draft 固有成本）；原创性文本 DF2 +7~78%
+（249 节）。综合期望收益为正，切换合理。64K 档的 -4.8% 最深，疑似环交接
+（prefix 512 块边界）与 draft 窗口 2048 的互动，若要压平可作为后续项。
+
+### 四、异常记录
+
+- 400K 档 MTP 首跑 58.4 tps：冷 prefill 75s+首 decode 段热身，非稳态值；两档的
+  冷跑数值均不可与热跑混读。
+- 400K 档 DF2 首跑 423.9 为 _d400k 文件超出 max-model-len 截断所致，弃用。
