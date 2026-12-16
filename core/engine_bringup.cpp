@@ -1679,6 +1679,43 @@ int Engine::read_metadata() {
     meta_.n_expert        = geti("n_expert", 0);
     meta_.n_expert_used   = geti("n_expert_used", 0);
     meta_.n_expert_shared = geti("n_expert_shared", 0);
+
+    /* The expert count the directory proves, over the one the meta table states.
+     *
+     * `get_i` answers with the FIRST key of that name, and a container extended in place by
+     * `rad-convert --in-place --draft-model` carries the drafter's `n_*` block ahead of the
+     * trunk's (the drafter's keys are written first, and it is a dense 5-layer head, so its
+     * `n_expert` is 0). The trunk's own block then sits further down with the real 256, and
+     * nothing in the key order says which one the reader wanted -- `n_expert 0` reads as "dense
+     * model", `Ctx::bind_routing` returns early, `route_` stays empty, and every routed layer
+     * reports `rad_route_report: layer N is outside the 0 layers the model declared`.
+     *
+     * The directory is the arbiter: `index_experts` counts each layer's experts from the
+     * entries actually present, so a container that declares routed weights cannot also be
+     * dense. Read the widest group and let it win; a container with no expert group keeps
+     * whatever the meta says (that is what a genuinely dense model looks like). */
+    {
+        /* group_for_layer takes a layer index and the groups need not cover every layer, so walk
+         * the layers and take the widest group found. */
+        int64_t from_dir = 0;
+        for (int64_t l = 0; l < meta_.n_layers; ++l) {
+            const RadFile::ExpertGroup* g = file_->group_for_layer((int32_t)l);
+            if (g && (int64_t)g->n_expert > from_dir) from_dir = (int64_t)g->n_expert;
+        }
+        if (from_dir > 0 && from_dir != meta_.n_expert) {
+            RAD_INFO("%s: n_expert %lld from the meta table, %lld from the directory; using the "
+                     "directory's (a drafter's dense block ahead of the trunk's is the usual "
+                     "cause)", cfg_.model.c_str(), (long long)meta_.n_expert, (long long)from_dir);
+            meta_.n_expert = from_dir;
+        }
+        /* `n_expert_used` has the same collision and no directory witness -- the top-k is not
+         * derivable from the entries. Read the config spelling the converter also writes. */
+        if (meta_.n_expert_used <= 0 || meta_.n_expert_used > meta_.n_expert)
+            meta_.n_expert_used = geti("num_experts_per_tok",
+                                       geti("text_config.num_experts_per_tok", meta_.n_expert_used));
+        if (meta_.n_expert_shared < 0) meta_.n_expert_shared = 0;
+    }
+
     meta_.rms_eps         = getf("rms_eps", 1e-6);
     meta_.rope_theta      = getf("rope_theta", 10000.0);
     /* 1 (abi/rad_builder.h): rotary scaling and its type come from the free-form keys. A
