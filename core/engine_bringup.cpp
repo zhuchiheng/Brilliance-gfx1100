@@ -1680,20 +1680,24 @@ int Engine::read_metadata() {
     meta_.n_expert_used   = geti("n_expert_used", 0);
     meta_.n_expert_shared = geti("n_expert_shared", 0);
 
-    /* The expert count the directory proves, over the one the meta table states.
+    /* A container extended in place by `rad-convert --in-place --draft-model` carries the
+     * drafter's `n_*` block ahead of the trunk's: the drafter's keys are written first, and it is
+     * a dense 5-layer head, so its `n_expert` is 0 and its `n_ctx_train` is 0 as well. The
+     * trunk's own block then sits further down with the real values, and `RadFile::get_i`
+     * answers with the FIRST key of that name -- so both reads come back 0 and the real numbers
+     * are invisible. Two consequences, repaired separately below because they have different
+     * evidence to go on:
      *
-     * `get_i` answers with the FIRST key of that name, and a container extended in place by
-     * `rad-convert --in-place --draft-model` carries the drafter's `n_*` block ahead of the
-     * trunk's (the drafter's keys are written first, and it is a dense 5-layer head, so its
-     * `n_expert` is 0). The trunk's own block then sits further down with the real 256, and
-     * nothing in the key order says which one the reader wanted -- `n_expert 0` reads as "dense
-     * model", `Ctx::bind_routing` returns early, `route_` stays empty, and every routed layer
-     * reports `rad_route_report: layer N is outside the 0 layers the model declared`.
+     *   n_expert 0     reads as "dense model". `Ctx::bind_routing` returns early, `route_` stays
+     *                  empty, and every routed layer reports `rad_route_report: layer N is
+     *                  outside the 0 layers the model declared` once per pass.
+     *   n_ctx_train 0  leaves every `cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train` at 0, so a
+     *                  deployment that forgets --max-model-len serves a zero-token context.
      *
-     * The directory is the arbiter: `index_experts` counts each layer's experts from the
-     * entries actually present, so a container that declares routed weights cannot also be
-     * dense. Read the widest group and let it win; a container with no expert group keeps
-     * whatever the meta says (that is what a genuinely dense model looks like). */
+     * The expert count first. The directory is the arbiter: `index_experts` counts each layer's
+     * experts from the entries actually present, so a container that declares routed weights
+     * cannot also be dense. Read the widest group and let it win; a container with no expert
+     * group keeps whatever the meta says (that is what a genuinely dense model looks like). */
     {
         /* group_for_layer takes a layer index and the groups need not cover every layer, so walk
          * the layers and take the widest group found. */
@@ -1714,6 +1718,43 @@ int Engine::read_metadata() {
             meta_.n_expert_used = geti("num_experts_per_tok",
                                        geti("text_config.num_experts_per_tok", meta_.n_expert_used));
         if (meta_.n_expert_shared < 0) meta_.n_expert_shared = 0;
+    }
+
+    /* The trained context length, from the field the converter maps it from when the container's
+     * own `n_ctx_train` says 0. `checkpoint.cpp` derives `n_ctx_train` from
+     * `max_position_embeddings` (falling back to `n_positions`), so reading that same key back
+     * applies the converter's own rule rather than a guess; the HF config spellings the trunk's
+     * block carries are the same fact under their own names.
+     *
+     * Only when the value is 0, and only as a fallback: a container that states a positive
+     * length keeps it untouched (this is idempotent once the collision is gone), and a model
+     * with no such field at all stays at 0, which is what "no declared limit" already means to
+     * every `cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train` below. */
+    if (meta_.n_ctx_train <= 0) {
+        int64_t from_cfg = geti("max_position_embeddings",
+                            geti("n_positions",
+                            geti("text_config.max_position_embeddings", 0)));
+        /* A converter may write these as strings rather than integers (a JSON value that came
+         * through as text), and `get_i` only matches RAD_P_INT. Read the string spelling too
+         * before giving up: the same fact, a different encoding. */
+        if (from_cfg <= 0) {
+            for (const char* k : { "max_position_embeddings", "n_positions",
+                                   "text_config.max_position_embeddings" }) {
+                const char* s = file_->get_s(k, nullptr);
+                if (!s || !*s) continue;
+                char* end = nullptr;
+                const long long v = std::strtoll(s, &end, 10);
+                if (end && *end == '\0' && v > 0) { from_cfg = (int64_t)v; break; }
+            }
+        }
+        if (from_cfg > 0) {
+            RAD_INFO("%s: n_ctx_train 0 from the meta table, %lld from the config spelling; "
+                     "using the latter", cfg_.model.c_str(), (long long)from_cfg);
+            meta_.n_ctx_train = from_cfg;
+        } else {
+            RAD_INFO("%s: n_ctx_train 0 and no max_position_embeddings to fall back on; a "
+                     "deployment must set --max-model-len", cfg_.model.c_str());
+        }
     }
 
     meta_.rms_eps         = getf("rms_eps", 1e-6);
