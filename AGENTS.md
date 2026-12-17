@@ -64,9 +64,13 @@ powercfg /setactive SCHEME_CURRENT
 
 **400K chat decode 实测：平衡 100.82 中位（方差 1.7x）→ 高性能 260.68 中位（方差 1.05x）。**
 
-**原因：2129 个 op 在 `libavx`（CPU 实现）。`kv_resolve` 占 400K decode 16.6%，走
-`avx_kv_resolve`，其入口有与 miss 数无关的全量校验扫描（475 KiB i32 每层每步），单线程，
-跟着 CPU 频率走。平衡计划把 PROCTHROTTLEMIN 直流档压到 5%。**
+**原因：2129 个 op 在 `libavx`（CPU 实现），每步 host 串行时间跟着 CPU 频率走。
+平衡计划把 PROCTHROTTLEMIN 直流档压到 5%。**
+
+**（2026-12-17 更正：原「kv_resolve 占 16.6%、走 avx_kv_resolve 全量校验扫描」一句已被
+§46/§133 证伪——avx_kv_resolve 入口标记在 400K 一个字没打，实跑 GPU `kv_resolve_i32`，
+重采只占 1.2%。电源计划 2.47x 的教训本身仍成立，它量的是全部 libavx host op 的串行总和，
+不是 kv_resolve 一项。见 docs-probe-results.md §46、§133。）**
 
 **引擎启动日志里就写着 `note cpu-governor: ... fix: powercfg /setactive SCHEME_MIN`。**
 
@@ -75,13 +79,49 @@ powercfg /setactive SCHEME_CURRENT
 **不要用 8K 的 profile 推 400K 的瓶颈。必须用 profile 快照差分拿 decode 段。**
 
 ```
-8K decode                    400K decode 最后 12 步
+8K decode                    400K decode 最后 12 步（旧采，kv_resolve 行已废，见下）
 moe_gemm_q        23.1%      moe_gemm_q                 20.5%
 gemm_nt_q         21.9%      gemm_nt_q                  17.8%
-hc_write_read     10.4%      kv_resolve                 16.6%  ← 8K 时 0.6%
+hc_write_read     10.4%      kv_resolve                 16.6%  ← 2026-12-17 证伪：§133 重采 1.2%
 gdn_conv_recur     5.7%      qsa_score                   6.3%
 gated_had_quant    4.3%      hc_write_read               5.8%
 ```
+
+**400K 真画像（2026-12-17 scout-memhier 实测 /metrics 差分）**：每步 13.6-15.8 ms、2.51 tok/步；
+USB4 字节利用率 ~10%（319 KB/步 ÷ 3.85 GB/s 屋顶）、HBM ~22%——**250 t/s 不贴任何带宽屋顶**，
+顶在每步 host 串行操作 + miss 串行往返（每次 ~100 µs）+ 接受率。别再用「减字节」思路，
+先减串行。399K→400K 容量断崖（§254：315.8→~130 tps，tok/step 7.6→3.28）是头号破口。
+
+## KV 全驻留：断崖的根因与解法（2026-12-17，§260）
+
+**上面那条「先减串行」和 §259 的「decode 0 miss」都是错的。** 开 `RAD_KV_PROBE` 重编后
+四段计时（`Engine::stream_report`，`core/engine.cpp:3463-3490`）证明 decode 每步有
+**4143 次 miss**（414.3 miss/call × 10 call/step），分两半：串行 victim 扫描 209.5 µs/call
+（9.6%）、从 host mirror 搬块 257.6 µs/call（11.7%），合计 **4.97 ms/step = 22.6%**。
+
+**解法不是放大 ring**（6× ring 只 +5%，三点拟合 `ms/step ≈ 9.5 + 0.0109 × miss/step`，
+单 miss ≈11 µs 与 ring 无关），而是**让这一层根本不流**：`plan.h:84` 规定
+`ring_blocks >= ctx_blocks` 就不流式。生产 yaml 三项改动即可：
+
+```
+:16   gpu-headroom-mib: 256        (384 也可，512 会 OOM)
+:56   kv-resident: 409600          (= max-model-len，全驻留)
+:119  embedding-placement: ram     (腾 970.00 MiB)
+:120  vision-tower-placement: vram (留着；挪 RAM 也行但少 791 MiB 余量)
+```
+
+**必须同时腾 VRAM**：只改 kv-resident 会 OOM（`kv cache 2.36 GiB` 装不进已被 experts
+吃满的 elastic 池，`DID NOT FIT ... ffn_gate_up_exps`）。腾词嵌入 970 MiB 就够。
+
+**实测（生产 8099，`exp29-prod400k.ps1`）**：400K、256 token 生成、5 发
+**MEDIAN 225.3 tok/s（223.6-225.4）| 16.47 ms/step | 3.71 tok/step | acc 42.5%**；
+最优语料（`exp22`，`_kvall.yaml`）**260.9 tok/s**。`/metrics` 确认
+`kv_resident_blocks 0`、`kv_stream_misses_total 0`。
+**8K 到 400K 的 ms/step 从 15.08 只涨到 16.43（+9%，原来 +36%）——断崖消失。**
+
+**剩下的唯一杠杆是接受率**（36%-66% 随语料摆动，同一 prompt 换生成长度就从 36.0% 跳到 42.5%）；
+drafter 是容器里定死的 7 行 block head（`depth_cfg_.max = min(drafter_.depth, couple_planes_)`），
+深度已打满 6.5/7，没有提升空间。再往上要换 drafter 或换语料。
 
 ## device printf 会死锁
 
