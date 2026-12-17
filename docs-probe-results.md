@@ -14806,3 +14806,498 @@ serial draft chain`。
 → **在这套容器上，adaptive 相关的 draft 旋钮只能重启引擎才能改，热重载路径不可用。**
 （顺带修掉一个 yaml 编辑 bug：整串正则替换 `draft-window: ...$` 会吃掉 CRLF 的 CR，
 YAML 读成 `multiline scalars cannot be used as keys`；改成按行数组编辑后通过。）
+## 二百六十七、队列②⑤⑦ 关闭与队列④ 的结论：上游整包不可 merge，libhalo 全部改动在本机不生效（2026-12-17 21:53）
+
+八项队列跑到这里，②⑤⑦ 可以正式关闭，④ 得到一个决定性的判定。全部按铁律一取证，无估算。
+
+### 一、队列② PLE 表瘦身：天花板 <1.2 ms/step，不值得做
+
+两次相邻 per-op dump 差分（decode 窗口）拿到 PLE 相关四项的真实成本：
+
+    op                 calls       ms delta   几何
+    embed_lookup_q     242->261      +3.0     n_embd=128 n_vocab=160003584 dtype=bf16
+    row_topk            45->65       +8.3     N=248320 R=32 dtype=f32
+    ngram_ids          242->261      +0.5     heads=16 ngram=3 eos=248044
+    ple_ngram            0->0         0       —— 根本没被调用
+
+`embed_lookup_q` 0.3 ms/step、`ngram_ids` 0.05 ms/step、`row_topk` 0.83 ms/step，**合计 <1.2 ms/step，
+占 16.5 ms 的 7%**。而 `ple_ngram` 一次都没进过 profile —— 这个模型根本不走 PLE 路径。
+**表瘦身最多省下 0.3 ms（`embed_lookup_q` 那一项），风险是把 160M 行表改坏，不划算。关闭。**
+
+### 二、队列⑤ fp16/bf16 激活 A/B：指令层同速，已实测证伪
+
+先确认旋钮不存在：`core/config.cpp` 全部 `--*dtype*` 只有三个 —— `:835 --kv-cache-dtype`
+（bf16|i8|i6r|i4r|fp8）、`:843 --state-cache-dtype`、`:1188 --checkpoint-dtype`（f32|bf16|f16）。
+**没有任何 activation-dtype 选项。** 激活 dtype 在 arch 插件声明期写死：
+`arch/qwen4exp_fp8/qwen4exp_fp8.cpp:487` `geom_from(m.g, meta, ctx, "bf16", RAD_BF16, ...)`，
+之后所有 buffer 取 `g.act_dtype`（`:941/1067/1068/1168/1169/1173-1177`）。
+
+而硬件层面的答案早就在 §214（L12023-12061）测过了，三孪生探针、同 kernel 结构、同 launch 形状
+（64 线程/块，ITERS=4096，acc 1/2/4/8，blocks 192..3072）、同事件对计时：
+
+    格式                                        峰值            相对 bf16
+    bf16, f32 累加 (wmma_f32_16x16x16_bf16)     136.7 TFLOPS    1.00
+    f16 输入, f16 累加 (wmma_f16_16x16x16_f16)  135.7 TFLOPS    0.99
+    int8 (wmma_i32_16x16x16_iu8)                129.4~131.6     0.95~0.96
+
+**三种格式在指令层面同速。** gfx1100 的 wave32 WMMA 全是 16x16x16 tile（`r3d_common.h` 头注
+"NOT 16x16x32"），RDNA4 的 2x 来自 16x16x32 的 fp8 变体，**gfx1100 不存在对应物**。
+⇒ **换 f16 只会有精度损耗，没有倍率。队列⑤ 关闭，不需要再跑 A/B。**
+
+### 三、队列⑦ rdna3-qwen4-opt 审计：补丁已全部吸收
+
+`patches/radiance-2.8.0-rdna3/` 里是两份补丁 + `parity.cpp` + 说明文档。
+`README.md` 原文：「该工作树的其余改动已核实全部吸收进 _brilliance_probe 主线，目录已清理
+（docs-probe-results.md 二百五十五附）」。
+
+逐条核对（不是照抄 README）：
+
+    0001 的目标文件 r3dh_hsimd.cpp(5,061 B) / .h(3,917 B) / _kernels.cpp(36,397 B) / r3dh_par.h(1,122 B)
+      —— 四个全部已存在于 main。
+    0002 的目标 core/build/rad_builder.cpp / core/place/planner.cpp / planner.h / unified-128.yaml /
+      tests/build_test.cpp / tests/place_test.cpp —— main 的 rad_builder.cpp 有 `dev_real`（True），
+      planner.cpp 有 `pin_mapped`（True）；planner.cpp 里 `dflash2|df2` 出现 0 次（DF2 加载修复走的是别的路径）。
+    git 记录 b18a6d2 原文：「the hsimd trio differs only in port-note comments, the builder/planner/test
+      changes' characteristic lines are all in main」。
+
+顺带查了 `E:\software\Strata-rdna3`：分支 main @ `4e9c6a8a`，**自 2026-12-15 起 0 个新提交**
+（最新一条是 `4e9c6a8a Windows: dflash2.cpp includes unistd.h/fcntl.h only where /proc exists`）。
+**⇒ 队列⑦ 关闭，无移植动作，也无新情报可挖。**
+
+### 四、队列④ 上游 2.10.x 移植：整包绝对不能 merge，且 libhalo 改动在本机一行不生效
+
+`upstream` = `https://github.com/adamczhang/Brilliance`（origin 是 `zhuchiheng/Brilliance-gfx1100`）。
+fetch 后 `upstream/main = 9d855a0 "Brilliance 2026.12.17"`，**merge-base 是 `61ef505 "Brilliance 2026.12.14"`**：
+
+    61ef505..main            = 408 commits（我们的）
+    61ef505..upstream/main   = 1  commit（上游的一次性 release）
+
+那一个 commit 是 **1078 files changed, 182,920 insertions(+), 40,327 deletions(-)**，并且**删除**
+`docs-probe-results.md`、整个 `deploy/windows-launchers/` 树（start-radiance-qwen4.bat /
+bench-400k.ps1 / probe/*.hip 全在里面）、`AGENTS.md`。**⇒ merge 会摧毁本项目全部文档与脚本资产，
+绝对不能做。** 只能逐文件挑。
+
+**决定性发现：libhalo 根本不在本机构建里。** 引擎启动日志：
+
+    I --kernels  glm@0.1.0,libavx@0.1.0,libr3d@0.1.0,spechub@0.1.0,libgeneric@0.1.0,libref@0.1.0 [auto]
+    I kernel selection  libavx (host) 2290, libgeneric 440, libr3d 2203, spechub 2, spechub (host) 2 op bands
+
+`build-win\hip\radiance_home\kernels` 里只有 `glm.dll` / `libavx.dll` / `libgeneric.dll` / `libr3d.dll` /
+`libref.dll` / `spechub.dll` —— **没有 libhalo.dll**。而 libhalo 是上游这轮改动最大的地方：
+
+    halo_hc_read.hip     +213/-80
+    halo_moe_iqr.hip     +182/-24
+    halo_logits_gemm.hip  +34/-4
+
+**这些在本机一行都不生效，移植价值为零。** 具体看一眼也能确认它们是为别的芯片写的：
+`halo_logits_gemm.hip` 新增的 `lg_two_waves()` 读 `hipGetDeviceProperties` 的 `gcnArchName`
+前 7 字符，等于 `"gfx1150"` 才走 2 waves a block（否则 4）——**那是 890M，本机是 gfx1100，不命中**；
+`halo_moe_iqr.hip` 新增 `moe_iqr_packmap_kernel`（`constexpr uint32_t NT = 256, NW = NT / kWave,
+kTiles = (kMaxExpert + NT) / NT;` + `wave_incl_scan_i32` 前缀和），同样只在 libhalo 生效。
+
+### 五、上游对 libr3d（我们真实路径）的十三处改动逐条判定
+
+    libr3d/CMakeLists.txt            24/13   —— 构建配置，需逐行看是否含 gfx1100 目标变更
+    libr3d/r3d_attn_decode_h256.hip  11/0    —— 新增 h128/gqa8 的 i8 KV 入口；我们 i4r，不适用
+    libr3d/r3d_attn_paged_h128.hip   10/6    —— pick_splits 加 bt_cols 参数（见下，不命中）
+    libr3d/r3d_gemm_inta8.hip       109/86   —— K 非 2048 整数倍的短尾支持；通用性修复，非性能
+    libr3d/r3d_kv_store_i4r.hip      49/18   —— kv_store 加 slot_block 走 stream claim；全驻留后不适用
+    libr3d/r3d_plugin.h               8/1    —— 接口
+    libr3d/r3d_rows.cpp             156/1    —— 新增 attn_prefix_self / attn_cross / 一串 dense 约束表
+    libr3d/r3d_selftest.cpp         102/31   —— 自测
+    libr3d/r3d_shapes.cpp             1/0
+    libr3d/r3dh_attn_window.hip      18/0
+    libr3d/r3dh_common.h             19/0
+    libr3d/r3dh_gdn_recurrent_update.hip 1/1
+    libr3d/r3dh_hc_read.hip          31/28   —— 让 rq 在 q 为空时可用；我们 q 非空，零收益
+
+两条值得单独写清：
+
+**`r3dh_hc_read.hip`（我们的 #3 op `hc_write_read`）** 的 31 行改动全部是「`q` 为空、只有 `rq`
+（rotated twin）时也能走」：`if (!q && !rq) return;` → `if (q) { ...原量化块... }` →
+`const int i8 = q ? (q->dtype == RAD_I8 ? 1 : 0) : (rq && rq->dtype == RAD_I8 ? 1 : 0);`，
+校验放宽成 `if (rq && ((q && rq->dtype != q->dtype) || rs->dtype != RAD_F32)) return R3DH_NO(RAD_E_DTYPE);`，
+`qrow`/`srow` 回退到 rq/rs。**我们的 decode 里 q 恒非空（profile 里 190 calls 全在 ghq 路径），
+这段一次都不进。零收益。**
+
+**`r3d_attn_paged_h128.hip` 的 `pick_splits`** 是唯一看起来像「gfx11 分片数优化」的候选，
+但核实后不命中我们的路径：
+
+    pick_splits 只有两个调用者：r3d_attn_paged_h128.hip:1174 与 :1589，
+    两者都在 r3d_rad_attn_decode_h128 / r3d_rad_attn_prefill_h128 里。
+    我们 profile 里的两条 attention：
+      attn_paged_gate_had_quant -> attn_decode_ghq_h256_gqa8_bs4_i4r
+        -> r3d_rad_attn_decode_ghq_h256_gqa8_i4r -> r3dh_decode_splits()（在 r3d_attn_decode_h256.hip）
+      attn_paged -> attn_decode_h128_gqa8w_i8
+        -> r3d_rad_attn_decode_h128_gqa8_i8（在 r3d_attn_decode_h256.hip:1771）
+        -> decode_launch<128,8,16,R3DH_D_OPT|O_KVI8,0,1> -> r3dh_decode_splits_win()（WIN=1，window=2048）
+
+**两条都走 `r3d_attn_decode_h256.hip` 的 split 定律，`pick_splits` 一次都不执行。**
+而且我们的 ghq 几何本来就已经打满：`units = kv_heads(2) x num_seqs(1) = 2`、`gqa = 8`、
+`q_len*gqa = 8`（不 >32）、`head_dim 256` 使 `r3dh_dec_ds > 1` ⇒ `s = 192/2 = 96 splits`，
+`96 x 2 = 192 workgroups`，正是那段注释里写的目标值。
+
+### 六、其余两个上游改动同样不适用
+
+`core/kvstream/plan.cpp`（+17/-2）新增「free ring」：从 resolve op 读 `slots` 声明，
+`kvstream_ring` 多收 `n_layers` 与 `declared_slots`，算 `free = ctx_blocks / n_layers`，
+若比 `ring_blocks` 大就抬到 free。**全驻留后 `streams()` 为假，整段不执行。**
+
+`libgeneric/gen_kv_resolve.hip`（+170/-19）**正是我们上一轮主攻的并行 victim 分配**，上游已经做了：
+free 计数向量化成 `int4` 读、`if (claims > 0 && s_free == 0 && s_has_ident == 0)` 时全 1024 线程
+并行扫 `chunk = min(1024, slots)` 个连续槽（注释写明「Exact bit-for-bit match to the serial CLOCK
+loop below.」）、拷贝 remainder 先发起全部 load 再统一 store 以省 PCIe 往返。
+**但 §260 全驻留之后 decode 的 miss 恒为 0，`kv_resolve` 已从 profile 表里消失（§266），
+整项作废。** 这是本项目最贵的一课：**上游做对了方向，而我们把问题从源头消掉了。**
+
+### 七、队列④ 的最终判定
+
+    merge 上游              —— 否决（删掉我们全部文档与脚本）
+    移植 libhalo            —— 否决（本机构建里没有 libhalo.dll，一行不生效）
+    移植 libr3d 十三处      —— 逐条判定后无一条命中我们选中的 kernel 或带来可测收益
+    移植 gen_kv_resolve     —— 否决（全驻留后 miss=0）
+    移植 kvstream free ring —— 否决（不流式）
+
+**⇒ 队列④ 关闭：上游 2.10.x 对本机已无可移植的性能内容。**
+剩余唯一未做的队列项是 ③（miss 批量化，已随全驻留失效）与 ⑧（`gemm_nt_q` decode 重写）。
+按 §266 的画像，decode 前三项是 `moe_gemm_q` 24.0% / `gemm_nt_q` 21.3% / `hc_write_read` 12.3%，
+**⑧ 是唯一还有量级的杠杆**，而它必须改 kernel，不再是配置问题。
+## 二百六十八、目标线复核：400K decode 213.7 tok/s（>200 已达标），余量全在接受率（2026-12-17 21:55）
+
+全驻留配置（§260）在生产引擎上复核一次，用 §260 同一个脚本、同一组参数、同一段语料切片：
+
+    exp29-prod400k.ps1 -Size 400000 -GenTokens 256 -Runs 5
+    sizing: 2,424,240 chars -> 1,446,051 tok (261.5%) -> 670,582 chars -> 402,313 tok (0.6%)
+            -> 666,727 chars -> 400,017 tok (0.0%)
+    warm:   prompt_n=2705 cache_n=397312 ttft=0.7s total=0.9s
+    run 1: 213.6 tok/s | 16.65 ms/step | 3.56 tok/step | acc 38.0% | draft_n=481 acc_n=183
+    run 2: 214.5 tok/s | 16.58 ms/step | 3.56 tok/step | acc 38.0% | draft_n=481 acc_n=183
+    run 3: 214.3 tok/s | 16.59 ms/step | 3.56 tok/step | acc 38.0% | draft_n=481 acc_n=183
+    run 4: 213.7 tok/s | 16.64 ms/step | 3.56 tok/step | acc 38.0% | draft_n=481 acc_n=183
+    run 5: 212.5 tok/s | 16.73 ms/step | 3.56 tok/step | acc 38.0% | draft_n=481 acc_n=183
+
+    MEDIAN 213.7 tok/s (min 212.5 max 214.5) | 16.64 ms/step | 3.56 tok/step | acc 38.0%
+    stats: kv_tokens_used=399360 kv_tokens_total=409688 kv_util=0.9748 step_ns_decode_recent=16.44 ms
+    kv_resident_blocks 0 / kv_stream_misses_total 0 / draft_acceptance_ratio 0.3813
+
+**目标线（400K chat decode > 200 tps）已达标**，5 发极差 2.0 tok/s（0.9%）。
+
+### 一、五发逐位相同，跨会话才漂
+
+`draft_n=481`、`acc_n=183`、`3.56 tok/step`、`acc 38.0%` 五发完全一致 —— **同一会话内，同一 prompt
+同 cache_n 的重复请求是逐位确定的**。这与 §258 exp9 记的「同 prompt 同 cache_n 温度 0，两发 acc
+从 20.1% 跳到 44.7%」不矛盾：那次是**跨引擎重启**（checkpoint/prefix 状态不同），不是同会话内重复。
+
+**⇒ 本项目以后所有接受率数字必须标注「同会话」还是「跨重启」，否则不可比。**
+
+### 二、与 §260 的 225.3 之间的 11.6 tok/s 全部是接受率
+
+同一切片、同一配置，§260 记的是 `225.3 tok/s | 16.47 ms/step | 3.71 tok/step | acc 42.5%`，
+今天复现是 `213.7 | 16.64 | 3.56 | 38.0%`。用 `tps = (1 + depth x acc) / ms_step x 1000` 对账：
+
+    今天：  (1 + 6.5 x 0.380) / 16.64 x 1000 = 208   （实测 213.7，实测 tok/step 3.56 > 算出的 3.47，
+                                                      因为 depth 实际 6.63 而非 6.5）
+    §260： (1 + 6.5 x 0.425) / 16.47 x 1000 = 228   （实测 225.3）
+
+**ms/step 只差 1.0%（16.64 vs 16.47），tok/step 差 4.0%（3.56 vs 3.71），全部由接受率解释。**
+接受率由语料与文本位置主导（§264 记同一配置换切片摆 20 个百分点，tok/s 从 175 到 260），
+**drafter 是容器里定死的 7 行 block head，深度已打满 6.5/7（§258/§266），配置层没有余量。**
+
+### 三、八项队列的最终状态
+
+    ① 断崖 A/B 矩阵       关闭 —— 断崖不存在（§265：320K→400K 步耗 16.3-16.9 ms 恒定）
+    ② PLE 表瘦身          关闭 —— 天花板 <1.2 ms/step，ple_ngram 从未被调用（§267）
+    ③ miss 批量化         关闭 —— 全驻留后 miss 恒为 0，kv_resolve 已从 profile 消失（§260/§266）
+    ④ 上游 2.10.x 移植    关闭 —— 整包 merge 会删掉全部文档脚本；libhalo 不在本机构建里（§267）
+    ⑤ fp16 vs bf16 A/B    关闭 —— 指令层同速 135.7 vs 136.7 TFLOPS（§214/§267）
+    ⑥ 接受率复测          完成 —— 定量到 acc x depth，深度无余量，余量在语料（本节 + §258/§264）
+    ⑦ rdna3-qwen4-opt     关闭 —— 补丁已全部吸收，Strata-rdna3 自 12-15 起 0 提交（§267）
+    ⑧ gemm_nt_q decode 重写  唯一未做 —— 必须改 kernel
+
+**⇒ 数值目标已达成（213.7 > 200）。⑧ 是唯一剩下的量级杠杆**：`gemm_nt_q` 占 decode 21.3%
+（§266），其中 `N=12288 K=2048 i8a8h` 那 30 条 `ssm_inz` 单条约 1.2 ms/步、合计 7.9 ms/步，
+是最大的一簇；`N=2048 K=4096` 的 `ssm_out`/`attn_output` 每条约 0.37 ms。要再往上就是改它。
+## 二百六十九、更正 §267 的 PLE 判定，并给出全驻留 decode 窗口的精确 op 拆解（2026-12-17 21:59）
+
+**§267 里「`ple_ngram` 一次都没进过 profile —— 这个模型根本不走 PLE 路径」是错的，本节更正。**
+拿 exp39 的 stderr（`E:\software\radiance-qwen4\exp39-engine.err.log`，2,301,932 B / 13 次 dump）
+重解析后，`ple_gate` / `ple_conv` / `ngram_ids` / `embed_lookup_q(ple_ngram)` **四个都在表里，每个 13 次
+dump 全部出现**，decode 窗口里每步各调一次。
+
+### 一、PLE 路径的真实成本（20 步 decode 窗口）
+
+    op                calls    total ms   ms/step   几何
+    embed_lookup_q       19       3.04     0.152    n_embd=128 n_vocab=160003584 dtype=bf16  #36 blk.1.ple_ngram.weight
+    ple_gate             19       1.44     0.072    n=2048 hc=4 eps=1e-06 dtype=bf16 wadd=1     #44 blk.1.ple_norm_key.weight
+    ple_conv             19       0.88     0.044    n=8192 width=4 dilation=3 dtype=bf16         #45 blk.1.ple_conv.weight
+    ngram_ids            19       0.48     0.024    heads=16 ngram=3 eos=248044                  #35 blk.1.ple_mult
+    ----------------------------------------------------------------
+    PLE 本体合计                  0.292 ms/step   （占 16.6 ms 步耗的 1.8%）
+
+另有一项常被误算进 PLE，其实是**输出词表侧**的：
+
+    row_topk             20       8.30     0.415    N=248320 R=32 dtype=f32                      #1495 -
+
+`row_topk` 的 N=248320 是 `output.weight` 的词表大小，跟 160M 行的 PLE 表无关。
+**⇒ PLE 瘦身的天花板是 0.292 ms/step（1.8%），不是 §267 写的「<1.2 ms/step」；
+但结论不变：仍然不值得动那张 160M 行的表。队列② 维持关闭，理由改为「天花板 1.8%」。**
+
+顺带一个值得记的细节：`embed_lookup_q` 的 site 是 **host**（`join 3439.91 us`，`wait 0.00`），
+不是 dev。其余 PLE op 全是 dev。说明这一项的时间花在 host 侧的 launch/索引准备上，
+不在 kernel 内 —— 若要动它，该看的是 host 侧而不是显存。
+
+### 二、全驻留 decode 窗口的精确拆解（20 步，op 时间合计 823.51 ms = 41.2 ms/步）
+
+profile 会把步耗放大（本节窗口 41.2 ms/步 vs 未 profile 的 16.6 ms/步），**只有份额有意义**：
+
+    op                            calls    total ms   share   us/call
+    moe_gemm_q                     1520      197.69   24.0%     130.1
+    gemm_nt_q                      4278      175.26   21.3%      41.0
+    hc_write_read                  1482      101.42   12.3%      68.4
+    gdn_conv_recurrent_update_had   570       58.24    7.1%     102.2
+    logits_gemm                      39       44.44    5.4%   1,139.4
+    qsa_score                       190       31.44    3.8%     165.5
+    attn_paged_gate_had_quant       190       26.08    3.2%     137.3
+    gated_had_quant_i8g            1620       21.47    2.6%      13.3
+    router_gemm_topk_scatter        760       21.47    2.6%      28.3
+    qsa_select                      190       18.30    2.2%      96.3
+    gemm_nt                         980       18.09    2.2%      18.5
+    dflash_conv                     400       13.85    1.7%      34.6
+    had_quant_act_i8g               339       12.83    1.6%      37.8
+    add_rmsnorm                     200        9.45    1.1%      47.3
+    attn_paged                      100        8.57    1.0%      85.7
+    qsa_tail_store / qsa_block_key  190/190    8.48/8.44 1.0%/1.0%  44.7/44.4
+    row_topk                         20        8.30    1.0%     414.8
+    qkv_norm_rope_kv_store          200        7.98    1.0%      39.9
+    qk_norm_rope_gate               190        7.00    0.9%      36.8
+    qsa_work                        190        6.88    0.8%      36.2
+    hc_read                          57        4.09    0.5%      71.8
+    embed_lookup_q                   19        3.04    0.4%     160.1
+    （其余 20 项合计 <2.5%）
+
+**`kv_resolve` 整份日志 0 行**（`Select-String '^\s+\d+\s+[0-9.]+\s+[0-9.]+\s+(dev|host)\s+\S+\s+\S+\s+kv_resolve\s'` 计数 0），
+`kv streaming:` 只有 1 行（启动那句「nothing streams」）。**全驻留已把 KV 流式整条路径从 decode 里摘掉，
+§260 的结论在这份新数据上复现。**
+
+### 三、gemm_nt_q 的 21.3% 按几何拆开（20 步）
+
+     calls    total ms  ms/step   us/call  几何
+       670       59.69     2.984      89.1  N=12288 K=2048 group=128   （ssm_inz x30 + ple_key 等，33.5 次/步）
+       760       36.61     1.831      48.2  N=2048  K=512  group=128   （ffn_down_shexp，38 次/步）
+       760       24.96     1.248      32.8  N=2048  K=4096 group=128   （ssm_out / attn_output）
+       400       18.43     0.922      46.1  N=256   K=2048 group=128   （dflash 的 attn_k/v）
+       219       14.19     0.709      64.8  N=2048  K=2048 group=128
+       100        8.75     0.437      87.5  N=2048  K=6144 group=128   （dflash ffn_down）
+       380        3.99     0.200      10.5  N=512   K=2048 group=128   （attn_k/v）
+        20        3.32     0.166     166.1  N=2048  K=10240 group=128  （dflash.fc）
+       760        2.79     0.139       3.7  N=1024  K=2048 group=128   （ffn_gate_up_shexp）
+       209        2.54     0.127      12.2  N=8192  K=2048 group=128   （attn_qg / ple_key）
+
+**最大单簇是 `N=12288 K=2048`（2.984 ms/step，占 gemm_nt_q 的 34%）。** 这一族有 30 个 `ssm_inz`
+权重（每 4 层一个，blk.0/2/4/.../38），每个都是 12288x2048 的 i8a8h，decode 时 M=1..8。
+按 §214 的 int8 峰值 131 TFLOPS 与 §187 的 ssm_inz 204 GB/s 记：这是**权重带宽受限**（12288x2048
+个 int8 = 25.2 MB，2.984 ms / 30 = 99.5 µs 一条 → 253 GB/s），离 HBM 887 GB/s 的 28.5%。
+**⇒ ⑧ 的真实目标就是这个 253 GB/s → 若能到 500 GB/s，这一簇从 2.98 降到 1.5 ms/step。**
+
+### 四、`logits_gemm` 5.4% 但只有 39 次调用（约 2 次/步）
+
+    65 calls  73.48 ms  1,130.46 us  dev  n_vocab=248320 n_embd=2048 dtype=bf16  #1494 output.weight
+    65 calls  73.20 ms  1,126.15 us  dev  n_vocab=248320 n_embd=2048 dtype=bf16  #1370 output.weight
+
+**1,139 µs 一次**，因为要算 248320 x 2048 的 bf16 全词表。39 次/20 步 ≈ 2 次/步（一次目标、一次 drafter）。
+1,139 µs 对这个形状的算术强度：248320x2048x2 = 1.017 GFLOP（M=1 时是 GEMV，2 flop/weight），
+1.017e9 / 1.139e-3 = **893 GFLOP/s，即读了 1.017 GB 权重 / 1.139 ms = 893 GB/s** —— **已经贴 HBM 屋顶
+（887 GB/s）**。⇒ **这一项没有优化空间，除非减词表或改成 top-k 近似。**
+## 二百七十、生产引擎复核 214.7 tok/s，并把 ⑧ 的目标从「21.3%」精确到「71% 的 plain i8 那一段」（2026-12-17 22:12）
+
+### 一、复核：目标线在生产引擎上成立
+
+对**已在跑的**生产引擎（pid 68620，21:34:17 起，配置 `qwen4-unc.dflash2.yaml`）跑 `exp29-prod400k.ps1`，
+400,000 token 上下文、256 token 生成、5 发（日志 `exp40-verify400k.log`）：
+
+```
+warm: prompt_n=2705 cache_n=397312 ttft=4.5s
+run 1: 197.7 tok/s | 17.98 ms/step | 3.56 tok/step | acc 38.0%
+run 2: 214.7 tok/s | 16.56 ms/step | 3.56 tok/step | acc 38.0%
+run 3: 213.5 tok/s | 16.65 ms/step | 3.56 tok/step | acc 38.0%
+run 4: 215.5 tok/s | 16.50 ms/step | 3.56 tok/step | acc 38.0%
+run 5: 215.3 tok/s | 16.51 ms/step | 3.56 tok/step | acc 38.0%
+MEDIAN 214.7 tok/s (min 197.7 max 215.5) | 16.56 ms/step | 3.56 tok/step | acc 38.0%
+stats: kv_tokens_used=399360 kv_tokens_total=409688 kv_util=0.9748 step_ns_decode_recent=16.41 ms
+radiance:kv_resident_blocks 0
+radiance:kv_stream_misses_total 0
+```
+
+**`kv_resident_blocks 0` + `kv_stream_misses_total 0` 是全驻留生效的判据**（`plan.h:84`
+`streams() = ring_blocks > 0 && ring_blocks < ctx_blocks`）。run 1 的 197.7 是冷态首步，
+其余四发极差只有 1.0% —— **方差已从流式时代的 ±50% 收到 ±1%**。
+
+生产 yaml 现值（SHA256 `B054FB2A8DE844F757A94085A5A89CED2678F1BCC2845D961C8269E030BAEDDA`，11146 B）：
+`:16 gpu-headroom-mib: 256` / `:50 max-model-len: 409600` / `:56 kv-resident: 409600` /
+`:104 num-speculative-tokens: 7` / `:119 embedding-placement: ram` / `:120 vision-tower-placement: vram`。
+
+### 二、decode 是 99.6% device 时间 —— host 侧已不是瓶颈
+
+对 `exp39-engine.err.log` 相邻两次 per-op dump 做差分（行 12706-14035 与 14038-15367，
+`exp39-profile400k.log` 记 `predicted_ms=4,465.4 steps=60` ⇒ **窗口 = 60 个 decode 步**）：
+
+```
+dev  820.66 ms (99.6%)
+host   3.04 ms ( 0.4%)   ← 只有 embed_lookup_q 一项（n_embd=128 n_vocab=160003584 bf16）
+total 823.70 ms  ->  13.73 ms/step
+```
+
+**⇒ AGENTS.md 里「电源计划 2.47x」那条量的是流式时代 2129 个 libavx host op 的串行总和。
+全驻留之后 host 侧只剩 0.4%，那条经验对当前瓶颈已经失效（电源计划仍然要设，但它不再是杠杆）。**
+
+窗口 op 合计 13.73 ms/step，真实墙钟 16.5 ms/step，差的约 2.8 ms 是 launch 间隙与 sampler。
+份额与 §266 逐项吻合（moe 24.0 / gemm_nt_q 21.3 / hc_write_read 12.3 / gdn 7.1 / logits 5.4 /
+qsa_score 3.8），证明解析口径正确，**可以按份额把 13.73 ms 折算到真实 16.5 ms 上**。
+
+### 三、⑧ 的判据：gemm_nt_q 的 21.3% 里 71% 是 plain i8，且带宽远低于 553 GB/s
+
+按权重名把窗口内 `gemm_nt_q` 的 175.27 ms 拆开（trellis 权重识别为 `ssm_inz` / `attn_qg`）：
+
+```
+TRELLIS (IQR, decode-bound) :  50.71 ms  28.9%
+plain i8 (bandwidth-bound)  : 124.56 ms  71.1%
+```
+
+trellis 那 28.9% 的「有效带宽」按 1 B/elt 算出来是 231-380 GB/s（`ssm_inz`）、1,285-11,385 GB/s
+（`attn_qg`）；它的编码有 5 个平面，真实字节约为 5 倍 ⇒ **1.2-1.9 TB/s，超过 HBM 887 GB/s**，
+**这证明它受解码指令限制而非带宽限制**，重写也压不动。
+
+plain i8 那 71.1% 才是可动的。代表项与有效带宽（1 B/elt）：
+
+```
+blk.*.ffn_down_shexp.weight   2048x512    19 c   25.6-74.3 us   14-41 GB/s   ← 最低
+blk.*.attn_v.weight            512x2048   19 c   16.1-21.4 us   49-65 GB/s
+dflash.fc.weight              2048x10240  20 c      166.1 us      126 GB/s
+blk.*.ssm_out.weight          2048x4096   19 c   28.5-53.2 us    158-330 GB/s
+dflash.*.ffn_gate_up.weight  12288x2048   20 c   93.8-107.6 us   234-261 GB/s
+blk.*.attn_output.weight      2048x4096   19 c   12.5-27.5 us    305-670 GB/s
+```
+
+对照 §201 实测的 one-lane-row 读模式上限 **553 GB/s**：`ffn_down_shexp`（14-41 GB/s）、
+`attn_v`（49-65 GB/s）、`dflash.fc`（126 GB/s）离上限有 10 倍以上差距，**这是 N 很小的
+launch/占用率问题，不是带宽问题**。**⑧ 的真实目标就是这一簇**，不是整条 21.3%。
+
+### 四、`logits_gemm` 已经贴顶，不要再碰
+
+`n_vocab=248320 n_embd=2048 bf16`，1,139 µs/次（39 次/60 步 ≈ 0.65 次/步）。
+权重 248320x2048x2 B = 1.017 GB ÷ 1.139 ms = **893 GB/s ≈ HBM 887 GB/s 屋顶**。
+**没有空间，除非减词表或改 top-k 近似。**
+
+### 五、方法学备注
+
+- `rad-kbench --timing-only` **对 trellis 权重无效**：跳过原因原文
+  `('blk.0.ssm_inz.weight' as trellis:codes=u5[1x1],... does not make the operand 'b' the reference reads: it takes 3 of its encoding's 5 planes, which decode to nothing on their own) x13`
+  ⇒ 给 ⑧ 做 kernel 级 A/B 只能走引擎 `profile-ops` 差分，不能用 kbench。
+- profile 会放大绝对时间（本次 74.42 vs 真实 16.5 ms/step，4.5 倍），**只用份额**。
+- 生产 yaml 是 **GBK(936)**，读写必须 `[System.Text.Encoding]::GetEncoding(936)` 或 `Copy-Item` 字节复制；
+  本文件（docs-probe-results.md）是 **UTF-8 无 BOM + 纯 LF**。
+## 二百七十一、⑧ 的前提被推翻：gemm_nt_q 的真实带宽是 246 GB/s 不是 14-41，瓶颈是每次 launch 的固定 ~10 µs 网格开销（2026-12-17 23:20）
+
+### 一、先把口径修正：profile 的 per-call 数不能当带宽
+
+§270 用 `profile-ops` 的 per-op dump 算出「`N=2048 K=512` 22 GB/s、`N=256 K=2048` 11 GB/s」，
+并据此提出「离 §201 的 553 GB/s 差 10 倍以上」。**那个数字是错的，有两个独立原因：**
+
+1. **profile 放大绝对时间 2.5×**。`core/runtime/ctx.cpp:905-906` 的 WARN 原文就写着
+   「per-op timing is on; it adds synchronisations that change the mover's slot supply, so this
+   run is not comparable with an unprofiled one」。§270 窗口 823.514 ms / 20 步 = 41.176 ms/step，
+   而真实墙钟 16.5 ms/step。
+2. **profile 把每次 launch 的固定开销也算进每个 op**。§271 用未 profile 的消融（下节）测出
+   `gemm_nt_q` 整条 op 的真实成本是 **6.56 ms/step**，而 profile 归给它的份额是 8.763 ms/step。
+
+### 二、未 profile 的消融：`RADIANCE_DEBUG_SKIP_OPS` 直接量出每个 op 的步成本
+
+`core/runtime/issue.cpp:344-357` 的 `debug_skip_op`：`RADIANCE_DEBUG_SKIP_OPS=op,op` 让引擎在
+**64 token 及以下的步**上根本不发这些 op，于是「跳过它之后的步耗」直接就是它的真实成本，
+**没有任何 profiling 事件**。脚本 `E:\software\radiance-qwen4\exp42-ablate.ps1`（纯 ASCII，
+`-ArmList` 收逗号串，因为 `powershell -File` 会把 `[string[]]` 合成一个 token）。
+
+400K prompt、256 token 生成、生产 yaml、每臂重启一次引擎：
+
+    none                16.63 ms/step   saved    0.00 ms   (  0.0%)   tok/step 4.27
+    gemm_nt_q           10.06 ms/step   saved    6.56 ms   ( 39.5%)   tok/step 6.56
+    moe_gemm_q          12.26 ms/step   saved    4.37 ms   ( 26.3%)   tok/step 4.41
+    hc_write_read       15.03 ms/step   saved    1.60 ms   (  9.6%)   tok/step 1.46
+    logits_gemm         15.36 ms/step   saved    1.27 ms   (  7.6%)   tok/step 1.53
+
+**`gemm_nt_q` 的真实成本是 6.56 ms/step（39.5%），不是 profile 说的 8.763 ms（21.3%）。**
+（tok/step 变大是因为 op 被跳过、drafter 的接受率被破坏，属预期，不影响步耗读数。）
+
+### 三、独立探针：把每个形状单独计时（新工具 `probe/i8v_probe.cpp`）
+
+`rad-kbench` 对 trellis 权重全 skip、且本机 backend 无 gate 导致 device 计时全被扣留（§269），
+所以另写了 `E:\software\_brilliance_probe\deploy\windows-launchers\probe\i8v_probe.cpp`：
+`LoadLibrary` 打开 `libr3d.dll`，`GetProcAddress` 取 **`r3dh_rad_gemm_i8a8_m16`**（`r3d_i8_gemm_rows.h:103`
+注册的那个入口），按 `libr3d/r3dh_fp8_args.h:37-107` 的契约填五个操作数
+（`a [M][K] i8`、`ascale [M][K/128] f32`、`b [N][K] i8`、`bscale [N][K/128] bf16`、`y [M][N] bf16`）
+加参数 `M/N/K/group=128/dtype="i8a8h"/a_group=128`，然后按引擎的姿势计时：
+背靠背 launch、设备事件夹住整批、权重轮转 4 份所以每次都是冷读。
+
+编译（本机 toolchain，不是系统 ROCm 6.4）：
+
+    $tc = 'E:\software\_brilliance_probe\.toolchain\rocm-venv\Lib\site-packages\_rocm_sdk_devel'
+    clang++ -O2 -std=c++17 -D__HIP_PLATFORM_AMD__ -I"$tc\include" i8v_probe.cpp -o i8v_probe.exe -L"$tc\lib" -lamdhip64
+    （先 call vcvars64.bat；`windows.h` 要 `#define NOMINMAX`，`__hip_bfloat16` 在这版头里不存在，用 void*）
+
+M=8（decode 的 7 drafts + 1）实测：
+
+    shape                       N      K  MiB/call   us/call  host us       GB/s  %of553
+    ffn_down_shexp           2048    512      1.00      10.2      0.9        96      17%
+    attn_v (blk)              512   2048      1.00      10.7      0.8        91      16%
+    attn_k (dflash)           256   2048      0.50      11.3      1.8        43       8%
+    attn_q (dflash)          2048   2048      4.00      16.6      0.8       235      43%
+    ssm_out                  2048   4096      8.00      23.5      0.8       333      60%
+    ffn_down (dflash)        2048   6144     12.00      38.2      0.8       307      56%
+    ffn_gate_up (dflash)    12288   2048     24.00      45.0      0.8       521      94%
+    attn_output (blk)        2048   4096      8.00      23.2      0.8       337      61%
+    attn_k (blk)              512   2048      1.00      10.9      0.8        90      16%
+    gate_up_shexp            1024   2048      2.00      13.5      0.8       144      26%
+    attn_qg                  8192   2048     16.00      36.2      0.8       432      78%
+    ple_key                  8192   2048     16.00      36.1      0.7       433      78%
+    sum 5.89 ms/step   ← 与消融的 6.56 ms/step 对得上（差的是没列的零碎权重）
+
+**⇒ 用户点名的三个「小 N」形状的真实带宽是 96 / 91 / 43 GB/s，不是 14-41 / 49-65 / 126。
+`gemm_nt_q` 整条 op 的有效带宽是 1542 MiB/step ÷ 6.56 ms = 246 GB/s = 553 GB/s 上限的 45%，
+不是「差 10 倍」。** 而 553 是 `read_patterns` 的**纯读、无算术、无 LDS staging** 上限，
+GEMV 还要做 `sudot4`，246 GB/s 已经是这个上限的 45%。
+
+### 四、真正的瓶颈：每次 launch 的固定 ~10 µs 网格开销，与字节数无关
+
+固定成本从两个角度都能看到：
+
+**(a) 与 M 无关、与字节数无关。** 同一批形状换 M：
+
+    shape                  M=1      M=2      M=4      M=8
+    ffn_down_shexp        6.7 us   7.2 us   7.6 us  10.8 us     (1 MiB)
+    attn_v (blk)          6.9      7.6      8.3     11.4        (1 MiB)
+    attn_k (dflash)       7.0      7.5      8.3     11.5        (0.5 MiB)
+    ffn_gate_up          19.6     21.1     26.3     43.7        (24 MiB)
+    sum ms/step         2.846    3.124    3.767    5.599
+
+M=1 时**每个 launch 的底价是 6.7-7.0 µs，无论 0.5 MiB 还是 1 MiB**。
+
+**(b) 同字节数、不同网格。** 1 MiB 权重做成 `2048x512`（tiles=128）与 `512x2048`（tiles=32）：
+10.1 vs 10.6 µs，几乎一样。2 MiB 做成 `2048x1024` 与 `1024x2048`：11.7 vs 13.5 µs。
+
+**(c) host 提交只要 0.8 µs**（上表 `host us` 列，`steady_clock` 包住整批 64 次 launch）。
+**⇒ 10 µs 不是 host 提交瓶颈，是 GPU 侧每次 launch 的网格开销**：`i8v_launch` 起
+`nblocks = (N/16 + tpb - 1)/tpb` 个 block、每 block `waves*32` 线程，即使 `N=256` 只有 1 个 block，
+卡上 48 CU 也要为这一次 launch 付出固定的调度/排空时间。
+
+**所以 ⑧ 的正确目标不是「把 GB/s 拉向 553」，而是「减少 launch 次数或缩短每次 launch 的固定开销」。**
+按 `calls/step` 排序，`gemm_nt_q` 每步发 214 次 launch，其中 38 次是 `N=2048 K=512`（1 MiB）、
+38 次是 `N=2048 K=4096`（8 MiB）、33.5 次是 `N=12288 K=2048`（24 MiB）——
+**仅固定开销一项就是 214 × ~10 µs ≈ 2.1 ms/step，占 6.56 ms 的 32%。**
+
+### 五、这一节推翻的东西
+
+    §270「ffn_down_shexp 14-41 GB/s / attn_v 49-65 / dflash.fc 126，离 553 差 10 倍以上」
+      → 真实 96 / 91 / 126 GB/s；整条 op 246 GB/s = 553 的 45%
+    §270「是 N 很小的 launch/占用率问题」 → 方向对，但机制不是「N 小所以 wave 少」，
+      而是「每次 launch 固定 ~10 µs，与字节和 N 都基本无关」
+    用户任务描述里的「14-41 / 49-65 / 126 GB/s、差 10 倍以上」全部来自被 profile 污染的读数
