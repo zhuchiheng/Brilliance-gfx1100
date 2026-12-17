@@ -14518,6 +14518,11 @@ argus/dwm 的浮动。
 
 **目标线 400K chat decode > 200 tps 达成**（256 token 口径 225.3，最优语料 260.9）。
 
+上限侧复测（`exp30-max.log`，409,000 token 目标 → 实测 prompt 408,738，
+`cache_n=405,504`，`kv_util 0.9948`）：**MEDIAN 221.7 tok/s（217.0-223.5）|
+16.50 ms/step | 3.66 tok/step | acc 41.7%**。到 99.5% 容量仍在目标线上，
+`step_ns_decode_recent 16.24 ms`——**整个 8K-409K 区间步耗时都锁在 15-16.5 ms。**
+
 ### 八、顺手修掉的两个坑
 
 1. **`start-radiance-qwen4.bat:383` 的 detach 路径一直是坏的**。原文
