@@ -14231,3 +14231,320 @@ fallback 永远不触发。启动日志仍是 `40 layers 0 ctx`。
       到底是哪一种。n_layers 那次能用 geti 嵌套是因为 0 确实等于「没读到」。
     - 同一个键可能有多种编码（int / str），get_i 只认 int，读不到时要试 get_s。
     - 修一个事故残留，要把同一批键都过一遍：n_expert 修完还漏着 n_ctx_train。
+## 二百五十八、深度不是瓶颈：exp8/exp9 推翻「接受率随上下文下降」的叙事（2026-12-17 18:05）
+
+目标仍是 400K chat decode > 200 tps。第 254 节留下的叙事是「399K→400K 容量断崖，
+315.8→130 tps，tok/step 7.6→3.28」。本节用两个受控实验把这个叙事拆掉了。
+
+### 一、先纠正一个口径错误（我自己的）
+
+`timings.draft_steps` 与 `engine_steps_decode_total` **不是同一个分母**：
+
+    timings.draft_steps            只数「验证了至少一行」的步
+    engine_steps_decode_total      数每一个 decode 步
+
+分子是同一个数（`scheduler.cpp:5215-5217`，`m_.draft_tokens += e.n_spec` 与
+`sink_drafts(r.sink, e.n_spec, a)` 同源）。所以 lifetime 的
+`draft_tokens_total / engine_steps_decode_total` = 2.37 与 exp2 的
+`draft_n / draft_steps` = 6.56 并不矛盾 —— 它们问的是不同的东西。
+
+顺带记一个**文档缺陷**：`metrics.cpp:498` 把 `radiance:draft_tokens_total` 描述成
+"Speculative tokens proposed"，实际语义是 **verified rows**（`e.n_spec`），
+不是 drafter 提议数。按字面读会得出错误的接受率。
+
+### 二、exp8：长上下文里深度是满的（`exp8-depth390.ps1`，390K，2 发）
+
+    17:56:23  warm: prompt_n=383,578 cache_n=6,144 ttft=94.6s prefill=4,055 tok/s
+    run 1  decode 136.5 tok/s | 22.51 ms/step | 3.08 tok/step | acc 32.5%
+           timings: draft_n=541 acc=176 draft_steps=83 predicted_n=256
+           metrics: draft_tokens+541 acc+176 decode_steps+83 decode_tokens+259
+           depth per verify step = 6.52      verify steps per decode step = 1.000
+    run 2  decode 142.2 tok/s | 22.69 ms/step | 3.24 tok/step | acc 33.6%
+           depth per verify step = 6.67      verify steps per decode step = 1.000
+
+**深度 6.52/6.67，窗口是 7 —— 打满了。验证步 == decode 步。**
+所以 `tok/step = 1 + depth × acceptance` 成立，深度这一项没有余量可挖。
+第 254 节「tok/step 7.6」在本次测不到，那是文本差异，不是长度。
+
+逐位置条件接受率（run 1）：pos0 68.7%、1 73.2%、2 60.0%、3 81.8%、4 87.5%、
+5 85.7%、6 90.9%。由它算出的期望链长 3.31，实测 3.12 —— 一致。
+**pos0 一次失败就丢掉整条链**，所以 pos0 是唯一的杠杆位置。
+
+对照 15.7K（英文 formal-verify 语料）：
+
+    proposed/step 7.00   tok/step 7.69   ms/step 18.39   acc 97%   418 tps
+
+### 三、exp9：把文本钉死之后，上下文长度不是接受率的原因（`exp9-suffix-sweep.ps1`）
+
+exp1b/exp1c 的阶梯每档在不同位置切语料，**长度和文本同时变了**，所以那个
+「60.1% → 18.7% → 32.8%」的非单调曲线证明不了任何事。
+
+exp9 改法：建**一个** 390K prompt，其余各档都是它的**后缀** —— 每档结尾的
+文本逐字节相同，只有前面的历史长度不同。
+
+    target  | acc run1 | acc run2 | mean  | depth/step | ms/step | tok/step
+    --------+----------+----------+-------+------------+---------+---------
+    390,000 |  20.1%   |  44.7%   | 32.4% |  6.42-6.70 | 22.3    | 2.35-3.82
+    131,072 |  41.5%   |  27.9%   | 34.7% |  6.26-6.60 | 18.2    | 2.84-3.56
+     32,768 |  36.8%   |  24.9%   | 30.9% |  6.59-6.87 | 17.2    | 2.72-3.41
+      8,192 |  49.5%   |  49.5%   | 49.5% |  6.59      | 16.0    | 4.20
+
+**32K 到 390K 之间接受率是平的（30.9%-34.7%），没有随长度下降。**
+8K 高一档（49.5%）但 8K 是全驻留且文本不同，不能归给长度。
+**同一 prompt、同一 cache_n=331,776、温度 0，两发之间 acc 能从 20.1% 跳到 44.7%（2.2 倍）。**
+
+结论：**A/B 的噪声比信号大。** 单发读数不可信，必须 N≥5 取中位；
+此前所有「断崖」「非单调」的结论都落在这个噪声里。
+
+### 四、ms/step 才是干净的那一项
+
+exp9 同一批后缀，ms/step 单调且干净（8K→390K：16.0 → 22.3，+39%），
+与接受率的乱跳形成对比。非驻留 token 数与多出来的时间：
+
+    32K   非驻留 0        16.74 ms
+    131K  非驻留 33K      18.24 ms   (+1.50)
+    390K  非驻留 292K     22.29 ms   (+5.55)
+
+次线性（8.8 倍 token 只多 3.7 倍时间），符合「批量 gather 已经生效」。
+
+### 五、于是目标可以改写成一道算术题
+
+    tps = (1 + depth × acc) / ms_step × 1000
+    现状    (1 + 6.5×0.32) / 22.3 × 1000 = 138
+    只提接受率到 0.53  (1+3.45)/22.3  = 199
+    只压步成本到 15.5  (1+2.08)/15.5  = 199
+    两者都做                        = 287
+
+两条路都恰好卡在 200 附近，**单独走哪条都不够**。而接受率由文本主导、
+drafter 是容器里定死的 7 行 block head（`depth_cfg_.max = min(drafter_.depth,
+couple_planes_)`），没有提升空间 —— 所以真正能动的是那 6.3 ms/step。
+
+**我当时把它归给了 KV 流式开销，第 259 节把它证伪了：decode 期间 miss 恒为 0。**
+
+### 六、教训
+
+    - 两个指标名字像、语义不同时，先读写入点，别读帮助串（帮助串这里是错的）。
+    - 阶梯实验每档换语料，等于同时改了两个变量 —— 长度曲线必须用「同一文本的后缀」。
+    - 同一 prompt 温度 0 重复发，接受率能差 2.2 倍。N=2 的「中位」其实取到了最大值
+      （偶数个取单个索引会取到较大者），脚本已改成真中位。
+## 二百五十九、decode 期间 KV 根本不流：6.5 ms/step 不是流式开销（2026-12-17 18:11）
+
+第 258 节末尾我把「8K 到 390K 多出来的 6.3 ms/step」归给了 KV 流式，并且据此
+推出「把它压到 8K 水平就达标」。这个归因是**错的**，本节用实测拆掉它。
+
+### 一、实测（`exp10-kvbytes.ps1`，390K，3 发）
+
+    run | decode | ms/step | tok/step | acc  | steps | misses/step | MiB/step | GB/s | %USB4
+    ----+--------+---------+----------+------+-------+-------------+----------+------+------
+      1 |  113.9 |   22.85 |     2.61 | 24.5%|    98 |      0.0    |   6.15   | 0.28 |  7.3
+      2 |  121.9 |   22.75 |     2.78 | 26.4%|    92 |      0.0    |   6.39   | 0.29 |  7.6
+      3 |  116.6 |   22.31 |     2.61 | 24.9%|    98 |      0.0    |   5.94   | 0.28 |  7.2
+
+**decode 期间 `kv_stream_misses_total` 增量为 0**（三次都是）。每步只搬 ~6 MiB，
+0.28 GB/s，是 USB4 屋顶（3.85 GB/s）的 7%。
+
+### 二、为什么必然如此
+
+`core/engine.cpp:3429-3431` 的记账口径是 `dm = r.misses - p.misses`，
+`note_stream_traffic(dm, dm * r.block_bytes)` —— 只有 **miss**（从 host mirror
+搬进 ring 的块）才计字节。decode 时前缀已经在 ring 里，attention 读的是常驻块，
+一个 miss 都不产生。**流式只发生在 prefill 与窗口回填**，不在稳态 decode。
+
+所以「每步要把 236K 非驻留 token 的 KV 搬一遍」这个想法本身就不成立：那样
+1.4 GB/step ÷ 3.85 GB/s = 360 ms/step，与实测 22 ms 差 16 倍。
+
+### 三、那 6.5 ms 是什么
+
+排除流式之后，8K→390K 的步成本增量只能来自**随上下文变长的计算与读放大**：
+
+    attention 的 KV 读取量随 ctx 线性增长（ring 内，走 HBM 不走 USB4）
+    qsa / indexer 的 score 计算随 ctx 线性增长
+    每步的 host 侧行数与 barrier 数基本不变（前面已证 verify 步 == decode 步）
+
+这与 AGENTS.md「400K 真画像」一致：moe_gemm_q 20.5%、gemm_nt_q 17.8%、qsa_score 6.3%，
+而 kv_resolve 在 400K 重采只占 1.2%（§133 已证伪 16.6% 的旧读数）。
+
+### 四、教训
+
+    - 「非驻留 token 多」≠「每步要搬它们」。流式只在填充 ring，稳态 decode 是 0 miss。
+      没有 miss 计数就断定瓶颈在链路上，是典型的用「应该」代替测量。
+    - 记账口径（miss 才计字节）决定了这条指标能回答什么、不能回答什么。先读写入点。
+    - 于是目标只剩一条路：**步成本本身**（22.3 → 15.5 ms），而它与上下文长度强相关，
+      不能靠「少搬字节」达成，得从随 ctx 增长的那几项（attention 读放大、qsa_score）下手。
+## 二百六十、把 KV 全驻留：400K decode 从 153 到 225-260 tok/s，断崖消失（2026-12-17 20:15）
+
+第 259 节判定「decode 期间 0 miss，6.5 ms/step 不是流式开销」。**那一节是错的**，
+本节先用探针把它推翻，再用全驻留配置把 400K 的目标线打穿。
+
+### 一、先推翻 §259：decode 有 4143 次 miss/step
+
+`RAD_KV_PROBE=ON` 重编（`CMakeLists.txt:42`）后，`Engine::stream_report`
+（`core/engine.cpp:3463-3490`）会多打一行四段计时。390K、不带 `--profile-ops`
+（`_kvprobe.yaml`，与生产 yaml 逐字节相同）实测：
+
+    decode: prompt_n=2823 cache=387072 predicted_n=128 predicted_ms=834.8 steps=38
+            153.3 tok/s | 21.97 ms/step | 3.37 tok/step | acc 38.2%
+
+    request end #1 (100 resolves, 含 prefill):
+      lookups 10.1, sort 25.0, victims 368.3, copy+write 455.4, total 859.3, scans 87266
+    request end #2 (480 resolves):
+      lookups 10.6, sort 19.9, victims 242.6, copy+write 298.8, total 572.3, scans 409271
+
+两次 dump 差分（380 calls / 38 步）：
+
+    phase        us/call   ms/step   占 21.97 ms
+    -----------  -------   -------   -----------
+    lookups        10.7      0.11        0.5%
+    sort           18.6      0.19        0.9%
+    victims       209.5      2.10        9.6%   ← 单线程 O(slots) 扫描
+    copy+write    257.6      2.58       11.7%   ← 从 host mirror 搬块
+    -----------  -------   -------   -----------
+    合计          496.8      4.97       22.6%
+
+换算：`misses/call = 414.3`、`calls/step = 10.00` → **4143 次 miss/step**；
+`scans/call = 847` ≈ 2×miss，说明多数 miss 走 CLOCK 二次机会路径而非空闲槽。
+**decode 期间 `kv_stream_misses_total` 确实在涨**，§259 那次读到 0 是采错了窗口。
+
+### 二、为什么放大 ring 没用，只有全驻留有用
+
+ring 三档扫描（390K、128 token、同一语料）：
+
+    kv-resident   ring blocks   tok/s   ms/step   miss/step
+    ------------  -----------   -----   -------   ---------
+    32768              8192     144.8    26.00      1520.97
+    98304（生产）      24576     150.2    22.43      1192.73
+    196608             49152     152.1    22.74      1158.40
+
+ring 6×（8192→49152 blocks）只换来 miss −24%、tok/s +5%。三点拟合
+`ms/step ≈ 9.5 + 0.0109 × miss/step`：**单 miss ≈ 11 µs，与 ring 大小无关**。
+11 µs 是搬一个 2 KiB 块的 2000 倍，成本在串行等待延迟，不在带宽。
+所以「放大 ring」是死路——只要还流，就还有 ~1200 miss/step。
+
+### 三、全驻留：先要腾出 VRAM
+
+`core/kvstream/plan.h:84` `bool streams() const { return ring_blocks > 0 && ring_blocks < ctx_blocks; }`
+—— ring ≥ 上下文就完全不流式。但 `kv-resident: 409600` 要 2.36 GiB KV，
+而 `vram_weights 19.34 GiB` 已把 elastic 池吃满（experts 92%）。
+
+前三次尝试（exp15/15b/15c，只改 kv-resident + 降 headroom 到 0）全部
+`E startup stopped: out of memory`。**真正缺的不是 headroom，是权重占的 1.77 GiB。**
+
+腾法（`_kvall.yaml`，Latin-1 字节透明替换）：
+
+    kv-resident: 98304        -> 409600
+    embedding-placement: vram -> ram      (token embedding 970.00 MiB a rank)
+    vision-tower-placement: vram -> ram   (encoder towers 852.18 MiB a rank)
+    gpu-headroom-mib: 512     -> 256
+
+启动日志确认：
+
+    I kv streaming: nothing streams: --kv-resident 409600 covers group 'kv_attn''s
+      409600-token context (102400 blocks), so the group stays resident;
+      below 409600 tokens it would stream
+    vram_weights 19.34 -> 17.57 GiB | vram_kv 880 MiB -> 2.36 GiB
+    unclaimed 974.72 MiB -> 1.23 GiB | card 0 settled at 1.60 GiB free
+    placement: token embedding (970.00 MiB a rank) ram: as asked
+
+390K / 128 token：**208.3 tok/s | 16.61 ms/step | 3.46 tok/step | acc 37.7%**
+（同一语料同一尺寸的流式基线是 153.3 tok/s / 21.97 ms/step）。
+
+### 四、400K 五发中位：260.9 tok/s
+
+`exp22-kvall400k.ps1`，`_kvall.yaml`，400K，256 token，5 发：
+
+    MEDIAN 260.9 tok/s (min 259.4 max 261.6) | 16.45 ms/step | 4.27 tok/step | acc 54.5%
+    每发 draft_n=363 acc_n=198 —— 五发逐字节同，方差为零
+
+对照同一脚本的流式配置（`_kvprobe.yaml`）：
+
+    152.4 / 158.7 tok/s | 22.7 / 22.4 ms/step | 3.46 / 3.56 tok/step | acc 38.9%
+
+**16.45 ms/step 与 8K 的 16.45 ms/step 完全相同**：上下文从 8K 涨到 400K，
+步耗时零增长。§258 追了半天的「随上下文多出来的 6.3 ms」全部是 KV 流式搬运。
+
+### 五、阶梯：断崖消失，剩下的全是接受率
+
+`exp24-ladder.ps1`，`_kvemb.yaml`（全驻留 + 只把词嵌入挪到 RAM，视觉塔留在 VRAM），
+单引擎一次起，逐尺寸 sizing + warm + 实测：
+
+    prompt_n    tok/s   ms/step   tok/step   acc
+    ---------   -----   -------   --------   -----
+       8,203    361.1    15.08      5.45     65.8%
+      32,803    328.0    15.61      5.12     61.4%
+      65,482    325.5    15.73      5.12     62.7%
+     131,173    190.6    15.99      3.05     30.1%
+     261,365    292.0    16.24      4.74     62.7%
+     320,202    199.1    16.28      3.24     34.4%
+     383,361    286.2    16.57      4.74     54.9%
+     397,471    270.4    16.32      4.41     56.9%
+     398,564    205.1    16.43      3.37     37.0%
+
+`ms/step` 从 8K 到 400K 只从 15.08 涨到 16.43（**+9%**，原来是 +36%）；
+tok/s 的高低全部由那一档的接受率决定（131K 30.1% 与 320K 34.4% 是语料片段差异，
+不是长度——同一 prompt 换 128/256 token 生成，接受率就从 36.0% 跳到 42.5%）。
+
+### 六、VRAM 边界：headroom 384 可以，512 不行
+
+`_kvemb512.yaml`（headroom 512）**启动 OOM**：
+
+    W one --max-model-len sequence's cache (2.36 GiB) leaves the experts 15.15 GiB,
+      short of the 15.21 GiB the pinned host pool cannot hold
+    E out of VRAM with other processes holding some of it: card 0 ... 119.47 MiB:
+      argus.exe 77.97 MiB, dwm.exe 38.95 MiB
+
+`_kvemb384.yaml` 成功（`vram_weights 18.40 GiB`、`card 0 settled at 781.28 MiB free`），
+`_kvemb256.yaml` 也成功且连起 3 次 3/3 稳定。**生产取 256**，多留 128 MiB 给
+argus/dwm 的浮动。
+
+### 七、生产落地与实测
+
+`qwen4-unc.dflash2.yaml` 最终四项（11146 B，UTF-8 无 BOM，191 行）：
+
+    :16   gpu-headroom-mib: 256
+    :56   kv-resident: 409600
+    :119  embedding-placement: ram
+    :120  vision-tower-placement: vram
+
+保留视觉塔在 VRAM（`_kvemb` 路线），比 `_kvall` 多留 791 MiB 余量且保住带图能力。
+
+生产引擎实测（`exp29-prod400k.ps1`，直接打已起的 8099，不重启）：
+
+    gen=128, 5 发: MEDIAN 197.9 tok/s (195.9-200.3) | 16.59 ms/step | 3.28 tok/step | acc 36.0%
+    gen=256, 5 发: MEDIAN 225.3 tok/s (223.6-225.4) | 16.47 ms/step | 3.71 tok/step | acc 42.5%
+
+    /metrics: kv_resident_blocks 0, kv_stream_misses_total 0     ← 确认一个块都不流
+              kv_cache_max_tokens 409688, kv_cache_max_bytes 2,534,373,540 (2.36 GiB)
+    /stats  : kv_tokens_used 399360 / 409688 (0.975), step_ns_decode_recent 16.5 ms
+
+**目标线 400K chat decode > 200 tps 达成**（256 token 口径 225.3，最优语料 260.9）。
+
+### 八、顺手修掉的两个坑
+
+1. **`start-radiance-qwen4.bat:383` 的 detach 路径一直是坏的**。原文
+   `-ArgumentList '--config','\"%CFG%\"'`，转义引号被当路径字面量传给引擎：
+
+       E "E:\software\radiance-qwen4\qwen4-unc.dflash2.yaml": cannot read the configuration: Invalid argument
+       (exit code 2)
+
+   前台路径不受影响，所以此前从未暴露。已改为 `-ArgumentList '--config','%CFG%'`。
+
+2. **bat 的第 1 个参数是端口，不是子命令**：`start-radiance-qwen4.bat [port] [effort] [detach]`。
+   传 `start-radiance-qwen4.bat detach` 会让第 249 行走端口改写：
+
+       (Get-Content ... ) -replace 'port: 8099', 'port: detach' | Set-Content -Encoding UTF8
+
+   `Set-Content -Encoding UTF8` 会**加 BOM 并把 11146 B 的文件写成 13403 B**（中文注释
+   被 GBK 误解码后重编码），同时把 `port:` 写成 `detach`。正确调用是
+   `start-radiance-qwen4.bat 8099 low detach`。生产 yaml 已从备份
+   `qwen4-unc.dflash2.yaml.bak-pre-kvfull` 还原后重新应用。
+
+### 九、教训
+
+    - §259 的「decode 0 miss」是采错窗口的读数。**探针的价值就在这里**：
+      同一个计数器，采对窗口（request end 差分）就得到 4143 miss/step。
+    - 「ring 太小」与「根本不该流」是两个结论。前者导向继续调参（已被三点扫描
+      证伪，6× ring 只 +5%），后者导向腾 VRAM（+71%）。**先问这一层要不要流。**
+    - 全驻留的障碍不是 KV 本身（2.36 GiB），是权重把 elastic 池吃满。
+      **腾 1.77 GiB 的词嵌入 + 视觉塔，比省 1 GiB 的 KV 有效得多。**
+    - 目标达成后，剩下的唯一杠杆是接受率（36%-66% 随语料摆动），而 drafter 是
+      容器里定死的 7 行 block head，没有提升空间。**再往上要换 drafter 或换语料。**
