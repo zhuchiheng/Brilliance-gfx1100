@@ -14615,3 +14615,194 @@ prompt、256 token 生成、各 3 发。
 §260 一次改了两个 placement 键，其中只有一个（词嵌入）是必需的。**同时改两个变量，
 事后就无法归因**；这次 A/B 花 4 分钟把那个多余的改动识别出来，避免了长期背着
 0.22 s/图的视觉延迟与 852 MiB 的 pinned host 占用。
+## 二百六十二、投机深度封顶在 7：verify 窗口 8 行以上没有 i8 attn kernel（2026-12-17 21:01）
+
+§260 全驻留之后步耗已经压到 16.4-16.5 ms，剩下的唯一大杠杆是接受率。自然的下一步是加深
+投机链——`num-speculative-tokens` 在 DFlash2 下 block = spec + 1 必须是 2 的幂，所以合法值
+是 1/3/7/15（§258 已记 2/4 被 `rad_block_dflash2.h:1659-1665` 拒）。15 是唯一没试过的合法档。
+
+### 结果：内核库没有那个形状，引擎拒绝启动
+
+`_spec15.yaml`（生产 yaml 只改第 104 行 `num-speculative-tokens: 7 -> 15`）启动即失败：
+
+    I draft suffix: on -- a host-built step verifies up to 7 row(s) ... the head drafts 15 round(s), the verify window is 15
+    E rank 0: 2 device band(s) resolved to no kernel -- a request that lands in one of them cannot run:
+    E     attn_paged  head_dim=128 gqa=8 causal=1 window=2048 n_head=16 block_size=16 max_seqs=1
+                      max_ctx=409600 q_dtype=bf16 kv_dtype=i8 q_len=10  [device]
+          -> kv_dtype in {bf16}, have i8; kv_dtype in {fp8_e4m3}, have i8; window == 0, have 2048;
+             head_dim == 256, have 128; head_dim == 512, have 128; gqa == 4, have 8;
+             q_len <= 8, have 10 (its host kernel cannot stand in: the op has no weights for the
+             planner to place on the host)
+    E     attn_paged  ... q_len=16  [device] -> ... q_len <= 8, have 16 (...)
+    E not starting: the kernel libraries loaded have no kernel for the device band(s) above
+    E startup stopped: unsupported
+
+两个缺的形状是 `q_len=10` 和 `q_len=16`。**现有 i8 paged-attention kernel 的上界是
+`q_len <= 8`**，而 q_len = 1 + spec（窗口行数）。于是：
+
+| spec | block = spec+1 | 窗口行数 | 可用 |
+|---|---|---|---|
+| 1 | 2 | 2 | ✅ |
+| 3 | 4 | 4 | ✅ |
+| 7 | 8 | 8 | ✅（生产） |
+| 15 | 16 | 16 | ❌ 无 kernel |
+
+**结论：深度这条线在现有 kernel 库下封顶在 spec=7，没有"再深一点"的空间。**
+要突破必须新写 `q_len=16` 的 i8 paged attention（head_dim=128、gqa=8、window=2048 那一支），
+而 §258 已证 390K 下实测深度 6.52/7 —— 即便有 16 行窗口，也只会多出 0.5 行的名义余量，
+因为 adaptive 规则在 6.5 就收敛了。**性价比不成立，不再投入。**
+
+## 二百六十三、graph replay 在 400K prefill 上崩溃：capture 跨 host op 关不掉（2026-12-17 20:58）
+
+动机来自 `core/runtime/ctx.cpp:1577-1589` 自己的注释：400K prefill 发出 208,925 次 launch，
+88.8 s 的 step 里有 24.4 s 是 GPU 在两次 launch 之间等 host。`BRILLIANCE_GRAPH_REPLAY=1`
+（纯环境变量，每步重读，零重编）本该把一次 pass 变成围绕 host op 的少数几次 graph 提交。
+
+### 实测：prefill 直接失败，请求 500
+
+`exp34-graph.ps1`（`exp22` 同协议，只是给引擎多带 graph 环境变量），生产 yaml，400,039 tok
+prompt，`BRILLIANCE_GRAPH_REPLAY=1`：
+
+    W graph probe: capture left ACTIVE after op 'embed_lookup_q' (handle 36), state now 0
+    I graph replay: 2 segment(s), 1003 ops covered in the first pass
+    E memory handoff: rank 0 compute streams did not drain: device error
+      (hipStreamSynchronize((hipStream_t)s): operation not permitted when stream is capturing
+       (hipErrorStreamCaptureUnsupported))
+    W req refused -> 500 internal_server_error: the engine stopped on an error and is not serving
+    radiance: fatal: step loop: refusing to unwind stack buffers or release TP gate after a failed device drain
+
+warm 请求跑了 73.66 s、`gen=0`、`finish=error`，引擎随后拒绝一切请求。日志顺序说明失效机制：
+**capture 在 `embed_lookup_q` 这个 host-site op 上没有关掉（`state now 0` 但 handle 36 仍 ACTIVE）**，
+之后某处对仍在 capture 的流做 `hipStreamSynchronize`，HIP 直接报不支持并让引擎停机。
+注意 `2 segment(s), 1003 ops covered` —— 分段本身是成功的，坏在收尾。
+
+### 判读：这条路的动机已经消失
+
+注释里写这个机制是为 prefill 的 24.4 s 提交间隙服务的。但 §260 之后 prefill 不再是问题：
+全驻留把 KV 流式整个去掉，400K prefill 现在 71 s 里 TTFT 主要由算力决定，而 decode 才是目标。
+**更关键的是 decode 现在每步只有 1 个 host-site op（802.6 次提交里 host 仅 1.0 次，见 §260 的
+ops-per-step 统计），所以 `BRILLIANCE_GRAPH_PREFILL_ONLY` 那条"decode 过 graph 会污染下一个
+op 参数"的旧注释不再是障碍——真正的障碍是 capture 收尾本身有 bug。**
+
+留档结论：**graph replay 现状不可用；要救需要先修 `capture_flush()` 在 host op 边界的
+capture_end 路径，属代码工作，不在本轮队列优先级内。**
+
+## 二百六十四、降低 suffix 门槛有害；「225 还是 260」是语料切片，不是启动方式（2026-12-17 21:13）
+
+两个独立问题在这一轮被同时解决，它们共用同一批 400K 实测。
+
+### 一、`draft-suffix-min-match` 从 6 降到 4 会掉 48 tok/s
+
+suffix 步骤的历史接受率是 63.8%（`suffix_rows_total 69010` / `suffix_accepted_total 44061`），
+明显高于 head 的 42.5%，所以"把触发门槛降下来、让 suffix 多接管一些步"是个直觉上合理的想法。
+`_suf4.yaml` = 生产 yaml 加一行 `draft-suffix-min-match: 4`。同一 prompt、全新引擎、各 3 发：
+
+| arm | tok/s | ms/step | tok/step | acc | draft_n / acc_n | steps |
+|---|---|---|---|---|---|---|
+| 生产（min-match 6） | 257.8 / 259.9 / 260.5 → **259.9** | 16.55 / 16.42 / 16.38 | 4.27 | 54.5% | 363 / 198 | 60 |
+| `_suf4`（min-match 4） | 209.1 / 211.5 / 212.1 → **211.5** | 16.11 / 15.92 / 15.88 | 3.37 | 43.4% | 417 / 181 | 76 |
+
+**步耗反而略降（16.11 vs 16.55），但 tok/step 从 4.27 掉到 3.37 —— 掉了 48 tok/s。**
+机制：门槛降低后 suffix 步骤抢占了更多步（draft_n 417 > 363），而 suffix 步的**链式**收益不如
+head 的 7 行链 —— 它验证的是"历史续写"的一段连续行，一旦那一段在第一个位置就错，整条全废；
+head 的链则是逐位置条件接受率递增（pos0 68.7% → pos6 91.5%）。**63.8% 是"行级"接受率，
+不能直接和 head 的"位置级"链长比较。**
+教训：**降低 suffix 门槛是负优化，`min-match: 6` 保留。**
+
+### 二、225 vs 260 的 15% 差距来自语料切片
+
+同一天里同一份生产配置测出过 225.3 和 259.9 两个中位数，差 15%。逐个变量排除后定位在脚本：
+
+| 脚本 | 语料取法 | tok/s | ms/step | tok/step | acc |
+|---|---|---|---|---|---|
+| `exp29-prod400k.ps1` | `$all.Substring($all.Length - $chars)`（**取末尾**） | **226.1**（5 发 225.5-226.3） | 16.41 | 3.71 | 42.5% |
+| `exp22-kvall400k.ps1` | 头部变长 + 固定尾（`$hay.Substring(0,$hayChars) + $tail`） | **259.9**（3 发 257.8-260.5） | 16.42 | 4.27 | 54.5% |
+
+两次都是 400,039 token、256 token 生成、温度 0、全驻留（`kv_resident_blocks 0`、
+`kv_stream_misses_total 0`）、全新引擎、高性能电源。**ms/step 完全一致（16.41 vs 16.42），
+差别 100% 在 tok/step，即接受率。**
+
+exp29 还额外验证了启动方式无影响：用计划任务（`ab-launch.bat` → `start-radiance-qwen4.bat
+8099 low detach`）起的引擎与前台 `Start-Process` 起的引擎，测出来都是 226 tok/s 一档。
+
+**结论：本项目所有 400K decode 数字必须标注语料切片方式，否则不可比。**
+「225-260 tok/s」这个区间的真实含义是"同一上下文长度、不同文本的接受率差异"，
+不是配置差异，也不是启动差异。§260 记的「MEDIAN 225.3」与「最优语料 260.9」是同一件事的两端。
+
+## 二百六十五、断崖确认消失：320K→400K 步耗恒定 16.3-16.9 ms，离散全在接受率（2026-12-17 21:38）
+
+全驻留生产引擎（PID 68620，`kv_resident_blocks 0`、`kv_stream_misses_total 0`）上重做断崖矩阵，
+同一个 `lcz-cache/topics` 语料、同一固定尾、测量式 sizing 到 ±0.4%、每尺寸 3 发 256 token 取中位：
+
+| target | prompt_n | tok/s | ms/step | tok/step | acc |
+|---|---|---|---|---|---|
+| 320,000 | 3,562 | 175.3 | 16.60 | 2.91 | 28.1% |
+| 384,000 | 3,613 | 182.3 | 16.48 | 3.01 | 32.8% |
+| 392,000 | 2,814 | 253.3 | 16.85 | 4.27 | 50.4% |
+| 396,000 | 2,596 | 204.0 | 16.33 | 3.37 | 37.2% |
+| 399,000 | 3,859 | 221.9 | 16.48 | 3.66 | 41.2% |
+| 399,600 | 2,356 | 208.3 | 16.38 | 3.41 | 36.2% |
+| 400,000 | 2,705 | 211.0 | 16.82 | 3.56 | 38.0% |
+
+**ms/step 的极差只有 0.52 ms（16.33-16.85，3.2%），而 tok/s 的极差是 78（175.3-253.3，44%）。**
+步耗与上下文长度无关；全部离散来自 tok/step（2.91-4.27），也就是接受率（28.1%-50.4%）。
+
+对比 §260 之前（流式，`kv-resident: 98304`）的同协议实测：8K 16.45 → 390K 22.43 ms（+36%）。
+**全驻留把这条 +36% 的增长彻底消掉了。**
+
+**399K→400K 的「断崖」不再存在。** §254 记的 315.8→~130 tps 是流式时代
+（ring 只有上下文的 24%、每步 4143 次 miss）的产物，不是容量边界本身。
+
+**方法论提醒**：本表 tok/s 的排序（392K 最高 253.3、320K 最低 175.3）**不能**读成
+「上下文越短越快」—— 每个尺寸用的是语料的不同切片，接受率随文本摆动 ±20 个百分点。
+要测长度效应必须像 §258 的 exp9 那样钉死同一段文本的后缀。
+
+## 二百六十六、全驻留后的 decode 画像：kv_resolve 从表里消失，前三项变成 moe/gemm/hc（2026-12-17 21:30）
+
+用 `_probe2.yaml`（生产 yaml + `profile-ops: true`，11169 B，191 行，`/admin/reload/check` 通过）
+起引擎，`RADIANCE_PROFILE_EVERY=20`，400,039 token prompt + 256 token 生成。
+profile 自身把步耗从 16.4 拉到 74.42 ms/step（4.5×，`ctx.cpp:905` 的告警明说不可与未 profile 的跑比），
+**绝对值无意义，只看份额。** 相邻两次 dump（第 12、13 次，覆盖 20 步）差分，窗口合计 823.5 ms：
+
+| op | calls | ms | share | us/call |
+|---|---|---|---|---|
+| moe_gemm_q | 1,520 | 197.7 | 24.0% | 130 |
+| gemm_nt_q | 4,278 | 175.3 | 21.3% | 41 |
+| hc_write_read | 1,482 | 101.4 | 12.3% | 68 |
+| gdn_conv_recurrent_update_had | 570 | 58.2 | 7.1% | 102 |
+| logits_gemm | 39 | 44.4 | 5.4% | 1,139 |
+| qsa_score | 190 | 31.4 | 3.8% | 165 |
+| attn_paged_gate_had_quant | 190 | 26.1 | 3.2% | 137 |
+| gated_had_quant_i8g | 1,620 | 21.5 | 2.6% | 13 |
+| router_gemm_topk_scatter | 760 | 21.5 | 2.6% | 28 |
+| qsa_select | 190 | 18.3 | 2.2% | 96 |
+| gemm_nt | 980 | 18.1 | 2.2% | 18 |
+| dflash_conv | 400 | 13.8 | 1.7% | 35 |
+| had_quant_act_i8g | 339 | 12.8 | 1.6% | 38 |
+| add_rmsnorm | 200 | 9.5 | 1.1% | 47 |
+| attn_paged | 100 | 8.6 | 1.0% | 86 |
+
+**`kv_resolve` 已不在表里（连 0.1% 都没有）。** 对比 §262/§265 之前的流式画像（kv_resolve 14.1%、
+单次 967 µs），全驻留把它整项消掉了 —— 这是 22.4→16.5 ms/step 那 6 ms 的来源，与探针
+四段拆分（victims 9.6% + copy 11.7% = 22.6%）吻合。
+
+**剩下的三项占 57.6%，且都不随上下文增长**（16.3 ms 在 320K-400K 恒定）：`moe_gemm_q` 24.0%、
+`gemm_nt_q` 21.3%、`hc_write_read` 12.3%。这三项是 decode 的固有成本，要再往上必须改 kernel
+（队列 ⑧ gemm_nt_q decode 重写、⑦ rdna3-qwen4-opt 审计），不再是配置问题。
+
+**`logits_gemm` 的 1,139 µs/call 值得单列**：只有 39 次调用（不是每步都算），但单次 1.1 ms、
+n_vocab=248,320。60 步里 39 次 → 0.74 ms/step，占 4.4%。它是 vocab 投影，M=1 时纯带宽，
+248320×2048×1 byte(i8) ≈ 508 MB ÷ 1.139 ms ≈ 446 GB/s —— 已接近 HBM 实测流式读 887 GB/s 的一半，
+但 M=1 的 GEMV 本来就只有一半效率。除非把词表切分或换 lm_head 布局，否则没有余量。
+
+**附：热重载扫 draft 旋钮全部被拒（409）**
+`exp38-warm.ps1` 在运行中的生产引擎上改 yaml 再 `POST /admin/reload?warm=only`，
+六个变体（`draft-suffix-min-score` 0.15/0.60、`draft-depth-stop` 0.70/0.95、`draft-depth-min` 3）
+**全部 409**：`reload refused: warm only: models.qwen4-unc: --draft-depth adaptive needs a coupled
+serial draft chain`。
+根因在 `core/engine_draft.cpp:1583-1618` 的 `retune_check`：生产配置是 `draft-depth: adaptive`，
+而 adaptive 分支要求 `mtp_couple_ && drafter_.kind == RAD_DRAFT_SERIAL && depth_rb_`，
+**本容器的 DFlash2 头是 block drafter（不是 serial），所以任何 warm reload 都被这一条挡住**。
+→ **在这套容器上，adaptive 相关的 draft 旋钮只能重启引擎才能改，热重载路径不可用。**
+（顺带修掉一个 yaml 编辑 bug：整串正则替换 `draft-window: ...$` 会吃掉 CRLF 的 CR，
+YAML 读成 `multiline scalars cannot be used as keys`；改成按行数组编辑后通过。）

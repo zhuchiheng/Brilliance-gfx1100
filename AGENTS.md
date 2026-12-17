@@ -78,19 +78,27 @@ powercfg /setactive SCHEME_CURRENT
 
 **不要用 8K 的 profile 推 400K 的瓶颈。必须用 profile 快照差分拿 decode 段。**
 
+**400K 真画像（2026-12-17 21:30，全驻留，§266 实测）**：每步 **16.3-16.9 ms**（320K-400K 恒定）、
+3.4-4.3 tok/步。前三项占 57.6% 且都不随上下文增长：
+
 ```
-8K decode                    400K decode 最后 12 步（旧采，kv_resolve 行已废，见下）
-moe_gemm_q        23.1%      moe_gemm_q                 20.5%
-gemm_nt_q         21.9%      gemm_nt_q                  17.8%
-hc_write_read     10.4%      kv_resolve                 16.6%  ← 2026-12-17 证伪：§133 重采 1.2%
-gdn_conv_recur     5.7%      qsa_score                   6.3%
-gated_had_quant    4.3%      hc_write_read               5.8%
+moe_gemm_q        24.0%   us/call 130
+gemm_nt_q         21.3%   us/call  41
+hc_write_read     12.3%   us/call  68
+gdn_conv_recur     7.1%
+logits_gemm        5.4%   us/call 1,139（60 步里 39 次）
+qsa_score          3.8%
 ```
 
-**400K 真画像（2026-12-17 scout-memhier 实测 /metrics 差分）**：每步 13.6-15.8 ms、2.51 tok/步；
-USB4 字节利用率 ~10%（319 KB/步 ÷ 3.85 GB/s 屋顶）、HBM ~22%——**250 t/s 不贴任何带宽屋顶**，
-顶在每步 host 串行操作 + miss 串行往返（每次 ~100 µs）+ 接受率。别再用「减字节」思路，
-先减串行。399K→400K 容量断崖（§254：315.8→~130 tps，tok/step 7.6→3.28）是头号破口。
+**`kv_resolve` 已从表里消失**（全驻留后 miss=0）。流式时代它占 14.1%、单次 967 µs，
+那 6 ms/step 就是 §260 全驻留消掉的部分。**再往上必须改 kernel（队列 ⑦⑧），不再是配置问题。**
+
+**断崖已消失**（§265）：320K→400K 步耗极差只有 0.52 ms（3.2%），tok/s 离散 44% 全来自接受率
+（28%-50%）。§254 的「399K→400K 掉到 ~130 tps」是流式时代（ring 仅上下文 24%、每步 4143 次 miss）
+的产物，**不是容量边界本身**。
+
+**本项目所有 400K decode 数字必须标注语料切片方式**（§264）：同一配置换语料切片，
+接受率摆 20 个百分点，tok/s 从 175 到 260。要测长度效应必须钉死同一段文本的后缀（§258 exp9）。
 
 ## KV 全驻留：断崖的根因与解法（2026-12-17，§260）
 
