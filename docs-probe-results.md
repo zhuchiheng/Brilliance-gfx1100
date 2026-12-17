@@ -15421,3 +15421,32 @@ Infinity Cache 把整个轮转集都装下了。**⇒ 在这张卡上，这一�
     deploy/windows-launchers/probe/launch_floor.cpp/.hip  空 kernel 与 LDS 的 launch 地板（新）
     E:\software\radiance-qwen4\exp42-ablate.ps1     RADIANCE_DEBUG_SKIP_OPS 消融（新，带 -ExtraEnv）
     E:\software\radiance-qwen4\profwin.py / ntq.py / agg.py / bw.py / sk.py   解析与换算（新）
+### 九、为什么「合并 launch」这条路也走不通（把 ⑧ 正式关掉）
+
+§272 第七节把「合并 launch」留成了唯一剩下的方向。查过之后它是**结构上不可行**的，
+不是「还没试」：
+
+1. **同形状的调用分属不同的层，是串行依赖。** `gemm_nt_q` 每步 214 次里，`N=2048 K=512`
+   那 40 次对应 **40 个不同的 blk**（`blk.27.ffn_down_shexp.weight`、`blk.26...`、
+   `blk.12...` … 40 个不同的 layer 号）。第 28 层的 `ffn_down` 要吃第 27 层的输出，
+   所以它们之间没有可并行的宽度 —— 合并成一个 launch 需要把 40 层的权重同时压进一次
+   kernel，但 40 层的激活还没算出来。
+
+2. **跨层 batch 在架构上不成立。** 这 40 次不是「同一层的 40 个投影」（那才是可以 batched
+   的），而是「40 层各一次」。同层内真正可合并的投影（`ssm_out`/`attn_output`/`attn_qg`
+   等）形状各不相同（2048x4096、8192x2048、2048x2048…），合并它们要一个能同时处理多种
+   (N,K) 的 kernel，那就不是 batched GEMM 而是 ragged batched GEMM，收益抵不过复杂度。
+
+3. **唯一的真合并空间是 `ffn_gate_up` 那类 N 极宽的单次调用**，而它已经跑在 677 GB/s
+   （`12288x2048`，122% of 553 —— 因为 553 是 one-lane-row 的纯读上限，而它这一档的
+   访问模式比 one-lane-row 好）。**没有余量。**
+
+**⇒ ⑧ 正式关闭。** 结论是三条独立测量共同指向的：
+边际带宽 550-750 GB/s 已贴 HBM、warm/cold = 1.0 说明读取效率无从改进、两个模板旋钮端到端
+都是噪声，而固定成本的唯一出路（合并 launch）被层间的串行依赖挡住。
+
+**留下的是可复用的资产**：`probe/i8v_probe.cpp`（按形状单独计时任何一个 libr3d GEMM 行，
+不依赖 kbench、不受 profile 污染）、`probe/launch_floor.hip`（空 kernel 与 LDS 的 launch
+地板）、`exp42-ablate.ps1`（`RADIANCE_DEBUG_SKIP_OPS` 消融，能给出任何 op 的未 profile
+真实步成本）。**下一轮若还要碰这一族，先用 `exp42-ablate.ps1` 量，不要再用 `profile-ops`
+的绝对值**——§270 的错就是那么来的。
