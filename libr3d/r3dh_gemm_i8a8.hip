@@ -292,7 +292,11 @@ __global__ __launch_bounds__(BW * 32) void r3dh_gemm_i8a8_kernel(
  * waves (finer splits) both measured slower. */
 #define I8V_MAX_M 8
 #define I8V_MAX_K 8192
-#define I8V_D 2               /* groups the weight is issued ahead */
+/* Groups the weight is issued ahead. The ring is a template argument (a slot is 4 uint4, so a
+ * deeper ring costs VGPRs and occupancy), which is why the two values are selected at the launch
+ * rather than read at run time: R3DH_I8V_D picks 2 (the default) or 4 for an A/B. */
+#define I8V_D 2
+#define I8V_D_DEEP 4
 #define I8V_WAVES 320         /* the split law's target: tiles x splits */
 #define I8V_BLOCK_WAVES 4     /* a block's waves before the staging rule widens it */
 
@@ -442,6 +446,30 @@ static bool i8v_takes(int M, int K, int a_ld, const void* A) {
     return M <= I8V_MAX_M && K <= I8V_MAX_K && (a_ld % 16) == 0 && ((uintptr_t)A % 16) == 0;
 }
 
+/* The GEMV block's wave count before the staging rule widens it (I8V_BLOCK_WAVES), overridable
+ * once a process for an A/B: a decode step issues hundreds of these launches, and each one pays
+ * a fixed floor whatever the block holds, so the block size is a real tuning axis. */
+static int i8v_block_waves() {
+    static const int n = [] {
+        const char* e = std::getenv("R3DH_I8V_BLOCK_WAVES");
+        const int v = (e && *e) ? (int)std::strtol(e, nullptr, 10) : 0;
+        return v >= 1 && v <= 16 ? v : I8V_BLOCK_WAVES;
+    }();
+    return n;
+}
+
+/* Whether the ring is the deep one (R3DH_I8V_D=4). The probe found that the small shapes are
+ * latency-bound at a few 128-K groups a wave, and a deeper ring is the classic answer; the
+ * author measured depth 3 and 4 slower on gfx1151 at M 4, so this exists to re-measure on
+ * gfx1100 rather than to be on. */
+static bool i8v_deep_ring() {
+    static const bool on = [] {
+        const char* e = std::getenv("R3DH_I8V_D");
+        return e && *e && std::strtol(e, nullptr, 10) >= 4;
+    }();
+    return on;
+}
+
 template <int SB>
 static int i8v_launch(const uint8_t* A, const float* As, const uint8_t* W, const uint16_t* Ws,
                       __hip_bfloat16* C, int M, int K, int N, int a_ld, int sa_ld, int c_ld,
@@ -451,7 +479,11 @@ static int i8v_launch(const uint8_t* A, const float* As, const uint8_t* W, const
     /* At least I8V_BLOCK_WAVES waves, and enough that the staging loads cover M x K (at most
      * eight waves' worth by i8v_takes, so the block stays within 16 waves). */
     const int need = (M * (K / 16) + WAVE * stg - 1) / (WAVE * stg);
-    const int want = need > I8V_BLOCK_WAVES ? need : I8V_BLOCK_WAVES;
+    /* The block's wave count. A wave costs a fixed launch floor however little it does, so the
+     * block is a tuning axis: R3DH_I8V_BLOCK_WAVES overrides the default for an A/B, and the
+     * caller's split law still decides how many blocks the grid gets. */
+    const int base_waves = i8v_block_waves();
+    const int want = need > base_waves ? need : base_waves;
     const int tpb = (want + SK - 1) / SK, waves = tpb * SK;
     if (waves > 16) return -1;
     const int nblocks = (N / 16 + tpb - 1) / tpb;
@@ -462,14 +494,17 @@ static int i8v_launch(const uint8_t* A, const float* As, const uint8_t* W, const
      * which needs no staging, instead of launching a block that cannot fit. */
     if (smem >= 64u * 1024u) return -1;
     const int rotf = 1;
-#define I8VG(MR_, CH_) hipLaunchKernelGGL((r3dh_gemm_i8v_kernel<MR_, I8V_D, SB, CH_>), dim3(nblocks), \
+#define I8VG(MR_, DV, CH_) hipLaunchKernelGGL((r3dh_gemm_i8v_kernel<MR_, DV, SB, CH_>), dim3(nblocks), \
                                           dim3(waves * 32), smem, stream, A, As, W, Ws, C, M, K, N,   \
                                           a_ld, sa_ld, c_ld, SK, tpb, rotf)
-#define I8VM(CH_) do { switch (MR) { case 1: I8VG(1, CH_); break; case 2: I8VG(2, CH_); break;  \
-                                     case 3: I8VG(3, CH_); break; case 4: I8VG(4, CH_); break;  \
-                                     default: I8VG(8, CH_); break; } } while (0)
+#define I8VD(MR_, CH_) do { if (deep) I8VG(MR_, I8V_D_DEEP, CH_); else I8VG(MR_, I8V_D, CH_); } while (0)
+#define I8VM(CH_) do { switch (MR) { case 1: I8VD(1, CH_); break; case 2: I8VD(2, CH_); break;  \
+                                     case 3: I8VD(3, CH_); break; case 4: I8VD(4, CH_); break;  \
+                                     default: I8VD(8, CH_); break; } } while (0)
+    const bool deep = i8v_deep_ring();
     if (chain) I8VM(r4dchain); else I8VM(HaloUnchained);
 #undef I8VM
+#undef I8VD
 #undef I8VG
     return hipGetLastError() == hipSuccess ? 0 : -5;
 }
