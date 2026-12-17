@@ -14553,3 +14553,65 @@ argus/dwm 的浮动。
       **腾 1.77 GiB 的词嵌入 + 视觉塔，比省 1 GiB 的 KV 有效得多。**
     - 目标达成后，剩下的唯一杠杆是接受率（36%-66% 随语料摆动），而 drafter 是
       容器里定死的 7 行 block head，没有提升空间。**再往上要换 drafter 或换语料。**
+## 二百六十一、视觉塔不必挪出 VRAM：全驻留与它并存，decode 差在噪声内（2026-12-17 20:33）
+
+§260 落地时把 `embedding-placement` 从 vram 改成 ram 腾出 970.00 MiB，同时顺手把
+`vision-tower-placement` 也从 vram 改成 ram。后者没有必要：这次做 A/B 把它放回去。
+
+### 两份配置只差一行
+
+`_kvall.yaml` 与生产 `qwen4-unc.dflash2.yaml` 逐行比对，191 行里唯一差异是第 120 行：
+
+    _kvall.yaml:  vision-tower-placement: ram
+    production :  vision-tower-placement: vram
+
+其余（`kv-resident: 409600`、`embedding-placement: ram`、`gpu-headroom-mib: 256`）相同。
+脚本 `exp32-vision-ab.ps1`，语料同 exp22（lcz-cache/topics，固定尾），400,039 token
+prompt、256 token 生成、各 3 发。
+
+### 结果：0.7 tok/s 的差，方向与噪声不可分
+
+| arm | tok/s（3 发） | ms/step | tok/step | acc |
+|---|---|---|---|---|
+| vision-RAM  | 259.4 / 260.6 / 260.8  → **260.6** | 16.45 / 16.38 / 16.36 | 4.27 | 54.5% |
+| vision-VRAM | 261.3 / 260.4 / 261.3  → **261.3** | 16.33 / 16.38 / 16.33 | 4.27 | 54.5% |
+
+两臂的 `draft_n=363 acc_n=198` 逐字节相同，tok/step 与接受率完全一致，说明测的是同一段
+文本、同一个 drafter 行为；**唯一的差是 16.33-16.45 ms/step 的抖动，塔在 VRAM 反而略快
+（0.7 tok/s，0.27%），这在 ±1% 的测量方差内，但至少证明「塔占着 VRAM 会拖慢 decode」不成立。**
+
+### 两种放置的 VRAM 账（同一份日志口径）
+
+| | 塔在 RAM | 塔在 VRAM |
+|---|---|---|
+| `static weights` | 2.41 GiB | 3.24 GiB |
+| `vram_kv` | 2.36 GiB | 2.36 GiB |
+| `unclaimed` | 1.24 GiB | 416.71 MiB |
+| host pool 占用 | 1.78 GiB | 970.00 MiB |
+
+**关键：`vram_kv` 两臂都是 2.36 GiB（409,688 token），全驻留没有因为塔在 VRAM 而缩水。**
+852.18 MiB 的塔与 2.36 GiB 的 KV 可以同时装下，只是把 `unclaimed` 从 1.24 GiB 压到 416.71 MiB。
+
+### 代价落在视觉路径，不在 decode
+
+塔在 RAM 时启动日志原文：
+
+    I placement: encoder towers (852.18 MiB a rank) ram: pinned in host memory,
+      read over the link once an image, their VRAM the KV cache's
+
+链路实测 `host->card 3.8 GB/s`（exp22 stderr），852.18 MiB ÷ 3.8 GB/s ≈ **0.22 s 每张图**。
+纯文本请求不经过塔，不受影响。
+
+### 结论
+
+- **不需要为了全驻留牺牲视觉塔。** 腾词嵌入 970.00 MiB 就够，这是 §260 里真正起作用的那一项。
+- 塔留 VRAM 更划算：省下 0.22 s/图的链路搬运，代价是 `unclaimed` 从 1.24 GiB 降到 416.71 MiB
+  （仍为正，启动稳定）。
+- 若将来要更大的 ring 或更多序列，`vision-tower-placement: ram` 是现成的 852.18 MiB 弹药，
+  但**不要把它算成「全驻留的必要条件」**——两者可以共存。
+
+### 教训
+
+§260 一次改了两个 placement 键，其中只有一个（词嵌入）是必需的。**同时改两个变量，
+事后就无法归因**；这次 A/B 花 4 分钟把那个多余的改动识别出来，避免了长期背着
+0.22 s/图的视觉延迟与 852 MiB 的 pinned host 占用。
