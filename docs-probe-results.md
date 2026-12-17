@@ -15553,3 +15553,60 @@ worker 数 = `min(n, hardware_concurrency())`，每 worker 从 `std::atomic<size
 ### 六、本轮动作
 
 无移植、无合并。上游基线推进到 f7844c1 已在文档钉住；⑧ 的结论不受任何一条外围变化影响。
+
+## 二百七十五、把 2026.12.18 的 checkpoint 加固搬进生产：移植面比「一行」大得多，砍到四处（2026-12-18 07:10）
+
+### 一、上游 f7844c1 逐文件读完后的真实移植面
+
+批准时以为 planner 是「一行修复」、engine 侧是「两个小搭车」。读完 diff 发现我们的 main 基线在
+61ef505（12-14），而 **9d855a0 自己引入的 feature 我们根本没有**：
+
+| 条目 | 结论 | 依据 |
+|---|---|---|
+| `vram_shortfall` planner 门控 | **不移植** | 该字段/机制是 9d855a0 新增（`git grep vram_shortfall main` = 0 命中）；f7844c1 的「一行」只是对新 feature 的精修。我们的误导 hint 走 `core/mem/vram_others.cpp:147` + `engine_bringup.cpp:4902`，要加同样门控得把 planner 字段→bringup status→broker grant 全链搬过来（8+ 处），不是移植而是发明 |
+| `_WIN32` checkpoint_failure 块 | **不移植** | 依赖 `brl::brt::CheckpointCopy`（`win/brt/copy_list.h`），我们的树里没有 win/brt 目录；且 TP=1 时 `ranks_.size()>1` 恒假，搬来也是死代码 |
+| ckpt_store.h/.cpp 加固簇 | **移植** | 两文件与 9d855a0 逐字节一致，`git apply` 零冲突 |
+| engine.cpp 三处 | **移植** | 3604-5519 区间与 9d855a0 逐字节一致（`git diff 9d855a0 main` 在此区间零 hunk） |
+
+### 二、实际落上的四处（commit `3015b2f`，merge `a4119e9`）
+
+1. **`ckpt_detail::restore_ready`**（ckpt_store.h 新模板）：`rad_event_query` 三态（>0 完成 / 0 未完 / ≤0 失败），
+   失败的 query 从此**不能**释放 staging buffer；`reap_restores_locked()` 返回 int，
+   `begin_save`/`acquire_restore` 用 `RAD_TRY` 传播 `RAD_E_DEVICE`。
+2. **`finish_restore(h, enqueue_status)`**：终态 enqueue 失败时保留 hold 到引擎 fence+close；
+   调用点 `restore_hits` 的 `ck_store_.finish_restore(rh, s)` 传真实状态。
+3. **`abort_save`**：`rad_event_sync` 失败直接 return——fence 没过的 buffer 扣住不还池。
+4. **`engine_info`**：`prefill_staging_bytes`（单卡时；`PrefillStager::enabled()/ring_bytes()` 在
+   `core/place/stager.h:169-170` 已存在）。**注意它在 `/server_info`，不在 /diagnostics**——
+   `engine_diagnose.cpp:604` 的注释明说 engine_info 不拼进 diagnostics。实测 `"prefill_staging_bytes":0`
+   （max-num-batched-tokens 2048，stager 未武装，正确）。
+
+### 三、三门验证（全过，无回归）
+
+- kbench `--op gemm_nt_q`：**774 checked / 774 passed / 0 failed**，worst rel_l2 2.881e-04。
+- 8K 哈希（ab-mtp-head 8192/200）：同轮 `hashes_same=True` `BC941F41256B1E96`、acc 96.1%、
+  accepted length 7.96。注意该脚本 nonce 加盐，**哈希只对同 nonce 的重复运行有意义**，
+  昨天基线 E58759AAE6BED790 本来就是不同 prompt，不构成比对；kernel 库零改动（只重链了 exe）。
+- 400K（exp29 -Runs 3，新 exe）：**MEDIAN 225.0 tok/s | 16.49 ms/step | 3.71 tok/step | acc 42.5%**，
+  与改前 225.3/224.5 一致。`kv_resident_blocks 0`、`kv_stream_misses_total 0`。
+- **restore/save 路径真实走过**：首遍 warm 是引擎重启后的全量 400K prefill（客户端 100 s 超时断开
+  但服务端完成并写了 `checkpoints_written 198`），复跑 warm `ttft=0.6s cache_n=397312` 命中 restore。
+
+### 四、exp29 的超时坑（顺手修了）
+
+`exp29-prod400k.ps1` 的 HttpWebRequest **没设 Timeout，默认 100 s**。重启后第一次 400K prefill
+（71-77 s）+ 生成会顶破它——昨天 exp40 warm ttft=71 s 是压线过的。已加 `$req.Timeout = 900000`（L24）。
+**所有测 400K 的脚本都必须显式设超时**，客户端超时不断服务端，还会造成「服务器空闲但没测到」的假象。
+
+### 五、生产现状
+
+新 exe `22,199,808 B @ 07:03:25`（RAD_KV_PROBE=ON 与在役基线一致；全驻留下 probe 零开销，§259 已证）。
+引擎 PID 74064 由计划任务 + `ab-launch.bat`（`start-radiance-qwen4.bat 8099 low detach`）起，
+观测面：`radiance.log`（启动摘要）、`ab-start.log`（bat 控制台输出）、`/server_info`、`/stats`、`/metrics`。
+
+### 六、教训
+
+- **移植上游前先验证 feature 存在于我们基线**：release 大 commit 里「一行修复」可能是对
+  它自己新 feature 的精修，逐行读 diff 时顺手 `git grep <symbol> main` 一查就知道。
+- 上游这次 ckpt 簇的价值不在性能而在**错误路径的 buffer 纪律**——我们恰好在贴边 VRAM 上跑
+  400K restore，这是它最容易被真实触发的环境。
