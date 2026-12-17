@@ -77,11 +77,15 @@ set_target_properties(rad-schemas PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BI
 rad_add_tool(rad-convert  rad_convert.cpp)
 target_sources(rad-convert PRIVATE rad_add_vision.cpp rad_decision_meta.cpp)
 # Optional OpenMP across weights and within a large one.
+# Brilliance: this build's C++ compiler is ROCm's clang, and FindOpenMP finds no runtime for it, so
+# every `#pragma omp` in rad_convert.cpp is a comment and a conversion runs a weight at a time on one
+# core. The weight loop below therefore also runs through std::thread (run_across_threads), which
+# needs no runtime; OpenMP remains for a build that has it.
 find_package(OpenMP QUIET)
 if(OpenMP_CXX_FOUND)
   target_link_libraries(rad-convert PRIVATE OpenMP::OpenMP_CXX)
 else()
-  message(STATUS "rad-convert: no OpenMP -- conversion will run single-threaded")
+  message(STATUS "rad-convert: no OpenMP -- the weight loop runs on std::thread instead")
 endif()
 # rad-sidecar: a container's plain weights quantised into a small sidecar container that the engine serves in
 # their place (the `weight-sidecar` setting); the quantisers rad-convert runs.

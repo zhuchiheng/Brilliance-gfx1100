@@ -15450,3 +15450,65 @@ Infinity Cache 把整个轮转集都装下了。**⇒ 在这张卡上，这一�
 地板）、`exp42-ablate.ps1`（`RADIANCE_DEBUG_SKIP_OPS` 消融，能给出任何 op 的未 profile
 真实步成本）。**下一轮若还要碰这一族，先用 `exp42-ablate.ps1` 量，不要再用 `profile-ops`
 的绝对值**——§270 的错就是那么来的。
+## 二百七十三、归档上午留下的 rad-convert 改动：`--reuse-missing` 与 std::thread 权重循环（2026-12-17 23:55）
+
+这两个文件在 12-17 上午改完就再没被碰过，一直没提交、没进分支、没写章节，reflog 从
+12-16 20:08 直接跳到 12-17 19:07。用户要求归档（m08690「补一下吧，也是个有用的工具，归下档」）。
+本节只记录证据与内容，不补写它当年的探索过程（没有留下过程记录）。
+
+### 一、来历证据（mtime 与产物对得上）
+
+    08:58:51  tools/CMakeLists.txt    改
+    08:59:02  tools/rad_convert.cpp   改
+    08:59:53  build-win\hip\bin\rad-convert.exe 重建（22,386,176 B），--help 里已有 --reuse-missing
+    10:24:21  E:\software\radiance-qwen4\qwen4-unc.newmtp.yaml 编辑，指向
+              E:/software/models/mtp-qwen4/mtp-new.rad —— 该文件不存在
+    今天全天 E: 盘没有任何 .rad 被写出；df2 容器停在 12-16 06:50
+
+⇒ 这是一次做了一半就停下的 newmtp 容器转换：工具改好、编好，打算 `--reuse + --reuse-missing`
+从旧容器拼新 MTP 容器，转换没发生（或没产出），随后工作转向 kv-resolve 实验（19:07）。
+上游 `9d855a0` 里这两个文件仍是旧版（CMakeLists 还写着 "will run single-threaded"，
+rad_convert.cpp 没有 run_across_threads/reuse-missing）——**本地原创，不是合并漏入**。
+
+### 二、改动一：`--reuse-missing`（tools/rad_convert.cpp，67 行 diff 的主体）
+
+用途（usage 原文）：`--reuse-missing  with --reuse: take the container's own entry for a weight
+the source checkpoint does not carry (a sparse checkpoint that adds or replaces part of a model:
+the head, a fine-tuned layer). The entry states the shape and encoding; its planes are copied`。
+
+落点（当前行号）：
+    :450-474  run_across_threads 模板（见改动二，同一次编辑）
+    :519      bool in_place = false, reuse_only = false, reuse_missing = false;
+    :602      else if (a == "--reuse-missing") reuse_missing = true;
+    :728      if (reuse_missing && reuse_path.empty()) → 报错退出 2（「takes the entries of the
+              container --reuse names」）
+    :1232     plan_weight 的兜底从 `rc == RAD_E_NOTFOUND && ck.kind_is_none() && reuse.is_open()`
+              放宽为 `... && (ck.kind_is_none() || reuse_missing) && ...`——稀疏 checkpoint 缺
+              名字时直接从容器条目取 shape/encoding/quantiser
+    :1955     vocab 段：`else if (in_place || (reuse_missing && reuse.is_open()))` 走「容器自带
+              vocab 读回再序列化」路径（稀疏 checkpoint 没有 tokenizer.json），错误前缀改用
+              `vfrom = in_place ? "--in-place" : "--reuse-missing"`
+
+这正是第 227-229 节撞过的墙（`--in-place` 仍要求每个逻辑权重有源名，42281 errors）的解法，
+方向与第 234-237 节那次事故（同名 meta 键、声明驱动的目录重写）相配套。
+
+### 三、改动二：std::thread 顶替 OpenMP
+
+tools/CMakeLists.txt :80-83 注释原文：`Brilliance: this build's C++ compiler is ROCm's clang,
+and FindOpenMP finds no runtime for it, so every '#pragma omp' in rad_convert.cpp is a comment
+and a conversion runs a weight at a time on one core. The weight loop below therefore also runs
+through std::thread (run_across_threads), which needs no runtime; OpenMP remains for a build
+that has it.`；else 分支的 STATUS 改为 `rad-convert: no OpenMP -- the weight loop runs on
+std::thread instead`。
+
+rad_convert.cpp :453-474 `template <class F> void run_across_threads(size_t n, F fn)`：
+worker 数 = `min(n, hardware_concurrency())`，每 worker 从 `std::atomic<size_t> next` 拉下一个
+下标（「so a slow weight does not hold a queue up」）；:2321 用它替换了 small 权重循环原来的
+`#pragma omp parallel for schedule(dynamic, 1)`（`failed` 语义不变：compare_exchange 记首个错误）。
+`--gpus` 的 device_small 路径（`convert_run_queues`）不受影响。头文件 :47 `<atomic>`、:59 `<thread>`。
+
+### 四、现状与门
+
+改动自洽、编译通过（exe 就是产物）、默认行为不变（两个功能都要显式开旗标/走无 OpenMP 分支）。
+没有 A/B 数字可记（上午没留下日志）。newmtp 路线若要续做，从这里接：容器、`--changed` 清单、
+第 228 节的 gemm_nt_q_w2a8 两 kernel 布局冲突仍然是拦路石。
