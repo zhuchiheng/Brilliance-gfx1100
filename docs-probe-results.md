@@ -15301,3 +15301,123 @@ M=1 时**每个 launch 的底价是 6.7-7.0 µs，无论 0.5 MiB 还是 1 MiB**�
     §270「是 N 很小的 launch/占用率问题」 → 方向对，但机制不是「N 小所以 wave 少」，
       而是「每次 launch 固定 ~10 µs，与字节和 N 都基本无关」
     用户任务描述里的「14-41 / 49-65 / 126 GB/s、差 10 倍以上」全部来自被 profile 污染的读数
+## 二百七十二、⑧ 的两次 kernel 侧尝试都是负结果：块波数与预取深度对端到端步耗没有可测影响（2026-12-17 23:35）
+
+### 一、探针本身的三次自我纠错（都是量错，不是引擎错）
+
+`probe/i8v_probe.cpp` 第一版给出「`ffn_down_shexp` 10.2 µs / 96 GB/s」，但同一份代码先后
+写出过两个不可能的数字，都是探针的错：
+
+1. **默认流**。`run(&args, nullptr)` 把 null stream 交给入口，而 null stream 在 HIP 上有隐式
+   同步语义。改成 `hipStreamCreateWithFlags(&st, hipStreamNonBlocking)`（引擎给的就是真流）
+   后数字一度掉到 1.9 µs —— **但那是第二次错**：
+2. **事件记在错的流上**。`hipEventRecord(e0, nullptr)` 而 kernel 发在 `st` 上，于是夹住的是
+   空区间，算出 `12288x2048` 18160 GB/s。改成 `hipEventRecord(e0, st)` 后回到 10 µs 量级。
+3. 结论：**默认流与真流对这台机器上的这一族 kernel 没有区别**（两种都测过），
+   10 µs 是真实的每 launch 成本。
+
+### 二、修正后的完整形状表（M=8，事件与 kernel 同流）
+
+    shape                       N      K  MiB/call   us/call  host us    GB/s  %of553
+    ffn_down_shexp           2048    512      1.00      10.0      0.7      98      18%
+    attn_v (blk)              512   2048      1.00      10.7      0.7      92      17%
+    attn_k (dflash)           256   2048      0.50      10.6      0.7      46       8%
+    attn_q (dflash)          2048   2048      4.00      15.3      0.7     256      46%
+    ssm_out                  2048   4096      8.00      22.4      0.7     349      63%
+    ffn_down (dflash)        2048   6144     12.00      32.3      0.7     362      66%
+    ffn_gate_up (dflash)    12288   2048     24.00      34.6      0.7     677     122%
+    attn_output (blk)        2048   4096      8.00      18.1      0.7     432      78%
+    attn_k (blk)              512   2048      1.00       9.2      0.7     107      19%
+    gate_up_shexp            1024   2048      2.00      11.6      0.7     168      30%
+    attn_qg                  8192   2048     16.00      27.4      0.7     571     103%
+    ple_key                  8192   2048     16.00      26.4      0.9     593     107%
+
+**边际斜率（4→8 MiB 1.9 µs/MiB，8→24 MiB 1.4 µs/MiB）就是 550-750 GB/s，已经贴着 HBM。**
+固定截距 ~8-9 µs。所以 ⑧ 的整条 op 是「一个 8-9 µs 的固定成本 × 214 次 + 1542 MiB 的流」，
+而**流那部分已经在屋顶上**。
+
+### 三、warm/cold 比值 1.0：权重读取根本不是瓶颈
+
+探针加了 warm（每次同一个 1 MiB 权重，L2 常驻）/ cold（轮转 4 份）两臂：
+
+    ffn_down_shexp    warm 9.8 us   cold 9.7 us   1.01x
+    ffn_gate_up       warm 36.9 us  cold 36.0 us  1.03x   (24 MiB!)
+    attn_qg           warm 29.3 us  cold 28.0 us  1.05x   (16 MiB)
+
+**连 24 MiB 的权重，轮转 4 份（96 MiB）和每次读同一份一样快** —— 7900 XTX 的 96 MB
+Infinity Cache 把整个轮转集都装下了。**⇒ 在这张卡上，这一族 GEMV 的权重读取不是瓶颈，
+任何「提高权重读取效率」的改动都不会有收益。**
+
+### 四、A/B 一：块波数（`R3DH_I8V_BLOCK_WAVES`，新加的旋钮）
+
+`i8v_launch` 原本固定 `I8V_BLOCK_WAVES = 4`（一个 block 至少 4 个 wave）。改成
+`i8v_block_waves()` 读 `R3DH_I8V_BLOCK_WAVES`（1..16，进程内读一次）。探针扫描：
+
+    BLOCK_WAVES   ffn_down  attn_v  attn_k  attn_q  ssm_out  ffn_gate_up   6 形状合计
+    1              9.8      11.0    10.8    15.7    22.4      33.4        4.941 ms
+    2             10.5      10.7    12.2    15.4    22.4      38.3        5.272 ms
+    4 (默认)      10.1      10.6    10.6    15.4    22.7      34.0        4.953 ms
+    8             10.1      10.7    10.6    17.9    27.4      36.2        5.213 ms
+    16            14.2      14.4    14.1    18.9    24.3      28.7        5.244 ms
+
+**块波数动的是「哪个形状变快」而不是总量**：1 把 `ffn_gate_up` 从 34.0 降到 33.4、把 `attn_q`
+从 15.4 抬到 15.7；16 把 `ffn_gate_up` 降到 28.7 却把小形状从 10 抬到 14。合计都在 4.94-5.27 ms。
+
+端到端（`exp42-ablate.ps1 -ArmList none -ExtraEnv R3DH_I8V_BLOCK_WAVES=<n>`，400K/256 token，
+每臂重启一次引擎）：
+
+    baseline (BW=4)   16.63  16.42  16.45   中位 16.44
+    BW=1              16.33  16.44          中位 16.39
+    BW=2              16.54                 中位 16.54
+
+**基线自身三次的极差就有 0.21 ms；BW=1 相对基线是 -0.05 ms（0.3%），在噪声内。**
+⇒ **块波数不是一个可用的杠杆。**
+
+### 五、A/B 二：预取环深度（`R3DH_I8V_D`，2 或 4）
+
+作者在 gfx1151 上测过「deeper ring (3, 4 groups) ... measured slower」，本机复测确认：
+
+    I8V_D=2 (默认)   ffn_down 10.8  attn_v 10.8  attn_k 10.7  attn_q 15.5  ssm_out 23.0  ffn_gate_up 38.0   合计 5.290 ms
+    I8V_D=4          ffn_down 11.3  attn_v 11.4  attn_k 11.4  attn_q 16.1  ssm_out 23.2  ffn_gate_up 36.2   合计 5.202 ms
+
+小形状全部变慢 0.5-0.7 µs，只有 24 MiB 的 `ffn_gate_up` 快 1.8 µs。合计 5.290 vs 5.202，
+**在探针自身的 0.3 ms 噪声内，且端到端的 16.4 ms 里 5.2 vs 5.3 更是测不出来**。
+⇒ **预取深度也不是杠杆。**
+
+### 六、正确性门（每次改 kernel 必过）
+
+    rad-kbench --op gemm_nt_q   ->  417 checked, 417 passed, 0 failed, worst rel_l2 = 3.442e-03
+    （139 个 case 的参考值来自缓存；比较照跑）
+
+两个旋钮都只在 `i8v_launch` 里选一个模板实例，默认路径与改动前逐字节相同
+（`I8V_BLOCK_WAVES` 默认 4、`I8V_D` 默认 2），所以即使不启用也不改变行为。
+
+### 七、⑧ 到此为止的结论
+
+**这一族 GEMV 已经没有 kernel 侧的空间了，理由是三条独立测量：**
+
+1. **流的边际带宽 550-750 GB/s**，贴着 HBM 887 与 §201 的 one-lane-row 553；
+2. **warm/cold = 1.0**，连 24 MiB 权重都在 Infinity Cache 里，读取效率无从改进；
+3. **块波数与预取深度两个模板旋钮都测过，端到端都是噪声**。
+
+**唯一剩下的是「每次 launch 的 8-9 µs 固定成本 × 214 次 ≈ 1.9 ms/step」。**
+消融给出 `gemm_nt_q` 整条 op 6.56 ms/step，所以固定成本占 29%。
+但那 8-9 µs 里，空 kernel 只要 4.7 µs（`probe/launch_floor.hip`），LDS 大小从 0 到 48 KiB
+都不变（4.61-4.64 µs），说明多出来的 ~4 µs 是**这个 kernel 自己的启动形状**，不是后端；
+而缩小块波数（A/B 一）与加深预取（A/B 二）都没能拿掉它。
+
+**要把这 1.9 ms 拿掉，只有「合并 launch」一条路**：`gemm_nt_q` 每步 214 次，其中 38 次是
+同一层的 `ffn_down_shexp`（1 MiB）、38 次是 `attn_output`/`ssm_out` 一族。合并需要
+（a）让 arch 层把同形状的多个权重声明成一个 batched op，或（b）在 libr3d 里加一个
+「多个 (W, C) 对，一次 launch」的入口。两者都是 arch/ABI 级改动，不是 kernel 调参，
+**不在本轮范围，留给下一轮**。
+
+### 八、本轮新增/改动的文件
+
+    libr3d/r3dh_gemm_i8a8.hip        + i8v_block_waves()（R3DH_I8V_BLOCK_WAVES）
+                                     + i8v_deep_ring()（R3DH_I8V_D，2 或 4）
+                                     + I8V_D_DEEP 常量与 I8VD 分发宏
+    deploy/windows-launchers/probe/i8v_probe.cpp   按形状单独计时（新）
+    deploy/windows-launchers/probe/launch_floor.cpp/.hip  空 kernel 与 LDS 的 launch 地板（新）
+    E:\software\radiance-qwen4\exp42-ablate.ps1     RADIANCE_DEBUG_SKIP_OPS 消融（新，带 -ExtraEnv）
+    E:\software\radiance-qwen4\profwin.py / ntq.py / agg.py / bw.py / sk.py   解析与换算（新）
