@@ -3759,11 +3759,10 @@ int Engine::save_checkpoints() {
                     if (s < 0) {
                         /* Rank ri may already have enqueued async D2H copies into sh.ptr before
                          * failing (or before record_save_event failed); drain its stream before
-                         * abort_save marks sh Free. */
-                        if (disk) {
-                            (void)rad_stream_sync(rk->ctx.stream());
+                         * abort_save marks sh Free. A failed drain leaves the uncommitted buffer
+                         * held: the engine fences it at teardown. */
+                        if (disk && rad_stream_sync(rk->ctx.stream()) >= 0)
                             ck_store_.abort_save(sh);
-                        }
                         RAD_ERR("rank %d could not snapshot sequence %llu into checkpoint slot "
                                 "%d: %s", rk->index, (unsigned long long)e.seq,
                                 (int)e.ckpt_slot, rad_strerror(s));
@@ -5425,7 +5424,7 @@ int Engine::restore_hits(const StepPlan& plan, std::vector<uint64_t>* cancel) {
             }
             const int rs = sched_.locked([&]() -> int {
                 const int s = restore_one(e, &rh);
-                ck_store_.finish_restore(rh);
+                ck_store_.finish_restore(rh, s);
                 return s;
             });
             if (rs < 0) return rs;
@@ -6657,6 +6656,11 @@ std::string Engine::engine_info() const {
     e["tp_attn_split"]          = cfg_.tp_attn_rows ? "rows" : "heads";
     e["weight_prefetch"]        = cfg_.weight_prefetch;
     e["max_num_batched_tokens"] = cfg_.max_tok;
+    // A single card has one unambiguous ring size. TP ranks can size theirs differently.
+    if (cfg_.tp == 1 && ranks_.size() == 1 && ranks_[0]) {
+        const auto& stage = ranks_[0]->stager;
+        e["prefill_staging_bytes"] = stage.enabled() ? stage.ring_bytes() : 0;
+    }
     e["placement"]              = cfg_.placement;
     /* Each lookup table's requested and resolved placement. */
     e["embedding_placement"]    = { { "asked", table_placement_name(cfg_.embedding_placement) },
