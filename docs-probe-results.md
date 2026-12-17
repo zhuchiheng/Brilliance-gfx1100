@@ -15512,3 +15512,44 @@ worker 数 = `min(n, hardware_concurrency())`，每 worker 从 `std::atomic<size
 改动自洽、编译通过（exe 就是产物）、默认行为不变（两个功能都要显式开旗标/走无 OpenMP 分支）。
 没有 A/B 数字可记（上午没留下日志）。newmtp 路线若要续做，从这里接：容器、`--changed` 清单、
 第 228 节的 gemm_nt_q_w2a8 两 kernel 布局冲突仍然是拦路石。
+## 二百七十四、仓库扫描：上游放出 2026.12.18（纯 DS41 多卡，libr3d 零改动）与一圈外围情报（2026-12-18 06:45）
+
+用户 m08701「再去扫一遍各仓库和我们上游过去一天的变化」。窗口 ≈ 12-17 06:40 → 12-18 06:40。逐仓 fetch 实测：
+
+### 一、adamczhang/Brilliance（上游）：`f7844c1 "Brilliance 2026.12.18"`（tag v2026.12.18）
+
+**性质与 9d855a0 完全不同：增量发布，99 文件 +3746/−598，零删除**（`--diff-filter=D` 空）——不碰我们的文档与脚本，可以放心做逐文件 diff。基线：我们的 merge-base 现在是 `9d855a0`。
+
+- 主题一句话：**DeepSeek-41 在 Windows 上的多卡支持**。`arch/deepseek41/deepseek41.cpp` +467、`win/brt/ppc_identity_win32.h` +139、新 `win/brt/copy_list.h`、`core/ppc/{supervise,wire}` +79、`libr4d/r4d_ar_{mhc_pcn,entry}` +218、新 `win/profiles/deepseek41-{2,4}card-*.yaml`、`win/tests/brt_ppc_*` 一批。
+- `core/engine.cpp` +158 全在 seam/PPC 与 `ckpt_stage_arm // PP2XTP`；`engine_draft.cpp` +46 是把 couple draws 从「给所有 rank 拷」改成「leader 上传 + follower 经 seam 环收」（`upload_couple_draws`/`follow_couple_draws`，`seam_follower()` 跳过）——单卡 rank0 路径行为不变。
+- **`libr3d/`、`libgeneric/`、`libavx/`：本次零改动**（上一轮 9d855a0 才是动 kernel 的那次）。`core/mem/vram_others.cpp` +35/−23 改的是启动期显存持有者报告（`vram_settle_verdict`/`vram_holders_report`，就是我们 OOM 日志里 `argus.exe 77 MiB / dwm.exe 38 MiB` 那几行的来源），若将来再撞启动 OOM 可比对它的判定逻辑。
+- 结论：**无可移植项**。gfx1100、单卡、qwen4 三个条件同时不命中这次发布的每个改动簇。
+
+### 二、ROCm/rocm-systems（develop，窗口内 55 commits，四条与本机相关）
+
+- `a91d0621f5 fix(clr): Use plain stores for WB-mapped system-memory AQL ring (ROCM-35367)`：**ROCm 10.0/10.1 起 `hipLaunchKernel` 每次 dispatch 多付 0.5-0.7 µs**——`f79ca3d3a9` 无条件给 AQL 环写包改用 NT store + sfence，sfence 抽 WC buffer 在 Zen 4c 上 ~450 ns。修复只加给 **APU** 分支（`apuSystem_`），注释原话「Discrete GPUs with system-memory rings still require NT stores (PCIe, no cache coherence)」。**我们是独显 + USB4（大概率 system-memory ring）→ 不在修复范围**。但它解释了我们 i8v_probe 里 host 提交 0.7-0.9 µs/launch 的成分（sfence ~0.45 µs + 提交本身），⇒ §271 那个「host 提交不是杠杆」的结论在 dispatch 侧也被 ROCm 钉死了：想省只能减 launch 条数，而 ⑧ 已证明条数被层间串行锁死。
+- `7a61bec06f refactor(clr): share the shader-versus-SDMA copy cutoff rules` + `0a368e924b deprecate ROC_P2P_SDMA_SIZE in favor of GPU_FORCE_BLIT_COPY_SIZE`：shader-vs-SDMA 拷贝阈值规则收拢进 device.cpp，旋钮改名。**若将来回退到 KV 流式（§260 前场景）重调 blit 阈值，新名字是这个**。我们现配置（PAL_DISABLE_SDMA=1、全驻留）不受影响。
+- `2a9a90392c fix(rocr): report GPU memory faults to the client on Windows` 与 `4e3cab82bc fix(clr): FineGrainSupport 属性 Windows 上 Rocr 读 0/PAL 读 1`：Windows 稳定性/一致性两条，记录备查。
+
+### 三、ggml-org/llama.cpp（master，窗口内约 40 commits，三条与本项目相关）
+
+- `6d44fea7e qwen4 : Qwen4-35B-A3B - fix Dflash2 support (#33695)`（12-16 16:07，出窗几小时但相对我们本地是新的）+ `e24105dc9 convert : fix Qwen4 DFlash draft vocabulary export (#34791)`（12-16 12:21）——**同一个模型、同一个 drafter 在 llama.cpp 里的修复**（speculative.cpp/llama-context/qwen4exp.cpp/conversion 词表导出）。我们的 fork 分支 `qwen4-dflash2` 停在 12-06，早于这两条；若 inkling2-amd 线要继续，先读这两个 diff。
+- `b06819177 CUDA: avoid J=32 MMQ register spills on RDNA3 (#31751)`（12-17 11:32）：窗口内唯一 RDNA3 kernel 调优条目。
+- `f83830fd0 vulkan: use the idle thread groups for small-K K-quant mat-vec`（12-16）：与 ⑧ 同一问题域的小 K GEMV 思路（用闲置 WG 摊薄），但我们在 ⑧ 已测「摊不摊 launch 固定成本才是主项，split 是噪声」，不必再看。
+- 我们自己的 fork `zhuchiheng/llama.cpp-inkling2-amd`：**无新提交**（tip 12-06 qwen4-dflash2）。
+
+### 四、Strata 系
+
+- **nicejunjie/Strata-rdna3**：+3（authored 12-16，我们昨天才 fetch 到）：`be4c6943 qwen4 one-card Q8 GPU-order rows: h blocks quantized by the pool workers`、`ef6d45e0 tools/exp2tab + README: reproducible one-card Q8 (exp2 表怎么做成 i8 友好)`、`29ab4f27 qwen4 TP: lost experts are always computed (CPU rows), never a PCIe kind rank 0`。本地工作副本停在 12-15 `4e9c6a8a`，落后 3。
+- **RustingStudio/RustingStrata**：窗口内 **Release 1.8.6**（`522899184`，12-17 18:31）+ Q5 attention kernel 测试计数 + DeepSeek prefill 共享专家异量化批处理；12-16 并入了 **Q5_0 KV cache**（#431，Vulkan subgroup-shuffle 打包）。距我们 12-10 快照累计 391 commits——真要跟进需要专门一轮。
+- **Niko1221/Strata**：`4f07a6b1` **Release 0.2.33**（12-16）——**AMD-ONE 引擎开 WMMA、Qwen4 DFlash2 全菜单、Mac DFlash2、RTX30 Q4 路径**。与我们关系最近的生态动向（同一模型家族的别家实现也在推 DFlash2）；本地 E:\software\Strata 停在 12-05。
+
+### 五、无变化与坏点
+
+- `warpfront/hipfire`：无新提交（tip 11-25）。
+- `a935027590/radiance-wsl-rdna3`：窗口内无新提交；但其 12-16 那条「drop 0005 now included in **upstream 2.9.0**」说明 Radiance 本家已有 2.9.0——Brilliance 是 2.8.0 系 fork，将来若上游吸收 2.9.0 会再来一次 9d855a0 式大 commit，届时以 f7844c1 为 diff 基线。
+- **`E:\software\_ggml-pinned` 是坏的 git worktree**：`.git` 指向 `D:/software/llamacpp-main/.git/worktrees/_ggml-pinned`（目录搬到 E: 后没修 gitdir）。所有 git 命令 fatal。要么 `git worktree repair` 要么删；不影响其它仓。
+
+### 六、本轮动作
+
+无移植、无合并。上游基线推进到 f7844c1 已在文档钉住；⑧ 的结论不受任何一条外围变化影响。
