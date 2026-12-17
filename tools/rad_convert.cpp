@@ -349,6 +349,10 @@ void usage() {
         "                       Supports --config, --home, --kernels and --plan-only.\n"
         "      --reuse-only     with --reuse, refuse any weight not found with matching encoding,\n"
         "                       quantiser, options, shape and expert slot; no fresh conversion\n"
+        "      --reuse-missing  with --reuse: take the container's own entry for a weight the\n"
+        "                       source checkpoint does not carry (a sparse checkpoint that adds\n"
+        "                       or replaces part of a model: the head, a fine-tuned layer). The\n"
+        "                       entry states the shape and encoding; its planes are copied\n"
         "      --changed FILE   with --reuse: checkpoint tensors (one name a line) "
         "that differ from\n"
         "                       the checkpoint the --reuse container was converted from. Every\n"
@@ -446,6 +450,31 @@ int for_row_pieces(int64_t n, bool parallel, std::string* why, F fn) {
     return rc;
 }
 
+/* Brilliance: runs fn(i) for every i in [0, n) across the machine's cores. The `#pragma omp` loops
+ * below are the wish; this build's compiler (ROCm's clang) links no OpenMP runtime, so they were
+ * comments and a 540-weight conversion quantised one weight at a time on one core of sixteen. Each
+ * worker pulls the next index, so a slow weight does not hold a queue up. */
+template <class F>
+void run_across_threads(size_t n, F fn) {
+    if (n == 0) return;
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw == 0) hw = 4;
+    const size_t want = std::min<size_t>(n, (size_t)hw);
+    if (want <= 1) {
+        for (size_t i = 0; i < n; ++i) fn(i);
+        return;
+    }
+    std::atomic<size_t> next{0};
+    auto body = [&] {
+        for (size_t i; (i = next.fetch_add(1)) < n;) fn(i);
+    };
+    std::vector<std::thread> side;
+    side.reserve(want - 1);
+    for (size_t t = 1; t < want; ++t) side.emplace_back(body);
+    body();
+    for (std::thread& t : side) t.join();
+}
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -487,7 +516,7 @@ bool     max_tok_given = false;
     std::vector<std::string> lora_paths;
     double      lora_strength = 1.0;
     std::string lora_map;
-    bool        in_place = false, reuse_only = false;
+    bool        in_place = false, reuse_only = false, reuse_missing = false;
     int         kv_dtype = RAD_DT_INVALID;
     std::vector<std::pair<std::string, std::string>> set_kv;
     std::vector<int> gpus;           /* --gpus: the cards the quantisers may run on */
@@ -570,6 +599,7 @@ bool     max_tok_given = false;
             else reuse_more.push_back(r);
         }
         else if (a == "--reuse-only") reuse_only = true;
+        else if (a == "--reuse-missing") reuse_missing = true;
         else if (a == "--changed")   changed_path = next("--changed");
         else if (a == "--lora")      lora_paths.push_back(next("--lora"));
         else if (a == "--lora-strength") {
@@ -693,6 +723,11 @@ bool     max_tok_given = false;
     }
     if (reuse_only && (reuse_path.empty() || in_place)) {
         std::fprintf(stderr, "rad-convert: --reuse-only needs --reuse without --in-place\n");
+        return 2;
+    }
+    if (reuse_missing && reuse_path.empty()) {
+        std::fprintf(stderr, "rad-convert: --reuse-missing takes the entries of the container "
+                             "--reuse names\n");
         return 2;
     }
     if (!changed_path.empty() && (reuse_path.empty() || in_place)) {
@@ -1188,11 +1223,13 @@ bool     max_tok_given = false;
         bool from_container = false;
         std::string container_entry;
         int rc = ckpt_resolve(ck, prog, name, optional, &cw, &why);
-        /* --in-place with no source checkpoint: the container being extended holds this weight,
-         * and its entry already states everything a source would contribute here -- the logical
-         * shape, the encoding and the quantiser. Take them from the container instead of failing
-         * for a tensor name that this run never reads (its planes come from --reuse). */
-        if (rc == RAD_E_NOTFOUND && ck.kind_is_none() && reuse.is_open()) {
+        /* --in-place with no source checkpoint, or any run with --reuse-missing: the container
+         * being extended holds this weight, and its entry already states everything a source
+         * would contribute here -- the logical shape, the encoding and the quantiser. Take them
+         * from the container instead of failing for a tensor name that this run never reads (its
+         * planes come from --reuse). A sparse checkpoint is the second case: it carries the
+         * tensors that differ (a drafter's head, a fine-tuned layer) and leaves the rest here. */
+        if (rc == RAD_E_NOTFOUND && (ck.kind_is_none() || reuse_missing) && reuse.is_open()) {
             /* The container stores logical names, so a weight this run adds may name a source the
              * container holds under its logical name: DFlash2's `dflash.draft_head.weight` is
              * mapped onto `lm_head.weight`, while the target's container holds that same head as
@@ -1915,21 +1952,24 @@ bool     max_tok_given = false;
     if (!tokjson.empty()) {
         if (parse_tokenizer_json(tokjson.c_str(), vb, use_post_processor_ids) < 0) { w.abort(); return 1; }
         if (check_tokenizer_ids(tokjson, vb, allow_unset_ids) < 0) { w.abort(); return 1; }
-    } else if (in_place) {
+    } else if (in_place || (reuse_missing && reuse.is_open())) {
         /* The container already carries its vocab, and --in-place keeps it: re-deriving it would
          * need a tokenizer.json the container was converted from, which a container-only run (no
          * source checkpoint, adding a drafter) does not have. Read it back out of the container
          * the way the engine does, then serialise it as usual -- the section is a set of field
-         * views, not one contiguous blob, so copying bytes is not an option. */
+         * views, not one contiguous blob, so copying bytes is not an option. --reuse-missing is
+         * the same situation: a sparse checkpoint carries no tokenizer either, and the container
+         * it is merged into holds the one its weights were made with. */
+        const char* const vfrom = in_place ? "--in-place" : "--reuse-missing";
         const VocabSection vs = reuse.vocab();
         if (!vs.h) {
-            RAD_ERR("--in-place: %s carries no vocab section", reuse_path.c_str());
+            RAD_ERR("%s: %s carries no vocab section", vfrom, reuse_path.c_str());
             w.abort();
             return 1;
         }
         RAD_INFO("vocab    kept from %s (%u tokens)", reuse_path.c_str(), vs.h->n_tokens);
         if (vocab_deserialize(reuse.base(), (uint64_t)reuse.size(), vs.h, vb) < 0) {
-            RAD_ERR("--in-place: the container's vocab section cannot be read back");
+            RAD_ERR("%s: the container's vocab section cannot be read back", vfrom);
             w.abort();
             return 1;
         }
@@ -2278,15 +2318,14 @@ bool     max_tok_given = false;
         failed.store(convert_run_queues(device_small, host_small, gpu_workers,
                                         [&](size_t i) { return run_job(jobs[i]); }));
     } else {
-#pragma omp parallel for schedule(dynamic, 1)
-        for (size_t i = 0; i < small.size(); ++i) {
-            if (failed.load(std::memory_order_relaxed) != RAD_OK) continue;
+        run_across_threads(small.size(), [&](size_t i) {
+            if (failed.load(std::memory_order_relaxed) != RAD_OK) return;
             const int st = run_job(jobs[small[i]]);
             if (st < 0) {
                 int ok = RAD_OK;
                 failed.compare_exchange_strong(ok, st);
             }
-        }
+        });
     }
     {
         /* With the quantisers on cards (--gpus), large weights run one per card. A Hessian
