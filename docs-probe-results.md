@@ -15643,3 +15643,31 @@ heads=16 total_rows=160003086 span=[0,160003086) overlaps=0 -> CLEAN
 ### 四、状态
 
 生产引擎 PID 74064 照常 resident（此改动只在转换器，不碰运行时，无需重启）。工作区干净，main=cc174dc 已推送。
+
+
+## 二百七十七、12-18 晚间复扫：nicejunjie 的 RDNA3 qwen4 连发两帖，独立印证全驻留与 PLE-in-RAM（2026-12-18 21:08）
+
+### 一、扫描面（13:13 → 21:04）
+
+Brilliance upstream / hipfire / radiance-wsl 零动静。**Niko1221/Strata +247 与新 release 0.2.34** 全是 app 层 Control/tests/Mac + PP890（gfx1150 890M）+ KQP B70（dormant），与本机无关。**llama.cpp +18** 无架构性条目（`77ea610b2` NextN hidden 宽度与 n_embd_out 分离、`8142a9c76` CUDA MMVQ 小 k 拆 gate/up 读，备查）。**rocm clr +18** 一条同类有趣：`601cc09b7b Preserve batched HIP copy source lifetime (#14854)`——clr 自己也有「批拷贝源缓冲生命周期没保住」的 bug，与上午移植的 ckpt_store 缓冲纪律同一物种。
+
+### 二、重点：Strata-rdna3（nicejunjie）两帖，qwen4 + DFlash2 + RDNA3，生态里跟我们栈最像的引擎
+
+**`8833a8fd`（+41，16:48）**
+1. **mlock2(MLOCK_ONFAULT) 锁 expert arena**：Linux 上 kcompactd 页迁移导致 **KFD 把每个队列逐出 0.4-1.4 s**。WDDM 无此机制，本机不可移植；但排查清单上多了一项——Linux 部署 Radiance 时 pinned 区必须防迁移。
+2. **PLE 表 RAM 默认化**（判据 MemAvailable > 表 + 16 GiB）：SSD direct 读每个 window 都要等行（`PleReader::collect 0.28 ms/window at C4`），换 RAM 后 **506.7→511.3 / 488.0→492.3（+0.9%），replies 逐字节同**。**我们的对应物早已就位**：`embed_lookup_q(ple_ngram)` 在 host RAM（§269：0.152 ms/步），且现生产实例核实 `"weights by tier": VRAM 18.37 GiB, host pool 970.00 MiB, container on disk 0 B, mapped 19.07 GiB`——**decode 步内没有任何 SSD 按需权重读**（那条 128.62 MiB weights-from-disk 是流式时代配置的产物，已随全驻留消失）。
+
+**`4e652f58`（+2375，20:06）TP 双卡多流批**
+- **`no staging pool when the K/V reaches a slot-context resident`** —— 他们的原话：**KV 装得进驻留集时直接跳过流式/暂存池**。与 §260 同一结论的两条独立路径（我们用 `kv-resident: 409600` 让 `plan.h:84` 的 `ring_blocks >= ctx_blocks` 短路，他们用 slot-context-resident 判定）。
+- `kv_stream_resolve_multi`（maps/slots/hosts 数组进单 kernel）＝我们 §266 时代「kv_resolve 批量化」构想的批量形态——他们为多 slot 做了，我们单会话 + 全驻留后无此需求。
+- `dflash2.cpp +184`：`draft_many(ds[], n)`、`record_block_batched`、`clone_from` 扩面——DFlash2 drafter 的多会话化。
+- `routing send fused into the top-k/plan launch`、`grouped GDN step stores the window q8_1`（GDN 状态 q8_1 ≈ 我们的 state-cache-dtype i8 路线）。
+- 数字口径注意：Q4 C4 474/448→**521-530/504-505 是 4 并发聚合**（256K slot、TP 对），Q8 360 vs 串行 260；单会话增益仅 +0.8%/+1.9%。**与我们的单会话 225 tok/s 不可直接比。**
+
+### 三、判定
+
+两帖都**无直接可移植代码**（mlock2 是 Linux、其余是 TP/多会话），价值在三条印证：全驻留方向、PLE-in-RAM 位置、以及「步内 SSD 读是真实 stall 源」的再次确认（我们已核实为 0）。跟进项：nicejunjie 的 `verify.cpp +387`（多流 verify 的 kernel 形状）若哪天出现单会话回归修复再评估；RustingStudio 侧 releases API 404（未启用 releases，git ref 无动静即为权威）。
+
+### 四、状态
+
+生产引擎 PID 74064 照常 resident；本轮纯侦察，main 除本节外无新改动。
