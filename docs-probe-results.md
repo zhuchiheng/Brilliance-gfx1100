@@ -15610,3 +15610,36 @@ worker 数 = `min(n, hardware_concurrency())`，每 worker 从 `std::atomic<size
   它自己新 feature 的精修，逐行读 diff 时顺手 `git grep <symbol> main` 一查就知道。
 - 上游这次 ckpt 簇的价值不在性能而在**错误路径的 buffer 纪律**——我们恰好在贴边 VRAM 上跑
   400K restore，这是它最容易被真实触发的环境。
+
+
+## 二百七十六、12-18 午后复扫：模型仓库零新物，llama.cpp 给 qwen4exp 补了 PLE 重叠校验——搬进 rad-convert（2026-12-18 13:15）
+
+### 一、扫描面（06:40 → 13:05 窗口）
+
+九个仓库 fetch 对比 + 四个 GitHub releases：**Brilliance upstream 无新物**（tip 仍是 f7844c1 / v2026.12.18，上午已移植完）；Strata 三个 fork 全部 `(no ref moved)`；hipfire、radiance-wsl-rdna3 不动；Niko1221/Strata 最新 release 仍是 0.2.33。有动静的只有两个外围：
+
+### 二、llama.cpp +5，其中一条正中我们的模型
+
+`858a5fe92 qwen4exp : reject PLE metadata with overlapping head ranges (#34916)`：GGUF 的 PLE 数组若在转换中被 float 类型舍过（如 bf16），行数校验仍通过，但 16 个 head 的行区间会互相重叠，**加载不报错、静默降质**。llama.cpp 改成加载时 throw。
+
+**先验证我们自己的容器**（`rad-info --planes` 定位 + 逐字节读 i64，`E:\software\radiance-qwen4\ple_check.py`）：
+
+```
+offsets : 0, 10000019, 20000098, 30000201, ... 150002747   （严格 prefix-sum）
+vocab   : 10000019, 10000079, 10000103, ... 10000339
+mults   : 23703573157769, 20109073645365, 8052911324071     （i64 逐位精确，没被 float 碰过）
+heads=16 total_rows=160003086 span=[0,160003086) overlaps=0 -> CLEAN
+```
+
+（表声明 n_vocab=160,003,584，比 span 多 498 行，是 pad-to 尾部，正常。）
+**⇒ 接受率 36-66% 的摆动与此 bug 无关，容器无恙。** 但我们的转换路径（`core/format/checkpoint.cpp:5736` PLE 合成块）只查长度相等不查重叠——把 llama.cpp 的校验移植成转换时拒绝（commit `c1e3cd3`，merge `cc174dc`，17 行）。转换点比加载点更早拦住，且 .rad 的 arch 侧读的是 weight name，插校验得进 PleLayer 内部，不值得。
+同批其余：`7de71dc21 server: allow shared-prefix prompt across slots`（多 slot 前缀共享，与我们的 checkpoint 池同题，备查）、`3ea58b123 NemoChonk built-in MTP`、`bc90d5510 serve→service mode`、`0e66caddc sycl graph delay`——无动作。
+
+### 三、rocm-systems clr +23，两条修正心智模型
+
+1. `2dbd9227ff fix(clr): batch AQL doorbells on WSL like on Windows (#18539)`：门控原是编译期 IS_LINUX，**Windows 路径本来就批打铃**（`DEBUG_CLR_DOORBELL_SKIP`，因为 WDDM 下门铃是昂贵 ioctl；KFD 下是映射页 store 才每次打）。**⇒ 我们测的 ~4.6 µs launch 地板（§271）已经含着 clr 的 doorbell batching，剩余是 PAL dispatch 本体，别再往门铃方向找。**
+2. `2a3de46589 cmdBufBatchedSubmitChainLimit 0→1`：0 让 PAL 断言炸 hipInfo 枚举——我们钉死的捆绑 toolchain（10.2.0）没有此路径，记录即可。
+
+### 四、状态
+
+生产引擎 PID 74064 照常 resident（此改动只在转换器，不碰运行时，无需重启）。工作区干净，main=cc174dc 已推送。
