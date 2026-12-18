@@ -5740,6 +5740,23 @@ int Checkpoint::qwen4exp_layouts() {
             !gguf_.get_i64s("qwen4exp.ple.head_offsets", &off) ||
             mult.empty() || vsz.empty() || off.empty() || vsz.size() != off.size())
             return RAD_E_FORMAT;
+        /* Each head owns the rows [off[h], off[h] + vsz[h]) of the shared table. An overlap means
+         * the integers passed through a float type somewhere upstream (llama.cpp rejects the same
+         * corruption at load time in #34916: a GGUF whose PLE arrays were rounded through bf16
+         * passes every row-count check and silently makes heads read each other's rows). Refuse
+         * the conversion; a container built here is the last place the truth is still cheap. */
+        for (size_t a = 0; a < off.size(); ++a) {
+            for (size_t b = a + 1; b < off.size(); ++b) {
+                if (off[a] < off[b] + vsz[b] && off[b] < off[a] + vsz[a]) {
+                    RAD_ERR("qwen4exp.ple: heads %zu and %zu have overlapping row ranges "
+                            "[%lld, %lld) and [%lld, %lld); the PLE metadata is corrupt "
+                            "(integers rounded through a float type during conversion?)",
+                            a, b, (long long)off[a], (long long)(off[a] + vsz[a]),
+                            (long long)off[b], (long long)(off[b] + vsz[b]));
+                    return RAD_E_FORMAT;
+                }
+            }
+        }
         auto add = [&](const std::string& name, std::vector<int64_t> shape,
                        const std::vector<int64_t>& v) {
             if (index_.count(name)) return;
