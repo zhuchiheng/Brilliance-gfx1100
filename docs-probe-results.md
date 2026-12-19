@@ -15970,3 +15970,23 @@ kbench 每 case 单 kernel + 设备同步，测不出**链式**乱序。引擎�
 - main：a3fb459 干净；exp 分支留 `hipExtAnyOrderLaunch env-gated（TDR 死档）` commit。
 - 生产恢复：从 main 重编 libr3d.dll 后计划任务正常路径起服务（env OFF 分支 DLL 也验证过同哈希，但按铁律二跑 main 编译物）。
 - wrapper bat `start-anyorder.bat` 已删。
+
+
+## 二百八十三、hipExtAnyOrderLaunch 归因反转：不是 6.4 驱动的 bug，是我们对 flag 的用法（2026-12-20）
+
+§282 把引擎 TDR 判为「驱动 bug，等升级运行时复测」。三条新证据把结论反转：
+
+**1）合成探针定性（`deploy/windows-launchers/probe/anyorder_probe.cpp`）**
+
+无时钟方案（gfx1100 没有 s_memrealtime，`ld.lld: instruction not supported`；hipcc.exe 又被焊死的 6.4 头文件污染，改用 clang.exe 直调 + `-isystem` core/devel include + `--rocm-device-lib-path`）。slowk 置 busy=1 自旋、fastk 读 busy；两 kernel 同流先后发射：
+
+- **10.0.3686（生产现役 = System32 驱动自带，同版）**：normal 3/3 串行（fast 见 0）；anyorder 标记后 **3/3 实测重叠执行（fast 见 busy=1）**。flag 完整实现，不是被忽略，也没有崩溃。
+- **10.0.3679（ROCm72-portable，即所谓「7.2」）**：hipExtLaunchKernel 返回 hipSuccess 但 **kernel 根本没跑**（读回 0xFF 毒值）。旧代是静默 no-op——官方文档那句「hipExtLaunchKernel is not supported on Windows」对应的正是 3679；3686 这代才把实现补上。
+
+**2）changelog 全量 grep**：ROCm 7.14 / 10.0 / 10.1 / 10.2 的 HIP 小节 **零条 any-order 相关修复**。同代 Windows 修复是多 GPU 非 P2P 传输死锁（10.1.0）和 graph capture 稳定性（10.2.0），与本问题无关。已知问题条目只剩 WSL2 TDR（vLLM）。
+
+**3）旁证 Strata #8646**（2026-12-07，gfx1201 + ROCm 10.2.0 + 默认 TdrDelay，首 verify 窗口 LiveKernelEvent 141/117）：上游同样不是靠升级运行时解决，而是**引擎侧**加 `STRATA_VERIFY_ASYNC_LAUNCH=1`（helper 线程发射，gfx11 早就是 Windows 默认），issue 仍 open。定性：WDDM-wide 行为，非单架构驱动 bug。
+
+**修正后的引擎 TDR 因果链**：RADIANCE_ANYORDER=1 把**所有** kernel 标成「彼此无顺序依赖」——其中包含 §43 那类跨 kernel 全局 barrier 的 spin 等待核。调度器合法重排/并行 → barrier 核等到一个永远排在其后的 peer → GPU 挂 → 141 重置。**这是 API 误用的预期后果，任何版本的运行时/驱动都不该「修」它。**
+
+**结论（路线关闭）**：gate 保留、默认 OFF（无副作用）。选择性开启在这里永无可能——引擎的层间数据依赖全靠 stream 顺序隐含保证，不是个别 kernel 可豁免；真想吃到 overlap 收益要换 PDL/事件驱动细粒度依赖，那是重写发射层，不划算。**不需要换驱动、不需要 7.2、不需要任何运行时改动。** 三门禁全绿（417/417、hash 782BD37FD282D7C7、8K spec 523-524 tok/s，PID 26620）。
