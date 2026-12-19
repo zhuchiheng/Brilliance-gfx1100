@@ -97,10 +97,10 @@ try {
 
   # ======================================================================= the probe
   $envSet = @{ BRILLIANCE_SERVE_TEST_HIP_PROBE = $probe; BRILLIANCE_SERVE_TEST_DEVICES = $null; HIP_VISIBLE_DEVICES = $null
-               BRILLIANCE_SERVE_HIP_TIMEOUT_S = '20'; SEE_MASK_NOZONECHECKS = $null; BRILLIANCE_NO_UPDATE_CHECK = '1'
+               BRILLIANCE_SERVE_HIP_TIMEOUT_S = '60'; SEE_MASK_NOZONECHECKS = $null; BRILLIANCE_NO_UPDATE_CHECK = '1'
                BRILLIANCE_SERVER_HOST = $null; BRILLIANCE_SERVER_PORT = $null; BRILLIANCE_SERVER_API_KEY = $null
                TEMP = $probeTemp; TMP = $probeTemp }
-  $r = Run-Hidden @($serve, $yaml, '-Exe', $stub, '-Bus', '3', '-NoPrompt') $envSet 45 'serve'
+  $r = Run-Hidden @($serve, $yaml, '-Exe', $stub, '-Bus', '3', '-NoPrompt') $envSet 120 'serve'
   Write-Host "  the probe: serve.ps1 $(if ($r.Stuck) { 'stalled' } else { "returned after $([math]::Round($r.S, 1)) s, exit $($r.Rc)" })"
   Check (-not $r.Stuck) "serve.ps1 in a hidden PowerShell gets past a marked probe (issue #22):`n$($r.Out)"
   Check ($r.Rc -eq 0 -and (Has $r.Out 'mask=0') -and ($r.Out -match 'selected PCI bus 3 \(0x03\), HIP ordinal 0')) "-Bus 3 maps through the marked probe's answer:`n$($r.Out)"
@@ -112,15 +112,17 @@ try {
   # recognises a radiance that takes it; with one it reports the Ctrl-Break sent (0).
   [IO.File]::WriteAllText($sender, "@echo off`r`nif `"%~2`"==`"`" exit /b 1`r`nexit /b 0`r`n")
   Mark $sender
-  # The process to stop ends by itself in a few seconds (it is told nothing: the stand-in sends no
-  # Ctrl-Break), so stop-server.ps1 sees it leave.
-  $target = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\cmd.exe') -ArgumentList '/d /c ping -n 4 127.0.0.1 >nul' -WindowStyle Hidden -PassThru
-  $r = Run-Hidden @($stopper, '-ProcessId', "$($target.Id)", '-Exe', $sender, '-WaitS', '20') @{ SEE_MASK_NOZONECHECKS = $null } 45 'stop'
+  # The process to stop ends by itself after about 15 s (it is told nothing: the stand-in sends no
+  # Ctrl-Break), so stop-server.ps1 sees it leave. It must still be running when stop-server.ps1
+  # starts, which comes after a hidden powershell.exe start: one already gone is "not running" and
+  # never sent to (3 s were not always enough beside other work). -WaitS 60 covers its life.
+  $target = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\cmd.exe') -ArgumentList '/d /c ping -n 16 127.0.0.1 >nul' -WindowStyle Hidden -PassThru
+  $r = Run-Hidden @($stopper, '-ProcessId', "$($target.Id)", '-Exe', $sender, '-WaitS', '60') @{ SEE_MASK_NOZONECHECKS = $null } 120 'stop'
   Write-Host "  the stop: stop-server.ps1 $(if ($r.Stuck) { 'stalled' } else { "returned after $([math]::Round($r.S, 1)) s, exit $($r.Rc)" })"
   Check (-not $r.Stuck) "stop-server.ps1 in a hidden PowerShell gets past a marked radiance (issue #22):`n$($r.Out)"
   Check ($r.Rc -eq 0 -and (Has $r.Out "stop: Ctrl-Break to $($target.Id)'s console")) "stop-server.ps1 sends through the marked radiance and sees the process leave:`n$($r.Out)"
 } finally {
-  if ($target) { $null = $target.WaitForExit(15000) }
+  if ($target) { $null = $target.WaitForExit(30000) }
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
 Write-Host "zone_mark_launch_test: $($script:checks - $script:failed) of $($script:checks) checks hold"

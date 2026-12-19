@@ -1,4 +1,7 @@
 #include "http.h"
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+#include "brt/thread_validation.h"
+#endif
 #include "rad_internal.h"
 #include "text/tokenizer.h"
 
@@ -311,7 +314,7 @@ const char* anthropic_error_type(int status) {
  * if the JSON layer failed. The message can quote a request's decoded path, so bytes that are not
  * UTF-8 become U+FFFD; a JSON body must be UTF-8 for a client to parse it. */
 std::string error_body(const std::string& path, int status, const char* type,
-                       const std::string& msg) {
+                       const std::string& msg, const char* code) {
     std::string esc;
     for (char c : utf8_sanitize(msg)) {
         if (c == '"' || c == '\\') { esc.push_back('\\'); esc.push_back(c); }
@@ -323,7 +326,7 @@ std::string error_body(const std::string& path, int status, const char* type,
         return std::string("{\"type\":\"error\",\"error\":{\"type\":\"") +
                anthropic_error_type(status) + "\",\"message\":\"" + esc + "\"}}";
     return std::string("{\"error\":{\"message\":\"") + esc + "\",\"type\":\"" + type +
-           "\",\"param\":null,\"code\":null}}";
+           "\",\"param\":null,\"code\":" + (code ? std::string("\"") + code + "\"" : "null") + "}}";
 }
 
 const Router::Route* Router::match(const std::string& method, const std::vector<std::string>& segs,
@@ -495,6 +498,9 @@ private:
             jobs_.pop_front();
             --free_;
             lk.unlock();
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+            brl::brt::validation::Run::owns_connection = false;
+#endif
             fn();
             lk.lock();
             ++free_;
@@ -956,7 +962,7 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         return true;
     };
 
-    auto bridge = [&router, fill_peers, api_key, key_ok, cors](const httplib::Request& hreq, std::string body,
+    auto bridge = [&router, fill_peers, api_key, key_ok, cors, drain_completions = o.drain_completions](const httplib::Request& hreq, std::string body,
                             httplib::Response& hres, std::vector<FormPart> form = {}) {
         HttpRequest req;
         /* HEAD is GET without the body, which httplib leaves off the wire. */
@@ -992,28 +998,36 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         auto st = std::make_shared<HttpResponse>(std::move(res));
         hres.set_chunked_content_provider(
             st->content_type,
-            [st](size_t /*offset*/, httplib::DataSink& sink) -> bool {
-                /* httplib guards this side of the socket, but a stream that dies by exception
-                 * must still be logged here. */
-                std::string chunk;
-                bool more = true;
-                try {
-                    more = st->next(chunk);
-                } catch (const std::exception& e) {
-                    RAD_ERR("server: stream provider threw: %s", log_sanitize(e.what()).c_str());
-                    sink.done();
-                    return true;
-                } catch (...) {
-                    RAD_ERR("server: stream provider threw a non-standard exception");
-                    sink.done();
-                    return true;
-                }
-                if (!chunk.empty()) {
-                    if (!sink.write(chunk.data(), chunk.size())) return false;  /* peer gone */
-                }
-                /* The end is done() and true: false cancels the response, and httplib closes a
-                 * connection the client would reuse for its next request. */
-                if (!more) sink.done();
+            [st, drain = drain_completions &&
+                         (hreq.path == "/v1/completions" || hreq.path == "/v1/chat/completions")]
+            (size_t /*offset*/, httplib::DataSink& sink) -> bool {
+                // httplib checks the listening socket between provider calls. Keep a
+                // started completion in this call so closing the listener cannot truncate
+                // its last chunks. A lost peer still cancels through the releaser.
+                do {
+                    /* httplib guards this side of the socket, but a stream that dies by exception
+                     * must still be logged here. */
+                    std::string chunk;
+                    bool more = true;
+                    try {
+                        more = st->next(chunk);
+                    } catch (const std::exception& e) {
+                        RAD_ERR("server: stream provider threw: %s", log_sanitize(e.what()).c_str());
+                        sink.done();
+                        return true;
+                    } catch (...) {
+                        RAD_ERR("server: stream provider threw a non-standard exception");
+                        sink.done();
+                        return true;
+                    }
+                    if (!chunk.empty()) {
+                        if (!sink.write(chunk.data(), chunk.size())) return false;  /* peer gone */
+                    }
+                    /* The end is done() and true: false cancels the response, and httplib closes a
+                     * connection the client would reuse for its next request. */
+                    if (!more) { sink.done(); return true; }
+                    if (drain && !sink.is_writable()) return false;
+                } while (drain);
                 return true;
             },
             [st](bool ok) {
@@ -1200,6 +1214,9 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
      * routes are registered below and left to it. A request no route takes is answered without
      * its body being read. */
     svr.set_pre_routing_handler([&router, gate, socket_gate, bridge, who, preflight,
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+                                 key_ok,
+#endif
                                  refuse_ping_body](const httplib::Request& q, httplib::Response& s) {
         /* A security-relevant header sent twice is a request built to be read two ways: this
          * server reads the first copy, a proxy in front may read the last or join them, and any
@@ -1218,6 +1235,21 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
                 return httplib::Server::HandlerResponse::Handled;
             }
         }
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+        if (auto* run = brl::brt::validation::active.load()) {
+            // The private listener also authenticates probe paths. Successful
+            // requests still go through the ordinary gate and body limits.
+            const bool read = q.method == "GET" && (q.path == "/health" || q.path == "/v1/models");
+            const bool text = q.method == "POST" &&
+                (q.path == "/v1/completions" || q.path == "/v1/chat/completions");
+            if ((!read && !text) || is_socket_upgrade(q) || q.remote_addr != "127.0.0.1" ||
+                !key_ok(q) || !run->client()) {
+                s.status = 403;
+                s.set_header("Connection", "close");
+                return httplib::Server::HandlerResponse::Handled;
+            }
+        }
+#endif
         /* A WebSocket upgrade to a socket route is left to httplib, which then answers 101 and
          * runs the route's socket handler. */
         if (is_socket_upgrade(q) && router.socket_for(q.path))
@@ -1294,6 +1326,10 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
     }
     warn_if_keyless_network_listener(svr.bound_address(), !api_key.empty());
     impl_->port.store(port);
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+    if (auto* run = brl::brt::validation::active.load())
+        if (run->bound.exchange(true)) run->failed.store(true);
+#endif
     RAD_INFO("server: listening on http://%s:%d (%d threads, up to %zu)", o.host.c_str(), port,
              nt, most);
     if (o.keyless_remote_access) warn_keyless_remote_access(o.host, port);

@@ -237,7 +237,7 @@ function Run-KeyOff {
   # What strangers see of this machine's paths.
   Cell $mode 'exposure' 'lan' 'GET' '/v1/models' -Expect 200 -MustNotHave '"root":"[A-Za-z]:' -Policy 'model card root (a path) is the operator''s only'
   Cell $mode 'exposure' 'local' 'GET' '/v1/models' -Expect 200 -MustHave '"root":"[A-Za-z]:' -Policy 'the operator sees the model path'
-  Cell $mode 'exposure' 'lan' 'GET' "/server_info?model=$M" -Expect 200 -MustHave '"container":"[^"/:]+"' -MustNotHave '"container":"[A-Za-z]:' -Policy 'engine.container cut to its file name for strangers, no path (finding F1; fixed on pm/lan-matrix)'
+  Cell $mode 'exposure' 'lan' 'GET' "/server_info?model=$M" -Expect 200 -MustHave '"container":"[^"/:]+"' -MustNotHave '"container":"[A-Za-z]:' -Policy 'engine.container cut to its file name for strangers, no path (finding F1)'
   Cell $mode 'exposure' 'local' 'GET' "/server_info?model=$M" -Expect 200 -MustHave '"container":"[A-Za-z]:/' -Policy 'the operator sees the container path'
   Cell $mode 'exposure' 'lan' 'GET' "/props?model=$M" -Expect 200 -MustHave '"model_path":""' -Policy '/props model_path empty for strangers'
   Cell $mode 'exposure' 'local' 'GET' "/props?model=$M" -Expect 200 -MustHave '"model_path":"[A-Za-z]:/' -Policy 'the operator sees model_path'

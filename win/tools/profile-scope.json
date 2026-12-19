@@ -1,6 +1,79 @@
 {
   "schema": "brilliance-profile-scope/1",
   "models": {
+    "relic-y2k-20b-iq8r-v4": {
+      "file": "dad-vibes/Relic-Y2K-20B-Chat-IQ8R-V4-rad/relic-y2k-20b-chat-iq8r-v4.rad",
+      "licence": "apache-2.0",
+      "gated": false,
+      "index_row": "Relic-Y2K-20B-Chat",
+      "use_restrictions": []
+    },
+    "nemochonk-nano": {
+      "file": "1337Hero/nemochonk-nano-native-radiance/nemochonk-nano-iq8r.rad",
+      "licence": "mistral-5-ecosystem",
+      "gated": false,
+      "index_row": "NemoChonk Nano 95B-A7B Preview",
+      "use_restrictions": [
+        "Include the copyright and permission notices with copies or substantial portions of the model.",
+        "Section 2 requires a separate commercial licence for Model as a Service businesses and groups exceeding US$1 billion in aggregate revenue over any consecutive 12 months, subject to section 3."
+      ],
+      "terms": {
+        "heading": "NemoChonk Nano and Flash",
+        "required_text": [
+          "Mistral 5 Ecosystem Open-Weight License"
+        ],
+        "quoted_licence_sections": [
+          [
+            "1. The above copyright notice",
+            "THE MODEL AND ANY OUTPUT"
+          ]
+        ]
+      }
+    },
+    "nemochonk-nano-ktq": {
+      "file": "keptn/nemochonk-nano-95B-a7b-preview-ktq/nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r.rad",
+      "licence": "mistral-5-ecosystem",
+      "gated": false,
+      "index_row": "NemoChonk Nano 95B-A7B Preview",
+      "use_restrictions": [
+        "Include the copyright and permission notices with copies or substantial portions of the model.",
+        "Section 2 requires a separate commercial licence for Model as a Service businesses and groups exceeding US$1 billion in aggregate revenue over any consecutive 12 months, subject to section 3."
+      ],
+      "terms": {
+        "heading": "NemoChonk Nano and Flash",
+        "required_text": [
+          "Mistral 5 Ecosystem Open-Weight License"
+        ],
+        "quoted_licence_sections": [
+          [
+            "1. The above copyright notice",
+            "THE MODEL AND ANY OUTPUT"
+          ]
+        ]
+      }
+    },
+    "nemochonk-flash": {
+      "file": "EuLocal-Ai/NemoChonk-Flash-422B-A24B-IQ8R-Radiance/nemochonk-flash-422b-a24b-preview-iq8r.rad",
+      "licence": "mistral-5-ecosystem",
+      "gated": false,
+      "index_row": "NemoChonk Flash 422B-A24B Preview",
+      "use_restrictions": [
+        "Include the copyright and permission notices with copies or substantial portions of the model.",
+        "Section 2 requires a separate commercial licence for Model as a Service businesses and groups exceeding US$1 billion in aggregate revenue over any consecutive 12 months, subject to section 3."
+      ],
+      "terms": {
+        "heading": "NemoChonk Nano and Flash",
+        "required_text": [
+          "Mistral 5 Ecosystem Open-Weight License"
+        ],
+        "quoted_licence_sections": [
+          [
+            "1. The above copyright notice",
+            "THE MODEL AND ANY OUTPUT"
+          ]
+        ]
+      }
+    },
     "gpt-oss-120b-iq4r-v4": {
       "file": "AustinM731/gpt-oss-120b-iq4r-v4",
       "licence": "apache-2.0",
@@ -171,11 +244,11 @@
       "use_restrictions": []
     },
     "deepseek-v4.1-flash": {
-      "file": "dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad/deepseek-v4.1-flash-1017-ud-iq1_s-dspark-q8_0.rad",
+      "file": "Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD/deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad",
       "licence": "deepseek-mit",
       "gated": false,
-      "index_row": "DeepSeek-V4.1-Flash-1017 (the stock UD-IQ1_S container)",
-      "terms_row": "DeepSeek-V4.1-Flash-1017",
+      "index_row": "DeepSeek-V4.1-Flash-1214 (IQR-V4 u2fast)",
+      "terms_row": "DeepSeek-V4.1-Flash-1214",
       "use_restrictions": []
     },
     "ernie55-iq8r-dspark": {
@@ -550,7 +623,41 @@
       }
     }
   },
+  "experimental": {
+    "nemochonk-nano-ktq-2card": {
+      "models": {
+        "nemochonk-nano-ktq": "nemochonk-nano-ktq"
+      }
+    },
+    "nemochonk-flash-4card": {
+      "models": {
+        "nemochonk-flash": "nemochonk-flash"
+      }
+    },
+    "nemochonk-nano-ktq-2card-mtp": {
+      "models": {
+        "nemochonk-nano-ktq": "nemochonk-nano-ktq"
+      }
+    },
+    "nemochonk-flash-4card-mtp": {
+      "models": {
+        "nemochonk-flash": "nemochonk-flash"
+      }
+    }
+  },
   "profiles": {
+    "relic-y2k-20b-iq8r-v4-1card": {
+      "support": "Preview",
+      "models": {
+        "relicy2k": "relic-y2k-20b-iq8r-v4"
+      }
+    },
+    "nemochonk-nano-2card": {
+      "support": "Preview",
+      "models": {
+        "nemochonk-nano": "nemochonk-nano"
+      }
+    },
     "ling-sante-w4a8-2card": {
       "support": "Preview",
       "models": {
@@ -732,19 +839,25 @@
       }
     },
     "deepseek41-2card": {
-      "support": "Runs, not yet qualified",
+      "support": "Runs",
       "models": {
         "deepseek-v4.1-flash": "deepseek-v4.1-flash"
       }
     },
     "deepseek41-2card-oneproc": {
-      "support": "Runs, not yet qualified",
+      "support": "Not run",
       "models": {
         "deepseek-v4.1-flash": "deepseek-v4.1-flash"
       }
     },
-    "deepseek41-4card": {
-      "support": "Runs, not yet qualified",
+    "deepseek41-4card-wave4": {
+      "support": "Runs",
+      "models": {
+        "deepseek-v4.1-flash": "deepseek-v4.1-flash"
+      }
+    },
+    "deepseek41-4card-heat36": {
+      "support": "Runs",
       "models": {
         "deepseek-v4.1-flash": "deepseek-v4.1-flash"
       }
@@ -971,22 +1084,113 @@
         "nemotron-3.5-bolt-74b-a9b-w4a8": "nemotron-3.5-bolt-74b-a9b-w4a8"
       }
     },
+    "flashnext-2card-depth3": {
+      "support": "Supported",
+      "models": {
+        "qwen3.8-next-flash": "qwen3.8-next-flash"
+      }
+    },
+    "ornith-1.5-35b-1card-depth3": {
+      "support": "Preview",
+      "models": {
+        "ornith-1.5-35b-a3b": "ornith-1.5-35b-a3b"
+      }
+    },
+    "nemotron-bolt-e4b-i8g-1card-fixed": {
+      "support": "Preview",
+      "models": {
+        "nemotron-3.5-bolt-e4b-i8g": "nemotron-3.5-bolt-e4b-i8g"
+      }
+    },
+    "nemotron-bolt-74b-2card-fixed": {
+      "support": "Preview",
+      "models": {
+        "nemotron-3.5-bolt-74b-a9b-w4a8": "nemotron-3.5-bolt-74b-a9b-w4a8"
+      }
+    },
+    "qwen4-35b-2card-df2": {
+      "support": "Preview",
+      "models": {
+        "qwen4-35b-a3b": "qwen4-35b-iq4r-v4-df2"
+      }
+    },
+    "qwen4-35b-2card-df2-fixed": {
+      "support": "Preview",
+      "models": {
+        "qwen4-35b-a3b": "qwen4-35b-iq4r-v4-df2"
+      }
+    },
+    "hy4-2card-m300-batch2048": {
+      "support": "Preview",
+      "models": {
+        "hy4-flash": "hy4-flash-exl3-m300"
+      }
+    },
+    "qwen4-35b-2card-df2-fixed-ctl": {
+      "support": "Preview",
+      "models": {
+        "qwen4-35b-a3b": "qwen4-35b-iq4r-v4-df2"
+      }
+    },
+    "qwen4-35b-2card-df2-fixed-q4p": {
+      "support": "Preview",
+      "models": {
+        "qwen4-35b-a3b": "qwen4-35b-iq4r-v4-df2"
+      }
+    },
+    "ling-sante-exl3-m300-2card-depth2": {
+      "support": "Preview",
+      "models": {
+        "ling-3.0-flash-sante": "ling-sante-exl3-m300"
+      }
+    },
+    "ling-sante-w4a8-2card-depth2": {
+      "support": "Preview",
+      "models": {
+        "ling-3.0-flash-sante": "ling-sante-w4a8"
+      }
+    },
+    "hy4-2card-m300-verify3": {
+      "support": "Preview",
+      "models": {
+        "hy4-flash": "hy4-flash-exl3-m300"
+      }
+    },
+    "hy4-2card-m300-batch2048-verify3": {
+      "support": "Preview",
+      "models": {
+        "hy4-flash": "hy4-flash-exl3-m300"
+      }
+    },
+    "ernie55-u21-2card-verify3": {
+      "support": "Preview",
+      "models": {
+        "ernie-5.5-flash-u21": "ernie55-u21"
+      }
+    },
     "sandbox": {
       "support": "Preview",
       "models": {
         "ling-sante-w4a8-2card": "ling-sante-w4a8",
+        "ling-sante-w4a8-2card-depth2": "ling-sante-w4a8",
         "ling-sante-w4a8-4card": "ling-sante-w4a8",
         "ling-sante-exl3-m300-2card": "ling-sante-exl3-m300",
+        "ling-sante-exl3-m300-2card-depth2": "ling-sante-exl3-m300",
         "ling-sante-exl3-m300-4card": "ling-sante-exl3-m300",
         "nemotron-bolt-e4b-i8g-1card": "nemotron-3.5-bolt-e4b-i8g",
+        "nemotron-bolt-e4b-i8g-1card-fixed": "nemotron-3.5-bolt-e4b-i8g",
         "nemotron-bolt-e4b-i8g-1card-16g": "nemotron-3.5-bolt-e4b-i8g",
         "nemotron-bolt-e4b-a4-1card": "nemotron-3.5-bolt-e4b-a4",
         "nemotron-bolt-74b-2card": "nemotron-3.5-bolt-74b-a9b-w4a8",
+        "nemotron-bolt-74b-2card-fixed": "nemotron-3.5-bolt-74b-a9b-w4a8",
         "ornith-1.5-9b-1card": "ornith-1.5-9b",
         "ornith-1.5-9b-1card-16g": "ornith-1.5-9b",
         "ornith-1.5-35b-1card": "ornith-1.5-35b-a3b",
+        "ornith-1.5-35b-1card-depth3": "ornith-1.5-35b-a3b",
         "ornith-1.5-35b-1card-16g": "ornith-1.5-35b-a3b",
         "ornith-1.5-122b-4card": "ornith-1.5-122b",
+        "relic-y2k-20b-iq8r-v4-1card": "relic-y2k-20b-iq8r-v4",
+        "nemochonk-nano-2card": "nemochonk-nano",
         "muse-glimmer-30b-2card": "muse-glimmer-30b",
         "mistral-medium-35-4card": "mistral-medium-3.5-q4km",
         "mistral-medium-35-4card-eagle": "mistral-medium-3.5-q4km",
@@ -997,6 +1201,9 @@
         "krea2-turbo-1card": "krea-2-turbo",
         "ideogram-46-dev-iq8r-v4-1card": "ideogram-46-dev-iq8r-v4",
         "qwen4-35b-1card-df2": "qwen4-35b-iq4r-v4-df2",
+        "qwen4-35b-2card-df2-fixed-ctl": "qwen4-35b-iq4r-v4-df2",
+        "qwen4-35b-2card-df2-fixed": "qwen4-35b-iq4r-v4-df2",
+        "qwen4-35b-2card-df2": "qwen4-35b-iq4r-v4-df2",
         "qwen4-35b-1card-16g": "qwen4-35b-iq4r-v4-df2",
         "qwen4-35b-1card-df2-fixed": "qwen4-35b-iq4r-v4-df2",
         "qwen4-35b-1card-mtp": "qwen4-35b-iq4r-v4-mtp",
@@ -1011,15 +1218,18 @@
         "sdxl-1card": "sdxl-base-1.0",
         "glm53-flash-4card": "glm53-flash-iqr-v4",
         "gpt-oss-120b-iq4r-v4-4card": "gpt-oss-120b-iq4r-v4",
-        "deepseek41-4card": "deepseek-v4.1-flash",
         "flashnext-1card": "qwen3.8-next-flash",
         "flashnext-2card": "qwen3.8-next-flash",
+        "flashnext-2card-depth3": "qwen3.8-next-flash",
         "flashnext-2card-512k": "qwen3.8-next-flash",
         "flashnext-4card": "qwen3.8-next-flash",
         "gemma4-12b-1card": "gemma4-12b",
         "gemma4-31b-1card": "gemma4-31b",
         "hy4-2card": "hy4-flash-iqr-v4-u3",
         "hy4-2card-m300": "hy4-flash-exl3-m300",
+        "hy4-2card-m300-verify3": "hy4-flash-exl3-m300",
+        "hy4-2card-m300-batch2048": "hy4-flash-exl3-m300",
+        "hy4-2card-m300-batch2048-verify3": "hy4-flash-exl3-m300",
         "hy4-4card-m410": "hy4-flash-exl3-m410",
         "hy4-4card-dfly-u4": "hy4-flash-iqr-v4-u4",
         "inkling2-mini-iqr-v4-1card": "inkling2-mini-iq4r-v4",

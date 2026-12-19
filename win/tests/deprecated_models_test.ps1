@@ -154,11 +154,15 @@ try {
   }
 
   # mikoskinen's EXL3 DeepSeek container: Radiance 2.4 removed its format-14 experts (0.3.3)
+  New-Profile $p @('C:/nowhere/deepseek-v4.1-flash-1017-ud-iq1_s-dspark-q8_0.rad')
+  $r = Serve @($p, '-WhatIf', '-Cpu', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'deprecated DeepSeek-V4.1-Flash-1017') -and
+         (Has $r.Out 'deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad') -and (Has $r.Out 'deepseek41-1214-minja.jinja')) "1017 migration advice:`n$($r.Out)"
   New-Profile $p @('C:/nowhere/deepseek-v4.1-flash-1017-exl3-2.25bpw.rad')
   $r = Serve @($p, '-WhatIf', '-Cpu', '-Exe', $Exe)
   Check ($r.Rc -ne 0 -and (Has $r.Out "mikoskinen's EXL3 DeepSeek-V4.1-Flash-1017 container") -and
          (Has $r.Out 'not served since 0.3.3 (Radiance 2.4)') -and (Has $r.Out 'format-14') -and
-         (Has $r.Out 'dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad') -and (Has $r.Out 'deepseek41-4card') -and
+         (Has $r.Out 'Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD') -and (Has $r.Out 'deepseek41-4card') -and
          -not (Has $r.Out 'radiance reads the profile as')) "the EXL3 DeepSeek file is refused:`n$($r.Out)"
   New-Profile $p @('"mikoskinen/DeepSeek-V4.1-Flash-1017-exl3-2.25bpw-rad"')
   $r = Serve @($p, '-WhatIf', '-Cpu', '-Exe', $Exe)

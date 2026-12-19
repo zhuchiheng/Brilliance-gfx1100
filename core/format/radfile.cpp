@@ -19,6 +19,7 @@
 #include <unistd.h>
 #if defined(_WIN32)
 #include "os/os.h"   /* Brilliance: os::processes_using, os::File (win/os) */
+#include "brt/card_file_win32.h"
 #include <atomic>
 #include <mutex>
 #endif
@@ -156,9 +157,17 @@ RadFile::~RadFile() { close(); }
 void RadFile::close() {
 #if defined(_WIN32)
     const bool mapped = base_ != nullptr;   /* Brilliance: see retry_deferred_cuts, below */
+    if (receipt_) {
+        const bool unmapped = base_ && UnmapViewOfFile(base_) != 0;
+        const bool closed = fd_ >= 0 && ::close(fd_) == 0;
+        receipt_->finish(unmapped, closed);
+        receipt_ = nullptr;
+    } else
 #endif
-    if (base_) ::munmap(base_, (size_t)size_);
-    if (fd_ >= 0) ::close(fd_);
+    {
+        if (base_) ::munmap(base_, (size_t)size_);
+        if (fd_ >= 0) ::close(fd_);
+    }
 #if defined(_WIN32)
     /* Brilliance: this view may have been the last thing keeping a failed append's tail. */
     if (mapped) retry_deferred_cuts();
@@ -274,10 +283,59 @@ void RadFile::drop_range(int64_t off, int64_t bytes) const {
 }
 
 int RadFile::open(const char* path) {
+#if defined(_WIN32)
+    return open_checked(path, nullptr, nullptr, nullptr);
+}
+
+// Check the open descriptor after junction resolution. Never reopen by path.
+bool RadFile::local_fixed_disk() const noexcept {
+    if (fd_ < 0) return false;
+    brl::brt::card_file::detail::Stamp stamp;
+    const auto handle = _get_osfhandle(fd_);
+    return handle != -1 && handle != -2 &&
+           brl::brt::card_file::detail::Win32{}.read(reinterpret_cast<HANDLE>(handle), stamp) &&
+           stamp.bytes == size_ && !stamp.directory && !stamp.deleting;
+}
+
+// Check every protection region of the borrowed interval without
+// touching a payload page. MEM_COMMIT describes a virtual range here.
+// It says nothing about residency, fault counts or private commit.
+bool RadFile::mapped_read_only(const brl::brt::card_file::MainReceipt& receipt,
+                               int64_t offset, int64_t bytes) const noexcept {
+    if (receipt_ != &receipt || !receipt.ready() || !base_ || offset < 0 || bytes <= 0 ||
+        offset > size_ || bytes > size_ - offset) return false;
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    if (system.dwPageSize != 4096) return false;
+    const auto base = reinterpret_cast<uintptr_t>(base_);
+    if (uint64_t(size_) > UINTPTR_MAX - base) return false;
+    auto p = base + uintptr_t(offset);
+    const auto end = p + uintptr_t(bytes);
+    while (p < end) {
+        MEMORY_BASIC_INFORMATION m{};
+        if (VirtualQuery(reinterpret_cast<const void*>(p), &m, sizeof m) != sizeof m ||
+            m.AllocationBase != base_ || m.Type != MEM_MAPPED || m.State != MEM_COMMIT ||
+            m.Protect != PAGE_READONLY || m.AllocationProtect != PAGE_READONLY) return false;
+        const auto start = reinterpret_cast<uintptr_t>(m.BaseAddress);
+        if (start > p || m.RegionSize > UINTPTR_MAX - start || start + m.RegionSize <= p)
+            return false;
+        p = start + m.RegionSize;
+    }
+    return true;
+}
+
+int RadFile::open_checked(const char* path, void* owner, MainCheck check,
+                          brl::brt::card_file::MainReceipt* receipt) {
+    if (bool(owner) != bool(check) || bool(check) != bool(receipt)) return RAD_E_INVAL;
+    if (receipt && !receipt->begin()) return RAD_E_STATE;
+#endif
     close();
     if (!path || !*path) return RAD_E_INVAL;
     path_ = path;
 
+#if defined(_WIN32)
+    receipt_ = receipt;
+#endif
     fd_ = ::open(path, O_RDONLY | O_CLOEXEC);
     if (fd_ < 0) { RAD_ERR("%s: %s", path, std::strerror(errno)); return RAD_E_IO; }
 
@@ -291,9 +349,20 @@ int RadFile::open(const char* path) {
         return RAD_E_FORMAT;
     }
 
-    void* m = ::mmap(nullptr, (size_t)size_, PROT_READ, MAP_PRIVATE, fd_, 0);
-    if (m == MAP_FAILED) { RAD_ERR("%s: mmap: %s", path, std::strerror(errno)); close(); return RAD_E_IO; }
-    base_ = (uint8_t*)m;
+#if defined(_WIN32)
+    // fstat supplies the exact size used for this mapping. Bind the same fd
+    // before mapping the directory, inspecting any payload or starting readers.
+    if (receipt_) {
+        if (!check_main(owner, check)) { close(); return RAD_E_IO; }
+        base_ = static_cast<uint8_t*>(brl::brt::card_file::map_main(fd_, size_, *receipt_));
+        if (!base_ || !receipt_->ready()) { close(); return RAD_E_IO; }
+    } else
+#endif
+    {
+        void* m = ::mmap(nullptr, (size_t)size_, PROT_READ, MAP_PRIVATE, fd_, 0);
+        if (m == MAP_FAILED) { RAD_ERR("%s: mmap: %s", path, std::strerror(errno)); close(); return RAD_E_IO; }
+        base_ = (uint8_t*)m;
+    }
 
     int s = validate();
     if (s < 0) { close(); return s; }

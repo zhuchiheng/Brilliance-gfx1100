@@ -47,6 +47,7 @@ struct BailingMtpKtq {
     rad_buf couple_draws = 0, couple_state = 0;
     rad_weight en = 0, hn = 0, norm = 0;
     KtqDenseWeight wt_eh{};
+    KtqI8In i8_eh{};
     rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0, op_eh = 0;
     rad_op op_residual = 0, op_select = 0, op_back = 0;
     rad_op op_add = 0, op_addnorm = 0, op_arn = 0, op_norm = 0, op_head = 0;
@@ -115,6 +116,7 @@ struct BailingMtpKtq {
         op_en = rmsnorm(b, en, embedding, concat);
         op_hn = rmsnorm(b, hn, hidden, concat);
         /* Single-consumer eh_proj has no fusable pre-op: skip KtqAq so decode stays 1-launch DOT. */
+        RAD_ARCH_TRY(i8_eh.declare(b, nm.f("mtp.eh_in"), g.max_tok, 2 * E, concat, { &wt_eh }));
         op_eh = decl_ktq_proj(b, g.max_tok, E, 2 * E, g.dtype, wt_eh, concat, x);
         return op_prev && op_embed && op_en && op_hn && op_eh &&
                (g.world == 1 || w.tok_m > 0 || op_embed_ar)
@@ -304,6 +306,7 @@ struct BailingMtpKtq {
         if (op_embed_ar) RAD_ISSUE_N(c, op_embed_ar, T * width, brows(embedding, T), RAD_NONE);
         RAD_ISSUE_N(c, op_en, T, brows(embedding, T), RAD_W(en), bcol(concat, 0, width, T));
         RAD_ISSUE_N(c, op_hn, T, brows(hidden, T), RAD_W(hn), bcol(concat, width, width, T));
+        i8_eh.issue(c, T);
         issue_ktq_proj(c, op_eh, T, wt_eh, concat, x);
     }
 

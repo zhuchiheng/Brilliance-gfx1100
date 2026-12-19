@@ -15,7 +15,10 @@ in every PE file (.dll, .exe) before the compare, and nothing else is:
   - the CodeView (RSDS) record's PDB GUID and age, which tie the DLL to its own PDB;
   - a `(build v2.9.0-<n>-g<commit>)` description a plugin records at configure time (ktqi's
     `git describe`), overwritten in place at its own length, so a description of another length
-    (a `+dirty` tree) still fails the compare.
+    (a `+dirty` tree) still fails the compare. That mask is enough only when both homes link ktqi
+    without lld's string tail merging (plugin/ktq/CMakeLists.txt, from 2026-12-14): with it, a new id
+    moves the strings beside it in .rdata, so a reference built before that change matches a newer
+    build only when the two commit hashes happen to sort alike. Rebuild such a reference once.
 
 Every other byte (code, data, imports, exports, relocations, resources, the PDB file name) must
 match. Debug databases (.pdb) are not compared: they carry the build directory and the source files'

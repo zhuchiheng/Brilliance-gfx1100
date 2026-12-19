@@ -614,7 +614,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const char* f = std::getenv("RADIANCE_MISTRAL3_FOLD");
         g.fuse_add_norm = !(f && (!std::strcmp(f, "0") || !std::strcmp(f, "off")));
     }
-    /* speed2-041 (the owner, 12-06: "Yes, with a llama.cpp re-check"): the GGUF linears and the head
+    /* Brilliance (0.4.1, checked against llama.cpp): the GGUF linears and the head
      * sum with fused multiply-adds in libr4d's multi-row decode form (Geom::ggml_fma), about 6 ms off
      * an EAGLE step at 4 verify rows. A 1-row decode and a 4-row verify keep the same bits as each
      * other; not the bits of the separate multiply and add. RADIANCE_MISTRAL3_FMA=0 turns it off. */

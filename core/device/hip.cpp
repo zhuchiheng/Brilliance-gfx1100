@@ -17,6 +17,13 @@
 #include "../rad_internal.h"
 
 #include <hip/hip_runtime.h>
+#if defined(_WIN32)
+#include "brt/card_attempt_monitor.h"
+#if defined(BRL_BRT_THREADED)
+#include "brt/thread_validation.h"
+#endif
+namespace attempt_monitor = brl::brt::attempt_monitor;
+#endif
 
 #include <atomic>
 #include <cstdint>
@@ -32,10 +39,17 @@
 #include <unistd.h>
 
 namespace rad {
+#if defined(_WIN32)
+namespace brt_hip {
+#else
 namespace {
+#endif
 
 /* Maps a hipError_t to a coarse RAD_E_* class; the detail goes to rad_dev_last_error(). */
 int hip_fail(hipError_t e, const char* who) {
+#if defined(_WIN32)
+    attempt_monitor::report("base_call", e);
+#endif
     device_set_error("%s: %s (%s)", who, hipGetErrorString(e), hipGetErrorName(e));
     switch (e) {
         case hipErrorOutOfMemory:      return RAD_E_NOMEM;
@@ -54,6 +68,9 @@ int hip_fail(hipError_t e, const char* who) {
 /* For void callers (frees, destroys): a failing teardown is still logged, since it means the
  * pointer was not what the caller thought. */
 void hip_note(hipError_t e, const char* who) {
+#if defined(_WIN32)
+    attempt_monitor::report("base_release", e);
+#endif
     if (e != hipSuccess) RAD_WARN("device: %s: %s", who, hipGetErrorString(e));
 }
 #define HIP_NOTE(call) hip_note((call), #call)
@@ -62,7 +79,11 @@ void hip_note(hipError_t e, const char* who) {
 
 int d_count(void) {
     int n = 0;
-    if (hipGetDeviceCount(&n) != hipSuccess) return 0;
+    const auto status = hipGetDeviceCount(&n);
+#if defined(_WIN32)
+    attempt_monitor::report("base_count", status);
+#endif
+    if (status != hipSuccess) return 0;
     return n;
 }
 
@@ -147,7 +168,11 @@ int d_vram_used(int device, int64_t* out) {
 
 int d_integrated(int device) {
     int v = 0;
-    return hipDeviceGetAttribute(&v, hipDeviceAttributeIntegrated, device) == hipSuccess ? v : 0;
+    const auto status = hipDeviceGetAttribute(&v, hipDeviceAttributeIntegrated, device);
+#if defined(_WIN32)
+    attempt_monitor::report("base_integrated", status);
+#endif
+    return status == hipSuccess ? v : 0;
 }
 
 /* /proc/meminfo's MemAvailable in bytes, or -1. */
@@ -161,6 +186,25 @@ static int64_t host_mem_available() {
     std::fclose(f);
     return kb >= 0 ? (int64_t)kb * 1024 : -1;
 }
+
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+int d_pci_address(int device, char* out, int cap);
+struct RankProperties {
+    bool ok(hipError_t rc, const char* call) const {
+        if (rc == hipSuccess) return true;
+        hip_fail(rc, call);
+        return false;
+    }
+    bool select(int d) const { return ok(hipSetDevice(d), "hipSetDevice"); }
+    bool current(int d) const {
+        int actual = -1;
+        return ok(hipGetDevice(&actual), "hipGetDevice") && actual == d;
+    }
+    bool memory(size_t& room, size_t& capacity) const {
+        return ok(hipMemGetInfo(&room, &capacity), "hipMemGetInfo");
+    }
+};
+#endif
 
 int d_props(int device, RadDeviceProps* out) {
     if (!out) return RAD_E_INVAL;
@@ -185,6 +229,44 @@ int d_props(int device, RadDeviceProps* out) {
     out->mem_bw_bytes_per_s =
         (int64_t)p.memoryClockRate * 1000LL * ((int64_t)p.memoryBusWidth / 8) * 2;
     out->is_host_backend = 0;
+#if defined(_WIN32)
+    if (attempt_monitor::installed()) {
+        int current = -1, count = 0, integrated = -1;
+        HIP_TRY(hipGetDeviceCount(&count));
+        HIP_TRY(hipGetDevice(&current));
+#if defined(BRL_BRT_THREADED)
+        namespace validation = brl::brt::validation;
+        if (auto* run = validation::active.load()) {
+            char bdf[64]{};
+            if (run->failure() || d_pci_address(device, bdf, sizeof bdf) != RAD_OK) return RAD_E_DEVICE;
+            HIP_TRY(hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, device));
+            if (integrated != 0 || p.integrated) return RAD_E_DEVICE;
+            RankProperties api;
+            size_t available = 0, total = 0;
+            const auto status = validation::read_rank(api, run->order, count, device, current,
+                                                       bdf, available, total);
+            if (status == validation::Reading::RestoreFailed)
+                attempt_monitor::report("rank_props_restore", RAD_E_DEVICE, true);
+            if (status != validation::Reading::Ok || run->failure()) return RAD_E_DEVICE;
+            out->vram_free = static_cast<int64_t>(available);
+            out->vram_bytes = static_cast<int64_t>(total);
+            return RAD_OK;
+        }
+#endif
+        // Single-card and per-process rank observations never switch devices.
+        if (count != 1 || device != 0 || current != device) return RAD_E_DEVICE;
+        HIP_TRY(hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, device));
+        if (integrated != 0) return RAD_E_DEVICE;
+        size_t available = 0, total = 0;
+        HIP_TRY(hipMemGetInfo(&available, &total));
+        HIP_TRY(hipGetDevice(&current));
+        if (current != device || total == 0 || total > INT64_MAX || available > total)
+            return RAD_E_DEVICE;
+        out->vram_free = static_cast<int64_t>(available);
+        out->vram_bytes = static_cast<int64_t>(total);
+        return RAD_OK;
+    }
+#endif
     out->unified    = d_integrated(device);
 
     /* hipMemGetInfo reports the current device, so switch to `device` and back. props is not
@@ -274,6 +356,9 @@ int d_enable_peer(int self, int peer) {
     HIP_TRY(hipGetDevice(&prev));
     HIP_TRY(hipSetDevice(self));
     hipError_t e = hipDeviceEnablePeerAccess(peer, 0);
+#if defined(_WIN32)
+    if (e != hipErrorPeerAccessAlreadyEnabled) attempt_monitor::report("peer_enable", e);
+#endif
     HIP_NOTE(hipSetDevice(prev));
     /* Already enabled is success: init() runs per resolved instance (spec §2.1) and several may
      * want the same pair. */
@@ -284,6 +369,7 @@ int d_enable_peer(int self, int peer) {
 
 /* ------------------------------------------------------------------ memory */
 
+#if !defined(_WIN32)
 void* d_alloc(int64_t bytes, int kind) {
     if (bytes <= 0) {
         device_set_error("rad_dev_alloc(%lld): size must be positive", (long long)bytes);
@@ -340,24 +426,41 @@ void d_free(void* p, int kind) {
     }
 }
 
+#endif
+
 void* d_host_ptr(void* p) {
     if (!p) return nullptr;
     hipPointerAttribute_t a{};
-    if (hipPointerGetAttributes(&a, p) != hipSuccess) return nullptr;
+    const auto lookup = hipPointerGetAttributes(&a, p);
+#if defined(_WIN32)
+    if (attempt_monitor::fatal_hip(lookup)) attempt_monitor::report("base_pointer", lookup);
+#endif
+    if (lookup != hipSuccess) return nullptr;
     return a.hostPointer;
 }
 
 void* d_device_ptr(void* p) {
     if (!p) return nullptr;
     hipPointerAttribute_t a{};
-    if (hipPointerGetAttributes(&a, p) != hipSuccess) return nullptr;
+    const auto lookup = hipPointerGetAttributes(&a, p);
+#if defined(_WIN32)
+    if (attempt_monitor::fatal_hip(lookup)) attempt_monitor::report("base_pointer", lookup);
+#endif
+    if (lookup != hipSuccess) return nullptr;
     if (a.devicePointer) return a.devicePointer;
     /* Mapped host allocation not resolved by the attribute query. */
     void* d = nullptr;
-    if (hipHostGetDevicePointer(&d, p, 0) == hipSuccess) return d;
+    const auto mapped = hipHostGetDevicePointer(&d, p, 0);
+#if defined(_WIN32)
+    if (attempt_monitor::fatal_hip(mapped)) attempt_monitor::report("base_mapped", mapped);
+#endif
+    if (mapped == hipSuccess) return d;
     return nullptr;
 }
 
+#if defined(_WIN32)
+}  // namespace brt_hip
+#else
 const DeviceBackend g_hip = {
 
     "hip",
@@ -398,6 +501,8 @@ const DeviceBackend* hip_backend_if_present(void) {
     }
     return &g_hip;
 }
+
+#endif
 
 }  /* namespace rad */
 

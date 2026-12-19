@@ -6,7 +6,7 @@
  *   g   = attn_gate(x)                    heads * v wide, acting after the expansion
  *   o   = rmsnorm(o_proj(ao * sigmoid(g)))
  *
- * The attention itself takes one of two paths (PLAN §1.2):
+ * The attention itself takes one of two paths:
  *   absorbed      q_nope through kv_b's key rows into the latent (mla_project_kv absorb), the
  *                 latent attention over the paged cache (mla_attn_paged_sink, or mla_attn_sel_sink
  *                 over the indexer's table), the latent expanded through kv_b's value rows
@@ -28,8 +28,8 @@
  * the block is resident (kv_store_streamed), and on a pass bound to the ring (a decode or verify
  * pass) the selection is resolved between qsa_select and the attention (kv_resolve: misses copied
  * in from the mirror, `sel` rewritten from block ids to ring slots). Such a pass always attends
- * through the selection, also at or below the dense limit: there every closed group is selected
- * (kernels/indexer.md §1), which is the dense result, and the dense kernel would read block ids as
+ * through the selection, also at or below the dense limit: there every closed group is selected,
+ * which is the dense result, and the dense kernel would read block ids as
  * ring slots. A pass on the stage (prefill, mixed) reads block ids as the resident path does. The
  * sliding group is a window and never streams; the indexer's key cache is read whole every step
  * and stays resident (rad_kv_group_dense_read). */

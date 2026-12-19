@@ -26,6 +26,8 @@
 # Loopback only and no key. To serve the local network: .\serve.ps1 qwen4-35b-1card-df2-fixed -Bus 3
 # -Listen 0.0.0.0 -ApiKey env:NAME (or -ApiKey off), and allow the port for the private network only.
 server:
+  # Keep the standard kernels for this preset. Use -Plugin auto to detect a patch.
+  kernels: libr4d,libavx,libgeneric,libref,spechub
   host: 127.0.0.1
   port: 8000
 memory:

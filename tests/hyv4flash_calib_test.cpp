@@ -124,7 +124,7 @@ void clean_env() {
 
 }  // namespace
 
-/* PLAN §4.1's table on the mini graph: layer 0 (sparse, dense MLP), layer 1 (sliding, MoE, the
+/* The calibration sites on the mini graph: layer 0 (sparse, dense MLP), layer 1 (sliding, MoE, the
  * Engram in front), layer 2 (sparse, MoE), and the head. */
 TEST(the_sites_are_the_plans_table) {
     clean_env();

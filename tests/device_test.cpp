@@ -559,6 +559,30 @@ TEST(memcpy_list_async_copies_every_segment_and_nothing_else) {
     CHECK_EQ(smashed, 0);
 }
 
+/* #37: a restore-sized copy list from pinned memory, with a gap between
+ * adjacent destinations. Exercise the submission path without a model. */
+TEST(checkpoint_list_712_segments_round_trip) {
+    constexpr int count = 712, stride = 8192, bytes = stride - 16;
+    constexpr int64_t total = count * stride;
+    Stream st;
+    DevBuf<uint8_t> src(total, RAD_MEM_HOST_PINNED);
+    DevBuf<uint8_t> dev(total, RAD_MEM_DEVICE);
+    DevBuf<uint8_t> back(total, RAD_MEM_HOST_PINNED);
+    REQUIRE(src && dev && back);
+    fill(src, total, 0x712u);
+    std::vector<RadCopySeg> list;
+    for (int i = 0; i < count; ++i)
+        list.push_back({src + (count - 1 - i) * stride, dev + i * stride, bytes});
+    CHECK_OK(rad_memset_async(dev, 0xAC, total, st.s));
+    CHECK_OK(rad_memcpy_list_async(list.data(), count, 0, st.s));
+    CHECK_OK(rad_memcpy_async(back, dev, total, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    for (int i = 0; i < count; ++i) {
+        CHECK_EQ(std::memcmp(back + i * stride, list[i].src, bytes), 0);
+        for (int j = bytes; j < stride; ++j) CHECK_EQ(back[i * stride + j], 0xAC);
+    }
+}
+
 /* The DMA queue's ring wraps. Thousands of small-copy lists write several rings' worth of packets,
  * so lists straddle the wrap and wait behind a full ring; every copy must still land in place.
  * Every other list yields, so the gate's checks wrap too. */
@@ -725,6 +749,119 @@ TEST(link_hold_concurrent_streams_keep_gate_even) {
     CHECK(std::memcmp(back, src, (size_t)n) == 0);
     CHECK_OK(rad_stream_sync(a.s));
     CHECK_OK(rad_stream_sync(b.s));
+}
+
+/* rad_memcpy_list_event: the copies go behind the events given and every `done` event completes once
+ * they have landed, while the stream named gets nothing to wait for. The source is written behind a
+ * closed gate, so a list that did not wait would copy the old bytes. `ready` releases at system
+ * scope: the engine reads what a kernel wrote. */
+TEST(memcpy_list_event_is_ordered_by_its_events) {
+    const int64_t n = rad::device_is_host() ? 64 << 10 : 8 << 20;
+    DevBuf<uint8_t> want(n, RAD_MEM_HOST_PINNED), src(n, RAD_MEM_HOST_PINNED),
+        dst(n, RAD_MEM_DEVICE), seen(n, RAD_MEM_HOST_PINNED);
+    REQUIRE(want && src && dst && seen);
+    fill(want, n, 0x1E57u);
+    std::memset(src, 0, (size_t)n);
+    std::memset(seen, 0, (size_t)n);
+    Stream c, t, r;
+    RadEvent ready = nullptr, probe = nullptr, done[2] = {nullptr, nullptr};
+    REQUIRE_EQ(rad_event_create_as(&ready, 0), RAD_OK);
+    REQUIRE_EQ(rad_event_create_local(&probe), RAD_OK);
+    for (RadEvent& e : done) REQUIRE_EQ(rad_event_create_local(&e), RAD_OK);
+    void* gate = nullptr;
+    // Native HIP has no stream gate. Still exercise the real cross-stream
+    // waits, both completion events and the final byte comparison there.
+    if (!rad::device_is_host() && rad::active_backend()->stream_gate)
+        REQUIRE_EQ(rad_stream_gate(c.s, &gate), RAD_OK);
+    CHECK_OK(rad_memcpy_async(src, want, n, c.s));
+    CHECK_OK(rad_event_record(ready, c.s));
+    const RadCopySeg seg{src, dst, n};
+    CHECK_OK(rad_memcpy_list_event(&seg, 1, 0, &ready, 1, done, 2, t.s));
+    CHECK_OK(rad_event_record(probe, t.s));               /* the list is not ahead of this */
+    CHECK_OK(rad_event_wait(r.s, done[1]));               /* a reader goes behind `done` */
+    CHECK_OK(rad_memcpy_async(seen, dst, n, r.s));
+    if (gate) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        for (RadEvent e : done) CHECK_EQ(rad_event_query(e), 0);
+#if !defined(_WIN32)
+        if (rad::aql::copy_lists_on_engine(0)) CHECK_EQ(rad_event_query(probe), 1);   /* no wait on `t` */
+#endif
+        CHECK_OK(rad_gate_open(gate));
+    }
+    CHECK_OK(rad_stream_sync(t.s));
+    CHECK_OK(rad_stream_sync(r.s));
+    CHECK_OK(rad_stream_sync(c.s));
+    for (RadEvent e : done) CHECK_EQ(rad_event_query(e), 1);
+    CHECK(std::memcmp(seen, want, (size_t)n) == 0);
+    rad_event_destroy(ready);
+    rad_event_destroy(probe);
+    for (RadEvent e : done) rad_event_destroy(e);
+}
+
+/* rad_xp_after: a list put on the prefetch queue afterwards waits for the event, here behind a
+ * closed gate, and runs once it completes; the stream the event is on holds no extra wait. */
+TEST(xp_after_holds_later_prefetch_lists_behind_an_event) {
+    if (rad::device_is_host()) SKIP("a card only");
+    if (!rad_xp_supported(0)) SKIP("no prefetch DMA queue on this card");
+    constexpr int64_t kBytes = 64 << 10;
+    Stream c;
+    DevBuf<uint8_t> src(kBytes, RAD_MEM_HOST_PINNED), dst(kBytes, RAD_MEM_HOST_PINNED),
+                    word(64, RAD_MEM_HOST_PINNED);
+    REQUIRE(src && dst && word);
+    fill(src, kBytes, 0xAF7u);
+    std::memset(dst, 0, (size_t)kBytes);
+    *(volatile uint32_t*)word.p = 1u;
+    RadEvent ev = nullptr;
+    REQUIRE_EQ(rad_event_create_local(&ev), RAD_OK);
+    void* gate = nullptr;
+    REQUIRE_EQ(rad_stream_gate(c.s, &gate), RAD_OK);
+    CHECK_OK(rad_event_record(ev, c.s));
+    CHECK_OK(rad_xp_after(0, ev));
+    const uint64_t s64 = (uint64_t)(uintptr_t)src.p, d64 = (uint64_t)(uintptr_t)dst.p, n64 = kBytes;
+    CHECK_OK(rad_xp_list(0, nullptr, 1, &s64, &d64, &n64, (uint32_t*)word.p, 0, RAD_XP_NO_YIELD));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK_EQ(*(volatile uint32_t*)word.p, 1u);
+    CHECK_OK(rad_gate_open(gate));
+    const auto t0 = std::chrono::steady_clock::now();
+    while (*(volatile uint32_t*)word.p != 0u &&
+           std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5))
+        std::this_thread::yield();
+    CHECK_EQ(*(volatile uint32_t*)word.p, 0u);
+    CHECK(std::memcmp(dst.p, src.p, (size_t)kBytes) == 0);
+    CHECK_OK(rad_stream_sync(c.s));
+    rad_event_destroy(ev);
+}
+
+/* The same events recorded over and over, as the prefill stager does, thousands of lists deep:
+ * every signal the engine polls or completes goes back to the pool and out again. A signal reused
+ * too early hangs the queue; a list run too early leaves a stale value. */
+TEST(memcpy_list_event_reuses_its_events) {
+    const int64_t n = 4096;
+    /* The reuse is the card's; the host backend only has to run the path. */
+    const int rounds = rad::device_is_host() ? 100 : 20000;
+    DevBuf<uint32_t> src(n, RAD_MEM_HOST_PINNED), dst(n, RAD_MEM_DEVICE), out(rounds * 4, RAD_MEM_HOST_PINNED);
+    REQUIRE(src && dst && out);
+    std::memset(out, 0, (size_t)rounds * 4);
+    Stream c, t;
+    RadEvent ready = nullptr, done = nullptr;
+    REQUIRE_EQ(rad_event_create_as(&ready, 0), RAD_OK);
+    REQUIRE_EQ(rad_event_create_local(&done), RAD_OK);
+    for (int k = 0; k < rounds; ++k) {
+        CHECK_OK(rad_memset_async(src, k & 0xFF, n, c.s));
+        CHECK_OK(rad_event_record(ready, c.s));
+        const RadCopySeg seg{src, dst, n};
+        CHECK_OK(rad_memcpy_list_event(&seg, 1, 0, &ready, 1, &done, 1, t.s));
+        CHECK_OK(rad_event_wait(c.s, done));
+        CHECK_OK(rad_memcpy_async(out + k, dst, 4, c.s));
+        if (k % 1000 == 999) CHECK_OK(rad_stream_sync(c.s));
+    }
+    CHECK_OK(rad_stream_sync(c.s));
+    CHECK_OK(rad_stream_sync(t.s));
+    int wrong = 0;
+    for (int k = 0; k < rounds; ++k) wrong += out[k] != 0x01010101u * (uint32_t)(k & 0xFF);
+    CHECK_EQ(wrong, 0);
+    rad_event_destroy(ready);
+    rad_event_destroy(done);
 }
 
 TEST(memset_async) {
@@ -1462,6 +1599,36 @@ TEST(a_ranged_copy_lands_its_prefix_then_each_range_in_order) {
     CHECK_EQ(std::memcmp(dst, want.data(), (size_t)n), 0);
     CHECK_EQ(rad_memcpy_ranges_async(dst, src, 0, nullptr, 2, st.s), RAD_E_INVAL);
     CHECK_EQ(rad_memcpy_ranges_async(dst, src, -16, list, 1, st.s), RAD_E_INVAL);
+}
+
+/* #34: the Windows segmented fallback must merge only when both offsets advance. */
+TEST(ranged_copy_preserves_gaps_and_validates_the_whole_list_before_issuing) {
+    Stream st;
+    DevBuf<uint8_t> src(256, RAD_MEM_HOST_PINNED), dst(256, RAD_MEM_DEVICE), back(256, RAD_MEM_HOST_PINNED);
+    DevBuf<RadCopyRange> list(5 * (int64_t)sizeof(RadCopyRange), RAD_MEM_HOST_PINNED);
+    REQUIRE(src && dst && back && list);
+    fill(src, 256, 0x1234);
+    RadCopyRange spans[] = {{32, 64, 16}, {48, 80, 16}, {64, 96, 0}, {64, 128, 16}, {112, 144, 16}};
+    std::memcpy(list, spans, sizeof spans);
+    CHECK_OK(rad_memset_async(dst, 0xEE, 256, st.s));
+    /* AQL reads the list only on the device. Never submit malformed inputs there. */
+    if (rad::device_is_host() || std::strcmp(rad::device_backend_name(), "brt-hip") == 0) {
+        list.p[4].bytes = 7;
+        CHECK_EQ(rad_memcpy_ranges_async(dst, src, 16, list, 5, st.s), RAD_E_INVAL);
+        list.p[4] = RadCopyRange{INT64_MAX - 3, 144, 16};
+        CHECK_EQ(rad_memcpy_ranges_async(dst, src, 16, list, 5, st.s), RAD_E_INVAL);
+        list.p[4] = spans[4];
+    }
+    CHECK_OK(rad_memcpy_async(back, dst, 256, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    std::vector<uint8_t> expected(256, 0xEE);
+    CHECK_EQ(std::memcmp(back, expected.data(), 256), 0);
+    CHECK_OK(rad_memcpy_ranges_async(dst, src, 16, list, 5, st.s));
+    CHECK_OK(rad_memcpy_async(back, dst, 256, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    std::memcpy(expected.data(), src, 16);
+    for (const auto& x : spans) std::memcpy(expected.data() + x.dst, src + x.src, (size_t)x.bytes);
+    CHECK_EQ(std::memcmp(back, expected.data(), 256), 0);
 }
 
 /* The card's copy kernel moves 16-byte pieces: the prefix is a multiple of 16 and both bases are
@@ -2928,7 +3095,7 @@ TEST(granules_remapped_at_random_never_share_a_page) {
  * refusal enqueues nothing. */
 TEST(a_copy_into_unbacked_elastic_memory_is_refused_on_the_native_hip_backend) {
     if (!need_vmem()) return;
-    if (std::strcmp(rad::device_backend_name(), "hipnative") != 0) SKIP("the native HIP backend's check");
+    if (std::strcmp(rad::device_backend_name(), "brt-hip") != 0) SKIP("the native HIP backend's check");
     const int64_t g = rad::VMem::granularity();
     rad_dev_set(0);
     const auto* be = rad::active_backend();

@@ -9,6 +9,12 @@
 #include "plugin/registry.h"
 #if defined(_WIN32)
 #include "device/transport.h"
+#if defined(BRL_BRT_THREADED)
+#include "brt/rank_images.h"
+#endif
+#if defined(BRL_BRT_PPC_TRACE)
+#include "brt/ppc_trace_win32.h"
+#endif
 #endif
 
 #include <sys/stat.h>
@@ -41,6 +47,15 @@ std::mutex                 g_claim_mu;
 bool                       g_slot_held[RAD_MAX_SLOTS] = {};
 std::map<std::string, int> g_arch_engines;   /* arch plugin -> engines holding it */
 }  // namespace
+
+#if defined(_WIN32) && defined(BRL_BRT_PPC_CONSUME)
+int ppc_inspection_group() {
+    std::lock_guard<std::mutex> lk(g_claim_mu);
+    if (!g_arch_engines.empty() || RAD_MAX_SLOTS < 4) return -1;
+    for (bool held : g_slot_held) if (held) return -1;
+    return 0;
+}
+#endif
 
 int rad_engine_claim(const std::string& arch_plugin, int n_ranks, int* slot_base) {
     std::lock_guard<std::mutex> lk(g_claim_mu);
@@ -280,6 +295,22 @@ int rad_tools_load_plugins(const std::string& home, const std::vector<std::strin
     static bool loaded_ok = false;
     static std::string loaded_home;
     static std::vector<std::string> loaded_hierarchy;
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+    auto* guarded = brl::brt::rank_images::active.load();
+    if (guarded && (loaded_ok || !r.plugins().empty() || r.shared() || load_tune || imported ||
+                    arch_id != "deepseek41" || !quant.empty() || transport::View{}->generation ||
+                    hierarchy != std::vector<std::string>{"libr4d","libref"})) return RAD_E_STATE;
+#endif
+#if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
+    auto* const inspection = brl::brt::ppc_trace::detail::active;
+    if (auto* refs = brl::brt::ppc_trace::detail::references(r.plugins()); refs && refs->blocked()) {
+        refs->result.failed = true;
+        return RAD_E_STATE;
+    }
+    if (inspection && !inspection->request(r.plugins(), home, hierarchy, arch_id, quant,
+                                          imported, load_tune, loaded_ok || r.shared() ||
+                                          transport::View{}->generation != 0)) return RAD_E_STATE;
+#endif
     if (loaded_ok && !r.plugins().empty()) {
         if (home != loaded_home || hierarchy != loaded_hierarchy) {
             RAD_ERR("the plugin set is already loaded from %s; every model in a process uses the "
@@ -322,6 +353,27 @@ int rad_tools_load_plugins(const std::string& home, const std::vector<std::strin
     s = r.check_complete();
     if (s < 0) return reset_on_fail(s);
 #if defined(_WIN32)
+#if defined(BRL_BRT_PPC_TRACE)
+    if (inspection) {
+        // This result is for inspection only. Keep callbacks and cache
+        // unpublished until independent rank agreement outside this load.
+        s = pick_arch(r, home, arch_id, quant, out, imported);
+        if (s != RAD_OK || !inspection->picked(r.plugins(), out->arch_plugin,
+                                              out->arch_id, out->arch_quant))
+            return reset_on_fail(s != RAD_OK ? s : RAD_E_STATE);
+        return RAD_OK;
+    }
+#endif
+#if defined(BRL_BRT_THREADED)
+    if (guarded) {
+        s = pick_arch(r, home, arch_id, quant, out, imported);
+        if (s != RAD_OK) return reset_on_fail(s);
+        const auto* picked = r.plugin(out->arch_plugin);
+        if (!picked || out->arch_id != arch_id || out->arch_quant != quant ||
+            !guarded->select(r.plugins(), static_cast<HMODULE>(picked->handle)))
+            return reset_on_fail(RAD_E_STATE);
+    }
+#endif
     transport::bind(r.plugins());
 #endif
 
@@ -340,6 +392,9 @@ int rad_tools_load_plugins(const std::string& home, const std::vector<std::strin
     loaded_home = home;
     loaded_hierarchy = hierarchy;
     loaded_ok = true;
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+    if (guarded) return RAD_OK;
+#endif
     return pick_arch(r, home, arch_id, quant, out, imported);
 }
 

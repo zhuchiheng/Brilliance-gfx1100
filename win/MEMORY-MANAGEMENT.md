@@ -15,7 +15,7 @@ or a setting here goes there too.
 |---|---|---|
 | Windows shared-memory budget | 99.67 GiB per card, per process | Windows (WDDM), from installed RAM |
 | Pin cap, one process | 97.67 / 47.83 / 22.92 GiB at 1 / 2 / 4 visible cards | budget / visible cards - 2 GiB |
-| Host-RAM floor | 6 GiB Available | the owner's rule, 2026-11-30 |
+| Host-RAM floor | 6 GiB Available | Brilliance's rule since 2026-11-30 |
 | Pin cap, process per card | 97.67 GiB a rank; the job at most its pin limit (default: the caps added up, and Available - floor - allowances) | one card's budget - 2 GiB; `ppc-pin-limit-gib` / `BRILLIANCE_PPC_PIN_LIMIT_GIB` only lower it (section 4) |
 
 - **One process is charged once per visible card for every GiB it pins.** That is the whole reason a
@@ -33,6 +33,13 @@ or a setting here goes there too.
   use snapshots, the policy in `core/device/host_policy.h` and the cap in `core/device/pin_cap.h`.
   `Known(0)` means no room. `Unknown` means the reading failed, not `Unbounded` (no such limit).
   The C pin-limit query still returns -1 when it has no numeric limit. Never try to raise a cap.
+- **Independent GPU starts share one Windows startup reservation.** The first process creates
+  `Global\Brilliance.HostLoad.v1` before planning and holds it through allocation. Another
+  process gets a retry message instead of planning against the same Available RAM. Fleet loads
+  in one process share the handle and use Fleet's own accounting. PPC ranks agree on the
+  leader's claim and each holds a reference until its own load ends. Windows closes references
+  on process exit. Host runs, graph inspection and plan-only estimates make no claim. This
+  protects startup only. Allow for later growth and programs that do not use this reservation.
 - **The floor is Windows' Available RAM** after Windows, apps and the server. Pins are not available.
   Engine admission, automatic n-gram placement and warming keep at least 6 GiB free;
   `--host-headroom-mib` can only raise the floor.
@@ -64,6 +71,12 @@ sit in tiers 1-2. Two levers matter most:
 
 ## 3. Pinned memory on Windows
 
+On one Windows GPU, Qwen4 can use `vision-tower-placement: disk` to pin its tower only
+during image encoding. Keep enough room for that temporary pin if you use images.
+`adaptive-vram-mib` separately makes part of a tiered expert slab reclaimable when
+other desktop applications need VRAM. Neither option raises a memory limit. See
+[Sharing a Windows desktop with Qwen4](../docs/GUIDE-BRILLIANCE.md#sharing-a-windows-desktop-with-qwen4).
+
 ### 3.1 The budget
 
 Each GPU has a "shared GPU memory" budget that Windows sets from installed RAM (Task Manager shows it
@@ -77,9 +90,11 @@ RX 9070 XT). HIP uses the smallest budget returned for the visible cards matched
 Divide by the number **visible**, not just those selected, subtract the 2 GiB margin and apply any
 lower override. `hb::planning_cap` keeps another 1 GiB for the load's staging windows, leaving about
 11.8-12.2 GiB at one card on a 32 GB PC (31.1-31.9 GiB usable). Everything a profile pins counts
-against it: the host pool plus the tables placed in it (token embedding, encoder towers), the prefix
-cache's host tier, the checkpoint slots and the host activation arenas. A `-16g` profile stays at
-least 0.75 GiB under the low end (pin23, `artifacts\pm\r2026-12\pin23\REPORT.md`).
+against it: the host pool plus the token embedding placed in it, the encoder towers under
+`vision-tower-placement: ram` (pinned once a process for every rank and model whose towers hold the
+same bytes, outside the pool; in process per card, once a rank), the prefix cache's host tier, the
+checkpoint slots and the host activation arenas. A `-16g` profile stays at least 0.75 GiB under the
+low end (measured in December 2026).
 
 Planning checks system commit as well as Available. Under a Windows job-object limit, the start
 must also fit alongside the process's private commit, including the charge for planned `hipMalloc`
@@ -92,8 +107,7 @@ and still enforces any lower override, physical check and PPC ledger. See [the r
 
 ### 3.2 How a pin is charged (measured 2026-11-30)
 
-The pinned-memory probe (`pin-probe-034`; reports in `artifacts\pm\results\2026-11-30-1437-pin-probe-034b.md`
-on the test machine) pinned memory in steps with a GPU copy after every step:
+A pinned-memory probe on the test machine pinned memory in steps with a GPU copy after every step:
 
 | Configuration | Pinned cleanly | What happened next |
 |---|---|---|
@@ -134,8 +148,7 @@ by itself when a command line needed more pinned memory than one process allows,
 four cards). Measured there: DeepSeek-V4.1 kept every routed expert pinned (about 64.5 GiB) and
 decoded about 4% faster than one process at the same pool.
 
-Brilliance 2 deferred it (PLAN.md, decision 10) and then ported a scoped version, **PPC-1**
-(plan `artifacts\pm\results\2026-11-30-1452-ppc-plan-034.md`; stages ppc2-ppc7, 2026-11-30). It is
+Brilliance 2 deferred it at first and then ported a scoped version, **PPC-1** (2026-11-30). It is
 opt-in, on named profiles. The user-facing description is `win/SUPPORT.md`, "One process a card".
 
 ### 4.1 How it works
@@ -175,8 +188,10 @@ opt-in, on named profiles. The user-facing description is `win/SUPPORT.md`, "One
 - **The host admission, one verdict on every rank:** a rank past its own cap; the job past its limit;
   or the job's combined peak (every rank's pools, other pins, RAM store, loader transients and its
   allowance, 8 GiB for the leader and 2 GiB a follower) past Available less one floor (6 GiB;
-  `BRILLIANCE_PPC_RAM_FLOOR_GIB` only raises it). Each rank's mailbox sections count toward the job's
-  pins (a section is charged once to each process that registers it). A refusal names the largest
+  `BRILLIANCE_PPC_RAM_FLOOR_GIB` only raises it). The engine passes zero mailbox bytes to
+  `Ctl::agree_pins`. The job totals therefore omit libr4d mailbox pins, including sections
+  registered in each rank. The 2 GiB process margin provides headroom, but no live counter
+  checks those pins against it. A refusal names the largest
   equal `host-pool-mib` that fits. Each rank's own engine start keeps the same 6 GiB (`kHostRamFloor`).
 - **The advisor:**
   - `radiance --machine-report [--json]` (and `serve.ps1 <profile> -Check`, `setup.ps1`): DXGI and
@@ -221,7 +236,7 @@ opt-in, on named profiles. The user-facing description is `win/SUPPORT.md`, "One
 - **The supervisor's graces:** 40 s after the leader leaves or a stop (`BRILLIANCE_PPC_STOP_GRACE_MS`);
   a stop not obeyed within it becomes the abort. 40 s after an abort
   (`BRILLIANCE_PPC_ABORT_GRACE_MS`): above libr4d's 30 s bounded W1 wait, below a rank's own 45 s.
-- **The last resort** (the owner's decision, AGENTS.md "PPC-1 rank termination"): a rank still
+- **The last resort** (a deliberate choice: the supervisor may end its own rank processes): a rank still
   running after its grace has its stacks saved first (`brl-stacks`, `<log base>.rank<r>.stacks.txt`;
   all lingering ranks before any is ended), then its job object is terminated (exit 3), its ledger
   row cleared and the post-checks printed (the cards' power settings, `device_test` on that card,
@@ -235,8 +250,7 @@ opt-in, on named profiles. The user-facing description is `win/SUPPORT.md`, "One
 ### 4.5 Measured (the test machine, 2026-11-30)
 
 All four R9700s at -20% / -50 mV / 2518 MHz; ERNIE-5.5-Flash-Preview TP4 at 16K x 1; decode on 8
-greedy prompts with a prefix reset each, raw prefill at 2K and 8K; one boot, each arm twice
-(`artifacts\pm\results\2026-11-30-1905-ppc6-ernie.md`, steps E-G).
+greedy prompts with a prefix reset each, raw prefill at 2K and 8K; one boot, each arm twice.
 
 | Shape | Profile / layout | Decode tok/s | Prefill 2K / 8K | Board W while busy, mean |
 |---|---|---|---|---|
@@ -258,7 +272,7 @@ greedy prompts with a prefix reset each, raw prefill at 2K and 8K; one boot, eac
 - **Advisor on the PPC profile:** one process refused (64 GiB of pools against the 22.92 GiB cap);
   PPC admitted, each rank 20.28 GiB of experts on the card (18.72 in one process) and 13.19 GiB in its
   16 GiB pool, nothing in RAM, on the drive or mapped; the job pins 65.54 GiB, peak 79.54 GiB.
-- **The stager rows** (`artifacts\pm\results\2026-11-30-2355-ppc-stager.md`, a later session the same night, each arm twice,
+- **The stager rows** (a later session the same night, each arm twice,
   alternated with one process at 18.65 / 464 / 469 and the stager off at 27.5 / 346 / 352): greedy
   text and logprobs bit-equal with the stager on and off (golden 16/16, the 4,685-token prompt 2/2).
   The ring moves about 101 experts a rank from the card to the pool (13.82 GiB of 16); the pins and
@@ -268,14 +282,13 @@ greedy prompts with a prefix reset each, raw prefill at 2K and 8K; one boot, eac
   touches nearly all of them, and bus 32's riser (rank 3, about 7 GB/s) holds every collective. One
   process's layout has the file tier, whose stager copies a layer's off-card experts to VRAM ahead of
   a pass of 3,277 tokens or more (reading RAM-held layers whole from 410 rows, every 2,048-row
-  step, measured 13% slower: `ernie-fixab-034`). With `deterministic: true` the plan is static, so
+  step, measured 13% slower on 2026-12-01). With `deterministic: true` the plan is static, so
   no stage ring is sized and the PrefillStager is not armed (`core/place/planner.cpp`,
   `core/engine_bringup.cpp`).
   **Fixed:** `prefill-stage: on` arms the stager for the pinned pool on a static plan (a 643 MiB ring a
   card taken from the experts' VRAM): prefill 2.2 times one process's, decode 2.5% below the stager
-  off (`core/place/stager.h`). `artifacts\pm\r034\ppc4e\prefill-findings.md` has the analysis.
-- **One process opts in too** (`ernie55-4card`, `prefill-stage: on`, 2026-12-01,
-  `artifacts\pm\results\2026-12-01-0645-ernie-fixa-stager.md`): prefill 753 / 761 tok/s at 2K / 8K
+  off (`core/place/stager.h`).
+- **One process opts in too** (`ernie55-4card`, `prefill-stage: on`, 2026-12-01): prefill 753 / 761 tok/s at 2K / 8K
   against 464 / 468 off, decode level: 18.45-18.53 against 18.31-18.63 off (three pairs on one boot), golden
   16/16 bit-equal. Its 679 MiB ring a card takes about 113 experts a rank off the card. With the
   stager armed, the planner charges the file tier's staging slots at the routed experts' width
@@ -283,11 +296,10 @@ greedy prompts with a prefix reset each, raw prefill at 2K and 8K; one boot, eac
   pool holds 697 experts a rank instead of 518 and the displaced experts stay off the drive. On
   main's charge they overflowed the full RAM store: 197-287 MiB a rank read from the drive, decode
   3-6% lower. Without the stager the routed-width charge is not taken: the extra pooled experts
-  are read in place at prefill, measured -6% (`ernie-fixab-034`), so every other plan charges the
+  are read in place at prefill, measured -6% (2026-12-01), so every other plan charges the
   dense width (`core/place/planner.cpp`).
-- **DeepSeek-V4.1 at two cards** (2026-12-01, ROCm 10.2, buses 3 and 9, a fresh boot, each arm two
-  passes; `artifacts\pm\r034\linux-plan\results\windows-v4-core-20261201-2214` and
-  `...\windows-v4-diag-20261201-2306`): one process (`deepseek41-2card-oneproc`: a 20 GiB pool a
+- **DeepSeek-V4.1 at two cards** (2026-12-01, ROCm 10.2, two cards on the test machine, a fresh boot,
+  each arm two passes): one process (`deepseek41-2card-oneproc`: a 20 GiB pool a
   card, about 9 GiB a card in the RAM store) decode 23.8, prefill 148 / 143 tok/s at 2K / 3.5K;
   PPC with every off-card expert pinned (32 GiB a rank, no RAM store), stager off: 29.4 / 141 / 139;
   the same with `prefill-stage: on` and 2,048-token passes (`deepseek41-2card` since 0.3.4):
@@ -298,8 +310,7 @@ greedy prompts with a prefix reset each, raw prefill at 2K and 8K; one boot, eac
   `BRILLIANCE_PINNED_COHERENT=0` the PPC stager-off arm reached 35.7 / 413 / 406 (Linux: 38.7 / 420),
   golden 8/8 identical. That variable is process-wide (`win/device/hipnative.cpp`): it also makes
   the pinned buffers the cards write non-coherent, so it is not used. The pools-only fix is
-  `host-pool-noncoherent` (0.4.0, on by default; `win/investigations/2026-12-05-issue5-plan.md`
-  and `...-issue5-pools-nc-test-plan.md`): a static plan's expert pools non-coherent when nothing
+  `host-pool-noncoherent` (0.4.0, on by default): a static plan's expert pools non-coherent when nothing
   writes them after the load; it waits for its golden check and soak on the cards.
 
 ### 4.6 Not workable, not yet carried
@@ -311,6 +322,25 @@ greedy prompts with a prefix reset each, raw prefill at 2K and 8K; one boot, eac
   plan needs more pinned memory than one process may hold) is not done: PPC is on named profiles.
 
 ## 5. The host-RAM floor
+
+For a Windows GPU load, compare the startup log's **Windows Available RAM** with the
+required reserve. The log also reports this process's pinned memory. Windows Available
+includes reclaimable standby pages, so a monitor showing only unused pages can read lower.
+The startup reading cannot tell you the minimum during a later prompt.
+
+Brilliance checks the host pools and outstanding allocations before pinning the pools.
+After loading the weights it checks again, counting the prefix tier, batch staging,
+each rank's page-aligned host arena and any handoff and KL buffers still to come.
+The pools already appear in the live memory readings. A RAM checkpoint store needs
+one full snapshot per slot. A disk store needs only its pinned staging ring in RAM.
+In process-per-card mode the ranks share one physical RAM budget.
+
+Automatic checkpoint sizing can reduce the slot count to zero to preserve the reserve.
+An explicit count that cannot fit stops the load. Try `--checkpoint-slots auto` or reduce
+`--host-pool-mib` or `--prefix-cache-mib`. The host pool is the total across ranks.
+For example, 14,336 MiB on two equal ranks gives each rank 7,168 MiB. Before serving,
+the engine checks the actual Windows Available reading again. An unreadable reading or
+one below the required reserve stops startup.
 
 - **Meaning:** Windows' Available RAM (`\Memory\Available Bytes`, unused plus instantly droppable
   cache) that must remain after everything is loaded. The RAM guards in tests stop a server with
@@ -365,6 +395,12 @@ Across several one-card processes (PPC), the total is set by RAM, not the budget
 - Close games and other GPU applications before loading a big model: they hold VRAM, and on
   2026-11-29 a game on one card stalled a server's card listing.
 
+Windows can attribute the same GPU allocation to several processes. The log lists the
+individual charges for diagnosis. When Windows supplies a valid dedicated-memory total for
+the same adapter and sample, Brilliance bounds the charge for other processes by that total
+less the engine's own use, with 64 MiB for sampling differences. Missing or inconsistent
+readings retain the conservative per-process check. Driver and display reserves still apply.
+
 **When other programs use the serving card.** Desktop prefers the matching `-16g` layout for a
 shared model file on a 16 GB card. If a single discrete card cannot fit a tiered expert profile
 beside other programs, the engine first tries fewer concurrent requests, then a shorter context
@@ -373,31 +409,32 @@ the Desktop agent's roughly 9K starting prompt and room for a turn. It never edi
 
 If that still cannot fit, Qwen4-35B and Inkling 2 Mini can read eligible experts directly from the
 original `.rad` file. No second model file is written. With that fallback the engine tries the
-longest context again for one request. **Disk reads can make responses much slower.** To refuse
-instead, put `weights-disk-tier: false` in the model's profile settings. The startup log and Desktop
+longest context again for one request. It budgets ordinary RAM for the full initial overflow,
+rounded up to MiB. The same checks as `--expert-ram-mib` run before pinning the pools and again
+before filling the store. If either check refuses the automatic store, the file tier serves those
+experts on demand. An explicit `expert-ram-mib` wins, including zero to skip the store. Evictions
+from the pinned pool can still cause reads even if the initial drive tier was empty.
+**Disk reads can make responses much slower.** To disallow the fallback entirely, put
+`weights-disk-tier: false` in the model's profile settings. The startup log and Desktop
 report any adjustment. On `/v1/models` the loaded model's `max_model_len` is the actual context;
 `capabilities.max_num_seqs` and `capabilities.vram_fit_notice` describe an adjusted load.
 
 ## 7. Rules for agents
 
 - Never set `BRILLIANCE_PIN_LIMIT_GIB` above the computed cap and never write code that pins past it.
-- Never exhaust memory on purpose without the owner's explicit word; memory-pressure and pin tests run
-  alone on the machine (class S), stepwise, with the owner told to save work first.
+- Never exhaust memory on purpose without the machine owner's explicit approval; memory-pressure and
+  pin tests run alone on the machine, stepwise, after open work on it is saved.
 - Keep at least 6 GiB Available; big loads (Flash-Next, DeepSeek, Hy4, ERNIE, GLM) one at a time.
 - After `hipError 719` / "unspecified launch failure" or a TDR: touch nothing GPU-side and ask the
-  owner to save work and reboot; afterwards check the cards' tuning, the event log and
+  machine's owner to save work and reboot; afterwards check the cards' tuning, the event log and
   `device_test` on the affected cards.
 - Read the server's startup report for the real numbers: "this process may pin", the per-card VRAM
   budget, and the tiers line (VRAM / pinned pool / RAM store / drive) for each rank.
 
 ## 8. Sources
 
-- Probe kit and runbook: `artifacts\pm\r034\pin-probe\` (on the test machine, not shipped).
-- Reports: `artifacts\pm\results\2026-11-30-1437-pin-probe-034b.md`,
-  `2026-11-30-1321-ernie-gap-034.md`, `2026-11-30-1425-ernie-full-034a.md`.
-- PPC-1: the plan `2026-11-30-1452-ppc-plan-034.md`; the stage reports `2026-11-30-1753-ppc4-procs.md`,
-  `2026-11-30-1756-ppc5-life.md`, `2026-11-30-1807-ppc4-engine.md`, `2026-11-30-1905-ppc6-ernie.md`
-  and ppc7's; `artifacts\pm\r034\ppc4e\prefill-findings.md`.
+- The probes, plans and run reports behind the measured figures above stay on the test machine;
+  they are not part of the source.
 - Code: `win/os/host_budget.cpp` (decisions), `win/device/hipnative.cpp` (live pins), `core/config.cpp`
   (`--host-headroom-mib`, `--host-pool-mib`); PPC-1 in `core/ppc/` (`job.h` the opt-in, limits and
   admission; `ctl.h` the control section; `supervise.h` the supervisor and machine report; `life.h`

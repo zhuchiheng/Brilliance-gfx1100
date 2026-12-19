@@ -1,5 +1,6 @@
 """Goose v1.62 settings and its native ACP configuration methods."""
 
+import hashlib
 import json
 import os
 import threading
@@ -167,21 +168,32 @@ class GooseSettings:
                          *self.providers(acp)]
             fields = self.fields(acp, chosen) if chosen != LOCAL_PROVIDER and any(
                 entry["providerId"] == chosen for entry in providers) else []
-            hints = self.hints_path(workspace)
-            try:
-                text = hints.read_text(encoding="utf-8-sig") if hints.stat().st_size <= 64_000 else None
-            except FileNotFoundError:
-                text = ""
+            hints = self.read_hints(workspace)
             permission_path = self.config.parent / "permission.yaml"
             permissions = permission_path.read_text(encoding="utf-8-sig")[:64_000] if permission_path.is_file() else ""
             return {"defaults": defaults, "providers": providers, "fields": fields,
                     "mode": "approve" if mode == "chat" else mode, "modes": MODES,
                     "disable_naming": read_config(acp, "GOOSE_DISABLE_SESSION_NAMING") is True,
-                    "extensions": extensions, "hints": text, "hints_path": str(hints), "permissions": permissions,
+                    "extensions": extensions, **hints, "permissions": permissions,
                     "local_provider": LOCAL_PROVIDER}
 
     def hints_path(self, workspace):
         return (workspace or self.config.parent) / ".goosehints"
+
+    def read_hints(self, workspace):
+        path = self.hints_path(workspace)
+        result = {"hints_path": str(path), "hints": None, "hints_version": None}
+        try:
+            checked_path(path.parent, path.name)
+            with path.open("rb") as stream:
+                raw = stream.read(64_001)
+            if len(raw) > 64_000:
+                return {**result, "hints_error": "This file exceeds 64,000 bytes. Edit it outside Goose."}
+            return {**result, "hints": raw.decode("utf-8-sig"), "hints_version": hashlib.sha256(raw).hexdigest()}
+        except FileNotFoundError:
+            return {**result, "hints": "", "hints_version": "missing"}
+        except (OSError, ValueError):
+            return {**result, "hints_error": "Cannot safely read this hints file as UTF-8. Saving is disabled."}
 
     def update(self, body, workspace):
         action = body.get("action")
@@ -190,9 +202,11 @@ class GooseSettings:
                 mode = body.get("mode")
                 if mode not in MODES:
                     raise ValueError("Choose a Goose mode.")
-                write_config(acp, "GOOSE_MODE", mode)
                 if type(body.get("disable_naming")) is bool:
                     write_config(acp, "GOOSE_DISABLE_SESSION_NAMING", body["disable_naming"])
+                write_config(acp, "GOOSE_MODE", mode)
+                if read_config(acp, "GOOSE_MODE") != mode:
+                    raise ValueError("Goose did not confirm the saved tool approval mode.")
             elif action == "defaults":
                 provider, model = body.get("provider"), body.get("model")
                 inventory = self.providers(acp)
@@ -221,8 +235,15 @@ class GooseSettings:
                 text = body.get("text")
                 if not isinstance(text, str) or len(text.encode("utf-8")) > 64_000:
                     raise ValueError("Enter up to 64,000 bytes of Goose hints.")
-                path = self.hints_path(workspace)
-                atomic_bytes(path, text.encode())
+                current = self.read_hints(workspace)
+                if current.get("hints_error"):
+                    raise ValueError(current["hints_error"])
+                if (body.get("hints_path") != current["hints_path"]
+                        or body.get("hints_version") != current["hints_version"]):
+                    raise ValueError("The hints file or working folder changed. Reopen settings before saving.")
+                raw = text.encode()
+                atomic_bytes(self.hints_path(workspace), raw)
+                return {"hints_version": hashlib.sha256(raw).hexdigest()}
             else:
                 raise ValueError("Choose a native Goose setting.")
 

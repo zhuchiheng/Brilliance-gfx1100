@@ -2,7 +2,7 @@
 
 Releases up to 0.4.6 used semantic versions (0.3.0-alpha.1 ... 0.4.6, and candidates such as
 0.4.0-rc1). Releases after 0.4.6 use the ship date, YYYY.MM.DD, as the version and v<version> as the
-tag (the owner's decision, 2026-12-12; README, "Updating", "Version names"). For example, 2026.12.13
+tag (since 2026-12-12; README, "Updating", "Version names"). For example, 2026.12.13
 is tagged v2026.12.13.
 
 Both kinds have three dot-separated numbers and an optional "-<pre-release>" suffix, so one rule orders

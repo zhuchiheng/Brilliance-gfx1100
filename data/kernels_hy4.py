@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """data/kernels_hy4.rkb, the rad-kbench fixture of Hy4-flash's ops at real per-head geometry (WP8).
 
-No container declares every shape: the gpu-mini container (ref/ harness, PLAN 1.1: the real heads,
+No container declares every shape: the gpu-mini container (ref/ harness: the real heads,
 latent, rope, window, indexer and Engram dims at n = 512) gives the graph's points, M 1..1024;
 WP6b's hand-written MLA-with-sink cases give the real contexts; clones of the gpu-mini points give
 what gpu-mini cannot declare: the TP2 / TP4 head shares (32 / 64 -> 16 / 8 heads of the absorbed and

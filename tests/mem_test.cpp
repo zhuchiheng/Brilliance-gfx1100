@@ -118,7 +118,14 @@ TEST(batch_host_plan_matches_one_shared_ring_and_media_across_ranks) {
         }
         int64_t before = 0, planned = 0, live = 0;
         rad_dev_alloc_totals(RAD_MEM_HOST_PINNED, &before, nullptr);
-        CHECK(BatchBuilder::device_bytes(program, config, geometry, &planned) > 0);
+        BatchBuilder::DeviceRegions regions{};
+        const auto bytes = BatchBuilder::device_layout(program, config, geometry, &planned, &regions);
+        REQUIRE(bytes > 0);
+        CHECK_EQ(bytes, BatchBuilder::device_bytes(program, config, geometry));
+        CHECK_EQ(bytes, regions[0] + regions[1] + regions[2] + regions[3] + regions[4]);
+        for (size_t i = 1; i < regions.size(); ++i) CHECK_EQ(regions[i] > 0, media);
+        int64_t baseline = 0, allocs = 0;
+        rad_dev_alloc_totals(RAD_MEM_DEVICE, &baseline, &allocs);
         CHECK(planned > text_only);
         if (!media) text_only = planned;
         rad_dev_alloc_totals(RAD_MEM_HOST_PINNED, &live, nullptr);
@@ -129,7 +136,16 @@ TEST(batch_host_plan_matches_one_shared_ring_and_media_across_ranks) {
             REQUIRE_EQ(builder.init(program, config, chunks, geometry, ranks), RAD_OK);
             rad_dev_alloc_totals(RAD_MEM_HOST_PINNED, &live, nullptr);
             CHECK_EQ(live - before, planned);
+            int64_t device = 0, calls = 0;
+            rad_dev_alloc_totals(RAD_MEM_DEVICE, &device, &calls);
+            CHECK_EQ(device - baseline, bytes * count);
+            CHECK_EQ(calls - allocs, count * (media ? 5 : 1));
             builder.fini();
+            rad_dev_alloc_totals(RAD_MEM_DEVICE, &device, &calls);
+            CHECK_EQ(device, baseline);
+            // Bytes are live. Calls are cumulative and fini must add none.
+            CHECK_EQ(calls - allocs, count * (media ? 5 : 1));
+            allocs = calls;
             rad_dev_alloc_totals(RAD_MEM_HOST_PINNED, &live, nullptr);
             CHECK_EQ(live, before);
         }
@@ -1912,7 +1928,9 @@ TEST(a_model_whose_architecture_declares_no_streamed_ops_ignores_the_flag) {
     KVStreamSetup ok;
     CHECK_OK(kvstream_configure(f.cfg, 65536, groups, stream_program(groups[G_FULL], 8), &ok));
     CHECK_EQ(ok.group, (int32_t)G_FULL);
-    CHECK_EQ(ok.ring_blocks, (int64_t)2048);   /* raised to the 32 768-token floor */
+    /* Raised to the 32 768-token floor, then to the free ring: the one-layer stage is 8192 blocks,
+     * so a 2-layer ring of 4096 costs no VRAM the stage has not taken (kvstream_ring). */
+    CHECK_EQ(ok.ring_blocks, (int64_t)4096);
     CHECK_EQ(ok.stage_blocks, ok.ctx_blocks);
 }
 
@@ -7723,6 +7741,18 @@ TEST(each_rank_restores_its_own_narrowed_shard) {
     rad_stream_destroy(st);
 }
 
+TEST(an_inactive_prefill_span_reserves_no_checkpoint_stage) {
+    if (!host_backend_or_skip("the checkpoint stage")) return;
+    Fixture f;
+    f.cfg.checkpoint_slots = 4;
+    f.cfg.checkpoint_interval = f.cfg.max_tok = 2048;
+    f.cfg.ckpt_stage = f.cfg.prefill_tail_snapshot = true;
+    f.cfg.prefill_span = 4;
+    REQUIRE_EQ(f.build_groups(hybrid_conv_groups()), RAD_OK);
+    CHECK(f.kv.ckpt_stage() == nullptr);
+    CHECK_EQ(f.kv.ckpt_stage_bytes(), 0);
+}
+
 /* A checkpoint taken through the stage (a tail snapshot inside a spanned prefill's last chunk)
  * stores what one taken from the live slots does, byte for byte, at every checkpoint dtype: the
  * stage holds the declared dtypes and narrows on its way to the host slot. */
@@ -8334,6 +8364,38 @@ TEST(a_static_plan_s_prefill_ring_is_kept_out_of_the_experts_above_the_pool_floo
     }
 }
 
+TEST(adaptive_vram_is_inside_the_claim_and_held_back_through_load) {
+    constexpr int64_t MiB = 1 << 20;
+    Config c = derive_config();
+    c.gpu_memory_mib = 14336;
+    VramBudget ordinary, trial, final_plan;
+    CHECK_OK(vram_budget_trial(c, {hand_facts(false)}, &ordinary));
+    c.adaptive_vram_mib = 512;
+    CHECK_OK(vram_budget_trial(c, {hand_facts(false)}, &trial));
+    CHECK_OK(vram_budget_resolve(c, {hand_facts(false)}, &final_plan));
+    CHECK_EQ(trial.claimable, ordinary.claimable - 512 * MiB);
+    CHECK_EQ(final_plan.claimable, trial.claimable);
+    CHECK_EQ(final_plan.headroom, ordinary.headroom);
+    CHECK(final_plan.report.find("adaptive experts") != std::string::npos);
+}
+
+TEST(adaptive_vram_recalls_promptly_and_restores_inside_the_original_budget) {
+    constexpr int64_t m = 1 << 20, cap = 512 * m, g = 2 * m, floor = 96 * m;
+    const auto target = [&](int64_t current, int64_t room, bool grow = true) {
+        return desktop_expert_target(current, cap, g, room, floor, grow);
+    };
+    CHECK_EQ(target(0, floor + cap - 300*m), 128*m);
+    CHECK_EQ(target(128*m, floor + cap - 300*m - 128*m), 180*m);
+    CHECK_EQ(target(cap, floor - 1), cap - g);
+    CHECK_EQ(target(cap, 0), 0);
+    CHECK_EQ(target(cap, -1), 0);
+    CHECK_EQ(target(0, floor + 32*m), 0);
+    CHECK_EQ(target(128*m, floor + cap, false), 128*m);
+    CHECK_EQ(target(cap - g, floor + 1024*m), cap);
+    CHECK_EQ(target(cap, floor + cap), cap);
+    CHECK_EQ(desktop_expert_target(cap, cap, g, 1024*m, 1324*m, false), 212*m);
+}
+
 /* --gpu-memory-mib N is --gpu-headroom-mib (card - N): the same split, the same pools. Over the
  * card is a named refuse, and the trial still writes nothing. */
 TEST(gpu_memory_mib_is_the_inverse_of_gpu_headroom_mib) {
@@ -8687,6 +8749,35 @@ TEST(vram_budget_kv_nonzero_ceiling_still_refuses_zero_kv) {
     stderr_of([&] { rc = vram_budget_resolve(c, { f }, &b); });
     CHECK_EQ(rc, RAD_E_NOMEM);
     CHECK(has(b.report, "The KV cache gets nothing"));
+}
+
+TEST(vram_budget_fleet_capped_claim_preserves_expert_floor) {
+    constexpr int64_t MiB = 1 << 20;
+    constexpr int64_t GiB = 1024 * MiB;
+    Config c = derive_config();
+    VramFacts f = hand_facts(false);
+    f.capacity     = 32 * GiB;
+    f.free         = 31 * GiB;
+    f.arena        = 640 * MiB;
+    f.staging      = 64 * MiB;
+    f.n_queues     = 3;
+    f.queue_bytes  = 0;
+    f.queue_scratch = 160 * MiB;
+    f.statics      = 3 * GiB;
+    f.experts      = 28 * GiB;
+    f.expert_floor = 26 * GiB;
+    f.kv_ceiling   = 4 * GiB;
+    f.kv_fixed     = 256 * MiB;
+    f.kv_one       = 1152 * MiB;
+    f.lends        = true;
+    /* Fleet capped the claim ~80 MiB shy of expert_floor + kv_one; experts keep their floor and
+     * KV shrinks to the remaining room above kv_fixed instead of starving experts. */
+    c.vram_claim = 30 * GiB + 950 * MiB;
+    VramBudget b;
+    CHECK_OK(vram_budget_resolve(c, { f }, &b));
+    CHECK(b.experts >= f.expert_floor);
+    CHECK(b.kv >= f.kv_fixed + MiB);
+    CHECK(b.kv < f.kv_one);
 }
 
 /* ================================================================== the scheduler's fake KV manager
@@ -10226,7 +10317,8 @@ TEST(a_host_token_budget_is_refused_below_one_conversation_and_ignored_where_not
     CHECK_EQ(s.stage_blocks, (int64_t)(67584 / 16));
     CHECK_EQ(s.host_tokens, (int64_t)67584);
     CHECK_EQ(s.context_tokens, (int64_t)(4 * 65536));
-    CHECK_EQ(s.ring_blocks, (int64_t)(32768 / 16));
+    /* The 48K floor (49152 / 16 = 3072) exceeds the 2-layer free stage (4224 / 2 = 2112). */
+    CHECK_EQ(s.ring_blocks, (int64_t)(49152 / 16));
     {
         KVManager probe;
         CHECK_OK(probe.plan_groups(groups, c));
@@ -11962,4 +12054,69 @@ TEST(prefix_cache_hardening_room_no_copy_coming_abort_ckpt_adopt_and_multi_resta
         }
         std::remove(path.c_str());
     }
+}
+
+/* Under flex KV, a pool's virtual address space (`kv_reserve`) can be many times larger than the
+ * fleet-granted backed floor (`flex_backed`). Only lendable (RAD_KV_FULL) groups keep their top
+ * unbacked and grow later; non-lendable paged groups (RAD_KV_WINDOW) are committed in full at
+ * startup and must be capped to what `flex_backed` covers so they never commit past the floor. */
+TEST(flex_kv_caps_non_lendable_window_groups_to_flex_floor) {
+    Fixture f;
+    f.cfg.max_seqs = 64;
+    f.cfg.max_ctx = 4096;
+    f.cfg.vram_kv_mib = 32;                      /* large reserved VA pool */
+    std::vector<KVGroupInfo> g = { null_group() };
+    g.push_back(paged_group("full", RAD_KV_FULL, 2, 16, { 0, 1 }));
+    g.push_back(paged_group("swa", RAD_KV_WINDOW, 4, 16, { 2, 3, 4, 5 }, 1024));
+    REQUIRE_EQ(configure_pools(f.pools, f.cfg), RAD_OK);
+    const int64_t floor_bytes = 256ll << 10;     /* small fleet-granted floor (256 KiB) */
+    REQUIRE_EQ(f.kv.plan_groups(g, f.cfg), RAD_OK);
+    f.kv.set_flex(floor_bytes);
+    REQUIRE_EQ(f.kv.carve(f.pools.kv()), RAD_OK);
+    const KVGroupPlan* full = f.kv.plan(1);
+    const KVGroupPlan* swa = f.kv.plan(2);
+    REQUIRE(full && swa);
+    CHECK(full->n_blocks > f.kv.live_blocks(1)); /* lendable group keeps flex headroom above floor */
+    CHECK(swa->pool_bytes <= floor_bytes);       /* non-lendable window group fits inside floor */
+    const int64_t live_full_bytes = f.kv.live_blocks(1) * full->bytes_per_block;
+    CHECK(swa->pool_bytes + live_full_bytes <= floor_bytes);
+}
+
+/* Two KV heads over four tensor-parallel ranks: each head is replicated on two ranks (Geom::kv_off),
+ * which the decode layout knows only through the plugin's head span. With it a TP=1 producer's
+ * whole heads slice into TP=4; without it the ranks' heads lie end to end as four heads and the
+ * parcel is refused, with the differing group named before base_sig. */
+TEST(parcel_slices_into_replicated_kv_heads_by_head_span) {
+    const int64_t ph = 1024;   /* one head's bytes in a layer block */
+    auto paged = [&](int32_t tp, std::vector<int64_t> off, std::vector<int64_t> bytes,
+                     int64_t total, uint64_t bsig) {
+        ParcelLayout L;
+        L.tp = tp;
+        L.slot_bytes = 4096;
+        L.block_tokens = 16;
+        L.base_sig = bsig;
+        L.sig = 0x100 + (uint64_t)tp;
+        L.rank_ck_off.assign((size_t)tp, 0);
+        L.rank_ck_bytes.assign((size_t)tp, 0);
+        ParcelLayout::PagedGroup g;
+        g.n_layers = 4;
+        g.block_size = 16;
+        g.per_head_bytes = ph;
+        g.total_layer_bytes = total;
+        g.rank_layer_off = std::move(off);
+        g.rank_layer_bytes = std::move(bytes);
+        g.rank_group_off.assign((size_t)tp, 0);
+        g.rank_host_off.assign((size_t)tp, 0);
+        L.paged_groups.push_back(g);
+        return L;
+    };
+    const ParcelLayout pre = paged(1, { 0 }, { 2 * ph }, 2 * ph, 0x77);
+    const ParcelLayout span = paged(4, { 0, 0, ph, ph }, { ph, ph, ph, ph }, 2 * ph, 0x77);
+    std::string why;
+    CHECK(pre.can_slice_to(span, &why));
+
+    /* Even with a different base_sig, the group width mismatch is reported first. */
+    const ParcelLayout end_to_end = paged(4, { 0, ph, 2 * ph, 3 * ph }, { ph, ph, ph, ph }, 4 * ph, 0x88);
+    CHECK(!pre.can_slice_to(end_to_end, &why));
+    CHECK(why.find("whole-layer bytes differ") != std::string::npos);
 }

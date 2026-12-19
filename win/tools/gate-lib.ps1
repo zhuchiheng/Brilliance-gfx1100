@@ -5,7 +5,7 @@
   under Windows PowerShell 5.1. Dot-source it: . "$repo\win\tools\gate-lib.ps1"
 
 .DESCRIPTION
-  Two defects of the 11-19/11-20 gate scripts (artifacts\pm\sdma-on, sdma-a3), fixed once here:
+  Two defects of the 2026-11-19/11-20 gate scripts, fixed once here:
 
   - The gate window started the next gate after a failure: on 11-20 fn4 started 13 s after q27's
     FAIL. Invoke-BrlGateWindow runs gates one at a time and stops at the first that fails, naming it,
@@ -83,7 +83,7 @@ function Invoke-BrlGateWindow {
        FilePath     what to start; ArgumentList, WorkingDirectory as Start-BrlHidden takes them
        Out, Err     its redirected stdout and stderr
        Seconds      a deadline from its start (0 or absent: none). Past it the gate is HUNG: the
-                    window stops and the process is left for the manager (Ctrl-Break by hand).
+                    window stops and the process is left for the operator (Ctrl-Break by hand).
        Pass         optional scriptblock, param($gate, [int]$exitCode): $null or '' when the gate
                     passed, else why it failed. Absent: exit code 0 passes, anything else fails.
      -Before        optional scriptblock, param($gate): $null or '' to start the gate, else why not
@@ -124,7 +124,7 @@ function Invoke-BrlGateWindow {
     $secs = 0; if ($g.Seconds) { $secs = [int]$g.Seconds }
     $code = Wait-BrlExit -Process $p -Seconds $secs
     if ($null -eq $code) {
-      $why = "has not exited $secs s after its start (pid $($p.Id)); left running for the manager (Ctrl-Break by hand, never a force-end)"
+      $why = "has not exited $secs s after its start (pid $($p.Id)); left running for the operator (Ctrl-Break by hand, never a force-end)"
       $null = & $Say "HUNG: $($g.Tag) $why. Not started: $((@($Gates | Select-Object -Skip ($i + 1) | ForEach-Object { $_.Tag })) -join ', ')"
       return (& $result 'hung' $g.Tag $why ($i + 1))
     }

@@ -33,6 +33,7 @@
 #if defined(_WIN32)
 #include "device/device.h"   /* Brilliance: dev_host_only -- rad-convert uses no GPU on Windows */
 #include "os/os.h"
+#include "brt/brt.h"   /* Brilliance (BRT W1): the process's runtime host, before anything else */
 #endif
 
 #include <sys/stat.h>
@@ -66,6 +67,10 @@ int rad_add_vision(const std::string& base_path, const std::string& input,
                          const std::string& config_dir, const std::string& out,
                          const std::string& home, const std::vector<std::string>& hierarchy,
                          bool plan_only);
+int rad_replace_draft(const std::string& base_path, const std::string& draft_dir,
+                      const std::string& recipe_file, const std::string& out,
+                      const std::string& home, const std::vector<std::string>& hierarchy,
+                      bool plan_only);
 int clef_metadata(const std::string& in, const std::string& config_dir, const Checkpoint& ck,
                   MetaOwn& meta);
 int readout_metadata(const std::string& in, const std::string& config_dir, Checkpoint& ck,
@@ -303,9 +308,10 @@ void usage() {
         "                       unresolved (-1)\n"
         "      --tokenizer2 F   a second tokenizer.json, baked as the container's second vocab:\n"
         "                       a generator that reads its prompt through two tokenizers\n"
-        "      --add FILE       one more .safetensors file merged into the checkpoint, its tensor\n"
-        "                       names kept: a release shipped as separate single files (a\n"
-        "                       diffusion model, a text encoder and a VAE). Repeatable\n"
+        "      --add FILE       one more .safetensors or torch.save (.pt, .pth) file merged into\n"
+        "                       the checkpoint, its tensor names kept: a release shipped as\n"
+        "                       separate single files (a diffusion model, a text encoder and a\n"
+        "                       VAE). Repeatable\n"
         "      --config DIR     read config.json, generation_config.json and tokenizer.json from\n"
         "                       DIR, for a single-file checkpoint that ships none of them\n"
         "      --imatrix F      llama.cpp imatrix: the expert-popularity profile, the column\n"
@@ -321,16 +327,14 @@ void usage() {
         "                       stated once. Repeatable\n"
         "      --max-tok N      the max_tok declare is run at (default 8192, or a generator's\n"
         "                       largest pass)\n"
-        "      --max-seqs N     the batch bound declare is run at (default 256, the widest a\n"
-        "                       deployment is expected to run). A 2-bit draft head declares its\n"
-        "                       vocabulary gemm over 1..N*draft-steps, and two of that op's\n"
-        "                       kernels want the weight in different forms: narrow it to what the\n"
-        "                       container is served at when they collide\n"
+        "      --max-seqs N     the max_seqs declare is run at (default 256), as --max-num-seqs\n"
+        "                       is on the engine: a container for a small card served at a few\n"
+        "                       sequences need not cover kernels only wider batches resolve to\n"
         "      --max-ctx N      the context bound declare is run at, as --max-model-len is on\n"
         "                       the engine. Default: the checkpoint's training context\n"
         "      --draft-model DIR  a drafter that ships as its own repository (DFlash2), merged\n"
         "                       under `draft.`\n"
-        "      --kv-cache-dtype T  bf16 | i8, the cache width declare is run at. Default: the\n"
+        "      --kv-cache-dtype T  bf16 | i8 | i6r | i4r, the cache width declare is run at. Default: the\n"
         "                       first of bf16, i8 at which every op resolves -- the container\n"
         "                       is the same at either, so this only picks the kernels it checks\n"
         "      --max-spec N     the max_spec declare is run at (default 4, or the block a\n"
@@ -347,6 +351,10 @@ void usage() {
         "                       Input is the vision safetensors with its source config. Copy all\n"
         "                       base weight planes, vocab and metadata to a new output.\n"
         "                       Supports --config, --home, --kernels and --plan-only.\n"
+        "      --replace-draft BASE.rad   replace the DFlash2 drafter weights (preserving\n"
+        "                       draft_head and all trunk weights) from a safetensors drafter\n"
+        "                       directory into a new output container.\n"
+        "                       Supports --recipe (at most one), --home, --kernels and --plan-only.\n"
         "      --reuse-only     with --reuse, refuse any weight not found with matching encoding,\n"
         "                       quantiser, options, shape and expert slot; no fresh conversion\n"
         "      --reuse-missing  with --reuse: take the container's own entry for a weight the\n"
@@ -361,7 +369,10 @@ void usage() {
         "                       into the checkpoint tensors it names before they are converted:\n"
         "                       W + strength * (alpha/r where the adapter states one) * B @ A.\n"
         "                       Repeatable, merged in the order given; each merged tensor joins\n"
-        "                       the --changed set, so --reuse never copies an unmerged weight\n"
+        "                       the --changed set, so --reuse never copies an unmerged weight.\n"
+        "                       A PEFT adapter on a fused MoE layer's stacked experts (its\n"
+        "                       adapter_config.json lists them in target_parameters) merges into\n"
+        "                       each expert of that [E, N, K] tensor\n"
         "      --lora-strength F\n"
         "                       the strength of every --lora (default 1)\n"
         "      --lora-map FILE  with --lora: a JSON map for adapters trained on module names this\n"
@@ -487,6 +498,17 @@ int main(int argc, char** argv) {
      * initialises), backend selection is told to take the host backend without asking HIP at all,
      * and --gpus is refused below. The quantisers then run on the host, which writes the same bytes
      * (--gpus' own help says so). */
+    /* Brilliance (BRT W1, win/brt/brt.h): the process's runtime host first. It does no device
+     * work and loads no HIP; a private implementation selector this build cannot run is refused
+     * here rather than ignored. The stop runs at exit and is safe to repeat. */
+    {
+        std::string why;
+        if (!brl::brt::process_bootstrap("rad-convert", &why)) {
+            RAD_ERR("%s", why.c_str());
+            return 2;
+        }
+        std::atexit(brl::brt::process_stop);
+    }
     _putenv_s("HIP_VISIBLE_DEVICES", "-1");
     dev_host_only();
 #endif
@@ -498,8 +520,8 @@ int main(int argc, char** argv) {
     std::vector<std::string> recipe_files, quant_flags;
 int64_t  max_tok = 8192;
 bool     max_tok_given = false;
-    int64_t  max_seqs = 0;              /* 0: the widest a deployment is expected to run (256) */
     int64_t  max_ctx = 0;            /* 0: the checkpoint's training context */
+    int64_t  max_seqs = 256;
     static const int kMaxSpecDefault = 4;
     int      max_spec = kMaxSpecDefault;
     bool     max_spec_given = false;
@@ -509,7 +531,7 @@ bool     max_tok_given = false;
     bool     allow_unset_ids = false;   /* --allow-unset-special-ids (Brilliance) */
     int      resume_mode = 0;        /* --resume / --no-resume; 0 = by the journal's presence */
     int64_t  checkpoint_at = -1;     /* --checkpoint-at N: keep the files after N large weights */
-    std::string reuse_path, changed_path, vision_base, sources_path, dump_spec, dump_out;
+    std::string reuse_path, changed_path, vision_base, replace_draft_base, sources_path, dump_spec, dump_out;
     std::vector<std::string> reuse_more;   /* --reuse given again: more containers to copy from */
     std::vector<std::string> defer;        /* --defer: globs of the weights this run leaves out */
     std::vector<std::string> replace;      /* --replace: globs --in-place may rewrite */
@@ -562,7 +584,7 @@ bool     max_tok_given = false;
         max_tok_given = true;
         }
         else if (a == "--max-ctx")   max_ctx = num("--max-ctx", 0, INT64_MAX);
-        else if (a == "--max-seqs")  max_seqs = num("--max-seqs", 1, INT64_MAX);
+        else if (a == "--max-seqs")  max_seqs = num("--max-seqs", 1, INT32_MAX);
         else if (a == "--max-spec")  { max_spec = (int)num("--max-spec", 0, INT32_MAX);
                                        max_spec_given = true; }
         else if (a == "--draft-model") draft_dir = next("--draft-model");
@@ -573,6 +595,14 @@ bool     max_tok_given = false;
                 return 2;
             }
             vision_base = path;
+        }
+        else if (a == "--replace-draft") {
+            const char* path = next("--replace-draft");
+            if (!*path || !replace_draft_base.empty()) {
+                RAD_ERR("--replace-draft takes one nonempty base container path");
+                return 2;
+            }
+            replace_draft_base = path;
         }
         else if (a == "--plan-only") plan_only = true;
         else if (a == "--skeleton")  skeleton = true;
@@ -635,8 +665,10 @@ bool     max_tok_given = false;
             const std::string v = next("--kv-cache-dtype");
             if (v == "i8")        kv_dtype = RAD_I8;
             else if (v == "bf16") kv_dtype = RAD_BF16;
-            else { std::fprintf(stderr, "rad-convert: --kv-cache-dtype takes bf16 "
-                                                         "or i8, not '%s'\n", v.c_str());
+            else if (v == "i6r")  kv_dtype = RAD_I6R;
+            else if (v == "i4r")  kv_dtype = RAD_I4R;
+            else { std::fprintf(stderr, "rad-convert: --kv-cache-dtype takes bf16, i8, i6r "
+                                                         "or i4r, not '%s'\n", v.c_str());
                                     return 2; }
         }
         else if (a == "-v" || a == "--verbose") { verbose = true; log_set_level(Log::Debug); }
@@ -654,7 +686,7 @@ bool     max_tok_given = false;
             !expert_stats.empty() || !arch_override.empty() || !tokjson.empty() || !tokjson2.empty() || !chat_tmpl.empty() ||
             !add_files.empty() || !draft_dir.empty() || !imat_path.empty() || !lora_paths.empty() ||
             !lora_map.empty() || lora_strength != 1.0 || !changed_path.empty() || !gpus.empty() ||
-            max_tok_given || max_ctx != 0 || max_spec_given || kv_dtype != RAD_DT_INVALID ||
+            max_tok_given || max_ctx != 0 || max_seqs != 256 || max_spec_given || kv_dtype != RAD_DT_INVALID ||
             report_n != 20) {
             RAD_ERR("--add-vision needs an input, a new -o path, and only its supported options "
                     "(see --help)");
@@ -663,6 +695,25 @@ bool     max_tok_given = false;
         const int rc = rad_add_vision(vision_base, in, config_dir, out, home, hierarchy,
                                              plan_only);
         if (rc < 0) RAD_ERR("--add-vision: %s", rad_strerror(rc));
+        return rc < 0 ? 1 : 0;
+    }
+    if (!replace_draft_base.empty()) {
+        if (in.empty() || out.empty() || recipe_files.size() > 1 || in_place || list_quant ||
+            !reuse_path.empty() || !reuse_more.empty() || reuse_only || !quant_flags.empty() ||
+            !set_kv.empty() || !expert_stats.empty() || !arch_override.empty() ||
+            !tokjson.empty() || !tokjson2.empty() || !chat_tmpl.empty() || !add_files.empty() ||
+            !draft_dir.empty() || !imat_path.empty() || !lora_paths.empty() || !lora_map.empty() ||
+            lora_strength != 1.0 || !changed_path.empty() || !gpus.empty() || !defer.empty() ||
+            !replace.empty() || !config_dir.empty() || max_tok_given || max_ctx != 0 ||
+            max_seqs != 256 || max_spec_given || kv_dtype != RAD_DT_INVALID || report_n != 20) {
+            RAD_ERR("--replace-draft needs <draft_dir>, a new -o path, at most one --recipe, "
+                    "and only its supported options (see --help)");
+            return 2;
+        }
+        const std::string rfile = recipe_files.empty() ? std::string() : recipe_files[0];
+        const int rc = rad_replace_draft(replace_draft_base, in, rfile, out, home, hierarchy,
+                                         plan_only);
+        if (rc < 0) RAD_ERR("--replace-draft: %s", rad_strerror(rc));
         return rc < 0 ? 1 : 0;
     }
 
@@ -1176,13 +1227,12 @@ bool     max_tok_given = false;
     ctx.max_tok = max_tok;
     /* The context bound is a declare input: an architecture whose graph depends on it (e.g.
      * Qwen3.8-Flash-Next's QSA, dense up to its indexer budget) may refuse some values. */
-    /* The declare's batch bound. 256 is the widest a deployment is expected to run, but a graph
-     * whose draft head is a 2-bit vocabulary projection declares its gemm over RAD_RANGE("M", 1,
-     * max_seqs * draft_steps): at 256 that range crosses both gemm_nt_q_w2a8's m16 band (M <= 16)
-     * and its tiled band (M >= 17) AND its halo band (M <= 64), and those bands want the weight
-     * stored in different forms -- which one weight cannot be. --max-seqs narrows it to what the
-     * container is actually served at, which is what the deployment will declare anyway. */
-    ctx.max_seqs = max_seqs > 0 ? max_seqs : 256;
+    /* GFX1100-FORK: the declaration defaults to 256. A graph whose draft head is a 2-bit vocabulary
+     * projection declares its gemm over RAD_RANGE("M", 1, max_seqs * draft_steps): at 256 that
+     * range crosses both gemm_nt_q_w2a8's m16 band (M <= 16) and its tiled band (M >= 17) AND its
+     * halo band (M <= 64), and those bands want the weight stored in different forms -- which one
+     * weight cannot be. --max-seqs narrows it to what the container is actually served at. */
+    ctx.max_seqs = max_seqs;
     ctx.max_ctx = max_ctx > 0 ? max_ctx : meta.m.n_ctx_train;
     ctx.scope = "";
     RadArchProbe probe{};
@@ -1190,7 +1240,11 @@ bool     max_tok_given = false;
     /* Non-zero on purpose: the container carries every weight any deployment may need, including
      * the draft head. A drafter trained for one fixed depth reports it via rad_arch_probe, which
      * replaces the default but not a depth the command line states. */
-    if (!max_spec_given && probe.draft_depth > 0 && probe.draft_depth_fixed) {
+    // Native Nano checkpoints also contain MTP tensors. The text plugin only
+    // serves the trunk. Keep an explicit nonzero request visible to declare.
+    if (!max_spec_given && meta.arch == "mistrallarge5") {
+        max_spec = 0;
+    } else if (!max_spec_given && probe.draft_depth > 0 && probe.draft_depth_fixed) {
         max_spec = probe.draft_depth;
         RAD_INFO("declaring at max_spec %d, the only depth this drafter serves", max_spec);
     }
@@ -1361,7 +1415,9 @@ bool     max_tok_given = false;
     const std::vector<int> widths = kv_dtype != RAD_DT_INVALID
                                         ? std::vector<int>{ kv_dtype }
                                         : std::vector<int>{ RAD_BF16, RAD_I8 };
-    auto width_name = [](int dt) { return dt == RAD_I8 ? "i8" : "bf16"; };
+    auto width_name = [](int dt) {
+        return dt == RAD_I8 ? "i8" : dt == RAD_I6R ? "i6r" : dt == RAD_I4R ? "i4r" : "bf16";
+    };
     Program prog;
     size_t dead = 0;
     for (size_t k = 0; k < widths.size(); ++k) {

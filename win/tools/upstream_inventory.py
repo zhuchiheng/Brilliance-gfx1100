@@ -28,7 +28,7 @@ CLASSES = ('exact sweep', 'portable carry', 'native seam', 'project adaptation',
 # EXCLUDE): private like them, so the shipped ledger names none (win/tests/public_tree_test.py).
 INTERNAL_PATHS = 'win/investigations/upstream-paths-internal.tsv'
 SOURCES = {'radiance', 'brilliance', 'third-party', 'hy4flash', 'generated', 'ktq', 'ernie55', 'qwen4',
-           'looper', 'pp2xtp2', 'opencast'}
+           'looper', 'pp2xtp2', 'opencast', 'nemochonk', 'pearcenator'}
 
 
 def git(*args, data=None):
@@ -157,7 +157,10 @@ def check_transport(text, errors):
     windows = collective_entries(text('libr4d/r4d_ar_entry.hip'))
     windowed = {'r4d_ar_init_windows', 'r4d_ar_instance_whole', 'r4d_ar_row_decl_ok',
                 'r4d_rad_ar_win_init', 'r4d_rad_ar_win_host_init', 'r4d_rad_ar_ln_win_init',
-                'r4d_rad_ar_ln_win_host_init', 'r4d_rad_ar_hc_wide_win_init', 'r4d_rad_ar_hc_wide_win_host_init'}
+                'r4d_rad_ar_ln_win_host_init', 'r4d_rad_ar_hc_wide_win_init', 'r4d_rad_ar_hc_wide_win_host_init',
+                # ABI 51 uses a windowed init for this Linux-only fused collective.
+                # Windows keeps the unfused native transport and quantization rows.
+                'r4d_rad_ar_rmsnorm_had_quant_i8g_4rank'}
     if len(common.keys() & windows.keys()) != 40 or common.keys() - windows.keys() != windowed:
         errors.append('collective entry coverage changed: review common definitions and Windows windowed exceptions')
     for name in sorted(common.keys() & windows.keys()):
@@ -175,19 +178,19 @@ def check_transport(text, errors):
 
     ordered('core/device/device.h', 'struct RadCopyRange { int64_t src; int64_t dst; int64_t bytes; };',
             'int rad_memcpy_ranges_async(', 'const RadCopyRange* ranges, int n, RadStream s)')
-    ordered('core/device/dispatch.cpp', 'select_backend() {', 'hipnative_backend_if_present()',
+    ordered('core/device/dispatch.cpp', 'dev() { return brl::brt::device().ops; }',
             'int rad_memcpy_ranges_async(', 'return dev()->memcpy_ranges_async(dst, src, prefix, ranges, n, s);')
     ordered('core/device/host.cpp', 'case Task::Ranges:', 'std::memcpy(t.dst, t.src, (size_t)t.a);',
             't.dst + r[i].dst', 't.src + r[i].src', '(size_t)r[i].bytes', 'int h_memcpy_ranges_async(',
             'prefix & 15', 't.kind = Task::Ranges;', 't.a = prefix;', 't.b = n;', 't.aux = ranges;',
             'return stream_push((HostStream*)st, t);')
-    ordered('win/device/hipnative.cpp', 'int n_memcpy_ranges_async(', 'prefix & 15', '!host_readable(ranges)',
+    ordered('win/brt/hip_device.cpp', 'int n_memcpy_ranges_async(', 'prefix & 15', '!host_readable(ranges)',
             '(r.src | r.dst | r.bytes) & 3', 'vm_backed(d + ranges[i].dst', 'vm_backed(f + ranges[i].src',
             'hipStream_t hs = (hipStream_t)s;', 'if (copy_kernels())',
             'brl_hip_copy_ranges(d, f, (uint64_t)prefix, ranges, n, s)', 'return RAD_OK;',
             'hipMemcpyAsync(d, f, (size_t)prefix, hipMemcpyDefault, hs)', 'cs + cb == r.src && cd + cb == r.dst',
             'hipMemcpyAsync(d + cd, f + cs, (size_t)cb, hipMemcpyDefault, hs)',
-            'g_nat.memcpy_ranges_async = n_memcpy_ranges_async;')
+            'ops.memcpy_ranges_async = n_memcpy_ranges_async;')
     ordered('win/device/hip_copy.hip', 'void brl_copy_ranges(', 'if (blockIdx.x < prefix_blocks)',
             'r[blockIdx.x - prefix_blocks]', 'src16 + g.src', 'dst16 + g.dst', 'g.bytes / 4',
             'int brl_hip_copy_ranges(', 'prefix / 16', 'OnStreamCard on((void*)stream);',
@@ -221,7 +224,7 @@ def check_projects(before, after, paths, pairs, errors):
         errors.append(f'missing project record for plugin/{project}')
     for project in sorted(projects):
         record = f'plugin/{project}/UPSTREAM.md'
-        url = re.search(r'https://(?:github\.com|codeberg\.org)/[\w.-]+/[\w.-]+', text(record))
+        url = re.search(r'https://(?:(?:github\.com|codeberg\.org|huggingface\.co)/[\w.-]+/[\w.-]+|api-docs\.deepseek\.com/guides/computer_use)', text(record))
         if not url or not re.search(r'(?m)^\| [^|]+\| ' + re.escape(url[0]) + r'(?=/|\s)', watch):
             errors.append(f'project missing from watch list: {record}')
 
@@ -229,7 +232,7 @@ def check_projects(before, after, paths, pairs, errors):
                 'win/device/hip_copy.hip', 'libr4d/r4d_rows.cpp', 'libr4d/r4d_keyed.hip'}
     required.update(path for path in after if re.fullmatch(r'(libr4d|kernelcommon)/[^/]+\.(h|inc)', path))
     transport = {'kernelcommon/rad_ar_entry.h', 'libr4d/r4d_ar_entry.hip', 'core/device/device.h',
-                 'core/device/dispatch.cpp', 'core/device/host.cpp', 'win/device/hipnative.cpp', 'win/device/hip_copy.hip'}
+                 'core/device/dispatch.cpp', 'core/device/host.cpp', 'win/brt/hip_device.cpp', 'win/device/hip_copy.hip'}
     if transport <= after.keys():
         content.update(blobs(after[path][2] for path in transport))
         check_transport(text, errors)

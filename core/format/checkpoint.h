@@ -50,6 +50,16 @@ struct LoraPatch {
     int64_t         b_row_off = 0;   /* starting row in b (from --lora-map / slice / rows) */
     int64_t         K = 0;           /* A.shape[1] */
     float           scale = 1.0f;    /* strength * (alpha / r, or 1 without alpha) */
+    /* A PEFT adapter on a stacked expert parameter (`target_parameters`, the [E, N, K] tensor of
+     * a fused MoE layer): A is [E r, K] with expert e's rank-j row at e r + j, B is [N, E r] with
+     * its column at j E + e, and expert e's delta is the sum over j of B[:, j E + e] A[e r + j, :].
+     * n_expert > 0 marks it: `r` the rank an expert, `expert` the expert a slice holds (set by
+     * Checkpoint::slice), and `expert_rows` N while the patch is on the whole stacked tensor (row
+     * g of it is expert g / N's row g % N), 0 on a slice. */
+    int64_t         n_expert = 0;
+    int64_t         r = 0;
+    int64_t         expert = 0;
+    int64_t         expert_rows = 0;
 };
 
 struct SrcTensor {
@@ -133,6 +143,10 @@ inline bool uses_modernbert_tokenizer(const RadModelMeta& meta) {
 }
 
 int meta_from_config_json(const std::string& dir, MetaOwn* out);
+/* Mistral's native params.json (no config.json): its keys flattened as config.json's are, the typed
+ * fields from Mistral's names, the arch recognised from the family's blocks ("mistrallarge5"), else
+ * "mistral". RAD_E_NOTFOUND, silently, when `dir` has no params.json. */
+int meta_from_params_json(const std::string& dir, MetaOwn* out);
 /* quantization_config's quant_method and fmt as the plugin descriptor ("fp8_e4m3"), "" without. */
 std::string quant_descriptor(const MetaOwn& m);
 int meta_merge_config_json(const std::string& dir, const std::string& prefix, MetaOwn* out);
@@ -145,16 +159,16 @@ public:
     Checkpoint(const Checkpoint&) = delete;
     Checkpoint& operator=(const Checkpoint&) = delete;
 
-    /* A .gguf, a .safetensors, a model.safetensors.index.json, or the directory holding one,
+    /* A .gguf, a .safetensors, a safetensors index, or the directory holding one,
      * plus the metadata beside it. */
     int open(const std::string& path);
     /* Merge a second checkpoint under `prefix`: a drafter shipped as its own repository (DFlash2)
      * borrows the target's embedding and head, so it goes into the target's container with its
      * tensors and config.json keys under `draft.`. */
     int add_draft(const std::string& dir, const std::string& prefix);
-    /* Merge one more safetensors file, its tensor names kept: a release that ships its networks
-     * as separate single files (ComfyUI's split_files: a diffusion model, a text encoder and a
-     * VAE). A name already present is refused. */
+    /* Merge one more safetensors or torch.save file (.pt, .pth), its tensor names kept: a release
+     * that ships its networks as separate single files (ComfyUI's split_files: a diffusion model,
+     * a text encoder and a VAE). A name already present is refused. */
     int add_file(const std::string& path);
     /* Every tensor whose name starts with `from` renamed to start with `to` instead: a release
      * saved from the bare model (transformers' Qwen3_5Model writes `language_model.*`) read under
@@ -186,7 +200,12 @@ public:
      * renamed blocks): `{"strip": ["prefix."], "modules": {"<pattern>": ["<target>", ...]}}`,
      * a `*` in a pattern matching one run (the block index) that fills each target's `*`. With
      * several targets the module is their concatenation, B's rows split along them in order. A
-     * rule's target the checkpoint lacks is refused. */
+     * rule's target the checkpoint lacks is refused.
+     *
+     * A module that names no `<module>.weight` but is the parent of exactly one parameter that the
+     * adapter's adapter_config.json lists in `target_parameters` (PEFT's LoRA on a fused MoE
+     * layer's stacked [E, N, K] expert tensor) merges into that tensor, one rank-r delta an expert
+     * (LoraPatch's n_expert form). */
     int add_lora(const std::string& path, double strength, std::vector<std::string>* merged,
                  const std::string* map_json = nullptr);
 
@@ -249,8 +268,12 @@ bool               is_gguf() const { return kind_ == Gguf; }
      * describe the tool, not a served format. */
     /* PerTensor: hf_quant_config.json's per-tensor parameter groups (Inkling 2's release), which
      * decide each tensor's form and take precedence over config.json's quantization_config. */
+    /* MistralMx: Mistral's native release with `converted.PackMxfp4RoutedExperts` (params.json,
+     * NemoChonk): routed experts as `X.weight` U8 [N, K/2] (two e2m1 codes a byte, along K)
+     * beside `X.weight_scale` U8 [N, K/32] e8m0 -- `fp4_e2m1*e8m0[1x32]` byte for byte, with the
+     * even element in the low nibble. The BF16 trunk and F32 qscale_weight remain plain. */
     enum class Import { None, Gptq, QuarkMx, ErnieMx, CtInt4, ParoMx, ParoM2, ParoI5, ParoI4,
-                        Nvfp4, CtFp8, ModelOpt, PerTensor, Gguf, Fp8Mx };
+                        Nvfp4, CtFp8, ModelOpt, PerTensor, Gguf, Fp8Mx, MistralMx };
     Import imports() const { return import_; }
     /* The form `name` is read in: a drafter merged by add_draft ships its own quantisation (a
      * ModelOpt NVFP4 drafter beside a bf16 target), so names under its prefix take that one. */
@@ -289,15 +312,19 @@ private:
     int open_safetensors(const std::string& path);
     int open_diffusers();
     int finish_kandinsky_sr();
+    int finish_kandinsky6_sr();
     int finish_ideogram46();
+    int open_flashvsr();
     int open_sgm();
     int open_hy3d(const std::string& weights);
     int load_single_file(bool torch);
     int open_esrgan(bool torch);
     int open_realplksr(bool torch);
     int open_dat(bool torch);
+    int open_seedvr2();
     int add_companions();
     int add_torch_files();
+    int add_torch(std::unique_ptr<TorchZipFile> tz, const std::string& prefix);
     int add_onnx_files();
     int open_gguf(const std::string& path);
     void detect_import();

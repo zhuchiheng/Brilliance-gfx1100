@@ -1,5 +1,5 @@
-/* hyv4flash_indexer.h -- the compressed indexer of a sparse layer (HYV4FlashCompressedIndexer,
- * PLAN §1.4, kernels/indexer.md).
+/* hyv4flash_indexer.h -- the compressed indexer of a sparse layer (HYV4FlashCompressedIndexer
+ * in the model's reference code).
  *
  * Every step, for every sequence: the token keys (index_key, its norm), parked in the tail
  * (qsa_tail_store) and, for each group of `ratio` the step closes, staged (qsa_work), pooled in
@@ -13,7 +13,7 @@
  * group_topk - 1, signed, own 1: the query's own group is never a candidate and always appended).
  * The table and lengths it writes are what mla_attn_sel_sink reads: the latent group's pages are
  * the indexer's groups (both groups of block 4). At or below the limit HF attends densely, which is
- * what the selection would give (kernels/indexer.md §1), so nothing of the query side runs.
+ * what the selection would give, so nothing of the query side runs.
  *
  * RADIANCE_HY4_INDEXER=fp8 (Shape::ix_fp8) swaps the key cache and the score for vLLM's IndexPool
  * numerics on GLM's forms: idx_pool_gated_fp8 keeps the pooled, normed, rotated key in f32 and

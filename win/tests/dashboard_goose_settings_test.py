@@ -104,7 +104,8 @@ class FakeProvider(BaseHTTPRequestHandler):
         if not valid or body.get("model") != getattr(self.server, "model", "fixture-model"):
             self.send_error(401)
             return
-        reply = {"id": "fixture", "created": 1, "model": "fixture-model"}
+        # ACP associates streamed chunks by completion ID, including after a resume.
+        reply = {"id": "fixture-" + secrets.token_hex(8), "created": 1, "model": "fixture-model"}
         usage = {"prompt_tokens": 6, "completion_tokens": 3, "total_tokens": 9}
         if body.get("stream"):
             data = [
@@ -165,7 +166,7 @@ def native(command, folder):
             assert provider.received.wait(20), "Goose did not use the local inference token."
             assert wait_for(chat, lambda status: not status["busy"])["messages"][-1]["text"] == "Fixture answer"
             assert provider.expected_key.encode() not in (chat.current.root / "acp/config/config.yaml").read_bytes()
-            chat.shutdown()
+            assert chat.reset().wait(20), "The previous chat did not close."
             print("RESULT goose-native-local-provider pass")
             if store.exists():
                 print("RESULT goose-native-keyring skip Existing standalone Goose credential is present.")
@@ -184,7 +185,7 @@ def native(command, folder):
             chat.action({"session": active["session"], "text": "Say fixture answer."}, "prompt")
             assert provider.received.wait(20), "Goose did not send the keyring key to the fixture."
             complete = wait_for(chat, lambda status: not status["busy"])
-            assert complete["messages"][-1]["text"] == "Fixture answer"
+            assert complete["messages"][-1]["text"] == "Fixture answer", [(m.get("role"), m.get("text", "")[:110]) for m in complete["messages"][-4:]]
             chat.shutdown()
             settings.update({"action": "remove-secret", "provider": "openai", "key": "OPENAI_API_KEY"}, None)
             field = next(item for item in settings.snapshot("openai", None)["fields"] if item["key"] == "OPENAI_API_KEY")
@@ -221,7 +222,7 @@ def vision_provider_isolation(command, folder):
             threading.Thread(target=server.serve_forever, daemon=True).start()
         chat = GooseChat([command], folder / "goose", f"http://127.0.0.1:{dashboard.server_port}", History(folder))
         dashboard.dashboard = SimpleNamespace(
-            chat=chat, connection=lambda timeout: HTTPConnection("127.0.0.1", engine.server_port, timeout=timeout),
+            chat=chat, scheduler_relay=None, generation=None, connection=lambda timeout: HTTPConnection("127.0.0.1", engine.server_port, timeout=timeout),
             headers=lambda key: {"Authorization": f"Bearer {key}"},
         )
         external_url = f"http://127.0.0.1:{external.server_port}/v1"
@@ -230,7 +231,7 @@ def vision_provider_isolation(command, folder):
         def prompt(active, text, images=()):
             chat.action({"session": active["session"], "text": text, "images": list(images)}, "prompt")
             complete = wait_for(chat, lambda status: not status["busy"])
-            assert complete["messages"][-1]["text"] == "Fixture answer"
+            assert complete["messages"][-1]["text"] == "Fixture answer", [(m.get("role"), m.get("text", "")[:110]) for m in complete["messages"][-4:]]
 
         try:
             settings = chat.settings
@@ -252,7 +253,7 @@ def vision_provider_isolation(command, folder):
             prompt(active, "Describe the attached fixture.", (IMAGE,))
             assert engine.calls == [("/v1/chat/completions", True, True)]
             assert not external.calls
-            declaration = local_root / "config/custom_providers/openai.json"
+            declaration = local_root / "config/custom_providers/brilliance-radiance.json"
             config = declaration.read_bytes()
             assert json.loads(config)["base_url"] == chat.provider_url
             assert all(secret.encode() not in config for secret in (relay_token, external_key, engine_key))
@@ -260,7 +261,7 @@ def vision_provider_isolation(command, folder):
             assert saved["locator"] and saved["messages"][0]["images"] == [
                 {"name": IMAGE["name"], "mimeType": IMAGE["mimeType"]}]
             assert PNG not in json.dumps(saved)
-            chat.shutdown()
+            assert chat.reset().wait(20), "The previous chat did not close."
 
             # A newly launched ACP process restores the original image from the
             # native session database when the next turn goes through the relay.
@@ -277,12 +278,12 @@ def vision_provider_isolation(command, folder):
             prompt(active, "Use these media attachments and notes.", media)
             assert engine.media_calls[-1] == (True, True, True, False)
             saved = chat.saved(active["session"])
-            chat.shutdown()
+            assert chat.reset().wait(20), "The previous chat did not close."
             chat.bind(model, engine_key, 4096, record=saved, vision=True, media=("video", "audio"))
             active = wait_for(chat, lambda status: status["state"] == "ready")
             prompt(active, "Review the previous attachments.")
             assert engine.media_calls[-1] == (True, True, True, False)
-            chat.shutdown()
+            assert chat.reset().wait(20), "The previous chat did not close."
             print("RESULT goose-video-audio-text-relay-and-resume pass")
 
             chat.bind(model, "", None, local=False, provider="openai")

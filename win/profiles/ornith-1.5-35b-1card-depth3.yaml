@@ -1,0 +1,30 @@
+# Ornith 1.5 35B-A3B W4A8 on one Radeon AI PRO R9700. Text and pictures.
+# The IQ8R trunk and four-bit experts stay on the card. Eight requests share an
+# int8 KV cache, with a 98,304-token limit per request. MTP runs at fixed depth 3.
+# Control for the depth 2 profile, which rejected fewer drafts at four streams.
+# Hub: keptn/ornith-1.5-35b-a3b-w4a8 (56f4a300), 19.75 GiB,
+# SHA-256 7b99deb23e05372944a3aabdebef7db5a98ccace6a018eb24e663b7104652e32.
+# Start from win: .\serve.ps1 ornith-1.5-35b-1card-depth3 -Bus 3
+# brilliance-fetch: keptn/ornith-1.5-35b-a3b-w4a8 56f4a30001c89cef3c8cda023dea960d8818c090 ornith-1.5-35b-a3b-w4a8.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+memory:
+  gpu-headroom-mib: 768
+scheduler:
+  load-timeout: 600s
+models:
+  ornith-1.5-35b-a3b:
+    model: D:/models/hf/keptn/ornith-1.5-35b-a3b-w4a8/ornith-1.5-35b-a3b-w4a8.rad
+    tp: 1
+    placement: all_vram
+    max-model-len: 98304
+    max-num-seqs: 8
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: i8
+    num-speculative-tokens: 3
+    draft-window: fixed
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
+    presence-penalty: 1.5

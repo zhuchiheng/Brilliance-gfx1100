@@ -5,12 +5,16 @@
  * Separate from engine.cpp (the hot step loop), with which it shares only the Engine's fields.
  */
 #include "engine_priv.h"
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+#include "brt/rank_engine.h"
+#endif
 #include <dlfcn.h>
 #include "rad_internal.h"
 #include "engine_hostmem.h"
 #include "place/host_admit.h"
 #include "place/ngram_auto.h"
 #include "gpu_family.h"
+#include "hf_model.h"
 #include "kld.h"
 #include "gen/driver.h"
 #include "gen/audio_driver.h"
@@ -25,6 +29,25 @@
 #include "device/device.h"
 #if defined(_WIN32)
 #include "device/pin_snapshot.h"
+#include "brt/ppc_rank_win32.h"
+#include "brt/load_reservation_win32.h"
+#include "brt/startup_log_win32.h"
+#if defined(BRL_BRT_PPC_CONSUME)
+#include "brt/ppc_consume_win32.h"
+#include "brt/ppc_sample_win32.h"
+#include "brt/ppc_rank_device_win32.h"
+#include "os/os.h"
+#endif
+#include "brt/device_snapshot.h"
+#include "brt/card_placement.h"
+#include "brt/card_store.h"
+#include "brt/card_split.h"
+#include "brt/card_attempt_monitor.h"
+#include "brt/card_request.h"
+#include "brt/card_extras.h"
+#include <optional>
+#include "os/host_budget.h"
+#include "brt/plan_capture.h"   /* Brilliance (BRT W2 T3): the --plan-only plan report's capture */
 #endif
 #include "device/aql.h"
 #include "device/directio.h"
@@ -80,7 +103,144 @@
 #include <system_error>
 #include <chrono>
 
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+#include "brt/rank_entry.h"
+#include "brt/rank_images.h"
+#include "os/os.h"
+#if !defined(RAD_HAVE_HIP) || !RAD_HAVE_HIP
+#error BRL_BRT_THREADED requires the native HIP host
+#endif
+namespace brl::brt {
+namespace {
+std::mutex thread_launch_mu;
+std::vector<std::string> thread_order;
+rank_inputs::Owner* thread_inputs = nullptr;
+bool thread_consumed = false;
+}
+bool arm_threaded(std::vector<std::string> order, rank_inputs::Owner* inputs) {
+    std::lock_guard lock(thread_launch_mu);
+    auto* host = process_host();
+    if (!host || host->state() != State::Running || host->open_sessions() ||
+        !attempt_monitor::installed() || attempt_monitor::failed() ||
+        thread_consumed || !thread_order.empty() || (order.size() != 2 && order.size() != 4)) return false;
+    for (const auto& bdf : order)
+        if (read_card(bdf).bus < 0 || bdf[8] > '1') return false;
+    if (inputs && (!rank_inputs::detail::pair(order) || !inputs->intact())) return false;
+    thread_inputs = inputs;
+    thread_order = std::move(order);
+    return true;
+}
+}  // namespace brl::brt
+#endif
+
 namespace rad {
+
+#if defined(_WIN32)
+/* Private start_card only. Cumulative on its synchronous caller thread, so
+ * a second pass cannot erase the first. No engine state or callbacks. */
+namespace card_observation {
+thread_local unsigned starts, declarations, plans, queue_pairs, fits, placements, final_reads, conversions;
+thread_local unsigned configures, loads;
+}
+
+static constexpr int64_t kCardPrefixMiB = brl::brt::CardPrefix::cap / kMiB;
+
+// Prefix-only additions to private admission. pending includes the fixed
+// store, rounded activation arena, batch, full cap and TP1 index, once each.
+struct CardPrefixBudget {
+    int64_t pending = 0, pageable = 0, device = 0;
+};
+
+/* W3. Only start_card supplies this object. The selection and original settings
+ * belong to the attempt even if declaration or the busy-card fit changes cfg_. */
+struct Engine::CardAttempt {
+    brl::brt::CardPlacementSink& sink;
+    const Config requested;
+    const int selected_device, selected_bus;
+    const std::string selected_bdf;
+    const std::optional<int64_t> routed_weights_ceiling_mib;
+    const bool allow_qwen_prefix;
+    CardPrefixBudget prefix;
+    int device = -1;
+    std::string bdf;
+    bool pipeline = false;
+    bool tower_discount = false;
+
+    CardAttempt(brl::brt::CardPlacementSink& s, const Config& c)
+        : sink(s), requested(c), selected_device(s.selected_device), selected_bus(s.selected_bus),
+          selected_bdf(s.selected_bdf), routed_weights_ceiling_mib(s.routed_weights_ceiling_mib),
+          allow_qwen_prefix(s.allow_qwen_prefix) {}
+};
+
+static bool card_pool_sizes(const Config& c) {
+    constexpr int64_t limit = INT64_MAX / kMiB;
+    return c.host_pool_mib >= 0 && c.embedding_host_mib >= 0 &&
+           c.host_pool_mib <= limit - c.embedding_host_mib &&
+           c.expert_ram_mib >= 0 && c.expert_ram_mib <= limit &&
+           c.vram_weights_mib >= 0 && c.vram_weights_mib <= limit &&
+           c.vram_kv_mib >= 0 && c.vram_kv_mib <= limit - c.vram_weights_mib &&
+           c.prefix_cache_mib >= 0 && c.prefix_cache_mib <= limit &&
+           c.host_headroom_mib >= 0 && c.host_headroom_mib <= limit;
+}
+
+// Compare both layouts with the actual executor before any pools. CardPrefix
+// validates group indices, sizes and layer counts. Rebuild the two expansions
+// because an all-paged entry can change both the batch and the restore chain.
+static bool card_prefix_sizes(const KVManager& probe, const brl::brt::CardPrefix& prefix) {
+    using P = brl::brt::CardPrefix;
+    using brl::brt::detail::extra_add;
+    using brl::brt::detail::extra_product;
+    // kRing is private. Scale each index column to one pool unit so slab
+    // rounding cannot hide a different depth. One stage, one copy, four restores.
+    constexpr int64_t unit = RAD_ALIGN_POOL;
+    static_assert(unit % sizeof(int32_t) == 0);
+    constexpr int groups = static_cast<int>(unit / sizeof(int32_t));
+    if (TierExec::device_bytes(1, groups, {1, 1, 1}) != 6 * unit)
+        return false;
+    int64_t stage = 0, index = 0;
+    for (bool windows : {false, true}) {
+        auto include = [windows](const KVGroupPlan& g) {
+            return g.paged() && (windows || g.kind != RAD_KV_WINDOW);
+        };
+        P::Transfer t;
+        t.block = 1;
+        for (const auto& g : probe.plans()) {
+            if (!include(g)) continue;
+            if (g.block_size <= 0) return false;
+            const auto factor = g.block_size / std::gcd(t.block, g.block_size);
+            if (t.block > P::context / factor) return false;
+            t.block *= factor;
+        }
+        for (const auto& g : probe.plans()) {
+            if (!include(g)) continue;
+            const auto copies = t.block / g.block_size;
+            int64_t bytes;
+            if (!extra_product(bytes, {copies, g.bytes_per_block}) || !extra_add(t.entry, bytes) ||
+                !extra_add(t.count, copies)) return false;
+        }
+        if (t.entry <= 0 || t.entry > P::cap || t.count <= 0 || t.count > INT32_MAX) return false;
+        const auto s = TierExec::sizes(t.entry, P::context, t.block, false);
+        t.batch = s.max_batch;
+        t.copy = s.max_copy;
+        t.chain = s.max_chain;
+        int64_t columns;
+        if (t.batch != std::clamp<int64_t>((16LL << 20) / t.entry, 64, 4096) ||
+            t.copy != 4 * t.batch || t.chain != (P::context - 1) / t.block + 2 ||
+            !extra_product(columns, {4, t.chain}) || !extra_add(columns, t.copy) ||
+            t.count > INT32_MAX / columns ||
+            !extra_product(t.index, {t.count, columns, sizeof(int32_t)}) ||
+            !extra_product(t.stage, {t.batch, t.entry})) return false;
+        // At most INT32_MAX indices and 4096 entries of at most 2048 MiB.
+        t.device = TierExec::device_bytes(t.entry, static_cast<int>(t.count), s);
+        if (t.device != align_up(t.stage, unit) + align_up(t.index, unit) ||
+            (!windows && t != prefix.live())) return false;
+        stage = std::max(stage, t.stage);
+        index = std::max(index, t.index);
+    }
+    return stage == prefix.stage_limit() && index == prefix.index_limit() &&
+           prefix.device_limit() == align_up(stage, unit) + align_up(index, unit);
+}
+#endif
 
 
 
@@ -320,6 +480,16 @@ static int64_t process_host_pins() {
 static hb::Cap current_planning_cap() {
     return hb::planning_cap(device_pin_snapshot());
 }
+
+/* Brilliance (BRT W2 T3): the system clock in Unix ms, for the plan report's observation interval
+ * only (never a steady clock, never compared with one). */
+static int64_t plan_report_unix_ms() {
+    return (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch()).count();
+}
+using HostAdmitTrace = brl::brt::HostReading;
+#else
+struct HostAdmitTrace {};
 #endif
 
 /* The amdgpu driver's cap on the memory every process together pins: RAM less 1/64 and 1.5 GiB
@@ -357,9 +527,10 @@ static int64_t amdgpu_pin_cap(bool* lifted) {
  * A card pool refused after the budget was measured (once, before any rank allocates) usually
  * lost the memory to another process. A host pool is pinned, once per rank, and counts against
  * amdgpu_pin_cap. */
-static void report_pool_refusal(int rank, int device, const Pools& pools, const Config& cfg) {
-    bool card = false, host = false;
-    for (const Shortfall& f : pools.shortfalls()) (f.pool == "host_pool" ? host : card) = true;
+static bool report_pool_refusal(int rank, int device, const Pools& pools, const Config& cfg) {
+    const bool card = !pools.weights().ok() || !pools.kv().ok();
+    const bool host = !pools.host_pinned().ok() || !pools.host_readonly().ok();
+    bool vram_shortfall = card;
     if (card) {
         RadDeviceProps p{};
 #if defined(_WIN32)
@@ -368,12 +539,13 @@ static void report_pool_refusal(int rank, int device, const Pools& pools, const 
          * one is told from the card's free memory against what the refused pools wanted. There is
          * no rocm-smi here; the startup lines name who held the card when the budget read it. */
         int64_t wanted = 0;
-        for (const Shortfall& f : pools.shortfalls())
-            if (f.pool != "host_pool") wanted += f.wanted;
+        for (const Pool* pool : {&pools.weights(), &pools.kv()})
+            for (const Shortfall& f : pool->shortfalls()) wanted += f.wanted;
         if (rad_dev_props(device, &p) == RAD_OK) {
             const JobMemoryLimit job = os::job_memory_limit();
             const os::MemInfo mi = os::mem_info();
             if (p.vram_free >= wanted && wanted > 0) {
+                vram_shortfall = false;
                 const std::string note = job_limit_note(job);
                 RAD_ERR("card %d has %s of %s free now, room for the %s refused, so the card is not "
                         "what refused it. %s",
@@ -412,10 +584,6 @@ static void report_pool_refusal(int rank, int device, const Pools& pools, const 
             tables += fmt(" and the token embedding's %lld MiB", (long long)cfg.embedding_host_mib);
             advice += ", keep the embedding on the card with --embedding-placement vram";
         }
-        if (cfg.tower_host_mib) {
-            tables += fmt(" and the encoder towers' %lld MiB", (long long)cfg.tower_host_mib);
-            advice += ", keep the encoder towers on the card with --vision-tower-placement vram";
-        }
 #if defined(_WIN32)
         const auto want = int64_t{cfg.tp} * pool;
         const auto room = lifted ? hb::Bytes::unbounded() : hb::reading(cap);
@@ -443,12 +611,43 @@ static void report_pool_refusal(int rank, int device, const Pools& pools, const 
                      : advice.c_str());
 #endif
     }
+    return vram_shortfall;
 }
 
 /* ------------------------------------------------------------------ locked host memory */
 int64_t Engine::host_margin_bytes() const {
-    return std::max(host_headroom_bytes(), broker_ ? broker_->host_margin() : (int64_t)0);
+    const int64_t broker = broker_ ? broker_->host_margin() : 0;
+#if defined(_WIN32)
+    return hb::load_floor(host_headroom_bytes(), broker);
+#else
+    return std::max(host_headroom_bytes(), broker);
+#endif
 }
+
+#if defined(_WIN32)
+int64_t Engine::pending_kv_pins(int64_t slot, int64_t slots) const {
+    if (slot < 0 || slot > INT64_MAX - (DirectFile::alignment() - 1)) return -1;
+    int64_t arenas = 0;
+    for (const auto& r : ranks_) {
+        const auto bytes = brl::brt::host_arena_pin_bytes(arena_host_bytes(r->program));
+        if (bytes < 0 || bytes > INT64_MAX - arenas) return -1;
+        arenas += bytes;
+    }
+    const int64_t prefix = cfg_.prefix_cache ? cfg_.prefix_cache_mib << 20 : 0;
+    int64_t handoff = 0;
+    if (prefix && cfg_.handoff_pool_mib > 0) {
+        handoff = cfg_.handoff_pool_mib << 20;
+        const int64_t parcels = ParcelPool::parcels_for(cfg_.max_seqs);
+        if (slot > (INT64_MAX - handoff) / parcels) return -1;
+        handoff += slot * parcels;
+    }
+    const hb::KvPins pins{late_step_host_bytes_, prefix, arenas, handoff,
+                          kld_logits_pin_bytes(cfg_.kld(), cfg_.max_tok, meta_.n_vocab)};
+    const int64_t ring = cfg_.checkpoint_dir.empty() || !slots ? 0 :
+        CheckpointStore::staging_bytes_for(slot, (int)cfg_.checkpoint_staging_slots);
+    return pins.pending(slot, cfg_.prefix_cache ? slots : 0, ring);
+}
+#endif
 
 /* The margin (--host-headroom-mib, Engine::host_headroom_bytes): host memory left free beside a
  * table locked whole -- the process's unpooled allocations, the load's staging windows, and the
@@ -736,6 +935,154 @@ int Engine::join_table_fills() {
     return RAD_OK;
 }
 
+const RadFile* Engine::tower_source(const Program& prog, const std::vector<rad_weight>& ws) const {
+    if (!file_) return nullptr;
+    /* Brilliance: a weight the sidecar or the external weights file stands in for (side_entry:
+     * side_ or ext_) is not read from the container, so the towers cannot be named by it. */
+    for (rad_weight w : ws) {
+        const RadFile* from = nullptr;
+        if (side_entry(prog.weights[w].source, &from)) return nullptr;
+    }
+    return file_.get();
+}
+
+int Engine::tower_need(const std::vector<WeightFootprint>& wfs, TablePlacement emb,
+                       int64_t* need) {
+    *need = 0;
+    std::set<std::string> seen;
+    for (size_t i = 0; i < ranks_.size() && i < wfs.size(); ++i) {
+        const Rank& r = *ranks_[i];
+        const std::vector<rad_weight> ws = tower_pin_weights(wfs[i], emb);
+        std::vector<TowerLayout> lays;
+        std::string why;
+        if (const int st = tower_layouts(r.program, ws, tower_source(r.program, ws), cfg_.tp,
+                                         r.index, &lays, &why);
+            st != RAD_OK) {
+            RAD_ERR("--vision-tower-placement ram: rank %d: %s", r.index, why.c_str());
+            return st;
+        }
+        for (const TowerLayout& l : lays)
+            if (l.id.empty() || (seen.insert(l.id).second && !tower_share_held(l.id)))
+#if defined(_WIN32)
+            {
+                if (card_attempt_ && (l.bytes < 0 || l.bytes > INT64_MAX - ((2LL << 20) - 1) ||
+                                      *need > INT64_MAX - align_up(l.bytes, (int64_t)2 << 20)))
+                    return RAD_E_INVAL;
+                *need += align_up(l.bytes, (int64_t)2 << 20);
+            } else if (card_attempt_) {
+                card_attempt_->tower_discount = true;
+            }
+#else
+                *need += align_up(l.bytes, (int64_t)2 << 20);
+#endif
+    }
+    return RAD_OK;
+}
+
+/* Every rank's towers, each distinct allocation held once and in id order: an engine waits for
+ * another's fill only of an id past every one it fills itself, so two engines loading at once
+ * cannot each wait for the other. The container bytes an allocation is made from are hashed
+ * before it is looked up, so one of another content is never read. */
+int Engine::hold_towers(std::vector<std::map<rad_weight, std::pair<uint8_t*, bool>>>* at) {
+    at->assign(ranks_.size(), {});
+    /* A distinct allocation, and each rank that reads it with its own weights' places in it: the
+     * same id lays the same weights out alike, whatever their handles in each rank's program. */
+    struct Want {
+        TowerLayout lay;
+        std::vector<std::pair<size_t, std::vector<std::pair<rad_weight, int64_t>>>> ranks;
+    };
+    std::vector<Want> wants;
+    for (size_t i = 0; i < ranks_.size(); ++i) {
+        const Rank& r = *ranks_[i];
+        WeightFootprint f;
+        weight_footprint(r.program, &f, TablePlacement::Vram, TablePlacement::Disk,
+                         device_is_host(), file_ != nullptr);
+        const std::vector<rad_weight> ws = tower_pin_weights(f, cfg_.embedding_resolved);
+        std::vector<TowerLayout> lays;
+        std::string why;
+        if (const int st = tower_layouts(r.program, ws, tower_source(r.program, ws), cfg_.tp,
+                                         r.index, &lays, &why);
+            st != RAD_OK) {
+            RAD_ERR("--vision-tower-placement ram: rank %d: %s", r.index, why.c_str());
+            return st;
+        }
+        for (TowerLayout& l : lays) {
+            auto same = std::find_if(wants.begin(), wants.end(), [&](const Want& w) {
+                return !l.id.empty() && w.lay.id == l.id;
+            });
+            if (same == wants.end()) {
+                wants.push_back(Want{ l, {} });
+                same = wants.end() - 1;
+            }
+            same->ranks.push_back({ i, std::move(l.at) });
+        }
+    }
+    std::sort(wants.begin(), wants.end(),
+              [](const Want& a, const Want& b) { return a.lay.id < b.lay.id; });
+    for (Want& w : wants) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const uint64_t digest = w.lay.id.empty() ? 0 : tower_digest(w.lay.planes);
+        const double hashed =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (!tower_share_held(w.lay.id, digest)) {
+            if (tower_share_held(w.lay.id))
+                RAD_WARN("--vision-tower-placement ram: another model of this process holds encoder "
+                         "towers laid out like these and made of other bytes, so this one pins its "
+                         "own (%s)", humanb(w.lay.bytes).c_str());
+            std::string room;
+            if (!lockable_room(align_up(w.lay.bytes, (int64_t)2 << 20), 0, host_margin_bytes(),
+                               false, &room)) {
+                RAD_ERR("--vision-tower-placement ram: the encoder towers (%s) cannot be pinned: "
+                        "%s", humanb(w.lay.bytes).c_str(), room.c_str());
+                return RAD_E_NOMEM;
+            }
+        }
+        TowerHold h;
+        std::string why;
+        if (const int st = tower_share_acquire(w.lay.id, digest, w.lay.bytes, &h, &why);
+            st != RAD_OK) {
+            RAD_ERR("--vision-tower-placement ram: the encoder towers: %s", why.c_str());
+            return st;
+        }
+#if defined(_WIN32)
+        // The map and log below can allocate. Until vector insertion the
+        // engine has no record from which to withdraw an unfinished fill.
+        struct PendingTower {
+            TowerHold* hold;
+            ~PendingTower() { if (hold) tower_share_release(hold); }
+        } pending{&h};
+#endif
+        int64_t planes = 0;
+        for (const auto& p : w.lay.planes) planes += p.second;
+        const std::string how =
+            w.lay.id.empty() ? std::string("this engine's own (not all read from the container)")
+            : fmt("%s (%s of planes hashed in %.1f s)",
+                  h.fill ? "filled by this load" : "already held by another model of this process",
+                  humanb(planes).c_str(), hashed);
+        RAD_INFO("placement: encoder towers, %s pinned for %zu rank(s), %s",
+                 humanb(h.bytes).c_str(), w.ranks.size(), how.c_str());
+        /* Ranks that share it read it; the first fills it where this load does. */
+        for (size_t k = 0; k < w.ranks.size(); ++k)
+            for (const auto& [wt, off] : w.ranks[k].second)
+                (*at)[w.ranks[k].first][wt] = { h.base + off, h.fill && k == 0 };
+        std::lock_guard<std::mutex> lk(towers_mu_);
+        towers_.push_back(h);
+#if defined(_WIN32)
+        pending.hold = nullptr;
+#endif
+    }
+    return RAD_OK;
+}
+
+void Engine::withdraw_tower_fills() {
+    std::lock_guard<std::mutex> lk(towers_mu_);
+    for (auto it = towers_.begin(); it != towers_.end();) {
+        if (!it->fill) { ++it; continue; }
+        tower_share_release(&*it);
+        it = towers_.erase(it);
+    }
+}
+
 /* --ngram-placement disk=DIR: the container's [src, src + n) at file offset `foff` read from its own
  * file, DIR/ngram-<id>.bin (the table's bytes and nothing else, the id table_share_id's: the
  * container's path, size and mtime and the table's place in it). The first start fills it from the
@@ -861,9 +1208,10 @@ static void log_table_room_refusal(const char* opt, const std::string& table, co
  * the host lacks memory) the default falls back to the card with a reason, while an explicit `ram`
  * stops the server. There is no disk tier: the lookup writes device-domain activations.
  *
- * Encoder towers: Vram by default; Ram pins them beside the pool (Config::tower_host_mib), read
- * over the link once per image. Brilliance: the default moves them to Ram when the card cannot
- * hold them beside a KV pool and the host can pin them; a named placement is kept.
+ * Encoder towers: Vram by default; Ram pins them outside every pool, once a process for every rank
+ * and model that holds the same (mem/tower_share.h), read over the link once per image.
+ * Brilliance: the default moves them to Ram when the card cannot hold them beside a KV pool and the
+ * host can pin them; a named placement is kept.
  *
  * N-gram table: Vram where a device kernel gathers it and it fits; Ram as a copy (pinned for the
  * device kernel, or locked for the host gather); Disk in the container, read by the host gather.
@@ -872,11 +1220,11 @@ static void log_table_room_refusal(const char* opt, const std::string& table, co
  * The RAM test: lockable_room after the pools still to be allocated. Brilliance: auto's RAM test
  * keeps max(6 GiB, --host-headroom-mib) free, and on Windows a table larger than a quarter of RAM
  * is read from the file even where it would fit (place/ngram_auto.h, ngram_auto_choose). */
-int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
-                                    const std::vector<int64_t>& emb_bytes,
-                                    const std::vector<WeightFootprint>& wfs, int64_t kv_floor,
-                                    int64_t ngram_bytes, bool ngram_device, bool ngram_host,
-                                    int64_t host_late) {
+StartupStatus Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
+                                              const std::vector<int64_t>& emb_bytes,
+                                              const std::vector<WeightFootprint>& wfs, int64_t kv_floor,
+                                              int64_t ngram_bytes, bool ngram_device, bool ngram_host,
+                                              int64_t host_late) {
     const int64_t MiB = (int64_t)1 << 20;
     int64_t emb_max = 0;
     for (int64_t b : emb_bytes) emb_max = std::max(emb_max, b);
@@ -886,9 +1234,28 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     std::string emb_why;
     /* Host memory the table would pin (each rank its shard) after the pools and the prefix cache's
      * host tier still to be allocated; no memlock check, since card-read pins are not charged. */
+    int64_t table_margin = 0;
+#if defined(_WIN32)
+    if (card_attempt_) {
+        // TP1. host_late already includes the index and arena padding on Qwen4.
+        if (ranks_.size() != 1 || !card_pool_sizes(cfg_) ||
+            !brl::brt::card_bytes_fit({cfg_.host_pool_mib * MiB, cfg_.prefix_cache_mib * MiB,
+                                       host_late, emb_max, MiB - 1}) ||
+            !brl::brt::card_bytes_fit({ngram_bytes, (2LL << 20) - 1})) return RAD_E_INVAL;
+        if (card_attempt_->allow_qwen_prefix) {
+            table_margin = std::max(host_margin_bytes(), kHostRamFloor);
+            if (!brl::brt::detail::extra_add(table_margin, card_attempt_->prefix.pageable))
+                return RAD_E_INVAL;
+        }
+    }
+#endif
+    auto table_headroom = [&] { return table_margin ? table_margin : host_margin_bytes(); };
     const int64_t emb_pin = (int64_t)ranks_.size() * align_up(emb_max, (int64_t)MiB);
     const int64_t pools_still = (int64_t)ranks_.size() * cfg_.host_pool_mib * MiB +
                                 cfg_.prefix_cache_mib * MiB + host_late;
+    /* What the encoder towers will pin that this process does not hold yet (tower_need), once
+     * they are placed in host memory; 0 on the card. */
+    int64_t tw_pin = 0;
     /* Brilliance: what the pools still to be allocated are made of, for the refusals below; the
      * tables placed so far join them as they are placed. */
     auto still_parts = [&](bool with_emb, bool with_tower) {
@@ -906,8 +1273,7 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
                           (int64_t)ranks_.size() * cfg_.embedding_host_mib * MiB });
         if (with_tower)
             p.push_back({ "the encoder towers", "--vision-tower-placement ram",
-                          "set --vision-tower-placement vram",
-                          (int64_t)ranks_.size() * cfg_.tower_host_mib * MiB });
+                          "set --vision-tower-placement vram", tw_pin });
         p.push_back({ "the checkpoint store, host arenas, batch staging, handoff and KL logits", "", "",
                       host_late });
         return p;
@@ -915,7 +1281,7 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     const std::vector<HostPart> pools_parts = still_parts(false, false);
     std::string emb_room_why;
     auto emb_room = [&]() {
-        return lockable_room(emb_pin, pools_still, host_margin_bytes(), false, &emb_room_why,
+        return lockable_room(emb_pin, pools_still, table_headroom(), false, &emb_room_why,
                              &pools_parts);
     };
     if (emb_max == 0) {
@@ -945,7 +1311,7 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
                     fmt("the token embedding (%s a rank, pinned on every rank)",
                         humanb(emb_max).c_str()),
                     "the embedding", emb_room_why, pools_parts,
-                    lockable_room(0, pools_still, host_margin_bytes(), false, &rest_why));
+                    lockable_room(0, pools_still, table_headroom(), false, &rest_why));
                 return RAD_E_NOMEM;
             }
             emb = TablePlacement::Vram;
@@ -961,16 +1327,35 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     cfg_.embedding_resolved = emb;
     cfg_.embedding_host_mib = emb == TablePlacement::Ram ? align_up(emb_max, MiB) / MiB : 0;
 
-    /* Encoder towers: on the card unless ram was named; then pinned or the server stops. Every rank
-     * pins a whole tower (encoders are not sharded). Decided before the n-gram table, whose tests
-     * need the final statics and the pools still to be allocated. A rank's tower bytes leave out
-     * the lookup tables the embedding pins (tower_pin_bytes); the pin, the card test below and
-     * the split in Engine::plan all read that figure. */
+    /* Encoder towers: ram pins at startup, disk pins only for an encoder pass. A rank
+     * reads the tower weights every rank holds whole and its share of those tensor parallelism
+     * cuts, and the pin is what the process does not hold yet (tower_need). Decided before the
+     * n-gram table, whose tests need the final statics and the memory still to be pinned. A
+     * rank's tower bytes leave out the lookup tables the embedding pins (tower_pin_bytes); the
+     * card test below and the split in Engine::plan read that figure. */
     std::vector<int64_t> tower_bytes;
     for (const WeightFootprint& wf : wfs) tower_bytes.push_back(tower_pin_bytes(wf, emb));
     int64_t tower_max = 0;
     for (int64_t b : tower_bytes) tower_max = std::max(tower_max, b);
     TablePlacement tw = cfg_.tower_placement;
+    if (tw == TablePlacement::Disk) {
+#if defined(_WIN32)
+        if (tower_max <= 0 || wfs.size() != 1 || wfs.front().tower_lookup ||
+            !wfs.front().routed || !meta_.arch_id || std::strcmp(meta_.arch_id, "qwen4exp") ||
+            ranks_[0]->program.encoder_name != "vision" ||
+            !(ranks_[0]->program.encoder.modalities & RAD_MM_IMAGE) ||
+            ranks_[0]->program.audio_encoder.modalities) {
+            RAD_ERR("--vision-tower-placement disk needs a Qwen4 MoE vision tower with media enabled");
+            return RAD_E_UNSUPPORTED;
+        }
+        Rank& rank = *ranks_.front();
+        RAD_TRY(rank.disk_tower.plan(rank.program, *file_, wfs.front().tower_weights));
+        RAD_INFO("vision disk: %zu weights, no persistent tower pins, %s temporary pins per pass",
+                 rank.disk_tower.slots.size(), humanb(rank.disk_tower.pins).c_str());
+#else
+        return RAD_E_UNSUPPORTED;
+#endif
+    }
     /* Brilliance: towers left to their default go to host memory when the card cannot hold them
      * beside a KV pool for one --max-model-len sequence (at least a MiB: the pools refuse an empty
      * one), and the host can pin them. LTX-2.5's Gemma text encoder (14 GiB) and its DiT fill a
@@ -1003,11 +1388,16 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
                      : fmt("on the card they leave the KV pool %s, short of the %s it needs",
                            humanb(tb.kv).c_str(), humanb(kv_need).c_str());
             std::string why;
-            const int64_t pin = (int64_t)ranks_.size() * align_up(tower_max, (int64_t)MiB);
+            /* What the towers would pin that this process does not hold yet (tower_need): a
+             * tower another model of the process holds, or every rank's whole copy, once. */
+            int64_t pin = 0;
+            const bool laid = tower_need(wfs, emb, &pin) == RAD_OK;
+            if (!laid) why = "the towers could not be laid out to be pinned (the error above)";
             const int64_t tower_still = pools_still + (int64_t)ranks_.size() * cfg_.embedding_host_mib * MiB;
             const std::vector<HostPart> parts = still_parts(true, false);
-            if (lockable_room(pin, tower_still, host_margin_bytes(), false, &why, &parts)) {
+            if (laid && lockable_room(pin, tower_still, table_headroom(), false, &why, &parts)) {
                 tw = TablePlacement::Ram;
+                tw_pin = pin;
                 tw_why = card_why + ", so they are pinned in host memory and read over the link "
                                     "once a request (set --vision-tower-placement vram to keep "
                                     "them on the card)";
@@ -1030,29 +1420,34 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
             return RAD_E_INVAL;
         }
         std::string why;
-        const int64_t pin = (int64_t)ranks_.size() * align_up(tower_max, (int64_t)MiB);
+        RAD_TRY(tower_need(wfs, emb, &tw_pin));
         const int64_t tower_still = pools_still + (int64_t)ranks_.size() * cfg_.embedding_host_mib * MiB;
         const std::vector<HostPart> parts = still_parts(true, false);
-        if (!lockable_room(pin, tower_still, host_margin_bytes(), false, &why, &parts)) {
+        if (!lockable_room(tw_pin, tower_still, table_headroom(), false, &why, &parts)) {
             std::string rest_why;
             log_table_room_refusal(
                 "--vision-tower-placement",
-                fmt("the encoder towers (%s a rank, pinned on every rank)",
-                    humanb(tower_max).c_str()),
+                fmt("the encoder towers (%s a rank, %s to pin: each copy once a process)",
+                    humanb(tower_max).c_str(), humanb(tw_pin).c_str()),
                 "the towers", why, parts,
-                lockable_room(0, tower_still, host_margin_bytes(), false, &rest_why));
+                lockable_room(0, tower_still, table_headroom(), false, &rest_why));
             return RAD_E_NOMEM;
         }
     }
     cfg_.tower_resolved = tw;
-    cfg_.tower_host_mib = tw == TablePlacement::Ram ? align_up(tower_max, MiB) / MiB : 0;
+    tower_pin_ = tw == TablePlacement::Ram ? tw_pin : 0;
 
     TablePlacement ng = cfg_.ngram_placement;
     std::string ng_why;
     /* The fastest tier with room: the card (every rank holds the whole table), then a RAM copy,
      * then the container. */
+#if defined(_WIN32)
+    if (card_attempt_ && (!card_pool_sizes(cfg_) ||
+        !brl::brt::card_bytes_fit({pools_still, cfg_.embedding_host_mib * MiB, tw_pin})))
+        return RAD_E_INVAL;
+#endif
     const int64_t still = (int64_t)ranks_.size() * cfg_.host_pool_total_mib() * MiB +
-                          cfg_.prefix_cache_mib * MiB + host_late;
+                          cfg_.prefix_cache_mib * MiB + host_late + tw_pin;
     int64_t need = align_up(ngram_bytes, (int64_t)2 << 20);
     const char* copy = ngram_device ? "a pinned copy the card reads" : "a locked copy";
     /* ram=DIR: the copy is a file other engines map too. One already complete costs this engine
@@ -1100,7 +1495,7 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
             VramFacts& f = with[i];
             f.statics += ngram_bytes;
             if (emb == TablePlacement::Ram) f.statics -= emb_bytes[i];
-            if (tw == TablePlacement::Ram) f.statics -= tower_bytes[i];
+            if (tw == TablePlacement::Ram || tw == TablePlacement::Disk) f.statics -= tower_bytes[i];
             fixed = std::max(fixed, f.statics);
         }
         /* Use `fixed`, not the trial's statics: the split clamps those to the card and would
@@ -1146,7 +1541,7 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
             RAD_ERR("--ngram-placement vram: the n-gram table (%s, all of it on every card) does "
                     "not fit: %s. Use ram, disk or auto.", humanb(ngram_bytes).c_str(),
                     why.c_str());
-            return RAD_E_NOMEM;
+            return {RAD_E_NOMEM, true};
         }
         ng_why = "as asked";
     } else if (ng == TablePlacement::Disk) {
@@ -1217,7 +1612,7 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
                     "not fit (%s); and no loaded kernel plugin gathers it on the host, which is "
                     "what reads it from the container", humanb(ngram_bytes).c_str(),
                     card_why.c_str(), copy, ram_why.c_str());
-            return RAD_E_NOMEM;
+            return {RAD_E_NOMEM, ngram_device && !card};
         }
     }
     cfg_.ngram_resolved = ng;
@@ -1236,13 +1631,19 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
         RAD_INFO("placement: encoder towers (%s a rank) %s%s", humanb(tower_max).c_str(),
                  table_placement_name(tw),
                  !tw_why.empty()            ? (" (default): " + tw_why).c_str()
-                 : tw == TablePlacement::Ram ? ": pinned in host memory, read over the link once an "
+                 : tw == TablePlacement::Disk ? ": read from the local container per encoder pass"
+                 : tw == TablePlacement::Ram ? ": pinned in host memory once for every rank and "
+                                               "model that holds them, read over the link once an "
                                                "image, their VRAM the KV cache's"
                                              : " (default)");
     decide("--vision-tower-placement", tower_max > 0 ? table_placement_name(tw) : "n/a",
-           tower_max > 0 ? fmt("the towers are %s a rank%s", humanb(tower_max).c_str(),
-                               tw_why.empty() ? "" : (": " + tw_why).c_str())
-                         : std::string("this server declares no encoder tower"));
+           tower_max == 0 ? std::string("this server declares no encoder tower")
+           : tw == TablePlacement::Disk ? "read on demand, pinned only during an encoder pass"
+           : tw == TablePlacement::Ram
+               ? fmt("the towers are %s a rank, %s of them not yet pinned in this process%s",
+                     humanb(tower_max).c_str(), humanb(tw_pin).c_str(),
+                     tw_why.empty() ? "" : (": " + tw_why).c_str())
+               : fmt("the towers are %s a rank", humanb(tower_max).c_str()));
     has_ngram_ = ngram_bytes > 0;
     decide("--ngram-placement", ngram_bytes > 0 ? table_placement_name(ng) : "n/a",
            ngram_bytes > 0 ? fmt("the table is %s: %s", humanb(ngram_bytes).c_str(), ng_why.c_str())
@@ -1622,7 +2023,14 @@ int Engine::open_draft_model() {
 }
 
 int Engine::read_metadata() {
+#if defined(_WIN32)
+    // A private cold open cannot inspect magic through a separate path-based read.
+    if (card_attempt_ && (cfg_.model.size() <= 4 || !cfg_.model.ends_with(".rad"))) return RAD_E_UNSUPPORTED;
+#endif
     if (!is_container(cfg_.model)) {
+#if defined(_WIN32)
+        if (card_attempt_) return RAD_E_UNSUPPORTED;
+#endif
         if (!cfg_.draft_model.empty()) {
             RAD_ERR("--draft-model %s: a drafter container is served beside a .rad container, and "
                     "%s is a checkpoint", cfg_.draft_model.c_str(), cfg_.model.c_str());
@@ -1632,16 +2040,39 @@ int Engine::read_metadata() {
         return open_weight_sidecar();   /* --weight-sidecar: refused for a checkpoint; nothing when empty */
     }
     file_ = std::make_unique<RadFile>();
-    RAD_TRY(file_->open(cfg_.model.c_str()));
+#if defined(_WIN32)
+#if defined(BRL_BRT_THREADED)
+    if (threaded_) {
+        if (brl::brt::ppc_rank::active || card_attempt_) return RAD_E_STATE;
+        RAD_TRY(file_->open_checked(cfg_.model.c_str(), threaded_.get(), brl::brt::RankEngine::main_file,
+                                    &threaded_->reader));
+    } else
+#endif
+    if (auto* launch = brl::brt::ppc_rank::active.get()) {
+        RAD_TRY(file_->open_checked(cfg_.model.c_str(), launch, brl::brt::ppc_rank::check_model,
+                                   &launch->mapping));
+    } else if (card_attempt_) {
+        RAD_TRY(file_->open_checked(cfg_.model.c_str(), &card_attempt_->sink,
+                                   brl::brt::CardPlacementSink::check_main,
+                                   &card_attempt_->sink.main_receipt()));
+    } else
+#endif
+    {
+        RAD_TRY(file_->open(cfg_.model.c_str()));
+    }
 
-    const RadFileHeader& h = file_->header();
+    return read_container_metadata(*file_);
+}
+
+int Engine::read_container_metadata(const RadFile& container) {
+    const RadFileHeader& h = container.header();
     meta_ = RadModelMeta{};
-    meta_.arch_id = file_->str(h.arch_id);
-    meta_.name    = file_->str(h.model_name);
-    meta_.quant   = file_->str(h.quant);
+    meta_.arch_id = container.str(h.arch_id);
+    meta_.name    = container.str(h.model_name);
+    meta_.quant   = container.str(h.quant);
 
-    auto geti = [&](const char* k, int64_t d) { int64_t v = d; file_->get_i(k, &v); return v; };
-    auto getf = [&](const char* k, double d) { double v = d; file_->get_f(k, &v); return (float)v; };
+    auto geti = [&](const char* k, int64_t d) { int64_t v = d; container.get_i(k, &v); return v; };
+    auto getf = [&](const char* k, double d) { double v = d; container.get_f(k, &v); return (float)v; };
 
     /* Keys are RadModelMeta's field names, which rad-convert writes (normalising safetensors or
      * GGUF input) and rad-kbench and rad-tune read. GGUF spellings (`block_count`, ...) are not a
@@ -1775,13 +2206,13 @@ int Engine::read_metadata() {
     /* All other keys verbatim for the plugin. The vectors own the storage; RadModelMeta holds
      * bare pointers. */
     meta_kv_k_.clear(); meta_kv_v_.clear();
-    for (int64_t i = 0; i < file_->meta_count(); ++i) {
-        const RadFileKV& kv = file_->meta_at(i);
-        meta_kv_k_.push_back(file_->str(kv.key));
+    for (int64_t i = 0; i < container.meta_count(); ++i) {
+        const RadFileKV& kv = container.meta_at(i);
+        meta_kv_k_.push_back(container.str(kv.key));
         switch (kv.type) {
             case RAD_P_INT:  meta_kv_v_.push_back(fmt("%lld", (long long)kv.v.i)); break;
             case RAD_KV_F64: meta_kv_v_.push_back(fmt("%.17g", kv.v.f)); break;
-            default:         meta_kv_v_.push_back(file_->str(kv.v.s)); break;
+            default:         meta_kv_v_.push_back(container.str(kv.v.s)); break;
         }
     }
     RAD_TRY(open_draft_model());   /* --draft-model: its keys join these; nothing when empty */
@@ -1906,8 +2337,22 @@ int Engine::load_plugins() {
         slot_base_ = base;
         reg_->set_tp_group(base);
         reg_->set_declare_only(cfg_.debug_graph && device_is_host());
+#if defined(_WIN32)
+        if (const auto* card = card_attempt_) {
+            RadDeviceProps props{};
+            if (!brl::brt::attempt_monitor::installed() || cfg_.tp != 1 || card->device < 0 ||
+                dev_pci_address(card->device) != card->bdf ||
+                rad_dev_props(card->device, &props) != RAD_OK || props.device_id != card->device ||
+                props.unified || props.n_cu <= 0 || brl::brt::attempt_monitor::failed())
+                return RAD_E_DEVICE;
+            reg_->set_attempt_wgps(props.n_cu);
+        }
+#endif
         /* Brilliance (ppcfast-041): a job's rank fails its declare at the first refused instance. */
         reg_->set_init_fail_fast(cfg_.ppc_rank >= 0);
+#if defined(_WIN32)
+        if (card_attempt_ || threaded_) reg_->set_init_fail_fast(true);
+#endif
     }
     /* This model's plugin options (rad_abi.h): checked against what the loaded plugins declare
      * (the fleet has done so from the file, before loading; an engine started on its own has not),
@@ -2022,10 +2467,10 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.max_out_rows = cfg_.kld() ? max_tok + cfg_.max_seqs : 0;
     /* Under --prefill-span every step but a lone prefill is planned at the shared budget
      * (Scheduler::step), so a wider step is one sequence; 0 without a span. */
-    bc.max_mixed_tok = cfg_.prefill_span > 1 ? std::min(max_tok, prefill_shared_tok(cfg_)) : 0;
+    bc.max_mixed_tok = prefill_span_enabled(cfg_) ? std::min(max_tok, prefill_shared_tok(cfg_)) : 0;
     /* --prefill-span-pass step: the routed block's pass is the whole spanned step where the plugin
      * runs such a step serially. */
-    bc.span_pass_step = cfg_.prefill_span_step ? 1 : 0;
+    bc.span_pass_step = prefill_span_enabled(cfg_) && cfg_.prefill_span_step ? 1 : 0;
     /* --kv-resident in tokens, raised to kStreamFloorTokens as kvstream_ring_shape raises it: the
      * arch declares kv_resolve's ring depth from this, and the kernel refuses a carve deeper than
      * the declared table. */
@@ -2211,7 +2656,11 @@ ShardDecision eval_shard_decision(const char* flag, int32_t ok, int sh_world, in
 int Engine::declare() {
     /* An architecture that declares no streamed ops cannot stream, so with --kv-resident set on one
      * the flag is turned off here, with the decision named, before anything is planned for it. */
-    (void)rad_tools_probe(plugins_, meta_, &arch_probe_, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
+    [[maybe_unused]] const int arch_status =
+        rad_tools_probe(plugins_, meta_, &arch_probe_, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
+#if defined(_WIN32)
+    if (card_attempt_ && (arch_status != RAD_OK || arch_probe_.gen_rows > 0)) return RAD_E_UNSUPPORTED;
+#endif
     if (cfg_.kv_resident > 0 && arch_probe_.kv_stream_ok == 0) {
         cfg_.kv_resident = 0;
         decide("--kv-resident", "0",
@@ -2280,6 +2729,12 @@ int Engine::declare() {
     {
         RadArchProbe pb{};
         (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
+        /* A single-pass model's longest request is one step (RadArchProbe::step_rows). */
+        if (pb.step_rows > cfg_.max_tok && !cfg_.given.count("--max-num-batched-tokens")) {
+            cfg_.max_tok = pb.step_rows;
+            decide("--max-num-batched-tokens", std::to_string(cfg_.max_tok),
+                   "a single-pass model: its longest request is one step");
+        }
         if (pb.gen_rows > 0 && pb.gen_audio) {
             if (!cfg_.given.count("--max-num-batched-tokens")) {
                 cfg_.max_tok = pb.gen_rows;
@@ -2442,7 +2897,14 @@ int Engine::declare() {
      * drafter configuration. */
     if (cfg_.n_spec < 0) {
         RadArchProbe pb{};
-        (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
+        [[maybe_unused]] const int probe_status =
+            rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
+#if defined(_WIN32)
+        // Only the private observation needs proof of a stable, positive auto depth.
+        if (card_attempt_ && (probe_status != RAD_OK || pb.draft_depth <= 0 ||
+                              pb.draft_depth != arch_probe_.draft_depth))
+            return RAD_E_UNSUPPORTED;
+#endif
         cfg_.n_spec = pb.draft_depth > 0 ? pb.draft_depth : 0;
         if (cfg_.n_spec > 0)
             RAD_INFO("speculation: depth %d, this drafter's own operating point "
@@ -2766,11 +3228,20 @@ int Engine::declare() {
         if (!cfg_.control_vector_file.empty()) {
             proj_path = cfg_.control_vector_file;
         } else {
-            /* Keyed by the model's structural identity — the very fields the engine read from
-             * the container header and validates any vector against. No name to stamp, parse
-             * or trust: the same knowledge the run itself is built on. */
+            /* Keyed by the model's structural identity from the container header. Checks local
+             * paths, $RADIANCE_HOME/vectors/, and the persistent HF vector cache first; if not
+             * cached yet, fetches StillDeadcode/radiance-vectors once via hfget.sh and retries. */
+            const std::string vec_cache = hf_vectors_cache_dir(cfg_);
             (void) control_vector_discover(cfg_.model, arch, cfg_.radiance_home, &proj_path,
-                                           &tried, meta_.n_embd, meta_.n_layers);
+                                           &tried, meta_.n_embd, meta_.n_layers, vec_cache);
+            if (proj_path.empty() && !vec_cache.empty()) {
+                std::string fetched;
+                if (hf_fetch_vectors(cfg_, &fetched) && !fetched.empty()) {
+                    (void) control_vector_discover(cfg_.model, arch, cfg_.radiance_home,
+                                                   &proj_path, &tried, meta_.n_embd,
+                                                   meta_.n_layers, fetched);
+                }
+            }
         }
         std::string why;
         if (cfg_.control_vector_slots > 0) {
@@ -2909,6 +3380,11 @@ int Engine::declare() {
 
     for (auto& t : th) t.join();
 
+    /* Transient OOM during kernel init (e.g. a collective scratch allocation beside another model
+     * loading on the same cards) must surface as RAD_E_NOMEM before miss_report turns the refused
+     * band into a permanent RAD_E_UNSUPPORTED, and must win over a peer's cascaded RAD_E_STATE. */
+    for (size_t i = 0; i < st.size(); ++i) if (st[i] == RAD_E_NOMEM) return RAD_E_NOMEM;
+
     /* Declare always completes and reports the full miss list (spec §1 step 4), after the join and
      * in rank order so lists do not interleave. Printed once when all ranks agree (the normal
      * case); a rank that differs gets its own report. */
@@ -3002,7 +3478,18 @@ int Engine::declare() {
             return RAD_E_UNSUPPORTED;
         }
     }
-    for (size_t i = 0; i < st.size(); ++i) if (st[i] < 0) return st[i];
+    /* The first failing rank in position order names the failure, except that a rank's out of
+     * memory goes ahead of a peer's state error: in one process a collective's peers leave its
+     * rendezvous with RAD_E_STATE when one rank's build fails (libr4d/r4d_ar_entry.hip), and the
+     * out of memory is the cause, whichever rank it was on. */
+    int first = RAD_OK;
+    bool nomem = false;
+    for (size_t i = 0; i < st.size(); ++i) {
+        if (st[i] < 0 && first == RAD_OK) first = st[i];
+        if (st[i] == RAD_E_NOMEM) nomem = true;
+    }
+    if (first == RAD_E_STATE && nomem) return RAD_E_NOMEM;
+    if (first < 0) return first;
     RAD_INFO("declare: %zu ops, %zu weights, %zu buffers, %zu KV groups",
              ranks_[0]->program.ops.size() - 1, ranks_[0]->program.weights.size() - 1,
              ranks_[0]->program.buffers.size() - 1, ranks_[0]->program.kv_groups.size());
@@ -3155,7 +3642,7 @@ void Engine::probe_arena_levels() {
     std::vector<int64_t> want;
     for (int64_t R = lo; R < cfg_.max_tok; R *= 4) want.push_back(R);
     arena_span_rows_ = 0;
-    const int64_t span_rows = cfg_.prefill_span > 1 ? prefill_shared_tok(cfg_) : 0;
+    const int64_t span_rows = prefill_span_enabled(cfg_) ? prefill_shared_tok(cfg_) : 0;
     if (span_rows >= lo && span_rows < cfg_.max_tok &&
         std::find(want.begin(), want.end(), span_rows) == want.end()) {
         want.push_back(span_rows);
@@ -3261,17 +3748,23 @@ static_assert(ppc::kDefaultFloor == kHostRamFloor,
 /* Brilliance: the host admission for the routed-expert file and RAM tiers (place/host_admit.h),
  * measured now. `ram_store` is every rank's RAM store; `pins` every rank's pinned pool. Logs the
  * verdict either way and returns RAD_E_NOMEM on a refusal. */
-int expert_tier_admission(const Config& cfg, int64_t pins, int64_t ram_store,
-                          int64_t relay_scratch, const char* when,
-                          std::string* why_out, int64_t* cap_out, int64_t* avail_out) {
+/* The admission itself. `trace` (Windows, --plan-only with a plan report only; null otherwise)
+ * receives the inputs exactly as read here and the verdict; it changes nothing decided. */
+static int expert_tier_admission_traced(const Config& cfg, int64_t pins, int64_t ram_store,
+                                        int64_t relay_scratch, const char* when,
+                                        std::string* why_out, int64_t* cap_out, int64_t* avail_out,
+                                        HostAdmitTrace* trace) {
     HostAdmitIn in;
 #if defined(_WIN32)
     const os::MemInfo m = os::mem_info();
     in.avail = m.avail;
     in.commit_avail = m.commit_avail;
-    const auto cap = current_planning_cap();
+    /* current_planning_cap(), with its snapshot kept for the trace: the same one reading. */
+    const hb::Snapshot pin_inputs = device_pin_snapshot();
+    const auto cap = hb::planning_cap(pin_inputs);
     in.pin_cap = hb::to_legacy_cap(cap.bytes);
 #else
+    (void)trace;
     in.avail = meminfo_bytes("MemAvailable");
     bool lifted = false;
     in.pin_cap = amdgpu_pin_cap(&lifted);
@@ -3283,6 +3776,27 @@ int expert_tier_admission(const Config& cfg, int64_t pins, int64_t ram_store,
     in.misc = kHostMiscAllowance + cfg.prefix_cache_mib * ((int64_t)1 << 20);
 #if defined(_WIN32)
     const HostAdmitOut o = host_admit(in, cap);
+    if (trace) {
+        trace->taken = true;
+        trace->ram_total = m.total;
+        trace->avail = in.avail;
+        trace->commit_avail = in.commit_avail;
+        trace->pins = pin_inputs;
+        trace->cap = cap;
+        trace->pin_cap = in.pin_cap;
+        trace->pinned_now = in.pinned_now;
+        trace->pins_new = in.pins;
+        trace->ram_store = in.ram_store;
+        trace->relay_scratch = in.relay_scratch;
+        trace->misc = in.misc;
+        trace->floor = in.floor;
+        trace->ok = o.ok;
+        try {
+            trace->why = o.ok ? std::string() : o.why;
+        } catch (...) {
+            trace->taken = false;   /* the refusal's code cannot be kept: no report */
+        }
+    }
 #else
     const HostAdmitOut o = host_admit(in);
 #endif
@@ -3290,6 +3804,8 @@ int expert_tier_admission(const Config& cfg, int64_t pins, int64_t ram_store,
     if (avail_out) *avail_out = in.avail;
     if (!o.ok) {
         if (why_out) *why_out = std::string("host admission (") + when + "): " + o.why;
+        // The optional store's caller reports a single disk fallback, not a failed load.
+        if (fit_ram_store(cfg)) return RAD_E_NOMEM;
         RAD_ERR("host admission (%s): refused: %s. Nothing was allocated for it.", when,
                 o.why.c_str());
         return RAD_E_NOMEM;
@@ -3306,6 +3822,13 @@ int expert_tier_admission(const Config& cfg, int64_t pins, int64_t ram_store,
     return RAD_OK;
 }
 
+int expert_tier_admission(const Config& cfg, int64_t pins, int64_t ram_store,
+                          int64_t relay_scratch, const char* when,
+                          std::string* why_out, int64_t* cap_out, int64_t* avail_out) {
+    return expert_tier_admission_traced(cfg, pins, ram_store, relay_scratch, when, why_out, cap_out,
+                                        avail_out, nullptr);
+}
+
 /* The relayout threads' inputs at most, every rank's: a thread's input never exceeds one read
  * window (the planner's bound on a relaid weight's planes). */
 int64_t relay_scratch_bound(int tp) {
@@ -3315,25 +3838,66 @@ int64_t relay_scratch_bound(int tp) {
 }
 
 #if defined(_WIN32)
+// Additional private guard. Use the same host policy before pools and again
+// after loading, with only the outstanding costs at each point. This neither
+// changes the replay capture nor replaces the owner's live admission.
+static int card_prefix_room(const CardPrefixBudget& p, int64_t floor, int64_t pools, int64_t vram,
+                            int64_t pageable, int64_t misc) {
+    if (p.pending <= 0 || p.pageable <= 0 || p.device <= 0 || floor < 0 ||
+        !brl::brt::card_bytes_fit({pools, p.pending, pageable, p.pageable, misc, floor}) ||
+        !brl::brt::card_bytes_fit({vram, p.device, pageable, p.pageable, misc})) return RAD_E_INVAL;
+    const auto mem = os::mem_info();
+    const auto job = os::job_memory_limit().binding();
+    hb::Snapshot machine;
+    machine.ram_avail = hb::reading(mem.avail);
+    machine.commit_avail = hb::reading(mem.commit_avail);
+    machine.job_object = job < 0 ? hb::Bytes::unbounded() : hb::Bytes::known(job);
+    if (job >= 0) machine.process_commit = os::process_commit();
+    hb::Charges claim;
+    claim.count_staging = false;  // planning_cap has already withheld the staging reserve
+    int64_t pinned = 0, mapped = 0;
+    rad_dev_alloc_totals(RAD_MEM_HOST_PINNED, &pinned, nullptr);
+    rad_dev_alloc_totals(RAD_MEM_HOST_MAPPED, &mapped, nullptr);
+    if (!brl::brt::card_bytes_fit({pinned, mapped})) return RAD_E_INVAL;
+    claim.pinned_now = pinned + mapped;
+    claim.pins_new = pools + p.pending;
+    claim.pageable_new = pageable + p.pageable;
+    claim.misc = misc;
+    // As in private ledger admission, hb takes this debit only from the job.
+    claim.vram_commit = vram + p.device + claim.pageable_new + misc;
+    hb::Policy policy;
+    policy.floor = std::max(floor, kHostRamFloor);
+    const auto cap = current_planning_cap();
+    if (cap.bytes.state != hb::State::Known) return RAD_E_STATE;
+    const auto verdict = hb::admit_capped(machine, claim, cap, policy);
+    if (!verdict.ok) {
+        RAD_ERR("W3 prefix: %s", hb::refusal(verdict.why, verdict.text).c_str());
+        return RAD_E_NOMEM;
+    }
+    return RAD_OK;
+}
+
 /* Brilliance (issue #1): a Windows job object's memory limit caps commit, and WDDM charges
  * hipMalloc VRAM to commit, so a plan past it would see a card pool refused as out of memory
  * with room on the card. Checked from the budgets before any pool, every start and
  * --plan-only alike. */
 static int admit_pool_commit(const Config& cfg, const std::vector<Config>& rank_configs,
-                             int64_t batch_pins) {
+                             int64_t pool_pins, int64_t pending) {
     const JobMemoryLimit job = os::job_memory_limit();
     if (job.binding() >= 0) {
         const int64_t MiB = (int64_t)1 << 20;
-        int64_t vram = 0, pins = cfg.prefix_cache_mib * MiB + batch_pins;
-        for (const Config& rank : rank_configs) {
+        if (!brl::brt::card_bytes_fit({pool_pins, pending})) return RAD_E_INVAL;
+        const int64_t pins = pool_pins + pending;
+        int64_t vram = 0;
+        for (const Config& rank : rank_configs)
             vram += (rank.vram_weights_mib + rank.vram_kv_mib) * MiB;
-            pins += rank.host_pool_total_mib() * MiB;
-        }
         /* Measured (win/os/job_limit.h): hipMalloc pools are charged to commit, HIP
          * virtual-memory ones are not; with more than one card visible every pool is a
          * hipMalloc. */
+        const auto now = os::process_commit();
+        if (!brl::brt::card_bytes_fit({now, vram, pins})) return RAD_E_INVAL;
         const JobLimitVerdict verdict =
-            job_limit_verdict(job, os::process_commit(), vram, pins, !VMem::supported());
+            job_limit_verdict(job, now, vram, pins, !VMem::supported());
         if (verdict.refuse) {
             RAD_ERR("host: %s. Nothing was allocated for it.", verdict.message.c_str());
             if (cfg.plan_only) RAD_ERR("--plan-only: stopped before loading: the job object's "
@@ -3344,9 +3908,138 @@ static int admit_pool_commit(const Config& cfg, const std::vector<Config>& rank_
     }
     return RAD_OK;
 }
+
+/* Unknown table policy stops card_extras before it sizes anything. Keep the
+ * individual declared requests visible without manufacturing a policy or
+ * returning a usable CardExtras. A failed group contributes no figures. */
+static void report_card_components(const brl::brt::CardExtraFacts& f) {
+    namespace sizes = brl::brt::detail;
+    const auto& p = f.pass.program;
+    const auto& c = f.pass.effective;
+    brl::brt::CardExtraPins h;
+    int64_t rows = 0;
+    const bool tables = sizes::extra_tables(p, h.weight_tables);
+    const bool routes = sizes::extra_routes(p, f.pass.plan, h, rows);
+    const bool draft = sizes::extra_draft(p, c, h);
+    const bool lazy = f.sampler && sizes::extra_lazy(p, c, *f.sampler, f.tokens, h);
+    const bool slots = sizes::extra_product(h.step_slots, {c.max_seqs, sizeof(StepSlot)});
+    auto device = [](const char* kind, int64_t bytes) {
+        if (bytes > 0)
+            RAD_INFO("W3 declared device item kind=%s raw_bytes=%lld", kind, (long long)bytes);
+    };
+    if (tables) {
+        RAD_INFO("W3 declared pins weight_tables=%lld", (long long)h.weight_tables);
+        device("WeightTables", h.weight_tables);
+    } else {
+        RAD_WARN("W3 declared tables unavailable: invalid or overflowing operand runs");
+    }
+    if (routes) {
+        RAD_INFO("W3 declared pins route_banks=%lld file_routes=%lld",
+                 (long long)h.route_banks, (long long)h.file_routes);
+        device("RouteRows", rows);
+    } else {
+        RAD_WARN("W3 declared routing unavailable: invalid routing geometry or arena table");
+    }
+    if (draft) {
+        RAD_INFO("W3 declared pins couple_draw=%lld couple_readback=%lld depth_readback=%lld",
+                 (long long)h.couple_draw, (long long)h.couple_readback, (long long)h.depth_readback);
+    } else {
+        RAD_WARN("W3 declared draft unavailable: unsupported draft or invalid coupling planes");
+    }
+    if (lazy) {
+        RAD_INFO("W3 lazy pin bounds score_bound=%lld token_bound=%lld group_counters=%lld",
+                 (long long)h.score_bound, (long long)h.token_bound, (long long)h.group_counters);
+    } else {
+        RAD_WARN("W3 lazy bounds unavailable: invalid sampler, token, scoring or group geometry");
+    }
+    // step_state_init allocates one slot array on each side and a separate
+    // device request for the unique EOG IDs, even for a known empty list.
+    if (slots) {
+        RAD_INFO("W3 declared pins step_slots=%lld", (long long)h.step_slots);
+        device("StepSlots", h.step_slots);
+    } else {
+        RAD_WARN("W3 declared step slots unavailable: invalid or overflowing count");
+    }
+    if (tables && routes && draft && lazy && slots) {
+        int64_t subtotal = 0;
+        bool fits = true;
+        for (auto pin : {h.weight_tables, h.route_banks, h.file_routes, h.step_slots, h.couple_draw,
+                         h.couple_readback, h.depth_readback, h.score_bound, h.token_bound, h.group_counters})
+            fits = fits && sizes::extra_add(subtotal, pin);
+        if (fits) RAD_INFO("W3 declared and lazy pins subtotal_bytes=%lld", (long long)subtotal);
+        else RAD_WARN("W3 declared and lazy pin subtotal overflow");
+    }
+    if (!f.eog || f.eog->size() > INT32_MAX ||
+        std::any_of(f.eog->begin(), f.eog->end(), [&](int32_t id) { return id < 0 || id >= p.meta.n_vocab; })) {
+        RAD_WARN("W3 declared EOG unavailable: missing vocabulary, oversized list or invalid ID");
+        return;
+    }
+    auto ids = *f.eog;
+    std::sort(ids.begin(), ids.end());
+    const auto count = std::unique(ids.begin(), ids.end()) - ids.begin();
+    device("Eog", std::max<int64_t>(1, count) * (int64_t)sizeof(int32_t));
+}
 #endif
 
-int Engine::plan() {
+StartupStatus Engine::plan() {
+    if (cfg_.tower_placement == TablePlacement::Disk) {
+#if defined(_WIN32)
+        const char* stage = std::getenv("RADIANCE_PIPE_STAGE");
+        if (cfg_.tp != 1 || ranks_.size() != 1 || device_is_host() || broker_ || ppc_ ||
+            cfg_.process_per_card || threaded_ || card_attempt_ || cfg_.placement != "expert_tiered" ||
+            !file_ || side_ || ext_ || !cfg_.model.ends_with(".rad") || !file_->local_fixed_disk() ||
+            cfg_.lora.enabled() || cfg_.pipe_remote_drafter || (stage && *stage)) {
+            RAD_ERR("--vision-tower-placement disk requires one Windows GPU, one model, "
+                    "expert_tiered and one local .rad without adapters or sidecars");
+            return RAD_E_UNSUPPORTED;
+        }
+#else
+        return RAD_E_UNSUPPORTED;
+#endif
+    }
+#if defined(_WIN32)
+#if defined(BRL_BRT_THREADED)
+    std::optional<brl::brt::CardProbeShape> thread_shape;
+    if (threaded_) {
+        if (stop_requested_.load() || brl::brt::attempt_monitor::failed()) return RAD_E_CANCELLED;
+        if (ranks_.size() != threaded_->bdfs.size() || !card_pool_sizes(cfg_) || !vocab_ ||
+            brl::brt::kv_streaming_possible(cfg_)) return RAD_E_UNSUPPORTED;
+        thread_shape.emplace(cfg_);
+        for (const auto& r : ranks_)
+            if (!brl::brt::detail::card_arena_sized(r->program) || r->program.is_pass_driven())
+                return RAD_E_UNSUPPORTED;
+    }
+#endif
+    std::optional<brl::brt::CardPlanPass> pass;
+    std::optional<brl::brt::CardFinalReading> final_read;
+    std::optional<bool> card_xp;
+    brl::brt::FitReading card_fit;
+    int64_t card_room_hold = 0;
+    int64_t pending_pins = 0;
+    std::optional<brl::brt::CardStoreGeometry> planned_store;
+    bool drafter_snapshot_planned = false;
+    if (auto* card = card_attempt_) {
+        ++card_observation::plans;
+        if (ranks_.size() != 1 || !ranks_[0] || !file_ || plan_cap_ || broker_ || ppc_ ||
+            device_is_host() || !brl::brt::detail::card_settings_supported(cfg_, card->allow_qwen_prefix) ||
+            !card_pool_sizes(cfg_) || cfg_.max_ctx <= 0 || cfg_.max_seqs <= 0 ||
+            cfg_.max_tok <= 0 || cfg_.n_spec < 0 ||
+            cfg_.max_seqs > INT64_MAX / cfg_.max_ctx) return RAD_E_STATE;
+        const Rank& r = *ranks_[0];
+        if (r.index != 0 || r.device != card->device || r.program.is_pass_driven() ||
+            !r.program.logits_buf || r.program.pooled_buf || r.program.ctx.shape_probe ||
+            !brl::brt::detail::card_arena_sized(r.program)) return RAD_E_UNSUPPORTED;
+        pass.emplace(card->requested, cfg_, r.program, r.plan);
+        pass->path = brl::brt::CardPlanPass::Path{device_is_host(), ppc_ != nullptr,
+                                                  card->pipeline, broker_ != nullptr};
+        pass->ranks = static_cast<int>(ranks_.size());
+        pass->rank = r.index;
+        pass->device = r.device;
+        pass->selected_bus = card->selected_bus;
+        pass->identified_device = card->device;
+        pass->identified_bdf = card->bdf;
+    }
+#endif
     /* The budget is resolved once, for every rank, before any rank allocates. vram_budget_resolve
      * folds the smallest capacity with the largest program so one split fits every card, and
      * writes it into Config; per-rank resolution would let rank 1 measure a card rank 0 already
@@ -3355,6 +4048,10 @@ int Engine::plan() {
      * All inputs exist by now: declare() has run (buffer plan, KV groups), and every kernel init
      * has run, so code objects are resident and free VRAM is the steady-state reading. */
     std::vector<VramFacts> facts;
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+    int64_t threaded_batch_room = 0;
+#endif
+    bool try_fit_ram = false;
     {
         facts.reserve(ranks_.size());
         vram_fit_notice_.clear();
@@ -3375,7 +4072,38 @@ int Engine::plan() {
                 reserves.push_back(vram_budget_headroom_mib(cfg_, ri));
                 named.push_back(cfg_.card_headroom_mib.count(r->device) != 0);
             }
+#if defined(_WIN32)
+            if (pass) {
+                pass->card.rank = pass->rank;
+                pass->card.bdf = bdfs.front();
+                if (pass->card.bdf != pass->identified_bdf) return RAD_E_DEVICE;
+                pass->from_unix_ms = plan_report_unix_ms();
+            }
+            /* BRT W2 T3: the plan report's observation interval opens before the first reading. */
+            if (plan_cap_) {
+                plan_cap_->from_unix_ms = plan_report_unix_ms();
+                plan_cap_->to_unix_ms = -1;
+                plan_cap_->cards_read = false;
+                plan_cap_->cards.clear();
+                plan_cap_->last = {};
+            }
+#endif
             vram_others_read_ = read_vram_holders(bdfs);
+#if defined(_WIN32)
+            /* BRT W2 T3: each rank's card by the address just read for it; the rest below. */
+            if (plan_cap_) {
+                try {
+                    for (size_t ri = 0; ri < ranks_.size() && ri < bdfs.size(); ++ri) {
+                        brl::brt::CardReading c;
+                        c.rank = ranks_[ri]->index;
+                        c.bdf = bdfs[ri];
+                        plan_cap_->cards.push_back(std::move(c));
+                    }
+                } catch (...) {
+                    plan_cap_.reset();   /* optional: the report is left out, nothing else changes */
+                }
+            }
+#endif
             const std::string seen = vram_holders_report(cards, bdfs, vram_others_read_, reserves, named);
             if (!seen.empty()) RAD_INFO("device: %s", seen.c_str());
         }
@@ -3387,6 +4115,15 @@ int Engine::plan() {
         /* One checkpoint slot (every rank's shard) and the ranks' host activation arenas: pinned
          * after the tables are placed, outside every pool. */
         int64_t ck_slot = 0, host_arenas = 0;
+#if defined(_WIN32)
+        int64_t ck_probed = 0;
+        const char* ck_kind = nullptr;
+        /* BRT W2 (arena14 H1): each rank's host arena high-water mark, read as host_arenas reads it
+         * (capture only; host_arenas itself stays the raw sum). */
+        std::vector<int64_t> arena_marks;
+        static_assert(brl::brt::kHostArenaAlignUnit == static_cast<int64_t>(RAD_ALIGN_UNIT),
+                      "the capture rounds the host arenas as Arena::init does");
+#endif
         bool ngram_device = false, ngram_host = false;
         const int64_t ctx = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
         for (auto& r : ranks_) {
@@ -3399,10 +4136,27 @@ int Engine::plan() {
             {
                 RadStream q[2] = { nullptr, nullptr };
                 RadDeviceProps a{}, b{};
+#if defined(_WIN32)
+                bool measured = false;
+#endif
                 if (rad_stream_create(&q[0], 0) >= 0 && rad_dev_props(r->device, &a) >= 0 &&
                     rad_stream_create(&q[1], 0) >= 0 && rad_dev_props(r->device, &b) >= 0)
+#if defined(_WIN32)
+                {
+                    measured = (!pass && !threaded_) || (q[0] && q[1] && a.vram_bytes > 0 && a.vram_bytes == b.vram_bytes &&
+                                         a.vram_free >= 0 && b.vram_free >= 0 && a.vram_free <= a.vram_bytes &&
+                                         b.vram_free <= b.vram_bytes);
+                    if (measured) f.queue_bytes = std::max<int64_t>(a.vram_free - b.vram_free, 0);
+                }
+#else
                     f.queue_bytes = std::max<int64_t>(a.vram_free - b.vram_free, 0);
+#endif
                 for (RadStream s : q) if (s) rad_stream_destroy(s);
+#if defined(_WIN32)
+                if ((pass || threaded_) && brl::brt::attempt_monitor::failed()) return RAD_E_DEVICE;
+                if (pass && measured) ++card_observation::queue_pairs;
+                if ((pass || threaded_) && !measured) return RAD_E_DEVICE;
+#endif
             }
             f.n_queues = 2 + (r->program.scratch_regions > 1 ? 1 : 0);
             f.queue_scratch = 0;   /* set below, once props are read */
@@ -3415,8 +4169,19 @@ int Engine::plan() {
             /* The expert prefetch's stream, ring and buffers, when it can run: experts in a pinned
              * pool, one rank, not --deterministic, and a spare DMA engine (asked before the free
              * reading below, so its queue is already counted there). */
-            if (wf.routed && wf.expert_unit_max > 0 && !cfg_.deterministic && cfg_.tp == 1 &&
-                (cfg_.placement == "auto" || cfg_.placement == "expert_tiered") && rad_xp_supported(r->device)) {
+            const bool xp_candidate = wf.routed && wf.expert_unit_max > 0 && !cfg_.deterministic &&
+                cfg_.tp == 1 && (cfg_.placement == "auto" || cfg_.placement == "expert_tiered");
+            bool query_xp = xp_candidate;
+#if defined(_WIN32)
+            // Record capability even when this rank needs no prefetch bytes.
+            // Ask just once: a backend can create a queue on query.
+            if (pass) query_xp = true;
+#endif
+            const bool xp_supported = query_xp && rad_xp_supported(r->device);
+#if defined(_WIN32)
+            if (pass) card_xp = xp_supported;
+#endif
+            if (xp_candidate && xp_supported) {
                 /* Routed layers counted as Ctx::bind_routing does, including a head past the trunk. */
                 int64_t nl = r->program.meta.n_layers;
                 for (const WeightInfo& w : r->program.weights)
@@ -3425,8 +4190,42 @@ int Engine::plan() {
                 f.prefetch = xp_device_bytes(wf.expert_unit_max, nl);
             }
             RadDeviceProps props{};
+#if defined(_WIN32)
+            const int props_status = rad_dev_props(r->device, &props);
+            if (cfg_.tower_placement == TablePlacement::Disk &&
+                (props_status != RAD_OK || props.is_host_backend || props.unified || props.vram_bytes <= 0)) {
+                RAD_ERR("--vision-tower-placement disk requires a verified discrete Windows GPU");
+                return RAD_E_UNSUPPORTED;
+            }
+            if ((pass || threaded_) && (props_status != RAD_OK || props.unified || props.vram_bytes <= 0 ||
+                         props.vram_free < 0 || props.vram_free > props.vram_bytes)) return RAD_E_DEVICE;
+            if (pass) pass->planning_props = props;
+#else
             rad_dev_props(r->device, &props);
+#endif
             f.queue_scratch = rad_dev_resident_scratch_bytes(&props);
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+            if (threaded_ && (f.queue_bytes < 0 || f.queue_bytes > INT64_MAX / f.n_queues ||
+                              f.queue_scratch < 0 || f.queue_scratch > INT64_MAX - f.queue_bytes * f.n_queues))
+                return RAD_E_INVAL;
+#endif
+            if (cfg_.adaptive_vram_mib) {
+#if defined(_WIN32) && defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+                if (props_status != RAD_OK || props.is_host_backend || props.unified || broker_ ||
+                    ppc_ || threaded_ || card_attempt_ || cfg_.process_per_card || pipe_role() ||
+                    cfg_.vram_claim || ranks_.size() != 1 || cfg_.tp != 1 || !wf.routed ||
+                    cfg_.placement != "expert_tiered" || !VMem::supported() ||
+                    dev_desktop_room(r->device, props.vram_bytes) < 0) {
+                    RAD_ERR("--adaptive-vram-mib needs one standalone discrete Windows GPU with "
+                            "HIP virtual memory, DXGI counters and --placement expert_tiered");
+                    return RAD_E_UNSUPPORTED;
+                }
+                desktop_capacity_ = props.vram_bytes;
+#else
+                RAD_ERR("--adaptive-vram-mib requires the Windows HIP backend");
+                return RAD_E_UNSUPPORTED;
+#endif
+            }
             f.capacity = props.vram_bytes;
             f.free     = props.vram_free;
             /* Brilliance (issue #22): where Windows' counters show the card's free reading left
@@ -3475,11 +4274,51 @@ int Engine::plan() {
             /* A throwaway manager: plan_groups is configure()'s pure-arithmetic half and touches no
              * memory, and the real pool does not exist yet. */
             KVManager probe;
-            host_arenas += arena_host_bytes(r->program);
+            const int64_t arena_mark = arena_host_bytes(r->program);
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+            if (threaded_ && (arena_mark < 0 || arena_mark > INT64_MAX - host_arenas ||
+                              props.device_id != r->device || props.n_cu <= 0 ||
+                              facts.size() >= vram_others_read_.size() || !vram_others_read_[facts.size()].known))
+                return RAD_E_DEVICE;
+#endif
+#if defined(_WIN32)
+            if (arena_mark < 0 || arena_mark > INT64_MAX - host_arenas) return RAD_E_INVAL;
+#endif
+            host_arenas += arena_mark;
+#if defined(_WIN32)
+            if (plan_cap_) arena_marks.push_back(arena_mark);
+            const bool snapshot = drafter_window_snap(r->program);
+            probe.set_drafter_window_snapshot(snapshot);
+            if (pass) pass->drafter_snap = snapshot;
+#else
             probe.set_drafter_window_snapshot(drafter_window_snap(r->program));
+#endif
             if (declare_ring_windows(probe, r->program) == RAD_OK &&
                 probe.plan_groups(r->program.kv_groups, cfg_) == RAD_OK) {
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+                if (threaded_) {
+                    auto& shard = threaded_->geometry[facts.size()];
+                    shard = brl::brt::CardStoreGeometry::read(probe, snapshot);
+                    if (!shard || shard->slot > INT64_MAX - ck_slot) return RAD_E_INVAL;
+                }
+#endif
+#if defined(_WIN32)
+                if (probe.checkpoint_bytes() < 0 || probe.checkpoint_bytes() > INT64_MAX - ck_slot)
+                    return RAD_E_INVAL;
+#endif
                 ck_slot += probe.checkpoint_bytes();
+#if defined(_WIN32)
+                if (!ck_probed) ck_kind = checkpoint_kind(probe);
+                ++ck_probed;
+                if (pass) {
+                    if (ck_slot < 0) return RAD_E_INVAL;
+                    drafter_snapshot_planned = probe.drafter_window_snapshot();
+                    // Keep the original TP1 probe, including a valid empty window list.
+                    planned_store = brl::brt::CardStoreGeometry::read(probe, snapshot);
+                    if (!planned_store || planned_store->slot != ck_slot ||
+                        planned_store->snapped != drafter_snapshot_planned) return RAD_E_STATE;
+                }
+#endif
                 /* The budget must see the streamed plan before it sizes the pool: a streamed group's
                  * ceiling is max(ring, one layer of its context), not its whole cache
                  * (docs/KV-STREAMING.md §4.1). */
@@ -3521,6 +4360,20 @@ int Engine::plan() {
                 if (f.kv_one < fixed_up) f.kv_one = fixed_up;
                 kv_floor = std::max(kv_floor, f.kv_one);
             }
+#if defined(_WIN32)
+            if (threaded_ && (ck_probed != static_cast<int64_t>(facts.size() + 1) ||
+                              probe.stream_cost().groups != 0)) return RAD_E_STATE;
+            if (pass && (ck_probed != 1 || probe.stream_cost().groups != 0 ||
+                         brl::brt::kv_streaming_possible(cfg_))) return RAD_E_STATE;
+            if (pass && card_attempt_->allow_qwen_prefix) {
+                const bool expect_window = !brl::brt::detail::card_mtp_prefix(cfg_);
+                if (snapshot != expect_window || drafter_snapshot_planned != expect_window || ck_slot <= 0 ||
+                    ctx != brl::brt::CardPrefix::context || cfg_.prefix_cache_mib != kCardPrefixMiB ||
+                    probe.plans().size() != r->program.kv_groups.size()) return RAD_E_STATE;
+                pass->prefix = brl::brt::CardPrefix::read(probe);
+                if (!pass->prefix || !card_prefix_sizes(probe, *pass->prefix)) return RAD_E_STATE;
+            }
+#endif
             /* The step batch's device staging, reserved by the scheduler after this split: block
              * tables for max_seqs sequences at max_ctx, media staging for max_tok encoder rows.
              * State-index widths come from the probe, as the scheduler takes them from the
@@ -3531,14 +4384,31 @@ int Engine::plan() {
                 if (w > 0) kg.g[i].sidx_width = w;
             }
             int64_t step_host = 0;
+            BatchBuilder::DeviceRegions* regions = nullptr;
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+            BatchBuilder::DeviceRegions requests{};
+            if (threaded_) regions = &requests;
+#endif
             f.staging = r->program.is_generator()       ? gen::Driver::device_bytes(r->program)
                       : r->program.is_audio_generator() ? gen::AudioDriver::device_bytes(r->program)
                       : r->program.is_video_generator() ? gen::VideoDriver::device_bytes(r->program)
                       : r->program.is_image_filter() ? gen::FilterDriver::device_bytes(r->program)
                       : r->program.is_shape_generator() ? gen::ShapeDriver::device_bytes(r->program)
                       : r->program.is_restoration()    ? gen::RestorationDriver::device_bytes(r->program, rad_tools_encode_geom(plugins_))
-                                                        : BatchBuilder::device_bytes(r->program, cfg_, kg, &step_host);
+                                                        : BatchBuilder::device_layout(r->program, cfg_, kg, &step_host, regions);
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+            if (threaded_) {
+                const auto room = brl::brt::thread_budget::batch_room(requests, f.staging);
+                if (!room) return RAD_E_INVAL;
+                // The shared builder uses the same geometry on every card.
+                // Keep the largest per-layout room, even if raw sizes tie.
+                threaded_batch_room = std::max(threaded_batch_room, *room);
+            }
+#endif
             if (f.staging < 0) return RAD_E_INVAL;
+#if defined(_WIN32)
+            if ((pass || threaded_) && (step_host <= 0 || !f.staging || f.prefetch < 0)) return RAD_E_INVAL;
+#endif
             late_step_bytes_ = std::max(late_step_bytes_, f.staging);
             late_step_host_bytes_ = std::max(late_step_host_bytes_, step_host);
             int64_t lazy = r->program.scratch_regions > 1 ? f.queue_bytes : 0;
@@ -3547,6 +4417,12 @@ int Engine::plan() {
              * copy out, and counted in `lazy`, kept free for later). The cached groups are
              * settled later, so every paged group is counted (an upper bound), each with the
              * blocks an entry at the lcm of their block sizes holds (PrefixCache::entry_groups). */
+#if defined(_WIN32)
+            if (pass && pass->prefix) {
+                if (!brl::brt::detail::extra_add(f.staging, pass->prefix->device_limit()))
+                    return RAD_E_INVAL;
+            } else
+#endif
             if (cfg_.prefix_cache_mib > 0) {
                 int64_t entry = 0, bs = 0;
                 int ng = 0;
@@ -3576,6 +4452,35 @@ int Engine::plan() {
             late_lazy_bytes_ = std::max(late_lazy_bytes_, lazy);
             facts.push_back(f);
         }
+#if defined(_WIN32)
+        /* BRT W2 T3: each rank's own card as the budget read it above (no new reading), kept before
+         * ppc_fold_facts below makes facts[0] the job's fold (the least card's capacity, unified only
+         * where every card is). The integrated flag from start()'s identify_devices (dev_ids_), or
+         * unified memory; the card's dedicated VRAM; what other processes held, where known. */
+        auto record_budget = [&](brl::brt::CardReading& c, size_t ri) {
+            const int device = ranks_[ri]->device;
+            for (const DevId& id : dev_ids_)
+                if (id.device == device && id.bdf == c.bdf) {
+                    c.integrated_known = true;
+                    c.integrated = id.integrated;
+                }
+            brl::brt::record_card_budget(c, facts[ri].capacity, facts[ri].unified);
+            if (ri < vram_others_read_.size() && vram_others_read_[ri].known) {
+                c.others_known = true;
+                c.others = vram_holders_total(vram_others_read_[ri], facts[ri].capacity);
+            }
+        };
+        if (pass) {
+            record_budget(pass->card, 0);
+            if (!pass->card.integrated_known || pass->card.integrated ||
+                facts[0].host_reserve || facts[0].host_pinned) return RAD_E_DEVICE;
+        }
+        if (plan_cap_) {
+            for (size_t ri = 0; ri < plan_cap_->cards.size() && ri < ranks_.size() && ri < facts.size(); ++ri)
+                record_budget(plan_cap_->cards[ri], ri);
+            plan_cap_->cards_read = plan_cap_->cards.size() == ranks_.size();
+        }
+#endif
         /* Brilliance, PPC-1 (ppc4-engine): this process measured its own card; the job's facts
          * are folded into the one every process resolves the same split from, and the scalars
          * every rank contributes to are agreed (audit WP2-WP4). */
@@ -3603,6 +4508,18 @@ int Engine::plan() {
                                         ? expert_vram_floor_disk(wfs[i], eff_room)
                                         : expert_vram_floor(wfs[i], eff_room);
         }
+#if defined(_WIN32)
+        pending_pins = pending_kv_pins(ck_slot, std::max<int64_t>(0, cfg_.checkpoint_slots));
+        if (pending_pins < 0) {
+            // An explicit in-memory store can overflow before configure_kv gets to report it.
+            if (cfg_.prefix_cache && cfg_.checkpoint_dir.empty() && ck_slot > 0 &&
+                cfg_.checkpoint_slots > INT64_MAX / ck_slot)
+                return refuse_pinned_checkpoints(cfg_.checkpoint_slots, ck_slot, ck_kind,
+                                                 false, "no host has");
+            RAD_ERR("Windows host pin budget overflow while planning KV and checkpoint storage");
+            return RAD_E_INVAL;
+        }
+#endif
         /* Capped well below overflow, so the sums it joins stay defined: a store that large is
          * refused by name in configure_kv. Under --checkpoint-slots auto the store is sized in
          * configure_kv from the memory the tables leave, and the tables leave room for the fewest
@@ -3622,8 +4539,88 @@ int Engine::plan() {
                 ? (cfg_.handoff_pool_mib << 20) +
                       ParcelPool::parcels_for(cfg_.max_seqs) * std::min(ck_slot, ck_cap / 4096)
                 : 0;
-        const int64_t host_late = ck_store + host_arenas + handoff_host + late_step_host_bytes_ +
-                                  kld_logits_pin_bytes(cfg_.kld(), cfg_.max_tok, meta_.n_vocab);
+#if defined(_WIN32)
+#if defined(BRL_BRT_THREADED)
+        if (threaded_) {
+            const auto cost = brl::brt::thread_budget::store(ck_slot, cfg_.checkpoint_slots,
+                cfg_.prefix_cache, meminfo_bytes("MemTotal"), kCheckpointSlotsFloor);
+            if (!cost || ck_store == ck_cap || handoff_host ||
+                !brl::brt::card_bytes_fit({cost->limit, host_arenas, late_step_host_bytes_}))
+                return RAD_E_INVAL;
+            threaded_->store = *cost;
+        }
+#endif
+        const auto* prefix = pass && pass->prefix ? &*pass->prefix : nullptr;
+        const int64_t arena_pins = prefix ? brl::brt::host_arena_pin_bytes(host_arenas) : host_arenas;
+        if (pass && (ck_store == ck_cap || !card_pool_sizes(cfg_) ||
+                     (prefix && (cfg_.prefix_cache_mib != kCardPrefixMiB || ck_n != 32 || !ck_store)) ||
+                     !brl::brt::card_bytes_fit({ck_store, arena_pins, handoff_host, late_step_host_bytes_,
+                                                kld_logits_pin_bytes(cfg_.kld(), cfg_.max_tok, meta_.n_vocab),
+                                                cfg_.prefix_cache_mib * kMiB,
+                                                prefix ? prefix->live().index : 0})))
+            return RAD_E_INVAL;
+#endif
+        int64_t host_late = ck_store + host_arenas + handoff_host + late_step_host_bytes_ +
+                            kld_logits_pin_bytes(cfg_.kld(), cfg_.max_tok, meta_.n_vocab);
+#if defined(_WIN32)
+        if (pass) {
+            pass->probed = ck_probed;
+            pass->slot = ck_slot;
+            pass->store = ck_store;
+            pass->raw_arenas = host_arenas;
+            pass->host_late = host_late;
+            pass->staging = late_step_host_bytes_;
+            pass->step_device = late_step_bytes_;
+            pass->handoff = handoff_host;
+            pass->kl = kld_logits_pin_bytes(cfg_.kld(), cfg_.max_tok, meta_.n_vocab);
+            if (prefix) {
+                // Record the unmodified W2 inputs above. The downstream table
+                // and fit checks add the configured cap separately.
+                host_late += (arena_pins - host_arenas) + prefix->live().index;
+                card_attempt_->prefix = {host_late + brl::brt::CardPrefix::cap,
+                                         prefix->pageable(), prefix->device_limit()};
+            }
+        }
+        /* BRT W2 T3: the pins made after the tables that the host admission does not charge (it
+         * charges the pools, the towers and the batch staging), as bring-up sized them just above
+         * (the cards were kept before the PPC fold). One checkpoint slot is never the store: the
+         * store bring-up sized is recorded, and whether configure_kv pins that same store -- none,
+         * or a count given on the command line outside a PPC job. Under --checkpoint-slots auto
+         * the count is resolved later from the host's memory, and a PPC job takes the least count
+         * any rank resolved, so the figure is not the store then (nor the overflow cap, which
+         * configure_kv refuses by name). */
+        if (plan_cap_) {
+            plan_cap_->pins_read = true;
+            plan_cap_->checkpoint_slot = ck_slot;
+            plan_cap_->checkpoint_store = ck_store;
+            plan_cap_->checkpoint_store_fixed =
+                ck_store == 0 || (cfg_.checkpoint_slots >= 0 && !ppc_ && ck_store < ck_cap);
+            /* BRT W2 (arena14 H1): the arenas as Arena::init pins them, each rank's mark rounded up
+             * to RAD_ALIGN_UNIT, and the lump moved by the same bytes, so the late pins less the
+             * arenas stay as sized above. host_late keeps the raw sum. A mark not read, negative or
+             * past int64 leaves the pins not read, never a 0. */
+            brl::brt::capture_activation_pins(*plan_cap_, arena_marks, (int64_t)ranks_.size(), host_arenas,
+                                              host_late - late_step_host_bytes_);
+            /* BRT W2 G1: the typed facts the store above was sized from, for
+             * checkpoint_reservation_bound only (no new reading; the report does not read them). */
+            plan_cap_->checkpoint_facts_read = true;
+            plan_cap_->checkpoint_slots_given = cfg_.checkpoint_slots;
+            plan_cap_->checkpoint_on_disk = !cfg_.checkpoint_dir.empty();
+            plan_cap_->prefix_cache = cfg_.prefix_cache;
+            plan_cap_->ppc_job = ppc_ != nullptr;
+            plan_cap_->ranks = (int64_t)ranks_.size();
+            plan_cap_->checkpoint_probed = ck_probed;
+            plan_cap_->handoff_pins = handoff_host;
+            plan_cap_->kl_pins = kld_logits_pin_bytes(cfg_.kld(), cfg_.max_tok, meta_.n_vocab);
+            /* BRT W2 (arena14 C1): configure_kv pins the KV-stream host mirror later, sized with
+             * the settings after the fit, and nothing above sizes it. Only whether KV streaming is
+             * possible is recorded (--kv-resident still on after declare(), or a probe above that
+             * streamed), never a size: the report lists the mirror unknown, not a 0. */
+            plan_cap_->kv_stream_possible = brl::brt::kv_streaming_possible(cfg_);
+            /* Only BatchBuilder reports step_host. Driver device_bytes omits the host outputs. */
+            brl::brt::capture_generator_staging(*plan_cap_, ranks_);
+        }
+#endif
         /* The direction table was allocated in declare(); it is not part of the program, and
          * claiming its bytes back keeps a deployment that offers a vector planning against the
          * same card as one that does not (VramFacts::held_out). */
@@ -3650,13 +4647,17 @@ int Engine::plan() {
              * host cannot hold it; a placement asked for is refused. */
             const int64_t late = cfg_.prefix_cache_mib * ((int64_t)1 << 20) + host_late;
             const TablePlacement emb_first = cfg_.embedding_placement;
+            /* The towers pin what this process does not hold yet, which depends on whether the
+             * embedding takes their lookup tables. */
+            int64_t tw_pin[2] = { 0, 0 };
+            if (cfg_.tower_placement == TablePlacement::Ram) {
+                RAD_TRY(tower_need(wfs, TablePlacement::Vram, &tw_pin[0]));
+                RAD_TRY(tower_need(wfs, TablePlacement::Ram, &tw_pin[1]));
+            }
             auto pin_for = [&](bool emb) {
-                const TablePlacement at = emb ? TablePlacement::Ram : TablePlacement::Vram;
-                int64_t pin = late;
-                for (size_t i = 0; i < wfs.size(); ++i) {
-                    if (emb) pin += emb_bytes[i];
-                    if (cfg_.tower_placement == TablePlacement::Ram) pin += tower_pin_bytes(wfs[i], at);
-                }
+                int64_t pin = late + tw_pin[emb ? 1 : 0];
+                if (emb)
+                    for (size_t i = 0; i < wfs.size(); ++i) pin += emb_bytes[i];
                 return pin;
             };
             const bool emb_wanted = emb_first == TablePlacement::Ram;
@@ -3694,10 +4695,11 @@ int Engine::plan() {
             ask.max_tokens = (int64_t)cfg_.max_seqs * ctx;
             int64_t grant = 0;
             std::string why;
-            if (const int st = broker_->grant(ask, &grant, &why); st < 0) {
+            bool vram_shortfall = false;
+            if (const int st = broker_->grant(ask, &grant, &why, &vram_shortfall); st < 0) {
                 RAD_ERR("model %s: the fleet has no room for it: %s", cfg_.served_model_name.c_str(),
                         why.c_str());
-                return st;
+                return {st, vram_shortfall};
             }
             /* All that was counted on still has to be there. */
             if (!broker_->host_pools_room()) {
@@ -3734,8 +4736,14 @@ int Engine::plan() {
             }
         }
         /* Brilliance: KL mode's pinned logits buffer is a late pin too (kld_logits_pin_bytes). */
-        RAD_TRY(resolve_table_placement(facts, emb_bytes, wfs, kv_floor, ngram_bytes,
-                                        ngram_device, ngram_host, host_late));
+        const auto tables = resolve_table_placement(facts, emb_bytes, wfs, kv_floor, ngram_bytes,
+                                                    ngram_device, ngram_host, host_late);
+        if (tables.code < 0) return tables;
+#if defined(_WIN32)
+        if (pass && (!card_pool_sizes(cfg_) || cfg_.ngram_resolved == TablePlacement::Ram ||
+                     (cfg_.tower_resolved == TablePlacement::Ram && card_attempt_->tower_discount)))
+            return RAD_E_UNSUPPORTED;
+#endif
         /* --draft-expert-placement host: the drafter's experts are pinned in the host pool before
          * the strategy runs, so they leave the elastic plane the card must hold and the pool must
          * have room for them on top of the trunk's spill. The pool grows here, before the split,
@@ -3752,6 +4760,11 @@ int Engine::plan() {
             if (draft_max > 0) {
                 /* The pool grows by the drafter's bytes, and each rank's floor is recomputed
                  * against that room with the drafter out of the plane the card places. */
+#if defined(_WIN32)
+                if (pass && !brl::brt::card_bytes_fit({cfg_.host_pool_total_mib() * MiB, draft_max, MiB - 1,
+                                                       host_late, cfg_.prefix_cache_mib * MiB, tower_pin_}))
+                    return RAD_E_INVAL;
+#endif
                 const int64_t add = align_up(draft_max, MiB) / MiB;
                 cfg_.host_pool_mib += add;
                 for (size_t i = 0; i < facts.size(); ++i) {
@@ -3793,7 +4806,7 @@ int Engine::plan() {
             for (VramFacts& f : facts) f.statics += ngram_bytes;
         if (cfg_.embedding_resolved == TablePlacement::Ram)
             for (size_t i = 0; i < facts.size(); ++i) facts[i].statics -= emb_bytes[i];
-        if (cfg_.tower_resolved == TablePlacement::Ram)
+        if (cfg_.tower_resolved == TablePlacement::Ram || cfg_.tower_resolved == TablePlacement::Disk)
             for (size_t i = 0; i < facts.size(); ++i)
                 facts[i].statics -= tower_pin_bytes(wfs[i], cfg_.embedding_resolved);
         if (facts.size() == 1 && !broker_ && !ppc_ && !device_is_host() && !vram_others_read_.empty() &&
@@ -3814,17 +4827,69 @@ int Engine::plan() {
             };
             const std::string arch = meta_.arch_id ? meta_.arch_id : "";
             const bool disk_safe = file_ && (arch == "qwen4exp" || arch == "inkling2");
+#if defined(_WIN32)
+            if (pass && wfs.front().routed && (arch == "inkling2" || arch == "qwen4exp")) {
+                auto& f = facts.front();
+                const auto& w = wfs.front();
+                const bool corrected = brl::brt::detail::card_resident_ceiling(cfg_, f, w.experts, w.expert_spare);
+                // 16g has no RAM store or disk expert tier. Price slab rounding
+                // and supplemental buffers before fitting the KV and mover ring.
+                // The actual slabs replace this temporary hold at admission.
+                if (arch == "qwen4exp" && cfg_.placement == "expert_tiered" &&
+                    cfg_.gpu_memory_mib == 14336 && cfg_.host_pool_mib == 8960 &&
+                    !cfg_.expert_ram_mib && !cfg_.weights_disk_tier && !cfg_.weights_file_relayout) {
+                    card_room_hold = 32 * kMiB;
+                    if (!brl::brt::detail::extra_add(f.staging, card_room_hold)) return RAD_E_INVAL;
+                }
+                RAD_INFO("W3 fit adjusted=%d payload=%lld spare=%lld floor=%lld ceiling=%lld hold=%lld",
+                         int(corrected), (long long)w.experts, (long long)w.expert_spare,
+                         (long long)f.expert_floor, (long long)f.experts, (long long)card_room_hold);
+            }
+            /* BRT W2 T3: what this one call changes, read around it (never from its notice). */
+            brl::brt::FitReading fit_read;
+            if (pass) ++card_observation::fits;
+            fit_read.ran = true;
+            fit_read.seqs_before = cfg_.max_seqs;
+            fit_read.ctx_before = cfg_.max_ctx;
+            fit_read.disk_before = cfg_.weights_disk_tier;
+#endif
+            bool fit_shortfall = false;
             const int fit = fit_busy_card(cfg_, facts.front(), wfs.front(),
-                                          vram_holders_total(vram_others_read_.front()),
-                                          disk_safe, size_cache, &vram_fit_notice_);
+                                          vram_holders_total(vram_others_read_.front(), facts.front().capacity),
+                                          disk_safe, size_cache, &vram_fit_notice_, &try_fit_ram,
+                                          &fit_shortfall);
+#if defined(_WIN32)
+            if (plan_cap_ || pass) {
+                fit_read.seqs_after = cfg_.max_seqs;
+                fit_read.ctx_after = cfg_.max_ctx;
+                fit_read.disk_after = cfg_.weights_disk_tier;
+                if (plan_cap_) plan_cap_->fit = fit_read;
+                if (pass) card_fit = fit_read;
+            }
+#endif
             if (fit < 0) {
                 RAD_ERR("%s", vram_fit_notice_.c_str());
-                return fit;
+                return {fit, fit_shortfall};
             }
+#if defined(_WIN32)
+            if (pass && !card_pool_sizes(cfg_)) return RAD_E_INVAL;
+            if (pass && pass->probe != brl::brt::CardProbeShape(cfg_)) {
+                RAD_ERR("W3 placement: the fit changed KV or batch geometry after sizing");
+                return RAD_E_UNSUPPORTED;
+            }
+#endif
             if (!vram_fit_notice_.empty()) {
                 std::string why;
-                const int64_t later = host_late + cfg_.prefix_cache_mib * kMiB;
-                const int64_t load_margin = std::max(kHostRamFloor + hb::Policy{}.staging_reserve, host_headroom_bytes());
+#if defined(_WIN32)
+                if (pass && !brl::brt::card_bytes_fit({cfg_.host_pool_total_mib() * kMiB, host_late,
+                                                       cfg_.prefix_cache_mib * kMiB, tower_pin_}))
+                    return RAD_E_INVAL;
+#endif
+                const int64_t later = host_late + cfg_.prefix_cache_mib * kMiB + tower_pin_;
+                int64_t load_margin = std::max(kHostRamFloor + hb::Policy{}.staging_reserve, host_headroom_bytes());
+#if defined(_WIN32)
+                if (prefix && !brl::brt::detail::extra_add(load_margin, prefix->pageable())) return RAD_E_INVAL;
+#endif
                 if (!lockable_room(cfg_.host_pool_total_mib() * kMiB, later,
                                    load_margin, false, &why)) {
                     RAD_ERR("The smaller GPU layout still needs more system memory: %s. "
@@ -3832,11 +4897,69 @@ int Engine::plan() {
                     return RAD_E_NOMEM;
                 }
                 cfg_.host_headroom_mib = std::max(kHostRamFloor / kMiB, cfg_.host_headroom_mib);
-                RAD_WARN("%s", vram_fit_notice_.c_str());
+                if (!try_fit_ram) RAD_WARN("%s", vram_fit_notice_.c_str());
             }
         }
+#if defined(_WIN32)
+        if (pass && (!card_fit.ran || !card_pool_sizes(cfg_))) return RAD_E_STATE;
+#endif
         VramBudget vb;
-        RAD_TRY(vram_budget_resolve(cfg_, facts, &vb));
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+        // DS1214 has separate device tables, routes and rounded HIP allocations
+        // beyond the ordinary split. Reserve two read windows of space while
+        // choosing expert residency. Price the actual spans against the
+        // original readings below, without spending the driver's headroom.
+        if (threaded_ && threaded_->inputs) {
+            auto sizing = facts;
+            constexpr int64_t extra = 64 * kMiB;
+            for (auto& f : sizing)
+                if (!brl::brt::detail::extra_add(f.staging, extra)) return RAD_E_INVAL;
+            RAD_INFO("threaded placement: keeping 64 MiB per rank for tables and allocation rounding");
+            if (const int st = vram_budget_resolve(cfg_, sizing, &vb); st < 0) return {st, true};
+        } else
+#endif
+        if (const int st = vram_budget_resolve(cfg_, facts, &vb); st < 0) return {st, true};
+#if defined(_WIN32)
+        if (card_room_hold) {
+            if (!pass || facts.size() != 1 || facts.front().staging < card_room_hold ||
+                vb.experts < facts.front().expert_floor || vb.kv < facts.front().kv_ceiling)
+                return RAD_E_NOMEM;
+            facts.front().staging -= card_room_hold;
+        }
+        if (card_attempt_ && card_attempt_->routed_weights_ceiling_mib) {
+            const auto& requested = card_attempt_->requested;
+            const auto limit = *card_attempt_->routed_weights_ceiling_mib;
+            if (!pass || facts.size() != 1 || wfs.size() != 1 || !wfs.front().routed ||
+                try_fit_ram || !vram_fit_notice_.empty() || !card_pool_sizes(cfg_) ||
+                requested.max_ctx != cfg_.max_ctx || requested.max_seqs != cfg_.max_seqs ||
+                requested.gpu_memory_mib != cfg_.gpu_memory_mib ||
+                requested.host_pool_mib != cfg_.host_pool_mib ||
+                requested.expert_ram_mib != cfg_.expert_ram_mib ||
+                requested.placement != cfg_.placement || cfg_.deterministic ||
+                !cfg_.weights_disk_tier || !cfg_.weights_file_relayout) return RAD_E_UNSUPPORTED;
+            const auto split = brl::brt::detail::card_split(cfg_, facts.front(), vb, limit);
+            if (!split) {
+                RAD_ERR("W3 routed split refused: need a binding ceiling and an expert-funded ring "
+                        "with full KV coverage");
+                return RAD_E_UNSUPPORTED;
+            }
+            vb.report = fmt("W3 routed planning only: ceiling=%lld MiB weights=%lld->%lld MiB "
+                            "ring=%lld->%lld bytes withheld=%lld bytes KV=%lld MiB grant=none",
+                            (long long)limit, (long long)cfg_.vram_weights_mib,
+                            (long long)split->weights_mib, (long long)vb.stage,
+                            (long long)split->stage, (long long)split->withheld,
+                            (long long)cfg_.vram_kv_mib);
+            if (card_attempt_->sink.split_evidence) return RAD_E_STATE;
+            card_attempt_->sink.split_evidence = brl::brt::CardPlacementSink::SplitEvidence{
+                cfg_.vram_weights_mib, vb.stage, split->weights_mib, split->stage, split->withheld,
+                cfg_.vram_kv_mib};
+            cfg_.vram_weights_mib = split->weights_mib;
+            vb.weights = split->weights;
+            vb.experts = split->experts;
+            vb.stage = split->stage;
+            vb.unusable = split->withheld;
+        }
+#endif
         xflex_claimed_ = vb.experts;
         if (!vb.report.empty()) RAD_INFO("%s", vb.report.c_str());
         decide("vram split",
@@ -3849,6 +4972,10 @@ int Engine::plan() {
             for (auto& r : ranks_) {
                 int64_t dev = 0;
                 arena_plan_bytes(r->program, &dev, nullptr);
+#if defined(_WIN32)
+                if (pass && !brl::brt::card_bytes_fit({dev, RAD_ALIGN_UNIT - 1, vb.stage}))
+                    return RAD_E_INVAL;
+#endif
                 r->program.arena_stage_off   = align_up(dev, RAD_ALIGN_UNIT);
                 r->program.arena_stage_bytes = vb.stage;
                 r->program.arena_bytes       = r->program.arena_stage_off + vb.stage;
@@ -4083,6 +5210,10 @@ int Engine::plan() {
             auto& r = ranks_[i];
             int64_t dev = 0;
             arena_plan_bytes(r->program, &dev, nullptr);
+#if defined(_WIN32)
+            if (pass && !brl::brt::card_bytes_fit({dev, RAD_ALIGN_UNIT - 1, rank_stage[i]}))
+                return RAD_E_INVAL;
+#endif
             r->program.arena_stage_off   = align_up(dev, RAD_ALIGN_UNIT);
             r->program.arena_stage_bytes = rank_stage[i];
             r->program.arena_bytes       = r->program.arena_stage_off + rank_stage[i];
@@ -4104,125 +5235,14 @@ int Engine::plan() {
             }
     }
 
-    /* Brilliance: with routed experts kept off the cards by the file or RAM tier, the host must
-     * hold every rank's pinned pool, the RAM store and the relayout inputs beside 6 GiB free
-     * (kHostRamFloor).
-     * Checked from the budgets before any pool is pinned (the store's budget bounds what the plan
-     * will hold), and again from the plans before the store is filled (load_weights). */
-    const bool expert_tiers = cfg_.weights_file_relayout || cfg_.expert_ram_mib > 0;
-    if (expert_tiers && !cfg_.weights_disk_tier) {
-        RAD_ERR("%s reads routed experts through the file tier, which --weights-disk-tier turns on",
-                cfg_.expert_ram_mib > 0 ? "--expert-ram-mib" : "--weights-file-relayout");
-        return RAD_E_INVAL;
-    }
-    int64_t pool_pins = 0;
-    for (const Config& rank : rank_cfg_) pool_pins += rank.host_pool_total_mib() * kMiB;
-    if (late_step_host_bytes_ > INT64_MAX - pool_pins) return RAD_E_INVAL;
-    const int64_t planned_pins = pool_pins + late_step_host_bytes_;
-    if (expert_tiers || cfg_.plan_only) {
-        /* This process's ranks (all of them in one process; one in a job's rank process, whose
-         * job-wide check is the PINS agreement below). */
-        const int nl = (int)ranks_.size();
-        const int64_t ram = (int64_t)nl * cfg_.expert_ram_mib * ((int64_t)1 << 20);
-        if (cfg_.plan_only) {
-            /* Brilliance (ppc6): the advisor's figures, whatever the verdict. */
-            plan_fig_.shape = ppc_ ? "ppc" : "one";
-            plan_fig_.world = cfg_.tp;
-            plan_fig_.pins = pool_pins;
-            RAD_INFO("host plan: %lld pool bytes + %lld shared batch staging bytes",
-                     (long long)pool_pins, (long long)late_step_host_bytes_);
-            plan_fig_.prefix_tier = cfg_.prefix_cache_mib * ((int64_t)1 << 20);
-            plan_fig_.ram_store = ram;
-            const bool device_budget = cfg_.tp == 1 && !device_is_host();
-            if (device_budget) {
-                plan_fig_.max_model_len = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
-                plan_fig_.max_num_seqs = cfg_.max_seqs;
-            }
-            plan_fig_.ranks.clear();
-            for (size_t i = 0; i < ranks_.size(); ++i) {
-                const auto& r = *ranks_[i];
-                const auto& c = rank_cfg_[i];
-                ppc::RankFigures rf;
-                rf.rank = r.index;
-                rf.pool_budget = c.host_pool_total_mib() * kMiB;
-                if (device_budget) {
-                    rf.bdf = dev_pci_address(r.device);
-                    rf.integrated = dev_integrated(r.device) || facts[i].unified;
-                    rf.weights_pool_bytes = c.vram_weights_mib * kMiB;
-                    rf.kv_budget_bytes = c.vram_kv_mib * kMiB;
-                    // The final arena already includes the prefill staging ring, when declared.
-                    rf.arena_and_scratch_bytes = arena_plan_bytes(r.program, nullptr, nullptr);
-                    rf.batch_and_tier_staging_bytes = facts[i].staging;
-                    rf.expert_prefetch_bytes = facts[i].prefetch;
-                }
-                plan_fig_.ranks.push_back(rf);
-            }
-        }
-        const int rc = expert_tier_admission(cfg_, planned_pins, ram,
-                                             expert_tiers ? relay_scratch_bound(nl) : 0,
-                                             "before the pools", &plan_fig_.refusal,
-                                             &plan_fig_.proc_cap, &plan_fig_.avail);
-        if (rc < 0) {
-            if (cfg_.plan_only) RAD_ERR("--plan-only: stopped before loading: the host admission "
-                                        "refused the budgets");
-            return rc;
-        }
-    }
-
-    /* Brilliance, PPC-1 (ppc4-engine): the job's admission (PINS, core/ppc/job.h) before any
-     * pool is pinned: every rank posts its plan and every rank reaches the same verdict. */
-    if (ppc_) {
-        /* Brilliance (ppcdraft-041): the loader's own pins (its upload ring, its sweep ring and
-         * the sweep's staging windows) are made while every pool is already pinned. Planned here,
-         * an over-large pool is refused before anything is pinned; unplanned, the job ledger
-         * refused the staging windows mid-load (2026-12-06, ERNIE with DSpark at a 79 GiB pool:
-         * 6.97 GiB of the job limit left beside the pools, "the upload ... failed: device error"). */
-        RAD_TRY(ppc_admit(pool_pins, std::max(kLoaderPinBound, late_step_host_bytes_),
-                          cfg_.expert_ram_mib * ((int64_t)1 << 20),
-                          expert_tiers ? relay_scratch_bound(1) : 0));
-    }
-    /* B-03: every rank's pinned host pool is allocated inside the configure below; the phase
-     * runs from the first rank's configure to the loop's end. */
-    const uint64_t t_pin = rad_mono_ns();
 #if defined(_WIN32)
-    if (!expert_tiers && !cfg_.plan_only && !device_is_host() && late_step_host_bytes_ > 0) {
-        std::string why;
-        if (!lockable_room(late_step_host_bytes_, pool_pins, kHostRamFloor, false, &why)) {
-            RAD_ERR("step batch staging: refused before the pools: %s", why.c_str());
-            return RAD_E_NOMEM;
-        }
-    }
-    if (const int status = admit_pool_commit(cfg_, rank_cfg_, late_step_host_bytes_); status != RAD_OK)
-        return status;
+    if (pass && (rank_cfg_.size() != 1 || facts.size() != 1 || !card_pool_sizes(rank_cfg_[0]) ||
+                 rank_cfg_[0].vram_weights_mib != cfg_.vram_weights_mib ||
+                 !brl::brt::detail::card_arena_sized(pass->program))) return RAD_E_STATE;
 #endif
-
-    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+    auto plan_rank = [&](size_t ri) {
         auto& r = ranks_[ri];
-        /* This rank's own split: cfg_ field for field unless the block above re-split it. */
         const Config& rc = rank_cfg_[ri];
-        LogRank lr(r->index);
-        /* This thread runs every rank's setup in turn, and rad_dev_alloc uses the current device,
-         * so bind the rank's device before allocating anything for it. */
-        RAD_TRY(rad_dev_set(r->device));
-        RadDeviceProps props{};
-        rad_dev_props(r->device, &props);
-
-        /* Every pool is budgeted explicitly, with no profiling pass or utilisation fraction
-         * (spec §6). Pools refuses by name and amount rather than shrinking anything.
-         * Brilliance: --plan-only plans against the same split without allocating it. */
-        if (!cfg_.plan_only) {
-            int s;
-            {
-                TpCardPause pause({ r->device });
-                s = r->pools.configure(rc, props.vram_bytes);
-            }
-            RAD_INFO("pools:\n%s", r->pools.fit_report().c_str());
-            if (s < 0) {
-                report_pool_refusal(r->index, r->device, r->pools, rc);
-                return s;
-            }
-        }
-
         /* Under TP the placement unit is a weight shard, so each rank plans against its own
          * card's budget (spec §5.3), the split its pools were given. */
         PlannerInput in{};
@@ -4258,10 +5278,515 @@ int Engine::plan() {
         in.file_relayout = file_ != nullptr;
         in.host_backend = device_is_host();
         Planner planner(in);
-        const int s = planner.plan(&r->plan);
+#if defined(_WIN32)
+        if (card_attempt_) ++card_observation::placements;
+#endif
+        return planner.plan(&r->plan);
+    };
+
+#if defined(_WIN32)
+    bool placed_early = false;
+#endif
+    // Only the busy-card fallback needs the exact file tier before host admission. Planning
+    // uses the final rank budgets and the declared program, never an allocated pool.
+    if (try_fit_ram) {
+        auto& r = ranks_.front();
+#if defined(_WIN32)
+        std::optional<LogRank> log;
+        if (pass) {
+            log.emplace(r->index);
+            RAD_TRY(rad_dev_set(r->device));
+        }
+#endif
+        const int s = plan_rank(0);
+        if (s < 0) {
+            fputs(r->plan.report(r->program).c_str(), stderr);
+            return {s, r->plan.vram_shortfall};
+        }
+#if defined(_WIN32)
+        placed_early = true;
+        if (pass && !brl::brt::card_bytes_fit({r->plan.disk_bytes, kMiB - 1})) return RAD_E_INVAL;
+#endif
+        fit_expert_ram(cfg_, rank_cfg_.front(), r->plan);
+#if defined(_WIN32)
+        if (pass && fit_ram_store(cfg_)) {
+            card_fit.store_set = true;
+            card_fit.store_mib = cfg_.expert_ram_mib;
+        }
+        if (plan_cap_ && fit_ram_store(cfg_)) {   /* the store this fit set, by its own source */
+            plan_cap_->fit.store_set = true;
+            plan_cap_->fit.store_mib = cfg_.expert_ram_mib;
+        }
+#endif
+    }
+
+    /* Brilliance: with routed experts kept off the cards by the file or RAM tier, the host must
+     * hold every rank's pinned pool, the RAM store and the relayout inputs beside 6 GiB free
+     * (kHostRamFloor).
+     * Checked from the budgets before any pool is pinned (the store's budget bounds what the plan
+     * will hold), and again from the plans before the store is filled (load_weights). */
+    bool expert_tiers = cfg_.weights_file_relayout || cfg_.expert_ram_mib > 0;
+    if (expert_tiers && !cfg_.weights_disk_tier) {
+        RAD_ERR("%s reads routed experts through the file tier, which --weights-disk-tier turns on",
+                cfg_.expert_ram_mib > 0 ? "--expert-ram-mib" : "--weights-file-relayout");
+        return RAD_E_INVAL;
+    }
+#if defined(_WIN32)
+#if defined(BRL_BRT_THREADED)
+    if (threaded_) {
+        auto* const images = brl::brt::rank_images::active.load();
+        const auto refuse = [](const char* what) {
+            RAD_ERR("W5 placement refused: %s", what);
+            return RAD_E_UNSUPPORTED;
+        };
+        if (expert_tiers || threaded_->inputs || images) {
+            if (!expert_tiers || !threaded_->inputs || !images) return refuse("missing protected expert inputs");
+            if (!threaded_->inputs->consumed()) return refuse("input guards were not consumed");
+            if (!threaded_->inputs->matches(cfg_, threaded_->bdfs)) return refuse("effective layout changed");
+            if (!images->bound()) return refuse("unbound images");
+            if (cfg_.ngram_resolved != TablePlacement::Disk || !has_ngram_ || fit_ram_store(cfg_))
+                return refuse("need disk n-grams and a fixed expert store");
+        }
+        if (tower_pin_) return refuse("unaccounted host encoder tower");
+        if (pass || try_fit_ram || cfg_.ngram_resolved == TablePlacement::Ram)
+            return refuse("unsupported plan or table mode");
+        if (rank_cfg_.size() != ranks_.size() || facts.size() != ranks_.size() ||
+            !thread_shape || *thread_shape != brl::brt::CardProbeShape(cfg_))
+            return refuse("rank count or probe shape changed");
+        int64_t total = 0;
+        for (const auto& c : rank_cfg_)
+            if (!card_pool_sizes(c) || *thread_shape != brl::brt::CardProbeShape(c) ||
+                !brl::brt::detail::extra_add(total, c.host_pool_total_mib() * kMiB)) return RAD_E_INVAL;
+        if (!brl::brt::card_bytes_fit({total, late_step_host_bytes_, kHostMiscAllowance, kHostRamFloor}))
+            return RAD_E_INVAL;
+    }
+#endif
+    const auto* df2 = pass && pass->prefix ? &card_attempt_->prefix : nullptr;
+    if (pass && (!card_pool_sizes(cfg_) || !card_pool_sizes(rank_cfg_[0]) ||
+                 (df2 && (cfg_.prefix_cache_mib != kCardPrefixMiB ||
+                          rank_cfg_[0].prefix_cache_mib != kCardPrefixMiB)) ||
+                 !brl::brt::card_bytes_fit({rank_cfg_[0].host_pool_total_mib() * kMiB, tower_pin_,
+                                            df2 ? df2->pending : late_step_host_bytes_}))) return RAD_E_INVAL;
+#endif
+    int64_t pool_pins = 0;
+    for (const Config& rank : rank_cfg_) pool_pins += rank.host_pool_total_mib() * kMiB;
+    /* Brilliance: the encoder towers under --vision-tower-placement ram are pinned outside the
+     * pools, once a process (mem/tower_share.h); what this process does not hold yet is counted
+     * here once, where each rank's pool used to hold its own copy. */
+    pool_pins += tower_pin_;
+    if (late_step_host_bytes_ > INT64_MAX - pool_pins) return RAD_E_INVAL;
+    const int64_t planned_pins = pool_pins + late_step_host_bytes_;
+#if defined(_WIN32)
+    // The legacy host check adds the store and relay, then pins and misc.
+    // Check the largest store first. A failed sum is never a disk fallback.
+    // Keep planned_pins unchanged for W2 replay.
+    if (pass && !brl::brt::card_bytes_fit({pool_pins, df2 ? df2->pending : late_step_host_bytes_,
+                                            cfg_.expert_ram_mib * kMiB, df2 ? df2->pageable : 0,
+                                            expert_tiers ? relay_scratch_bound(cfg_.tp) : 0,
+                                            kHostMiscAllowance, kHostRamFloor})) return RAD_E_INVAL;
+#endif
+    auto admit_tiers = [&](int64_t ram, const char* when) {
+        auto admit = [&](int64_t store) {
+#if defined(_WIN32)
+            /* BRT W2 T3: the inputs and verdict of each call, the last one kept, and the
+             * observation interval closed after its readings. */
+            HostAdmitTrace trace;
+            const bool from_plans = std::strcmp(when, "from the plans") == 0;
+            HostAdmitTrace* traced = plan_cap_ || (pass && from_plans) ? &trace : nullptr;
+#else
+            HostAdmitTrace* traced = nullptr;
+#endif
+            const int rc = expert_tier_admission_traced(cfg_, planned_pins, store,
+                                                        expert_tiers ? relay_scratch_bound(cfg_.tp) : 0,
+                                                        when, &plan_fig_.refusal, &plan_fig_.proc_cap,
+                                                        &plan_fig_.avail, traced);
+#if defined(_WIN32)
+            if (traced) {
+                trace.stage = from_plans ? brl::brt::VerdictStage::FromThePlans
+                                         : brl::brt::VerdictStage::BeforeThePools;
+                if (pass) {
+                    ++card_observation::final_reads;
+                    final_read.emplace(brl::brt::CardFinalReading{*pass, std::move(trace), plan_report_unix_ms()});
+                } else {
+                    plan_cap_->last = std::move(trace);
+                    plan_cap_->to_unix_ms = plan_report_unix_ms();
+                }
+            }
+#endif
+            return rc;
+        };
+        const int rc = admit(ram);
+#if defined(_WIN32)
+        if (pass && final_read && !final_read->host.taken) return int(RAD_E_STATE);
+#endif
+        if (rc >= 0 || !drop_fit_expert_ram(cfg_, rank_cfg_.front(), ranks_.front()->plan, vram_fit_notice_))
+            return rc;
+#if defined(_WIN32)
+        if (pass) card_fit.store_dropped = true;
+        if (plan_cap_) plan_cap_->fit.store_dropped = true;   /* BRT: the fit's store, dropped here */
+#endif
+        RAD_WARN("%s", vram_fit_notice_.c_str());
+        plan_fig_.ram_store = 0;
+        plan_fig_.refusal.clear();
+        expert_tiers = cfg_.weights_file_relayout;
+#if defined(_WIN32)
+        if (pass) return admit(0);   // even a disk-only fallback needs a real zero-store verdict
+#endif
+        return expert_tiers || cfg_.plan_only ? admit(0) : int(RAD_OK);
+    };
+    if (expert_tiers || cfg_.plan_only
+#if defined(_WIN32)
+        || threaded_
+#endif
+    ) {
+        /* This process's ranks (all of them in one process; one in a job's rank process, whose
+         * job-wide check is the PINS agreement below). */
+        const int nl = (int)ranks_.size();
+        int64_t ram;
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+        if (threaded_) {
+            const auto store = brl::brt::thread_budget::planned_store(nl, cfg_.expert_ram_mib,
+                planned_pins, expert_tiers ? relay_scratch_bound(cfg_.tp) : 0,
+                cfg_.prefix_cache_mib, cfg_.host_headroom_mib);
+            if (!store) return RAD_E_INVAL;
+            ram = *store;
+        } else
+#endif
+        {
+            ram = (int64_t)nl * cfg_.expert_ram_mib * ((int64_t)1 << 20);
+        }
+        if (cfg_.plan_only) {
+            /* Brilliance (ppc6): the advisor's figures, whatever the verdict. */
+            plan_fig_.shape = ppc_ ? "ppc" : "one";
+            plan_fig_.world = cfg_.tp;
+            plan_fig_.pins = pool_pins;
+            RAD_INFO("host plan: %lld pool bytes + %lld shared batch staging bytes",
+                     (long long)pool_pins, (long long)late_step_host_bytes_);
+            plan_fig_.prefix_tier = cfg_.prefix_cache_mib * ((int64_t)1 << 20);
+            plan_fig_.ram_store = ram;
+            const bool device_budget = cfg_.tp == 1 && !device_is_host();
+#if defined(_WIN32)
+            if (plan_cap_) plan_cap_->device_budget = device_budget;
+#endif
+            if (device_budget) {
+                plan_fig_.max_model_len = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
+                plan_fig_.max_num_seqs = cfg_.max_seqs;
+            }
+            plan_fig_.ranks.clear();
+            for (size_t i = 0; i < ranks_.size(); ++i) {
+                const auto& r = *ranks_[i];
+                const auto& c = rank_cfg_[i];
+                ppc::RankFigures rf;
+                rf.rank = r.index;
+                rf.pool_budget = c.host_pool_total_mib() * kMiB;
+                if (device_budget) {
+                    rf.bdf = dev_pci_address(r.device);
+                    rf.integrated = dev_integrated(r.device) || facts[i].unified;
+                    rf.weights_pool_bytes = c.vram_weights_mib * kMiB;
+                    rf.kv_budget_bytes = c.vram_kv_mib * kMiB;
+                    // The final arena already includes the prefill staging ring, when declared.
+                    rf.arena_and_scratch_bytes = arena_plan_bytes(r.program, nullptr, nullptr);
+                    rf.batch_and_tier_staging_bytes = facts[i].staging;
+                    rf.expert_prefetch_bytes = facts[i].prefetch;
+                }
+                plan_fig_.ranks.push_back(rf);
+            }
+        }
+        const int rc = admit_tiers(ram, "before the pools");
+        if (rc < 0) {
+            if (cfg_.plan_only) RAD_ERR("--plan-only: stopped before loading: the host admission "
+                                        "refused the budgets");
+            return rc;
+        }
+    }
+
+    if (try_fit_ram && fit_ram_store(cfg_)) RAD_WARN("%s", vram_fit_notice_.c_str());
+
+    /* Brilliance, PPC-1 (ppc4-engine): the job's admission (PINS, core/ppc/job.h) before any
+     * pool is pinned: every rank posts its plan and every rank reaches the same verdict. */
+    if (ppc_) {
+        /* Brilliance (ppcdraft-041): the loader's own pins (its upload ring, its sweep ring and
+         * the sweep's staging windows) are made while every pool is already pinned. Planned here,
+         * an over-large pool is refused before anything is pinned; unplanned, the job ledger
+         * refused the staging windows mid-load (2026-12-06, ERNIE with DSpark at a 79 GiB pool:
+         * 6.97 GiB of the job limit left beside the pools, "the upload ... failed: device error"). */
+#if defined(_WIN32)
+        // Each process posts its own shard. Loader rings and checkpoint
+        // storage peak at different phases of the load.
+        const int64_t later = pending_pins;
+#else
+        const int64_t later = late_step_host_bytes_;
+#endif
+        RAD_TRY(ppc_admit(pool_pins, std::max(kLoaderPinBound, later),
+                          cfg_.expert_ram_mib * ((int64_t)1 << 20),
+                          expert_tiers ? relay_scratch_bound(1) : 0));
+    }
+    /* B-03: every rank's pinned host pool is allocated inside the configure below; the phase
+     * runs from the first rank's configure to the loop's end. */
+    const uint64_t t_pin = rad_mono_ns();
+#if defined(_WIN32)
+    if (!cfg_.plan_only) {
+        RAD_INFO("startup: preparing memory pools");
+        (void)brl::brt::flush_startup_log();
+    }
+    if (df2) {
+        const auto& rank = rank_cfg_.front();
+        const int64_t vram = (rank.vram_weights_mib + rank.vram_kv_mib) * kMiB;
+        int64_t pages = cfg_.expert_ram_mib * kMiB;
+        if (expert_tiers && !brl::brt::detail::extra_add(pages, relay_scratch_bound(cfg_.tp)))
+            return RAD_E_INVAL;
+        RAD_TRY(card_prefix_room(*df2, host_headroom_bytes(), pool_pins, vram, pages, kHostMiscAllowance));
+    }
+    // Loader staging and the final KV layout have separate peaks. Check
+    // the latter even for a dense model with no expert tiers or batch pins.
+    const int64_t pending = df2 ? df2->pending : pending_pins;
+    if (!device_is_host()) {
+        std::string why;
+        if (!lockable_room(pending, pool_pins, host_margin_bytes(), false, &why)) {
+            plan_fig_.refusal = "host pools and pending KV allocations: " + why;
+            RAD_ERR("step batch staging: refused before the pools: %s", plan_fig_.refusal.c_str());
+            return RAD_E_NOMEM;
+        }
+    }
+    if (const int status = admit_pool_commit(cfg_, rank_cfg_, pool_pins, pending);
+        status != RAD_OK)
+        return status;
+#if defined(BRL_BRT_THREADED)
+    // Only the protected DS1214 pair can reach expert pricing. Both final
+    // plans are required. Never retry a pair as ordinary ranks.
+    if (threaded_ && cfg_.tp == 2 && expert_tiers) {
+        namespace rt = brl::brt;
+        auto& t = *threaded_;
+        if (ranks_.size() != 2 || !cfg_.weights_file_relayout || cfg_.expert_ram_mib <= 0 ||
+            fit_ram_store(cfg_)) return RAD_E_UNSUPPORTED;
+        if (!ranks_[0] || !ranks_[1] || !thread_shape || !vocab_ || !file_ || !file_->is_open() ||
+            !t.reader.ready() || !file_->check_main(&t, rt::RankEngine::main_file)) return RAD_E_STATE;
+        const auto& ids = vocab_->eog();
+        if (ids.size() > INT32_MAX || std::any_of(ids.begin(), ids.end(), [&](auto id) {
+                return id < 0 || id >= meta_.n_vocab;
+            })) return RAD_E_INVAL;
+        int64_t ram = 0;
+        for (size_t i = 0; i < ranks_.size(); ++i) {
+            if (stop_requested_.load() || rt::attempt_monitor::failed()) return RAD_E_CANCELLED;
+            auto& r = *ranks_[i];
+            const auto& c = rank_cfg_[i];
+            LogRank log(r.index);
+            RAD_TRY(rad_dev_set(r.device));
+            const int rc = plan_rank(i);
+            if (rc < 0) return {rc, r.plan.vram_shortfall};
+            if (r.index != static_cast<int>(i) || c.host_headroom_mib != cfg_.host_headroom_mib ||
+                c.expert_ram_mib != cfg_.expert_ram_mib || r.plan.ram_bytes > c.expert_ram_mib * kMiB ||
+                !rt::detail::extra_add(ram, r.plan.ram_bytes) || r.plan.disk_bytes < 0 ||
+                (!r.plan.ram_bytes && !r.plan.disk_bytes)) return RAD_E_UNSUPPORTED;
+            RAD_TRY(plan_check_weights_pool(r.plan, c.vram_weights_mib * kMiB));
+        }
+        placed_early = true;
+        if (!rt::card_bytes_fit({planned_pins, ram, relay_scratch_bound(cfg_.tp),
+                                 kHostMiscAllowance, kHostRamFloor})) return RAD_E_INVAL;
+        RAD_TRY(admit_tiers(ram, "from the plans"));
+        hb::Policy policy;
+        policy.floor = std::max(policy.floor, host_headroom_bytes());
+        auto* const images = rt::rank_images::active.load();
+        if (!t.inputs || !t.inputs->consumed() || !t.inputs->matches(cfg_, t.bdfs) ||
+            !images || !images->bound() || side_ || ext_ || ckpt_ || !reg_ || plugins_.registry != reg_.get() ||
+            stop_requested_.load() || !file_->check_main(&t, rt::RankEngine::main_file) ||
+            !t.admit_pages(ranks_, rank_cfg_, facts, *thread_shape, *file_, ids,
+                           cfg_, plugins_, has_ngram_,
+                           threaded_batch_room, late_step_host_bytes_, policy, stop_requested_) ||
+            !t.hold.page_plan()) {
+            RAD_ERR("W5 protected pair admission refused before pool allocation");
+            return RAD_E_STATE;
+        }
+    } else if (threaded_) {
+        namespace rt = brl::brt;
+        auto& t = *threaded_;
+        rt::Request request;
+        request.what = "private threaded engine";
+        request.ranks.resize(ranks_.size());
+        std::vector<rt::RankProbe::Final> final;
+        rt::card_loader::scratch_detail::Largest outputs;
+        int64_t weights = 0, ram = 0;
+        const auto& ids = vocab_->eog();
+        if (ids.size() > INT32_MAX || std::any_of(ids.begin(), ids.end(), [&](auto id) {
+                return id < 0 || id >= meta_.n_vocab;
+            })) return RAD_E_INVAL;
+        const auto eog = std::max<int64_t>(1, static_cast<int64_t>(ids.size())) * 4;
+        for (size_t i = 0; i < ranks_.size(); ++i) {
+            auto& r = *ranks_[i];
+            LogRank log(r.index);
+            RAD_TRY(rad_dev_set(r.device));
+            const int rc = plan_rank(i);
+            if (rc < 0) return {rc, r.plan.vram_shortfall};
+            int64_t reserve = 0;
+            if (r.index != static_cast<int>(i) || !rt::detail::extra_add(ram, r.plan.ram_bytes) ||
+                rank_cfg_[i].host_headroom_mib != cfg_.host_headroom_mib ||
+                !t.price(r, rank_cfg_[i], facts[i], threaded_batch_room, eog,
+                         request.ranks[i], reserve, outputs, weights)) {
+                RAD_ERR("W5 rank %zu has incomplete or unsupported placement", i);
+                return RAD_E_UNSUPPORTED;
+            }
+            final.push_back({{r.index, r.device, dev_pci_address(r.device)}, reserve});
+        }
+        placed_early = true;
+        RAD_TRY(admit_tiers(ram, "from the plans"));
+        if (!outputs.sum(rt::card_loader::worker_limit, t.loader.scratch.output)) return RAD_E_INVAL;
+        t.loader.tracking = rt::card_loader::scratch_detail::pages(
+            weights * static_cast<int64_t>(sizeof(rt::card_loader::Buffer)));
+        const auto peak = t.loader.peak();
+        auto& shared = request.ranks.front();
+        if (!peak || (weights && !t.loader.tracking) ||
+            !rt::detail::extra_add(shared.pinned, late_step_host_bytes_) ||
+            !rt::detail::extra_add(shared.pinned, peak->new_pins())) return RAD_E_INVAL;
+        shared.misc = kHostMiscAllowance;
+        shared.pageable = peak->new_pageable;
+        if (t.store.tagged) shared.checkpoint_pin_bound = t.store.limit;
+        else if (!rt::detail::extra_add(shared.pinned, t.store.limit)) return RAD_E_INVAL;
+        hb::Policy policy;
+        policy.floor = std::max(policy.floor, host_headroom_bytes());
+        if (stop_requested_.load() || !file_->check_main(&t, rt::RankEngine::main_file) ||
+            !t.admit(request, final, policy)) return RAD_E_STATE;
+    }
+#endif
+#endif
+
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        auto& r = ranks_[ri];
+        /* This rank's own split: cfg_ field for field unless the block above re-split it. */
+        const Config& rc = rank_cfg_[ri];
+        LogRank lr(r->index);
+        /* This thread runs every rank's setup in turn, and rad_dev_alloc uses the current device,
+         * so bind the rank's device before allocating anything for it. */
+        RAD_TRY(rad_dev_set(r->device));
+        RadDeviceProps props{};
+#if defined(_WIN32)
+        const int props_status = rad_dev_props(r->device, &props);
+#if defined(BRL_BRT_THREADED)
+        const auto pins_before = threaded_ ? threaded_->pins() : 0;
+        if (threaded_ && (stop_requested_.load() || !threaded_->running() || pins_before < 0 ||
+                          !threaded_->hold.matches(ri, r->index, r->device) || props_status != RAD_OK ||
+                          props.unified || props.device_id != r->device || props.vram_bytes != facts[ri].capacity ||
+                          dev_pci_address(r->device) != threaded_->bdfs[ri])) return RAD_E_DEVICE;
+#endif
+        if (pass) {
+            if (props_status != RAD_OK || props.unified || props.vram_bytes != facts[ri].capacity ||
+                r->device != pass->device || r->index != pass->rank) return RAD_E_DEVICE;
+            if (!placed_early) {
+                const int s = plan_rank(ri);
+                if (s < 0) {
+                    fputs(r->plan.report(r->program).c_str(), stderr);
+                    return {s, r->plan.vram_shortfall};
+                }
+                placed_early = true;
+            }
+            if (card_attempt_->routed_weights_ceiling_mib &&
+                (!r->plan.dynamic || r->plan.strategy != Strategy::ExpertTiered ||
+                 rc.vram_weights_mib > *card_attempt_->routed_weights_ceiling_mib ||
+                 r->program.arena_stage_bytes <= 0)) return RAD_E_UNSUPPORTED;
+            RAD_TRY(plan_check_weights_pool(r->plan, rc.vram_weights_mib * kMiB));
+            if (r->plan.ram_bytes < 0 || r->plan.ram_bytes > rc.expert_ram_mib * kMiB)
+                return RAD_E_STATE;
+            // Additional dense guard. The fallback mutates both the store and
+            // the plan, so read the final settings, plan and relay only after it.
+            RAD_TRY(admit_tiers(r->plan.ram_bytes, "from the plans"));
+            if (!final_read || !final_read->host.taken || !final_read->host.ok) return RAD_E_STATE;
+            const brl::brt::CardPlacement placed{
+                *pass, rc, facts[ri], card_fit, placed_early, drafter_window_snap(r->program),
+                tower_pin_, expert_tiers ? relay_scratch_bound(cfg_.tp) : 0, {}};
+            ++card_observation::conversions;
+            const auto base = brl::brt::card_base_request(placed, *final_read);
+            if (!base.needs_coverage_and_admission) {
+                RAD_ERR("W3 placement [%s]: %s", base.code.c_str(), base.text.c_str());
+                return RAD_E_STATE;
+            }
+            // Mirror the later ct_open and oracle_open gates, without creating
+            // a context. A possible CPU tail is enough to exclude this path:
+            // actual pool ranges and worker eligibility are still unknown.
+            const char* tail = std::getenv("RADIANCE_CPU_TAIL");
+            const bool tail_requested = tail && std::atoi(tail) > 0;
+            const auto nonempty = [](const char* name) {
+                const char* value = std::getenv(name);
+                return value && *value;
+            };
+            const bool diagnostics = nonempty("RADIANCE_OP_REPEAT") || nonempty("RADIANCE_OP_ORACLE");
+            // Ctx::resolve_weight_table can still allocate on an undeclared
+            // miss. No refusal or incremental admission hook exists there.
+            const brl::brt::CardExtraFacts extra{
+                *pass, &r->sampler.config(), r->tok_buf, vocab_ ? &vocab_->eog() : nullptr,
+                tail_requested && !cfg_.deterministic, card_xp, diagnostics, brl::brt::CardTableMiss::Unknown};
+            const auto result = brl::brt::card_extras(placed, *final_read, extra);
+            RAD_INFO("W3 sampler n_vocab=%lld n_vocab_local=%lld token_handle=%u eog_read=%d eog_entries=%zu",
+                     (long long)extra.sampler->n_vocab, (long long)extra.sampler->n_vocab_local,
+                     (unsigned)extra.tokens, (int)(extra.eog != nullptr), extra.eog ? extra.eog->size() : size_t{0});
+            RAD_INFO("W3 observation base=ok grant=none cpu_tail_requested=%d cpu_tail_possible=%d "
+                     "xp_supported=%d prefetch_bytes=%lld op_diagnostics=%d profile_ops=%d table_miss=unknown",
+                     (int)tail_requested, (int)*extra.cpu_tail, card_xp ? (int)*card_xp : -1,
+                     (long long)placed.facts.prefetch, (int)diagnostics, (int)cfg_.profile_ops);
+            if (!result.sizes) {
+                RAD_WARN("W3 extras refused [%s]: %s. Table misses are unguarded. "
+                         "Declared components only, no coverage or grant.",
+                         result.code.c_str(), result.text.c_str());
+                report_card_components(extra);
+            }
+            card_attempt_->sink.observe_extras(placed, *final_read, extra, result);
+            // Publish once, after the final placement and before the sink can bind a store.
+            if (card_attempt_->sink.planned_store || !planned_store ||
+                planned_store->slot != base.needs_coverage_and_admission->slot ||
+                placed.drafter_snap != planned_store->requested) return RAD_E_STATE;
+            card_attempt_->sink.planned_store =
+                std::make_shared<const brl::brt::CardStoreGeometry>(std::move(*planned_store));
+            // Only the private dense test owns a live reservation. Observers stop here.
+            const int status = card_attempt_->sink.before_pools(
+                *base.needs_coverage_and_admission, placed, *final_read, *file_, drafter_snapshot_planned);
+            if (status < 0) return status;
+            if (status != RAD_OK || expert_tiers || cfg_.tp != 1 || cfg_.plan_only ||
+                !card_attempt_->sink.dense_load_granted()) return RAD_E_UNSUPPORTED;
+        }
+#else
+        rad_dev_props(r->device, &props);
+#endif
+
+        /* Every pool is budgeted explicitly, with no profiling pass or utilisation fraction
+         * (spec §6). Pools refuses by name and amount rather than shrinking anything.
+         * Brilliance: --plan-only plans against the same split without allocating it. */
+        if (!cfg_.plan_only) {
+            int s;
+            {
+                TpCardPause pause({ r->device });
+#if defined(_WIN32)
+                if (card_attempt_) ++card_observation::configures;
+#endif
+                s = r->pools.configure(rc, props.vram_bytes);
+            }
+            RAD_INFO("pools:\n%s", r->pools.fit_report().c_str());
+            if (s < 0) {
+                const bool vram = report_pool_refusal(r->index, r->device, r->pools, rc);
+                return {s, vram};
+            }
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+            if (threaded_) {
+                auto& t = *threaded_;
+                const auto host = rc.host_pool_noncoherent && rc.deterministic
+                    ? 0 : rc.host_pool_total_mib() * kMiB;
+                const auto now = t.pins();
+                if (!t.running() || !r->pools.configured() || r->pools.kv().elastic() ||
+                    !r->pools.weights().base() || !r->pools.kv().base() ||
+                    r->pools.weights().bytes() != rc.vram_weights_mib * kMiB ||
+                    r->pools.kv().bytes() != rc.vram_kv_mib * kMiB ||
+                    dev_owner_bytes(owner_, r->device) - t.before[ri] != t.pools[ri] ||
+                    now < pins_before || now - pins_before != host ||
+                    !t.hold.backed(ri, t.pools[ri], host)) return RAD_E_STATE;
+            }
+#endif
+        }
+
+#if defined(_WIN32)
+        const int s = placed_early ? RAD_OK : plan_rank(ri);
+#else
+        const int s = try_fit_ram ? RAD_OK : plan_rank(ri);
+#endif
         if (cfg_.debug_placement || cfg_.plan_only || s < 0)
             fputs(r->plan.report(r->program).c_str(), stderr);
-        if (s < 0) return s;
+        if (s < 0) return {s, r->plan.vram_shortfall};
         /* Brilliance: where this rank's routed experts are, tier by tier. */
         RAD_INFO("%s", r->plan.tier_line().c_str());
         if (cfg_.plan_only && ri < plan_fig_.ranks.size()) {
@@ -4306,9 +5831,13 @@ int Engine::plan() {
     if (cfg_.plan_only) {
         int64_t ram = 0;
         for (const auto& r : ranks_) ram += r->plan.ram_bytes;
-        const int rc = expert_tier_admission(cfg_, planned_pins, ram,
-                                             expert_tiers ? relay_scratch_bound(cfg_.tp) : 0,
-                                             "from the plans", &plan_fig_.refusal);
+        const int rc = admit_tiers(ram, "from the plans");
+        if (try_fit_ram && ram && !cfg_.expert_ram_mib) {
+            auto& rf = plan_fig_.ranks.front();
+            rf.drive += rf.ram;
+            rf.ram = rf.ram_budget = 0;
+            RAD_INFO("%s", ranks_.front()->plan.tier_line().c_str());
+        }
         /* Brilliance (rc-fixes): an admitted plan is the mode's success, so its verdict is an I
          * line and the fleet exits 0 (plan_only_admitted); a refused one is an E line, said beside
          * the admission's reason above, and the start fails as before. */
@@ -4318,7 +5847,7 @@ int Engine::plan() {
         return RAD_E_CANCELLED;
     }
 #if defined(_WIN32)
-    /* Brilliance (2026-11-19, the owner's rule): the two-rank and four-rank host mailboxes' data
+    /* Brilliance (the rule since 2026-11-19): the two-rank and four-rank host mailboxes' data
      * slots are non-coherent by default, for any model, and their flags coherent;
      * BRILLIANCE_MAILBOX_MEM overrides. libr4d picks the type when it builds them, at declare; this
      * names the choice in one line, with placement's counts beside it, before any weight load or
@@ -4372,8 +5901,15 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
     const std::unique_ptr<CheckpointPolicy> pol =
         make_checkpoint_policy(cfg_.checkpoint_policy, interval);
 
+#if defined(_WIN32)
+    const int64_t still = pending_kv_pins(slot, 0);
+    if (still < 0) return RAD_E_INVAL;
+    const int64_t asked = host_margin_bytes();
+#else
     int64_t still = cfg_.prefix_cache_mib * ((int64_t)1 << 20) + late_step_host_bytes_;
     for (const auto& r : ranks_) still += arena_host_bytes(r->program);
+    const int64_t asked = host_headroom_bytes();
+#endif
     /* The fewest snapshots the store means to hold, in bytes: the count below which prefix reuse
      * is not worth the pinning. It is what the reserve below must not decide away, and it scales
      * with the model's own state -- any hybrid's linear layers, any KV encoding's mirror -- since
@@ -4381,10 +5917,7 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
     const int64_t floor_slots =
         std::min<int64_t>(checkpoint_slots_want(*pol, cfg_.max_seqs, ctx, interval),
                           kCheckpointSlotsFloor);
-    const int64_t floor_bytes =
-        slot > INT64_MAX / std::max<int64_t>(floor_slots, 1) ? INT64_MAX : floor_slots * slot;
-    const int64_t asked = host_headroom_bytes();
-    int64_t margin = asked;
+    const int64_t margin = asked;
     std::string limit, gave_way;
     /* What the host can pin with `marg` held free: spare memory (MemAvailable and every memory
      * cgroup), then the driver's own pin cap. Both are the host's own measurement, so a wider
@@ -4430,6 +5963,7 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
          * on disk. */
         const int64_t stage_bytes =
             CheckpointStore::staging_bytes_for(slot, (int)cfg_.checkpoint_staging_slots);
+#if !defined(_WIN32)
         if (const int64_t keep = host_reserve_for_floor(stage_bytes, room, margin); keep < margin) {
             const int64_t wider = room_with(keep, &limit);
             gave_way = fmt("; the host reserve gave back %s of its %s for the %d-slot staging ring, "
@@ -4437,6 +5971,7 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
                            (int)cfg_.checkpoint_staging_slots, humanb(keep).c_str());
             room = wider;
         }
+#endif
         if (room < stage_bytes) {
             cfg_.checkpoint_slots = 0;
             decide("--checkpoint-slots", "0",
@@ -4487,6 +6022,9 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
                  humanb(stage_bytes).c_str(), need.c_str(), bound.c_str(), gave_way.c_str());
         return RAD_OK;
     }
+#if !defined(_WIN32)
+    const int64_t floor_bytes =
+        slot > INT64_MAX / std::max<int64_t>(floor_slots, 1) ? INT64_MAX : floor_slots * slot;
     if (const int64_t keep = host_reserve_for_floor(floor_bytes, room, margin); keep < margin) {
         /* The host has the bytes, but the reserve stood between them and a store that works.
          * Take back exactly the shortfall and say so; a host that cannot pin the floor even
@@ -4497,6 +6035,7 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
                        humanb(asked).c_str(), (long long)floor_slots, humanb(keep).c_str());
         room = wider;
     }
+#endif
     const int64_t total = meminfo_bytes("MemTotal");
     const int64_t share = total > 0 ? total / 8 : room;
     const CheckpointSlots c = checkpoint_slots_auto(*pol, cfg_.max_seqs, ctx, interval, slot,
@@ -4515,6 +6054,11 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
     else if (c.bound == CheckpointSlots::Bound::Room)
         bound = fmt("; %lld wanted, held to what the host can pin: %s", (long long)c.want,
                     limit.c_str());
+#if defined(_WIN32)
+    // A private grant can still reduce a positive choice. Only the caller
+    // knows the final count after checking it against the live slot size.
+    if (card_store_ && c.slots > 0) return RAD_OK;
+#endif
     decide("--checkpoint-slots", std::to_string(c.slots), need + bound + gave_way);
     if (c.slots == 0) {
         RAD_WARN("checkpoint slots: the host cannot pin one %s snapshot of %s: %s%s. Every prefix "
@@ -4557,18 +6101,177 @@ void Engine::seal_base_weights() {
 /* B-03: the bring-up's phase lines; startup_begin_ns_ is the `at` clock. */
 void Engine::phase_done(const char* what, uint64_t since_ns) const {
     RAD_INFO("%s", startup_phase(what, since_ns, startup_begin_ns_, rad_mono_ns()).c_str());
+#if defined(_WIN32)
+    (void)brl::brt::flush_startup_log();
+#endif
 }
 
 std::string Engine::at_now() const { return startup_at(startup_begin_ns_, rad_mono_ns()); }
 
+#if defined(_WIN32)
+/* Private entry only. A later binding must hold the provisional engine owner
+ * before calling, including through link probing and sampler declaration. */
+int Engine::start_card(brl::brt::CardPlacementSink& sink) {
+    ++card_observation::starts;
+    static brl::brt::detail::CardSplitProcess process;
+    if (!process.enter(sink.routed_weights_ceiling_mib.has_value())) return RAD_E_STATE;
+    if (card_attempt_ || !ranks_.empty() || cards_claimed_ || plan_cap_) return RAD_E_STATE;
+    CardAttempt attempt(sink, cfg_);
+    if (attempt.routed_weights_ceiling_mib) {
+        const char* debug = std::getenv("BRILLIANCE_DEBUG_WEIGHTS_MIB");
+        if (*attempt.routed_weights_ceiling_mib <= 0 || attempt.selected_device < 0 ||
+            attempt.selected_bdf.empty() || (debug && *debug) ||
+            !brl::brt::detail::card_split_controls(attempt.requested)) return RAD_E_UNSUPPORTED;
+    }
+    struct Clear {
+        Engine& e;
+        ~Clear() { e.card_attempt_ = nullptr; }
+    } clear{*this};
+    card_attempt_ = &attempt;
+    const int rc = start_impl();
+    /* Exclude weights-only starts. Bind this session before serve() initializes
+     * the scheduler and starts producers, as for the private trial. */
+    if (rc == RAD_OK && card_store_) sched_.enable_independent_completions();
+    return rc;
+}
+
 int Engine::start() {
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+    namespace rt = brl::brt;
+    {
+        std::lock_guard lock(rt::thread_launch_mu);
+        if (rt::thread_consumed) {
+            RAD_ERR("W5 launch consumed. Another engine requires a fresh process");
+            return RAD_E_STATE;
+        }
+        if (!rt::thread_order.empty()) {
+            rt::thread_consumed = true;  // no in-process retry, including early failure
+            auto* host = rt::process_host();
+            auto* const images = rt::rank_images::active.load();
+            const bool paired = rt::thread_inputs && images &&
+                rt::thread_inputs->matches(cfg_, rt::thread_order) && images->prepared(cfg_.radiance_home);
+            if ((rt::thread_inputs || images) && !paired) return RAD_E_STATE;
+            if (!host || host->state() != rt::State::Running || host->open_sessions() ||
+                !host->view()->reservations.empty() || !rt::attempt_monitor::installed() ||
+                rt::attempt_monitor::failed() || !ranks_.empty() || owner_ <= 0 || cards_claimed_ ||
+                card_attempt_ || card_store_ || card_run_ || plan_cap_ || threaded_ || ppc_ || broker_ ||
+                cfg_.tp != static_cast<int>(rt::thread_order.size()) || cfg_.process_per_card ||
+                cfg_.ppc_rank != -1 || cfg_.plan_only || cfg_.plan_estimate_bus != -1 ||
+                cfg_.pipe_remote_drafter || cfg_.vram_claim || cfg_.kv_reserve ||
+                cfg_.debug_graph || cfg_.kld() || cfg_.calib() || cfg_.diagnose_mode() ||
+                cfg_.autodiagnose_mode() || cfg_.profile_ops || !cfg_.model.ends_with(".rad") ||
+                !cfg_.weight_sidecar.empty() || !cfg_.draft_model.empty() || cfg_.copyless_residents ||
+                cfg_.handoff_pool_mib || cfg_.handoff_p2p_mib || !cfg_.prefill_model.empty() ||
+                cfg_.kv_host_tokens || cfg_.prefix_cache_mib || !cfg_.prefix_cache_save.empty() ||
+                cfg_.kv_resident || cfg_.kv_streams || !cfg_.checkpoint_dir.empty() ||
+                cfg_.lora.enabled() || !cfg_.ngram_share_dir.empty() || cfg_.control_vector_slots ||
+                cfg_.control_vector != "disabled" || !cfg_.control_vector_file.empty() ||
+                cfg_.max_ctx <= 0 || cfg_.max_seqs <= 0 || cfg_.max_tok <= 0 ||
+                cfg_.max_seqs > INT64_MAX / cfg_.max_ctx || cfg_.checkpoint_interval < 0 ||
+                cfg_.checkpoint_slots < -1 || cfg_.n_spec < -1 || !card_pool_sizes(cfg_) ||
+                (!paired && (cfg_.expert_ram_mib || cfg_.weights_file_relayout || cfg_.weights_disk_tier)) ||
+                cfg_.gpu_headroom_mib < 0 ||
+                cfg_.gpu_headroom_mib > INT64_MAX / kMiB || cfg_.gpu_memory_mib < 0 ||
+                std::getenv("RADIANCE_PIPE_STAGE") || std::getenv("RADIANCE_OP_ORACLE") ||
+                std::getenv("RADIANCE_OP_REPEAT") || std::getenv("RADIANCE_CPU_TAIL") ||
+                std::getenv("BRILLIANCE_DEBUG_WEIGHTS_MIB") || std::getenv(ppc::kEnvRank) ||
+                std::getenv("BRILLIANCE_PPC_SEAM") ||
+                !rt::threaded_proof::process_lifecycle().verify_before_admit_live(
+                    static_cast<int>(rt::thread_order.size())).ok() ||
+                device_is_host() ||
+                VMem::supported() || !rt::RankEngine::empty()) {
+                RAD_ERR("W5 requires an isolated, ordinary HIP threaded text load with verified job containment");
+                return RAD_E_UNSUPPORTED;
+            }
+            for (const auto& item : cfg_.card_headroom_mib)
+                if (item.second < 0 || item.second > INT64_MAX / kMiB) return RAD_E_INVAL;
+            if (rt::thread_inputs && (!rt::thread_inputs->intact() ||
+                                      !rt::rank_inputs::detail::layout(cfg_))) return RAD_E_STATE;
+            threaded_ = std::make_shared<rt::RankEngine>(*host, owner_, std::move(rt::thread_order));
+            threaded_->inputs = std::exchange(rt::thread_inputs, nullptr);
+        }
+    }
+    if (threaded_) {
+        if (!threaded_->hold.provision() || !threaded_->file.acquire(os::widen(cfg_.model)))
+            return RAD_E_STATE;
+        const int status = start_impl();
+        if (status != RAD_OK) return status;
+        if (stop_requested_.load() || !threaded_->check_usage() || !threaded_->hold.start())
+            return RAD_E_CANCELLED;
+        threaded_->ready = true;
+        sched_.enable_independent_completions();
+        return RAD_OK;
+    }
+#endif
+    return card_attempt_ ? RAD_E_STATE : start_impl();
+}
+
+int Engine::start_impl() {
+#else
+int Engine::start() {
+#endif
     EngineScope es(owner_, cfg_.served_model_name.c_str());
+#if defined(_WIN32)
+    // Private proof drivers already own their sessions. Normal product starts,
+    // including partial opens and PPC workers, keep one per Engine.
+    if (!threaded_ && !card_attempt_ && !runtime_session_.open(owner_)) return RAD_E_STATE;
+    /* Brilliance (BRT W2 T3): a --plan-only start that writes plan figures keeps the plan settings
+     * it was given, before bring-up resolves or fits any of them, for its optional plan report.
+     * Only the reported settings are kept: no identity string, no Config::given text, no
+     * credential (the report takes the identity and the sources from the effective settings). */
+    plan_cap_.reset();
+    if (card_attempt_) {
+        if (!brl::brt::detail::card_settings_supported(cfg_, card_attempt_->allow_qwen_prefix) ||
+            (card_attempt_->allow_qwen_prefix &&
+             cfg_.n_spec != (brl::brt::detail::card_mtp_prefix(cfg_) ? 2 : -1)) || cfg_.debug_graph ||
+            cfg_.devices.size() > 1 || ppc_ || broker_ || cfg_.calib() || cfg_.diagnose_mode() ||
+            cfg_.autodiagnose_mode() || cfg_.kv_host_tokens || !cfg_.prefix_cache_save.empty() ||
+            cfg_.max_tok <= 0 || cfg_.n_spec < -1 || cfg_.checkpoint_interval < 0 ||
+            cfg_.ngram_placement == TablePlacement::Ram || card_attempt_->selected_device < -1 ||
+            (!cfg_.devices.empty() && (cfg_.devices.front() < 0 ||
+                (card_attempt_->selected_device >= 0 && cfg_.devices.front() != card_attempt_->selected_device))) ||
+            cfg_.checkpoint_slots < -1 || cfg_.copyless_residents || !cfg_.weight_sidecar.empty() ||
+            !cfg_.draft_model.empty() || fit_ram_store(cfg_) || cfg_.max_ctx <= 0 ||
+            cfg_.max_seqs <= 0 || cfg_.max_seqs > INT64_MAX / cfg_.max_ctx ||
+            !card_pool_sizes(cfg_) || device_is_host() ||
+            card_attempt_->selected_bus < 0 || card_attempt_->selected_bus > 255) {
+            RAD_ERR("W3 placement requires an isolated one-card text engine with supported tiers");
+            return RAD_E_UNSUPPORTED;
+        }
+    } else if (cfg_.plan_only) {
+        const char* figures = std::getenv(ppc::kEnvPlanFigures);
+        if (figures && *figures) {
+            try {   /* optional: a failure here only leaves the report out */
+                auto cap = std::make_shared<brl::brt::PlanCapture>();
+                cap->estimate = cfg_.plan_estimate_bus >= 0;
+                cap->selected_bus = cfg_.plan_estimate_bus;
+                cap->profile_label = cfg_.plan_profile_label;
+                cap->requested = brl::brt::detail::settings_facts(cfg_);
+                cap->requested.model.clear();
+                cap->requested.revision.clear();
+                cap->requested.served_name.clear();
+                cap->requested.given.clear();
+                cap->requested_known = true;
+                plan_cap_ = std::move(cap);
+            } catch (...) {
+                plan_cap_.reset();
+            }
+        }
+    }
+#endif
     /* Brilliance (0.4.2): the 2xTP2 pipeline prototype's refusals that need nothing loaded, before
      * anything is (Engine::pipe_role repeats them and opens the link once serving). */
     {  // PP2XTP2: Brilliance
         const char* st = std::getenv("RADIANCE_PIPE_STAGE");
         const char* rq = std::getenv("RADIANCE_PIPE_REQUIRED");
         const char* pc = std::getenv("BRILLIANCE_PPC");
+#if defined(_WIN32)
+        if (card_attempt_) {
+            card_attempt_->pipeline = st || (rq && *rq && std::strcmp(rq, "0") != 0);
+            if (card_attempt_->pipeline || (pc && *pc && std::strcmp(pc, "0") != 0))
+                return RAD_E_UNSUPPORTED;
+        }
+#endif
         if ((!st || !*st) && rq && *rq && std::strcmp(rq, "0") != 0) {
             RAD_ERR("pipeline prototype: this profile is a pipeline's (RADIANCE_PIPE_REQUIRED) and no "
                     "stage was given: start it with win\\tools\\serve-pipe.ps1");
@@ -4590,11 +6293,16 @@ int Engine::start() {
     bringup_lk_ = &bringup;
     struct Forget { std::unique_lock<std::mutex>*& p; ~Forget() { p = nullptr; } } forget{ bringup_lk_ };
     startup_begin_ns_ = rad_mono_ns();
+#if defined(_WIN32)
+    RAD_INFO("startup: checking devices");
+    (void)brl::brt::flush_startup_log();
+#endif
     std::vector<int> devs;
     std::string inventory;
     std::string devnote;
-    /* Rank tags on log lines from here on (see LogRank). */
-    log_rank_tags(cfg_.tp > 1);
+    /* Rank tags on log lines from here on (see LogRank). Never clear once enabled in a
+     * multi-model fleet so a TP1 model load does not drop rank tags from a running TP>1 model. */
+    if (cfg_.tp > 1) log_rank_tags(true);
 
     std::vector<std::string> dev_names;
     bool allow_explicit_igpu = false;
@@ -4623,17 +6331,91 @@ int Engine::start() {
      * agreements (core/ppc/ctl.h). */
     const bool ppc_child_ = cfg_.ppc_rank >= 0;
     if (ppc_child_) RAD_TRY(ppc_link_start());
+#if defined(_WIN32)
+    // Hold across planning AND allocation, including the part after bringup.unlock().
+    // A second server must see this load's real footprint in Windows Available.
+    brl::brt::LoadReservation load;
+    if (!cfg_.plan_only && !cfg_.debug_graph && !device_is_host()) {
+        DWORD error = ppc_follower() ? ERROR_SUCCESS : load.claim();
+        bool granted = error == ERROR_SUCCESS;
+        RAD_TRY(ppc_agree_all_true("host.load.claim", &granted));
+        if (granted && ppc_) {
+            if (ppc_follower()) error = load.join();
+            granted = error == ERROR_SUCCESS;
+            RAD_TRY(ppc_agree_all_true("host.load.join", &granted));
+        }
+        if (!granted) {
+            if (error == ERROR_ALREADY_EXISTS)
+                RAD_ERR("host admission: another Brilliance process is loading a model. "
+                        "Retry after that load finishes so Windows can report its RAM use.");
+            else if (error)
+                RAD_ERR("host admission: cannot reserve Windows model startup (error %lu). "
+                        "Check for a competing load or access restrictions.", error);
+            else
+                RAD_ERR("host admission: another PPC rank could not reserve model startup");
+            return RAD_E_STATE;
+        }
+    }
+#endif
     const int n_local = ppc_child_ ? 1 : cfg_.tp;
     if ((int)devs.size() < n_local) {
         RAD_ERR("--tp %d needs %d devices of one GPU family; %zu are usable [%s]",
                 cfg_.tp, n_local, devs.size(), inventory.c_str());
         return RAD_E_DEVICE;
     }
+    pair_ranks_with_links(&devs);
     /* The machine before the model: a refusal here costs a second, after the load it costs the
      * load. */
+#if defined(_WIN32)
+    if (auto* card = card_attempt_) {
+        const int device = devs.front();
+        const auto it = std::find_if(dev_ids_.begin(), dev_ids_.end(),
+                                     [device](const DevId& id) { return id.device == device; });
+        if (it == dev_ids_.end() || it->integrated || device_is_host()) return RAD_E_DEVICE;
+        const int bus = brl::brt::read_card(it->bdf).bus;
+        if (bus < 0 || it->bdf[8] > '1' ||
+            !brl::brt::card_selection_matches(card->selected_device, card->selected_bus, card->selected_bdf,
+                                             device, bus, it->bdf)) return RAD_E_DEVICE;
+        for (const auto& id : dev_ids_)
+            if (id.device != device && brl::brt::read_card(id.bdf).bus == bus) return RAD_E_DEVICE;
+        card->device = device;
+        card->bdf = it->bdf;
+    }
+#endif
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+    if (threaded_) {
+        std::vector<brl::brt::RankSession::Binding> selected;
+        if (n_local != static_cast<int>(threaded_->bdfs.size()) || ppc_child_ ||
+            (cfg_.devices.empty() && !cfg_.card_headroom_mib.empty())) return RAD_E_STATE;
+        for (int i = 0; i < n_local; ++i) {
+            const auto& bdf = threaded_->bdfs[i];
+            int hits = 0;
+            for (const auto& id : dev_ids_) {
+                if (id.device != devs[i]) continue;
+                if (id.integrated || id.bdf != bdf || ++hits != 1) return RAD_E_DEVICE;
+            }
+            if (hits != 1 || dev_pci_address(devs[i]) != bdf) return RAD_E_DEVICE;
+            selected.push_back({i, devs[i], bdf});
+            threaded_->devices[i] = devs[i];
+        }
+        brl::brt::NativeRankDevices native;
+        std::string why;
+        threaded_->frozen = brl::brt::RankProbe::freeze(native, selected, &why);
+        if (!threaded_->frozen) {
+            RAD_ERR("W5 rank identity: %s", why.c_str());
+            return RAD_E_DEVICE;
+        }
+    }
+#endif
     RAD_TRY(check_configuration(devs));
 
     RAD_TRY(read_metadata());
+#if defined(_WIN32)
+#if defined(BRL_BRT_THREADED)
+    if (threaded_ && (!file_ || side_ || ext_ || !threaded_->reader.ready())) return RAD_E_UNSUPPORTED;
+#endif
+    if (card_attempt_ && (!file_ || side_ || ext_)) return RAD_E_UNSUPPORTED;
+#endif
     if (cfg_.max_ctx == 0)
         decide("--max-model-len", std::to_string(meta_.n_ctx_train),
                "the model's training context (--max-model-len 0)");
@@ -4732,6 +6514,24 @@ int Engine::start() {
     {
         long long p2p = 1;
         std::string blocked;
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+        if (threaded_) {
+            std::vector<int> ordered;
+            for (const auto& r : ranks_) {
+                if (!r || r->index != static_cast<int>(ordered.size()) || r->device != devs[ordered.size()])
+                    return RAD_E_DEVICE;
+                ordered.push_back(r->device);
+            }
+            const auto binding = brl::brt::bind_rank_transport(cfg_, ordered, threaded_->bdfs, dev_ids_,
+                                                               dev_pci_address, dev_peer_access);
+            if (binding.status != RAD_OK) {
+                RAD_ERR("W5 transport: %s", binding.why.c_str());
+                return binding.status;
+            }
+            p2p = binding.p2p;
+            blocked = binding.blocked;
+        } else
+#endif
         for (int i = 0; i < n_local; ++i)
             for (int j = 0; j < n_local; ++j) {
                 if (i == j) continue;
@@ -4786,9 +6586,43 @@ int Engine::start() {
     }
 
     /* Brilliance (0.4.0, GitHub #5): the cards' host links, before anything is placed on them. */
-    RAD_TRY(link_probe_run());
+#if defined(_WIN32)
+    // The private planning observer never measures transfer speed. In
+    // particular it must not issue speculative copies before declaration.
+    if (!card_attempt_ && !threaded_)
+#endif
+    {
+        RAD_TRY(link_probe_run());
+    }
 
-    { const uint64_t t = rad_mono_ns(); RAD_TRY(declare()); phase_done("declare", t); }
+    /* Brilliance (issue #22): a start that runs out of VRAM on cards other processes use names
+     * them and what to do, beside the failing allocation's own message. Declare precedes the budget
+     * reading, so take a fresh reading only if it fails with out of memory. */
+    auto others_on_nomem = [&](StartupStatus status, bool declaring = false) {
+        const int st = status.code;
+        if (st != RAD_E_NOMEM || !status.vram_shortfall || (!declaring && vram_others_read_.empty()))
+            return st;
+        std::vector<int> cards;
+        std::vector<std::string> bdfs;
+        for (auto& rr : ranks_) {
+            cards.push_back(rr->device);
+            bdfs.push_back(dev_pci_address(rr->device));
+        }
+        const std::string hint = declaring
+            ? vram_others_nomem_hint(status, cards, bdfs, read_vram_holders(bdfs))
+            : vram_others_nomem_hint(status, cards, bdfs, vram_others_read_);
+        if (!hint.empty()) RAD_ERR("%s", hint.c_str());
+        return st;
+    };
+    {
+        const uint64_t t = rad_mono_ns();
+#if defined(_WIN32)
+        if (card_attempt_) ++card_observation::declarations;
+#endif
+        const int ds = declare();
+        RAD_TRY(others_on_nomem({ds, ds == RAD_E_NOMEM}, /*declaring=*/true));
+        phase_done("declare", t);
+    }
     /* Brilliance, PPC-1 (ppc4-engine): the same program and kernels on every rank (CO8). */
     RAD_TRY(ppc_agree_program());
 
@@ -4896,30 +6730,45 @@ int Engine::start() {
         }
     }
 
-    /* Brilliance (issue #22): a start that runs out of VRAM on cards other processes use names
-     * them and what to do, beside the failing allocation's own message. */
-    auto others_on_nomem = [&](int st) {
-        if (st != RAD_E_NOMEM || vram_others_read_.empty()) return st;
-        std::vector<int> cards;
-        std::vector<std::string> bdfs;
-        for (auto& rr : ranks_) {
-            cards.push_back(rr->device);
-            bdfs.push_back(dev_pci_address(rr->device));
-        }
-        const std::string hint = vram_others_nomem_hint(cards, bdfs, vram_others_read_);
-        if (!hint.empty()) RAD_ERR("%s", hint.c_str());
-        return st;
-    };
     {
         const uint64_t t = rad_mono_ns();
-        const int ps = plan();
+        const StartupStatus ps = plan();
         /* Brilliance (ppc6): a --plan-only start leaves the advisor its figures, admitted or not. */
-        if (cfg_.plan_only) plan_figures_write(ps);
+        if (cfg_.plan_only) plan_figures_write(ps.code);
         RAD_TRY(others_on_nomem(ps));
+#if defined(_WIN32)
+        if (card_attempt_ && !card_attempt_->sink.dense_load_granted()) return RAD_E_STATE;
+#endif
         phase_done("plan", t);
     }
     bringup.unlock();
+#if defined(_WIN32)
+#if defined(BRL_BRT_THREADED)
+    if (threaded_ && (stop_requested_.load() || !threaded_->check_usage())) return RAD_E_CANCELLED;
+#endif
+    if (card_attempt_) ++card_observation::loads;
+#endif
     { const uint64_t t = rad_mono_ns(); RAD_TRY(others_on_nomem(load_weights())); phase_done("weights", t); }
+#if defined(_WIN32)
+    if (card_attempt_) {
+        if (!card_attempt_->sink.dense_load_granted()) return RAD_E_STATE;
+        if (!card_store_) return card_run_ ? RAD_E_STATE : RAD_OK;  // isolated weights only
+        // The fixed store bypasses auto sizing. Recheck all remaining pins
+        // and metadata before configure_kv, with pools now in the live counts.
+        if (card_attempt_->allow_qwen_prefix)
+            RAD_TRY(card_prefix_room(card_attempt_->prefix, host_headroom_bytes(), 0, 0, 0, 0));
+    }
+#endif
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+    if (threaded_ && (stop_requested_.load() || !threaded_->check_usage() ||
+                      !file_->check_main(threaded_.get(), brl::brt::RankEngine::main_file)))
+        return RAD_E_CANCELLED;
+    if (threaded_) {
+        const auto peak = threaded_->loader.peak();
+        if (!peak || !threaded_->hold.loader_done(peak->new_pageable)) return RAD_E_STATE;
+        threaded_->pin_limit -= peak->new_pins();
+    }
+#endif
     { const uint64_t t = rad_mono_ns(); RAD_TRY(others_on_nomem(configure_kv())); phase_done("kv", t); }
     /* B-03: the per-rank context init, the stagers, the lending and step_state_init below. */
     const uint64_t t_ctx = rad_mono_ns();
@@ -4929,11 +6778,29 @@ int Engine::start() {
         LogRank lr(r->index);
         RAD_TRY(rad_dev_set(r->device));   /* allocates on the current device; see plan() */
         CtxDesc d{};
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+        const auto context_pins = threaded_ ? threaded_->pins() : 0;
+#endif
         d.program     = &r->program;
         d.rank        = r->index;
         d.slot        = slot_base_ + r->index;
         d.world_size  = cfg_.tp;
         d.device      = r->device;
+#if defined(_WIN32)
+#if defined(BRL_BRT_THREADED)
+        if (threaded_) {
+            if (stop_requested_.load() || !threaded_->running() ||
+                !threaded_->hold.matches(r->index, r->index, r->device)) return RAD_E_CANCELLED;
+            d.card_tables = threaded_->tables[r->index].get();
+            if (!d.card_tables) return RAD_E_STATE;
+        }
+#endif
+        if (card_attempt_) {
+            if (!card_attempt_->sink.dense_load_granted() || !card_attempt_->sink.declared_tables)
+                return RAD_E_STATE;
+            d.card_tables = card_attempt_->sink.declared_tables.get();
+        }
+#endif
         /* PP2XTP2 (hugypufy): The pipeline-parallel prototype (RADIANCE_PIPE_STAGE, arch/common/rad_pipe_relay.h)
          * copies and waits from inside the architecture's step, so its passes are issued live:
          * a recorded pass is replayed without one. */
@@ -5062,8 +6929,19 @@ int Engine::start() {
                 r->ctx.set_stager(&r->stagers);
             }
         }
-
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+        if (threaded_) {
+            const auto now = threaded_->pins();
+            if (context_pins < 0 || now < context_pins ||
+                !threaded_->hold.context(r->index, now - context_pins)) return RAD_E_STATE;
+        }
+#endif
     }
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+    if (threaded_ && threaded_->mapped.active() &&
+        (!file_ || !threaded_->check_mapping(brl::brt::RankEngine::MapStep::AfterContexts,
+                                            ranks_, rank_cfg_, *file_, plugins_))) return RAD_E_STATE;
+#endif
     /* Runtime LoRA: the startup adapters, copied into their slots now that every rank's pools
      * have an address and before any step can read them. */
     RAD_TRY(lora_start());
@@ -5257,12 +7135,13 @@ int Engine::start() {
      * it from the top down, in bytes, as the step loop backs it (xflex_tick); the fleet takes it
      * back first when it needs room, which costs the slab an address change per unit. */
     xflex_cap_ = 0;
-    if (broker_ && VMem::supported() && !ranks_.empty() && ranks_[0]->heat.enabled()) {
+    const bool desktop = cfg_.adaptive_vram_mib > 0;
+    if ((broker_ || desktop) && VMem::supported() && !ranks_.empty() && ranks_[0]->heat.enabled()) {
         /* flex.experts.max-mib bounds the experts' VRAM on a card, the claim's share included;
          * a bound the claim already spends leaves no flex, and no bound (negative) leaves the
          * slab's own ceiling. */
-        int64_t cap = broker_->flex_experts_max_bytes();
-        if (cap > 0) cap = std::max<int64_t>(cap - xflex_claimed_, 0);
+        int64_t cap = desktop ? cfg_.adaptive_vram_mib * (1LL << 20) : broker_->flex_experts_max_bytes();
+        if (!desktop && cap > 0) cap = std::max<int64_t>(cap - xflex_claimed_, 0);
         const int64_t g = VMem::granularity();
         if (cap != 0 && g > 0) {
             /* Every rank grows by the same step, so the least of the ranks' ceilings bounds it. */
@@ -5290,13 +7169,27 @@ int Engine::start() {
             if (ceil == INT64_MAX) ceil = 0;
             if (cap > 0) ceil = std::min(ceil, cap / g * g);
             xflex_cap_ = ceil;
-            if (ceil > 0)
+            if (ceil > 0 && desktop) {
+                // Leave the configured reserve, a minimum safety margin and first-use
+                // allocations alone. Step staging already exists by the first poll.
+                desktop_reserve_ = std::max(vram_budget_headroom_mib(cfg_, 0), Config{}.gpu_headroom_mib)
+                                   * (1LL << 20) + late_lazy_bytes_;
+                RAD_INFO("adaptive VRAM: up to %s of movable experts, keeping %s free, "
+                         "watching DXGI and dedicated memory", humanb(ceil).c_str(),
+                         humanb(desktop_reserve_).c_str());
+            } else if (ceil > 0)
                 RAD_INFO("expert flex: the slab may grow by up to %s a card into memory no model of "
                          "the fleet holds, while the model is busy", humanb(ceil).c_str());
             else
                 for (auto& r : ranks_) r->xflex.release();
         }
         (void)rad_dev_set(ranks_[0]->device);
+    }
+
+    if (desktop && !xflex_cap_) {
+        RAD_ERR("--adaptive-vram-mib needs movable experts with host copies and a usable "
+                "virtual memory reservation. Disable the option for this placement.");
+        return RAD_E_UNSUPPORTED;
     }
 
     /* Immediate recall: when a request needs more cache than is in hand, rank 0's cache calls this
@@ -5359,6 +7252,46 @@ int Engine::start() {
             return RAD_OK;
         });
 
+#if defined(_WIN32)
+    {
+        using brl::brt::BrtDeviceSnapshot;
+        const auto size_text = [](int64_t n) {
+            if (n < 0) return std::string("unknown");
+            return n < 1024 ? humanb(n) : fmt("%s (%lld B)", humanb(n).c_str(), (long long)n);
+        };
+        using KvBacking = BrtDeviceSnapshot::KvBacking;
+        BrtDeviceSnapshot::Process process;
+        rad_dev_alloc_totals(RAD_MEM_DEVICE, &process.ordinary_live, &process.allocations_since_start);
+        process.vmem_committed = rad_dev_vmem_committed();
+        RAD_INFO("device allocations: process, all devices (non-atomic): ordinary live %s, "
+                 "ordinary allocations since process start %s, VMem committed physical backing %s. "
+                 "Direct hipMalloc calls by plugins and driver overhead are outside these counters.",
+                 size_text(process.ordinary_live).c_str(),
+                 process.allocations_since_start < 0 ? "unknown"
+                                                     : std::to_string(process.allocations_since_start).c_str(),
+                 size_text(process.vmem_committed).c_str());
+        for (const auto& r : ranks_) {
+            BrtDeviceSnapshot sample{process, {owner_, r->device}, {r->index}};
+            if (owner_ > 0 && r->device >= 0)
+                sample.card.tracked = dev_owner_bytes(owner_, r->device);
+            if (r->pools.configured()) {
+                sample.pools.weights_committed = r->pools.weights().committed();
+                sample.pools.kv_committed = r->pools.kv().committed();
+                sample.pools.backing = r->pools.kv().elastic() ? KvBacking::Elastic : KvBacking::Ordinary;
+            }
+            const auto sum = sample.checked_pools();
+            RAD_INFO("device ownership: engine %d, device ordinal %d (non-atomic): "
+                     "tracked ordinary and VMem %s, rank %d pools committed %s "
+                     "(weights %s, %s KV %s). These readings overlap.",
+                     sample.card.owner, sample.card.device,
+                     sample.card.tracked == 0 ? "0 B (or no entry)" : size_text(sample.card.tracked).c_str(),
+                     sample.pools.rank, sum.status == BrtDeviceSnapshot::Status::Known
+                         ? size_text(sum.bytes).c_str() : sum.problem(),
+                     size_text(sample.pools.weights_committed).c_str(),
+                     sample.pools.kv_kind(), size_text(sample.pools.kv_committed).c_str());
+        }
+    }
+#else
     /* What the core allocated, to compare with the card's usage; the difference is the driver's
      * context and code objects and any plugin's own hipMalloc. */
     {
@@ -5372,6 +7305,7 @@ int Engine::start() {
                  "the driver or a kernel plugin's own hipMalloc, which this cannot see.",
                  (long long)dev_count, humanb(dev_bytes).c_str(), humanb(pooled).c_str());
     }
+#endif
 
     RAD_TRY(step_state_init());
 
@@ -5504,8 +7438,31 @@ int Engine::start() {
                      r->device, humanb(got).c_str(), asked.c_str());
     }
     if (others_refused) return RAD_E_NOMEM;
+#if defined(_WIN32)
+    if (!device_is_host()) {
+        // The plan is an estimate. Check the actual Windows reading after
+        // all ranks have backed their buffers, before accepting a request.
+        int64_t available = meminfo_bytes("MemAvailable");
+        RAD_TRY(ppc_agree_min("host.settle.available", &available));
+        const int64_t margin = host_margin_bytes();
+        if (!hb::fits(hb::reading(available), margin, 0, 0)) {
+            const auto reason = available < 0 ? hb::Reason::UnknownRam : hb::Reason::HostFloor;
+            RAD_ERR("host settlement: %s", hb::refusal(reason, available < 0
+                ? "Windows Available RAM could not be read"
+                : fmt("%s available after loading, %s required. Lower --host-pool-mib, "
+                      "--prefix-cache-mib or --checkpoint-slots",
+                      humanb(available).c_str(), humanb(margin).c_str())).c_str());
+            return RAD_E_NOMEM;
+        }
+        RAD_INFO("host settled with %s of Windows Available RAM, %s required, %s pinned by this process",
+                 humanb(available).c_str(), humanb(margin).c_str(), humanb(process_host_pins()).c_str());
+    }
+#endif
     phase_done("settle", t_settle);
     seal_base_weights();
+    /* BRT M2: the private last-copy protection opt-in (place/protect_gate.h), once, now that the
+     * model, the RAM store and the stagers are up and before the first request. Unasked, a no-op. */
+    RAD_TRY(brt_mem_protect_start());
     /* Bringup done: everything this engine loads is loaded. From here the stuck-exit watchdog
      * treats a device that advances nothing as a hang; before here it treats it as a slow load
      * (device.h's dev_engine_ready). */
@@ -5516,8 +7473,172 @@ int Engine::start() {
 
 const Program& Engine::program() const { return ranks_[0]->program; }
 
+/* ================================================================== the plan report */
+/* Brilliance (BRT W2 T3): the optional plan report (win/brt/plan_report.h) beside a Windows
+ * --plan-only start's plan figures. Called by plan_figures_write after it has set the figures'
+ * verdict (admitted, refusal), so the report states that same verdict. It hands over only what
+ * bring-up recorded (plan_cap_, plan_fig_, cfg_, rank_cfg_, each rank's plan, vram_fit_notice_)
+ * and reads the system clock for captured_utc: no device, runtime or machine call. The view is
+ * built in win/brt/plan_capture.h (producer_report). It sets plan_fig_.report or leaves it empty,
+ * logs why when it is left out, and never changes another figure, the status or the exit. */
+void Engine::plan_report_attach() {
+    plan_fig_.report.clear();
+#if defined(_WIN32)
+    if (!plan_cap_ || !cfg_.plan_only) return;
+    try {
+        brl::brt::ProducerSide<Config, Plan> side;
+        side.effective = &cfg_;
+        for (size_t i = 0; i < ranks_.size(); ++i) {
+            side.rank_index.push_back(ranks_[i]->index);
+            side.rank_settings.push_back(i < rank_cfg_.size() ? &rank_cfg_[i] : nullptr);
+            side.plans.push_back(&ranks_[i]->plan);
+        }
+        side.figures = &plan_fig_;
+        side.tower_pins = tower_pin_;
+        side.staging_pins = late_step_host_bytes_;
+        side.notice = vram_fit_notice_;
+        side.fit_store_now = fit_ram_store(cfg_);
+        side.host_device = device_is_host();
+        const brl::brt::PlanReport report = brl::brt::producer_report(*plan_cap_, side, plan_report_unix_ms());
+        if (!report.ok) {
+            RAD_INFO("plan report: not written [%s]: %s; the plan figures are written without it",
+                     report.code.c_str(), report.text.c_str());
+            return;
+        }
+        plan_fig_.report = report.json;
+        if (!ppc::plan_figures_keeps_report(plan_fig_)) {
+            plan_fig_.report.clear();
+            RAD_WARN("plan report: not written: the report is not one JSON object; the plan figures "
+                     "are written without it");
+        }
+    } catch (...) {
+        plan_fig_.report.clear();
+        RAD_WARN("plan report: not written: it could not be built; the plan figures are written without it");
+    }
+#endif
+}
+
 /* ================================================================== dump */
 /* --debug-graph (spec §16); see Engine::dump in engine.h. */
+/* ---- BRT M2: the private last-copy protection opt-in ------------------------------------------
+ * BRT_TEST_MEM_PROTECT (place/protect_gate.h has the values) is read here once. Only a Windows,
+ * one-process, one-card, non-pipeline engine with a dynamic routed-expert plan, a built RAM store,
+ * the file stager and a fully backed layout turns the mover's protection on; anything else keeps
+ * the reference policy and, when asked, says why. The start line is the arm's authoritative label:
+ * only state=on candidate=1 is a candidate measurement, and state=no-deposits deposits_off=1
+ * (candidate=0) is the separate deposits-disabled control. Nothing here runs per token. */
+int Engine::brt_mem_protect_start() {
+    brt_protect_ask_ = protect_ask_parse(std::getenv(kProtectEnv));
+    if (brt_protect_ask_ == ProtectAsk::Unset) return RAD_OK;   /* the default: nothing at all */
+
+    ProtectFacts f;
+#if defined(_WIN32)
+    f.windows = true;
+#endif
+    f.ppc = ppc_ != nullptr || ppc_child() || cfg_.process_per_card;
+    f.pipeline = pipe_link_ != nullptr;
+    f.ranks = (int)ranks_.size();
+    f.tp = cfg_.tp;
+    Rank* r = ranks_.size() == 1 ? ranks_.front().get() : nullptr;
+    if (r) {
+        f.dynamic = r->plan.dynamic;
+        for (const MoveUnit& mu : r->plan.units)
+            if (mu.expert >= 0) ++f.routed_units;
+        f.ram_units = r->plan.ram_units;
+        f.ram_bytes = r->plan.ram_bytes;
+        f.file_stager = r->fstager.enabled();
+        f.fully_backed = r->mover.fully_backed();
+    }
+    const ProtectGate g = protect_gate(f);
+    int enable_rc = 0;
+    const bool asked_on = brt_protect_ask_ == ProtectAsk::On || brt_protect_ask_ == ProtectAsk::Require;
+    if (asked_on && g.eligible && r) enable_rc = r->mover.set_copy_protection(true);
+    /* The separate no-deposits control: the same gate, its own mover mode, never the candidate. */
+    if (brt_protect_ask_ == ProtectAsk::NoDeposits && g.eligible && r)
+        enable_rc = r->mover.set_no_deposit_control(true);
+    const ProtectDecision d = protect_decide(brt_protect_ask_, g, enable_rc, RAD_E_INVAL, RAD_E_STATE);
+    brt_protect_state_ = d.state;
+    brt_protect_why_ = d.why;
+    if (r) {
+        const MoverStats s = r->mover.stats();
+        ProtectBase& b = brt_protect_base_;
+        b.dispatches = s.dispatches; b.promotions = s.promotions; b.demotions = s.demotions;
+        b.dropped = s.dropped; b.ssd_reads = s.ssd_reads; b.ssd_bytes = s.ssd_bytes;
+        b.ssd_staging_bytes = s.ssd_staging_bytes; b.ssd_deposits = s.ssd_deposits;
+        b.ssd_deposit_bytes = s.ssd_deposit_bytes; b.pool_evictions = s.pool_evictions;
+        b.ram_weights = s.ram_weights; b.ram_bytes = s.ram_bytes;
+    }
+    const bool on = d.state == ProtectState::On;
+    const std::string line = fmt(
+        "brt-mem-protect: start state=%s candidate=%d ask=%s reason=%s windows=%d ppc=%d pipeline=%d "
+        "ranks=%d tp=%d dynamic=%d routed_units=%lld ram_units=%lld ram_bytes=%lld file_stager=%d "
+        "fully_backed=%d mover_on=%d deposits_off=%d trace=%d",
+        protect_state_name(d.state), on ? 1 : 0, protect_ask_name(brt_protect_ask_), d.why,
+        (int)f.windows, (int)f.ppc, (int)f.pipeline, f.ranks, f.tp, (int)f.dynamic,
+        (long long)f.routed_units, (long long)f.ram_units, (long long)f.ram_bytes,
+        (int)f.file_stager, (int)f.fully_backed, r && r->mover.copy_protection() ? 1 : 0,
+        r && r->mover.no_deposit_control() ? 1 : 0, r && r->mover.residency_trace() ? 1 : 0);
+    if (d.state == ProtectState::Refused) {
+        if (d.stop)
+            RAD_ERR("%s (%s rejected at startup)", line.c_str(), kProtectEnv);
+        else
+            RAD_WARN("%s (%s=1 selected the reference policy after refusal)", line.c_str(), kProtectEnv);
+    } else {
+        RAD_INFO("%s", line.c_str());
+    }
+    decide("brt mem protect", protect_state_name(d.state), d.why);
+    return d.stop ? d.rc : RAD_OK;
+}
+
+/* The end line: the protection counters, the mover's traffic since the start line, and the M1
+ * trace's totals when one is bound. Called from the destructor after the streams drain, so the
+ * dispatch thread's plain counters are settled. Unasked, nothing. */
+void Engine::brt_mem_protect_end() const {
+    if (brt_protect_ask_ == ProtectAsk::Unset) return;
+    const Rank* r = ranks_.size() == 1 ? ranks_.front().get() : nullptr;
+    const bool on = brt_protect_state_ == ProtectState::On;
+    if (!r) {
+        RAD_INFO("brt-mem-protect: end state=%s candidate=%d reason=%s ranks=%zu (no single rank's "
+                 "counters to report)", protect_state_name(brt_protect_state_), on ? 1 : 0,
+                 brt_protect_why_, ranks_.size());
+        return;
+    }
+    const Mover::ProtectCounters p = r->mover.protect_counters();
+    const MoverStats s = r->mover.stats();
+    const ProtectBase& b = brt_protect_base_;
+    auto d = [](uint64_t now, uint64_t base) { return (unsigned long long)(now >= base ? now - base : 0); };
+    std::string tr = "trace=0";
+    if (const ResidencyTrace* t = r->mover.residency_trace()) {
+        const XTotals x = t->totals();
+        tr = fmt("trace=1 trace_file_reads=%llu trace_file_bytes=%llu trace_ram_copies=%llu "
+                 "trace_ram_bytes=%llu trace_unexplained=%llu trace_lost_evidence=%llu "
+                 "trace_dropped=%llu",
+                 (unsigned long long)x.file_reads, (unsigned long long)x.file_bytes,
+                 (unsigned long long)x.ram_copies, (unsigned long long)x.ram_bytes,
+                 (unsigned long long)x.reads_by_cause[(size_t)XCause::Unexplained],
+                 (unsigned long long)x.lost_evidence, (unsigned long long)x.dropped);
+    }
+    RAD_INFO("brt-mem-protect: end state=%s candidate=%d reason=%s mover_on=%d deposits_off=%d "
+             "evictions_backed=%llu victims_refused=%llu deposits_to_buffer=%llu "
+             "hot_drops_backed=%llu hot_drops_refused=%llu slab_drops_backed=%llu slab_drops_kept=%llu "
+             "stage_ram_units=%llu stage_file_units=%llu deposits_withheld=%llu "
+             "since_start: dispatches=%llu promotions=%llu demotions=%llu dropped=%llu "
+             "ssd_reads=%llu ssd_bytes=%llu ssd_staging_bytes=%llu ssd_deposits=%llu "
+             "ssd_deposit_bytes=%llu pool_evictions=%llu ram_weights=%llu ram_bytes=%llu %s",
+             protect_state_name(brt_protect_state_), on ? 1 : 0, brt_protect_why_,
+             r->mover.copy_protection() ? 1 : 0, r->mover.no_deposit_control() ? 1 : 0,
+             (unsigned long long)p.evictions_backed, (unsigned long long)p.victims_refused,
+             (unsigned long long)p.deposits_to_buffer, (unsigned long long)p.hot_drops_backed,
+             (unsigned long long)p.hot_drops_refused, (unsigned long long)p.slab_drops_backed,
+             (unsigned long long)p.slab_drops_kept, (unsigned long long)p.stage_ram_units,
+             (unsigned long long)p.stage_file_units, (unsigned long long)p.deposits_withheld,
+             d(s.dispatches, b.dispatches), d(s.promotions, b.promotions), d(s.demotions, b.demotions),
+             d(s.dropped, b.dropped), d(s.ssd_reads, b.ssd_reads), d(s.ssd_bytes, b.ssd_bytes),
+             d(s.ssd_staging_bytes, b.ssd_staging_bytes), d(s.ssd_deposits, b.ssd_deposits),
+             d(s.ssd_deposit_bytes, b.ssd_deposit_bytes), d(s.pool_evictions, b.pool_evictions),
+             d(s.ram_weights, b.ram_weights), d(s.ram_bytes, b.ram_bytes), tr.c_str());
+}
+
 int Engine::dump() {
     Program& p = ranks_[0]->program;
     fputs(dump_graph_str(p, nullptr).c_str(), stdout);
@@ -5533,16 +7654,21 @@ int Engine::dump() {
 /* The vocabulary comes from the model source: the container's vocab section, a GGUF header, or
  * tokenizer.json beside a checkpoint. A missing one is refused here rather than at the first
  * request (spec §4.2, §12). */
+static int read_container_vocab(const RadFile& container, const Config& cfg, VocabBuild& vb) {
+    VocabSection vs = container.vocab();
+    if (!vs) {
+        RAD_ERR("%s carries no vocabulary section. A safetensors checkpoint has none of its "
+                "own, so rad-convert needs --tokenizer tokenizer.json.", cfg.model.c_str());
+        return RAD_E_FORMAT;
+    }
+    RAD_TRY(vocab_deserialize(container.base(), (uint64_t)container.size(), vs.h, vb));
+    return RAD_OK;
+}
+
 int Engine::load_vocab() {
     VocabBuild vb;
     if (file_) {
-        VocabSection vs = file_->vocab();
-        if (!vs) {
-            RAD_ERR("%s carries no vocabulary section. A safetensors checkpoint has none of its "
-                    "own, so rad-convert needs --tokenizer tokenizer.json.", cfg_.model.c_str());
-            return RAD_E_FORMAT;
-        }
-        RAD_TRY(vocab_deserialize(file_->base(), (uint64_t)file_->size(), vs.h, vb));
+        RAD_TRY(read_container_vocab(*file_, cfg_, vb));
     } else if (meta_textless(rad_meta_gets(&meta_, "radiance.text", nullptr))) {
         vocab_textless(vb);
     } else if (ckpt_->is_gguf()) {
@@ -5566,15 +7692,28 @@ int Engine::load_vocab() {
      * endpoint and the derived reply format agree. An unreadable or empty file is refused rather
      * than silently falling back. */
     if (!cfg_.override_chat_template.empty()) {
-        std::ifstream f(cfg_.override_chat_template);
-        if (!f) {
-            RAD_ERR("--override-chat-template %s: cannot read the file",
-                    cfg_.override_chat_template.c_str());
-            return RAD_E_IO;
+        std::string t;
+#if defined(_WIN32)
+#if defined(BRL_BRT_THREADED)
+        if (threaded_ && threaded_->inputs) {
+            if (!threaded_->inputs->chat(cfg_.override_chat_template, t)) return RAD_E_IO;
+        } else
+#endif
+        if (brl::brt::ppc_rank::active) {
+            if (!brl::brt::ppc_rank::read_template(cfg_.override_chat_template, t)) return RAD_E_IO;
+        } else
+#endif
+        {
+            std::ifstream f(cfg_.override_chat_template);
+            if (!f) {
+                RAD_ERR("--override-chat-template %s: cannot read the file",
+                        cfg_.override_chat_template.c_str());
+                return RAD_E_IO;
+            }
+            std::ostringstream ss;
+            ss << f.rdbuf();
+            t = ss.str();
         }
-        std::ostringstream ss;
-        ss << f.rdbuf();
-        std::string t = ss.str();
         /* Strip trailing newlines, as for a checkpoint's chat_template.jinja, so the same file
          * renders the same prompt either way. */
         while (!t.empty() && (t.back() == '\n' || t.back() == '\r')) t.pop_back();
@@ -5589,6 +7728,11 @@ int Engine::load_vocab() {
         vb.chat_template = std::move(t);
     }
 
+    RAD_TRY(install_vocab(vb, file_.get()));
+    return build_vocab_view();
+}
+
+int Engine::install_vocab(VocabBuild& vb, const RadFile* container) {
     /* Brilliance: --override-add-bos replaces the container's add-BOS rule for raw prompts, before
      * the vocabulary loads, so the tokenizer, the chat template's BOS handling and the server
      * agree on it. A BOS the client already sent is never doubled (Tokenizer::encode). */
@@ -5621,9 +7765,9 @@ int Engine::load_vocab() {
     RAD_TRY(v->load(std::move(vb)));
     vocab_ = v;
     vocab_own_ = v;
-    if (file_ && file_->aux_vocab()) {
+    if (container && container->aux_vocab()) {
         VocabBuild ab;
-        RAD_TRY(vocab_deserialize(file_->base(), (uint64_t)file_->size(), file_->aux_vocab().h, ab));
+        RAD_TRY(vocab_deserialize(container->base(), (uint64_t)container->size(), container->aux_vocab().h, ab));
         auto av = std::make_shared<Vocab>();
         RAD_TRY(av->load(std::move(ab)));
         aux_vocab_ = av;
@@ -5632,7 +7776,7 @@ int Engine::load_vocab() {
 
     RAD_INFO("vocab: %d tokens, bos=%d eos=%d%s", vocab_->n_tokens(), vocab_->bos(), vocab_->eos(),
              vocab_->chat_template().empty() ? ", no chat template" : "");
-    return build_vocab_view();
+    return RAD_OK;
 }
 
 /* The sampler's view of the vocabulary and the grammar engine's index over it. The index sorts
@@ -5673,3 +7817,481 @@ int Engine::build_vocab_view() {
 
 
 }  /* namespace rad */
+
+#if defined(_WIN32) && defined(BRL_BRT_PPC_CONSUME)
+namespace brl::brt::ppc_sample {
+namespace {
+bool settings(rank::Inputs& env, wire::Digest& digest, const rad::Config* cfg) {
+    const auto* host = process_host();
+    if (!host || host->state() != State::Running || rank::active || !env.read() ||
+        env.get(kRankRuntime) != "brt-3") return false;
+    const auto selected = host->selection();
+    if (!selected.error.empty() || selected.impl != Impl::Brilliance ||
+        selected.source != "default") return false;
+
+    // W6 allows an ordered pair of homes. DS's single-directory parser
+    // cannot be used here. Freeze the full bounded block, never emit it.
+    struct Block {
+        wchar_t* p = GetEnvironmentStringsW();
+        ~Block() { if (p) FreeEnvironmentStringsW(p); }
+    } block;
+    if (!block.p) return false;
+    namespace id = ppc_identity::detail;
+    id::Sha h;
+    std::map<std::wstring, std::wstring_view> rows;
+    std::size_t pos = 0;
+    while (pos < id::kBlock && block.p[pos]) {
+        const std::wstring_view line(block.p + pos);
+        pos += line.size() + 1;
+        if (pos >= id::kBlock || line.size() > 32767) return false;
+        if (line.front() == L'=') continue;
+        const auto split = line.find(L'=');
+        if (!split || split == line.npos || split > 1024) return false;
+        std::wstring key(line.substr(0, split));
+        for (auto& ch : key)
+            if (ch >= L'a' && ch <= L'z') ch = static_cast<wchar_t>(ch - L'a' + L'A');
+        if (id::common(key) && !rows.emplace(key, line.substr(split + 1)).second) return false;
+    }
+    const auto home = rows.find(L"RADIANCE_HOME");
+    const auto* crt = std::getenv("RADIANCE_HOME");
+    if (home == rows.end() || !crt || !*crt || rad::os::widen(crt) != home->second ||
+        (cfg && cfg->radiance_home != crt)) return false;
+    h.wide({block.p, pos});
+    return h.finish(digest);
+}
+
+// Check the two already mapped images even before the loader has produced
+// its first stage. Later checkpoints also retain the full plugin census.
+HMODULE runtime(ppc_images::Owner& files, const ppc_images::Observation& here) {
+    namespace id = ppc_identity::detail;
+    std::vector<ppc_images::detail::Module> modules;
+    if (!ppc_images::detail::local_modules(modules)) return nullptr;
+    HMODULE hip{};
+    for (const auto& m : modules) {
+        const auto leaf = id::leaf(m.path);
+        if (!id::equal(leaf.substr(0, 8), L"amdhip64")) continue;
+        if (hip || !id::equal(leaf, ppc_images::detail::adjacent[1])) return nullptr;
+        hip = m.base;
+    }
+    const auto exe = here.bytes.size() - 1;  // identities validated the shape
+    const auto dll = exe - std::size(ppc_images::detail::adjacent) + 1;
+    return hip && files.mapped(exe, GetModuleHandleW(nullptr), here.bytes[exe]) &&
+           files.mapped(dll, hip, here.bytes[dll]) ? hip : nullptr;
+}
+}  // namespace
+
+bool Sampler::freeze(Assignment a) noexcept try {
+    if (attempted_) { ready_ = false; return false; }
+    attempted_ = true;
+    unsigned ordinal{};
+    if (device_reached() || !settings(initial_, environment_, nullptr) ||
+        !detail::launch(initial_, a, ordinal))
+        return false;
+    assignment_ = a;
+    ready_ = true;
+    return true;
+} catch (...) { return false; }
+
+bool Sampler::sample(void* raw, const rad::Config& cfg, wire::RankFacts& out) noexcept try {
+    out = {};
+    if (!raw) return false;
+    const auto& s = *static_cast<const Sampler*>(raw);
+    if (!s.ready_ || !s.live_ || &s.live_->use.config != &cfg) return false;
+    const auto& live = *s.live_;
+    const auto& ctl = live.ctl;
+    if (job::link_ctl() != &ctl || !ctl.on() || !ctl.header() || !ctl.ledger()) return false;
+    const auto unchanged = [&] {
+        rank::Inputs now;
+        wire::Digest digest{};
+        return settings(now, digest, &cfg) && now == s.initial_ && digest == s.environment_;
+    };
+    wire::RankFacts f;
+    DWORD pid{};
+    if (!unchanged() || !detail::policy(s.initial_, s.assignment_, cfg, ctl.layout().ring_bytes, f, pid) ||
+        f.rank != ctl.rank() || f.world != ctl.world() || f.job.view() != ctl.job() ||
+        !rank::parent_is(pid) || !rank::process(live.parent, pid, f.supervisor) ||
+        !rank::process(GetCurrentProcess(), GetCurrentProcessId(), f.self.process) ||
+        f.supervisor.created.get() > f.self.process.created.get()) return false;
+    f.generation = ctl.header()->generation;
+    f.group = rad::ppc_inspection_group();
+    if (f.generation != s.assignment_.generation || f.group != 0 ||
+        ctl.ledger()->floor.load() != static_cast<std::int64_t>(f.guards.floor.get())) return false;
+    f.supervisor_alive = true;
+    f.implementation = wire::kBrilliance;
+
+    ppc_inputs::Evidence guarded;
+    ppc_inputs::RankEvidence used;
+    ppc_images::Observation here;
+    if (!live.inputs.evidence(guarded) || !live.inputs.rank_evidence(live.use, guarded.binding, used) ||
+        used.inputs != guarded || !live.files.evidence(here) ||
+        !detail::identities(used, here, f) ||
+        !std::equal(here.bytes.begin(), here.bytes.end(), live.approved.begin(), live.approved.end()))
+        return false;
+    const auto hip = runtime(live.files, here);
+    if (!hip || rank::observe(f, hip) != wire::Error::Ok || !detail::card(s.assignment_, f))
+        return false;
+    const auto available = rad::os::mem_info().avail;
+    if (available <= 0 || static_cast<std::uint64_t>(available) < f.guards.floor.get() ||
+        !unchanged() || WaitForSingleObject(live.parent, 0) != WAIT_TIMEOUT) return false;
+    f.settings_frozen = true;
+    f.eligible = true;  // exact reclassified rank use, inspection only
+    out = f;
+    return true;
+} catch (...) { out = {}; return false; }
+}  // namespace brl::brt::ppc_sample
+
+namespace brl::brt::ppc_consume {
+std::optional<in::RankUse> Adapter::read(const in::Reader& reader,
+        std::unique_ptr<rad::Engine>& fresh, int index, int& rc) {
+    rc = RAD_E_STATE;
+    if (fresh || !reader.file.is_open()) return {};
+    auto config = detail::assign(reader.fleet, index);
+    if (!config || config->model != reader.file.path()) return {};
+    fresh = std::make_unique<rad::Engine>(std::move(*config));
+    auto& e = *fresh;
+    rad::EngineScope scope(e.owner_, e.cfg_.served_model_name.c_str());
+    const auto& tables = reader.file;
+    // No path-based open, parallel vocabulary worker, process-wide
+    // grammar settings, plugin claim, device selection or declaration.
+    rc = e.read_container_metadata(tables);
+    if (rc != RAD_OK || e.side_ || e.ext_ || e.ckpt_ || e.file_)
+        return {};
+    rad::VocabBuild vb;
+    rc = rad::read_container_vocab(tables, e.cfg_, vb);
+    if (rc != RAD_OK) return {};
+    const auto source = detail::apply_chat(reader, e.cfg_, vb);
+    if (source == in::Source::Missing) return {};
+    rc = e.install_vocab(vb, &tables);
+    if (rc != RAD_OK || !e.vocab_) return {};
+    if (!detail::copy_rows(reader, e.cfg_, e.meta_.n_layers, e.expert_profile_))
+        return {};
+    rc = e.validate_expert_profile(reader.trunk);
+    if (rc != RAD_OK || !detail::tables_match(tables, e.meta_, e.expert_profile_))
+        return {};
+
+    return detail::observe(reader, e.cfg_, tables, e.meta_, e.expert_profile_, source, *e.vocab_);
+}
+
+// One attempt across both private entry points, including a rejected attempt.
+static std::atomic_flag attempted = ATOMIC_FLAG_INIT;
+
+Inspection Adapter::inspect(ppc_agreement::Rank& rank, rad::ppc::Ctl& ctl,
+        const ppc_launch::Descriptor& descriptor, const ppc_agreement::Authority& authority,
+        const std::string& build_root, std::span<const in::Digest> manifest,
+        HANDLE supervisor, std::uint64_t seed,
+        Sample sample, void* context) noexcept {
+    namespace job = rad::ppc;
+    using ppc_launch::Error;
+    const auto fail = [&](ppc_launch::Result result, bool reported = false) -> Inspection {
+        if (!reported && job::link_ctl() == &ctl && ctl.on()) ctl.startup_exception();
+        rank.cancel();
+        rank.inputs.refuse();
+        return {result, {}};
+    };
+    // A fresh process per inspection, even after a failed first attempt.
+    if (attempted.test_and_set()) {
+        if (auto* refs = ppc_trace::detail::session) refs->result.failed = true;
+        return fail({Error::Incomplete});
+    }
+    std::unique_lock<std::mutex> lock(rad::g_bringup_mu, std::defer_lock);
+    std::unique_ptr<rad::Engine> engine;  // after fault publication, before unlock and owner finish
+    try {
+        const auto idle = [&] {
+            return job::link_ctl() == &ctl && ctl.on() && ctl.header() && ctl.world() == 4 &&
+                   ctl.rank() >= 0 && ctl.rank() < 4 && !ctl.aborted() && !ctl.stopped() &&
+                   !job::link_abort_requested() && !job::link_stop_requested() &&
+                   !job::link_leaving_requested() && !ppc_rank::active &&
+                   !rad::transport::View{}->generation;
+        };
+        if (!lock.try_lock() || !sample || !supervisor || !idle() ||
+            ctl.header()->rank[ctl.rank()].state.load() != job::kRankStarting)
+            return fail({Error::Incomplete});
+        const int index = ctl.rank();
+        in::Digest generation{};
+        in::Evidence before;
+        if (!ppc_agreement::generation(descriptor, generation) || generation != authority.generation ||
+            !rank.inputs.evidence(before) || before.family != authority.family ||
+            before.binding == in::Digest{} || before.binding != authority.inputs ||
+            before.binding != descriptor.ids.config) return fail({Error::Identity, index});
+        if (const auto err = ppc_launch::matches_job(descriptor, ctl); err != Error::Ok)
+            return fail({err, index});
+        const auto reader = rank.inputs.reader();
+        if (!reader || reader->fleet.models.size() != 1 ||
+            !rank.inputs.inspection_rank(index, build_root, reader->fleet.models.front().cfg.radiance_home))
+            return fail({Error::Identity, index});
+        int status = RAD_E_STATE;
+        const auto use = read(*reader, engine, index, status);
+        if (!use || !idle()) return fail({Error::Identity, index, status});
+        rad::EngineScope scope(engine->owner_, engine->cfg_.served_model_name.c_str());
+        auto refresh = [&](ppc_launch::RankFacts& facts) {
+            return sample(context, use->config, facts);
+        };
+        Inspection out;
+        out.result = rank.agree(ctl, descriptor, authority, manifest, *use,
+                                supervisor, refresh, seed);
+        if (out.result.error != Error::Ok) return fail(out.result, true);
+        if (!rank.inputs.rank_evidence(*use, before.binding, out.consumed) ||
+            out.consumed.rank != index || out.consumed.inputs != before || !idle())
+            return fail({Error::Identity, index});
+        return out;
+    } catch (...) {
+        return fail({Error::Incomplete});
+    }
+}
+
+namespace {
+// The stage history is private storage produced once by collect(). Compare
+// it with the original reference journal on every revalidation.
+struct HeldProof : ppc_inspect::detail::Proof {
+    const ppc_agreement::Cleanup& journal;
+    bool observed(std::size_t i, const ppc_order::Stage& s) const noexcept {
+        if (i >= journal.count || i >= journal.rows.size()) return false;
+        const auto& row = journal.rows[i];
+        using Phase = ppc_trace::detail::Phase;
+        return row.handle == s.handle && row.status == 0 &&
+               row.transferred == (s.outcome == ppc_order::Outcome::Registered) &&
+               row.phase == (row.transferred ? Phase::Pending : Phase::Filter);
+    }
+};
+}  // namespace
+
+Selection Adapter::select(rad::ppc::Ctl& ctl, const ppc_launch::Descriptor& descriptor,
+        const ppc_agreement::Authority& authority, const std::string& profile,
+        const std::string& profiles_root, const std::string& build_root,
+        std::span<const in::Digest> manifest, HANDLE supervisor, std::uint64_t seed,
+        Sample sample, Visit visit, void* context) noexcept try {
+    namespace ag = ppc_agreement;
+    namespace tr = ppc_trace::detail;
+    namespace job = rad::ppc;
+    using ppc_launch::Error;
+    using ppc_launch::Result;
+    Selection out;
+    const auto fault = [&] {
+        if (job::link_ctl() == &ctl && ctl.on()) ctl.startup_exception();
+    };
+    if (attempted.test_and_set() || sample != &ppc_sample::Sampler::sample || !context ||
+        !visit || !supervisor || tr::active || tr::session) {
+        if (tr::session) tr::session->result.failed = true;
+        fault();
+        return out;
+    }
+
+    std::unique_lock<std::mutex> lock(rad::g_bringup_mu, std::defer_lock);
+    in::Owner inputs;
+    ppc_images::Owner files;
+    ag::detail::Round round;
+    std::unique_ptr<rad::Engine> engine;
+    in::Evidence before;
+    const int index = ctl.rank();
+    const auto link_idle = [&] {
+        return job::link_ctl() == &ctl && ctl.on() && ctl.header() && ctl.world() == 4 &&
+               index >= 0 && index < 4 && ctl.rank() == index && !ctl.aborted() && !ctl.stopped() &&
+               !job::link_abort_requested() && !job::link_stop_requested() &&
+               !job::link_leaving_requested() && !ppc_rank::active &&
+               !rad::transport::View{}->generation;
+    };
+    // Keep both the observer and the reference journal alive through the
+    // last registry close, even when acquisition or agreement is refused.
+    try {
+        auto& sampler = *static_cast<ppc_sample::Sampler*>(context);
+        if (!lock.try_lock() || !link_idle() || !sampler.ready_ || sampler.live_ ||
+            ctl.header()->rank[index].state.load() != job::kRankStarting ||
+            ppc_launch::matches_job(descriptor, ctl) != Error::Ok) {
+            fault();
+            out.owners = round.finish(files, inputs);
+            return out;
+        }
+        auto& root = rad::rad_tools_registry();
+        if (root.shared() || !root.plugins().empty() || !root.load_errors().empty()) {
+            fault();
+            out.owners = round.finish(files, inputs);
+            return out;
+        }
+        tr::References refs(root.plugins());
+        HeldProof proof{{inputs, files, before, authority.generation, index}, refs.result};
+        refs.held = true;
+        struct Reset { ~Reset() { tr::session = nullptr; } } reset;
+        tr::session = &refs;
+
+        const auto run = [&]() -> Result {
+            in::Digest generation{};
+            if (!ag::generation(descriptor, generation) || generation != authority.generation ||
+                authority.inputs != descriptor.ids.config || !ag::detail::plugins(authority.family) ||
+                !inputs.open(profile, profiles_root, build_root, index) ||
+                !inputs.evidence(before) || before.binding != authority.inputs ||
+                !ag::detail::exact(authority.family, before)) return {Error::Identity, index};
+            const auto reader = inputs.reader();
+            if (!reader || reader->fleet.models.size() != 1) return {Error::Identity, index};
+            const auto& home = reader->fleet.models.front().cfg.radiance_home;
+            if (!inputs.inspection_rank(index, build_root, home) ||
+                !files.open(before.family, build_root, home, generation, before.binding) || !link_idle())
+                return {Error::Identity, index};
+            int status = RAD_E_STATE;
+            const auto use = read(*reader, engine, index, status);
+            if (!use || !link_idle() || engine->reg_ || engine->plugins_.registry)
+                return {Error::Identity, index, status};
+            rad::EngineScope scope(engine->owner_, engine->cfg_.served_model_name.c_str());
+
+            struct Local {
+                ppc_images::Owner& files;
+                HeldProof& proof;
+                tr::References& refs;
+                rad::Registry& root;
+                rad::Engine& e;
+                const in::RankUse& use;
+                const decltype(link_idle)& linked;
+                HANDLE supervisor;
+                ppc_sample::Sampler& sampler;
+                const ppc_sample::Sampler::Live& checkpoint;
+                Sample refresh;
+                Visit callback;
+                void* context;
+                const ppc_order::Inventory* inventory{};
+                ppc_order::Trace trace{};
+                const rad::Registry* share{};
+
+                const auto& selection_trace() const { return trace; }
+                bool idle() const {
+                    return linked() && tr::session == &refs && !tr::active && refs.held &&
+                           !refs.draining && !refs.result.failed && !refs.result.mapping_failed;
+                }
+                bool sample(ppc_launch::RankFacts& facts) {
+                    if (sampler.live_ || e.slot_base_ != -1) return false;
+                    sampler.live_ = &checkpoint;
+                    const bool ok = refresh(context, e.cfg_, facts);
+                    sampler.live_ = nullptr;
+                    return ok && idle() &&
+                           ag::detail::process(GetCurrentProcess(), facts.self.process) &&
+                           ag::detail::process(supervisor, facts.supervisor) &&
+                           (!share || current());
+                }
+                bool current() const {
+                    if (!idle() || !inventory || !share || share != e.reg_.get() ||
+                        e.plugins_.registry != share || !root.shared() || !share->shared() ||
+                        &share->plugins() != refs.owner || &root.plugins() != refs.owner ||
+                        !root.load_errors().empty() || refs.result.count != trace.stages.size() ||
+                        refs.result.count > tr::capacity) return false;
+                    const auto& pick = e.plugins_;
+                    const auto* chosen = share->plugin(pick.arch_plugin);
+                    if (!chosen || chosen != root.plugin(pick.arch_plugin) ||
+                        chosen->handle != trace.selected || chosen->version != pick.arch_version ||
+                        pick.arch_plugin != trace.selected_name || pick.arch_id != trace.selected_id ||
+                        pick.arch_quant != trace.selected_quant) return false;
+                    std::size_t k = 0;
+                    for (const auto& p : share->plugins()) {
+                        if (p.kind != RAD_PLUGIN_KERNEL) continue;
+                        if (k >= pick.kernels.size() || pick.kernels[k].name != p.name ||
+                            pick.kernels[k].version != p.version) return false;
+                        ++k;
+                    }
+                    if (!k || k != pick.kernels.size()) return false;
+                    std::array<void*, tr::capacity> live{};
+                    for (std::size_t i = 0; i < refs.result.count; ++i)
+                        if (refs.result.rows[i].transferred) live[i] = refs.result.rows[i].handle;
+                    // Extra live checks are independent of the exact open/close census.
+                    return proof.modules({live.data(), refs.result.count}) &&
+                           ppc_order::matches(proof.initial.family, *inventory, trace,
+                                              share->plugins(), proof) && idle();
+                }
+                bool witness(const in::Digest& binding, in::RankEvidence& evidence) {
+                    const auto reader = proof.inputs.reader();
+                    if (!reader || !e.vocab_ || (share && !current())) return false;
+                    const auto now = detail::observe(*reader, e.cfg_, reader->file, e.meta_,
+                                                     e.expert_profile_, use.source, *e.vocab_);
+                    return now && now->rows.data() == use.rows.data() &&
+                           now->effective_chat.data() == use.effective_chat.data() &&
+                           proof.inputs.rank_evidence(*now, binding, evidence) &&
+                           evidence.inputs == proof.initial;
+                }
+                bool inspect(int rank, const ag::Authority& a, std::span<const in::Digest> approved,
+                             ag::Cleanup& snapshot) {
+                    if (!idle() || rank != proof.rank || a.generation != proof.generation ||
+                        a.inputs != proof.initial.binding || a.family != proof.initial.family ||
+                        inventory || share || root.shared() || !root.plugins().empty()) return false;
+                    inventory = files.compare(a.files, approved);
+                    if (!inventory || !proof.authenticate(a.family, *inventory)) return false;
+                    auto load = [&](ppc_order::Trace& t) -> int {
+                        auto& pick = e.plugins_;
+                        const auto rc = rad::rad_tools_load_plugins(e.cfg_.radiance_home,
+                            e.cfg_.kernel_hierarchy, e.meta_.arch_id, e.meta_.quant, &pick, false, false);
+                        if (rc != RAD_OK) return rc;
+                        const auto* chosen = root.plugin(pick.arch_plugin);
+                        if (!chosen || pick.registry || chosen->version != pick.arch_version)
+                            return RAD_E_STATE;
+                        t.container_id = e.meta_.arch_id;
+                        t.container_quant = e.meta_.quant;
+                        t.selected_name = pick.arch_plugin;
+                        t.selected_id = pick.arch_id;
+                        t.selected_quant = pick.arch_quant;
+                        t.selected = chosen->handle;
+                        return RAD_OK;
+                    };
+                    refs.bind(proof, inventory->images.size());
+                    refs.held = false;
+                    const bool ok = ppc_trace::collect_registered(root, a.family, *inventory,
+                                                                  proof, load, refs, &trace);
+                    refs.held = true;
+                    if (!ok || !idle()) return false;
+                    refs.lend = &root;
+                    e.reg_ = root.share();
+                    if (refs.lend) return false;
+                    share = e.plugins_.registry = e.reg_.get();
+                    snapshot = refs.result;
+                    return current();
+                }
+                Result visit() {
+                    if (!idle() || !share || e.reg_.get() != share)
+                        return {Error::Identity, proof.rank};
+                    const auto* chosen = share->plugin(e.plugins_.arch_plugin);
+                    if (!chosen) return {Error::Identity, proof.rank};
+                    const Selected selected(e, *share, *chosen, use);
+                    return callback(context, selected);
+                }
+            };
+            // No borrow of caller manifest storage across the visitor.
+            if (manifest.size() != ag::detail::plugins(before.family) +
+                                   std::size(ppc_images::detail::adjacent) + 1)
+                return {Error::Identity, index};
+            const std::vector<in::Digest> pinned(manifest.begin(), manifest.end());
+            const ppc_sample::Sampler::Live live{ctl, supervisor, inputs, files, *use, pinned};
+            Local local{files, proof, refs, root, *engine, *use, link_idle, supervisor,
+                        sampler, live, sample, visit, context};
+            return round.run(ctl, local, descriptor, authority, pinned, seed);
+        };
+        try { out.result = run(); }
+        catch (...) { out.result = {Error::Incomplete, index}; }
+        if (out.result.error != Error::Ok) fault();
+        refs.detach = engine ? engine->reg_.get() : nullptr;
+        const bool attached = refs.detach != nullptr;
+        engine.reset();
+        out.detached = attached && !refs.detach && !root.shared() && &root.plugins() == refs.owner;
+        refs.held = false;
+        if (refs.expected && !root.shared() && &root.plugins() == refs.owner) {
+            try {
+                root.close();
+                refs.result.finished = refs.draining && root.plugins().empty() && !root.shared();
+            } catch (...) { refs.result.failed = true; }
+        }
+        out.cleanup = refs.result;
+        out.settled = ag::detail::settled(round.cleanup(), out.cleanup);
+        if (out.result.error == Error::Ok && (!out.detached || !out.settled || !link_idle())) {
+            out.result = {Error::Incomplete, index};
+            fault();
+        }
+    } catch (...) {
+        out.result = {Error::Incomplete, index};
+        fault();
+    }
+    out.owners = round.finish(files, inputs);
+    if (out.result.error == Error::Ok && !out.complete()) {
+        out.result = {Error::Incomplete, index};
+        fault();
+    }
+    return out;
+} catch (...) {
+    // Construction of the local guards failed before any acquisition.
+    if (rad::ppc::link_ctl() == &ctl && ctl.on()) ctl.startup_exception();
+    return {};
+}
+}  // namespace brl::brt::ppc_consume
+#endif

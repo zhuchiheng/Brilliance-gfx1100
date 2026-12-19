@@ -113,6 +113,7 @@
 #include <arch/rad_block_dflash_common.h>
 #include <rad_spechub.h>   /* RAD_MTP_COUPLE_*: the coupling wire (--draft-coupling) */
 #include "ktq_fuse.h"
+#include "ktq_host_table.h"
 
 #include <algorithm>
 #include <climits>
@@ -395,6 +396,10 @@ struct Dflash2 {
     /* KTQ-OOT extension: plugin-supplied embedding op (`embed_ktqi`) for trellis token_embd. */
     rad_op     op_embed_ext = 0;
     rad_weight emb_w[3] = {};
+    /* KTQ-OOT extension: unsharded host-table token_embd (`embed_lookup_planes` / `ktq_hpack`). */
+    rad::ktq::KtqHostTable emb_host{};
+    rad_buf                b_x_host = 0;
+    rad_op                 op_embed_copy = 0;
     /* An op the plugin declares itself over x in place (M up to the query rows), issued after the
      * embedding and its all-reduce, with `post_embed_w` its one weight: operands x, the weight, x.
      * For a target whose input embedding is more than the table lookup (Inkling 2 norms the
@@ -826,7 +831,16 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     op_cstore = dflash_decl_kv_store(b, g, kv, crows, g.n_head_kv, w.ck, w.cv);
 
     /* ---------------------------------------------------------------- the query pass */
-    if (op_embed_ext) {
+    b_x_host = 0;
+    op_embed_copy = 0;
+    if (emb_host.active()) {
+        b_x_host = decl_b(b, nm.f("df_x_host"), g.act_dtype, {qrows, g.n_embd}, RAD_BUF_TRANSIENT,
+                          RAD_DOMAIN_HOST);
+        if (!b_x_host) return RAD_E_INVAL;
+        op_embed = emb_host.declare_op(b, qrows, g.dtype, cfg.escale, 0, b_x_host);
+        op_embed_copy = cast_op(b, qrows, g.n_embd, g.dtype, g.dtype, b_x_host, w.x);
+        if (!op_embed || !op_embed_copy) return RAD_E_INVAL;
+    } else if (op_embed_ext) {
         if (cfg.escale != 1.0) {
             fprintf(stderr, "radiance: dflash2: a plugin embedding op takes no input_embedding_scale\n");
             return RAD_E_UNSUPPORTED;
@@ -835,7 +849,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     } else {
         op_embed = dflash_decl_embed(b, g, qrows, cfg.escale, g.dtype, w_tok, w.x);
     }
-    if (g.world > 1 && !op_embed_ext)
+    if (g.world > 1 && !op_embed_ext && !emb_host.active())
         op_embed_ar = decl_all_reduce_exact(b, g, w.x, g.n_embd, qrows, g.dtype);
     op_qh2 = dflash_decl_quant(b, qop, qrows, g.n_embd, qgr, g.dtype, w.h2,   w.h2q, w.h2s);
     op_qat = dflash_decl_quant(b, qop, qrows, qd,       qgr, g.dtype, w.attn, w.atq, w.ats);
@@ -1441,7 +1455,10 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
     const rad_op* fconv_an = lo ? op_fconv_an_lo : op_fconv_an;
     const rad_op  fconv_fn = lo ? op_fconv_final_lo : op_fconv_final;
 
-    if (op_embed_ext)
+    if (emb_host.active()) {
+        emb_host.issue(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), brows(b_x_host, T));
+        RAD_ISSUE_N(c, op_embed_copy, T, brows(b_x_host, T), brows(w.x, T));
+    } else if (op_embed_ext)
         RAD_ISSUE_N(c, op_embed, T, praw(batch->token_ids, RAD_I32, T),
                     RAD_W(emb_w[0]), RAD_W(emb_w[1]), RAD_W(emb_w[2]), brows(w.x, T));
     else

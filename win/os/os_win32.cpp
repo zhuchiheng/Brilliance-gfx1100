@@ -3,8 +3,10 @@
 #if defined(_WIN32)
 
 #include "os/os.h"
+#include "os/rank_cpu.h"
 
 #include <windows.h>
+#include "os/io_event.h"
 #include <winioctl.h>
 #include <psapi.h>
 #include <sddl.h>
@@ -182,11 +184,14 @@ File File::open(const std::string& path, unsigned flags) {
     return f;
 }
 
+bool File::close_checked() noexcept {
+    HANDLE h = h_;
+    h_ = nullptr;
+    return h && h != INVALID_HANDLE_VALUE && CloseHandle(h) != 0;
+}
+
 void File::close() {
-    if (h_) {
-        CloseHandle((HANDLE)h_);
-        h_ = nullptr;
-    }
+    (void)close_checked();
 }
 
 int64_t File::read_at(void* buf, int64_t n, int64_t off) const {
@@ -201,9 +206,10 @@ int64_t File::read_at(void* buf, int64_t n, int64_t off) const {
         const uint64_t at = (uint64_t)(off + done);
         ov.Offset = (DWORD)at;
         ov.OffsetHigh = (DWORD)(at >> 32);
-        ov.hEvent = io_event();
         DWORD got = 0;
-        if (!ReadFile((HANDLE)h_, (char*)buf + done, want, nullptr, &ov)) {
+        if (!detail::submit_io(io_event(), ov, [&](OVERLAPPED* request) {
+                return ReadFile((HANDLE)h_, (char*)buf + done, want, nullptr, request);
+            })) {
             const DWORD e = GetLastError();
             if (e == ERROR_HANDLE_EOF) break;
             if (e != ERROR_IO_PENDING) return done ? done : fail(e);
@@ -231,9 +237,10 @@ int64_t File::write_at(const void* buf, int64_t n, int64_t off) const {
         const uint64_t at = (uint64_t)(off + done);
         ov.Offset = (DWORD)at;
         ov.OffsetHigh = (DWORD)(at >> 32);
-        ov.hEvent = io_event();
         DWORD put = 0;
-        if (!WriteFile((HANDLE)h_, (const char*)buf + done, want, nullptr, &ov)) {
+        if (!detail::submit_io(io_event(), ov, [&](OVERLAPPED* request) {
+                return WriteFile((HANDLE)h_, (const char*)buf + done, want, nullptr, request);
+            })) {
             const DWORD e = GetLastError();
             if (e != ERROR_IO_PENDING) return done ? done : fail(e);
         }
@@ -289,8 +296,9 @@ int File::set_sparse() const {
     DWORD ret = 0;
     FILE_SET_SPARSE_BUFFER sb{TRUE};
     OVERLAPPED ov{};
-    ov.hEvent = io_event();
-    if (!DeviceIoControl((HANDLE)h_, FSCTL_SET_SPARSE, &sb, sizeof sb, nullptr, 0, &ret, &ov)) {
+    if (!detail::submit_io(io_event(), ov, [&](OVERLAPPED* request) {
+            return DeviceIoControl((HANDLE)h_, FSCTL_SET_SPARSE, &sb, sizeof sb, nullptr, 0, &ret, request);
+        })) {
         if (GetLastError() != ERROR_IO_PENDING || !GetOverlappedResult((HANDLE)h_, &ov, &ret, TRUE))
             return 0;   // best effort: a file system without sparse files just stores the zeros
     }
@@ -303,8 +311,9 @@ int File::punch_hole(int64_t off, int64_t len) const {
     z.BeyondFinalZero.QuadPart = off + len;
     DWORD ret = 0;
     OVERLAPPED ov{};
-    ov.hEvent = io_event();
-    if (!DeviceIoControl((HANDLE)h_, FSCTL_SET_ZERO_DATA, &z, sizeof z, nullptr, 0, &ret, &ov)) {
+    if (!detail::submit_io(io_event(), ov, [&](OVERLAPPED* request) {
+            return DeviceIoControl((HANDLE)h_, FSCTL_SET_ZERO_DATA, &z, sizeof z, nullptr, 0, &ret, request);
+        })) {
         if (GetLastError() != ERROR_IO_PENDING || !GetOverlappedResult((HANDLE)h_, &ov, &ret, TRUE))
             return fail();
     }
@@ -787,6 +796,149 @@ int pin_this_thread(int cpu) {
         return -1;
     }
     return SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)1 << cpu) != 0 ? 0 : fail();
+}
+
+namespace {
+
+// RelationProcessorCore returns variable-sized records, smaller than the union
+// containing them. Copy only the fixed prefix through the first GROUP_AFFINITY.
+const char* read_rank_cores(RankCpuTopology& t, DWORD& error) noexcept {
+    using Record = SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX;
+    constexpr size_t prefix = offsetof(Record, Processor) + sizeof(PROCESSOR_RELATIONSHIP);
+    Record records[64];   // one group, at most one record per logical CPU
+    DWORD bytes = (DWORD)sizeof records;
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, records, &bytes)) {
+        error = GetLastError();
+        return "cannot query physical cores";
+    }
+    if (bytes > sizeof records) return "oversized topology";
+    const auto* data = reinterpret_cast<const unsigned char*>(records);
+    for (size_t pos = 0; pos < bytes;) {
+        if (bytes - pos < prefix || t.count >= 64) return "invalid core record bounds";
+        Record r{};
+        std::memcpy(&r, data + pos, prefix);
+        if (r.Relationship != RelationProcessorCore || r.Size < prefix || r.Size > bytes - pos)
+            return "invalid core record";
+        if (r.Processor.GroupCount != 1 || r.Processor.GroupMask[0].Group != 0)
+            return "unsupported core processor group";
+        t.performance[t.count] = r.Processor.EfficiencyClass;
+        t.cores[t.count++] = r.Processor.GroupMask[0].Mask;
+        pos += r.Size;
+    }
+    return nullptr;
+}
+
+}  // namespace
+
+RankBinding bind_rank_thread(int rank, int world, long long leader_pid) {
+    if (world != 2 && world != 4) return {};
+    const DWORD pid = GetCurrentProcessId();
+    const DWORD tid = GetCurrentThreadId();
+    RankCpuTopology t{};
+    auto fallback = [&](const char* why, DWORD error = 0) {
+        log_os_line(1, "rank-cpu: rank=%d world=%d pid=%lu tid=%lu fallback: %s (win32=%lu "
+                       "process=0x%llx thread=0x%llx) keeping existing affinity",
+                    rank, world, pid, tid, why, error, (unsigned long long)t.process,
+                    (unsigned long long)t.thread);
+        return RankBinding{};
+    };
+    if (sizeof(DWORD_PTR) != 8 || GetActiveProcessorGroupCount() != 1)
+        return fallback("requires 64-bit Windows and one active processor group");
+
+    DWORD_PTR process = 0, system = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &process, &system))
+        return fallback("cannot query process affinity", GetLastError());
+    t.process = process;
+    t.system = system;
+    GROUP_AFFINITY thread{};
+    if (!GetThreadGroupAffinity(GetCurrentThread(), &thread))
+        return fallback("cannot query thread affinity", GetLastError());
+    t.thread = thread.Mask;
+    if (thread.Group != 0) return fallback("unsupported thread processor group");
+
+    // PPC followers must use the same ordering as rank zero. A differently
+    // restricted child must never silently pick another rank's core.
+    if (leader_pid >= 0) {
+        HANDLE leader = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)leader_pid);
+        if (!leader) return fallback("cannot open PPC leader for affinity query", GetLastError());
+        DWORD_PTR peer = 0, active = 0;
+        const BOOL ok = GetProcessAffinityMask(leader, &peer, &active);
+        const DWORD error = ok ? 0 : GetLastError();
+        CloseHandle(leader);
+        if (!ok) return fallback("cannot query PPC leader affinity", error);
+        if (peer != process || active != system) return fallback("PPC process masks differ");
+    }
+
+    DWORD error = 0;
+    if (const char* why = read_rank_cores(t, error)) return fallback(why, error);
+    const RankCpuChoice choice = select_rank_cpu(t, rank, world);
+    if (choice.why) return fallback(choice.why);
+
+    // On Windows libomp registers each foreign thread on first use. If
+    // the first caller is already pinned, its one-CPU mask can become the
+    // initial affinity of every other rank and the whole OpenMP team.
+    // Register THIS worker while it still has the process mask. Query only
+    // the runtime already held by the loaded plugins. No team or new DLL.
+    if (thread.Mask == process) {
+        if (HMODULE omp = GetModuleHandleW(L"libomp.dll")) {
+            using Query = int (__cdecl*)();
+            auto query = (Query)(void*)GetProcAddress(omp, "omp_get_max_threads");
+            if (query) (void)query();
+        }
+    }
+
+    // Recheck after discovery and OpenMP registration. Honor narrower masks.
+    GROUP_AFFINITY current{};
+    DWORD_PTR now = 0, active = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &now, &active) ||
+        !GetThreadGroupAffinity(GetCurrentThread(), &current))
+        return fallback("cannot recheck affinity", GetLastError());
+    if (now != process || active != system || current.Group != 0 || current.Mask != thread.Mask ||
+        GetActiveProcessorGroupCount() != 1)
+        return fallback("affinity or processor groups changed during discovery");
+    const DWORD_PTR target = DWORD_PTR{1} << choice.cpu;
+    if (!SetThreadAffinityMask(GetCurrentThread(), target))
+        return fallback("SetThreadAffinityMask failed", GetLastError());
+
+    // No restoration on failed readback: an old mask could widen a newer restriction.
+    GROUP_AFFINITY after{};
+    const BOOL read_ok = GetThreadGroupAffinity(GetCurrentThread(), &after);
+    const DWORD read_error = read_ok ? 0 : GetLastError();
+    const DWORD observed = GetCurrentProcessorNumber();
+    const bool verified = read_ok && after.Group == 0 && after.Mask == target &&
+                          observed == (DWORD)choice.cpu;
+    log_os_line(verified ? 2 : 1,
+                "rank-cpu: rank=%d world=%d pid=%lu tid=%lu cpu=%d observed=%lu "
+                "siblings=0x%llx "
+                "process=0x%llx thread=0x%llx readback=0x%llx %s win32=%lu",
+                rank, world, pid, tid, choice.cpu, observed, (unsigned long long)choice.siblings,
+                (unsigned long long)t.process, (unsigned long long)t.thread,
+                (unsigned long long)after.Mask, verified ? "bound" : "binding unverified", read_error);
+    return verified ? RankBinding{rank, choice.cpu, process, thread.Mask} : RankBinding{};
+}
+
+// A device call can change a worker's thread affinity after startup. Check the
+// current CPU at each dispatch boundary. Do no topology walk or mask writes on
+// the normal path. Never widen the original affinity or change the process.
+void RankBinding::check(const char* phase) {
+    if (cpu < 0 || GetCurrentProcessorNumber() == static_cast<DWORD>(cpu)) return;
+    const auto target = DWORD_PTR{1} << cpu;
+    DWORD_PTR now = 0, active = 0;
+    GROUP_AFFINITY before{}, after{};
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &now, &active) || now != process ||
+        !(target & initial & now) || !GetThreadGroupAffinity(GetCurrentThread(), &before) ||
+        before.Group || !SetThreadAffinityMask(GetCurrentThread(), target) ||
+        !GetThreadGroupAffinity(GetCurrentThread(), &after) || after.Group || after.Mask != target ||
+        GetCurrentProcessorNumber() != static_cast<DWORD>(cpu)) {
+        log_os_line(1, "rank-cpu: rank=%d tid=%lu phase=%s lost binding to cpu=%d",
+                    rank, GetCurrentThreadId(), phase, cpu);
+        cpu = -1;
+        return;
+    }
+    if (++repairs == 1 || (repairs & (repairs - 1)) == 0)
+        log_os_line(2, "rank-cpu: rank=%d tid=%lu phase=%s restored cpu=%d from=0x%llx count=%llu",
+                    rank, GetCurrentThreadId(), phase, cpu, (unsigned long long)before.Mask,
+                    (unsigned long long)repairs);
 }
 
 int make_dirs(const std::string& p, bool owner_only) {

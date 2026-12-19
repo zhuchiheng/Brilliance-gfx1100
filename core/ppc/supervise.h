@@ -1,5 +1,4 @@
-/* supervise.h -- PPC-1's supervisor, its probe child and the advisor's machine report
- * (artifacts/pm/r034/ppc1/PPC-AUDIT.md, sections 2, 8 and 9).
+/* supervise.h -- PPC-1's supervisor, its probe child and the advisor's machine report.
  *
  * Brilliance, stage ppc4-procs. `radiance --config FILE` with `process-per-card: true` (or
  * BRILLIANCE_PPC=1) does not serve: main.cpp hands the start to supervise(), which never loads HIP.
@@ -25,6 +24,10 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+namespace brl::brt::ppc_launch { struct Identities; }
+#endif
+
 namespace rad {
 struct Config;
 namespace ppc {
@@ -33,16 +36,19 @@ namespace ppc {
 
 /* What the probe child saw: the usable cards as HIP ordinals of this process's view (its
  * HIP_VISIBLE_DEVICES, if any, numbers them), the devices HIP shows in all, the smallest
- * shared-memory budget on the cards' adapters (-1 unknown) and each card's PCI bus. */
+ * shared-memory budget on the cards' adapters (-1 unknown) and each usable card's PCI identity. */
 struct Probe {
     std::vector<int> cards;
     int              total = 0;
     int64_t          budget = -1;
     std::vector<int> buses;           /* parallel to cards; empty when unknown */
+    std::vector<std::string> bdfs;    /* same order, complete dddd:bb:dd.f list or empty */
 };
-/* The probe child's work: print one `ppc-probe total=N cards=a,b budget=B buses=x,y` line. */
+/* The child appends bdfs=... to the legacy total/cards/buses line when every address is known.
+ * Reference probes can omit either list. Staged probes require both and unique domain-zero buses. */
 int probe_main();
 int parse_probe(const std::string& text, Probe* out);
+int parse_staged_probe(const std::string& text, Probe* out);
 /* The cards as the unrestricted runtime numbers them, mapped back through an operator's
  * HIP_VISIBLE_DEVICES (`hv`, may be null). Empty with `why` when one is not in it. */
 std::vector<int> physical_cards(const std::vector<int>& cards, int total, const char* hv,
@@ -93,6 +99,22 @@ JobResult watch_job(const std::vector<void*>& procs, class Ctl* ctl, const Polic
 
 /* main.cpp's entry: run the job for this configuration. Returns the process exit code. */
 int supervise(int argc, char** argv, const Config& cfg, const std::string& config_path);
+#if defined(_WIN32)
+// The private entry owns the file guards for the entire synchronous call.
+// Keep the SDK and crypto dependencies out of the engine's launch code.
+struct StagedBinding {
+    virtual bool prepare(const std::string& sibling, const std::wstring& probe) = 0;
+    virtual bool freeze(const std::vector<std::wstring>& blocks) = 0;
+    virtual bool identities(brl::brt::ppc_launch::Identities& out) const = 0;
+protected:
+    ~StagedBinding() = default;
+};
+#if !defined(RAD_HAVE_HIP)
+/* Private host entry only. Both child roles use ranks/radiance.exe beside this image. */
+int supervise_staged(int argc, char** argv, const Config& cfg, const std::string& config_path,
+                     StagedBinding* binding = nullptr);
+#endif
+#endif
 
 /* ------------------------------------------------------------------ the advisor's machine half */
 
@@ -113,7 +135,20 @@ struct Advice {
 };
 Advice advise(const MachineInfo& m, int64_t floor, int64_t job_limit);
 std::string machine_report_text(const MachineInfo& m, const Advice& a);
-std::string machine_report_json(const MachineInfo& m, const Advice& a, const hb::Snapshot* sample = nullptr);
+/* The JSON report's versioned facts (BRT W2). A report without "schema" is the legacy 1.0 layout. A minor
+ * release only adds fields; every legacy field keeps its name, unit (bytes) and value, so an older reader
+ * ignores the additions. A reader must refuse a major it does not know. win/dashboard/catalog.py mirrors
+ * these three values; dashboard_machine_report_test checks the copy. */
+constexpr const char* kReportSchema = "brilliance.machine-report";
+constexpr int kReportMajor = 1;
+constexpr int kReportMinor = 2;   /* 1.2: sample times, PCI device/function, process_local */
+/* captured_unix_ms: kCaptureNow reads the system clock; any other negative value reports an unknown
+ * capture time (null), never a guessed one. */
+constexpr int64_t kCaptureNow = INT64_MIN;
+std::string machine_report_json(const MachineInfo& m, const Advice& a, const hb::Snapshot* sample = nullptr,
+                                int64_t captured_unix_ms = kCaptureNow);
+/* "2026-12-14T01:39:05.123Z" for Unix milliseconds; empty for a negative time. */
+std::string utc_text(int64_t unix_ms);
 /* `radiance --machine-report [--json]`. */
 int machine_report_main(bool json, FILE* out);
 

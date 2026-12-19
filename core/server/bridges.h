@@ -517,6 +517,7 @@ public:
         m.tool_calls.reserve(r.calls.size());
         for (const ReplyCall& c : r.calls) m.tool_calls.push_back({ std::string(), c.name, c.arguments });
         m.open_call = !r.calls.empty() && !r.calls.back().closed;
+        if (!r.calls.empty() && r.calls.front().closed) m.first_call_at = r.calls.front().at;
         return m;
     }
 
@@ -553,6 +554,9 @@ private:
 class ReplyParserBridge final : public IReplyParser {
 public:
     explicit ReplyParserBridge(std::shared_ptr<const ReplyParser> p) : p_(std::move(p)) {}
+    std::vector<std::string> reasoning_breaks() const override {
+        return p_->format().reasoning_breaks;
+    }
     std::unique_ptr<IReplyReader> open() const override {
         return std::unique_ptr<IReplyReader>(new ReplyReaderBridge(p_->open(), &p_->format().name));
     }
@@ -570,6 +574,33 @@ public:
     /* Brilliance: a pooled model's template (an embedding model's or a reranker's) renders its
      * `messages` input only and serves no tools, so its tool probe stays quiet. Before init(). */
     void set_tools_unused(bool v) { t_.set_tools_unused(v); }
+
+    /* --keep-token: control tokens every chat reply renders as text. A spelling that is not one
+     * token of this vocabulary, or one the decoder already keeps, is named and skipped. Call
+     * before serving. Returns how many were taken. */
+    size_t set_keep_tokens(const Vocab& v, const std::vector<std::string>& toks) {
+        keep_.clear();
+        for (const std::string& t : toks) {
+            const int32_t id = v.find(t);
+            if (id < 0) {
+                RAD_WARN("--keep-token %s: not a token of this model's vocabulary; ignored", t.c_str());
+                continue;
+            }
+            const uint8_t ty = v.type(id);
+            if (ty != RAD_TT_CONTROL && ty != RAD_TT_UNKNOWN) {
+                RAD_WARN("--keep-token %s: token %d is not a control token, replies keep it already",
+                         t.c_str(), (int)id);
+                continue;
+            }
+            if (std::find(keep_.begin(), keep_.end(), t) == keep_.end()) keep_.push_back(t);
+        }
+        if (!keep_.empty()) {
+            std::string names;
+            for (const std::string& t : keep_) names += (names.empty() ? "" : " ") + t;
+            RAD_INFO("chat: replies keep %zu control token(s) as text: %s", keep_.size(), names.c_str());
+        }
+        return keep_.size();
+    }
 
     int init(const Vocab& v, const RadChatFormat* declared = nullptr,
              const std::string& plugin = std::string()) {
@@ -715,6 +746,10 @@ public:
         out->grammar_raw         = false;
         out->grammar_defer_think = false;
         out->grammar_defer_think_breaks.clear();
+        for (const std::string& k : keep_)
+            if (std::find(out->preserved_tokens.begin(), out->preserved_tokens.end(), k) ==
+                out->preserved_tokens.end())
+                out->preserved_tokens.push_back(k);
         out->grammar_triggers.clear();
 
         if (!opt.grammar.empty() && (calls || doc)) {
@@ -944,6 +979,7 @@ private:
     std::vector<std::string> terminators_;
     std::shared_ptr<const ReplyFormat> fmt_;
     bool declared_ = false;
+    std::vector<std::string> keep_;   /* --keep-token */
     std::string tool_refusal_;
     mutable std::mutex built_mu_;
     mutable BuiltMap   built_;

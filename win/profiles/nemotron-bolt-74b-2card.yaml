@@ -1,10 +1,7 @@
 # Brilliance profile: NVIDIA Nemotron 3.5 Bolt 74B-A9B W4A8 on two Radeon AI PRO R9700s.
-# 40,960 tokens of context, four requests, bf16 KV and LiLiCorr at its trained depth of seven.
-# On two R9700s in PCIe x8 slots the KV pool backed all four full-length sessions (163,840 tokens).
-# The speed card measured 129.8 tok/s at one stream and 277.4 tok/s total at four, with 30.88 GiB
-# peak VRAM per card and 6.41 GiB pinned host memory. A separate screen backed
-# three full-length sessions at 65,536 tokens. Checked with fixed greedy repeats, a tool round
-# trip, pictures and video.
+# 40,960 tokens of context, four requests, bf16 KV and LiLiCorr with a seven-token ceiling.
+# Adaptive verification rejected fewer drafts and improved total throughput at four streams.
+# For comparisons without timing-based window changes use nemotron-bolt-74b-2card-fixed.
 # Thinking is off by default. A request can turn it on with "chat_template_kwargs":
 # {"enable_thinking": true}.
 #
@@ -26,7 +23,7 @@ models:
     max-num-seqs: 4
     kv-cache-dtype: bf16
     num-speculative-tokens: 7
-    draft-window: fixed
+    draft-window: adaptive
     max-num-batched-tokens: 8192
     temp: 1.0
     top-p: 0.95

@@ -100,7 +100,7 @@ void bf16_encs(RadBuilder* b) {
     b->kv_block_by_consumer = true;
 }
 
-/* The quantised forms of PLAN §4.3 (libquant's encodings, as rad-convert records them). */
+/* The quantised forms (libquant's encodings, as rad-convert records them). */
 RadEncoding enc_i8(bool rot) {
     RadEncoding e = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
     if (rot) rad_enc_copy_str(e.transform, "fwht128");
@@ -279,7 +279,7 @@ TEST(the_mini_graph_declares_every_layer_kind) {
     /* The Engram eps is the f32 default (DECISIONS U1) unless the switch says bf16. */
     CHECK(std::fabs(pflt(find_op(b, "engram_norm"), "eps") - 1.1920928955078125e-07) < 1e-20);
 
-    /* The caches (PLAN §1.3). */
+    /* The caches. */
     const RecKV* swk = kv_named(b, "kv_latent_sliding");
     const RecKV* spk = kv_named(b, "kv_latent_sparse");
     const RecKV* ixk = kv_named(b, "kv_index_keys");
@@ -299,7 +299,7 @@ TEST(the_mini_graph_declares_every_layer_kind) {
     CHECK_EQ(eg->d.kind, RAD_KV_CONV);
     CHECK_EQ(eg->d.dtype, RAD_I32);
 
-    /* The weights the graph reads under the names it declares them (PLAN D10: the router is
+    /* The weights the graph reads under the names it declares them (the router is
      * GlmRouter's). Both its projection and kv_b are stored bf16. */
     CHECK(find_w(b, "blk.1.glm_router.weight") != nullptr);
     CHECK(find_w(b, "blk.1.glm_router.correction") != nullptr);
@@ -1142,7 +1142,7 @@ TEST(unserved_forms_are_refused_at_declare) {
 }
 
 
-/* ------------------------------------------------------------------ tensor parallelism (PLAN §1.5) */
+/* ------------------------------------------------------------------ tensor parallelism */
 namespace {
 
 /* What a weight's name says it is: an attention part split by whole heads, a width split, the
@@ -1381,7 +1381,7 @@ TEST(tensor_parallel_refusals) {
     CHECK_EQ(Declared(no_ar, 1).rc, RAD_OK);   /* one rank reduces nothing */
 }
 
-/* ------------------------------------------------------------------ quantised formats (PLAN §4.3) */
+/* ------------------------------------------------------------------ quantised formats */
 namespace {
 
 /* Every declared weight of the served graph (all but the drafter and the tower, declared and not
@@ -1424,7 +1424,7 @@ void check_routed(const RadBuilder& b, const char* gu_dt, const char* dn_dt, con
 
 }  // namespace
 
-/* Every routed-expert form of PLAN §4.3 at K 1536's shape class (here 128), clamped at 10 in every
+/* Every routed-expert form at K 1536's shape class (here 128), clamped at 10 in every
  * layer: the codebook forms on the rotated E4M3 arm (clamp, then had_quant_act_fp8 into the down
  * projection's codes; the latent's rotated copy by had_quant_act_fp8), int8 and the IQR trellis on
  * the rotated int8 arm (had_quant_act_i8g), and a trellis gate_up with a six-bit codebook down,
@@ -2384,7 +2384,7 @@ TEST(the_engram_table_takes_a_bf16_or_an_f32_row_scale) {
     }
 }
 
-/* Quantised experts at two and four ranks are a slice of every expert's width (PLAN §1.5, 768 /
+/* Quantised experts at two and four ranks are a slice of every expert's width (768 /
  * 384 at the real size; 256 / 128 here at a 512-wide expert): every rank declares all eight
  * experts, gate_up split by rows in its two parts and down by columns, the routed arm reduced
  * with the shared expert's; every step kind lint clean on every rank. */

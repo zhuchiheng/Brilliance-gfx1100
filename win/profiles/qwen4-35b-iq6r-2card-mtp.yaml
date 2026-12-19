@@ -14,7 +14,7 @@
 #             qwen4-35b-1card-df2 on one card: 26% faster for one request on code, 13% on stories, prefill
 #             17-23% faster, and 1,364 in all at sixteen against its 1,015 (1,351 at 32) -- on twice the cards.
 #   memory    each card peaked at 30.0 GiB (14.4 GiB of weights, 13.4 GiB of KV), under 30.5 GiB, so the
-#             profile also fits a pair that includes the fourth card (bus 32). Private bytes read about 63 GiB:
+#             profile also fits a pair that includes the test machine's fourth card, which allows 30.5 GiB. Private bytes read about 63 GiB:
 #             with two cards visible Windows charges both cards' VRAM to the process's commit (RAM plus page
 #             file, not RAM); Windows' Available fell about 8 GiB at start.
 #   checks    loads in about 10 s; every greedy check answered correctly (tool call, arithmetic, Chinese,

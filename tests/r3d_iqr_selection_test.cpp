@@ -99,4 +99,35 @@ TEST(r3d_iqr_registered_dense_declaration) {
         declare(registry, enc, factored);
     }
 }
+#ifdef R3D_WINDOWS_CATALOGUE
+TEST(r3d_dflash2_window_resolves_for_dense_and_strided_queries) {
+    rad::Registry registry;
+    REQUIRE_EQ(registry.load_plugin(R3D_IQR_FIXTURE, 0), RAD_OK);
+    REQUIRE_EQ(registry.check_complete(), RAD_OK);
+    RadBuildCtx ctx{};
+    ctx.world_size = 1;
+    ctx.max_tok = 4096;
+    rad::Builder builder(registry, RadModelMeta{}, ctx);
+    builder.set_instances(false);
+    const RadParam params[] = { RAD_RANGE("q_len", 1, 4096), RAD_INT("head_dim", 128),
+                                RAD_INT("gqa", 8), RAD_INT("block_size", 16),
+                                RAD_INT("causal", 1), RAD_INT("window", 0),
+                                RAD_STR("q_dtype", "bf16"), RAD_STR("kv_dtype", "i8") };
+    for (bool strided : {false, true}) {
+        const auto op = builder.decl_op(strided ? "attn_paged_qrow" : "attn_paged", params, 8, nullptr, 0);
+        REQUIRE(op);
+        const auto& bands = builder.program().op(op)->bands;
+        REQUIRE(!bands.empty());
+        CHECK_EQ(bands.back().hi, 4096);
+        for (const auto& band : bands) {
+            const auto& resolved = band.dom[RAD_DOMAIN_DEVICE];
+            REQUIRE(resolved);
+            const auto* row = resolved.row->info;
+            CHECK_EQ(std::string(row->name), strided ? "attn_qrow_h128_gqa8_i8kv" : "attn_window_h128_gqa8_i8kv");
+            REQUIRE(row->opd_shape);
+        }
+    }
+    CHECK_EQ(builder.finish(), RAD_OK);
+}
+#endif
 RAD_TEST_MAIN()

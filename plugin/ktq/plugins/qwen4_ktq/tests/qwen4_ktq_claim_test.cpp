@@ -84,6 +84,9 @@ int main(int argc, char** argv) {
     const auto mi_fn  = reinterpret_cast<int (*)()>(dlsym(h, "rad_arch_multi_instance"));
     const auto probe_fn = reinterpret_cast<int (*)(const RadModelMeta*, RadArchProbe*)>(
         dlsym(h, "rad_arch_probe"));
+    const auto opt_cnt_fn = reinterpret_cast<int (*)()>(dlsym(h, "rad_plugin_option_count"));
+    const auto opt_at_fn  = reinterpret_cast<const RadOptionSpec* (*)(int)>(
+        dlsym(h, "rad_plugin_option_at"));
 
     const RadPluginInfo* info = inf_fn ? inf_fn() : nullptr;
     check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == RAD_ABI_VERSION");
@@ -95,6 +98,23 @@ int main(int argc, char** argv) {
     check(dlsym(h, "rad_arch_step") != nullptr, "rad_arch_step");
     check(dlsym(h, "rad_arch_pass_key") != nullptr, "rad_arch_pass_key");
     check(claims_fn != nullptr, "rad_arch_claims");
+    check(opt_cnt_fn != nullptr && opt_at_fn != nullptr, "ABI 50 plugin-options exports present");
+    if (opt_cnt_fn && opt_at_fn) {
+        check(opt_cnt_fn() == 1, "rad_plugin_option_count == 1");
+        const RadOptionSpec* o0 = opt_at_fn(0);
+        check(o0 != nullptr && o0->key && std::string(o0->key) == "f32-router",
+              "option 0 key == f32-router");
+        check(o0 != nullptr && o0->type == RAD_OPT_ENUM, "f32-router type == RAD_OPT_ENUM");
+        check(o0 != nullptr && o0->deflt && std::string(o0->deflt) == "auto",
+              "f32-router default == auto");
+        check(o0 != nullptr && o0->n_values == 3 && o0->values &&
+              std::string(o0->values[0]) == "auto" &&
+              std::string(o0->values[1]) == "on" &&
+              std::string(o0->values[2]) == "off",
+              "f32-router enum values == {auto, on, off}");
+        check(opt_at_fn(-1) == nullptr && opt_at_fn(1) == nullptr,
+              "rad_plugin_option_at out-of-range == nullptr");
+    }
 
     if (claims_fn) {
         int n = 0;

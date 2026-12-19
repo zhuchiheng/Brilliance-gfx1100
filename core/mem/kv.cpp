@@ -1,6 +1,7 @@
 /* kv.cpp -- see kv.h. */
 #include "mem/kv.h"
 #include "mem/parcel.h"
+#include "sched/geometry.h"
 
 #include "kvstream/carve.h"
 #include "kvstream/plan.h"
@@ -340,7 +341,7 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
          * checkpoint_stage_out narrows it on the way to the host slot. */
         int64_t lin = 0;
         for (const auto& p : plans_) if (p.stateful() && !p.zero) lin += p.bytes_per_state;
-        if (cfg.ckpt_stage && cfg.prefill_span > 1 && cfg.prefill_tail_snapshot &&
+        if (cfg.ckpt_stage && prefill_span_enabled(cfg) && cfg.prefill_tail_snapshot &&
             cfg.prefix_cache && cfg.checkpoint_slots != 0 && window_ck_bytes_ == 0 && lin > 0 &&
             lin == checkpoint_live_bytes_)
             stage_bytes_ = lin;
@@ -595,6 +596,21 @@ int KVManager::carve_into(Pool& kv_pool) {
     /* ---- the paged split; under a cap, the least rank's ---- */
     std::vector<int64_t> blocks;
     (void)paged_split(budget_bytes, &blocks);
+    if (flex()) {
+        /* Only lendable (RAD_KV_FULL, non-streamed) groups leave their top unbacked under flex
+         * and grow into free VRAM later. Non-lendable paged groups (e.g., RAD_KV_WINDOW) are
+         * committed in full at startup, so cap them to what `flex_backed_` covers to avoid
+         * committing past the fleet claim or card VRAM. */
+        std::vector<int64_t> floor_blocks;
+        (void)paged_split(flex_backed_, &floor_blocks);
+        for (const auto& p : plans_) {
+            if (!p.paged()) continue;
+            const bool is_lendable = p.kind == RAD_KV_FULL && p.block_size > 0 &&
+                                     p.bytes_per_block > 0 && !p.streamed();
+            if (!is_lendable && blocks[p.index] > floor_blocks[p.index])
+                blocks[p.index] = floor_blocks[p.index];
+        }
+    }
     for (auto& p : plans_) if (p.paged()) p.n_blocks = blocks[p.index];
 
     /* How much of that the pool backs, and the refusal of an unbacked streamed plan. */
@@ -739,7 +755,11 @@ int KVManager::carve_into(Pool& kv_pool) {
             for (const auto& p : plans_) {
                 if (p.zero || !p.base) continue;
                 const int rc = lendable(p.index) ? 0 : pool_->commit(p.pool_offset, p.pool_bytes);
-                if (rc < 0) return rc;
+                if (rc < 0) {
+                    RAD_ERR("KV pool: the card would not back non-lendable group '%s' (%s)",
+                            p.name.c_str(), humanb(p.pool_bytes).c_str());
+                    return rc;
+                }
             }
             if (stage_) {
                 const int rc = pool_->commit(stage_off_, stage_bytes_);

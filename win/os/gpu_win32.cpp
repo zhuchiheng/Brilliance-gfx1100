@@ -228,17 +228,9 @@ std::string utf8(const wchar_t* w) {
     return s;
 }
 
-/* Every process's dedicated use of every adapter, from the counters: luid -> pid -> bytes. False
- * when the counters do not answer (no GPU counter set on this system, or PDH failed). */
-bool dedicated_by_process(std::map<uint64_t, std::map<uint32_t, int64_t>>* out) {
-    PDH_HQUERY q = nullptr;
-    if (PdhOpenQueryW(nullptr, 0, &q) != ERROR_SUCCESS) return false;
-    struct Closer { PDH_HQUERY q; ~Closer() { PdhCloseQuery(q); } } closer{ q };
-    PDH_HCOUNTER c = nullptr;
-    /* The English name, whatever the system's language. */
-    if (PdhAddEnglishCounterW(q, L"\\GPU Process Memory(*)\\Dedicated Usage", 0, &c) != ERROR_SUCCESS)
-        return false;
-    if (PdhCollectQueryData(q) != ERROR_SUCCESS) return false;
+/* Both counters come from the same collection, even when instances change between reads. */
+template<class Visit>
+bool counter_items(PDH_HCOUNTER c, Visit visit) {
     DWORD bytes = 0, count = 0;
     const DWORD fmt = PDH_FMT_LARGE | PDH_FMT_NOSCALE;
     PDH_STATUS st = PdhGetFormattedCounterArrayW(c, fmt, &bytes, &count, nullptr);
@@ -257,13 +249,38 @@ bool dedicated_by_process(std::map<uint64_t, std::map<uint32_t, int64_t>>* out) 
     const auto* items = reinterpret_cast<const PDH_FMT_COUNTERVALUE_ITEM_W*>(buf.data());
     for (DWORD i = 0; i < count; ++i) {
         const PDH_FMT_COUNTERVALUE& v = items[i].FmtValue;
-        if (v.CStatus != PDH_CSTATUS_VALID_DATA && v.CStatus != PDH_CSTATUS_NEW_DATA) continue;
-        uint32_t pid = 0;
-        uint64_t luid = 0;
-        if (!gpu_process_instance(utf8(items[i].szName), &pid, &luid)) continue;
-        (*out)[luid][pid] += (int64_t)v.largeValue;
+        const bool valid = v.CStatus == PDH_CSTATUS_VALID_DATA || v.CStatus == PDH_CSTATUS_NEW_DATA;
+        visit(utf8(items[i].szName), valid ? (int64_t)v.largeValue : -1);
     }
     return true;
+}
+
+bool dedicated_by_process(std::map<uint64_t, std::map<uint32_t, int64_t>>* out,
+                          std::map<uint64_t, int64_t>* adapters) {
+    PDH_HQUERY q = nullptr;
+    if (PdhOpenQueryW(nullptr, 0, &q) != ERROR_SUCCESS) return false;
+    struct Closer { PDH_HQUERY q; ~Closer() { PdhCloseQuery(q); } } closer{ q };
+    PDH_HCOUNTER processes = nullptr, cards = nullptr;
+    if (PdhAddEnglishCounterW(q, L"\\GPU Process Memory(*)\\Dedicated Usage", 0, &processes) != ERROR_SUCCESS)
+        return false;
+    const bool have_cards =
+        PdhAddEnglishCounterW(q, L"\\GPU Adapter Memory(*)\\Dedicated Usage", 0, &cards) == ERROR_SUCCESS;
+    if (PdhCollectQueryData(q) != ERROR_SUCCESS) return false;
+    if (have_cards && !counter_items(cards, [&](const std::string& name, int64_t value) {
+            uint64_t luid = 0;
+            unsigned phys = 0;
+            if (!gpu_adapter_instance(name, &luid, &phys)) return;
+            /* An adapter LUID spanning multiple physical devices cannot bound one PCI card. */
+            if (phys || !adapters->emplace(luid, value).second) (*adapters)[luid] = -1;
+        })) adapters->clear();
+    return counter_items(processes, [&](const std::string& name, int64_t value) {
+        uint32_t pid = 0;
+        uint64_t luid = 0;
+        if (value <= 0 || !gpu_process_instance(name, &pid, &luid)) return;
+        if (name.compare(name.size() - 7, 7, "_phys_0") != 0) (*adapters)[luid] = -1;
+        auto& sum = (*out)[luid][pid];
+        sum = value > INT64_MAX - sum ? INT64_MAX : sum + value;
+    });
 }
 
 /* Every running process's executable name, by pid, from one snapshot. */
@@ -287,6 +304,15 @@ bool wanted(const std::vector<std::string>* only, const std::string& bdf) {
 }
 
 }  // namespace
+
+bool gpu_adapter_instance(const std::string& instance, uint64_t* luid, unsigned* phys) {
+    unsigned hi = 0, lo = 0;
+    int end = 0;
+    if (std::sscanf(instance.c_str(), "luid_0x%8x_0x%8x_phys_%u%n", &hi, &lo, phys, &end) != 3 ||
+        end <= 0 || (size_t)end != instance.size()) return false;
+    *luid = ((uint64_t)hi << 32) | lo;
+    return true;
+}
 
 bool gpu_process_instance(const std::string& instance, uint32_t* pid, uint64_t* luid) {
     unsigned long p = 0, hi = 0, lo = 0;
@@ -313,12 +339,15 @@ std::vector<GpuHolders> gpu_vram_holders(const std::vector<std::string>& bdfs) {
     }
     /* The counters' read and the snapshot outside the lock: they take far longer than a sample. */
     std::map<uint64_t, std::map<uint32_t, int64_t>> by;
-    if (!dedicated_by_process(&by)) return out;
+    std::map<uint64_t, int64_t> adapters;
+    if (!dedicated_by_process(&by, &adapters)) return out;
     const std::map<uint32_t, std::string> names = process_names();
     const uint32_t self = (uint32_t)GetCurrentProcessId();
     for (size_t i = 0; i < bdfs.size(); ++i) {
         if (luids[i] == 0) continue;   /* no adapter at that address: unknown */
         out[i].known = true;
+        const auto card = adapters.find(luids[i]);
+        if (card != adapters.end()) out[i].adapter_bytes = card->second;
         const auto it = by.find(luids[i]);
         if (it == by.end()) continue;
         for (const auto& [pid, b] : it->second) {

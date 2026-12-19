@@ -25,4 +25,6 @@ if(DEFINED ENV{BRILLIANCE_GPU_TARGETS} AND NOT "$ENV{BRILLIANCE_GPU_TARGETS}" ST
 else()
   set(GPU_TARGETS "gfx1201;gfx1200" CACHE STRING "")
 endif()
+# CMake 4.4 selects the HIP architecture before the first device target exists.
+set(CMAKE_HIP_ARCHITECTURES "${GPU_TARGETS}" CACHE STRING "Default HIP target architectures")
 list(PREPEND CMAKE_PREFIX_PATH "${BRL_ROCM_ROOT}")

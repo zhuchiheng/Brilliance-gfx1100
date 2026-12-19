@@ -14,12 +14,12 @@
                       app-locally, so a machine without the redistributable runs it; brl-stacks.exe
                       and radiance.map, radiance's link map, which name a hung process's frames
                       (tools\STACKS.md)
+    runtime\brt\     the HIP-free supervisor for supported process-per-card launches
     share\radiance\   the plugin home radiance finds beside its bin\ (kernels, architectures,
                       quantizers, vectors), and recipes\, the conversion recipes rad-convert and
                       rad-export use (bin\rad-export.cmd runs rad-export with the machine's Python)
-    share\radiance-looper\  the Radiance Looper's plugin home (architectures\qwen4exp_fp8.dll with the
-                      looper compiled in, kernels\loopk.dll); serve.ps1 puts it ahead of share\radiance
-                      for a profile that sets looper options (docs\LOOP.md)
+    share\radiance-looper\  Looper's architectures\qwen4exp_fp8.dll and kernels\loopk.dll. Profiles
+                      with Looper options use this home ahead of share\radiance.
     share\radiance-ernie55\  ERNIE-5.5's kernel library from RadianceErnie55 (kernels\libr4d_ernie55.dll,
                       plugin\ernie55); serve.ps1 puts it ahead of share\radiance for a profile whose
                       kernels: list names libr4d_ernie55, so no other model loads it
@@ -45,8 +45,7 @@
     docs\SERVICE.md        running radiance as a Windows service (win\SERVICE.md; serve.ps1 -Install)
     docs\SUPPORT.md        models and card counts, upstream features on Windows, known issues, and what
                       changes from Brilliance 0.2.2 (win\SUPPORT.md)
-    docs\LOOP.md, docs\HC-CASCADE.md  the Radiance Looper: the looped Flash-Next adapter and
-                      HC-Cascade on Qwen4-35B-A3B (docs\ at the repository root)
+    docs\LOOP.md, docs\HC-CASCADE.md  Looper guides for Flash-Next and Qwen4-35B-A3B
     docs\TERMS-OF-USE.md   the terms-of-use template the server shows at /terms, for operators to adopt
                       (win\TERMS-OF-USE.md); the models' full licence texts it points to, which the
                       server shows at /terms/licenses, are in share\doc\radiance\model-licenses\
@@ -75,20 +74,27 @@
   errors in (licence index, OpenH264 or x264 code, release documents, internal files, hashes).
 
   Windows PowerShell 5.1 compatible; ASCII only.
+
+.PARAMETER ZipCompression
+  Default keeps Windows tar's normal ZIP compression. For local checks, Fast
+  uses deflate level 1 and Store skips compression. Both make larger archives.
 #>
 [CmdletBinding()]
 param(
   [string]$BuildDir = '',
+  [string]$RuntimeBuildDir = '',
   [string]$Out = '',
   [string]$WebView2Sdk = '',
   [string]$GooseAcp = '',
   [string]$GooseLicense = '',
   [string]$BetterBenchDir = '',
-  [string]$GooseServerArchive = ''
+  [string]$GooseServerArchive = '',
+  [ValidateSet('Default', 'Fast', 'Store')][string]$ZipCompression = 'Default'
 )
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
+if (-not $RuntimeBuildDir) { $RuntimeBuildDir = Join-Path $repo 'build-win\brt-package-host' }
 if (-not $BuildDir) { $BuildDir = Join-Path $repo 'build-win\hip' }
 if (-not $Out) { $Out = Join-Path $repo 'dist' }
 $toolchain = Join-Path $repo '.toolchain\toolchain.json'
@@ -133,6 +139,7 @@ $sha = (& git -C $repo rev-parse HEAD).Trim()
 $short = $sha.Substring(0, 7)
 $dirty = [bool](& git -C $repo status --porcelain --untracked-files=no)
 $hip = [bool](Select-String -Path $cache -Pattern '^RAD_HIP_FOUND:INTERNAL=(1|TRUE|ON)$' -Quiet) -or
+       (Test-Path (Join-Path $BuildDir 'radiance_home\kernels\libr3d.dll')) -or
        (Test-Path (Join-Path $BuildDir 'radiance_home\kernels\libr4d.dll'))
 $flavor = if ($hip) { 'win64' } else { 'win64-cpu' }
 # THE GPU TARGETS. The package is built for exactly gfx1201 and gfx1200, as the build tree's
@@ -178,6 +185,17 @@ $zip = Join-Path $Out "$name.zip"
 . (Join-Path $PSScriptRoot 'env.ps1') | Out-Null
 $ErrorActionPreference = 'Stop'
 
+# Always build the CPU supervisor from this source. Only its worker links HIP.
+if ($hip) {
+  if ($dirty -or -not (Test-Path -LiteralPath $idh -PathType Leaf)) {
+    throw 'Brilliance Runtime requires a clean GPU build with a source identity.'
+  }
+  & cmake -S $repo -B $RuntimeBuildDir -G Ninja "-DCMAKE_TOOLCHAIN_FILE=$repo/win/cmake/windows-rocm.cmake" -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRAD_WITH_HIP=OFF
+  if ($LASTEXITCODE) { throw 'Brilliance Runtime host configuration failed.' }
+  & cmake --build $RuntimeBuildDir --target brt_ppc_host_regression --parallel ([Environment]::ProcessorCount)
+  if ($LASTEXITCODE) { throw 'Brilliance Runtime host build or verification failed.' }
+}
+
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force $stage | Out-Null
 Write-Host "== install $BuildDir -> $stage"
@@ -190,7 +208,7 @@ foreach ($p in 'include', 'lib', 'libexec\radiance') {
   $x = Join-Path $stage $p
   if (Test-Path $x) { Remove-Item -Recurse -Force $x }
 }
-# rad-tune (upstream's kernel-tuning tool) is left out of the package for now (the owner, 2026-12-05):
+# rad-tune (upstream's kernel-tuning tool) is left out of the package for now (since 2026-12-05):
 # Windows Defender's machine-learning heuristic reports the HIP build of Radiance 2.5.0's rad-tune.exe
 # as Trojan:Win32/Phonzy.A!ml and quarantines it on unpack. No profile, doc step or script uses it; a
 # source build still installs it.
@@ -208,31 +226,9 @@ $redist = Get-ChildItem -Path (Join-Path $env:VCToolsRedistDir 'x64') -Directory
 if (-not $redist) { throw 'the VC++ runtime DLLs were not found under VCToolsRedistDir' }
 Get-ChildItem -Path $redist.FullName -Filter *.dll | Copy-Item -Destination $bin
 
-# EVERY DLL A PACKAGED MODULE IMPORTS IS IN THE PACKAGE OR IN WINDOWS. Delay-loaded imports are left
-# out: a plugin's delay-load of brilliance_host.dll is bound to the running exe by the hook.
-$readobj = Join-Path (Split-Path (Get-Command clang++).Source) 'llvm-readobj.exe'
-$mods = @(Get-ChildItem -Path $stage -Recurse -Include *.exe, *.dll)
-$have = @{}
-foreach ($x in $mods) { $have[$x.Name.ToLowerInvariant()] = $true }
-$sys = Join-Path $env:SystemRoot 'System32'
-$missing = New-Object System.Collections.Generic.List[string]
-foreach ($x in $mods) {
-  $inImport = $false
-  foreach ($line in (& $readobj --coff-imports $x.FullName 2>$null)) {
-    if ($line -match '^\s*(Delay)?Import \{') { $inImport = -not $Matches[1]; continue }
-    if ($inImport -and $line -match '^\s*Name: (\S+)$') {
-      $n = $Matches[1].ToLowerInvariant()
-      $inImport = $false
-      if ($have.ContainsKey($n) -or $n.StartsWith('api-ms-') -or $n.StartsWith('ext-ms-')) { continue }
-      if (Test-Path (Join-Path $sys $n)) { continue }
-      $missing.Add("$($x.Name) -> $n")
-    }
-  }
-}
-if ($missing.Count) {
-  throw ("modules import DLLs that are neither in the package nor in Windows:`n  " + (($missing | Sort-Object -Unique) -join "`n  "))
-}
-Write-Host "== imports: every DLL the $($mods.Count) modules import is in the package or in Windows"
+# Engine plugins share the loader's bin search path. Keep this inventory
+# separate from private runtimes and helper processes staged below.
+$engineModules = @(Get-ChildItem -Path $stage -Recurse -Include *.exe, *.dll)
 
 # THE FFMPEG DLLS ARE THE PINNED BUILD. The install rules name the FFmpeg tree the build was
 # configured against, so a tree configured before win\setup.ps1 replaced .toolchain\ffmpeg (or
@@ -297,16 +293,18 @@ Copy-Item (Join-Path $PSScriptRoot 'SUPPORT.md') $docs.FullName
 Copy-Item (Join-Path $PSScriptRoot 'SUPPORT-UPLOADS.md') $docs.FullName
 Copy-Item (Join-Path $PSScriptRoot 'TERMS-OF-USE.md') $docs.FullName
 Copy-Item (Join-Path $PSScriptRoot '..\REFERENCE.md') $docs.FullName
-# The Radiance Looper's guides (share\radiance-looper; docs\LOOP.md, docs\HC-CASCADE.md).
+Copy-Item (Join-Path $PSScriptRoot '..\docs\NEMOCHONK.md') $docs.FullName
 Copy-Item (Join-Path $PSScriptRoot '..\docs\LOOP.md') $docs.FullName
 Copy-Item (Join-Path $PSScriptRoot '..\docs\HC-CASCADE.md') $docs.FullName
+Copy-Item (Join-Path $PSScriptRoot '..\docs\DEEPSEEK-COMPUTER-USE.md') $docs.FullName
 Copy-Item (Join-Path $PSScriptRoot 'app\README.txt') $stage
+# Both guides are release documents checked by package_audit.py for every flavor.
+Copy-Item (Join-Path $PSScriptRoot 'rdna4\VALIDATE-RDNA4.md') $docs.FullName
+Copy-Item (Join-Path $PSScriptRoot 'rdna4\VALIDATE-GFX1200.md') $docs.FullName
 if ($hip) {
   # The RDNA4 consumer-card validation kit (RX 9060 and RX 9070 series), its 0.4.5 names
   # (validate-gfx1200.ps1 runs validate-rdna4.ps1; VALIDATE-GFX1200.md points at VALIDATE-RDNA4.md),
   # and device_test, which the kit runs on the card.
-  Copy-Item (Join-Path $PSScriptRoot 'rdna4\VALIDATE-RDNA4.md') $docs.FullName
-  Copy-Item (Join-Path $PSScriptRoot 'rdna4\VALIDATE-GFX1200.md') $docs.FullName
   Copy-Item (Join-Path $PSScriptRoot 'rdna4\validate-rdna4.ps1') (Join-Path $stage 'tools')
   Copy-Item (Join-Path $PSScriptRoot 'rdna4\validate-gfx1200.ps1') (Join-Path $stage 'tools')
   $deviceTest = Join-Path $BuildDir 'tests\device_test.exe'
@@ -317,13 +315,14 @@ Copy-Item -Recurse (Join-Path $PSScriptRoot 'model-licenses') (Join-Path $stage 
 Copy-Item (Join-Path $PSScriptRoot 'tools\reload-server.ps1') (Join-Path $stage 'tools')
 Copy-Item (Join-Path $PSScriptRoot 'serve.ps1') $stage
 Copy-Item (Join-Path $PSScriptRoot 'libexec\activation.ps1') (Join-Path $stage 'libexec\brilliance')
+Copy-Item (Join-Path $PSScriptRoot 'libexec\native-local.yaml') (Join-Path $stage 'libexec\brilliance')
 Copy-Item (Join-Path $PSScriptRoot 'cmake\package.tsv') (Join-Path $stage 'libexec\brilliance')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'app\Brilliance Server.cmd') -Destination $stage
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'dashboard.ps1') -Destination (Join-Path $stage 'tools')
 $dashboardDir = Join-Path $stage 'dashboard'
 New-Item -ItemType Directory -Force $dashboardDir | Out-Null
-foreach ($file in 'dashboard.py', 'catalog.py', 'model_scan.py', 'goose_chat.py', 'goose_settings.py', 'goose_keyring.py', 'attachments.py',
-                  'goose_extensions.py', 'goose_providers_settings.py', 'goose_settings_forms.js', 'goose_settings_forms.css',
+foreach ($file in 'dashboard.py', 'model_plugins.py', 'catalog.py', 'model_scan.py', 'goose_chat.py', 'goose_settings.py', 'goose_keyring.py', 'attachments.py',
+                  'goose_extensions.py', 'goose_computer_use.py', 'goose_providers_settings.py', 'goose_settings_forms.js', 'goose_settings_forms.css',
                   'history.py', 'goose_acp.py', 'goose_events.py', 'goose_sessions_store.py',
                   'goose_scheduler_runtime.py', 'goose_scheduler_relay.py',
                   'goose_runtime_contract.py', 'goose_context.py', 'goose_models.py', 'goose_tools.py', 'goose_recipes.py', 'goose_recipe_runs.py', 'goose_schedules.py',
@@ -386,6 +385,28 @@ foreach ($dll in $gooseServer.dlls) {
 }
 New-Item -ItemType Directory -Force (Join-Path $stage 'user') | Out-Null
 
+# The process host must have a private DLL search directory without HIP.
+# The supervisor uses the same bin\radiance.exe as the CLI and Desktop.
+if ($hip) {
+  $rtBuild = (Resolve-Path -LiteralPath $RuntimeBuildDir).Path
+  $rtHost = Join-Path $rtBuild 'win\tests\ppc-host\brt_ppc_host.exe'
+  $rtId = Join-Path $rtBuild 'brl\brl_identity.h'
+  if (-not (Test-Path -LiteralPath $rtHost -PathType Leaf) -or
+      -not (Select-String -LiteralPath (Join-Path $rtBuild 'CMakeCache.txt') -Pattern '^RAD_WITH_HIP:STRING=OFF$' -Quiet) -or
+      (Get-FileHash -LiteralPath $rtId).Hash -ne (Get-FileHash -LiteralPath $idh).Hash) {
+    throw 'Build brt_ppc_host from this commit with HIP off before packaging Brilliance Runtime.'
+  }
+  $rt = Join-Path $stage 'runtime\brt'
+  New-Item -ItemType Directory -Path $rt -Force | Out-Null
+  Copy-Item -LiteralPath $rtHost -Destination (Join-Path $rt 'radiance.exe')
+  foreach ($lib in Get-ChildItem -LiteralPath $bin -Filter '*.dll' -File) {
+    if ($lib.Name -eq 'WebView2Loader.dll') { continue }
+    if ($lib.Name -notin 'amdhip64_7.dll','amd_comgr.dll','rocm_kpack.dll') {
+      Copy-Item -LiteralPath $lib.FullName -Destination $rt
+    }
+  }
+}
+
 Get-ChildItem -Path $stage -Recurse -Filter *.pdb | Remove-Item -Force
 # What serve.ps1 -Setup suggests (a first test, then README's recommended profile for the card
 # count with its download), derived from README now, never copied by hand.
@@ -405,6 +426,38 @@ foreach ($item in Get-ChildItem -LiteralPath $stageProfiles -Recurse -Force) {
     throw "package profile layout: unexpected '$($item.FullName)'; keep the test machine's bus-32 variants out of the package"
   }
 }
+
+# EVERY DLL A PACKAGED MODULE IMPORTS IS IN THE PACKAGE OR IN WINDOWS. Delay-loaded imports are left
+# out: a plugin's delay-load of brilliance_host.dll is bound to the running exe by the hook.
+$readobj = Join-Path (Split-Path (Get-Command clang++).Source) 'llvm-readobj.exe'
+$mods = $engineModules + @((Get-Item -LiteralPath (Join-Path $stage 'Brilliance Desktop.exe')),
+                           (Get-Item -LiteralPath (Join-Path $bin 'BrillianceDashboard.exe')),
+                           (Get-Item -LiteralPath (Join-Path $bin 'WebView2Loader.dll')))
+if ($hip) { $mods += @(Get-ChildItem -LiteralPath $rt -File | Where-Object { $_.Extension -in '.dll','.exe' }) }
+$sys = Join-Path $env:SystemRoot 'System32'
+$missing = New-Object System.Collections.Generic.List[string]
+foreach ($x in $mods) {
+  $inImport = $false
+  $imports = & $readobj --coff-imports $x.FullName
+  if ($LASTEXITCODE) { throw "could not inspect imports for $($x.FullName)" }
+  foreach ($line in $imports) {
+    if ($line -match '^\s*(Delay)?Import \{') { $inImport = -not $Matches[1]; continue }
+    if ($inImport -and $line -match '^\s*Name: (\S+)$') {
+      $n = $Matches[1].ToLowerInvariant()
+      $inImport = $false
+      if ($n.StartsWith('api-ms-') -or $n.StartsWith('ext-ms-')) { continue }
+      if (Test-Path -LiteralPath (Join-Path $x.DirectoryName $n) -PathType Leaf) { continue }
+      if ($x -in $engineModules -and (Test-Path -LiteralPath (Join-Path $bin $n) -PathType Leaf)) { continue }
+      # A developer machine's installed VC redistributable can mask an incomplete private directory.
+      if ($n -notmatch '^(msvcp|vcruntime|concrt)14' -and (Test-Path -LiteralPath (Join-Path $sys $n) -PathType Leaf)) { continue }
+      $missing.Add("$($x.FullName) -> $n")
+    }
+  }
+}
+if ($missing.Count) {
+  throw ("modules import DLLs that are neither in the package nor in Windows:`n  " + (($missing | Sort-Object -Unique) -join "`n  "))
+}
+Write-Host "== imports: every DLL the $($mods.Count) modules import is in the package or in Windows"
 
 # The manifest: what this was built from and with, and every file's hash.
 $clangv = ((& clang++ --version) | Select-Object -First 1)
@@ -435,6 +488,12 @@ $manifest = [ordered]@{
   driver_on_build_machine = $drv
   files          = $files
 }
+if ($hip) {
+  $manifest['brilliance_runtime'] = [ordered]@{
+    schema = 2; supervisor = 'runtime/brt/radiance.exe'; rank = 'bin/radiance.exe'
+    device = 'brt-hip'; mode = 'integrated'; source_commit = $sha
+  }
+}
 # UTF-8 without a byte-order mark (Windows PowerShell 5.1's Set-Content -Encoding UTF8 writes one,
 # which strict JSON readers refuse).
 [IO.File]::WriteAllText((Join-Path $stage 'MANIFEST.json'), ($manifest | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding $false))
@@ -454,7 +513,10 @@ Write-Host "== zip -> $zip"
 $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
 if (-not (Test-Path -LiteralPath $tar)) { throw "Windows' tar.exe is missing ($tar; in Windows since 1803); the package was not zipped" }
 $top = @(Get-ChildItem -Path $stage | ForEach-Object { $_.Name })
-& $tar -a -c -f $zip -C $stage @top
+$zipOptions = @()
+if ($ZipCompression -eq 'Fast') { $zipOptions = @('--options', 'zip:compression-level=1') }
+if ($ZipCompression -eq 'Store') { $zipOptions = @('--options', 'zip:compression=store') }
+& $tar -a -c @zipOptions -f $zip -C $stage @top
 if ($LASTEXITCODE -ne 0) { throw "$tar failed to write the zip" }
 $mb = [math]::Round((Get-Item $zip).Length / 1MB, 1)
 Write-Host "done: $zip ($mb MiB, $($files.Count) files)"

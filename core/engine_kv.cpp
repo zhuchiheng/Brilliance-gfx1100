@@ -1,8 +1,16 @@
 /* engine_kv.cpp -- Engine::configure_kv(): KV pool sizing, chunk geometry and prefix cache setup. */
 #include "engine_priv.h"
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+#include "brt/rank_engine.h"
+#endif
 #include <dlfcn.h>
 #include "rad_internal.h"
 #include "engine_hostmem.h"
+#if defined(_WIN32)
+#include "brt/card_store.h"
+#include "os/host_budget.h"
+#include "device/pin_snapshot.h"
+#endif
 #include "kld.h"
 #include "gen/driver.h"
 #include "gen/audio_driver.h"
@@ -60,7 +68,39 @@
 
 namespace rad {
 
-int Engine::configure_kv() {
+const char* checkpoint_kind(const KVManager& kv) {
+    if (!kv.has_window_snapshot()) return "linear-state";
+    for (const auto& p : kv.plans())
+        if (p.stateful()) return "linear-state + sliding-window";
+    return "sliding-window";
+}
+
+int refuse_pinned_checkpoints(int64_t n, int64_t slot, const char* what, bool sized_auto,
+                              const std::string& reason) {
+    const bool sized = n <= INT64_MAX / slot;
+    RAD_ERR("checkpoint slots: %lld %s snapshot(s)%s of %s are %s of pinned host "
+            "memory, which %s. Lower --checkpoint-slots (a larger "
+            "--checkpoint-interval needs fewer for the same context), or pass "
+            "--checkpoint-slots 0 to serve with no %s snapshot, every prefix hit on "
+            "this model then prefilling from the start", (long long)n, what,
+            sized_auto ? " (auto)" : "",
+            humanb(slot).c_str(), sized ? humanb(slot * n).c_str() : "more than 8 EiB",
+            reason.c_str(), what);
+    return RAD_E_NOMEM;
+}
+
+StartupStatus Engine::configure_kv() {
+#if defined(_WIN32)
+    // W3 cannot fall through to reference on a missing binding. Neither pointer
+    // is set on a reference start. The private attempt still stops before pools.
+    auto* const guard = card_store_;
+    if (card_attempt_ || guard) {
+        if (!card_attempt_ || !guard || ppc_ || broker_ || ranks_.size() != 1 ||
+            ranks_[0]->index != 0 || ranks_[0]->program.ctx.world_size != 1 ||
+            !guard->matches(cfg_, ranks_[0]->device, drafter_window_snap(ranks_[0]->program)))
+            return RAD_E_STATE;
+    }
+#endif
     /* Resolved once, for the cache below and Scheduler::init later (see Engine::geo_). */
     RAD_TRY(chunk_geometry_resolve(ranks_[0]->program, cfg_, &geo_));
     if (geo_.checkpoint_interval != cfg_.checkpoint_interval)
@@ -77,6 +117,9 @@ int Engine::configure_kv() {
     if (!ranks_.empty())
         RAD_TRY(kvstream_configure(cfg_, cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train,
                                    ranks_[0]->program.kv_groups, ranks_[0]->program, &stream));
+#if defined(_WIN32)
+    if (guard && stream.group >= 0) return RAD_E_STATE;
+#endif
     if (stream.group >= 0)
         for (auto& r : ranks_) r->kv.cap_resident_tokens(stream.group, stream.ring_tokens);
     /* One block table serves every rank (serve() checks it), so every rank carves the same number
@@ -90,6 +133,14 @@ int Engine::configure_kv() {
         RAD_TRY(declare_ring_windows(r->kv, r->program));
         r->kv.set_drafter_window_snapshot(drafter_window_snap(r->program));
         RAD_TRY(r->kv.plan_groups(r->program.kv_groups, cfg_));
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+        if (threaded_) {
+            const auto observed = brl::brt::CardStoreGeometry::read(r->kv, drafter_window_snap(r->program));
+            if (!threaded_->running() || !threaded_->hold.matches(i, r->index, r->device) ||
+                !observed || observed != threaded_->geometry[i] || r->kv.stream_cost().groups)
+                return RAD_E_STATE;
+        }
+#endif
         if (i == 0) drafter_snap_ = r->kv.drafter_window_snapshot();
         const int64_t t = r->kv.paged_tokens(r->pools.kv().avail());
         /* A rank plan() re-sized for the common token count must page at least that count (same
@@ -114,9 +165,23 @@ int Engine::configure_kv() {
     /* The mirrors are checked once, before any rank pins one, against the host tiers still to be
      * pinned after them: the prefix cache's, the activation arenas and, when sized already, the
      * checkpoint store. */
+#if defined(_WIN32)
+    if (guard && ranks_[0]->kv.stream_cost().groups != 0) return RAD_E_STATE;
+#endif
     KVStreamHostUse stream_host;
     for (auto& r : ranks_) kvstream_host_add(&stream_host, r->kv);
     if (stream_host.sum.host_bytes > 0) {
+#if defined(_WIN32)
+        int64_t slot = 0;
+        for (const auto& r : ranks_) {
+            const int64_t shard = r->kv.checkpoint_bytes();
+            if (shard < 0 || shard > INT64_MAX - slot) return RAD_E_INVAL;
+            slot += shard;
+        }
+        const int64_t still = pending_kv_pins(slot, std::max<int64_t>(0, cfg_.checkpoint_slots));
+        if (still < 0) return RAD_E_INVAL;
+        RAD_TRY(kvstream_host_gate(stream_host, (int)ranks_.size(), still, host_margin_bytes()));
+#else
         const int64_t MiB = (int64_t)1 << 20;
         int64_t still = cfg_.prefix_cache_mib * MiB + late_step_host_bytes_;
         for (auto& r : ranks_) still += arena_host_bytes(r->program);
@@ -128,6 +193,7 @@ int Engine::configure_kv() {
                          : CheckpointStore::staging_bytes_for(slot, (int)cfg_.checkpoint_staging_slots);
         }
         RAD_TRY(kvstream_host_gate(stream_host, (int)ranks_.size(), still, host_headroom_bytes()));
+#endif
     }
     for (auto& r : ranks_) {
         LogRank lr(r->index);
@@ -143,11 +209,13 @@ int Engine::configure_kv() {
         /* Before the carve, which refuses a streamed plan with no mirror and maps. The maps come out
          * of this rank's KV pool, so the paged split sees them taken. */
         const KVManager::StreamCost sc = r->kv.stream_cost();
-        if (sc.groups > 0)
-            RAD_TRY(r->kv.alloc_stream(rad_device_allocator(), r->pools.kv()));
+        if (sc.groups > 0) {
+            const int st = r->kv.alloc_stream(rad_device_allocator(), r->pools.kv());
+            if (st < 0) return {st, !r->pools.kv().ok()};  /* device maps or host mirror */
+        }
         if (cfg_.kv_reserve > 0)
             r->kv.set_flex(rank_cfg_[pos_of(*r)].vram_kv_mib * ((int64_t)1 << 20));
-        RAD_TRY(r->kv.carve(r->pools.kv()));
+        if (const int st = r->kv.carve(r->pools.kv()); st < 0) return {st, true};
         if (r->index == 0) flex_floor_bytes_ = r->pools.kv().committed();
         if (sc.groups > 0) RAD_TRY(kvstream_fill(r->kv));   /* the maps, after the elastic pool */
         /* Without virtual memory management the cache cannot lend: everything still works, but
@@ -167,18 +235,32 @@ int Engine::configure_kv() {
     {
         /* Shards can differ in size (heads need not divide evenly), so a slot is the sum of the
          * ranks' shards, each starting where the previous ends. */
+#if defined(_WIN32)
+        if (guard) {
+            // One shard only. Check window products and sums before the diagnostic below.
+            const auto& r = *ranks_[0];
+            const auto live = brl::brt::CardStoreGeometry::read(r.kv, drafter_window_snap(r.program));
+            if (!live || live->snapped != drafter_snap_ ||
+                !guard->prepare(cfg_, r.device, *live, geo_.checkpoint_interval,
+                                late_step_host_bytes_, arena_host_bytes(r.program))) {
+                RAD_ERR("W3 checkpoint geometry or grant changed before sizing");
+                return RAD_E_STATE;
+            }
+        }
+#endif
         std::vector<int64_t> shard_off(ranks_.size(), 0);
         int64_t slot = 0;
         for (size_t i = 0; i < ranks_.size(); ++i) {
             shard_off[i] = slot;
+#if defined(_WIN32)
+            if (ranks_[i]->kv.checkpoint_bytes() < 0 ||
+                ranks_[i]->kv.checkpoint_bytes() > INT64_MAX - slot) return RAD_E_INVAL;
+#endif
             slot += ranks_[i]->kv.checkpoint_bytes();
         }
         /* A slot holds linear state, a trunk's window (KVGroupPlan::win_snap), or both; a block
          * drafter's window rides beside a trunk's window where the engine snapshots it. */
-        bool linear = false;
-        for (const KVGroupPlan& p : ranks_[0]->kv.plans()) linear = linear || p.stateful();
-        const char* what = !ranks_[0]->kv.has_window_snapshot() ? "linear-state"
-                           : linear ? "linear-state + sliding-window" : "sliding-window";
+        const char* what = checkpoint_kind(ranks_[0]->kv);
         /* The drafter's window in the slot (--checkpoint-draft-window, or a model with no linear
          * state): say what it costs, and when the flag asked for it and nothing carries it. */
         {
@@ -220,6 +302,25 @@ int Engine::configure_kv() {
         }
         const bool sized_auto = cfg_.checkpoint_slots < 0;
         if (sized_auto) RAD_TRY(size_checkpoint_store(slot, what, stored));
+#if defined(_WIN32)
+        if (guard) {
+            const auto normal = cfg_.checkpoint_slots;
+            if (!guard->size(slot, cfg_.checkpoint_slots)) {
+                RAD_ERR("W3 checkpoint count is invalid or exceeds the admitted pins");
+                return RAD_E_STATE;
+            }
+            if (sized_auto && normal > 0) {
+                const bool capped = normal != cfg_.checkpoint_slots;
+                decide("--checkpoint-slots", std::to_string(cfg_.checkpoint_slots),
+                       capped ? "limited by the admitted checkpoint bytes after automatic sizing"
+                              : "automatic count fits the admitted checkpoint bytes");
+                RAD_INFO("checkpoint slots: auto: %lld %s snapshot(s) of %s in pinned host memory "
+                         "(%s), checked against the admitted limit (initial count %lld)",
+                         (long long)cfg_.checkpoint_slots, what, humanb(slot).c_str(),
+                         humanb(slot * cfg_.checkpoint_slots).c_str(), (long long)normal);
+            }
+        }
+#endif
         int64_t n = cfg_.checkpoint_slots > 0 ? cfg_.checkpoint_slots : 0;
         /* Brilliance, PPC-1 (ppc4-engine): each process keeps its own store of its own shard
          * (audit KV9); auto sizing reads this process's free memory, so the job takes the least
@@ -228,6 +329,63 @@ int Engine::configure_kv() {
             RAD_TRY(ppc_agree_min("kv.ck_slots", &n));
             cfg_.checkpoint_slots = n;
         }
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+        const int64_t thread_slots = slot > 0 && cfg_.prefix_cache ? n : 0;
+        const auto prior_pins = threaded_ ? threaded_->pins() : 0;
+        if (threaded_ && (!threaded_->running() || stop_requested_.load() || prior_pins < 0 ||
+                          !cfg_.checkpoint_dir.empty() || !threaded_->store.fits(slot, thread_slots))) {
+            RAD_ERR("W5 checkpoint geometry or count exceeds the shared grant");
+            return RAD_E_STATE;
+        }
+#endif
+#if defined(_WIN32)
+        // The pools and any stream mirrors are already resident. Reprice
+        // the remaining pins after the weight sweep, even with no store.
+        const int64_t still = pending_kv_pins(slot, 0);
+        if (still < 0) return RAD_E_INVAL;
+        if (ppc_) {
+            // kv.ck_slots equalizes counts, but the ranks can have different
+            // shard sizes and each sees the same machine's Available RAM.
+            const int64_t one = pending_kv_pins(slot, 1);
+            if (one < still) return RAD_E_INVAL;
+            const bool disk = !cfg_.checkpoint_dir.empty();
+            const hb::KvRank mine{meminfo_bytes("MemAvailable"), host_margin_bytes(), still,
+                                  disk ? 0 : one - still, disk ? one - still : 0};
+            std::vector<hb::KvRank> peers(ppc_->world());
+            RAD_TRY(ppc_->agree_all("kv.host.pins", &mine, sizeof mine, peers.data()));
+            const int64_t fit = hb::job_checkpoint_slots(peers, n);
+            if (fit < 0 || (!sized_auto && fit < n)) {
+                RAD_ERR("checkpoint slots: all ranks together cannot keep the Windows host reserve. "
+                        "Lower --host-pool-mib or use --checkpoint-slots auto");
+                return RAD_E_NOMEM;
+            }
+            if (fit < n) {
+                RAD_WARN("checkpoint slots: Windows Available RAM across all ranks limits auto "
+                         "to %lld of %lld slots", (long long)fit, (long long)n);
+                cfg_.checkpoint_slots = n = fit;
+            }
+        }
+#endif
+        auto checkpoint_room = [&](int64_t bytes, std::string* why) {
+#if defined(_WIN32)
+            return lockable_room(bytes, still, host_margin_bytes(), false, why);
+#else
+            std::string limit;
+            const int64_t margin = host_reserve_for_floor(
+                bytes, lockable_bytes(late_step_host_bytes_, host_headroom_bytes(), &limit),
+                host_headroom_bytes());
+            return lockable_room(bytes, late_step_host_bytes_, margin, false, why);
+#endif
+        };
+#if defined(_WIN32)
+        if (!slot || !n || !cfg_.prefix_cache) {
+            std::string why;
+            if (!checkpoint_room(0, &why)) {
+                RAD_ERR("host memory after loading weights: %s", why.c_str());
+                return RAD_E_NOMEM;
+            }
+        }
+#endif
         if (slot > 0 && n > 0 && cfg_.prefix_cache) {
             if (!cfg_.checkpoint_dir.empty()) {
                 const int64_t stride = align_up(slot, DirectFile::alignment());
@@ -244,11 +402,8 @@ int Engine::configure_kv() {
                     return err;
                 };
                 if (!sized) return refuse_disk("exceeds addressable file size");
-                std::string why, guard_why;
-                const int64_t marg = host_reserve_for_floor(
-                    stage_bytes, lockable_bytes(late_step_host_bytes_, host_headroom_bytes(), &guard_why),
-                    host_headroom_bytes());
-                if (!lockable_room(stage_bytes, late_step_host_bytes_, marg, false, &why))
+                std::string why;
+                if (!checkpoint_room(stage_bytes, &why))
                     return refuse_disk("staging ring does not fit in pinned host memory: " + why);
                 const bool force_buffered = cfg_.checkpoint_io == "buffered";
                 const int drc = ck_store_.open_disk(cfg_.checkpoint_dir.c_str(), slot, n,
@@ -270,27 +425,23 @@ int Engine::configure_kv() {
                  * makes visible. Either stops startup. */
                 const bool sized = n <= INT64_MAX / slot;
                 auto refuse = [&](const std::string& reason) {
-                    RAD_ERR("checkpoint slots: %lld %s snapshot(s)%s of %s are %s of pinned host "
-                            "memory, which %s. Lower --checkpoint-slots (a larger "
-                            "--checkpoint-interval needs fewer for the same context), or pass "
-                            "--checkpoint-slots 0 to serve with no %s snapshot, every prefix hit on "
-                            "this model then prefilling from the start", (long long)n, what,
-                            sized_auto ? " (auto)" : "",
-                            humanb(slot).c_str(), sized ? humanb(slot * n).c_str() : "more than 8 EiB",
-                            reason.c_str(), what);
-                    return RAD_E_NOMEM;
+                    return refuse_pinned_checkpoints(n, slot, what, sized_auto, reason);
                 };
                 if (!sized) return refuse("no host has");
                 std::string why;
-                /* The same reserve rule the sizing used, or a count that auto could fit by giving the
-                 * reserve back would be refused a few lines after it was chosen. */
-                std::string guard_why;
-                const int64_t want_bytes = slot * n;
-                const int64_t marg = host_reserve_for_floor(
-                    want_bytes, lockable_bytes(late_step_host_bytes_, host_headroom_bytes(), &guard_why),
-                    host_headroom_bytes());
-                if (!lockable_room(want_bytes, late_step_host_bytes_, marg, false, &why))
+                if (!checkpoint_room(slot * n, &why))
                     return refuse("does not fit: " + why);
+#if defined(_WIN32)
+                if (guard) {
+                    const int rc = guard->open(ck_store_, slot, n);
+                    if (rc == RAD_E_NOMEM)
+                        return refuse(std::string("the host did not pin: ") + rad_dev_last_error());
+                    if (rc != RAD_OK) {
+                        RAD_ERR("W3 checkpoint open or pin receipt failed");
+                        return rc;
+                    }
+                } else
+#endif
                 if (ck_store_.open(slot, slot * n) != RAD_OK)
                     return refuse(std::string("the host did not pin: ") + rad_dev_last_error());
                 if (!sized_auto)
@@ -302,12 +453,29 @@ int Engine::configure_kv() {
             RAD_INFO("checkpoint slots: --checkpoint-slots 0 keeps no %s snapshot, so every "
                      "prefix hit on this model prefills from the start", what);
         }
+#if defined(_WIN32)
+        // A deliberate zero is a decision, never inferred from a failed open.
+        if (guard && !n) RAD_TRY(guard->open(ck_store_, slot, 0));
+#if defined(BRL_BRT_THREADED)
+        if (threaded_) {
+            const auto actual = slot * thread_slots;
+            const auto after = threaded_->pins();
+            if (after < prior_pins || after - prior_pins != actual || ck_store_.pinned_bytes() != actual ||
+                !threaded_->hold.checkpoint(actual, threaded_->store.tagged)) return RAD_E_STATE;
+            threaded_->pin_limit -= threaded_->store.limit - actual;
+        }
+#endif
+#endif
         for (auto& r : ranks_)
             r->kv.set_checkpoint_store(&ck_store_, shard_off[(size_t)(&r - &ranks_[0])]);
         /* PPC-1 (ppc4-engine): a follower's store is its own shard's; the leader hands out ids. */
         if (ppc_follower())
             for (auto& r : ranks_) r->kv.set_checkpoint_leader_ids(true);
     }
+#if defined(_WIN32)
+    if (guard && cfg_.prefix_cache_mib && !guard->prefix_shape(ranks_[0]->kv))
+        return RAD_E_STATE;
+#endif
     for (auto& r : ranks_) {
         LogRank lr(r->index);
         RAD_TRY(r->prefix.configure(cfg_, &r->kv, geo_.checkpoint_interval));
@@ -323,6 +491,10 @@ int Engine::configure_kv() {
         /* An entry's blocks, one group per block: a cached group whose blocks are shorter than
          * the entry appears once for each of its blocks (PrefixCache::entry_groups). */
         const std::vector<int32_t>& cg = ranks_[0]->prefix.entry_groups();
+#if defined(_WIN32)
+        if (guard && tier_asked && !guard->prefix_entries(ranks_[0]->prefix))
+            return RAD_E_STATE;
+#endif
         /* One slot holds the whole engine's entry: the groups every rank holds alike
          * (rad_kv_group_replicated) once, at the front, then every rank's own shard in its own
          * window. Shards can differ or be empty (uneven heads, rad_kv_group_zero). The layout is
@@ -348,6 +520,13 @@ int Engine::configure_kv() {
             /* Unified memory: the host tier is the same RAM as the device tier, so the
              * tiers collapse to resident -- no capacity on the host side, nothing moves. */
             RadDeviceProps tprops{};
+#if defined(_WIN32)
+            if (guard && tier_asked) {
+                const int d = ranks_[0]->device;
+                if (rad_dev_props(d, &tprops) != RAD_OK || tprops.device_id != d ||
+                    tprops.unified || tprops.is_host_backend) return RAD_E_STATE;
+            } else
+#endif
             rad_dev_props(ranks_[0]->device, &tprops);
             tc.host_cap_bytes  = tprops.unified ? 0 : (cfg_.prefix_cache_mib << 20);
             tc.entry_bytes     = slot_bytes;
@@ -357,7 +536,17 @@ int Engine::configure_kv() {
 
             /* Policy on rank 0 (a session is not sharded); every rank moves its own shard. */
             IdleTiers& T = ranks_[0]->tiers;
+#if defined(_WIN32)
+            if (guard && tier_asked &&
+                !guard->begin_prefix(T, ranks_[0]->tierx, tc.host_cap_bytes,
+                                     entry_bytes, slot_bytes, device_pin_counters()))
+                return RAD_E_STATE;
+#endif
             RAD_TRY(T.configure(tc));
+#if defined(_WIN32)
+            // IdleTiers returns success even when its arena could not open.
+            if (guard && tier_asked && !T.host_on()) return RAD_E_NOMEM;
+#endif
             T.set_model(meta_.name && meta_.name[0] ? meta_.name : "(unnamed)");
             if (T.host_on()) {
                 /* A conversation longer than the tier keeps only its start on the host; the rest
@@ -401,6 +590,10 @@ int Engine::configure_kv() {
                 const TierExec::Sizes tz = TierExec::sizes(
                     entry_bytes, cfg_.max_ctx > 0 ? cfg_.max_ctx : meta_.n_ctx_train,
                     ranks_[0]->prefix.block_size(), /*whole_copy=*/cfg_.handoff_pool_mib > 0);
+#if defined(_WIN32)
+                if (guard && tier_asked && !guard->transfer_prefix(T, tz, device_pin_counters()))
+                    return RAD_E_STATE;
+#endif
                 const int max_batch = tz.max_batch;
                 const int64_t max_copy = tz.max_copy, max_chain = tz.max_chain;
                 bool all = true;
@@ -425,6 +618,12 @@ int Engine::configure_kv() {
                     }
                 }
                 RAD_TRY(rad_dev_set(ranks_[0]->device));
+#if defined(_WIN32)
+                // Never downgrade an admitted W3 tier to bookkeeping only.
+                if (guard && tier_asked &&
+                    (!all || !guard->finish_prefix(ranks_[0]->tierx, device_pin_counters())))
+                    return RAD_E_STATE;
+#endif
                 if (!all) {
                     /* Brilliance (issue #4): which rank, which allocation, how large and why, and
                      * the ranks configured before it give their staging back. */
@@ -891,6 +1090,9 @@ int Engine::configure_kv() {
         }
     }
 
+#if defined(_WIN32)
+    if (guard && !guard->prefix_ready()) return RAD_E_STATE;
+#endif
     RAD_INFO("kv: %s", ranks_[0]->kv.report().c_str());
     kvstream_report(stream, stream_host, (int)ranks_.size());
     /* The prefix cache's report: on or off, groups covered and skipped. It names the two things

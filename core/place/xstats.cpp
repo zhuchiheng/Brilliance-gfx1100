@@ -467,6 +467,8 @@ ExpertStats::~ExpertStats() { stop(); }
 
 /* ------------------------------------------------------------------ --expert-profile */
 
+static constexpr size_t kMaxProfileBytes = 64u << 20;
+
 int xs_profile_load(const std::string& path, std::vector<RadFileProfile>* out, int32_t* n_trunk) {
     if (!out) return RAD_E_INVAL;
     out->clear();
@@ -481,7 +483,6 @@ int xs_profile_load(const std::string& path, std::vector<RadFileProfile>* out, i
     /* Capped while reading, so memory never grows with whatever file the path names. A profile
      * is a handful of integers per layer and expert even for the largest MoE; anything far past
      * that is not a profile. */
-    static const size_t kMaxProfileBytes = 64u << 20;
     bool too_big = false;
     while (const size_t n = std::fread(buf, 1, sizeof buf, f)) {
         text.append(buf, n);
@@ -499,6 +500,15 @@ int xs_profile_load(const std::string& path, std::vector<RadFileProfile>* out, i
         RAD_ERR("--expert-profile: reading %s failed", path.c_str());
         return RAD_E_IO;
     }
+    return xs_profile_parse(path, text, out, n_trunk);
+}
+
+int xs_profile_parse(const std::string& path, const std::string& text,
+                     std::vector<RadFileProfile>* out, int32_t* n_trunk) {
+    if (!out) return RAD_E_INVAL;
+    out->clear();
+    if (n_trunk) *n_trunk = -1;
+    if (text.size() > kMaxProfileBytes) return RAD_E_INVAL;
     /* A file like any other the container or a colleague supplies: bounded read, so a hostile
      * one is refused during the read instead of grown into a tree. */
     bool over = false, deep = false;

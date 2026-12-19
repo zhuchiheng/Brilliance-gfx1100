@@ -11,8 +11,8 @@
 # proxy (tools\pipe_proxy.py, Python 3) on the port clients use, loopback only. The stages talk
 # through named shared memory and doorbells (BRILLIANCE_PIPE_JOB, one per start).
 #
-# This profile can claim nearly all of each card. The test machine's bus-32 variant, kept out of the
-# package, keeps the fourth card's total below 30.5 GiB.
+# This profile can claim nearly all of each card. The test machine's own variant, kept out of the
+# package and the public source, keeps its fourth card's total below 30.5 GiB.
 #
 # The model: davetha's IQ4R-V4 with RadixArk's DFlash2 drafter merged in (the file the one-card
 # qwen4-35b-1card-df2 serves; Apache-2.0, the drafter's card states no licence). Until 2026.12.13

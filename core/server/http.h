@@ -237,7 +237,7 @@ private:
 /* A refusal's JSON body in the envelope `path` calls for (OpenAI's, or Anthropic's on its paths),
  * written without the JSON library so the error path cannot itself fail. */
 std::string error_body(const std::string& path, int status, const char* type,
-                       const std::string& msg);
+                       const std::string& msg, const char* code = nullptr);
 /* Anthropic's error `type` for an HTTP status. */
 const char* anthropic_error_type(int status);
 
@@ -288,6 +288,8 @@ struct TransportOptions {
      * X-Forwarded-For. Empty: no socket vouches for anything and peer always equals raw_peer.
      * Attribution rewrites the logged caller, never an authority -- see HttpRequest::peer. */
     std::vector<std::string> trusted_proxies;
+    // Private Windows sessions can finish active completion streams after closing admission.
+    bool drain_completions = false;
 };
 
 /* Idle workers kept for TransportOptions::n_threads: that many, one per hardware thread for 0,

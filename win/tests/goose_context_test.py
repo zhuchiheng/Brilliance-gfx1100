@@ -110,6 +110,29 @@ class ContextTests(unittest.TestCase):
         self.assertTrue(resumed["messages"][0]["display_only"])
         self.assertEqual(resumed["messages"][-1]["thought"], "A thought")
 
+    def test_compact_honors_inference_blocks_but_keeps_reports_available(self):
+        chat, data = self.conversation("context compact", local=True)
+        session = chat.current
+        identity = data["context"]["identity"]
+        for field, value in (("model_blocked", True), ("engine_unavailable", True),
+                             ("tool_permission_error", {"tool": "Reapply that rule."})):
+            with self.subTest(field=field), patch.object(session, field, value):
+                context = chat.snapshot()["context"]
+                self.assertFalse(context["can_compact"])
+                self.assertTrue(context["compact_block"])
+                self.assertEqual(report(chat, identity)["identity"], identity)
+                with patch.object(session.acp, "begin") as begin:
+                    with self.assertRaises(GooseError) as blocked:
+                        compact(chat, identity)
+                    self.assertEqual(str(blocked.exception), context["compact_block"])
+                    begin.assert_not_called()
+                self.assertFalse(session.operating)
+        self.assertTrue(chat.snapshot()["context"]["can_compact"])
+        self.assertFalse(chat.snapshot()["context"]["compact_block"])
+        compact(chat, identity)
+        finished = wait_for(chat.snapshot, lambda item: not item["operating"])
+        self.assertFalse(finished["context"]["notices"][-1]["failed"])
+
     def test_compaction_failure_keeps_native_session_and_allows_follow_up(self):
         chat, data = self.conversation("context failure")
         native = chat.current.session_id

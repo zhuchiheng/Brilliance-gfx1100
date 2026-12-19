@@ -74,6 +74,12 @@ int main() {
     for (const char* bad : { "_Total", "pid_7_luid_0x00000000_phys_0", "pid_7_luid_0x00000000_0x000181BB_phys_0x",
                              "luid_0x00000000_0x000181BB_phys_0", "" })
         CHECK(!rad::os::gpu_process_instance(bad, &pid, &luid), "'%s' parsed as an instance", bad);
+    unsigned phys = 0;
+    CHECK(rad::os::gpu_adapter_instance("luid_0x00000001_0x0000abcd_phys_0", &luid, &phys)
+              && luid == 0x10000ABCDull && !phys, "adapter LUID mismatch");
+    for (const char* bad : {"_Total", "luid_0x00000000_phys_0", "luid_0x00000000_0x000181BB_phys_0x",
+                            "pid_7_luid_0x00000000_0x000181BB_phys_0", ""})
+        CHECK(!rad::os::gpu_adapter_instance(bad, &luid, &phys), "bad adapter instance: %s", bad);
     /* Then the reading of every adapter, and an address no adapter has, which is unknown. */
     std::vector<std::string> ask;
     for (const GpuSample& g : all) ask.push_back(g.bdf);
@@ -87,6 +93,7 @@ int main() {
     for (size_t i = 0; i < held.size() && i < ask.size(); ++i) {
         const rad::os::GpuHolders& h = held[i];
         CHECK(h.bdf == ask[i], "reading %zu is for '%s', asked '%s'", i, h.bdf.c_str(), ask[i].c_str());
+        std::printf("  %s: adapter dedicated %lld bytes\n", h.bdf.c_str(), (long long)h.adapter_bytes);
         known += h.known ? 1 : 0;
         int64_t total = 0;
         std::string who;

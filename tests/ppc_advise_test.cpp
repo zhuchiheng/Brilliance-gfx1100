@@ -6,11 +6,13 @@
 #include "rad_test.h"
 #include "ppc/advise.h"
 #include "ppc/job.h"
+#include "util/json.h"
 
 #include <string>
 #include <vector>
 
 using namespace rad::ppc;
+using rad::Json;
 
 namespace {
 constexpr int64_t G = kGiB;
@@ -28,7 +30,7 @@ RankFigures rank(int r, int64_t pool_budget, int64_t vram, int64_t pool, int64_t
     return x;
 }
 
-/* ERNIE-5.5-Flash hot-first in one process on the test machine (artifacts/pm/r034/ernie/runs/hot-server.log):
+/* ERNIE-5.5-Flash hot-first in one process on the test machine (its server log, 2026-11-30):
  * 4.5 GiB of pool a rank, 3.22 GiB of experts in it, about 11.5 GiB in the RAM store. */
 PlanFigures ernie_one() {
     PlanFigures f;
@@ -247,6 +249,348 @@ TEST(advise_a_zero_cap_or_limit_suggests_no_pool) {
     in.job_limit = -1;
     o = advise_profile(in);
     CHECK(o.verdict == Verdict::PpcAfterChanges);
+}
+
+/* ------------------------------------------------------------------ BRT W2 T2: the plan report
+ * PlanFigures::report is written as the figures file's last member, "plan_report", only when it is
+ * set and fits; everything before it, device_budgets version 1 included, keeps its bytes, and
+ * neither plan_figures_parse nor the advice reads it. The goldens are the W2 design's fixtures
+ * (brt-budget.figures: plan.rank0.legacy.json, and plan.rank0.success.json's block, compact). */
+namespace {
+
+/* plan.rank0.legacy.json: today's figures for the design's admitted one-card MoE spill. */
+const std::string kLegacyGolden =
+    R"J({"shape":"one","world":1,"admitted":true,"refusal":"","proc_cap":105226698752,)J"
+    R"J("avail":96636764160,"pins":8589934592,"prefix_tier":0,"ram_store":2147483648,)J"
+    R"J("job_known":false,"job_ok":false,"job_pins":0,"job_peak":0,"job_left":-1,"job_limit":-1,)J"
+    R"J("job_why":"","ranks":[{"rank":0,"planned":true,"pool_budget":8589934592,)J"
+    R"J("vram":17179869184,"pool":7516192768,"ram":1610612736,"drive":0,"mapped":0,)J"
+    R"J("units_vram":2048,"units_off":1088,"ram_budget":2147483648}],)J"
+    R"J("device_budgets":{"version":1,"max_model_len":32768,"max_num_seqs":2,"ranks":[{"rank":0,)J"
+    R"J("bdf":"0000:03:00.0","integrated":false,"weights_pool_bytes":21474836480,)J"
+    R"J("kv_budget_bytes":4294967296,"arena_and_scratch_bytes":805306368,)J"
+    R"J("batch_and_tier_staging_bytes":67108864,"expert_prefetch_bytes":268435456}]}})J"
+    "\n";
+
+/* plan.rank0.success.json's plan_report, compact. Its members reuse the legacy names at depth
+ * (ranks, rank, planned, vram, pool, ram, shape, world, ...). */
+const std::string kSuccessReport =
+    R"J({"schema":{"name":"brilliance.plan-report","major":1,"minor":0},)J"
+    R"J("units":{"memory":"bytes","time":"utc-iso8601-ms"},"captured_utc":"2026-12-14T21:05:41.512Z",)J"
+    R"J("producer":{"command":"radiance --estimate-gpu-memory","plan_only":true,"reserves":false,"grants":false},)J"
+    R"J("identity":{"model":"example-moe-q8.rad","revision":null,"served_name":"example-moe",)J"
+    R"J("profile":"example-moe-1card.yaml"},"snapshot":{"source":"engine-host-probe",)J"
+    R"J("from_utc":"2026-12-14T21:05:38.020Z","to_utc":"2026-12-14T21:05:38.031Z",)J"
+    R"J("ram":{"total":134754598912,"available":96636764160},)J"
+    R"J("pin":{"visible_cards":1,"shared_budget":107374182400,"proc_pin_cap":105226698752},)J"
+    R"J("cards":[{"rank":0,"id":"pci-bus:3","bdf":"0000:03:00.0","integrated":false,)J"
+    R"J("vram":34359738368,"other_processes":2147483648,"vram_free":null}]},)J"
+    R"J("layout":{"requested":{"shape":"one","world":1,"ranks":1},)J"
+    R"J("effective":{"shape":"one","world":1,"ranks":1},"changed":false},)J"
+    R"J("settings":[{"key":"--tp","unit":"count","requested":1,"effective":1,"source":"profile",)J"
+    R"J("changed":false,"changed_by":null},{"key":"--process-per-card","unit":"bool",)J"
+    R"J("requested":false,"effective":false,"source":"default-or-resolved","changed":false,)J"
+    R"J("changed_by":null},{"key":"--max-model-len","unit":"tokens","requested":32768,)J"
+    R"J("effective":32768,"source":"profile","changed":false,"changed_by":null},)J"
+    R"J({"key":"--max-num-seqs","unit":"count","requested":4,"effective":2,"source":"profile",)J"
+    R"J("changed":true,"changed_by":"busy-card-fit"},{"key":"--host-pool-mib","unit":"mib",)J"
+    R"J("requested":8192,"effective":8192,"source":"profile","changed":false,"changed_by":null},)J"
+    R"J({"key":"--expert-ram-mib","unit":"mib","requested":2048,"effective":2048,"source":"profile",)J"
+    R"J("changed":false,"changed_by":null},{"key":"--weights-disk-tier","unit":"bool",)J"
+    R"J("requested":true,"effective":true,"source":"default-or-resolved","changed":false,)J"
+    R"J("changed_by":null},{"key":"--weights-file-relayout","unit":"bool","requested":false,)J"
+    R"J("effective":false,"source":"default-or-resolved","changed":false,"changed_by":null},)J"
+    R"J({"key":"--prefix-cache-mib","unit":"mib","requested":0,"effective":0,)J"
+    R"J("source":"default-or-resolved","changed":false,"changed_by":null},)J"
+    R"J({"key":"--vram-weights-mib","unit":"mib","requested":20480,"effective":20480,)J"
+    R"J("source":"default-or-resolved","changed":false,"changed_by":null},)J"
+    R"J({"key":"--vram-kv-mib","unit":"mib","requested":4096,"effective":4096,)J"
+    R"J("source":"default-or-resolved","changed":false,"changed_by":null}],)J"
+    R"J("fit_notice":"other programs hold 2.0 GiB on this card: serving 2 concurrent requests instead of 4",)J"
+    R"J("ranks":[{"rank":0,"card":"pci-bus:3","planned":true,"experts":{"bytes":{"vram":17179869184,)J"
+    R"J("pool":7516192768,"ram":1610612736,"drive":0,"mapped":0},"units":{"vram":2048,"pool":896,)J"
+    R"J("ram":192,"drive":0,"mapped":0}},"budgets":{"pool":8589934592,"ram_share":2147483648,)J"
+    R"J("ram_store_allocated":1660944384,"vram_committed":26910654464,"vram_pools":25769803776}}],)J"
+    R"J("host":{"charges":{"pinned":8589934592,"pageable":2147483648,"misc":8589934592},)J"
+    R"J("floor":6442450944,"required_available":25769803776,"available":96636764160,"shortfall":0,)J"
+    R"J("pins_lower_bound":false},"verdict":{"ok":true,"code":"","stage":"from-the-plans","text":"",)J"
+    R"J("limiting":null,"estimate_only":true},"candidate":{"ok":true,"code":"",)J"
+    R"J("reference_path":"host-admission","agree":true,"difference":"",)J"
+    R"J("unverified_cards":[{"card":"pci-bus:3","reason":"vram-not-read"}]},)J"
+    R"J("unknown":[{"field":"snapshot.cards[0].vram_free","reason":"vram-not-read"}],)J"
+    R"J("not_measured":["card_vram_in_use","card_live_local_budget"]})J";
+
+/* Every legacy member's name at depth, with values unlike the file's own, and a nested block of the
+ * same name. */
+const std::string kNestedCollisions =
+    R"J({"shape":"ppc","world":8,"admitted":false,"refusal":"nested","proc_cap":1,"avail":2,)J"
+    R"J("pins":3,"prefix_tier":4,"ram_store":5,"job_known":true,"job_ok":true,"job_pins":6,)J"
+    R"J("job_peak":7,"job_left":8,"job_limit":9,"job_why":"nested","ranks":[{"rank":7,)J"
+    R"J("planned":false,"pool_budget":1,"vram":1,"pool":1,"ram":1,"drive":1,"mapped":1,)J"
+    R"J("units_vram":1,"units_off":1,"ram_budget":1}],"device_budgets":{"version":2,)J"
+    R"J("max_model_len":1,"max_num_seqs":1,"ranks":[]},"plan_report":{"schema":{"major":9}}})J";
+
+/* Legacy member text inside strings and keys: escaped quotes, braces, brackets and commas. */
+const std::string kStringCollisions =
+    R"J({"note":"\",\"admitted\":false,\"shape\":\"ppc\",\"ranks\":[]}",)J"
+    R"J("shape\",\"world\":9,\"x":"},{\"device_budgets\":{\"version\":2}}",)J"
+    R"J("ranks":"[{\"rank\":5,\"planned\":false}]","admitted":"false"})J";
+
+/* The figures behind kLegacyGolden. */
+PlanFigures success_figures() {
+    PlanFigures f;
+    f.shape = "one";
+    f.world = 1;
+    f.admitted = true;
+    f.proc_cap = 105226698752;
+    f.avail = 96636764160;
+    f.pins = 8 * G;
+    f.ram_store = 2 * G;
+    RankFigures r = rank(0, 8 * G, 16 * G, 7 * G, (int64_t)(1.5 * G));
+    r.units_vram = 2048;
+    r.units_off = 1088;
+    r.ram_budget = 2 * G;
+    r.bdf = "0000:03:00.0";
+    r.weights_pool_bytes = 20 * G;
+    r.kv_budget_bytes = 4 * G;
+    r.arena_and_scratch_bytes = 768 * M;
+    r.batch_and_tier_staging_bytes = 64 * M;
+    r.expert_prefetch_bytes = 256 * M;
+    f.ranks.push_back(r);
+    f.max_model_len = 32768;
+    f.max_num_seqs = 2;
+    return f;
+}
+
+/* `legacy` (a whole figures file) with `report` as its last member. */
+std::string with_report(const std::string& legacy, const std::string& report) {
+    return legacy.substr(0, legacy.size() - 2) + ",\"plan_report\":" + report + "}\n";
+}
+
+/* Every member plan_figures_parse reads, equal. */
+void check_same_legacy(const PlanFigures& a, const PlanFigures& b) {
+    CHECK_EQ(a.shape, b.shape);
+    CHECK_EQ(a.world, b.world);
+    CHECK_EQ(a.admitted, b.admitted);
+    CHECK_EQ(a.refusal, b.refusal);
+    CHECK_EQ(a.proc_cap, b.proc_cap);
+    CHECK_EQ(a.avail, b.avail);
+    CHECK_EQ(a.pins, b.pins);
+    CHECK_EQ(a.prefix_tier, b.prefix_tier);
+    CHECK_EQ(a.ram_store, b.ram_store);
+    CHECK_EQ(a.job_known, b.job_known);
+    CHECK_EQ(a.job_ok, b.job_ok);
+    CHECK_EQ(a.job_pins, b.job_pins);
+    CHECK_EQ(a.job_peak, b.job_peak);
+    CHECK_EQ(a.job_left, b.job_left);
+    CHECK_EQ(a.job_limit, b.job_limit);
+    CHECK_EQ(a.job_why, b.job_why);
+    CHECK_EQ(a.report, b.report);
+    REQUIRE(a.ranks.size() == b.ranks.size());
+    for (size_t i = 0; i < a.ranks.size(); ++i) {
+        const RankFigures &x = a.ranks[i], &y = b.ranks[i];
+        CHECK_EQ(x.rank, y.rank);
+        CHECK_EQ(x.planned, y.planned);
+        CHECK_EQ(x.pool_budget, y.pool_budget);
+        CHECK_EQ(x.vram, y.vram);
+        CHECK_EQ(x.pool, y.pool);
+        CHECK_EQ(x.ram, y.ram);
+        CHECK_EQ(x.drive, y.drive);
+        CHECK_EQ(x.mapped, y.mapped);
+        CHECK_EQ(x.units_vram, y.units_vram);
+        CHECK_EQ(x.units_off, y.units_off);
+        CHECK_EQ(x.ram_budget, y.ram_budget);
+    }
+}
+
+/* A written file with the report is the legacy file plus that one last member, as any reader of
+ * the file's top level sees it (the C++ reader here; dashboard.py's plan_budget reads the same
+ * top-level members and device_budgets). */
+void check_reads_as_legacy_plus(const std::string& file, const std::string& legacy, const std::string& report) {
+    Json with = Json::parse(file, nullptr, false), old = Json::parse(legacy, nullptr, false);
+    REQUIRE(with.is_object() && old.is_object());
+    CHECK_EQ(with.size(), old.size() + 1);
+    REQUIRE(with.contains(kPlanReportKey));
+    CHECK(with[kPlanReportKey] == Json::parse(report));
+    with.erase(kPlanReportKey);
+    CHECK(with == old);
+    PlanFigures a, b;
+    std::string ea, eb;
+    REQUIRE(plan_figures_parse(file, &a, &ea));
+    REQUIRE(plan_figures_parse(legacy, &b, &eb));
+    CHECK(a.report.empty());
+    check_same_legacy(a, b);
+}
+
+/* `f` written (with `report`) and read back, as the advisor reads a figures file. */
+PlanFigures reread(PlanFigures f, const std::string& report) {
+    f.report = report;
+    PlanFigures g;
+    std::string err;
+    CHECK(plan_figures_parse(plan_figures_json(f), &g, &err));
+    return g;
+}
+
+void check_same_advice(const AdviseIn& a, const AdviseIn& b) {
+    const AdviseOut x = advise_profile(a), y = advise_profile(b);
+    CHECK(x.verdict == y.verdict);
+    CHECK_EQ(x.verdict_text, y.verdict_text);
+    CHECK(x.lines == y.lines);
+    CHECK_EQ(x.suggest_pool_mib, y.suggest_pool_mib);
+    CHECK_EQ(x.est_pins, y.est_pins);
+    CHECK_EQ(x.est_peak, y.est_peak);
+    CHECK_EQ(advise_json(a, x), advise_json(b, y));
+}
+}  /* namespace */
+
+/* No report: the file is the golden, byte for byte (device_budgets version 1 included). */
+TEST(advise_figures_without_a_report_are_the_legacy_golden) {
+    PlanFigures f = success_figures();
+    CHECK_EQ(plan_figures_json(f), kLegacyGolden);
+    CHECK(!plan_figures_keeps_report(f));
+    PlanFigures g;
+    std::string err;
+    CHECK(plan_figures_parse(kLegacyGolden, &g, &err));
+    CHECK(g.report.empty());
+}
+
+/* A report follows every legacy byte unchanged and is the file's last member, admitted or not. */
+TEST(advise_figures_report_follows_every_legacy_byte) {
+    PlanFigures f = success_figures();
+    f.report = kSuccessReport;
+    CHECK(plan_figures_keeps_report(f));
+    const std::string out = plan_figures_json(f);
+    CHECK_EQ(out, with_report(kLegacyGolden, kSuccessReport));
+    CHECK_EQ(out.compare(0, kLegacyGolden.size() - 2, kLegacyGolden, 0, kLegacyGolden.size() - 2), 0);
+    CHECK_EQ(out.find('\n'), out.size() - 1);
+    f.report = "{}";
+    CHECK_EQ(plan_figures_json(f), with_report(kLegacyGolden, "{}"));
+
+    /* Refused before the pools (no device_budgets), and admitted with no context (none either). */
+    const std::string refused_report =
+        R"J({"schema":{"name":"brilliance.plan-report","major":1,"minor":0},"verdict":{"ok":false,)J"
+        R"J("code":"host-floor","stage":"before-the-pools"},"ranks":[{"rank":0,"planned":false,"experts":null}]})J";
+    PlanFigures r = success_figures();
+    r.admitted = false;
+    r.refusal = "host admission (before the pools): Available RAM below the floor";
+    r.ranks[0] = rank(0, 8 * G, 0, 0, 0);
+    r.ranks[0].planned = false;
+    PlanFigures z = success_figures();
+    z.max_model_len = 0;
+    for (PlanFigures* p : { &r, &z }) {
+        const std::string legacy = plan_figures_json(*p);
+        CHECK(!has(legacy, "device_budgets"));
+        p->report = refused_report;
+        CHECK_EQ(plan_figures_json(*p), with_report(legacy, refused_report));
+        check_reads_as_legacy_plus(plan_figures_json(*p), legacy, refused_report);
+    }
+}
+
+/* A report that is not one object on one line, or would change a legacy member, is left out: the
+ * file is the golden, byte for byte. */
+TEST(advise_figures_malformed_report_is_left_out) {
+    const std::vector<std::string> bad = {
+        " ", "{", "}", "[]", "[{}]", "null", "true", "1", "\"{}\"",
+        " {}", "{} ", "\t{}", "{}\n", "{\n}", "{\"a\":1}\r", "{\"a\":\r1}",
+        "{\"a\":1}{\"b\":2}", "{\"a\":1},{\"b\":2}", "{\"a\":1},\"admitted\":false,\"b\":{}",
+        "{\"a\":1}},{\"admitted\":false}", "{\"a\":}", "{'a':1}", "{\"a\":1,}", "{a:1}",
+        "{\"a\":\"unterminated}", "{\"a\":\"\x01\"}", "{\"a\":\"\xff\xfe\"}",
+        "{\"a\":\"\xc3\"}", std::string("{\"a\":1}\0}", 9), std::string("{\0}", 3),
+        "{\"a\":1} //}", "{/*x*/\"a\":1}",
+        /* The parser must reject trailing data even when the extra member repeats a legacy value. */
+        "{\"a\":1},\"admitted\":true", "{\"a\":1}],[\"x\"]}", "{\"a\":1}},{\"admitted\":true}",
+    };
+    for (const std::string& b : bad) {
+        PlanFigures f = success_figures();
+        f.report = b;
+        CHECK(!plan_figures_keeps_report(f));
+        CHECK_EQ(plan_figures_json(f), kLegacyGolden);
+    }
+}
+
+/* The report round-trips: the file reads as the legacy file plus the block, the block reads back
+ * as written, and the advisor's figures are the legacy ones (the report is not read). */
+TEST(advise_figures_report_round_trip) {
+    PlanFigures f = success_figures();
+    f.report = kSuccessReport;
+    const std::string out = plan_figures_json(f);
+    check_reads_as_legacy_plus(out, kLegacyGolden, kSuccessReport);
+    const Json block = Json::parse(out)[kPlanReportKey];
+    CHECK(block["schema"]["name"] == "brilliance.plan-report");
+    CHECK(block["schema"]["major"] == 1);
+    CHECK(block["ranks"][0]["experts"]["units"]["pool"] == 896);
+
+    /* The original round-trip's figures (four ranks, a quoted refusal), with a report. */
+    PlanFigures e = ernie_one();
+    e.refusal = "a \"quoted\" reason\\with a backslash";
+    e.ranks[3].planned = false;
+    const std::string legacy = plan_figures_json(e);
+    e.report = kSuccessReport;
+    CHECK_EQ(plan_figures_json(e), with_report(legacy, kSuccessReport));
+    check_reads_as_legacy_plus(plan_figures_json(e), legacy, kSuccessReport);
+}
+
+/* Legacy names inside the block, as keys at depth or as string text, never reach the legacy
+ * reader, and the C++ reader's accept/refuse decisions and messages are those of the file without
+ * the block. */
+TEST(advise_figures_nested_and_string_keys_stay_in_the_block) {
+    for (const std::string& rep : { kNestedCollisions, kStringCollisions }) {
+        PlanFigures f = success_figures();
+        f.report = rep;
+        CHECK(plan_figures_keeps_report(f));
+        const std::string out = plan_figures_json(f);
+        CHECK_EQ(out, with_report(kLegacyGolden, rep));
+        check_reads_as_legacy_plus(out, kLegacyGolden, rep);
+    }
+
+    struct Case { const char* without; const char* with; };
+    const Case cases[] = {
+        { R"J({"x":1})J", R"J({"x":1,"plan_report":{"shape":"one","ranks":[]}})J" },
+        { R"J({})J", R"J({"plan_report":{"shape":"one","ranks":[]}})J" },
+        { R"J({"shape":"two","ranks":[]})J", R"J({"shape":"two","ranks":[],"plan_report":{"shape":"one"}})J" },
+        { R"J({"shape":"one","ranks":{}})J", R"J({"shape":"one","ranks":{},"plan_report":{"ranks":[]}})J" },
+        { R"J({"shape":"one","ranks":[]})J",
+          R"J({"shape":"one","ranks":[],"plan_report":{"admitted":true,"world":4,"ranks":[{"rank":3,"planned":true}]}})J" },
+        { R"J({"shape":"one","ranks":[]})J", R"J({"shape":"one","ranks":[],"plan_report":"{\"admitted\":true}"})J" },
+    };
+    for (const Case& c : cases) {
+        PlanFigures a, b;
+        std::string ea, eb;
+        const bool ok_without = plan_figures_parse(c.without, &a, &ea);
+        const bool ok_with = plan_figures_parse(c.with, &b, &eb);
+        CHECK_EQ(ok_with, ok_without);
+        CHECK_EQ(eb, ea);
+        if (ok_with && ok_without) check_same_legacy(b, a);
+    }
+}
+
+/* The advice is the same with and without the block in every figures file it reads. */
+TEST(advise_verdicts_do_not_depend_on_the_report) {
+    auto both = [](const AdviseIn& base, bool one, const std::vector<PlanFigures>& ppc) {
+        AdviseIn plain = base, rep = base;
+        if (one) {
+            plain.one = reread(base.one, "");
+            rep.one = reread(base.one, kNestedCollisions);
+        }
+        for (const PlanFigures& p : ppc) {
+            plain.ppc.push_back(reread(p, ""));
+            rep.ppc.push_back(reread(p, kStringCollisions));
+        }
+        check_same_advice(plain, rep);
+        return advise_profile(rep).verdict;
+    };
+    AdviseIn in = red("p.yaml");
+    in.have_one = true;
+    in.one = ernie_one();
+    in.have_ppc = true;
+    CHECK(both(in, true, ernie_ppc(16 * G, 0, true)) == Verdict::Ppc);
+    CHECK(both(in, true, ernie_ppc(12 * G, 2 * G, true)) == Verdict::Ppc);
+    CHECK(both(in, true, ernie_ppc(30 * G, 0, false)) == Verdict::OneProcess);
+    AdviseIn after = red("ernie55-4card.yaml");
+    after.have_one = true;
+    after.one = ernie_one();
+    after.ppc_refusals = { "set prefix-cache-mib: 0" };
+    CHECK(both(after, true, {}) == Verdict::PpcAfterChanges);
 }
 
 RAD_TEST_MAIN()

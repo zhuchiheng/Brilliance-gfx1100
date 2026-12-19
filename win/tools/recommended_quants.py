@@ -6,7 +6,7 @@
     python -I win/tools/recommended_quants.py [REPO] --setup [--out FILE]
                                                             what serve.ps1 -Setup suggests (setup_list)
 
-Each release loads exactly the recommended quant of every model family (the owner, 2026-12-06), from
+Each release loads exactly the recommended quant of every model family (since 2026-12-06), from
 the package, one at a time, with a prompt of every input kind it accepts (step 4 of the release). The table is the source of truth, so the list is derived
 from it whenever a release runs, never copied. The release's gate runner (win/tools/gate_runner.py,
 a gate whose `smokes` is "readme") and the release kits both call this.
@@ -14,7 +14,7 @@ a gate whose `smokes` is "readme") and the release kits both call this.
 The rule, per family row of the section's first table:
   - the profiles are the backticked names in the "Profile" cell that are profiles in win/profiles (a
     repository or file name is not), one entry each: a family recommended on two card counts names
-    both, as `deepseek41-4card` (4), `deepseek41-2card` (2);
+    both, as `deepseek41-4card-wave4` (4), `deepseek41-2card` (2);
   - each one's cards are the profile's `tp:` (1 when it has none);
   - each recommended profile must be in win/tools/profile-scope.json;
   - with --red, four-card layouts use the test machine's bus-32 variants when they need extra headroom
@@ -24,6 +24,7 @@ Standard library only; reads files, runs nothing.
 """
 import json
 import os
+from pathlib import Path
 import re
 import sys
 
@@ -51,7 +52,7 @@ def readme_smokes(repo, *, red=False):
     """([{"family", "profile", "tp", "recommended"}], problems) for the README in `repo`."""
     problems = []
     try:
-        text = open(os.path.join(repo, "README.md"), encoding="utf-8").read()
+        text = Path(os.path.join(repo, "README.md")).read_text(encoding="utf-8")
     except OSError as e:
         return [], ["README.md: %s" % e]
     m = re.search(r"^%s\s*$(.*)" % re.escape(SECTION), text, re.MULTILINE | re.DOTALL)
@@ -62,7 +63,7 @@ def readme_smokes(repo, *, red=False):
         return [], ["README has no '%s' section" % SECTION]
     col = 1
     try:
-        scope = json.load(open(os.path.join(repo, "win", "tools", "profile-scope.json"), encoding="utf-8"))
+        scope = json.loads((Path(repo) / "win/tools/profile-scope.json").read_text(encoding="utf-8"))
         in_scope = set((scope.get("profiles") or {}).keys())
     except (OSError, ValueError) as e:
         in_scope = None
@@ -93,7 +94,7 @@ def readme_smokes(repo, *, red=False):
                             % (family, ", ".join(names) or "no backticked name"))
             continue
         for rec in (profs[:1] if old else profs):
-            y = open(os.path.join(prof_dir, rec + ".yaml"), encoding="utf-8").read()
+            y = Path(os.path.join(prof_dir, rec + ".yaml")).read_text(encoding="utf-8")
             tm = re.search(r"^\s*tp:\s*(\d+)", y, re.MULTILINE)
             tp = int(tm.group(1)) if tm else 1
             prof = rec
@@ -122,8 +123,8 @@ def _gib(cell):
 
 
 def _total(cell):
-    """The best total tok/s a speed cell gives ("187 · 32 streams: 1,311 total", or one figure)."""
-    m = re.search(r"([\d,.]+)\s*total", cell)
+    """Return shipped throughput. A dagger marks a total measured with overrides."""
+    m = None if "†" in cell else re.search(r"([\d,.]+)\s*total", cell)
     if not m:
         m = re.match(r"\s*([\d,.]+)", cell)
     try:
@@ -135,11 +136,11 @@ def _total(cell):
 def setup_list(repo):
     """What serve.ps1 -Setup suggests, as JSON-ready data: a quick first test, then README's recommended
     profiles with their tp, their download (every container file whose row names the profile, in GiB)
-    and their best total speed; `suggested` names, per card count, the recommended profile with the best
+    and their best measured total at shipped settings; `suggested` names, per card count, the recommended profile with the best
     total speed (the fastest use of that many cards). Shipped in the package as
     libexec/brilliance/recommended.json (win/package.ps1)."""
     rows, problems = readme_smokes(repo)
-    text = open(os.path.join(repo, "README.md"), encoding="utf-8").read()
+    text = Path(os.path.join(repo, "README.md")).read_text(encoding="utf-8")
     sizes, files, repos = {}, {}, {}
     m = re.search(r"^%s\s*$(.*)" % re.escape(TABLE), text, re.MULTILINE | re.DOTALL)
     if m:
@@ -189,7 +190,7 @@ def setup_list(repo):
         if prof in sizes:
             return sizes[prof]
         try:
-            y = open(os.path.join(repo, "win", "profiles", prof + ".yaml"), encoding="utf-8").read()
+            y = Path(os.path.join(repo, "win", "profiles", prof + ".yaml")).read_text(encoding="utf-8")
         except OSError:
             return None
         fm = re.search(r"^#\s*brilliance-fetch:\s*(\S+)\s+\S+(?:[ \t]+(\S+))?", y, re.MULTILINE)

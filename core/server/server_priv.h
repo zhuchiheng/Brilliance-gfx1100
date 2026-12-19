@@ -31,6 +31,10 @@ struct Server::Generation {
     /* Tracks every delivered token against the reasoning block, for
      * completion_tokens_details.reasoning_tokens. */
     ReasoningCount think;
+    /* End offsets for tokens read inside a tool-capable thought. Only the final parse can
+     * distinguish a direct call from an example quoted before the reasoning close. */
+    std::vector<size_t> think_ends;
+    void resolve_reasoning(const ParsedMessage& msg);
     Finish      finish = Finish::None;
     bool        closed = false;      /* the server has decided this choice is over */
     size_t      scanned = 0;         /* how far the stop-string scan has reached */

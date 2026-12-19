@@ -93,10 +93,21 @@ int64_t weight_bytes(const WeightInfo& w) {
 }
 
 
+// A skipped expert can still be addressed through its published dummy pointer.
+// The private two-rank reader accepts weights up to one full read window.
+// Charge that entire span inside the existing pool before assigning experts.
+int64_t file_zero_bytes() {
+#if defined(BRL_BRT_THREADED)
+    return RAD_PLACE_FILE_WINDOW_BYTES;
+#else
+    return RAD_PLACE_FILE_ZERO_BYTES;
+#endif
+}
+
 int64_t file_stage_reserve(int64_t widest, bool routed) {
     return (int64_t)RAD_PLACE_FILE_STAGE_SLOTS * widest +
            (routed ? (int64_t)RAD_PLACE_FILE_WINDOWS * RAD_PLACE_FILE_WINDOW_BYTES +
-                         RAD_PLACE_FILE_ZERO_BYTES
+                         file_zero_bytes()
                    : 0);
 }
 
@@ -215,7 +226,7 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
      * (layer, expert). */
     struct U { int32_t layer = -1, expert = -1; int64_t bytes = 0; bool mapped = false;
                bool emb = false, ngram = false, host = true, direct = true, file_ok = true;
-               int access = -1; };
+               int access = -1; std::vector<rad_weight> weights; };
     std::map<std::pair<int32_t, int32_t>, size_t> by_group;
     std::vector<U> units;
 
@@ -241,6 +252,7 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
             }
         }
         U& mu = units[u];
+        mu.weights.push_back(w);
         const int64_t a = wi.align > 0 ? wi.align : RAD_ALIGN_UNIT;
         mu.bytes = align_up(mu.bytes, a) + weight_bytes(wi);
         /* pin_mapped: the whole unit is mapped, not the one weight. */
@@ -279,7 +291,12 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
          * lookup table pin_embedding has already pinned (tower_pin_bytes). */
         if (mu.access == RAD_ACCESS_PER_REQUEST && !mu.mapped && mu.expert < 0) {
             out->tower += b;
-            if (mu.emb) out->tower_lookup += b;
+            out->tower_weights.insert(out->tower_weights.end(), mu.weights.begin(),
+                                      mu.weights.end());
+            if (mu.emb) {
+                out->tower_lookup += b;
+                out->tower_lookup_weights.push_back(mu.weights.front());
+            }
         }
         /* pin_mapped: an n-gram table a device kernel reads stays off the card unless it was
          * placed in VRAM. */
@@ -1173,47 +1190,47 @@ int Planner::pin_embedding(const Program& prog, const Config& cfg, Plan* p) cons
     return rc;
 }
 
-/* --vision-tower-placement ram: every encoder-tower unit goes to the pinned host pool before any
+/* --vision-tower-placement ram or disk: every encoder-tower unit goes to the mapped tier before any
  * strategy runs, read in place at the DeviceZeroCopy site once per image or clip; text-only
- * requests never touch it. A tower unit is a non-expert unit with access RAD_ACCESS_PER_REQUEST,
- * the same test weight_footprint uses. It is tested by access class, not level, because a tower
- * has both model-level weights (a stem, a merger) and layer units (its blocks). */
-int Planner::pin_towers(const Config& cfg, Plan* p) const {
-    if (cfg.tower_resolved != TablePlacement::Ram) return RAD_OK;
-    auto tower = [](const MoveUnit& mu) {
-        return mu.access == RAD_ACCESS_PER_REQUEST && mu.expert < 0 && mu.tier != Tier::Mapped &&
-               !mu.host_forced;
-    };
-    int64_t need = 0, n = 0;
-    for (const MoveUnit& mu : p->units)
-        if (tower(mu)) { need += mu.slot_bytes; ++n; }
-    /* Engine::plan resolves Ram only where weight_footprint found a tower by the same test. */
-    if (!n) {
-        RAD_ERR("placement: --vision-tower-placement ram found no weight read once per request");
-        p->notes.push_back("--vision-tower-placement ram: no encoder tower to place");
-        return RAD_E_STATE;
-    }
-    if (need > p->host_budget) {
-        RAD_ERR("placement: --vision-tower-placement ram: the encoder towers need %s of the pinned "
-                "host pool and %s of it is left%s", humanb(need).c_str(),
-                humanb(p->host_budget).c_str(),
-                p->file_stage_reserve ? " after the file tier's staging" : "");
-        p->notes.push_back(fmt("--vision-tower-placement ram: the encoder towers (%s) do not fit "
-                               "the host pool", humanb(need).c_str()));
-        return RAD_E_NOMEM;
-    }
+ * requests never touch it. RAM shares a process pin (mem/tower_share.h), disk borrows a pin
+ * only for an encoder pass. Neither takes space from the host pool. A tower unit is a
+ * non-expert unit with access RAD_ACCESS_PER_REQUEST, the same test weight_footprint uses, less
+ * a lookup table pin_embedding pins (tower_pin_weights). It is tested by access class, not level,
+ * because a tower has both model-level weights (a stem, a merger) and layer units (its blocks).
+ * Before build_classes, so the units get no class. */
+int Planner::pin_towers(const Program& prog, const Config& cfg, Plan* p) const {
+    const bool disk = cfg.tower_resolved == TablePlacement::Disk;
+    if (!disk && cfg.tower_resolved != TablePlacement::Ram) return RAD_OK;
+    auto& bytes = disk ? p->tower_disk_bytes : p->tower_host_bytes;
+    const bool emb = cfg.embedding_resolved == TablePlacement::Ram;
+    int64_t n = 0;
     for (MoveUnit& mu : p->units) {
-        if (!tower(mu)) continue;
-        p->host_budget -= mu.slot_bytes;
-        p->tower_host_bytes += mu.slot_bytes;
-        mu.tier = Tier::HostPinned;
+        if (mu.access != RAD_ACCESS_PER_REQUEST || mu.expert >= 0 || mu.tier == Tier::Mapped ||
+            mu.weights.empty())
+            continue;
+        if (emb && mu.layer < 0 && is_embedding_table(prog, mu.weights.front())) continue;
+        ++n;
+        for (rad_weight w : mu.weights) {
+            const int64_t size = weight_bytes(prog.weights[w]);
+            if (size < 0 || size > INT64_MAX - bytes) return RAD_E_SHAPE;
+            bytes += size;
+        }
+        mu.tier = Tier::Mapped;
         mu.site = Site::DeviceZeroCopy;
         mu.movable = false;
-        mu.host_forced = true;
-        mu.reason = "--vision-tower-placement ram; read over the link in place";
+        mu.reason = disk ? "--vision-tower-placement disk, pinned only during an encoder pass"
+                         : "--vision-tower-placement ram; pinned once for every model that holds it, read "
+                           "over the link in place";
     }
-    RAD_INFO("placement: the encoder towers, %lld units (%s), in the pinned host pool, read in place "
-             "(--vision-tower-placement ram)", (long long)n, humanb(need).c_str());
+    const char* mode = disk ? "disk" : "ram";
+    if (!n) {
+        RAD_ERR("placement: --vision-tower-placement %s found no weight read once per request", mode);
+        p->notes.push_back(fmt("--vision-tower-placement %s: no encoder tower to place", mode));
+        return RAD_E_STATE;
+    }
+    RAD_INFO("placement: the encoder towers, %lld units (%s), %s (--vision-tower-placement %s)",
+             (long long)n, humanb(bytes).c_str(),
+             disk ? "read from the container per pass" : "in pinned host memory, read in place", mode);
     return RAD_OK;
 }
 
@@ -1353,13 +1370,13 @@ int Planner::plan(Plan* out) {
     build_units(prog, out);
     /* Before build_classes and assign: mapped units get no class and no budget. */
     const int mrc = pin_mapped(prog, out);
+    const int trc = pin_towers(prog, cfg, out);
     build_classes(out);
 
     /* After build_classes: a unit's slot_bytes is its class's stride, and the pins below charge
      * the host pool that. Before it the charge would be zero and the pool would not hold them.
      * Not RAD_TRY: a refusal still leaves `out` filled in far enough to print. */
     int hrc = pin_embedding(prog, cfg, out);
-    const int trc = pin_towers(cfg, out);
     if (hrc >= 0) hrc = trc;
     if (hrc >= 0) hrc = pin_draft_experts(prog, cfg, out);
 
@@ -1418,6 +1435,10 @@ int Planner::plan(Plan* out) {
     }
 
     int rc = assign(out);
+    /* A unit stranded by HostFall has exhausted the placement tiers. Keep
+     * its detailed pool/file refusal instead of blaming unrelated VRAM
+     * holders. Earlier mapping and pin failures also have their own advice. */
+    out->vram_shortfall = mrc >= 0 && hrc >= 0 && rc == RAD_E_NOMEM && out->unfit.empty();
     const int arc = enforce_op_site_agreement(prog, out);
     if (rc >= 0) rc = arc;
     schedule_prefetch(out);
@@ -1548,10 +1569,19 @@ std::string Plan::weights_by_tier() const {
     const int64_t host = totals.bytes[(int)Tier::HostPinned] + totals.bytes[(int)Tier::HostPageable];
     const std::string store = ram_budget > 0 || ram > 0
                                   ? fmt("RAM store %s, ", humanb(ram).c_str()) : std::string();
-    return fmt("VRAM %s, host pool %s, %scontainer on disk %s, mapped %s",
+    /* The encoder towers under --vision-tower-placement ram are on the mapped tier but pinned
+     * outside the container's mapping (mem/tower_share.h), so they are named apart, as in
+     * Plan::report. */
+    const std::string towers =
+        tower_host_bytes > 0
+            ? fmt(", encoder towers %s pinned once a process", humanb(tower_host_bytes).c_str())
+            : tower_disk_bytes > 0 ? fmt(", encoder towers %s on disk", humanb(tower_disk_bytes).c_str())
+                                   : std::string();
+    return fmt("VRAM %s, host pool %s, %scontainer on disk %s, mapped %s%s",
                humanb(totals.bytes[(int)Tier::VRAM]).c_str(), humanb(host).c_str(), store.c_str(),
                humanb(std::max<int64_t>(ssd - ram, 0)).c_str(),
-               humanb(totals.bytes[(int)Tier::Mapped]).c_str());
+               humanb(std::max<int64_t>(totals.bytes[(int)Tier::Mapped] - tower_host_bytes - tower_disk_bytes, 0)).c_str(),
+               towers.c_str());
 }
 
 /* ------------------------------------------------------------------ the report (spec §16) */
@@ -1612,23 +1642,26 @@ std::string Plan::report(const Program& prog) const {
     s += fmt("  ssd tier      %12s  %12s\n", "unbounded",
              humanb(totals.bytes[(int)Tier::SSD]).c_str());
     /* No budget: a mapped weight occupies only page cache, which the OS manages. */
-    if (totals.bytes[(int)Tier::Mapped])
+    if (totals.bytes[(int)Tier::Mapped] > tower_host_bytes + tower_disk_bytes)
         s += fmt("  mapped        %12s  %12s   (the container's mapping; no pool)\n", "-",
-                 humanb(totals.bytes[(int)Tier::Mapped]).c_str());
+                 humanb(totals.bytes[(int)Tier::Mapped] - tower_host_bytes - tower_disk_bytes).c_str());
+    if (tower_disk_bytes)
+        s += fmt("  encoder tower %12s  %12s   (--vision-tower-placement disk, pinned per pass)\n",
+                 "-", humanb(tower_disk_bytes).c_str());
     /* Taken out of --host-pool-mib before placement, so the `host pinned` budget above is smaller
      * than the flag by this much. */
     if (file_stage_reserve)
         s += fmt("  file staging  %12s  %12s   (%d slots%s, pinned)\n", "-",
                  humanb(file_stage_reserve).c_str(), RAD_PLACE_FILE_STAGE_SLOTS,
                  file_windows ? fmt(" and %d read windows", RAD_PLACE_FILE_WINDOWS).c_str() : "");
-    /* Likewise taken out of --host-pool-mib: the embedding and the encoder towers. The n-gram copy
-     * is in no pool; the load phase fills it. */
+    /* Likewise taken out of --host-pool-mib: the embedding. The encoder towers and the n-gram copy
+     * are in no pool; the load phase fills them. */
     if (embedding_host_bytes)
         s += fmt("  embedding     %12s  %12s   (--embedding-placement ram, pinned, read in place)\n",
                  "-", humanb(embedding_host_bytes).c_str());
     if (tower_host_bytes)
-        s += fmt("  encoder tower %12s  %12s   (--vision-tower-placement ram, pinned, read in place)\n",
-                 "-", humanb(tower_host_bytes).c_str());
+        s += fmt("  encoder tower %12s  %12s   (--vision-tower-placement ram, pinned once for every "
+                 "model that holds it, read in place)\n", "-", humanb(tower_host_bytes).c_str());
     if (draft_host_bytes)
         s += fmt("  drafter       %12s  %12s   (--draft-expert-placement host, pinned, read in place)\n",
                  "-", humanb(draft_host_bytes).c_str());

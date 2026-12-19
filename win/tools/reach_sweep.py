@@ -1,5 +1,5 @@
 """Brilliance: after an upstream merge, find Brilliance changes in the kernel libraries that the merge
-left unreachable (win/UPSTREAM-UPDATE.md 2.4, check 5).
+left unreachable (one of the checks after an upstream merge).
 
 For every function Brilliance changed in libr4d / libhalo / libr3d on OURS (against BASE, the merge
 base; lines the LLP64 sweep alone explains do not count), it lists who called that function on

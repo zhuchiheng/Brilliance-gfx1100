@@ -140,7 +140,8 @@ class ChatContext:
         return self.scope
 
     def ready_to_compact(self, session):
-        return (self.report_state != "managed" and any(row["name"] == "compact" for row in session.projection.commands)
+        return (not session.policy_error and self.report_state != "managed"
+                and any(row["name"] == "compact" for row in session.projection.commands)
                 and any(row["role"] == "goose" and row["text"] and not row.get("context_retired")
                         for row in session.messages))
 
@@ -150,9 +151,11 @@ class ChatContext:
 
     def snapshot(self, session):
         self.sync(session)
+        block = session.inference_block()
         return {"identity": self.identity(session), "report": self.report_state,
                 "usage": session.projection.context_usage.snapshot(session.local),
-                "can_compact": self.ready_to_compact(session), "compacting": self.manual is not None,
+                "can_compact": not block and self.ready_to_compact(session), "compact_block": block,
+                "compacting": self.manual is not None,
                 "notices": notices(session.events)}
 
     def validate(self, session, body):
@@ -253,6 +256,8 @@ def compact(chat, body):
         feature.validate(session, body)
         if feature.report_state == "managed":
             raise GooseError("This provider manages its own context.")
+        if reason := session.inference_block():
+            raise GooseError(reason)
         if not feature.ready_to_compact(session):
             raise GooseError("Compact is unavailable for this conversation.")
         acp, session_id = session.acp, session.session_id

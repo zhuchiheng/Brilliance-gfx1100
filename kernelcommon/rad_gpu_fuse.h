@@ -732,7 +732,7 @@ extern "C" int RAD_FUSE_FN(fuse_qk_norm_rope_gate_kv_store)(const RadParam* p, i
  *
  * Operands: [0] q_gate?  [1] k  [2] cos_sin  [3] positions  [4] q_w?  [5] k_w  [6] q_out?
  *           [7] k_out  [8] gate_out?  [9] v  [10] slot_mapping  [11] kv_cache
- *           [12] res  [13] host
+ *           [12] res  [13] host  [14] slot_block?
  *
  * The store is `kv_store_streamed`, whose `k` is the prologue's own `k_out`. */
 extern "C" int RAD_FUSE_FN(fuse_qk_norm_rope_gate_kv_store_streamed)(const RadParam* p, int n_p,
@@ -754,8 +754,8 @@ extern "C" int RAD_FUSE_FN(fuse_qk_norm_rope_gate_kv_store_streamed)(const RadPa
         s.mirror(p, n_p, "M").mirror(p, n_p, "head_dim").mirror(p, n_p, "n_head_kv")
          .mirror(p, n_p, "block_size").mirror(p, n_p, "kv_dtype")
          .mirror_opt(p, n_p, "k_scale").mirror_opt(p, n_p, "v_scale");
-        /* k_out, v, slot_mapping, kv_cache, res, host */
-        return s.wire({ 7, 9, 10, 11, 12, 13 });
+        /* k_out, v, slot_mapping, kv_cache, res, host, slot_block? */
+        return s.wire({ 7, 9, 10, 11, 12, 13, opt(14) });
     }
     default:
         return RAD_E_NOTFOUND;
@@ -1125,7 +1125,7 @@ extern "C" int RAD_FUSE_FN(fuse_ar_mhc_post_collapse_rmsnorm)(const RadParam* p,
     if (!out) return RAD_E_INVAL;
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
     const int64_t world = pi(p, n_p, "world_size");
-    if (M <= 0 || M > 32 || n <= 0 || n > 16384 || (n % 16) || hc < 2 || hc > 8 ||
+    if (M <= 0 || M > (world == 4 && pi(p, n_p, "wire") == 0 ? 96 : 32) || n <= 0 || n > 16384 || (n % 16) || hc < 2 || hc > 8 ||
         (world != 3 && world != 4))
         return RAD_E_UNSUPPORTED;
     switch (step) {

@@ -1,5 +1,4 @@
-/* advise.h -- the process-per-card advisor's profile half (PPC-1 stage ppc6; audit
- * artifacts/pm/r034/ppc1/PPC-AUDIT.md, section 8).
+/* advise.h -- the process-per-card advisor's profile half (PPC-1).
  *
  * The machine half is supervise.h's machine report (RAM, the cards' shared-memory budgets, what one
  * process may pin by card count). This half answers, for one profile on this machine: one process
@@ -61,10 +60,29 @@ struct PlanFigures {
     std::string job_why;
     std::vector<RankFigures> ranks;
     int64_t max_model_len = 0, max_num_seqs = 0;
+    /* Brilliance (BRT W2 T2): the optional model plan report, written as the file's last member,
+     * "plan_report" (its own schema, brilliance.plan-report). Empty: no block, and the file is byte
+     * for byte what it was before the block existed. Otherwise one JSON object, compact on one
+     * line, from the engine's own serializer -- never text from a user, a file or the environment.
+     * plan_figures_json writes it unchanged after a check (plan_figures_keeps_report);
+     * plan_figures_parse never reads it, so the advisor's figures and verdicts do not depend on it. */
+    std::string report;
 };
 
+/* The member that carries PlanFigures::report. */
+constexpr const char* kPlanReportKey = "plan_report";
+
+/* The figures as one line of compact JSON and a newline. Every member before kPlanReportKey, and
+ * device_budgets version 1, are written exactly as they always were; the report follows them only
+ * when plan_figures_keeps_report(f). */
 std::string plan_figures_json(const PlanFigures& f);
-/* False with `err` set on a file that is not a PlanFigures. */
+/* True when f.report is non-empty and plan_figures_json writes it: exactly one JSON object, from
+ * its first byte to its last, with no CR or LF, that leaves every other member's key, position and
+ * value as a reader of the file sees them. False otherwise: the figures are written without it
+ * (the caller may log that the report was dropped). */
+bool plan_figures_keeps_report(const PlanFigures& f);
+/* False with `err` set on a file that is not a PlanFigures. Ignores kPlanReportKey (out->report
+ * stays empty) and every other member it does not name, at any depth. */
 bool plan_figures_parse(const std::string& text, PlanFigures* out, std::string* err);
 
 /* The advisor's inputs: the machine, the job limit, and the figures of both shapes. */

@@ -547,6 +547,12 @@ extern "C" int rad_kv_group_replicated(RadBuilder* b, rad_kvgroup g) {
     k.replicated = true;
     return RAD_OK;
 }
+extern "C" int rad_kv_group_head_span(RadBuilder* b, rad_kvgroup g, int64_t head_off,
+                                      int64_t n_head_all) {
+    if (!b || g == 0 || g > b->kv_groups.size()) return RAD_E_INVAL;
+    if (head_off < 0 || n_head_all <= 0) return RAD_E_INVAL;
+    return RAD_OK;
+}
 extern "C" int rad_declare_drafter(RadBuilder* b, const RadDrafterDecl* d) {
     if (!b || !d) return RAD_E_INVAL;
     b->drafter = *d;

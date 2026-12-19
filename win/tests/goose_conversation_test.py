@@ -183,6 +183,26 @@ class ConversationTests(unittest.TestCase):
                 self.review(choice)
         self.assertEqual(self.review(choice)["retained"], 2)
 
+    def check_branch_modes(self, mode):
+        self.seed()
+        store_json(self.history.path(SOURCE), {**self.record, "mode": mode})
+        self.assertEqual(self.open()["mode"], mode)
+        fork = self.choice(1)
+        child = self.commit(fork, self.review(fork))["id"]
+        edit = self.choice(2, "edit")
+        recovery = self.commit(edit, self.review(edit), text="replacement", keepAttachments=False)["recovery"]
+        self.ready()
+        for identifier in (child, recovery):
+            with self.subTest(branch=identifier):
+                self.assertEqual(self.chat.saved(identifier)["mode"], mode)
+                self.assertEqual(self.open(identifier)["mode"], mode)
+
+    def test_chat_fork_and_before_edit_reopen_in_chat(self):
+        self.check_branch_modes("chat")
+
+    def test_agent_fork_and_before_edit_reopen_in_agent(self):
+        self.check_branch_modes("agent")
+
     def test_fork_keeps_private_form_tool_policy(self):
         self.seed()
         for policy in (["native-private-tool"], True):
@@ -310,6 +330,47 @@ class ConversationTests(unittest.TestCase):
             eventually(lambda: not self.history.path(identifier).exists() and not self.history.cleanup_keys())
             self.assertEqual(self.workspace.exists(), identifier != two)
             self.assertEqual(self.native_root.exists(), identifier != two)
+
+    def test_malformed_conversation_journal_does_not_stall_cleanup(self):
+        self.seed()
+        bad_key = "a" * 32
+        with self.history.locked():
+            self.history.cleanup_write(bad_key, {"intent": "conversation-edit", "locator": None, "source": None})
+            self.history.cleanup_write("b" * 32, {"intent": "conversation-edit", "locator": NATIVE.json(),
+                                                  "source": "9" * 32})
+            self.history.cleanup_write("c" * 32, {"intent": "conversation-copy", "store_id": SOURCE})
+        with self.chat.lock:
+            self.chat.expire()
+        self.assertTrue(self.chat.cleanup_idle.wait(8))
+        with self.chat.lock:
+            self.assertFalse(self.chat.collecting)
+        record = self.chat.saved(SOURCE)
+        store_json(self.history.path(SOURCE), {**record, "updated": 0})
+        self.chat.saved()
+        eventually(lambda: not self.history.path(SOURCE).exists())
+        self.assertTrue(self.chat.cleanup_idle.wait(8))
+        self.assertTrue({bad_key, "b" * 32, "c" * 32}.issubset(self.history.cleanup_keys()))
+        with self.chat.lock:
+            self.assertFalse(self.chat.collecting)
+
+    def test_collect_resets_idle_state_after_unexpected_error(self):
+        with self.chat.lock:
+            self.chat.collecting = True
+            self.chat.cleanup_idle.clear()
+        original = self.chat.conversation.collect_abandoned
+
+        def fail():
+            raise RuntimeError("fixture unexpected error")
+
+        self.chat.conversation.collect_abandoned = fail
+        try:
+            with self.assertRaisesRegex(RuntimeError, "fixture unexpected error"):
+                self.chat.collect()
+        finally:
+            self.chat.conversation.collect_abandoned = original
+        self.assertTrue(self.chat.cleanup_idle.is_set())
+        with self.chat.lock:
+            self.assertFalse(self.chat.collecting)
 
 
 if __name__ == "__main__":

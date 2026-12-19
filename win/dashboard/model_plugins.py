@@ -1,0 +1,284 @@
+"""Resolve installed Windows model patches. Listing files never loads plugin code."""
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import sys
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from model_scan import header_stream
+
+# RadFileHeader v2, RadFileKV and RadEncoding (abi/rad_format.h, abi/rad_encoding.h).
+HEADER = struct.Struct("<4sI30Q")
+KV = struct.Struct("<QIIq")
+ENC_SIZE = 2 * 24 + 8 + 8 * 64
+IDENT = re.compile(r"[a-z][a-z0-9_-]{0,47}")
+# These names cannot be claimed by a developer manifest. Looper activation
+# comes exclusively from the profile's qwen4exp_fp8 options.
+RESERVED = {"opencast", "looper", "loopk", "hc-cascade", "hc_cascade"}
+LOOPER_OPTIONS = re.compile(r"(?im)^[ \t]*looper-(?:mode|adapter|passes)[ \t]*:")
+STANDARD = ("libr4d", "libavx", "libgeneric", "libref", "spechub")
+BUILTINS = (
+    dict(id="qwen4", label="Code000-211 / RadianceQwen4", arch="qwen4exp", quant="",
+         model_type="qwen4_moe", n_layers=40, n_embd=2048, kernel="libr4d_qwen4"),
+    dict(id="ernie55", label="Code000-211 / RadianceErnie55", arch="ernie55", quant="",
+         model_type="ernie5_5_moe", kernel="libr4d_ernie55"),
+    dict(id="glm", label="Radiance / GLM", arch="glm5next", quant="", kernel="glm"),
+)
+
+
+def identity(path):
+    """Only bounded metadata, never weights. Leave full container validation to the engine."""
+    path = Path(path).resolve(strict=True)
+    with header_stream(path) as (stream, final):
+        if final != path:
+            raise ValueError("Model path changed during plugin detection.")
+        size = os.fstat(stream.fileno()).st_size
+
+        def block(offset, count):
+            if offset < HEADER.size or count < 0 or offset + count > size:
+                raise ValueError("Invalid .rad metadata range.")
+            stream.seek(offset)
+            data = stream.read(count)
+            if len(data) != count:
+                raise ValueError("Incomplete .rad metadata.")
+            return data
+
+        h = HEADER.unpack(stream.read(HEADER.size))
+        if h[:3] != (b"RAD1", 2, size) or h[11] > 8192 or h[17] > 4096:
+            raise ValueError("Unrecognized or oversized .rad metadata.")
+        if h[8] < HEADER.size or h[8] + h[9] > size:
+            raise ValueError("Invalid .rad string table.")
+
+        def string(pos):
+            if not pos:
+                return ""
+            if not 0 < pos < h[9]:
+                raise ValueError("Invalid .rad string offset.")
+            text, end, _ = block(h[8] + pos, min(256, h[9] - pos)).partition(b"\0")
+            if not end:
+                raise ValueError("Unterminated .rad metadata.")
+            return text.decode("utf-8")
+
+        result = {"arch": string(h[3]), "quant": string(h[5])}
+        if not result["arch"]:
+            raise ValueError("Missing .rad architecture.")
+        layer_alias = False
+        for key, kind, _, value in KV.iter_unpack(block(h[10], h[11] * KV.size) if h[11] else b""):
+            name = string(key)
+            if name in {"model_type", "n_layers", "n_embd"}:
+                if name in result:
+                    # The native Mistral params.json repeats the typed layer
+                    # count as a string. Only accept its exact decimal spelling.
+                    if (not layer_alias and result["arch"] == "mistrallarge5" and name == "n_layers"
+                            and isinstance(result[name], int) and kind == 2 and string(value) == str(result[name])):
+                        layer_alias = True
+                        continue
+                    raise ValueError("Duplicate .rad model metadata.")
+                result[name] = string(value) if kind == 2 else value
+        enc = block(h[16], h[17] * ENC_SIZE) if h[17] else b""
+        result["ktq"] = any(enc[i:i + 24].partition(b"\0")[0] in (b"ktqi", b"exl3i")
+                            for i in range(0, len(enc), ENC_SIZE))
+        return result
+
+
+def rdna3_only(root, homes=None):
+    """Use the same stock kernel folders as activation, including executable overrides."""
+    if homes is None:
+        root = Path(root)
+        homes = [root / "share/radiance" if (root / "bin/radiance.exe").is_file()
+                 else root.parent / "build-win/hip/radiance_home"]
+    kernels = [Path(home) / "kernels" for home in homes]
+    rdna3 = any((d / "libr3d.dll").is_file() for d in kernels)
+    if rdna3 and any((d / "libr4d.dll").is_file() for d in kernels):
+        raise ValueError("Choose separate plugin homes for RDNA3 and RDNA4.")
+    return rdna3
+
+
+def installed(root):
+    """Developer manifests live only under explicitly installed, separate plugin homes."""
+    yield from BUILTINS
+    share = Path(root) / "share"
+    for manifest in sorted(share.glob("radiance-*/brilliance-plugin.json")):
+        name = manifest.parent.name[len("radiance-"):]
+        if (not IDENT.fullmatch(name) or name in RESERVED | {"auto", "off", "ktq"} or
+                any(row["id"] == name for row in BUILTINS)):
+            continue
+        try:
+            if manifest.resolve() != share.resolve() / manifest.parent.name / manifest.name:
+                continue
+            with manifest.open("rb") as stream:
+                data = stream.read(8193)
+            if len(data) > 8192:
+                continue
+            row = json.loads(data)
+            if not isinstance(row, dict) or row.get("id") != name:
+                continue
+            if row.keys() - {"id", "arch", "quant", "label", "kernel", "architecture",
+                             "model_type", "n_layers", "n_embd"}:
+                continue
+            if not all(isinstance(row.get(k), str) for k in ("label", "arch", "quant")):
+                continue
+            if not row["arch"] or not row["label"] or not row["label"].isprintable() or len(row["label"]) > 100:
+                continue
+            files = [(role, row[role]) for role in ("kernel", "architecture") if role in row]
+            if not files:
+                continue
+            for role, stem in files:
+                if (not isinstance(stem, str) or not IDENT.fullmatch(stem)
+                        or stem.removeprefix("lib") in RESERVED):
+                    raise ValueError("Invalid plugin DLL stem.")
+                target = manifest.parent / (role + "s") / (stem + ".dll")
+                if target.resolve() != target or not target.is_file():
+                    raise ValueError("Missing plugin DLL.")
+            yield row
+        except (OSError, ValueError, RuntimeError, RecursionError):
+            continue
+
+
+def profile_choice(source):
+    declarations = re.findall(r"(?im)^[ \t]*#[ \t]*brilliance-plugin:[ \t]*([^\r\n]*)", source)
+    if len(declarations) > 1:
+        raise ValueError("Use one brilliance-plugin directive per profile.")
+    choice = declarations[0].strip() if declarations else ""
+    if declarations and not IDENT.fullmatch(choice):
+        raise ValueError("Invalid brilliance-plugin directive.")
+    match = re.search(r"(?m)^  kernels[ \t]*:[ \t]*([^#\r\n]+)", source)
+    kernels = [k.strip(" \t\"'") for k in match[1].split(",") if k.strip()] if match else []
+    return choice, kernels
+
+
+def resolve(path, source, root, plugin="", *, homes=None):
+    directive, kernels = profile_choice(source)
+    choice = plugin or directive
+    if choice and not IDENT.fullmatch(choice):
+        raise ValueError("Invalid plugin choice.")
+    try:
+        model = identity(path)
+    except (OSError, ValueError, RuntimeError, struct.error):
+        model = {}
+    rdna3 = rdna3_only(root, homes)
+    if "nano_r4d" in kernels:
+        if rdna3:
+            raise ValueError("NemoChonk GPU profiles require RDNA4 (gfx12).")
+        if model and model["arch"] != "mistrallarge5":
+            raise ValueError("This preset needs a NemoChonk container.")
+        # Both architecture DLLs claim mistrallarge5. The quantization selects
+        # the DLL, and the KTQ preset must keep ktqi immediately after nano_r4d.
+        if LOOPER_OPTIONS.search(source):
+            raise ValueError("NemoChonk presets cannot use Looper options.")
+        if "ktqi" in kernels:
+            if model and model["quant"] not in ("ktq", "exl3"):
+                raise ValueError("This NemoChonk Nano preset needs KTQ or EXL3 weights.")
+            if choice not in ("", "auto", "ktq"):
+                raise ValueError("This NemoChonk Nano preset requires the KTQ plugin.")
+            return dict(choices=[dict(id="ktq", label="keptn42 / KTQ")], selected="ktq",
+                        required=False, fixed=True, reason="Using the profile's NemoChonk KTQ kernels."), None, ""
+        if model and (model["quant"] in ("ktq", "exl3") or model["ktq"]):
+            raise ValueError("Use the NemoChonk Nano KTQ preset for KTQ or EXL3 weights.")
+        # The native Nano and Flash share their plugin and can both have
+        # an empty quant field. Do not start a 422B file with Nano's budget.
+        if model:
+            flash = bool(re.search(r"(?m)^  nemochonk-flash:\s*$", source))
+            nano = bool(re.search(r"(?m)^  nemochonk-nano:\s*$", source))
+            if (flash and model.get("n_layers") == 72) or (nano and model.get("n_layers") == 92):
+                raise ValueError("Select the NemoChonk preset matching the file's Nano or Flash architecture.")
+    if LOOPER_OPTIONS.search(source):
+        # This is an architecture shadow, not a kernel patch. Preserve the
+        # profile's search path and automatic discovery of loopk and SpecHub.
+        if rdna3:
+            raise ValueError("Looper GPU profiles require RDNA4 (gfx12). Choose a stock profile.")
+        if choice not in ("", "auto", "looper"):
+            raise ValueError("This profile requires Looper. Choose a stock profile to change model patches.")
+        if model and (model["arch"] != "qwen4exp" or model["quant"] not in ("", "gguf_ftype_15") or model["ktq"]):
+            raise ValueError("This Looper profile needs a compatible Flash-Next or Qwen4 container.")
+        mode = re.search(r"""(?im)^[ \t]*looper-mode[ \t]*:[ \t]*["']?([\w-]+)""", source)
+        geometry = {"flash-next": (48, 2560), "hc-cascade": (40, 2048)}
+        if model and mode and mode[1].lower() in geometry:
+            layers, width = geometry[mode[1].lower()]
+            if model.get("n_layers", layers) != layers or model.get("n_embd", width) != width:
+                family = "Qwen3.8-Flash-Next" if layers == 48 else "Qwen4-35B-A3B"
+                raise ValueError(f"This Looper preset needs {family} ({layers} layers, width {width}).")
+        return dict(choices=[dict(id="looper", label="Radiance Looper")], selected="looper",
+                    required=False, fixed=True, reason="Choose a stock profile to turn off Looper."), None, ""
+    # The bundled Qwen4, ERNIE, GLM and KTQ patches have gfx12 device code only.
+    # Preserve independently installed developer manifests and explicit profile policy.
+    available = [row for row in installed(root) if not rdna3 or row not in BUILTINS]
+    standard = ("libr3d", *STANDARD[1:]) if rdna3 else STANDARD
+    matches = [row for row in available if all(model.get(k) == row[k]
+               for k in ("arch", "quant", "model_type", "n_layers", "n_embd") if k in row)]
+    ktq = bool(model.get("ktq") or model.get("quant") in {"ktq", "exl3"})
+    if ktq and not rdna3:
+        matches.append(dict(id="ktq", label="keptn42 / KTQ", kernel="ktqi"))
+    by_id = {row["id"]: row for row in matches}
+    preserve = bool(kernels and not choice)
+    if preserve:
+        active = next((r["id"] for r in matches if r.get("kernel") in kernels), "off")
+        reason = "Using the profile's kernel list."
+    elif choice in ("", "auto"):
+        active = matches[0]["id"] if len(matches) == 1 else "auto"
+        reason = ("Detected " + matches[0]["label"] if len(matches) == 1 else
+                  "Choose a developer patch or Off." if matches else
+                  "No matching patch. The engine will check the architecture and quantization.")
+    elif choice == "off":
+        active, reason = "off", "Model patches disabled. Some containers require a plugin."
+    elif choice in by_id:
+        active, reason = choice, "Selected " + by_id[choice]["label"]
+    else:
+        raise ValueError("No compatible installed model plugin named " + choice + ".")
+    required = active == "auto" and len(matches) > 1
+    decision = dict(choices=[dict(id=k, label=r["label"]) for k, r in by_id.items()],
+                    selected=active, reason=reason, required=required)
+    if ktq and rdna3:
+        decision["off_warning"] = "The bundled KTQ and EXL3 kernels require RDNA4."
+    elif ktq:
+        decision["off_warning"] = "KTQ and EXL3 weights need the ktqi kernels. Off can prevent loading."
+    elif "glm" in by_id or "ernie55" in by_id:
+        decision["off_warning"] = "Without the model patch, loading or the first request can fail."
+    if preserve or required or (active == "auto" and not kernels):
+        return decision, None, ""
+    # Keep support libraries (including SpecHub) and stock fallback order. An
+    # explicitly selected patch takes precedence over the profile's patch.
+    removable = {r["kernel"] for r in BUILTINS} | {"ktqi"}
+    order = [k for k in (kernels or standard) if k not in removable]
+    if rdna3:
+        order = list(dict.fromkeys("libr3d" if k == "libr4d" else k for k in order))
+    row = by_id.get(active, {})
+    if row.get("kernel"):
+        if row["kernel"] in order:
+            order.remove(row["kernel"])
+        if active == "ktq":
+            order.append(row["kernel"])
+        else:
+            order.insert(0, row["kernel"])
+    home = active if active not in ("off", "auto", "glm", "ktq", "qwen4", "ernie55") else ""
+    return decision, order or list(standard), home
+
+
+def describe(path, source, root):
+    return resolve(path, source, root)[0]
+
+
+def validate(path, source, root, plugin=""):
+    result = resolve(path, source, root, plugin)[0]
+    if result["required"]:
+        raise ValueError(result["reason"] + " Available plugins: " +
+                         ", ".join(r["id"] for r in result["choices"]))
+
+
+if __name__ == "__main__":
+    try:
+        model, config, selected, *homes = sys.argv[1:]
+        source = Path(config).read_text(encoding="utf-8-sig")
+        result, kernels, home = resolve(model, source, Path(__file__).resolve().parents[1],
+                                        "" if selected == "-" else selected, homes=homes or None)
+        if result["required"]:
+            raise ValueError("Multiple matching patches. Use -Plugin off or -Plugin " +
+                             " / ".join(r["id"] for r in result["choices"]))
+        print(json.dumps(dict(selected=result["selected"], kernels=kernels, home=home,
+                              warning=result.get("off_warning") if result["selected"] == "off" else None)))
+    except (OSError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(2)

@@ -220,28 +220,43 @@ try {
   New-Item -ItemType Directory (Join-Path $castHome 'kernels') -Force | Out-Null
   [IO.File]::WriteAllText((Join-Path $castHome 'kernels\opencast.dll'), '')
   $r = Serve @($castProfile, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $null }
-  Check ($r.Rc -eq 0 -and (Has $r.Out "home=$castHome;$shome")) "opencast gets its package home first:`n$($r.Out)"
-  $mixed = Join-Path $tmp 'mixed homes.yaml'
-  $shadow = Join-Path $etree 'share\radiance-looper'
-  $shadowDll = Join-Path $shadow 'architectures\qwen4exp_fp8.dll'
-  New-Item -ItemType Directory (Split-Path $shadowDll), (Join-Path $shadow 'kernels') | Out-Null
-  foreach ($marker in $edll, $qdll, (Join-Path $shadow 'kernels\loopk.dll')) { [IO.File]::WriteAllText($marker, '') }
-  $mixedText = [IO.File]::ReadAllText($pq).Replace('libr4d_qwen4,libr4d,spechub', 'opencast,libr4d_qwen4,libr4d_ernie55,loopk,r4d.so')
-  $mixedAdapter = Join-Path $tmp 'demo.safetensors'
-  [IO.File]::WriteAllText($mixedAdapter, '')
-  [IO.File]::WriteAllText((Join-Path $tmp 'demo.json'), '{}')
-  [IO.File]::WriteAllText($mixed, $mixedText + "    plugin-options:`n      qwen4exp_fp8:`n        looper-adapter: $mixedAdapter`n")
-  $r = Serve @($mixed, '-Exe', $estub, '-WhatIf') @{ RADIANCE_HOME = $null }
-  Check ($r.Rc -ne 0 -and (Has $r.Out 'no Looper plugin home')) "loopk alone cannot supply the adapter's shadow architecture:`n$($r.Out)"
-  [IO.File]::WriteAllText($shadowDll, '')
-  $inherited = "$shome;;$qhome;$shome;$($qhome.ToUpperInvariant())"
-  $r = Serve @($mixed, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $inherited }
-  Check ($r.Rc -eq 0 -and (Has $r.Out "home=$castHome;$qhome;$ehome;$shadow;$shome;$shome")) "mixed precedence removes only selected duplicates:`n$($r.Out)"
-  $r = Serve @($mixed, '-Exe', $estub, '-Cpu') @{ RADIANCE_HOME = $null }
-  Check ($r.Rc -eq 0 -and (Has $r.Out "home=$qhome;$ehome;$shadow;$shome")) "CPU keeps present overlays and the shadow but not OpenCast:`n$($r.Out)"
-  Remove-Item -LiteralPath (Join-Path $castHome 'kernels\opencast.dll')
-  $r = Serve @($castProfile, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $null }
-  Check ($r.Rc -ne 0 -and (Has $r.Out 'no RadianceOpenCast plugin home')) "missing OpenCast stops the start:`n$($r.Out)"
+  Check ($r.Rc -ne 0 -and (HasW $r.Out 'OpenCast is disabled')) 'OpenCast must be refused even with a stale DLL'
+
+  # Only a profile option opts into the alternate architecture. Both DLLs
+  # must come from that home, even when another home has the same filename.
+  $loopProfile = Join-Path $tmp 'loop.yaml'
+  $loopText = "server:`n  port: 18373`nmodels:`n  a:`n    model: $model`n    plugin-options:`n      qwen4exp_fp8:`n        looper-mode: flash-next`n"
+  [IO.File]::WriteAllText($loopProfile, $loopText)
+  $r = Serve @($loopProfile, '-Exe', $estub, '-WhatIf') @{ RADIANCE_HOME = $null }
+  Check ($r.Rc -ne 0 -and (HasW $r.Out 'no Looper plugin home')) "missing shadow stops the preview:`n$($r.Out)"
+  $loopHome = Join-Path $etree 'radiance_home_looper'
+  New-Item -ItemType Directory (Join-Path $loopHome 'architectures'), (Join-Path $loopHome 'kernels') | Out-Null
+  [IO.File]::WriteAllText((Join-Path $loopHome 'architectures\qwen4exp_fp8.dll'), '')
+  $r = Serve @($loopProfile, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $null }
+  Check ($r.Rc -ne 0 -and (HasW $r.Out 'needs kernels\loopk.dll')) "incomplete Looper home refused:`n$($r.Out)"
+  [IO.File]::WriteAllText((Join-Path $loopHome 'kernels\loopk.dll'), '')
+  foreach ($mode in 'flash-next','hc-cascade','off') {
+    [IO.File]::WriteAllText($loopProfile, $loopText.Replace('flash-next', $mode))
+    $r = Serve @($loopProfile, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $null }
+    Check ($r.Rc -eq 0 -and (Has $r.Out "home=$loopHome;$shome")) "Looper $mode selects the shadow ahead of stock:`n$($r.Out)"
+  }
+  $explicit = $loopText.Replace('  port:', "  kernels: libr4d,spechub`n  port:")
+  [IO.File]::WriteAllText($loopProfile, $explicit)
+  $r = Serve @($loopProfile, '-Exe', $estub, '-WhatIf') @{ RADIANCE_HOME = $null }
+  Check ((Has $r.Out 'BRILLIANCE_SERVER_KERNELS=libr4d,spechub,loopk') -and
+         (Has $r.Out "RADIANCE_HOME=$loopHome;$shome")) "explicit list keeps support kernels and adds loopk:`n$($r.Out)"
+  [IO.File]::WriteAllText($loopProfile, "# looper-mode: flash-next`n" + [IO.File]::ReadAllText($pn))
+  $r = Serve @($loopProfile, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $null }
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'home=unset')) "commented Looper options leave stock alone:`n$($r.Out)"
+  [IO.File]::WriteAllText($loopProfile, [IO.File]::ReadAllText($pn).Replace('libr4d,libref','libr4d,loopk'))
+  $r = Serve @($loopProfile, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $null }
+  Check ($r.Rc -ne 0 -and (HasW $r.Out 'loopk requires a Looper profile')) "a bare loopk cannot select the shadow:`n$($r.Out)"
+  $rdna3 = Join-Path $etree 'rdna3'
+  New-Item -ItemType Directory (Join-Path $rdna3 'kernels') | Out-Null
+  [IO.File]::WriteAllText((Join-Path $rdna3 'kernels\libr3d.dll'), '')
+  [IO.File]::WriteAllText($loopProfile, $loopText)
+  $r = Serve @($loopProfile, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $rdna3 }
+  Check ($r.Rc -ne 0 -and (HasW $r.Out 'require RDNA4')) "host reference rows cannot serve a Looper GPU profile:`n$($r.Out)"
 
   # ======================================================================= the kernel plugins named (plugload-2612)
   # radiance only warns when a kernels: name matches no library, and loads on without it. serve.ps1
@@ -261,6 +276,27 @@ try {
   Check ($r.Rc -eq 0 -and (Has $r.Out 'home=unset') -and -not (Has $r.Out 'needs the kernel plugin')) "every named plugin here: the start goes on:`n$($r.Out)"
   $r = Serve @($pk, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $shome }
   Check ($r.Rc -eq 0 -and -not (Has $r.Out 'RADIANCE_HOME is set')) "a RADIANCE_HOME inside this Brilliance is not warned about:`n$($r.Out)"
+
+  # Each NemoChonk opt-in resolves by short name. The two stock architectures
+  # are distinct even though they share nano_r4d and the container arch tag.
+  $nemoFile = Join-Path $tmp 'stand-in.rad'
+  [IO.File]::WriteAllBytes($nemoFile, [byte[]]@(0))
+  [void][IO.Directory]::CreateDirectory((Join-Path $shome 'architectures'))
+  foreach ($dll in 'nano_r4d', 'libgeneric') {
+    [IO.File]::WriteAllBytes((Join-Path $shome "kernels\$dll.dll"), [byte[]]@(0))
+  }
+  foreach ($case in @(
+    @{ Name = 'nemochonk-flash-4card'; Arch = 'mistrallarge5'; Buses = '3,6,9,32' }
+    @{ Name = 'nemochonk-nano-ktq-2card'; Arch = 'nemochonk_ktq'; Buses = '3,9' }
+  )) {
+    $nemoArgs = @($case.Name, '-Exe', $estub, '-Model', $nemoFile, '-Bus', $case.Buses)
+    $r = Serve $nemoArgs @{ RADIANCE_HOME = $null }
+    Check ($r.Rc -ne 0 -and (HasW $r.Out "needs the architecture plugin $($case.Arch).dll") -and
+           -not (Has $r.Out 'home=')) "$($case.Name) missing architecture stops before launch:`n$($r.Out)"
+    [IO.File]::WriteAllBytes((Join-Path $shome "architectures\$($case.Arch).dll"), [byte[]]@(0))
+    $r = Serve $nemoArgs @{ RADIANCE_HOME = $null }
+    Check ($r.Rc -eq 0 -and (Has $r.Out 'home=unset')) "$($case.Name) uses the stock home:`n$($r.Out)"
+  }
 
   # ======================================================================= a caller's 2>&1 (5.1)
   # serve.ps1 ... -Check 2>&1 at a 5.1 prompt: radiance writes its lines to stderr, which used to
@@ -432,28 +468,54 @@ try {
   Check (Has $r.Out "radiance startup report will be in $log") "-Background names the startup report's log:`n$($r.Out)"
   Check ((Has $text "--config $bgProfile") -and (Has $text 'serve: cards (-Cpu): HIP_VISIBLE_DEVICES=-1') -and
          (Has $text 'serve: environment BRILLIANCE_DEVICE=host (from -Cpu)')) "the log starts with the launcher's lines:`n$text"
-  # A HIP build says it was told to use no GPU (core/device/dispatch.cpp); a host build has no HIP to
-  # ask and only names the host backend. Either way no HIP backend and no "built with HIP" fallback
-  # line, which is what a HIP build that ignored -Cpu would print.
-  $hipLine = Has $text 'device: this process uses no GPU (dev_host_only) -- the host backend, HIP not asked'
-  $hostOnly = (Has $text 'device: host backend,') -and -not (Has $text 'built with HIP')
-  Check (($hipLine -or $hostOnly) -and -not (Has $text 'device: native HIP backend')) "radiance asks HIP for no device under -Cpu:`n$text"
+  # Both builds report the runtime's host binding when -Cpu is used.
+  $hostOnly = Has $text 'device: Brilliance Runtime (host)'
+  Check ($hostOnly -and -not (Has $text 'device: Brilliance Runtime (brt-hip)') -and
+         -not (Has $text 'built with HIP')) "radiance asks HIP for no device under -Cpu:`n$text"
   Check ($text -match 'radiance exit status [1-9]') "radiance ran, and its exit status is logged:`n$text"
   $r = Serve @($bgProfile, '-WhatIf', '-Background', '-Log', 'bare.log', '-Exe', $Exe) @{} $work
   Check (Has $r.Out "-Log `"$(Join-Path $work 'bare.log')`"") "-WhatIf shows the log's full path:`n$($r.Out)"
+  # THE FIRST START (win\libexec\settings.ps1): a -Background start writes its decision for the Desktop
+  # app to the file BRILLIANCE_FIRST_START_STATE names, replacing (never reading) one already there, and
+  # prints no note itself. A checkout has no MANIFEST.json, so it is never a first start.
+  $stateDir = Join-Path $tmp 'first-start-run'
+  New-Item -ItemType Directory $stateDir | Out-Null
+  $stateFile = Join-Path $stateDir 'first-start.json'
+  [IO.File]::WriteAllText($stateFile, '{"schema":1,"first_start":true,"copy":"x","marker":"y","quiet_s":1,"note":"stale"}')
+  $r = Serve @($bgProfile, '-Background', '-Log', 'state.log', '-Cpu', '-Exe', $Exe) @{ BRILLIANCE_FIRST_START_STATE = $stateFile } $work
+  $stateLog = Join-Path $work 'state.log'
+  $deadline = (Get-Date).AddSeconds(60)
+  while ((Get-Date) -lt $deadline) {
+    if ((Test-Path -LiteralPath $stateLog) -and ([IO.File]::ReadAllText($stateLog) -match 'radiance exit status')) { break }
+    Start-Sleep -Milliseconds 500
+  }
+  $d = $null
+  try { $d = ConvertFrom-Json ([IO.File]::ReadAllText($stateFile)) } catch { }
+  Check ($d -and $d.schema -eq 1 -and $d.first_start -eq $false -and $d.quiet_s -eq 20 -and $d.note -like 'Windows Security is checking the new files.*' -and
+         $d.marker -like '*\user\first-start.txt') "-Background writes the first-start decision over a stale one:`n$(if (Test-Path -LiteralPath $stateFile) { [IO.File]::ReadAllText($stateFile) })`n$($r.Out)"
+  Check (-not (Has $r.Out 'Windows Security')) "-Background prints no first-start note:`n$($r.Out)"
 
   # ======================================================================= tools\reload-server.ps1
   # It names the file the server rereads, from the server's command line, and says when that is an
   # older serve.ps1's temporary copy. A cmd.exe stands in for radiance (it has no reload event: exit 2).
+  # The stand-in must still be running when reload-server.ps1 reads its command line, which comes
+  # after a powershell.exe start: it waits up to a minute (ping -n 61) and is ended (cmd and its
+  # ping, stand-ins only) once the script has answered. Its 7 s before were not always enough beside
+  # other work.
   $reload = (Resolve-Path (Join-Path $PSScriptRoot '..\tools\reload-server.ps1')).Path
   foreach ($c in @(@($p1, $false), @((Join-Path $env:TEMP 'brilliance-layout 1-4242.yaml'), $true))) {
-    $fake = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/d /c ping -n 8 127.0.0.1 >nul & rem --config `"$($c[0])`"" -WindowStyle Hidden -PassThru
+    $fake = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/d /c ping -n 61 127.0.0.1 >nul & rem --config `"$($c[0])`"" -WindowStyle Hidden -PassThru
     $ErrorActionPreference = 'Continue'
     $o = (& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $reload -ProcessId $fake.Id 2>&1 | ForEach-Object { "$_" }) -join "`n"
     $rc = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
     Check ((Has $o "reload: process $($fake.Id) rereads $($c[0])") -and $rc -eq 2) "reload-server names the file it rereads:`n$o"
     Check ((Has $o 'temporary copy an older serve.ps1 made') -eq $c[1]) "reload-server flags a temporary copy only when it is one:`n$o"
+    if (-not $fake.HasExited) {
+      $ErrorActionPreference = 'Continue'
+      & "$env:SystemRoot\System32\taskkill.exe" /T /F /PID $fake.Id 2>&1 | Out-Null
+      $ErrorActionPreference = 'Stop'
+    }
     $fake.WaitForExit(15000) | Out-Null
   }
 

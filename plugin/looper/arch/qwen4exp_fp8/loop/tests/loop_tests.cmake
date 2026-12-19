@@ -13,15 +13,16 @@
 #                            plugin as this tree builds it, and the looper build with no adapter (and
 #                            with one at one pass, when LOOP_TEST_ADAPTER names it) declare and issue
 #                            the same graph, hash for hash, at TP1 / TP2 / TP4, for the Flash Next and
-#                            Qwen4-35B geometries (loop_fingerprint.py). CPU only.
+#                            Qwen4-35B geometries (loop_fingerprint.py). CPU only. Without that
+#                            commit the public source snapshot registers it as a skip that says
+#                            so, and a private checkout as a failure that names the commit.
 #   loop_stock_source        the looper's hooks add nothing to the stock compile: the stock plugin's
 #                            preprocessed translation unit equals, token for token and on the same
 #                            line numbers, the one this tree gives with every RAD_LOOP(...) site and
 #                            hook include stripped textually, and the looper's include files are
 #                            empty (loop_stock_source.py). CPU only. Brilliance, 2026-12-12: it no
 #                            longer compares with LOOP_TEST_STOCK_REF, a one-time port proof that
-#                            any later shared-header change broke (its evidence is in
-#                            artifacts/pm/looper-port/).
+#                            any later shared-header change broke.
 #   loop_stock_home          when LOOP_TEST_STOCK_HOME names the radiance_home of a pre-port build, this
 #                            build's radiance_home holds the same files with the same bytes
 #                            (loop_stock_home.py; .pdb aside). CPU only; run it after a full build.
@@ -29,7 +30,7 @@
 #   loopk_v4_test            host rows (label gpu); skip without a card, an adapter or goldens.
 #
 # The adapter (alesha-pro/Looped-Qwen3.8-Flash-Next ckpt_final.safetensors) and the goldens are not
-# in the tree; name them at configure (-DLOOP_TEST_ADAPTER=... -DLOOP_TEST_GOLDEN=...) or in the
+# in the tree (Brilliance writes the goldens from tests/ref/ when only the adapter is named); name them at configure (-DLOOP_TEST_ADAPTER=... -DLOOP_TEST_GOLDEN=...) or in the
 # environment of the same names. HC_CASCADE_TEST_ADAPTER names the HC-Cascade adapter likewise.
 set(LOOP_TEST_ADAPTER "" CACHE FILEPATH
     "Radiance Looper tests: ckpt_final.safetensors of the looped adapter (empty: those cases skip)")
@@ -38,20 +39,30 @@ set(LOOP_TEST_MB_ADAPTERS "" CACHE STRING
 set(LOOP_TEST_STOCK_HOME "" CACHE PATH
     "Radiance Looper tests: radiance_home of a pre-port build, for loop_stock_home (empty: not registered)")
 set(LOOP_TEST_GOLDEN "" CACHE PATH
-    "Radiance Looper tests: the reference's golden directory (empty: loop_module_test skips)")
+    "Radiance Looper tests: the reference's golden directory (empty: written into the build tree from tests/ref/ when LOOP_TEST_ADAPTER is set, else loop_module_test skips)")
 set(HC_CASCADE_TEST_ADAPTER "" CACHE FILEPATH
     "Radiance Looper tests: the HC-Cascade v4 safetensors (empty: that case skips)")
-# The last commit before the port: the stock plugin the looper must leave unchanged. Move it only
+# The stock 2.10 commit before restoring the plugin: the stock plugin the looper must leave unchanged. Move it only
 # together with a reviewed change to qwen4exp_fp8 or arch/common that is meant to change the graph.
-set(LOOP_TEST_STOCK_REF "63313cac5114" CACHE STRING
+set(LOOP_TEST_STOCK_REF "24e0aae529be" CACHE STRING
     "Radiance Looper tests: the commit whose qwen4exp_fp8 the stock fingerprint and source checks compare with")
 
 get_filename_component(_loop_dir ${CMAKE_CURRENT_LIST_DIR} DIRECTORY)
 get_filename_component(_loop_q4 ${_loop_dir} DIRECTORY)
-set(_loop_env "LOOP_TEST_ADAPTER=${LOOP_TEST_ADAPTER}" "LOOP_TEST_GOLDEN=${LOOP_TEST_GOLDEN}"
+find_package(Python3 QUIET COMPONENTS Interpreter)
+# Brilliance: with no LOOP_TEST_GOLDEN, the goldens are written at test time from the phase 1
+# reference (tests/ref/, README.md there) into the build tree by the fixture loop_module_golden,
+# which checks them against tests/ref/golden.sha256. It is registered when LOOP_TEST_ADAPTER is set;
+# with no numpy (or the adapter gone) it writes nothing and passes, and loop_module_test skips, as
+# before. (A fixture that skipped would make loop_module_test "Not Run", a CTest failure.)
+set(_loop_golden "${LOOP_TEST_GOLDEN}")
+if(NOT _loop_golden AND LOOP_TEST_ADAPTER AND Python3_Interpreter_FOUND)
+  set(_loop_golden ${CMAKE_BINARY_DIR}/tmp/loop_golden)
+  set(_loop_golden_fixture ON)
+endif()
+set(_loop_env "LOOP_TEST_ADAPTER=${LOOP_TEST_ADAPTER}" "LOOP_TEST_GOLDEN=${_loop_golden}"
               "LOOP_TEST_MB_ADAPTERS=${LOOP_TEST_MB_ADAPTERS}"
               "HC_CASCADE_TEST_ADAPTER=${HC_CASCADE_TEST_ADAPTER}")
-find_package(Python3 QUIET COMPONENTS Interpreter)
 
 # ---- the graph tests: the plugin's source compiled into the test over the fakes, no core.
 function(loop_graph_exe name)
@@ -86,7 +97,8 @@ target_compile_definitions(loop_graph_test_stocknow PRIVATE LOOP_GRAPH_STOCK=1
 target_include_directories(loop_graph_test_stocknow PRIVATE ${CMAKE_SOURCE_DIR}/arch ${CMAKE_SOURCE_DIR}/arch/common)
 
 # The stock plugin and blocks at LOOP_TEST_STOCK_REF, read from git into the build tree once a ref.
-# A clone without that commit (a shallow one) has no fingerprint or source test.
+# Without that commit the fingerprint test is registered as a skip that gives the reason in the
+# public source snapshot, and as a failure in a private checkout.
 set(_loop_stock ${CMAKE_BINARY_DIR}/loop_stock/${LOOP_TEST_STOCK_REF})
 if(NOT EXISTS ${_loop_stock}/ok)
   file(REMOVE_RECURSE ${_loop_stock})
@@ -130,9 +142,29 @@ if(EXISTS ${_loop_stock}/ok AND Python3_Interpreter_FOUND)
                      ${LOOP_TEST_STOCK_HOME} ${CMAKE_BINARY_DIR}/radiance_home)
     set_tests_properties(loop_stock_home PROPERTIES LABELS unit TIMEOUT ${RAD_TEST_TIMEOUT})
   endif()
+elseif(Python3_Interpreter_FOUND AND IS_DIRECTORY ${CMAKE_SOURCE_DIR}/win/investigations/)
+  # Brilliance: a private checkout (win/investigations/, which the public snapshot leaves out: the
+  # test upstream_inventory_test tells the two apart the same way) always has that commit, so its
+  # absence (a shallow clone, git not on PATH) is a failure that names it and how to get it.
+  message(STATUS "loop: git archive cannot read commit ${LOOP_TEST_STOCK_REF} in this private "
+                 "checkout -- loop_graph_fingerprint is registered to fail with the reason")
+  add_test(NAME loop_graph_fingerprint
+           COMMAND ${Python3_EXECUTABLE} ${_loop_dir}/tests/loop_fingerprint.py --fail
+                   "this private checkout has no commit ${LOOP_TEST_STOCK_REF} (LOOP_TEST_STOCK_REF) for git archive to read: the pre-port qwen4exp_fp8 the fingerprints compare with, which a private checkout must have. Fetch the full history (git fetch --unshallow, or git fetch <bundle> main from the bundle this clone came from), check that git cat-file -e ${LOOP_TEST_STOCK_REF}^{commit} succeeds with git on PATH, and configure again")
+  set_tests_properties(loop_graph_fingerprint PROPERTIES LABELS unit TIMEOUT ${RAD_TEST_TIMEOUT})
+elseif(Python3_Interpreter_FOUND)
+  # Brilliance: the public source snapshot, whose history starts at its own first commit, cannot
+  # build the stock-ref plugin. The test is still registered, and reports why it did not run, so the
+  # test list shows it skipped instead of leaving it out.
+  message(STATUS "loop: no commit ${LOOP_TEST_STOCK_REF} in this clone -- "
+                 "loop_graph_fingerprint is registered as skipped")
+  add_test(NAME loop_graph_fingerprint
+           COMMAND ${Python3_EXECUTABLE} ${_loop_dir}/tests/loop_fingerprint.py --skip
+                   "this clone has no commit ${LOOP_TEST_STOCK_REF} (LOOP_TEST_STOCK_REF), the pre-port qwen4exp_fp8 the fingerprints compare with -- the public source snapshot lacks it")
+  set_tests_properties(loop_graph_fingerprint PROPERTIES LABELS unit TIMEOUT ${RAD_TEST_TIMEOUT}
+                       SKIP_RETURN_CODE 77)
 else()
-  message(STATUS "loop: no commit ${LOOP_TEST_STOCK_REF} in this clone, or no Python -- "
-                 "loop_graph_fingerprint and loop_stock_source are not registered")
+  message(STATUS "loop: no Python -- loop_graph_fingerprint is not registered")
 endif()
 
 # ---- the per-module card tests: loopk's rows and libr4d's lora_shrink / lora_expand, launched
@@ -151,11 +183,18 @@ if(RAD_HIP_FOUND AND TARGET libr4d AND TARGET loopk)
     LOOPK_LIB="${_loopk_lib}"
     R4D_LIB="${RAD_PLUGIN_OUT}/kernels/libr4d.so"
     LOOP_TEST_ADAPTER_DEFAULT="${LOOP_TEST_ADAPTER}"
-    LOOP_TEST_GOLDEN_DEFAULT="${LOOP_TEST_GOLDEN}")
+    LOOP_TEST_GOLDEN_DEFAULT="${_loop_golden}")
   add_dependencies(loop_module_test loopk libr4d)
   add_test(NAME loop_module_test COMMAND loop_module_test)
   set_tests_properties(loop_module_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
                        TIMEOUT 300 ENVIRONMENT "${RAD_TEST_CARD_ENV};${_loop_env}")
+  if(_loop_golden_fixture)
+    add_test(NAME loop_module_golden
+             COMMAND ${Python3_EXECUTABLE} -E ${_loop_dir}/tests/ref/loop_golden.py
+                     --adapter "${LOOP_TEST_ADAPTER}" --out ${_loop_golden})
+    set_tests_properties(loop_module_golden PROPERTIES LABELS gpu TIMEOUT 120 FIXTURES_SETUP loop_golden)
+    set_tests_properties(loop_module_test PROPERTIES FIXTURES_REQUIRED loop_golden)
+  endif()
 
   # v4's pieces (loop_rms_mix, loop_entry_pre rms_match, loop_expand's overwrite): device == host rows.
   add_executable(loopk_v4_test ${_loop_dir}/tests/loopk_v4_test.cpp)

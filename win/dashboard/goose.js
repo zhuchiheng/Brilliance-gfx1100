@@ -1,4 +1,4 @@
-import { chooseWorkingFolder, findModelProfile, json, loadAndContinue, loadableProfile, modelTitle, preferences } from "./dashboard.js";
+import { applyChatChange, chooseWorkingFolder, findModelProfile, json, loadAndContinue, loadableProfile, modelTitle, preferences } from "./dashboard.js";
 import { SandboxComposer } from "./goose_composer.js";
 import { renderContextMessage, renderContextNotices } from "./goose_context.js";
 import { modelLabel, mountModelPicker } from "./goose_models.js";
@@ -22,7 +22,7 @@ const newChatDialog = $("new-chat-dialog");
 const stopReply = $("cancel-chat");
 const stopContextNote = $("stop-context-note");
 const state = { chat: null, models: [], localModels: [], acting: false, workspace: "", configuring: false,
-  defaults: { local: true }, attachmentModels: {}, sending: false };
+  defaults: {}, attachmentModels: {}, sending: false };
 const attachmentFormats = {
   image: { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif" },
   video: { mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime", mkv: "video/x-matroska" },
@@ -53,8 +53,11 @@ const modeLabels = {
   auto: "Allow tools without asking",
 };
 let settingsRequest = 0;
+let defaultsRequest = 0;
+let hintsSnapshot;
+let savingApproval = false;
 const updateModelPicker = mountModelPicker({
-  refresh: () => refresh(true),
+  applyChange,
   setConfiguring: (value) => { state.configuring = value; controls(); },
 });
 const toolTranscript = createToolTranscript({
@@ -73,12 +76,13 @@ function settingsStatus(message, failed = false) {
 
 function renderModelChoices() {
   const old = model.value;
-  const choices = state.defaults.local ? state.localModels : [state.defaults.model].filter(Boolean);
+  const choices = !state.defaults.provider ? [] :
+    state.defaults.local ? state.localModels : [state.defaults.model].filter(Boolean);
   if (JSON.stringify(choices) !== JSON.stringify(state.models)) {
     state.models = choices;
     model.replaceChildren();
     if (!choices.length) model.add(new Option(state.defaults.local ? "No model loaded" : "Choose a provider model", ""));
-    for (const name of choices) model.add(new Option(state.defaults.local ? modelTitle(name) : name, name));
+    for (const name of choices) model.add(new Option(state.defaults.local ? modelTitle(name) : modelLabel(state.defaults), name));
     if (choices.includes(old)) model.value = old;
     else if (choices.includes(state.chat?.model)) model.value = state.chat.model;
     else if (choices.includes(state.defaults.model)) model.value = state.defaults.model;
@@ -90,11 +94,21 @@ function renderModelChoices() {
 }
 
 async function loadDefaults() {
+  const request = ++defaultsRequest;
+  state.defaults = {};
+  renderModelChoices();
   try {
-    state.defaults = await json("/api/goose/defaults");
+    const defaults = await json("/api/goose/defaults");
+    if (request !== defaultsRequest) return;
+    if (typeof defaults?.provider !== "string" || !defaults.provider.trim() ||
+        defaults.local !== (defaults.provider === "brilliance-radiance") ||
+        (!defaults.local && (typeof defaults.model !== "string" || !defaults.model.trim()))) {
+      throw new Error("Choose a default provider and model in Goose settings.");
+    }
+    state.defaults = defaults;
     renderModelChoices();
   } catch (error) {
-    if (!/unavailable/i.test(error.message)) displayError(error.message);
+    if (request === defaultsRequest && !/unavailable/i.test(error.message)) displayError(error.message);
   }
 }
 
@@ -107,7 +121,7 @@ function describeMode() {
 async function saveSetting(action, fields, reload = true) {
   settingsStatus("Saving Goose setting…");
   try {
-    await json("/api/goose/settings", { action, ...fields });
+    await json("/api/goose/settings", { action, ...fields }, action === "mode" ? null : undefined);
     if (reload) await loadSettings(gooseProvider.value);
     settingsStatus("Saved.");
     if (action === "defaults" || action === "field" || action.startsWith("custom-provider-")) await loadDefaults();
@@ -162,6 +176,8 @@ function renderProvider(data) {
 
 async function loadSettings(provider = "") {
   const request = ++settingsRequest;
+  hintsSnapshot = null;
+  $("goose-hints").disabled = $("goose-save-hints").disabled = true;
   try {
     const data = await json(`/api/goose/settings?provider=${encodeURIComponent(provider)}`);
     if (request !== settingsRequest || !gooseSettings.open) return;
@@ -176,7 +192,10 @@ async function loadSettings(provider = "") {
     renderProvider(data);
     renderSettingsForms(data, saveSetting, settingsStatus);
     $("goose-hints-path").textContent = data.hints_path;
-    $("goose-hints").disabled = data.hints === null;
+    const editable = typeof data.hints === "string" && data.hints_path && data.hints_version;
+    if (editable) hintsSnapshot = { hints_path: data.hints_path, hints_version: data.hints_version };
+    $("goose-hints").disabled = $("goose-save-hints").disabled = !editable;
+    $("goose-hints-error").textContent = editable ? "" : data.hints_error || "Cannot verify this file. Saving is disabled.";
     $("goose-hints").value = data.hints ?? "";
     toolPermissionEditor.refresh();
     $("goose-settings-fields").hidden = false;
@@ -199,19 +218,42 @@ gooseSettings.addEventListener("close", () => {
 });
 gooseMode.addEventListener("change", describeMode);
 gooseProvider.addEventListener("change", () => void loadSettings(gooseProvider.value));
-$("goose-mode-form").addEventListener("submit", (event) => {
+$("goose-mode-form").addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (savingApproval) return;
   if (gooseMode.value !== "auto" || window.confirm("Allow Goose to use tools without asking? Goose can write files and run commands automatically.")) {
-    void saveSetting("mode", { mode: gooseMode.value, disable_naming: !autoNaming.checked });
+    savingApproval = true;
+    const save = event.currentTarget.querySelector("button");
+    save.disabled = true;
+    try {
+      await saveSetting("mode", { mode: gooseMode.value, disable_naming: !autoNaming.checked });
+      await refresh(true);
+    } finally {
+      save.disabled = savingApproval = false;
+    }
   }
 });
 $("goose-defaults-form").addEventListener("submit", (event) => {
   event.preventDefault();
   void saveSetting("defaults", { provider: gooseProvider.value, model: $("goose-default-model").value });
 });
-$("goose-hints-form").addEventListener("submit", (event) => {
+$("goose-hints-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  void saveSetting("hints", { text: $("goose-hints").value }, false);
+  const shown = hintsSnapshot;
+  const save = $("goose-save-hints");
+  if (!shown || save.disabled || $("goose-hints").disabled) return;
+  save.disabled = true;
+  settingsStatus("Saving hints…");
+  try {
+    const result = await json("/api/goose/settings", { action: "hints", ...shown, text: $("goose-hints").value });
+    if (shown !== hintsSnapshot) return;
+    shown.hints_version = result.hints_version;
+    settingsStatus("Saved.");
+  } catch (error) {
+    if (shown === hintsSnapshot) settingsStatus(error.message, true);
+  } finally {
+    if (shown === hintsSnapshot) save.disabled = !shown.hints_version;
+  }
 });
 
 function add(parent, tag, text = "", className = "") {
@@ -367,13 +409,13 @@ function updateHistoryActions(locked, available) {
 
 function controls() {
   const { chat, acting } = state;
-  const available = Boolean(model.value) && state.models.includes(model.value);
+  const available = Boolean(state.defaults.provider && model.value) && state.models.includes(model.value);
   const missing = chat?.state === "missing";
   const starting = chat?.state === "starting";
   const active = Boolean(chat?.session);
   const usable = active ? chat.state === "ready" && !chat.model_blocked && !chat.engine_unavailable :
     available && !missing;
-  const locked = acting || starting || chat?.busy || chat?.operating || state.configuring || state.sending;
+  const locked = acting || composer.inert || starting || chat?.busy || chat?.operating || state.configuring || state.sending;
   const emptyTitle = $("chat-empty-title");
   const title = missing ? "Set up Goose to start chatting" :
     chat?.model_blocked || chat?.engine_unavailable ? "Choose a model to continue this chat" :
@@ -386,11 +428,15 @@ function controls() {
   model.disabled = !state.models.length || locked;
   updateModelPicker(chat, locked);
   newChat.disabled = !available || missing || locked;
-  prompt.disabled = !usable || starting || chat?.operating || state.configuring || chat?.state === "failed" || state.sending;
+  prompt.disabled = composer.inert || !usable || starting || chat?.operating || state.configuring ||
+    chat?.state === "failed" || state.sending;
   const types = attachmentTypes();
   picker.accept = types.flatMap(kind => Object.entries(attachmentFormats[kind])
     .flatMap(([ext, mime]) => ["." + ext, mime])).join(",");
-  const inputLocked = Boolean(prompt.disabled || acting || attachments.some(({ kind }) => !types.includes(kind)));
+  const warning = $("chat-policy-error");
+  warning.hidden = !chat?.policy_error;
+  warning.textContent = chat?.policy_error ? chat.policy_error + " Sending is blocked." : "";
+  const inputLocked = Boolean(chat?.policy_error || prompt.disabled || acting || attachments.some(({ kind }) => !types.includes(kind)));
   attachButton.disabled = Boolean(!usable || prompt.disabled || acting || !types.length);
   prompt.required = !attachments.length && !composerFeature?.refs.length;
   for (const { row } of attachments) row.querySelector("button").disabled = state.sending;
@@ -398,8 +444,8 @@ function controls() {
   $("send").textContent = chat?.busy ? "Queue draft" : "Send";
   // The mode choice shows the open chat's mode and switches it, or picks the mode of the next chat.
   const modeChoice = $("chat-mode");
-  if (active && chat.mode && !state.modeSwitching) modeChoice.value = chat.mode;
-  modeChoice.disabled = Boolean(state.modeSwitching || (active && (!usable || locked || chat.state !== "ready")));
+  if (active && chat.mode && !state.modeSwitching) modeChoice.value = chat.mode_error ? "" : chat.mode;
+  modeChoice.disabled = Boolean(state.modeSwitching || (active && (chat.recipe_active || !usable || locked || chat.state !== "ready")));
   // Chat mode is a plain chat without Goose's extensions, so the composer doesn't offer / commands and @ files.
   const chatMode = (active ? chat.mode : modeChoice.value) === "chat";
   prompt.placeholder = chatMode ? `Message ${chat?.model || model.value || "the model"}` : "Message Goose · / commands · @ files";
@@ -407,7 +453,7 @@ function controls() {
   renderAttachmentStatus(types);
   for (const id of ["workspace-path", "workspace-browse", "workspace-apply"]) $(id).disabled = Boolean(locked);
   $("workspace-apply").textContent = chat?.session ? "Start chat in folder" : "Use folder";
-  for (const edit of thread.querySelectorAll(".edit-prompt")) edit.disabled = prompt.disabled || acting || chat?.busy;
+  for (const edit of thread.querySelectorAll(".edit-prompt")) edit.disabled = prompt.disabled || acting || composer.inert || chat?.busy;
   stopReply.hidden = !chat?.busy;
   stopReply.disabled = acting || chat?.cancelling;
   stopContextNote.hidden = !chat?.cancel_resets_context;
@@ -421,7 +467,9 @@ function controls() {
     chat?.cancelling ? "Cancelling reply…" :
     chat?.busy ? "Goose is working…" :
     starting ? "Starting Goose…" :
-    chat?.operating ? "Applying chat changes…" :
+    chat?.operating || state.modeSwitching ? "Applying chat changes…" :
+    chat?.mode_error ? "Choose Chat or Agent again to verify tools." :
+    chat?.policy_error ? "Check tool approval in Goose settings." :
     chat?.engine_unavailable ? "The model stopped. Choose a loaded model to continue this chat." :
     chat?.model_blocked ? "Apply a model before sending another message." :
     chat?.stop_reason === "cancelled" ? (chat.context_reset ? "Reply cancelled. The next turn starts with fresh context." :
@@ -486,10 +534,17 @@ function renderMessages(messages) {
       const edit = add(row, "button", `Edit ${message.status} prompt`, "secondary edit-prompt");
       edit.type = "button";
       edit.addEventListener("click", () => {
+        if (hasDraft() && !window.confirm(
+          "Replace your unsent draft, including attachments and references, with this prompt?")) return;
+        for (const attachment of [...attachments]) removeAttachment(attachment);
+        attachmentError = "";
         prompt.value = messageText(message);
         composerFeature.clear();
         if (Array.isArray(message.file_refs)) composerFeature.refs = message.file_refs.slice(0, 8);
         composerFeature.renderRefs();
+        const files = [...(message.images || []), ...(message.attachments || [])];
+        if (files.length) composerFeature.say("Reattach any original files you want to send: " +
+          files.map(file => file.name).join(", "));
         controls();
         prompt.focus();
       });
@@ -500,15 +555,23 @@ function renderMessages(messages) {
   if (nearEnd) conversation.scrollTop = conversation.scrollHeight;
 }
 
+function applyChange(path, body) {
+  return applyChatChange(path, body, render);
+}
+
 async function command(action, body) {
   if (state.acting) return false;
   state.acting = true;
   displayError("");
   controls();
   try {
-    await json(action === "elicitation" ? "/api/goose/elicitation" : `/api/chat/${action}`, body);
+    if (action === "mode") {
+      await applyChange("/api/chat/mode", body);
+      return true;
+    }
+    const result = await json(action === "elicitation" ? "/api/goose/elicitation" : `/api/chat/${action}`, body);
     await refresh(true);
-    return true;
+    return action === "session" ? result?.session : true;
   } catch (error) {
     displayError(error.message);
     return false;
@@ -572,7 +635,7 @@ function showFound(result) {
 }
 
 function highlightFind(body, { text, ordinal }) {
-  if (!CSS.highlights || !window.Highlight) return null;
+  if (!body || !text || !CSS.highlights || !window.Highlight) return null;
   const iterator = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
   const pieces = [];
   let raw = "";
@@ -585,10 +648,11 @@ function highlightFind(body, { text, ordinal }) {
   const matches = raw.matchAll(new RegExp(escaped, "giu"));
   let hit;
   for (let index = 0; index <= ordinal; index++) hit = matches.next().value;
-  if (!hit) return null;
+  if (!hit || !hit[0].length) return null;
   const start = pieces.findLast(({ offset }) => offset <= hit.index);
   const endOffset = hit.index + hit[0].length;
   const end = pieces.findLast(({ offset }) => offset < endOffset);
+  if (!start || !end) return null;
   const range = new Range();
   range.setStart(start.element, hit.index - start.offset);
   range.setEnd(end.element, endOffset - end.offset);
@@ -668,11 +732,12 @@ async function showSavedChat(id, { start, anchor } = {}) {
 
 function render(chat) {
   const previous = state.chat;
-  if (previous?.revision === chat.revision) return;
+  if (previous?.revision === chat.revision || previous?.revision > chat.revision) return;
   state.chat = chat;
-  if (previous?.session && previous.session !== chat.session) {
+  if ((previous?.session || composer.inert) && previous?.session !== chat.session && !state.sending) {
     prompt.value = "";
     for (const attachment of [...attachments]) removeAttachment(attachment);
+    attachmentError = "";
     composerFeature.clear();
     composerFeature.editing = null;
   }
@@ -742,13 +807,26 @@ async function poll() {
 async function bind(workspace = state.workspace) {
   // From an open chat, a new chat starts in Chat; otherwise it takes the chosen mode.
   const mode = state.chat?.session ? "chat" : $("chat-mode").value;
-  if (!model.value || !await command("session", { model: model.value, workspace, mode })) return false;
+  const { provider, local } = state.defaults;
+  if (!provider || !model.value || !state.models.includes(model.value)) return false;
+  const expected = { provider, local, model: model.value, mode };
+  const session = await command("session", { ...expected, workspace, if_empty: !state.chat?.session });
+  if (!session) return false;
   const deadline = performance.now() + 45_000;
   while (state.chat?.state === "starting" && performance.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 220));
     await refresh();
   }
-  return state.chat?.state === "ready" && state.chat.model === model.value;
+  const chat = state.chat;
+  if (chat?.state === "ready" && chat.session === session && !chat.operating && !chat.policy_error &&
+      !chat.model_blocked && !chat.engine_unavailable && matches(chat, expected)) return { session, expected };
+  displayError(chat?.error || "Goose could not confirm this chat. Review the provider, model and mode before sending.");
+  return false;
+}
+
+function matches(chat, expected) {
+  return chat?.provider === expected.provider && chat.local === expected.local &&
+    chat.model === expected.model && chat.mode === expected.mode;
 }
 
 function workspaceStatus(message, failed = false) {
@@ -799,9 +877,51 @@ function statusMessage(path) {
   return path ? `The next chat will use ${path}` : "The next chat will use a desktop session folder.";
 }
 
+function hasDraft() {
+  return Boolean(prompt.value || attachments.length || composerFeature?.refs.length);
+}
+
+// Check the live draft after any model load or recipe review. Keep it intact until the switch succeeds.
+export function beginChatSwitch() {
+  if (composer.inert || state.sending || state.acting || state.configuring) return null;
+  if (hasDraft() && !window.confirm("Discard your unsent message, attachments and file references to switch chats?")) return null;
+  composer.inert = true;
+  controls();
+  return async (refreshed = false) => {
+    try {
+      if (!refreshed) await refresh(true);
+    } finally {
+      composer.inert = false;
+      controls();
+    }
+  };
+}
+
+function historySource() {
+  return { session: state.chat?.session ?? null, revision: state.chat?.revision };
+}
+
+async function resumeHistory(body, source) {
+  const current = historySource();
+  if (!Number.isInteger(source.revision) || current.session !== source.session || current.revision !== source.revision ||
+      state.chat.busy || state.chat.operating || state.chat.state === "starting") {
+    displayError("The current chat changed or is busy. Review it before continuing from History.");
+    return false;
+  }
+  const finish = beginChatSwitch();
+  if (!finish) return false;
+  let resumed = false;
+  try {
+    resumed = await command("resume", { ...body, source });
+    return resumed;
+  } finally {
+    await finish(resumed);
+  }
+}
+
 // The current conversation is saved in History, so New chat asks only when an unsent draft would be cleared.
 async function confirmNewChat() {
-  if (!prompt.value.trim() && !attachments.length && !composerFeature?.refs.length) return true;
+  if (!hasDraft()) return true;
   if (newChatDialog.open) return false;
   newChatDialog.returnValue = "";
   newChatDialog.showModal();
@@ -819,7 +939,7 @@ void preferences.then((saved) => {
 });
 
 document.addEventListener("brilliance:status", ({ detail }) => {
-  state.localModels = detail.models;
+  state.localModels = detail.chat_models ?? detail.models;
   state.attachmentModels = detail.attachment_models || {};
   renderModelChoices();
 });
@@ -827,11 +947,11 @@ void loadDefaults();
 model.addEventListener("change", controls);
 $("chat-mode").addEventListener("change", async () => {
   const chat = state.chat, mode = $("chat-mode").value;
-  if (!chat?.session || chat.mode === mode) return controls();
+  if (!chat?.session || (chat.mode === mode && !chat.mode_error)) return controls();
   // Applies from the next message; the model re-reads the conversation once.
   state.modeSwitching = true;
   try {
-    if (!await command("mode", { session: chat.session, mode })) $("chat-mode").value = chat.mode;
+    await command("mode", { session: chat.session, mode });
   } finally {
     state.modeSwitching = false;
     controls();
@@ -859,7 +979,8 @@ $("history-load-model").addEventListener("click", () => {
     return;
   }
   location.hash = "chat";
-  void loadAndContinue(chatModel, () => command("resume", { id }));
+  const source = historySource();
+  void loadAndContinue(chatModel, () => resumeHistory({ id }, source));
 });
 $("history-choose-provider").addEventListener("click", () => {
   $("history").close();
@@ -876,7 +997,7 @@ $("resume-chat").addEventListener("click", async () => {
     if (!window.confirm(`${action} using ${label}?` + sharing)) return;
     body.providerSelection = { local, provider, model: model.value };
   }
-  if (await command("resume", body)) $("history").close();
+  if (await resumeHistory(body, historySource())) $("history").close();
   else historyStatus($("chat-error").textContent, true);
 });
 $("delete-chat").addEventListener("click", async () => {
@@ -961,6 +1082,8 @@ async function submitDraft(action) {
     return;
   }
   let session = state.chat?.session;
+  let expected = session && { provider: state.chat.provider, local: state.chat.local,
+    model: state.chat.model, mode: state.chat.mode };
   const run = state.chat?.composer?.run_id;
   const pendingFiles = [...attachments];
   const data = composerFeature.payload(text, pendingFiles);
@@ -972,14 +1095,19 @@ async function submitDraft(action) {
   controls();
   try {
     if (action === "send" && !session) {
-      if (!await bind()) return;
-      session = state.chat.session;
+      const bound = await bind();
+      if (!bound) return;
+      ({ session, expected } = bound);
     }
     if (pendingFiles.some(({ kind }) => !attachmentTypes().includes(kind))) {
       throw new Error("Remove the unsupported attachment before sending.");
     }
     const files = await Promise.all(pendingFiles.map(encodeAttachment));
-    if (await composerFeature.act(action, { ...data, attachments: files, run_id: run }, session)) {
+    if (state.chat?.session !== session || !matches(state.chat, expected) || state.chat.policy_error) {
+      displayError("The chat changed. Review your draft before sending.");
+      return;
+    }
+    if (await composerFeature.act(action, { ...data, attachments: files, run_id: run, expectedSelection: expected }, session)) {
       if (state.chat?.session !== session) return;
       prompt.value = "";
       for (const attachment of [...attachments]) removeAttachment(attachment);

@@ -14,6 +14,7 @@ LOCAL = "brilliance-radiance"
 NATIVE_ID = "recipe-fixture-native"
 root = Path(os.environ["GOOSE_PATH_ROOT"])
 pending = None
+held_prompt = None
 extension_names = []
 wire = 0
 
@@ -40,7 +41,7 @@ def created(request_id, params, recipe):
 
 
 def process(method, params, wire_id):
-    global pending, extension_names
+    global pending, extension_names, held_prompt
     if method == "initialize":
         return {"protocolVersion": 1, "agentCapabilities": {"_meta": {"goose": {"recipeParameterScopes": {}}}}}
     if method == PREFIX + "slash-commands/list":
@@ -60,6 +61,10 @@ def process(method, params, wire_id):
     if method == "session/new":
         meta = params.get("_meta", {})
         if "recipeDeeplink" not in meta:
+            if (root / "fixture-prompt-count").exists():
+                (root / "fixture-recovery").write_text(json.dumps(meta), encoding="utf-8")
+                if meta.get("enabledExtensions") != [] or (root / "fixture-retain-tool").exists():
+                    extension_names = ["developer"]
             return {"sessionId": NATIVE_ID, "configOptions": config(LOCAL, "fixture-model")}
         assert "extensions" not in json.loads(base64.urlsafe_b64decode(
             meta["recipeDeeplink"] + "=" * (-len(meta["recipeDeeplink"]) % 4)))
@@ -79,6 +84,11 @@ def process(method, params, wire_id):
     if method == "session/prompt":
         with (root / "fixture-prompt-count").open("a", encoding="utf-8") as handle:
             handle.write("prompt\n")
+        if params["prompt"][0].get("text") == "Hold for Stop":
+            held_prompt = wire_id
+            return None
+        if params["prompt"][0].get("text") == "Provider failure":
+            raise ValueError("Fixture provider failure")
         emit(method="session/update", params={"sessionId": NATIVE_ID, "update": {
              "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Fixture answer"}}})
         return {"stopReason": "end_turn"}
@@ -99,6 +109,9 @@ for line in sys.stdin:
             created(request_id, params, recipe)
         else:
             emit(id=request_id, error={"code": -32602, "message": "cancelled"})
+    elif method == "session/cancel" and held_prompt is not None:
+        emit(id=held_prompt, result={"stopReason": "cancelled"})
+        held_prompt = None
     elif wire_id is not None:
         try:
             result = process(method, request.get("params", {}), wire_id)

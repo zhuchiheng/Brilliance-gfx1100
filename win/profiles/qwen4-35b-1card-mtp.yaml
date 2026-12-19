@@ -34,7 +34,7 @@
 #             tower, the MTP head) plus the KV cache.
 #   pinned:   about 3-5 GiB (token embedding about 0.95, checkpoint slots about 2, prefix cache up to 2)
 #             of the about 97.7 GiB one process with one card may pin.
-#   host RAM: 7.0 GiB of private host memory per server (measured 2026-12-05, bus 32; the card peaked
+#   host RAM: 7.0 GiB of private host memory per server (measured 2026-12-05 on the test machine's fourth card; the card peaked
 #             at 29.39 GiB with MTP on), plus up to 19 GiB of the table in the file cache.
 #
 #   .\serve.ps1 qwen4-35b-1card-mtp -Bus 3
@@ -46,6 +46,7 @@
 #
 # Loopback only and no key. To serve the local network: .\serve.ps1 qwen4-35b-1card-mtp -Bus 3
 # -Listen 0.0.0.0 -ApiKey env:NAME (or -ApiKey off), and allow the port for the private network only.
+# brilliance-fetch: davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4 f661a889666224e7e02f352e8ccfa09fbb337a5a qwen4-35b-a3b-iq4r-v4.rad
 server:
   host: 127.0.0.1
   port: 8000

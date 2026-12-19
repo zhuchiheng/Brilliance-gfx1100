@@ -69,6 +69,8 @@ class ModelAcp:
             return {"configOptions": self.options()}
         if method == "_goose/unstable/session/extensions/list":
             return {"extensions": []}
+        if method in ("_goose/unstable/tools/list", "_goose/unstable/slash-commands/list"):
+            return {}
         raise AssertionError(method)
 
     def chunk(self, kind, message_id, text):
@@ -119,7 +121,8 @@ class SwitchingTests(unittest.TestCase):
         settings.read_public = Mock(return_value=None)
         self.app.read_engine = Mock(return_value={"data": [self.card("small")]})
         self.addCleanup(self.app.chat.shutdown)
-        self.app.chat_session("small")
+        self.local_choice = {"provider": LOCAL_PROVIDER, "model": "small", "local": True}
+        self.app.chat_session("small", provider_selection=self.local_choice)
         self.wait_for(lambda chat: chat["state"] == "ready")
         self.session = self.app.chat.current
 
@@ -148,6 +151,60 @@ class SwitchingTests(unittest.TestCase):
             "session": self.session.id, "generation": self.session.generation,
             "provider": provider, "model": model, **kwargs,
         })
+
+    def test_new_chat_requires_matching_provider_before_replacement_and_send(self):
+        settings = self.app.chat.settings
+        settings.provider_defaults.return_value = {"provider": "other", "model": "small", "local": False}
+        for choice in (None, self.local_choice, {"provider": "other", "model": "small", "local": 0},
+                       {"provider": "other", "model": "different", "local": False}):
+            with self.subTest(choice=choice), self.assertRaisesRegex(GooseError, "default provider"):
+                self.app.chat_session("small", provider_selection=choice)
+            self.assertIs(self.app.chat.current, self.session)
+        with self.assertRaisesRegex(GooseError, "changed"):
+            self.send("private", expectedSelection={**settings.provider_defaults.return_value, "mode": "chat"})
+        self.assertFalse(self.fixture.sent)
+        self.assertFalse(self.session.messages)
+
+    def test_chat_inventory_failure_on_new_reopen_and_live_change_blocks_dispatch(self):
+        extensions = self.app.chat.settings.extensions
+        for fail_listing in (True, False):
+            for stage in ("new", "reopen", "switch"):
+                with self.subTest(stage=stage, fail_listing=fail_listing):
+                    live = ["developer", "summon", "fixture-mcp"]
+
+                    def request(_acp, method, params, timeout=12):
+                        if method == "session/extensions/list":
+                            if fail_listing:
+                                return {}  # Missing inventory must never count as an empty list.
+                            return {"extensions": [{"extensionKey": key, "extension": {
+                                "type": "platform", "name": key}} for key in live]}
+                        if method == "session/extensions/remove":
+                            if params["extensionKey"] == "summon":
+                                raise GooseError("second removal")
+                            live.remove(params["extensionKey"])
+                        return {}
+
+                    if stage == "new":
+                        with patch.object(extensions, "request", request):
+                            identifier = self.app.chat_session("small", provider_selection=self.local_choice)
+                            self.wait_for(lambda data: data["state"] == "ready")
+                            self.session = self.app.chat.current
+                            self.assertEqual(identifier, self.session.id)
+                    elif stage == "reopen":
+                        with patch.object(extensions, "request", request):
+                            self.session.reopen_model(self.session.selection(), self.session.relay, ())
+                    else:
+                        self.session.mode = "agent"
+                        with patch.object(extensions, "request", request), self.assertRaises(GooseError):
+                            self.app.chat.set_mode(self.session.id, "chat")
+                    self.assertTrue(self.app.chat.snapshot()["policy_error"])
+                    if not fail_listing:
+                        self.assertEqual(set(self.session.live_extensions), {"summon", "fixture-mcp"})
+                    with self.assertRaises(GooseError):
+                        self.send("must not run")
+                    self.assertFalse(self.fixture.sent)
+                    self.app.chat.set_mode(self.session.id, "chat")
+                    self.assertFalse(self.session.policy_error)
 
     def test_provider_collision_consent_effort_and_provenance(self):
         self.send("original text")

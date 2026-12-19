@@ -35,9 +35,10 @@ New-Item -ItemType Directory $tmp | Out-Null
 $hubProc = $null
 $saved = @{}
 foreach ($k in @('HF_ENDPOINT', 'HF_TOKEN', 'BRILLIANCE_HF_CACHE', 'HIP_VISIBLE_DEVICES', 'BRILLIANCE_SERVE_TEST_DEVICES', 'BRILLIANCE_MODEL_DRAFT',
-                'BRILLIANCE_FETCH_STATE', 'BRILLIANCE_FETCH_GATE')) { $saved[$k] = [Environment]::GetEnvironmentVariable($k) }
+                'BRILLIANCE_FETCH_STATE', 'BRILLIANCE_FETCH_GATE', 'BRILLIANCE_DESKTOP_FETCH_PLAN')) { $saved[$k] = [Environment]::GetEnvironmentVariable($k) }
 $env:BRILLIANCE_FETCH_STATE = $null
 $env:BRILLIANCE_FETCH_GATE = $null
+$env:BRILLIANCE_DESKTOP_FETCH_PLAN = $null
 function Start-Hub([int]$drop = 0, [string]$token = '', [string]$commit = '', [double]$chunkDelay = 0) {
   foreach ($f in @('port', 'log')) { Remove-Item -LiteralPath (Join-Path $tmp $f) -ErrorAction SilentlyContinue }
   $hubArgs = @('-I', "`"$(Join-Path $PSScriptRoot 'hub_stub.py')`"", '--root', "`"$(Join-Path $tmp 'hub')`"",
@@ -46,7 +47,9 @@ function Start-Hub([int]$drop = 0, [string]$token = '', [string]$commit = '', [d
   if ($commit) { $hubArgs += @('--commit', $commit) }
   if ($chunkDelay) { $hubArgs += @('--chunk-delay', $chunkDelay.ToString([Globalization.CultureInfo]::InvariantCulture)) }
   $script:hubProc = Start-Process -FilePath $py.Source -WindowStyle Hidden -PassThru -ArgumentList $hubArgs
-  for ($i = 0; $i -lt 100 -and -not (Test-Path -LiteralPath (Join-Path $tmp 'port')); $i++) { Start-Sleep -Milliseconds 100 }
+  # Up to 60 s for the hub's port file (a Python start beside other work can take seconds); it is
+  # usually there at once, and the loop ends then.
+  for ($i = 0; $i -lt 600 -and -not (Test-Path -LiteralPath (Join-Path $tmp 'port')); $i++) { Start-Sleep -Milliseconds 100 }
   $port = [IO.File]::ReadAllText((Join-Path $tmp 'port')).Trim()
   $env:HF_ENDPOINT = "http://127.0.0.1:$port"
 }
@@ -139,7 +142,9 @@ try {
   Check ((Sha $part) -eq (Sha $src) -and (Test-Path -LiteralPath (Join-Path $cut '.hfget-manifest-m.rad'))) "the resumed file is whole and verified"
 
   # ======================================================================= app progress and cancellation
-  Stop-Hub; Start-Hub 0 '' '' 0.035
+  # 8 KiB a chunk 70 ms apart: the 1 MiB file takes about 9 s, so the cancel below lands mid-transfer
+  # even when this machine is slow to start the second curl (35 ms, about 4.5 s, left too little).
+  Stop-Hub; Start-Hub 0 '' '' 0.07
   $cancelled = Join-Path $tmp 'dest cancelled'
   $env:BRILLIANCE_FETCH_STATE = Join-Path $tmp 'ui-progress.json'
   $env:BRILLIANCE_FETCH_GATE = Join-Path $tmp 'ui-launch-gate'
@@ -152,7 +157,7 @@ try {
   # Keep the process handle open so Windows retains the exit code after it exits.
   [void]$download.Handle
   $sample = $null
-  $deadline = [DateTime]::UtcNow.AddSeconds(12)
+  $deadline = [DateTime]::UtcNow.AddSeconds(60)
   do {
     if (Test-Path -LiteralPath $env:BRILLIANCE_FETCH_STATE) {
       try { $sample = ConvertFrom-Json ([IO.File]::ReadAllText($env:BRILLIANCE_FETCH_STATE)) } catch [IO.IOException] { }
@@ -176,7 +181,7 @@ try {
   Check ($length -gt 0 -and $length -lt 1048576 -and
          (Test-Path -LiteralPath (Join-Path $cancelled '.hfget-partial-m.rad')) -and
          -not (Test-Path -LiteralPath (Join-Path $cancelled '.hfget-manifest-m.rad'))) 'cancel leaves a resumable partial and its ledger'
-  Check ($other.WaitForExit(10000) -and $other.ExitCode -eq 0 -and (Sha $otherFile) -eq (Sha $src)) 'cancel does not stop a different curl transfer'
+  Check ($other.WaitForExit(60000) -and $other.ExitCode -eq 0 -and (Sha $otherFile) -eq (Sha $src)) 'cancel does not stop a different curl transfer'
   $env:BRILLIANCE_FETCH_GATE = $null
   $env:BRILLIANCE_FETCH_STATE = $null
   $r = Run $hfget @('brl-test/one', $cancelled, 'main', 'm.rad')
@@ -540,6 +545,62 @@ try {
   Check ($r.Rc -eq 0 -and (Has $r.Out "using $(Join-Path $bdir 's.rad'), beside the model") -and
          (Has $r.Out "weight-sidecar $(Join-Path $bdir 's.rad') (environment (BRILLIANCE_MODEL_SIDECAR))")) "a sidecar beside the model is used:`n$($r.Out)"
 
+  # Desktop: A already has a complete draft, B has neither companion.
+  $vision = Join-Path $tmp 'desktop-vision.yaml'
+  [IO.File]::WriteAllText($vision, [IO.File]::ReadAllText($both) +
+    "    weight-sidecar: C:/nowhere/s.rad`n    # brilliance-fetch-sidecar: brl-test/side main s.rad`n")
+  function LocalFile([string]$path) {
+    $file = Get-Item -LiteralPath $path
+    return @{ path = $path; size = $file.Length; mtime = [string]$file.LastWriteTimeUtc.ToFileTimeUtc() }
+  }
+  $draftCall = @{ kind = 'draft'; repo = 'brl-test/draft'; revision = 'main'; file = 'd.rad' }
+  $sideCall = @{ kind = 'sidecar'; repo = 'brl-test/side'; revision = 'main'; file = 's.rad' }
+  $storeB = Join-Path $tmp 'desktop B'
+  $uiArgs = @($vision, '-NoPrompt', '-Model', $fm, '-Check', '-Exe', $Exe)
+  $plan = @{ destination = $storeB; local = @{ model = (LocalFile $fm) }; files = @($sideCall) }
+  $env:BRILLIANCE_DESKTOP_FETCH_PLAN = ConvertTo-Json $plan -Depth 6 -Compress
+  $prior = HubLog
+  $r = Run $serve ($uiArgs + @('-Fetch', '-ModelDir', $storeB))
+  Check ($r.Rc -ne 0 -and (Has $r.Out 'download details changed') -and (HubLog) -ceq $prior) "Desktop refuses an unreviewed draft before any Hub call: $($r.Out)"
+  foreach ($dest in $fstore, $storeB) {
+    $plan.destination = $dest
+    if ($dest -eq $fstore) { $plan.local.draft = LocalFile $fd }
+    else { $plan.local.Remove('draft'); $plan.files = @($draftCall, $sideCall) }
+    $env:BRILLIANCE_DESKTOP_FETCH_PLAN = ConvertTo-Json $plan -Depth 6 -Compress
+    $ds = Transfers 'd.rad'; $ss = Transfers 's.rad'; $ms = Transfers 'm.rad'
+    $r = Run $serve ($uiArgs + @('-Fetch', '-ModelDir', $dest))
+    Check ($r.Rc -eq 0 -and (Transfers 'd.rad') -eq ($ds + $plan.files.Count - 1) -and
+           (Transfers 's.rad') -eq ($ss + 1) -and (Transfers 'm.rad') -eq $ms) "Desktop fetches exactly the reviewed companions in $dest : $($r.Out)"
+    $env:BRILLIANCE_DESKTOP_FETCH_PLAN = 'offline'
+    $env:BRILLIANCE_HF_CACHE = $dest
+    $prior = HubLog
+    $r = Run $serve $uiArgs
+    Check ($r.Rc -eq 0 -and (HubLog) -ceq $prior -and (Has $r.Out (Join-Path $dest 'brl-test\draft\d.rad')) -and
+           (Has $r.Out (Join-Path $dest 'brl-test\side\s.rad'))) "Desktop reuses both companions offline: $($r.Out)"
+  }
+  # A new primary in B can reuse the same two companions. A changed revision
+  # must be refused even when the file name and the destination still match.
+  $primary = @{kind = 'model'; repo = 'brl-test/one'; revision = 'other'; file = 'm.rad'}
+  $full = @{ destination = $storeB; files = @($primary); local = @{
+    draft = (LocalFile (Join-Path $storeB 'brl-test\draft\d.rad'))
+    sidecar = (LocalFile (Join-Path $storeB 'brl-test\side\s.rad')) } }
+  $fullArgs = @($vision, '-NoPrompt', '-Fetch', '-ModelDir', $storeB, '-Check', '-Exe', $Exe)
+  $env:BRILLIANCE_DESKTOP_FETCH_PLAN = ConvertTo-Json $full -Depth 6 -Compress
+  $r = Run $serve $fullArgs
+  Check ($r.Rc -ne 0 -and (Has $r.Out 'download details changed') -and (HubLog) -ceq $prior) "Desktop refuses an altered revision: $($r.Out)"
+  $primary.revision = 'main'
+  $env:BRILLIANCE_DESKTOP_FETCH_PLAN = ConvertTo-Json $full -Depth 6 -Compress
+  $r = Run $serve $fullArgs
+  Check ($r.Rc -eq 0 -and (Transfers 'm.rad') -eq ($ms + 1) -and
+         -not ((HubLog).Substring($prior.Length) -match 'brl-test/(draft|side)')) "Desktop fetches only the primary: $($r.Out)"
+  $prior = HubLog
+  $env:BRILLIANCE_DESKTOP_FETCH_PLAN = 'offline'
+  $env:BRILLIANCE_HF_CACHE = Join-Path $tmp 'no drafter'
+  $r = Run $serve @($dprof, '-NoPrompt', '-Bus', '3', '-WhatIf', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (HubLog) -ceq $prior -and (Has $r.Out 'BRILLIANCE_MODEL_DRAFT=a=off')) "Desktop never requests a missing draft plan offline: $($r.Out)"
+  $env:BRILLIANCE_DESKTOP_FETCH_PLAN = $null
+  $env:BRILLIANCE_HF_CACHE = $null
+
   # ======================================================================= the chat template (THE CHAT TEMPLATE)
   # override-chat-template: at a path that is not there (a profile written for D:\models\hf on a machine
   # whose models are elsewhere): the copy beside the model, else -Fetch's from the line, else the store's;
@@ -645,6 +706,68 @@ try {
     $r = Run $serve @($oprof, '-Check', '-Exe', $Exe)
     Check ($r.Rc -eq 0 -and -not (Has $r.Out 'BRILLIANCE_MODEL_ADAPTER') -and -not (Has $r.Out 'is not there')) "the profile's own adapter wins when it is there:`n$($r.Out)"
   }
+  # Relic uses the published conversion, not the BF16 source checkpoint.
+  Stop-Hub
+  $relicRepo = 'dad-vibes\Relic-Y2K-20B-Chat-IQ8R-V4-rad'
+  $relicFile = 'relic-y2k-20b-chat-iq8r-v4.rad'
+  $relicHub = Join-Path $tmp "hub\$relicRepo"
+  [void][IO.Directory]::CreateDirectory($relicHub)
+  Copy-Item -LiteralPath $src (Join-Path $relicHub $relicFile)
+  Copy-Item -LiteralPath $src (Join-Path $relicHub 'other.rad')
+  Start-Hub -commit 'bfd2e2d36329f412dee3700325c81f053902ef8d'
+  $relicStore = Join-Path $tmp 'relic store'
+  $relicModel = Join-Path $relicStore "$relicRepo\$relicFile"
+  $relicProfile = Join-Path $tmp 'relic-y2k-20b-iq8r-v4-1card.yaml'
+  [IO.File]::WriteAllText($relicProfile, [IO.File]::ReadAllText((Join-Path $win 'profiles\relic-y2k-20b-iq8r-v4-1card.yaml')).Replace('D:/models/hf/', 'C:/brl-no-such-root/hf/'))
+  $r = Run $serve @($relicProfile, '-Fetch', '-ModelDir', $relicStore, '-Check', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out "model relicy2k = $relicModel, tp 1") -and
+         (Transfers $relicFile) -eq 1 -and (Transfers 'other.rad') -eq 0) "Relic fetch selects the pinned one-card conversion:`n$($r.Out)"
+
+  # Check the shipped Nano profile against the stand-in Hub. Only the pinned .rad belongs in the store.
+  Stop-Hub
+  $nanoRepo = '1337Hero\nemochonk-nano-native-radiance'
+  $nanoFile = 'nemochonk-nano-iq8r.rad'
+  $nanoHub = Join-Path $tmp "hub\$nanoRepo"
+  [void][IO.Directory]::CreateDirectory($nanoHub)
+  Copy-Item -LiteralPath $src (Join-Path $nanoHub $nanoFile)
+  Copy-Item -LiteralPath $src (Join-Path $nanoHub 'nemochonk-nano-native.rad')
+  Start-Hub -commit '438fad5e92cefd912a5bb40d7d92f74036739767'
+  $nanoStore = Join-Path $tmp 'nano store'
+  $nanoModel = Join-Path $nanoStore "$nanoRepo\$nanoFile"
+  $nanoProfile = Join-Path $tmp 'nemochonk-nano-2card.yaml'
+  [IO.File]::WriteAllText($nanoProfile, [IO.File]::ReadAllText((Join-Path $win 'profiles\nemochonk-nano-2card.yaml')).Replace('D:/models/hf/', 'C:/brl-no-such-root/hf/'))
+  $r = Run $serve @($nanoProfile, '-Fetch', '-ModelDir', $nanoStore, '-Check', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out "model nemochonk-nano = $nanoModel, tp 2") -and
+         (Has $r.Out 'kernels nano_r4d,libr4d,libgeneric,libavx,libref (server.kernels)') -and
+         (Transfers $nanoFile) -eq 1 -and (Transfers 'nemochonk-nano-native.rad') -eq 0) "Nano fetch selects the IQ8R TP2 file and kernel order:`n$($r.Out)"
+
+  # Each experimental profile pins one text container. A neighbouring file
+  # must not turn the launch into a repository-wide download.
+  foreach ($nemo in @(
+    @{ Route = 'nemochonk-nano-ktq'; Cards = 2; Repo = 'keptn\nemochonk-nano-95B-a7b-preview-ktq'
+       Revision = '640356d15c98956f79b83c9803dcb6bfc53be5c5'; File = 'nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r.rad'
+       Kernels = 'nano_r4d,ktqi,libr4d,libgeneric,libavx,libref' }
+    @{ Route = 'nemochonk-flash'; Cards = 4; Repo = 'EuLocal-Ai\NemoChonk-Flash-422B-A24B-IQ8R-Radiance'
+       Revision = '68675b76221ad90de109982d763fd0b489ea6e60'; File = 'nemochonk-flash-422b-a24b-preview-iq8r.rad'
+       Kernels = 'nano_r4d,libr4d,libgeneric,libavx,libref' }
+  )) {
+    Stop-Hub
+    $folder = Join-Path $tmp "hub\$($nemo.Repo)"
+    [void][IO.Directory]::CreateDirectory($folder)
+    Copy-Item -LiteralPath $src (Join-Path $folder $nemo.File)
+    Copy-Item -LiteralPath $src (Join-Path $folder 'nemo-unselected.rad')
+    Start-Hub -commit $nemo.Revision
+    $leaf = "$($nemo.Route)-$($nemo.Cards)card.yaml"
+    $profilePath = Join-Path $tmp $leaf
+    $sourcePath = Join-Path $win "profiles\experimental\$leaf"
+    [IO.File]::WriteAllText($profilePath, [IO.File]::ReadAllText($sourcePath).Replace('D:/models/hf/', 'C:/brl-no-such-root/hf/'))
+    $expected = Join-Path $nanoStore "$($nemo.Repo)\$($nemo.File)"
+    $r = Run $serve @($profilePath, '-Fetch', '-ModelDir', $nanoStore, '-Check', '-Exe', $Exe)
+    Check ($r.Rc -eq 0 -and (Has $r.Out "model $($nemo.Route) = $expected, tp $($nemo.Cards)") -and
+           (Has $r.Out "kernels $($nemo.Kernels) (server.kernels)") -and (Transfers $nemo.File) -eq 1 -and
+           (Transfers 'nemo-unselected.rad') -eq 0) "$leaf fetch and kernel order:`n$($r.Out)"
+  }
+
   # An ERNIE profile as shipped, its model fetched to a store that is not D:\models\hf: the template comes
   # with it (the 0.4.1 bug: only the .rad was fetched, and the server could not read the template).
   Stop-Hub

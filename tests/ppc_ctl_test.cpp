@@ -8,11 +8,16 @@
  * dead rank's row. CPU only: no device, nothing pinned. Windows only (a PPC job is). */
 #include "rad_test.h"
 #include "ppc/ctl.h"
+#include "ppc/life.h"
 #include "ppc/wire.h"
 #include "rad_types.h"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -110,6 +115,9 @@ TEST(the_layout_is_aligned_and_signed) {
     CHECK_EQ(ctl_layout(0, 4 << 20).total, (int64_t)0);
     CHECK_EQ(ctl_layout(9, 4 << 20).total, (int64_t)0);
     CHECK_EQ(ctl_layout(2, 1024).total, (int64_t)0);
+    CHECK(ctl_layout(8, 256 * kMiB).total > 0);
+    CHECK_EQ(ctl_layout(2, 256 * kMiB + 1).total, (int64_t)0);
+    CHECK_EQ(ctl_layout(8, INT64_MAX).total, (int64_t)0);
     CHECK(sizeof(CtlHeader) <= 4096);
     CHECK(sizeof(JobLedger) <= 4096);
     CHECK(sizeof(RankStatus) <= 4096);
@@ -134,6 +142,26 @@ TEST(create_and_open_check_the_job) {
     CHECK_EQ(none.open(fresh_job(), 1, 2), (int)RAD_E_NOTFOUND);
     CHECK_EQ(none.open("bad id", 1, 2), (int)RAD_E_INVAL);
     CHECK_EQ(none.open(job, 2, 2), (int)RAD_E_INVAL);
+}
+
+TEST(ppc_open_preserves_the_supervisors_assignment) {
+    const std::string job = fresh_job();
+    Ctl sup, rank;
+    REQUIRE_OK(sup.create(job, 2, kMiB, 77));
+    auto& h = *sup.header();
+    const uint32_t other = GetCurrentProcessId() ^ 0x40000000u;
+    h.rank[1].pid.store(other);
+    CHECK_EQ(rank.open(job, 1, 2), (int)RAD_E_STATE);
+    CHECK(!rank.on());
+    CHECK_EQ(h.rank[1].pid.load(), other);
+    h.rank[1].pid.store(GetCurrentProcessId());
+    h.job[sizeof h.job - 1] = 'x';
+    CHECK_EQ(rank.open(job, 1, 2), (int)RAD_E_STATE);
+    h.job[sizeof h.job - 1] = 0;
+    --h.ring_bytes;
+    CHECK_EQ(rank.open(job, 1, 2), (int)RAD_E_STATE);
+    ++h.ring_bytes;
+    REQUIRE_OK(rank.open(job, 1, 2));
 }
 
 TEST(the_ring_carries_frames_in_order_through_wraps_in_threads) {
@@ -193,7 +221,7 @@ TEST(a_full_ring_is_bounded_and_the_abort_ends_every_wait) {
     REQUIRE_OK(lead.open(job, 0, 2));
     REQUIRE_OK(fol.open(job, 1, 2));
     std::vector<uint8_t> buf(40 << 10, 1);
-    /* Nobody reads: the third 40 KiB frame does not fit a 128 KiB ring, and the bound says so. */
+    /* Nobody reads: the fourth 40 KiB frame does not fit a 128 KiB ring. */
     CHECK_OK(lead.ring_write(1, kFrameRaw, buf.data(), (int64_t)buf.size(), 100));
     CHECK_OK(lead.ring_write(1, kFrameRaw, buf.data(), (int64_t)buf.size(), 100));
     CHECK_OK(lead.ring_write(1, kFrameRaw, buf.data(), (int64_t)buf.size(), 100));
@@ -216,11 +244,18 @@ TEST(a_full_ring_is_bounded_and_the_abort_ends_every_wait) {
             int64_t n;
             got = fol2.ring_next(&p, &ty, &n, 30000);
         });
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        CHECK_EQ(fol2.status(1)->waiting.load(), (uint32_t)1);   /* parked on its doorbell */
+        // ring_next clears waiting between 50 ms doorbell waits. A single
+        // sample at 200 ms can catch that interval after several good parks.
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+        uint32_t parked = 0;
+        while (!(parked = fol2.status(1)->waiting.load()) && got.load() == 1 &&
+               std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK_EQ(parked, (uint32_t)1);
         const auto t0 = std::chrono::steady_clock::now();
         s2.set_abort(-1, kAbortTest);
         t.join();
+        CHECK_EQ(fol2.status(1)->waiting.load(), (uint32_t)0);
         CHECK_EQ(got.load(), (int)RAD_E_CANCELLED);
         CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
         uint64_t w = 0;
@@ -534,6 +569,248 @@ TEST(no_job_ledger_outside_a_rank) {
     job_pin_release(kGiB);
     CHECK(!link_stop_requested());
     CHECK(!link_abort_requested());
+}
+
+TEST(gate_watch_stops_cleanly_before_section_unmap) {
+    for (int iter = 0; iter < 40; ++iter) {
+        const std::string job = fresh_job();
+        Ctl sup, rank;
+        REQUIRE_OK(sup.create(job, 2, 64 << 10, (uint64_t)(iter + 1)));
+        REQUIRE_OK(rank.open(job, 0, 2));
+        std::atomic<int> aborts{ 0 };
+        GateWatch watch;
+        watch.start(&rank, [&](bool) -> bool {
+            aborts.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        watch.stop();
+        CHECK(!watch.running());
+        CHECK_EQ(aborts.load(), 0);
+        rank.close();
+        CHECK(!rank.on());
+    }
+    /* Abort path still invokes the callback promptly and joins cleanly on stop(). */
+    const std::string job = fresh_job();
+    Ctl sup, rank;
+    REQUIRE_OK(sup.create(job, 2, 64 << 10, 999));
+    REQUIRE_OK(rank.open(job, 0, 2));
+    std::atomic<int> first_hits{ 0 }, repeat_hits{ 0 };
+    GateWatch watch;
+    watch.start(&rank, [&](bool first) -> bool {
+        if (first) first_hits.fetch_add(1, std::memory_order_release);
+        else repeat_hits.fetch_add(1, std::memory_order_release);
+        return true;
+    });
+    sup.set_abort(1, kAbortRankError);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (repeat_hits.load(std::memory_order_acquire) < 1 &&
+           std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    watch.stop();
+    CHECK(!watch.running());
+    CHECK_EQ(first_hits.load(), 1);
+    CHECK(repeat_hits.load() >= 1);
+    rank.close();
+}
+
+TEST(link_start_stop_joins_watchers_and_clears_link) {
+    for (int iter = 0; iter < 20; ++iter) {
+        const std::string job = fresh_job();
+        Ctl sup;
+        REQUIRE_OK(sup.create(job, 2, 64 << 10, (uint64_t)(iter + 100)));
+        REQUIRE_OK(link_start(job, 0, 2));
+        Ctl* linked = link_ctl();
+        REQUIRE(linked != nullptr);
+        CHECK(!link_leaving_requested());
+        std::atomic<int> aborts{ 0 };
+        GateWatch watch;
+        watch.start(linked, [&](bool) -> bool {
+            aborts.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        link_leaving();
+        CHECK(link_leaving_requested());
+        watch.stop();
+        CHECK(!watch.running());
+        CHECK_EQ(aborts.load(), 0);
+        link_stop();
+        CHECK(link_ctl() == nullptr);
+        link_stop();   /* idempotent */
+        CHECK(link_ctl() == nullptr);
+        CHECK_OK(job_pin_reserve(kGiB));
+        job_pin_release(kGiB);
+    }
+    CHECK(!link_stop_requested());
+    CHECK(!link_abort_requested());
+}
+
+/* Hold the callback lock across both publications. Even a worker which
+ * noticed the abort immediately can only count pulses after leaving. */
+static void check_drain_pulses(bool late) {
+    const std::string job = fresh_job();
+    Ctl sup;
+    REQUIRE_OK(sup.create(job, 2, 64 << 10, 1001));
+    RankLink owner;
+    REQUIRE_OK(owner.start(job, late ? 0 : 1, 2));
+    Ctl* rank = owner.get();
+    REQUIRE(rank != nullptr);
+    std::mutex mu;
+    std::condition_variable cv;
+    int firsts = 0, repeats = 0;
+    bool valid = true;
+    GateWatch watch;
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        watch.start(rank, [&](bool first) {
+            std::lock_guard<std::mutex> guard(mu);
+            valid = valid && rank == link_ctl() && rank->on() && link_leaving_requested()
+                    && rank->aborted() && (first ? firsts == 0 : firsts == 1);
+            if (first) ++firsts;
+            else ++repeats;
+            cv.notify_one();
+            return true;
+        });
+        if (late) {
+            leader_stopped(*rank);
+            rank_leaving(*rank, false);
+            CHECK(sup.stopped());
+            CHECK_EQ(sup.header()->abort.load(), uint64_t{0});
+            sup.request_stop();   /* the manual-reset STOP must not mask the next event */
+            sup.set_abort(1, kAbortRankError);
+        } else {
+            CHECK_EQ(rank_fault(*rank, RAD_E_STATE, 7), (int)RAD_E_STATE);
+            rank_leaving(*rank, true);
+        }
+        CHECK(link_leaving_requested());
+        CHECK(cv.wait_for(lk, std::chrono::seconds(3), [&] {
+            return repeats >= 2 && link_abort_requested();
+        }));
+        CHECK(watch.running());
+        if (late) CHECK(link_stop_requested());
+    }
+    watch.stop();   /* end of the simulated drain, before transport and link release */
+    CHECK(!watch.running());
+    CHECK(valid);
+    CHECK_EQ(firsts, 1);
+    CHECK(repeats >= 2);
+    CHECK_EQ(sup.header()->abort.load(), abort_word(1, kAbortRankError));
+    CHECK(link_ctl() == rank && rank->on());
+}
+
+TEST(gate_watch_repulses_during_aborted_follower_drain) {
+    check_drain_pulses(false);
+    CHECK(link_ctl() == nullptr);
+}
+
+TEST(gate_watch_opens_on_peer_abort_after_leader_leaving) {
+    check_drain_pulses(true);
+    CHECK(link_ctl() == nullptr);
+}
+
+TEST(gate_watch_callback_stop_retains_owner_join) {
+    const std::string job = fresh_job();
+    Ctl sup;
+    REQUIRE_OK(sup.create(job, 2, 64 << 10, 1002));
+    RankLink owner;
+    REQUIRE_OK(owner.start(job, 1, 2));
+    REQUIRE(owner.get() != nullptr);
+    rank_leaving(*owner.get(), false);
+    std::mutex mu;
+    std::condition_variable cv;
+    bool requested = false, still_owned = false;
+    GateWatch watch;
+    watch.start(owner.get(), [&](bool) {
+        watch.stop();
+        std::lock_guard<std::mutex> lk(mu);
+        still_owned = watch.running() && link_ctl() == owner.get();
+        requested = true;
+        cv.notify_one();
+        return true;
+    });
+    sup.set_abort(0, kAbortRankError);
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        CHECK(cv.wait_for(lk, std::chrono::seconds(3), [&] { return requested; }));
+    }
+    watch.stop();
+    CHECK(still_owned);
+    CHECK(!watch.running());
+}
+
+TEST(rank_entry_exception_publishes_before_link_release) {
+    const std::string job = fresh_job();
+    Ctl sup;
+    REQUIRE_OK(sup.create(job, 2, 64 << 10, 1003));
+    bool reported = false;
+    const int rc = run_rank_entry([&](RankLink& link) -> int {
+        if (link.start(job, 1, 2) < 0) return 90;
+        throw std::runtime_error("rank startup");
+    }, [&](Ctl* ctl) {
+        REQUIRE(ctl && ctl == link_ctl() && ctl->on());
+        /* Publication must already be visible through the supervisor view.
+         * The diagnostic callback does not write any part of the record. */
+        const Fault fault = read_fault(sup);
+        CHECK_EQ(fault.rank, 1);
+        CHECK_EQ(fault.reason, (uint32_t)kAbortRankError);
+        CHECK_EQ(fault.err_rank, 1);
+        CHECK_EQ(fault.err, (int)RAD_E_STATE);
+        CHECK_EQ(fault.step, kStartStep);
+        CHECK_EQ(sup.header()->rank[1].state.load(), (int32_t)kRankFailed);
+        CHECK(link_ctl() == ctl && ctl->on());
+        reported = true;
+    });
+    CHECK_EQ(rc, 2);
+    CHECK(reported);
+    CHECK(link_ctl() == nullptr);
+    CHECK_EQ(sup.header()->abort.load(), abort_word(1, kAbortRankError));
+}
+
+TEST(rank_entry_preserves_first_abort_if_reporting_throws) {
+    const std::string job = fresh_job();
+    Ctl sup;
+    REQUIRE_OK(sup.create(job, 2, 64 << 10, 1005));
+    struct ReportError {};
+    bool caught = false;
+    try {
+        (void)run_rank_entry([&](RankLink& link) -> int {
+            if (link.start(job, 1, 2) < 0 || !link.get()) return 90;
+            rank_leaving(*link.get(), false);
+            sup.set_abort(0, kAbortRankError);
+            throw std::runtime_error("final launch check");
+        }, [&](Ctl* ctl) {
+            CHECK(ctl && ctl == link_ctl() && ctl->on());
+            CHECK_EQ(sup.status(1)->err_step.load(), kStartStep);
+            CHECK_EQ(sup.status(1)->err.load(), (int)RAD_E_STATE);
+            throw ReportError{};
+        });
+    } catch (const ReportError&) {
+        caught = true;
+    }
+    CHECK(caught);
+    CHECK(link_ctl() == nullptr);
+    CHECK_EQ(sup.header()->abort.load(), abort_word(0, kAbortRankError));
+}
+
+TEST(rank_entry_rejected_second_open_preserves_the_owner) {
+    const std::string job = fresh_job();
+    Ctl sup;
+    REQUIRE_OK(sup.create(job, 2, 64 << 10, 1004));
+    bool reported = false;
+    const int rc = run_rank_entry([&](RankLink& link) {
+        if (link.start(job, 1, 2) < 0) return 90;
+        const int inner = run_rank_entry([&](RankLink& other) {
+            return other.start(job, 1, 2);
+        }, [&](Ctl*) { reported = true; });
+        CHECK_EQ(inner, (int)RAD_E_STATE);
+        CHECK(link_ctl() && link_ctl() == link.get());
+        return 0;
+    }, [&](Ctl*) { reported = true; });
+    CHECK_EQ(rc, 0);
+    CHECK(!reported);
+    CHECK(link_ctl() == nullptr);
+    CHECK_EQ(sup.header()->abort.load(), uint64_t{0});
 }
 
 /* ------------------------------------------------------------------ the stand-in child */

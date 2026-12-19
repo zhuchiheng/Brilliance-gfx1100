@@ -17,6 +17,20 @@ PS_SCRIPT = re.compile(r"^\S+\.ps1 : ")
 # The rest of a PowerShell error record after its message: the caret lines and the category lines.
 WRAPPED_TAIL = re.compile(r"^(?:\+ |\+$|~+$|CategoryInfo|FullyQualifiedErrorId|[A-Za-z]+Id\s*:)")
 
+# The planner prints unit rows underneath DID NOT FIT without an E prefix.
+POOL_FULL = re.compile(r"the host pool is full and no --weights-disk-tier was given", re.I)
+
+
+def pool_refusal(lines):
+    failed = False
+    for line in lines:
+        if line.strip() == "DID NOT FIT":
+            failed = True
+        elif failed and POOL_FULL.search(line) and re.match(r"^\s*\d+ x ", line):
+            return line.strip()
+    return None
+
+
 # (key, pattern, what happened, what to do next)
 CAUSES = (
     ("port", re.compile(r"port is already in use|cannot bind [^\s:]+:\d+|only one usage of each socket address|"
@@ -51,14 +65,18 @@ CAUSES = (
                                 r"no such file", re.I),
      "A model file is missing or can't be opened.",
      "Download the model again from its review, or choose the file under Choose a different model file."),
-    ("host-ram", re.compile(r"pinned host memory|needs the host memory it pins|"
+    ("host-pool", POOL_FULL,
+     "The model weights exceed the GPU and host pool capacity. Disk offload is disabled.",
+     "Choose a smaller model or a profile that allows disk offload."),
+    ("host-ram", re.compile(r"needs more system memory|host memory check \[host-floor\]|"
+                            r"pinned host memory|needs the host memory it pins|"
                             r"not enough (?:system |host )?(?:RAM|memory to pin)|host memory .*(?:short|not enough)", re.I),
      "This PC doesn't have enough free system RAM for this model.",
      "Close other programs and try again, or choose a smaller model."),
     ("vram", re.compile(r"out of memory|OutOfMemory|does not fit|not enough (?:VRAM|GPU memory)|"
                         r"vram alone would not be enough", re.I),
      "The model doesn't fit in the GPU memory of the chosen card.",
-     "Choose a smaller model or a profile that uses more GPUs, or lower Context tokens under Advanced load settings."),
+     "Choose a smaller model or a profile that uses more GPUs, or lower the token count under Context."),
 )
 
 
@@ -88,12 +106,24 @@ def explain(log_text, limit=400):
             k -= 1
         if k < n - 1:
             errors.append(" ".join(lines[k:n]))
+    pool = pool_refusal(lines)
+    if pool:
+        errors.append(pool)
     for key, pattern, summary, step in CAUSES:
         for line in reversed(errors):
             match = pattern.search(line)
             if match:
                 if key == "plugin":
                     summary, step = plugin_summary(match, summary, step)
+                elif key == "host-pool":
+                    missing = re.search(r"^(\d+) x .*?\((\d+(?:\.\d+)? [KMGT]iB)\): the host pool", line)
+                    if missing:
+                        summary = (f"{missing[1]} weight units ({missing[2]}) could not fit in the GPU "
+                                   "and host pool. Disk offload is disabled.")
+                elif key == "host-ram":
+                    room = re.search(r"room for pins: (\d+(?:\.\d+)? [KMGT]iB)\b", line)
+                    if room:
+                        summary += f" Only {room[1]} is available for pinned memory at startup."
                 return {"cause": key, "summary": summary, "next": step, "line": line[:300]}
     return None
 
