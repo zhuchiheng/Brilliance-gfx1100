@@ -25,6 +25,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+namespace brl::brt::card_file { class MainReceipt; }
+#endif
+
 namespace rad {
 
 /* ================================================================== vocab */
@@ -60,6 +64,20 @@ public:
 
     /* mmap, validate, index. RAD_OK, or RAD_E_IO / RAD_E_FORMAT with the failing field logged. */
     int  open(const char* path);
+#if defined(_WIN32)
+    // Internal Windows runtime only. The callback borrows the descriptor synchronously.
+    using MainCheck = bool (*)(void*, int, int64_t) noexcept;
+    bool local_fixed_disk() const noexcept;
+    int open_checked(const char* path, void* owner, MainCheck check,
+                     brl::brt::card_file::MainReceipt* receipt);
+    // Borrowed only during quiescent Windows admission and publication.
+    const auto& mapped_keeps() const noexcept { return keep_; }
+    bool mapped_read_only(const brl::brt::card_file::MainReceipt& receipt,
+                          int64_t offset, int64_t bytes) const noexcept;
+    bool check_main(void* owner, MainCheck check) const noexcept {
+        return owner && check && fd_ >= 0 && size_ > 0 && check(owner, fd_, size_);
+    }
+#endif
     void close();
     bool is_open() const { return base_ != nullptr; }
 
@@ -188,6 +206,9 @@ private:
     VocabSection                                  vocab_, aux_vocab_;
     std::vector<ExpertGroup>                      groups_;
     std::unordered_map<std::string_view, int64_t> by_name_;
+#if defined(_WIN32)
+    brl::brt::card_file::MainReceipt* receipt_ = nullptr;  // outlives this reader
+#endif
 };
 
 /* The blob range [*off, *off + *len) a pointer covers, when it lies wholly inside the container

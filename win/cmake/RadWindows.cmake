@@ -10,6 +10,28 @@
 
 include_guard(GLOBAL)
 
+# Host workers opt in locally, independently of the scheduler command line.
+# Use normal variables so a subsequent configure can restore the cached defaults.
+if(RAD_WITH_HIP STREQUAL "OFF")
+  set(_host_ci "${CMAKE_SOURCE_DIR}/.toolchain/host-ci")
+  if(EXISTS "${_host_ci}/no-symbols")
+    message(STATUS "brilliance: host CI without CodeView")
+    foreach(_lang C CXX)
+      string(REPLACE " -g -Xclang -gcodeview" "" CMAKE_${_lang}_FLAGS_RELWITHDEBINFO
+             "${CMAKE_${_lang}_FLAGS_RELWITHDEBINFO}")
+    endforeach()
+  endif()
+  if(EXISTS "${_host_ci}/ccache.exe")
+    # Ninja supplies -MD. Depend mode reuses those dependencies on a miss.
+    foreach(_lang C CXX)
+      if(NOT DEFINED CMAKE_${_lang}_COMPILER_LAUNCHER)
+        set(CMAKE_${_lang}_COMPILER_LAUNCHER
+            "${_host_ci}/ccache.exe" "cache_dir=${_host_ci}/cache" "depend_mode=true")
+      endif()
+    endforeach()
+  endif()
+endif()
+
 # Clang's prefix maps cover debug locations and source macros, including HIP device
 # compilation. Apply them before RadWindows creates targets. Clang can see either
 # spelling of a Windows path, so supply both. Map nested roots after the source root.
@@ -41,11 +63,11 @@ add_link_options("LINKER:/PDBALTPATH:%_PDB%")
 
 # Brilliance's own release: what the package name carries. The project() version stays radiance's,
 # the release this tree was taken from.
-set(BRILLIANCE_VERSION "2026.12.14" CACHE INTERNAL "Brilliance's release")
+set(BRILLIANCE_VERSION "2026.12.18-r2" CACHE INTERNAL "Brilliance's release")
 # The upstream revision the port is on, as `git describe --tags` names it, and its commit; an upstream
 # merge moves it. Since the merge of upstream's main at 855c1b07 (2026-11-28) it is past v2.3.0.
 # The upstream release and exact commit integrated by the Windows build.
-set(BRILLIANCE_UPSTREAM "v2.9.0 acd90986892f8c6da16342989a24fc4850191d2a" CACHE INTERNAL
+set(BRILLIANCE_UPSTREAM "v2.10.1 fb0b4a3cfdf4f810592f1bdb3d02dd1f10fa8949" CACHE INTERNAL
     "the upstream tag and commit Brilliance is pinned to")
 
 # An install goes to Program Files\Brilliance unless the configure named a prefix; CMake's own
@@ -335,12 +357,16 @@ if(NOT BRL_LIB_TOOL)
   message(FATAL_ERROR "brilliance: neither llvm-lib nor lib.exe found to make the host import library")
 endif()
 set(BRL_HOST_IMPLIB "${CMAKE_BINARY_DIR}/brilliance_host.lib")
+# build.ps1 configures on every invocation. Keep the link input's timestamp
+# stable when the tool produces the same bytes, or Ninja relinks every plugin.
 execute_process(
-  COMMAND "${BRL_LIB_TOOL}" /nologo /machine:x64 "/def:${BRL_HOST_IMPORT_DEF}" "/out:${BRL_HOST_IMPLIB}"
+  COMMAND "${BRL_LIB_TOOL}" /nologo /machine:x64 "/def:${BRL_HOST_IMPORT_DEF}" "/out:${BRL_HOST_IMPLIB}.tmp"
   RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
 if(NOT _rc EQUAL 0)
   message(FATAL_ERROR "brilliance: making ${BRL_HOST_IMPLIB} failed:\n${_out}${_err}")
 endif()
+file(COPY_FILE "${BRL_HOST_IMPLIB}.tmp" "${BRL_HOST_IMPLIB}" ONLY_IF_DIFFERENT)
+file(REMOVE "${BRL_HOST_IMPLIB}.tmp")
 
 # What a plugin links to reach the host (brl_win_plugin, in RadWindowsPlugin.cmake). An INTERFACE
 # target, so the hook source, the import library and the delay-load flags travel together to every
@@ -400,7 +426,7 @@ function(brl_windows_finalize)
   # THE DEVICE BACKEND. core/CMakeLists.txt globs core/device, which brings the AQL backend: HSA
   # queues the engine writes itself, the fat-binary registration it interposes (aql_code.cpp) and
   # its copy kernels (aql_blit.hip). None of that exists on Windows, where the HIP runtime owns the
-  # queues; the native HIP backend (win/device/hipnative.cpp) takes its place, and the Linux-only
+  # queues; the native HIP backend (win/brt/hip_device.cpp) takes its place, and the Linux-only
   # link options that served AQL -- an rpath, and the HIP entry points it re-exports for plugins to
   # bind to -- are dropped. Done here, on the finished target, so the core's CMakeLists stays as
   # radiance wrote it.
@@ -410,7 +436,7 @@ function(brl_windows_finalize)
   if(TARGET rad_core AND RAD_HIP_FOUND)
     get_target_property(_src rad_core SOURCES)
     list(FILTER _src EXCLUDE REGEX "/core/device/(aql\\.cpp|aql_blit\\.hip)$")
-    list(APPEND _src "${CMAKE_SOURCE_DIR}/win/device/hipnative.cpp")
+    list(APPEND _src "${CMAKE_SOURCE_DIR}/win/brt/hip_device.cpp")
     # The ranged copy as a kernel on the stream's compute queue (aql_blit.hip's, which leaves with
     # the AQL backend): the step batch's single staging slab depends on stream order, which a copy
     # on the runtime's copy engines does not keep (hip_copy.hip says why).
@@ -437,6 +463,28 @@ function(brl_windows_finalize)
   # Windows build; without HIP it says there is no runtime.
   if(TARGET rad_core)
     target_sources(rad_core PRIVATE "${CMAKE_SOURCE_DIR}/win/device/list_cards.cpp")
+  endif()
+
+  # THE RUNTIME HOST (BRT W1, win/brt/brt.h): the process's one host, its private implementation
+  # selector and the device gate dispatch.cpp calls before backend selection. A private object
+  # library linked into rad_core once, so every executable that links rad_core has exactly one copy
+  # and no DLL has any (checked below, after every target exists). Plain C++20: no HIP language, no
+  # HIP headers, so host-only tools and conversion stay HIP free. Its state is kept out of brl_os
+  # and brl_compat, which plugins link too. W2 adds the session ledger (win/brt/ledger.h), a pure
+  # account over brl_os's host budget arithmetic, and the machine portion of a live capture
+  # (win/brt/live_machine.h): brl_os's memory and job-object readings, no HIP and no DXGI.
+  if(TARGET rad_core)
+    add_library(brl_brt OBJECT "${CMAKE_SOURCE_DIR}/win/brt/runtime.cpp"
+                               "${CMAKE_SOURCE_DIR}/win/brt/ledger.cpp"
+                               "${CMAKE_SOURCE_DIR}/win/brt/plan.cpp"
+                               "${CMAKE_SOURCE_DIR}/win/brt/plan_report.cpp"
+                               "${CMAKE_SOURCE_DIR}/win/brt/live_cards.cpp"
+                               "${CMAKE_SOURCE_DIR}/win/brt/live_machine.cpp"
+                               "${CMAKE_SOURCE_DIR}/win/brt/live_machine_win32.cpp")
+    target_include_directories(brl_brt PRIVATE "${CMAKE_SOURCE_DIR}/win")
+    target_compile_features(brl_brt PRIVATE cxx_std_20)
+    set_target_properties(brl_brt PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_sources(rad_core PRIVATE "$<TARGET_OBJECTS:brl_brt>" "${CMAKE_SOURCE_DIR}/win/brt/device_binding.cpp")
   endif()
 
   # THE HUGGING FACE FETCHER. core/hf_model.cpp runs <exe>\..\libexec\brilliance\hfget.ps1 for a
@@ -477,6 +525,8 @@ function(brl_windows_finalize)
   # runs it with the machine's Python.
   install(DIRECTORY "${CMAKE_SOURCE_DIR}/data/recipes/" DESTINATION share/radiance/recipes
           FILES_MATCHING PATTERN "*.recipe")
+  install(FILES "${CMAKE_SOURCE_DIR}/deploy/chat-templates/mistrallarge5.jinja"
+          DESTINATION share/radiance/chat-templates)
   install(PROGRAMS "${CMAKE_SOURCE_DIR}/win/libexec/rad-export.cmd" DESTINATION ${CMAKE_INSTALL_BINDIR})
 
   # THE MACHINE'S FACTS FROM WINDOWS. core/diag/sysinfo.cpp reads /proc and /sys; on the live
@@ -548,6 +598,30 @@ function(brl_windows_finalize)
   endif()
 
   _brl_collect_targets("${CMAKE_SOURCE_DIR}" _all)
+  # THE RUNTIME HOST'S SINGLE INSTANCE (win/brt/brt.h): its objects are in rad_core exactly once,
+  # and no DLL (a plugin, a fixture module, a shared library) links rad_core or the host's objects,
+  # which would give that DLL a second host and a second set of process state. Direct links only;
+  # at run time the host's per-process registration refuses a second copy that got through.
+  if(TARGET brl_brt)
+    get_target_property(_core_src rad_core SOURCES)
+    list(FILTER _core_src INCLUDE REGEX "TARGET_OBJECTS:brl_brt>")
+    list(LENGTH _core_src _n)
+    if(NOT _n EQUAL 1)
+      message(FATAL_ERROR "brilliance: rad_core carries the runtime host's objects ${_n} times; exactly once")
+    endif()
+    foreach(t ${_all})
+      get_target_property(_type ${t} TYPE)
+      if(_type STREQUAL "MODULE_LIBRARY" OR _type STREQUAL "SHARED_LIBRARY")
+        get_target_property(_ll ${t} LINK_LIBRARIES)
+        get_target_property(_ss ${t} SOURCES)
+        if("${_ll};${_ss}" MATCHES "(^|[;:,<>])(rad_core|brl_brt)([;>,]|$)|TARGET_OBJECTS:brl_brt>")
+          message(FATAL_ERROR "brilliance: ${t} is a DLL that links rad_core or the runtime host "
+                              "(win/brt/brt.h); a DLL must reach the engine through the host ABI, "
+                              "never with its own copy of the runtime")
+        endif()
+      endif()
+    endforeach()
+  endif()
   set(_dirs "${BRL_BIN_DIR}")
   foreach(t ${_all})
     get_target_property(_type ${t} TYPE)

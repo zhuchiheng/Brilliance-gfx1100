@@ -369,6 +369,10 @@ public:
      * parameter, so a collective's ranks rendezvous only with their own engine's; unset (-1), as
      * for the tools, no parameter is added. */
     void set_tp_group(long long g) { tp_group_ = g; }
+#if defined(_WIN32)
+    // Set on the private engine's registry before any rank starts.
+    void set_attempt_wgps(int count) { attempt_wgps_ = count; }
+#endif
     /* A declare that launches nothing (--debug-graph on the host backend, fake ranks): init() is
      * not called, so a collective that needs peer device memory resolves without a card. */
     void set_declare_only(bool v) { declare_only_ = v; }
@@ -451,6 +455,9 @@ private:
     std::unordered_map<std::string, std::vector<const KernelRow*>> by_op_filtered_;
     Geometry  device_facts_;
     long long tp_group_ = -1;
+#if defined(_WIN32)
+    int attempt_wgps_ = 0;
+#endif
     bool      declare_only_ = false;
     int       ar_windowed_ = 0;   /* the model asked; see set_ar_windowed */
     std::shared_ptr<const ResolvedPluginOptions> options_;   /* guarded by mu_ once set */

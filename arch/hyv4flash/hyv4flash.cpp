@@ -17,7 +17,7 @@
  *   vision: a 27-layer ViT (1152 wide, patch 16) and a two-convolution projector with a newline
  *     row closing each merged row (hyv4flash_vision.h); the trunk then rotates at M-RoPE positions
  *
- * ============================== THE GRAPH (PLAN §1.2) ==============================
+ * ============================== THE GRAPH ===============================
  *
  * A step: the token embedding copied into every stream; per layer the Engram add in front of
  * layers 1, 11, 21 and 31 (hyv4flash_engram.h), the attention connection (ihc_pre, attn_norm),
@@ -25,9 +25,9 @@
  * feed-forward connection, the feed-forward (hyv4flash_moe.h), ihc_post; at the end the head's
  * collapse (ihc_pre over hc_head), the final norm and the lm_head into the declared logits.
  *
- * Served: one, two or four ranks (PLAN §1.5: whole heads a rank, the dense and shared widths
+ * Served: one, two or four ranks (whole heads a rank, the dense and shared widths
  * split, whole experts a rank, the lm_head by vocabulary, two exact all-reduces a layer, the rest
- * replicated; split_ranks, Ffn::place), the text trunk, bf16 or quantised (PLAN §4.3): the routed
+ * replicated; split_ranks, Ffn::place), the text trunk, bf16 or quantised: the routed
  * experts as MoeQ reads them (the w4nl64 / w5nl64 / w6nl64 codebooks on the rotated E4M3 arm,
  * rotated int8 and the IQR trellis on the rotated int8 arm, clamped in every layer; a slice of every
  * expert a rank at two and four ranks), the trunk linears bf16 or int8 (Lin: rotated or not, IQ8R,
@@ -41,7 +41,7 @@
  * asked for); elsewhere it is declared as the checkpoint holds it, and says why it is not
  * served.
  *
- * The caches (PLAN §1.3): the sliding layers' latent rows in a window group (block 16), the sparse
+ * The caches: the sliding layers' latent rows in a window group (block 16), the sparse
  * layers' in a full group of block 4 (a page is one indexer group, so the indexer's table is the
  * attention's), the indexer's pooled keys (block 4, one rotated key a page) and its raw-key tail
  * (a linear state of ratio + speculation rows), and each Engram layer's token history (a CONV
@@ -936,7 +936,7 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeQ::Src* msrc,
     return RAD_OK;
 }
 
-/* This rank's share of the model (PLAN §1.5, Shape's comment): whole heads a rank on both
+/* This rank's share of the model (Shape's comment): whole heads a rank on both
  * attention kinds, the dense MLP's and the shared expert's widths evenly. 1, 2 or 4 ranks. The
  * routed experts' placement follows their format (Ffn::place). */
 static int split_ranks(Shape& s, int world, int rank) {

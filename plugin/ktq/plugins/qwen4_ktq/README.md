@@ -25,15 +25,15 @@ Multi-claim KTQ architecture plugin for the Qwen 4 family. Registers canonical `
 
 ```bash
 rad-convert <checkpoint> \
-  --recipe plugins/ktqquant/recipes/qwen4-35b-a3b-ktq.recipe \
+  --recipe plugins/ktquant/recipes/qwen4-35b-a3b-ktq.recipe \
   --tokenizer <checkpoint>/tokenizer-compat/tokenizer.json \
   --chat-template <checkpoint>/tokenizer-compat/chat_template.jinja \
   --set quantization_config.quant_method=ktq \
   -o qwen4-35b-a3b-ktq.rad
 ```
 
-- **DFlash2 recipe:** Pass `--draft-model <dflash2-checkpoint>` with `plugins/ktqquant/recipes/qwen4-35b-a3b-ktq-df2.recipe` (and optionally `--reuse <existing.rad>` to copy trunk, PLE, and vision weights without re-quantizing).
-- **Hybrid recipe:** Use `plugins/ktqquant/recipes/qwen4-35b-a3b-ktq-hybrid-df2.recipe` for KTQ (`mad`) routed experts paired with rotated `i8` (`fwht128`) dense trunk and DFlash2 layers, unrotated `i8` `output.weight` for direct stock `logit_rerank`, 100% BF16 HyperConn, FP8 E4M3 PLE, and BF16 vision.
+- **DFlash2 recipe:** Pass `--draft-model <dflash2-checkpoint>` with `plugins/ktquant/recipes/qwen4-35b-a3b-ktq-df2.recipe` (and optionally `--reuse <existing.rad>` to copy trunk, PLE, and vision weights without re-quantizing).
+- **Hybrid recipe:** Use `plugins/ktquant/recipes/qwen4-35b-a3b-ktq-hybrid-df2.recipe` for KTQ (`mad`) routed experts paired with rotated `i8` (`fwht128`) dense trunk and DFlash2 layers, unrotated `i8` `output.weight` for direct stock `logit_rerank`, 100% BF16 HyperConn, FP8 E4M3 PLE, and BF16 vision.
 
 ## Serving Notes (`Qwen/Qwen4-35B-A3B`)
 
@@ -44,6 +44,7 @@ See [`examples/qwen4-35b-a3b-tp2.yaml`](../../examples/qwen4-35b-a3b-tp2.yaml) f
 - **DFlash2 layer replication (`RADIANCE_DF2_REPL`) and short-block drafting (`draft-short-from`):** On multi-GPU runs (`world > 1`) with `n_embd <= 2048`, DFlash2 drafter layers replicate across ranks by default to eliminate per-layer all-reduces. Set `RADIANCE_DF2_REPL=0` to shard drafter layers instead. Use `draft-short-from: 4` to shorten the draft block under `c >= 4` concurrency.
 - **Memory options:** Pass `state-cache-dtype: f16` to halve GDN state VRAM vs `f32`, and `kv-resident` / `kv-host-tokens` to stream cold KV blocks to host RAM up to 1M context.
 - **TP wire:** Use `tp-wire: exact` (fuses P2P all-reduce into HyperConn write; faster than `wht6` at `n_embd = 2048`).
+- **Opt-in f32 router (`f32-router`):** Off by default. Enable per model via ABI 50 `plugin-options:` (`qwen4_ktq: { f32-router: on }`) or process-wide via `RADIANCE_Q4_F32_ROUTER=1` (when `f32-router` is `auto`). Keeps MoE router logits in `f32` through softmax and top-k selection (avoiding `bf16` logit truncation ties) using stock `gemm_nt_f32` and `libr4d_qwen4moe`'s chained `router_*_f32` kernels while keeping `bf16` routing weights and downstream kernels unchanged.
 - **Docker flags:** Pass `--ulimit memlock=-1 --security-opt seccomp=unconfined` so pinned host pools lock cleanly and `libavx` uses `io_uring`.
 
 ## Maturity Tier

@@ -59,6 +59,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include "r4d_brt_mailbox.h"
 #endif
 
 namespace r4d_mbsec {
@@ -122,6 +123,9 @@ struct Hdr {
     std::atomic<uint32_t> abort;     /* 0, or the failing rank + 1 */
     std::atomic<uint32_t> pid[kMaxRanks];
     std::atomic<int32_t>  dev[kMaxRanks];
+    /* A peer can see the section abort before the failing rank returns from start and posts
+     * STATUS. Use spare header space for the cause, keeping all offsets and the abort word. */
+    std::atomic<uint32_t> nomem[kMaxRanks];
 };
 static_assert(sizeof(Hdr) <= (size_t)kHdrBytes, "the header must fit its page");
 static_assert(std::atomic<uint64_t>::is_always_lock_free && std::atomic<uint32_t>::is_always_lock_free,
@@ -167,7 +171,11 @@ inline std::string barrier(Hdr* h, int world, int round, int timeout_ms) {
     for (unsigned spin = 0;; ++spin) {
         if (h->arrive.load() >= want) return "";
         const uint32_t a = h->abort.load();
-        if (a) return "rank " + std::to_string((int)a - 1) + " gave up on this mailbox";
+        if (a) {
+            const bool oom = a <= kMaxRanks && h->nomem[a - 1].load();
+            return "rank " + std::to_string((int)a - 1) +
+                   (oom ? " ran out of memory" : " gave up on this mailbox");
+        }
         if (g_job_abort.load()) return "the job was aborted";
         if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(timeout_ms))
             return std::to_string(h->arrive.load()) + " of " + std::to_string(want) +
@@ -200,6 +208,38 @@ inline int parse_switch(const char* v) {
 }
 
 #if defined(_WIN32)
+/* Capture only after the real AR join. The expected layout comes from make_layout,
+ * independently of claim's shared header. Never derive the name from a launch packet. */
+inline bool joined_evidence(BrlBrtMailboxV1& out, int rank, long long ordinal,
+                            const std::string& name, const Layout& local, const Hdr& h) {
+    static_assert(kMaxRanks == BRL_BRT_MAILBOX_RANKS_V1, "private mailbox rank count");
+    out = {};
+    if (ordinal < 0 || name.empty() || name.size() >= sizeof out.name ||
+        name.find('\0') != std::string::npos) return false;
+    out.version = BRL_BRT_MAILBOX_V1;
+    out.bytes = static_cast<uint32_t>(sizeof out);
+    out.rank = rank;
+    out.ordinal = ordinal;
+    out.name_bytes = static_cast<uint32_t>(name.size());
+    std::memcpy(out.name, name.data(), name.size());
+    out.local.world = local.world;
+    out.local.sig = local.sig;
+    out.local.total = local.total;
+    auto& j = out.joined;
+    j.magic.value = h.magic.load();
+    j.version.value = h.version.load();
+    j.sig.value = h.sig.load();
+    j.total.value = h.total.load();
+    j.arrive.value = h.arrive.load();
+    for (int r = 0; r < kMaxRanks; ++r) {
+        j.pid[r].value = h.pid[r].load();
+        j.dev[r].value = h.dev[r].load();
+        j.nomem[r].value = h.nomem[r].load();
+    }
+    j.abort.value = h.abort.load();
+    return true;
+}
+
 /* One rank's view of a section. */
 struct View {
     HANDLE    h = nullptr;

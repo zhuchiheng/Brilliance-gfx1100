@@ -201,7 +201,7 @@ class ModelRoutes:
             name: {"context": (card["max_model_len"] if type(card.get("max_model_len")) is int
                                and card["max_model_len"] > 0 else None),
                    "media": tuple(app.media_inputs(card))}
-            for name in app.available_ids(cards)
+            for name in app.chat_ids(cards)
             if (card := cards[name])
         })
 

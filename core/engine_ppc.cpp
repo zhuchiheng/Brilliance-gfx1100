@@ -38,6 +38,7 @@
 
 #if defined(_WIN32)
 #include "device/pin_snapshot.h"
+#include "os/os.h"
 #include "device/transport.h"
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -46,10 +47,13 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "rad_plugin.h"
+#include "brt/ppc_rank_device_win32.h"
+namespace bound_rank = brl::brt::ppc_rank;
 #endif
 
-/* ppc5-life's lifecycle (core/ppc/life.h, branch pm/ppc5-life): the calls below go to it once the
- * branches meet; until then each falls back to the control section's own words, which do the
+/* The job lifecycle (core/ppc/life.h): the calls below go to it when the header is present
+ * (BRL_PPC_LIFE); without it each falls back to the control section's own words, which do the
  * same job with fewer checks (no exit bound, no test hook). */
 #if defined(__has_include)
 #if __has_include("ppc/life.h")
@@ -63,7 +67,7 @@ namespace rad {
 namespace {
 void life_start(int rank) {
 #ifdef BRL_PPC_LIFE
-    (void)rank;   /* ppc::link_start runs ppc::rank_life_start itself (ppc5-life 1d744a79) */
+    (void)rank;   /* ppc::link_start runs ppc::rank_life_start itself */
 #else
     if (rank > 0) ppc::shield_console_interrupt();
 #endif
@@ -133,37 +137,33 @@ int life_test_fail(int rank, int step) {
  * libref's host group (ref_collective_abort), every 5 ms for 5 s and every 50 ms after that, since
  * a peer still running can write a flag back down. The kernels then end with garbage within
  * milliseconds; the steps' fault polls and the job's abort stop every rank. It never runs before an
- * abort, and dies with the process. */
-static void ppc_gate_watch(ppc::Ctl* c, int rank) {
+ * abort. The engine joins the watcher before releasing the job link. */
+void Engine::ppc_gate_watch_start() {
 #if defined(_WIN32)
-    if (!c) return;
-    std::thread([c, rank] {
-        while (!c->aborted() && !ppc::link_abort_requested())
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        const auto t0 = std::chrono::steady_clock::now();
-        uint64_t generation;
-        long long words;
-        int broke;
-        {
-            const transport::View hooks;
-            generation = hooks->generation;
-            words = hooks->open_gates ? hooks->open_gates() : 0;
-            broke = hooks->abort_ref ? hooks->abort_ref() : 0;
+    if (!ppc_) return;
+    const int rank = cfg_.ppc_rank;
+    auto generation = std::make_shared<uint64_t>(0);
+    ppc_gate_watch_.start(ppc_, [rank, generation](bool first) -> bool {
+        if (first) {
+            long long words = 0;
+            int broke = 0;
+            {
+                const transport::View hooks;
+                *generation = hooks->generation;
+                words = hooks->open_gates ? hooks->open_gates() : 0;
+                broke = hooks->abort_ref ? hooks->abort_ref() : 0;
+            }
+            RAD_WARN("process-per-card: rank %d: the job was aborted; its collective waits are opened "
+                     "(%lld mailbox flag words%s), so a pass inside a collective ends now", rank, words,
+                     broke ? ", the host group broken" : "");
+            return true;
         }
-        RAD_WARN("process-per-card: rank %d: the job was aborted; its collective waits are opened "
-                 "(%lld mailbox flag words%s), so a pass inside a collective ends now", rank, words,
-                 broke ? ", the host group broken" : "");
-        for (;;) {
-            const bool early = std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5);
-            std::this_thread::sleep_for(std::chrono::milliseconds(early ? 5 : 50));
-            const transport::View hooks;
-            if (hooks->generation != generation) return;
-            if (hooks->open_gates) (void)hooks->open_gates();
-            if (hooks->abort_ref) (void)hooks->abort_ref();
-        }
-    }).detach();
-#else
-    (void)c; (void)rank;
+        const transport::View hooks;
+        if (hooks->generation != *generation) return false;
+        if (hooks->open_gates) (void)hooks->open_gates();
+        if (hooks->abort_ref) (void)hooks->abort_ref();
+        return true;
+    });
 #endif
 }
 
@@ -179,7 +179,7 @@ int Engine::ppc_leader_check() {
 
 /* What every rank of a job must share for the collectives to pair: the model, the shapes and the
  * environment the plugins and libr4d read (audit CO8). Rank-specific variables are left out. */
-static uint64_t ppc_config_hash(const Config& c) {
+static uint64_t ppc_config_seed(const Config& c) {
     uint64_t h = ppc::fnv1a(c.model.data(), c.model.size());
     const int64_t v[] = { c.tp, c.max_tok, c.max_seqs, c.max_ctx, c.n_spec,
                           (int64_t)c.deterministic, (int64_t)c.tp_wire_exact, c.prefix_cache_mib };
@@ -190,6 +190,11 @@ static uint64_t ppc_config_hash(const Config& c) {
         const int64_t s = 1;
         h = ppc::fnv1a(&s, sizeof s, h);
     }
+    return h;
+}
+
+static uint64_t ppc_config_hash(const Config& c) {
+    uint64_t h = ppc_config_seed(c);
     std::vector<std::string> env;
 #if defined(_WIN32)
     char* const block = GetEnvironmentStringsA();
@@ -211,7 +216,22 @@ static uint64_t ppc_config_hash(const Config& c) {
     return h;
 }
 
-int Engine::ppc_link_start() {
+int Engine::ppc_link_start() try {
+#if defined(_WIN32)
+    if (auto* launch = bound_rank::active.get()) {
+        // main already joined the frozen job. Never reopen from live settings
+        // or supply a missing mailbox switch for a bound child.
+        ppc_ = ppc::link_ctl();
+        if (!ppc_) return RAD_E_STATE;
+        if (ppc_->rank() != cfg_.ppc_rank || ppc_->world() != cfg_.tp || slot_base_ != -1 ||
+            !ranks_.empty() || reg_)
+            return bound_rank::fail(*ppc_, "engine entry", bound_rank::Error::Job);
+        life_start(cfg_.ppc_rank);
+        ppc_gate_watch_start();
+        return bound_rank::begin(*launch, *ppc_, cfg_, dev_ids_, ppc_config_seed(cfg_));
+    }
+    if (bound_rank::requested()) return ppc::rank_fault(RAD_E_STATE, ppc::kStartStep);
+#endif
     const char* job = std::getenv(ppc::kEnvJob);
     if (!job || !*job || !ppc::valid_job_id(job)) {
         RAD_ERR("--ppc-rank %d: %s does not name a job (the supervisor sets it)", cfg_.ppc_rank,
@@ -235,7 +255,7 @@ int Engine::ppc_link_start() {
         return RAD_E_INVAL;
     }
 #endif
-    if (!ppc::link_ctl()) RAD_TRY(ppc::link_start(job, cfg_.ppc_rank, cfg_.tp));
+    if (!ppc::link_ctl()) RAD_TRY(ppc_owned_link_.start(job, cfg_.ppc_rank, cfg_.tp));
     ppc_ = ppc::link_ctl();
     if (!ppc_ || ppc_->rank() != cfg_.ppc_rank || ppc_->world() != cfg_.tp) {
         RAD_ERR("process-per-card: this process's job link is rank %d of %d, not rank %d of %d",
@@ -243,7 +263,11 @@ int Engine::ppc_link_start() {
         return RAD_E_STATE;
     }
     life_start(cfg_.ppc_rank);
-    ppc_gate_watch(ppc_, cfg_.ppc_rank);
+    ppc_gate_watch_start();
+#if defined(_WIN32)
+    if (ppc_->header()->launch_bytes.load(std::memory_order_acquire))
+        return bound_rank::fail(*ppc_, "unbound IDENT", bound_rank::Error::Implementation);
+#endif
     ppc_->set_state(ppc::kRankAgreeing);
     int who = -1;
     if (const int st = ppc_->agree_equal("ident.config", ppc_config_hash(cfg_), &who); st < 0) {
@@ -255,6 +279,11 @@ int Engine::ppc_link_start() {
     RAD_INFO("process-per-card: rank %d of %d (job %s), one card in this process", cfg_.ppc_rank,
              cfg_.tp, job);
     return RAD_OK;
+} catch (...) {
+    /* A direct caller may catch before destroying the engine. Wake peers
+     * immediately even if creating the gate thread itself failed. */
+    if (auto* owned = ppc_owned_link_.get()) owned->startup_exception();
+    throw;
 }
 
 size_t Engine::pos_of(const Rank& r) const {
@@ -273,6 +302,22 @@ Engine::Rank& Engine::rank_by_index(int index) {
 
 int Engine::ppc_agree_min(const char* tag, int64_t* v) {
     if (!ppc_) return RAD_OK;
+#if defined(_WIN32)
+    // The first reduction in declare() is unconditional for PPC. The actual
+    // claim, rank and plugin registry now exist. Complete both IDENT rounds
+    // before plan.shard_bw, plan.shard and any collective initialization.
+    if (auto* launch = bound_rank::active.get(); launch &&
+        launch->phase != bound_rank::Launch::Phase::Agreed) {
+        if (!tag || std::strcmp(tag, "plan.shard_bw") || !reg_ || ranks_.size() != 1 ||
+            !ranks_.front() || !file_ || side_ || ext_ ||
+            file_->size() != launch->frozen.model_bytes())
+            return bound_rank::fail(*ppc_, "first reduction", bound_rank::Error::Incomplete);
+        const auto* arch = reg_->plugin(plugins_.arch_plugin);
+        RAD_TRY(bound_rank::finish(*launch, *ppc_, cfg_, ranks_.front()->index,
+                                  ranks_.front()->device, slot_base_, reg_->plugins(),
+                                  arch ? static_cast<HMODULE>(arch->handle) : nullptr));
+    }
+#endif
     int64_t o = *v;
     RAD_TRY(ppc_->agree_min(tag, *v, &o));
     *v = o;
@@ -410,6 +455,11 @@ int Engine::ppc_admit(int64_t pool, int64_t pinned_other, int64_t ram_store, int
  * collective runs. */
 int Engine::ppc_agree_program() {
     if (!ppc_ || ranks_.empty()) return RAD_OK;
+#if defined(_WIN32)
+    if (const auto* launch = bound_rank::active.get(); launch &&
+        (launch->phase != bound_rank::Launch::Phase::Agreed || launch->rejected.load()))
+        return bound_rank::fail(*ppc_, "program before IDENT", bound_rank::Error::Incomplete);
+#endif
     const Program& P = ranks_[0]->program;
     uint64_t h = 0xcbf29ce484222325ull;
     const int64_t counts[3] = { (int64_t)P.ops.size(), (int64_t)P.buffers.size(),
@@ -427,8 +477,24 @@ int Engine::ppc_agree_program() {
     }
     int who = -1;
     if (const int st = ppc_->agree_equal("declare.program", h, &who); st < 0) {
-        RAD_ERR("process-per-card: rank %d declared a different program, or selected other kernels, "
-                "than rank 0; every rank must declare the same collectives in the same order", who);
+        // Log only the selected implementation and its shape band on a
+        // mismatch. Never relax the agreement for uneven local slices.
+        if (std::getenv("BRILLIANCE_PPC_TRACE_PROGRAM")) {
+            for (size_t i = 0; i < P.ops.size(); ++i) {
+                const auto& op = P.ops[i];
+                for (const Band& b : op.bands) {
+                    for (int dm = 0; dm < RAD_N_DOMAINS; ++dm) {
+                        const auto* row = b.dom[dm].row;
+                        RAD_INFO("PPC program %zu %s %lld %d %s %s", i, op.op.c_str(),
+                                 static_cast<long long>(b.hi), dm, row ? row->plugin.c_str() : "-",
+                                 row && row->info && row->info->name ? row->info->name : "-");
+                    }
+                }
+            }
+        }
+        if (who >= 0)
+            RAD_ERR("process-per-card: rank %d declared a different program, or selected other kernels, "
+                    "than rank 0; every rank must declare the same collectives in the same order", who);
         return st;
     }
     return RAD_OK;
@@ -541,6 +607,11 @@ int Engine::follow() {
             return RAD_E_STATE;
         }
     }
+#if defined(_WIN32)
+    // The follower consumes its ring here, bypassing rank_loop. Slot zero
+    // holds the global rank assigned to this process.
+    auto binding = os::bind_rank_thread(index, cfg_.tp, ppc_->header()->rank[0].pid.load());
+#endif
     ppc_->set_state(ppc::kRankServing);
     RAD_INFO("process-per-card: rank %d follows the leader's steps", index);
     if (startup_watch_) startup_watch_.reset();
@@ -567,6 +638,9 @@ int Engine::follow() {
         const uint8_t* src = nullptr;
         uint16_t type = 0;
         int64_t n = 0;
+#if defined(_WIN32)
+        binding.check("ring");
+#endif
         int st = ppc_->ring_next(&src, &type, &n, 0, idle);
         if (st == RAD_E_CANCELLED) {
             RAD_ERR("process-per-card: rank %d: the job was aborted; leaving", index);
@@ -611,9 +685,10 @@ int Engine::follow() {
             break;
         }
         const RadBatch* b = follower_batch();
-        if (!b || b->step != h.step) {
-            RAD_ERR("rank %d: step record %llu names step %d, but this rank's batch is step %d", index,
-                    (unsigned long long)h.seq, (int)h.step, b ? b->step : -1);
+        if (!b || b->step != h.step || b->draft_pass != h.draft_pass) {
+            RAD_ERR("rank %d: record %llu names step %d pass %d, batch has step %d pass %d", index,
+                    (unsigned long long)h.seq, (int)h.step, (int)h.draft_pass,
+                    b ? b->step : -1, b ? (int)b->draft_pass : 0);
             fail(RAD_E_STATE, h.step);
             break;
         }
@@ -622,6 +697,9 @@ int Engine::follow() {
             if (r.mover.pacing()) r.mover.pace_begin(r.ctx.n_route_layers());
         }
         int s = h.kind == ppc::kCmdSampler ? RAD_OK : r.ctx.run_step(b);
+#if defined(_WIN32)
+        binding.check("model");
+#endif
         if (s < 0) RAD_ERR("rank %d step %d: %s", index, b->step, r.ctx.step_error());
         ++passes;
         if (b->n_out > 0 && h.kind != ppc::kCmdModel) {
@@ -635,7 +713,7 @@ int Engine::follow() {
                 break;
             }
             bool skip = false;
-            const int ls = r.sampler.load_packet(src, n, ppc_samp_seq_ + 1, &skip);
+            const int ls = r.sampler.load_packet(src, n, ppc_samp_seq_ + 1, &skip, b);
             ppc_->ring_done();
             if (ls < 0) { fail(ls, h.step); break; }
             ++ppc_samp_seq_;
@@ -650,7 +728,7 @@ int Engine::follow() {
             tiering_dispatch(r, b->step, b->n_tok > b->n_seq);
         if (s < 0) { fail(s, h.step); break; }
     }
-    /* Whatever this rank enqueued finishes before it leaves. */
+    /* Sync the primary stream here. The gate watch stays armed through all lanes in ~Engine. */
     (void)rad_stream_sync(r.ctx.stream());
     std::string kinds;
     for (int k = 0; k < 7; ++k)
@@ -680,6 +758,9 @@ void Engine::plan_figures_write(int status) {
     if (!plan_fig_.admitted && plan_fig_.refusal.empty())
         plan_fig_.refusal = status < 0 && status != RAD_E_CANCELLED ? rad_strerror(status) : "refused";
     if (plan_fig_.admitted) plan_fig_.refusal.clear();
+    /* Brilliance (BRT W2 T3): the optional plan report, stating the verdict just set; empty (and
+     * every byte of the file as before) when it is not written. */
+    plan_report_attach();
     const int first = ranks_.empty() ? std::max(cfg_.ppc_rank, 0) : ranks_[0]->index;
     const std::string path = std::string(base) + ".rank" + std::to_string(first) + ".json";
     const std::string text = ppc::plan_figures_json(plan_fig_);

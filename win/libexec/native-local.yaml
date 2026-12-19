@@ -1,0 +1,13 @@
+# Local container with no preset. The launcher supplies the exact file via -Model.
+server:
+  host: 127.0.0.1
+  port: 8000
+scheduler:
+  load-timeout: 1200s
+models:
+  local-model:
+    model: native-local-requires-model.rad
+    tp: 1
+    max-num-seqs: 1
+    max-model-len: 8192
+    num-speculative-tokens: 0

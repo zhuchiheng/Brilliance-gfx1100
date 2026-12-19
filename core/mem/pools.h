@@ -192,7 +192,7 @@ public:
      * Nothing else may be put in `host_pool_ro`: only memory the host writes before the kernels
      * reading it are queued and that no kernel, copy engine or host thread writes while they run.
      * The mailboxes, stream control words, staging rings and done flags are not Pools memory and
-     * keep their own kinds (win/investigations/TP2-HANG-LEDGER.md: the lost-write area).
+     * keep their own kinds: they are where the two-card hang's lost host writes were seen.
      *
      * Returns RAD_OK at once when nothing is deferred. On a refused allocation, the shortfall is
      * recorded on the pool by name, as configure() records one, and RAD_E_NOMEM is returned. */

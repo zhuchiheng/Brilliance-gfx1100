@@ -34,8 +34,9 @@ public:
     /* Grants a claim per card of at least `ask.need`, blocking until it is free on every card of
      * the ask. The claim is at most `want` unless the model's configuration fixes it. RAD_OK with
      * *grant set, or an error with *why naming what is in the way (models that may not leave, a
-     * card too small). */
-    virtual int grant(const VramAsk& ask, int64_t* grant, std::string* why) = 0;
+     * card too small). Only an actual card shortfall warrants the VRAM hint. Cancellation and
+     * exclusive-group conflicts can also return RAD_E_NOMEM. */
+    virtual int grant(const VramAsk& ask, int64_t* grant, std::string* why, bool* vram_shortfall) = 0;
 
     /* Room for `bytes` of host memory the engine will pin beyond the pools the fleet already counted
      * (the tables placed in host memory), made and waited for as for a load's pools, and counted

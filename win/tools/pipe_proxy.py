@@ -22,7 +22,7 @@ first), and the other stage's connection is closed so it cancels too.
 Usage (win\\tools\\serve-pipe.ps1 starts it hidden):
   python pipe_proxy.py --port 8000 --first 8001 --last 8002 [--listen 127.0.0.1] [--log FILE]
 
-Loopback only unless --listen says otherwise (the manager's word, 2026-12-07). Standard library only.
+Loopback only unless --listen says otherwise. Standard library only.
 """
 
 import argparse

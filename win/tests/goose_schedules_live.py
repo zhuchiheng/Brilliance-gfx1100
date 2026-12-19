@@ -255,10 +255,14 @@ def check_external(goose, lean, root, port, provider, edge=None, evidence=None):
             assert api(server, "/run-now", {"id": new_id})["accepted"]
             assert provider.requested.wait(10), detail(server, new_id)
             assert "todo__todo_write" in {tool["function"]["name"] for tool in provider.requests[-1].get("tools", [])}
-            assert api(server, "/cancel-run", {"id": new_id})["cancellation_requested"]
-            assert manual(server, new_id, "cancelled", "unknown")["state"] == "cancelled"
+            active = detail(server, new_id)["active"]
+            assert active["session_id"] and not active["can_cancel"], active
+            api(server, "/cancel-run", {"id": new_id}, expected=400)
+            api(server, "/cancel-run", {"id": new_id, "session_id": active["session_id"]}, expected=400)
+            assert detail(server, new_id)["active"]["running"]
         finally:
             provider.reply.set()
+        assert manual(server, new_id, "completed", "unknown")["state"] == "completed"
         assert api(server, "/delete", {"id": new_id})["deleted"] == new_id and not api(server)["jobs"]
         print("RESULT schedules-edit-replace-cancel-delete pass", flush=True)
 

@@ -173,8 +173,13 @@ if(R4D_EMU_BUILT)
                        r4d_emu_norm r4d_emu_escale r4d_emu_qsa r4d_emu_lora r4d_emu_f32 r4d_emu_mhc
                        r4d_emu_kda r4d_emu_moefuse r4d_emu_kvres r4d_emu_kvi6r
                        r4d_emu_dsa r4d_emu_lili r4d_emu_vit r4d_emu_sconv r4d_emu_l2clip r4d_emu_rel r4d_emu_attnres
-                       r4d_emu_inkling r4d_emu_ds41mr r4d_emu_kvr r4d_emu_mla_sink
+                       r4d_emu_inkling r4d_emu_ds41mr r4d_emu_kvr
                        PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
+  # The MLA sink attention (every form, the verify rows, the stable suite, the edges at 64 heads):
+  # one thread through the emulator and no time check of its own, so ctest's limit is the only one
+  # machine load can move. It failed beside a second suite and passed alone (2026-12) under
+  # RAD_TEST_TIMEOUT (120 s); 600 s, as r4d_emu_mla.
+  set_tests_properties(r4d_emu_mla_sink PROPERTIES LABELS "r4d_emu" TIMEOUT 600)
   # The expand, q pack and expand rows cases run the f64 references at the card geometry:
   # a few minutes on the emulator (the matrix row cases run in well under RAD_TEST_TIMEOUT).
   set_tests_properties(r4d_emu_mla PROPERTIES LABELS "r4d_emu" TIMEOUT 600)
@@ -194,6 +199,22 @@ if(R4D_EMU_BUILT)
   # QSA selection at serving sizes, seeded: about 15 s.
   add_test(NAME r4d_emu_qsa_sweep COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_qsa sweep 100)
   set_tests_properties(r4d_emu_qsa_sweep PROPERTIES LABELS "r4d_emu;slow" TIMEOUT 900)
+endif()
+
+# ================================================================== ERNIE-5.5's shared quantiser
+#
+# Use the same shared source that the ERNIE overlay stages from libr4d.
+# test_qaf8.cpp holds the 8-byte loads to the element loads byte for byte in every form.
+rad_add_emu_suite(ernie55_emu
+  SUITE_DIR   ${R4D_EMU}/ernie55
+  SHARED_DIR  ${R4D_EMU}
+  BACKEND_DIR ${R4D_DIR}
+  HIP_SOURCES ${R4D_DIR}/r4d_quant_act_fp8.hip
+  TESTS       qaf8
+  OUT_BUILT   ERNIE55_EMU_BUILT)
+if(ERNIE55_EMU_BUILT)
+  add_test(NAME ernie55_emu_qaf8 COMMAND ${CMAKE_BINARY_DIR}/tests/ernie55_emu_qaf8)
+  set_tests_properties(ernie55_emu_qaf8 PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
 endif()
 
 # ================================================================== libhalo on the emulator

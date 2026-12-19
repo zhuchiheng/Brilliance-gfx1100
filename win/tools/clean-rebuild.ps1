@@ -81,7 +81,7 @@ if ($Compare) {
   # The binaries' host code differs by timestamp and path; their GPU code must not, translation unit by
   # translation unit, except the one unit built with VOPD (libr4d's multi-row GGML forms, R4D_MR_VOPD),
   # whose pairing is not deterministic and whose bytes the RC's --mrcheck gate checks on a card instead
-  # (win\tools\devcode_compare.py; RELEASE-PROCESS.md).
+  # (win\tools\devcode_compare.py).
   $py = Join-Path $Dest '.toolchain\python\python.exe'
   $dc = & $py -I (Join-Path $Dest 'win\tools\devcode_compare.py') ([IO.Path]::GetFullPath($Compare)) $zip.FullName 2>&1
   $dcrc = $LASTEXITCODE

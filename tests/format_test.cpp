@@ -13,6 +13,10 @@
 #include "format/imatrix.h"
 #include "format/safetensors.h"
 #include "format/checkpoint.h"
+#include "device/device.h"
+#include "mem/tower_share.h"
+#include "mem/disk_tower.h"
+#include "sched/encoder_drain.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -22,6 +26,9 @@
 #include <functional>
 #include <signal.h>
 #include <string>
+#include <thread>
+#include <atomic>
+#include <chrono>
 #if defined(_WIN32)
 #include "os/os.h"   /* Brilliance: no fork or flock here; the cases that use them say what runs */
 /* Brilliance: declared as <windows.h> and <psapi.h> declare them, which this test does not include. */
@@ -929,6 +936,476 @@ TEST(a_shared_table_file_goes_when_its_holders_leave_together) {
     CHECK_EQ(::access(lock_path.c_str(), F_OK), 0);
     table_share_close(&r);
     CHECK(::access(path.c_str(), F_OK) != 0);
+}
+
+namespace {
+
+/* A container holding the two tower weights after `lead` bytes of another weight, so the towers
+ * lie at other offsets of another file; `flip` (when not -1) changes that byte of the second tower
+ * weight, whose rows are 128 bytes. */
+std::string write_towers(const char* stem, int64_t lead, int64_t flip) {
+    const std::string p = radtest::tmp_path(stem);
+    RadWriter w;
+    CHECK_OK(w.begin(p.c_str()));
+    w.set_arch("radtest");
+    const RadWriter::Weight pre = mkw("token_embd.weight", plain_bf16(), lead / 128, 64, -1, -1, 0);
+    const RadWriter::Weight stem_w = mkw("v.patch_embd.weight", plain_bf16(), 32, 64, -1, -1, 0);
+    const RadWriter::Weight blk = mkw("v.blk.0.attn.weight", plain_bf16(), 64, 64, 0, -1, 0);
+    const Planes pp = planes_of(pre, 9), sp = planes_of(stem_w, 4);
+    Planes bp = planes_of(blk, 5);
+    if (flip >= 0) bp.bytes[0][(size_t)flip] ^= 1;
+    CHECK(w.add_weight(pre, pp.ptr.data()) >= 0);
+    CHECK(w.add_weight(stem_w, sp.ptr.data()) >= 0);
+    CHECK(w.add_weight(blk, bp.ptr.data()) >= 0);
+    CHECK_OK(w.finish());
+    return p;
+}
+
+/* The two tower weights as a program declares them, unsharded and stored as they lie, in the
+ * order given. */
+Program tower_program(std::initializer_list<const char*> sources) {
+    Program prog;
+    prog.weights.emplace_back();
+    for (const char* src : sources) {
+        WeightInfo w;
+        w.name = std::string("decl.") + src;
+        w.source = src;
+        w.enc = plain_bf16();
+        w.enc_known = true;
+        w.decl.rank = 2;
+        w.decl.shape[0] = std::strcmp(src, "v.patch_embd.weight") == 0 ? 32 : 64;
+        w.decl.shape[1] = 64;
+        w.sel[0] = 0;
+        w.n_sel = 1;
+        w.sel_rows[0] = w.decl.shape[0];
+        w.sel_cols[0] = 64;
+        w.stored_dtype = RAD_BF16;
+        w.stored_rank = 2;
+        w.stored_shape[0] = w.decl.shape[0];
+        w.stored_shape[1] = 64;
+        w.stored_bytes = w.decl.shape[0] * 64 * 2;
+        prog.weights.push_back(w);
+    }
+    return prog;
+}
+
+int64_t host_mapped_bytes() {
+    int64_t n = 0;
+    rad_dev_alloc_totals(RAD_MEM_HOST_MAPPED, &n, nullptr);
+    return n;
+}
+
+}  /* namespace */
+
+TEST(disk_towers_read_only_when_bound_and_withdraw_after_the_stream_drains) {
+    RadFile file;
+    REQUIRE_OK(file.open(write_towers("disk-tower", 8 << 10, -1).c_str()));
+    Program p = tower_program({"v.patch_embd.weight", "v.blk.0.attn.weight"});
+    for (auto& w : p.weights) w.decl.access = RAD_ACCESS_PER_REQUEST;
+    DiskTower t;
+    const auto held = host_mapped_bytes();
+    REQUIRE_OK(t.plan(p, file, {2, 1}));
+    CHECK_EQ(host_mapped_bytes(), held);
+    REQUIRE_EQ(t.slots.size(), 2u);
+    CHECK_EQ(t.payload, 12288);
+    CHECK_EQ(t.pins, int64_t(RAD_ALIGN_POOL));
+
+    struct Reader {
+        RadFile& file;
+        mutable int reads = 0;
+        int fail = 0;
+        int read_at(void* dst, int64_t bytes, int64_t offset) const {
+            if (++reads == fail) return RAD_E_IO;
+            return file.read_at(dst, bytes, offset);
+        }
+    } reader{file};
+    struct Publisher {
+        void* ptr[3]{};
+        int published = 0;
+        void publish_mapped(rad_weight h, void* address) {
+            if (address) ++published;
+            ptr[h] = address;
+        }
+    } pub;
+    std::vector<uint8_t> buffer(size_t(t.pins) + RAD_ALIGN_UNIT);
+    auto* base = buffer.data() + (RAD_ALIGN_UNIT - uintptr_t(buffer.data()) % RAD_ALIGN_UNIT) % RAD_ALIGN_UNIT;
+    static int releases;
+    releases = 0;
+    auto release = +[](void*, int kind) { CHECK_EQ(kind, RAD_MEM_HOST_MAPPED); ++releases; };
+    CHECK_EQ(t.fill(reader, base, t.pins - 1), RAD_E_STATE);
+    CHECK_EQ(reader.reads, 0);
+    reader.fail = 2;
+    {
+        DiskTowerPass pass(t, pub, release);
+        pass.host = base;
+        CHECK_EQ(pass.bind(reader, base), RAD_E_IO);
+        CHECK_EQ(pub.published, 0);
+    }
+    CHECK_EQ(releases, 1);
+    reader.fail = 0;
+    for (int i = 0; i < 2; ++i) {
+        {
+            DiskTowerPass pass(t, pub, release);
+            pass.host = base;
+            REQUIRE_OK(pass.bind(reader, base));
+            EncoderDrain drain(1, [&](size_t) {
+                CHECK(pub.ptr[1] && pub.ptr[2]);
+                CHECK_EQ(releases, i + 1);
+                return RAD_OK;
+            }, [] { std::terminate(); });
+            for (const auto& slot : t.slots)
+                CHECK(std::memcmp(pub.ptr[slot.weight], file.base() + slot.file_offset, size_t(slot.bytes)) == 0);
+            if (i == 0) drain.finish();   // second pass takes the early-return destructor path
+        }
+        CHECK(!pub.ptr[1] && !pub.ptr[2]);
+        CHECK_EQ(releases, i + 2);
+    }
+    CHECK_EQ(reader.reads, 6);
+    CHECK_EQ(pub.published, 4);
+    CHECK_EQ(host_mapped_bytes(), held);
+}
+
+TEST(disk_towers_refuse_non_direct_or_out_of_bounds_weights) {
+    RadFile file;
+    REQUIRE_OK(file.open(write_towers("disk-tower-bounds", 8 << 10, -1).c_str()));
+    Program p = tower_program({"v.patch_embd.weight"});
+    auto& w = p.weights[1];
+    w.decl.access = RAD_ACCESS_PER_REQUEST;
+    DiskTower t;
+    CHECK(!t.append(1, w, {UINT64_MAX, 4096}, 4096, 8192));
+    CHECK(!t.append(1, w, {4096, 4096}, 4096, 8191));
+    CHECK(!t.append(1, w, {0, 4096}, 4096, 8192));
+    CHECK(!t.append(1, w, {4096, 4095}, 4096, 8192));
+    CHECK_EQ(t.plan(p, file, {1, 1}), RAD_E_STATE);
+    w.identity = false;
+    CHECK_EQ(t.plan(p, file, {1}), RAD_E_UNSUPPORTED);
+    w.identity = true;
+    w.sel[0] = RAD_ENC_MAX_PLANES;
+    CHECK_EQ(t.plan(p, file, {1}), RAD_E_UNSUPPORTED);
+}
+
+/* --vision-tower-placement ram: the id names what the towers are made of, not where, so two
+ * containers holding the same towers at other offsets name one allocation, laid out alike
+ * whatever order their programs declare the towers in, and so do two ranks that both hold them
+ * whole. The digest of the planes tells a container whose towers differ in one byte apart. */
+TEST(towers_are_named_by_what_they_hold_and_told_apart_by_their_bytes) {
+    RadFile a, b, c;
+    REQUIRE_EQ(a.open(write_towers("towers-a", 8 << 10, -1).c_str()), (int)RAD_OK);
+    REQUIRE_EQ(b.open(write_towers("towers-b", 64 << 10, -1).c_str()), (int)RAD_OK);
+    REQUIRE_EQ(c.open(write_towers("towers-c", 64 << 10, 100).c_str()), (int)RAD_OK);
+    CHECK(a.find("v.blk.0.attn.weight")->offset != b.find("v.blk.0.attn.weight")->offset);
+
+    const Program pa = tower_program({ "v.patch_embd.weight", "v.blk.0.attn.weight" });
+    const Program pb = tower_program({ "v.blk.0.attn.weight", "v.patch_embd.weight" });
+    std::vector<TowerLayout> la, lb, lc, r0, r1;
+    std::string why;
+    REQUIRE_EQ(tower_layouts(pa, { 1, 2 }, &a, 1, 0, &la, &why), (int)RAD_OK);
+    REQUIRE_EQ(tower_layouts(pb, { 1, 2 }, &b, 1, 0, &lb, &why), (int)RAD_OK);
+    REQUIRE_EQ(tower_layouts(pb, { 1, 2 }, &c, 1, 0, &lc, &why), (int)RAD_OK);
+    REQUIRE_EQ(la.size(), (size_t)1);
+    REQUIRE_EQ(lb.size(), (size_t)1);
+    REQUIRE_EQ(lc.size(), (size_t)1);
+    CHECK_EQ(la[0].id, lb[0].id);
+    CHECK_EQ(lc[0].id, lb[0].id);
+    CHECK_EQ(la[0].bytes, lb[0].bytes);
+    REQUIRE_EQ(la[0].at.size(), (size_t)2);
+    for (const auto& x : la[0].at)
+        for (const auto& y : lb[0].at)
+            if (pa.weights[x.first].source == pb.weights[y.first].source)
+                CHECK_EQ(x.second, y.second);
+    const uint64_t da = tower_digest(la[0].planes), db = tower_digest(lb[0].planes),
+                   dc = tower_digest(lc[0].planes);
+    CHECK_EQ(da, db);
+    CHECK(dc != db);
+
+    /* Two ranks holding the towers whole lay them out as one. */
+    REQUIRE_EQ(tower_layouts(pa, { 1, 2 }, &a, 2, 0, &r0, &why), (int)RAD_OK);
+    REQUIRE_EQ(tower_layouts(pa, { 1, 2 }, &a, 2, 1, &r1, &why), (int)RAD_OK);
+    REQUIRE_EQ(r0.size(), (size_t)1);
+    REQUIRE_EQ(r1.size(), (size_t)1);
+    CHECK_EQ(r0[0].id, r1[0].id);
+
+    /* Without a container to name them by, towers are never shared. */
+    std::vector<TowerLayout> own;
+    REQUIRE_EQ(tower_layouts(pa, { 1, 2 }, nullptr, 1, 0, &own, &why), (int)RAD_OK);
+    REQUIRE_EQ(own.size(), (size_t)1);
+    CHECK(own[0].id.empty());
+    CHECK_EQ(own[0].bytes, la[0].bytes);
+}
+
+/* Under tensor parallelism a tower weight the ranks split (a text encoder's linears, a
+ * modulation projection) is a share of each rank's own: the weights every rank holds whole are
+ * one allocation for both ranks, each rank's shares another, and a share's digest reads only the
+ * bytes that rank loads, so a byte of the other rank's half leaves it unchanged. */
+TEST(towers_tensor_parallelism_cuts_are_per_rank_and_hashed_as_loaded) {
+    RadFile a, b;
+    REQUIRE_EQ(a.open(write_towers("towers-tp-a", 8 << 10, -1).c_str()), (int)RAD_OK);
+    REQUIRE_EQ(b.open(write_towers("towers-tp-b", 8 << 10, 40 * 128 + 6).c_str()), (int)RAD_OK);
+    Program prog = tower_program({ "v.patch_embd.weight", "v.blk.0.attn.weight" });
+    WeightInfo& cut = prog.weights[2];
+    cut.decl.shard = RAD_SHARD_ROW;
+    cut.decl.shape[0] = cut.sel_rows[0] = cut.stored_shape[0] = 32;
+    cut.stored_bytes = 32 * 64 * 2;
+
+    std::vector<TowerLayout> r[2], f[2];
+    std::string why;
+    for (int i = 0; i < 2; ++i) {
+        REQUIRE_EQ(tower_layouts(prog, { 1, 2 }, &a, 2, i, &r[i], &why), (int)RAD_OK);
+        REQUIRE_EQ(tower_layouts(prog, { 1, 2 }, &b, 2, i, &f[i], &why), (int)RAD_OK);
+        REQUIRE_EQ(r[i].size(), (size_t)2);
+        REQUIRE_EQ(f[i].size(), (size_t)2);
+    }
+    /* [0] is held whole, [1] this rank's shares. */
+    CHECK_EQ(r[0][0].id, r[1][0].id);
+    CHECK(r[0][1].id != r[1][1].id);
+    CHECK_EQ(r[0][1].bytes, cut.stored_bytes);
+    for (int i = 0; i < 2; ++i) {
+        int64_t hashed = 0;
+        for (const auto& p : r[i][1].planes) hashed += p.second;
+        CHECK_EQ(hashed, cut.stored_bytes);
+        CHECK_EQ(tower_digest(r[i][0].planes), tower_digest(f[i][0].planes));
+    }
+    CHECK_EQ(tower_digest(r[0][1].planes), tower_digest(f[0][1].planes));
+    CHECK(tower_digest(r[1][1].planes) != tower_digest(f[1][1].planes));
+}
+
+#if defined(_WIN32)
+TEST(private_tower_owns_one_cold_layout_through_last_drop) {
+    const std::string id = "aaaa1111bbbb2222";
+    const int64_t before = host_mapped_bytes(), n = 1 << 20;
+    TowerExclusive first;
+    TowerExclusive::Snapshot sample;
+    CHECK(!first.ready() && !first.snapshot(id, sample) && !first.drop_last());
+    REQUIRE(first.acquire(id, 0, n) == RAD_OK);
+    REQUIRE(first.snapshot(id, sample));
+    CHECK(sample.serial && sample.digest == 0 && sample.holders == 1 && !sample.ready);
+    CHECK(sample.entry == first.hold().entry.get() && sample.base == first.hold().base);
+    CHECK(first.hold().fill && sample.bytes == n && host_mapped_bytes() == before + n);
+    const auto serial = sample.serial;
+    CHECK(!tower_share_held(id) && !tower_share_held(id, 0));
+    CHECK(!first.snapshot("bbbb1111aaaa2222", sample) && !sample.base && !sample.serial);
+    TowerHold other;
+    std::string why;
+    for (uint64_t digest : {0u, 1u}) {
+        TowerExclusive second;
+        CHECK(second.acquire(id, digest, n) == RAD_E_STATE);
+        CHECK(tower_share_acquire(id, digest, n, &other, &why) == RAD_E_STATE);
+        CHECK(!other.entry && !why.empty());
+    }
+    {
+        TowerHold borrowed = first.hold();
+        tower_share_ready(&borrowed);
+        tower_share_release(&borrowed);
+        CHECK(!first.ready() && !first.snapshot(id, sample) && !first.drop_last());
+        CHECK(tower_share_freed_by({borrowed}) == 0);
+    }
+    REQUIRE(first.ready());
+    CHECK(!first.ready() && !first.hold().fill);
+    REQUIRE(first.snapshot(id, sample));
+    CHECK(sample.ready && sample.serial == serial && sample.holders == 1);
+    CHECK(tower_share_acquire(id, 0, n, &other, &why) == RAD_E_STATE);
+    std::weak_ptr<TowerEntry> weak = first.hold().entry;
+    CHECK(first.drop_last() && weak.expired() && !first.drop_last());
+    CHECK(!first.hold().entry && !first.snapshot(id, sample));
+    CHECK(first.acquire(id, 0, n) == RAD_E_STATE);
+    CHECK_EQ(host_mapped_bytes(), before);
+    {
+        TowerExclusive fresh;
+        REQUIRE(fresh.acquire(id, 0, n) == RAD_OK);
+        REQUIRE(fresh.snapshot(id, sample));
+        CHECK(!sample.ready && sample.serial > serial);
+        // Destructor withdraws an unfinished fill.
+    }
+    CHECK_EQ(host_mapped_bytes(), before);
+}
+
+TEST(private_tower_cannot_borrow_an_ordinary_layout) {
+    const std::string id = "aaaa1111bbbb3333";
+    const int64_t before = host_mapped_bytes(), n = 1 << 20;
+    TowerHold normal, other;
+    std::string why;
+    REQUIRE(tower_share_acquire(id, 7, n, &normal, &why) == RAD_OK);
+    TowerExclusive first, second;
+    CHECK(first.acquire(id, 8, n) == RAD_E_STATE);
+    tower_share_ready(&normal);
+    CHECK(second.acquire(id, 7, n) == RAD_E_STATE);
+    CHECK(tower_share_acquire(id, 7, n + 1, &other, &why) == RAD_E_STATE);
+    CHECK(!other.entry && !why.empty());
+    REQUIRE(tower_share_acquire(id, 7, n, &other, &why) == RAD_OK);
+    CHECK(other.base == normal.base && !other.fill);
+    tower_share_release(&normal);
+    tower_share_release(&other);
+    CHECK_EQ(host_mapped_bytes(), before);
+    TowerExclusive cold;
+    REQUIRE(cold.acquire(id, 8, n) == RAD_OK);
+    CHECK(cold.drop_last());
+    CHECK_EQ(host_mapped_bytes(), before);
+}
+#endif
+
+/* Engines of one process holding the same towers hold one pinned allocation, pinned and charged
+ * once: the second waits for the first's fill and reads it, releasing one holder frees nothing,
+ * and the last frees it. Towers of other bytes get their own. */
+TEST(identical_towers_are_pinned_once_and_freed_by_the_last_holder) {
+    const int64_t n = 4 << 20;
+    const std::string id = "0123456789abcdef";
+    const int64_t before = host_mapped_bytes();
+    std::string why;
+
+    TowerHold a;
+    CHECK_OK(tower_share_acquire(id, 7, n, &a, &why));
+    REQUIRE(a.fill && a.base);
+    CHECK(tower_share_held(id));
+    CHECK(tower_share_held(id, 7));
+    CHECK(!tower_share_held(id, 8));
+    CHECK_EQ(host_mapped_bytes(), before + n);
+
+    /* A second engine arriving during the fill waits for it, then reads what it wrote. */
+    TowerHold b;
+    int b_st = RAD_E_STATE;
+    std::string b_why;
+    std::atomic<bool> b_done{ false };
+    std::thread second([&] {
+        b_st = tower_share_acquire(id, 7, n, &b, &b_why);
+        b_done = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(!b_done);
+    std::memset(a.base, 0x5a, (size_t)n);
+    tower_share_ready(&a);
+    second.join();
+    CHECK_OK(b_st);
+    CHECK(b.base == a.base && !b.fill);
+    CHECK_EQ(b.base[n - 1], (uint8_t)0x5a);
+    CHECK_EQ(host_mapped_bytes(), before + n);
+    CHECK_EQ(tower_share_freed_by({ a }), 0);
+    CHECK_EQ(tower_share_freed_by({ a, b }), 0);
+
+    /* Other bytes, the same layout: a copy of their own. */
+    TowerHold c;
+    CHECK_OK(tower_share_acquire(id, 8, n, &c, &why));
+    CHECK(c.fill && c.base != a.base);
+    CHECK_EQ(host_mapped_bytes(), before + 2 * n);
+    tower_share_ready(&c);
+    tower_share_release(&c);
+    CHECK_EQ(host_mapped_bytes(), before + n);
+
+    tower_share_release(&a);
+    CHECK_EQ(host_mapped_bytes(), before + n);
+    CHECK(tower_share_held(id, 7));
+    CHECK_EQ(tower_share_freed_by({ b }), n);
+    tower_share_release(&b);
+    CHECK_EQ(host_mapped_bytes(), before);
+    CHECK(!tower_share_held(id));
+}
+
+/* A filler that leaves before its towers are complete (a failed load) withdraws them: the engine
+ * waiting for them never reads the half-filled memory, and fills its own instead. */
+TEST(towers_a_failed_load_leaves_half_filled_are_never_read) {
+    const int64_t n = 2 << 20;
+    const std::string id = "fedcba9876543210";
+    const int64_t before = host_mapped_bytes();
+    std::string why;
+    TowerHold a, b;
+    CHECK_OK(tower_share_acquire(id, 1, n, &a, &why));
+    REQUIRE(a.fill);
+    int b_st = RAD_E_STATE;
+    std::string b_why;
+    std::thread second([&] { b_st = tower_share_acquire(id, 1, n, &b, &b_why); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    tower_share_release(&a);
+    second.join();
+    CHECK_OK(b_st);
+    CHECK(b.fill);
+    CHECK_EQ(host_mapped_bytes(), before + n);
+    tower_share_release(&b);
+    CHECK_EQ(host_mapped_bytes(), before);
+    CHECK(!tower_share_held(id));
+}
+
+/* Brilliance: the engine's ways out, replayed on tower_share as Engine calls it (hold_towers,
+ * withdraw_tower_fills when a load fails or is cancelled, the release in ~Engine at an unload or a
+ * stop), with the figures the Windows budget reads: the process's mapped allocations
+ * (rad_dev_alloc_totals, which Fleet::host_held sums; the pin ledger charges each allocation once)
+ * and what each engine's unload would free (tower_share_freed_by, which Engine::host_pinned_bytes
+ * adds). Model A has loaded; model B shares A's tower and is filling one of its own when its load
+ * is cancelled; then a stop ends A. */
+TEST(towers_cancel_and_stop_give_back_what_was_pinned_counted_once) {
+    const int64_t n = 4 << 20, m = 2 << 20;
+    const std::string shared = "1111222233334444", own = "5555666677778888";
+    const int64_t before = host_mapped_bytes();
+    std::string why;
+
+    /* A loads: it fills the tower and marks it ready; its unload would free all of it. */
+    std::vector<TowerHold> a(1);
+    CHECK_OK(tower_share_acquire(shared, 3, n, &a[0], &why));
+    REQUIRE(a[0].fill);
+    tower_share_ready(&a[0]);
+    CHECK(!a[0].fill);
+    CHECK_EQ(host_mapped_bytes(), before + n);
+    CHECK_EQ(tower_share_freed_by(a), n);
+
+    /* B starts: A's tower is held already, so it pins nothing new; its own tower is new. */
+    std::vector<TowerHold> b(2);
+    CHECK(tower_share_held(shared, 3));
+    CHECK(!tower_share_held(own));
+    CHECK_OK(tower_share_acquire(shared, 3, n, &b[0], &why));
+    CHECK(!b[0].fill && b[0].base == a[0].base);
+    CHECK_OK(tower_share_acquire(own, 9, m, &b[1], &why));
+    CHECK(b[1].fill);
+    CHECK_EQ(host_mapped_bytes(), before + n + m);
+    /* The process holds the shared tower once, and neither unload alone would free it. */
+    CHECK_EQ(tower_share_freed_by(a), 0);
+    CHECK_EQ(tower_share_freed_by(b), m);
+
+    /* B is cancelled mid-load: withdraw_tower_fills gives up the fill it had not finished... */
+    for (auto it = b.begin(); it != b.end();) {
+        if (!it->fill) { ++it; continue; }
+        tower_share_release(&*it);
+        it = b.erase(it);
+    }
+    CHECK(!tower_share_held(own));
+    CHECK_EQ(host_mapped_bytes(), before + n);
+    /* ...and its teardown the shared hold, which leaves A's tower where A reads it. */
+    for (TowerHold& h : b) tower_share_release(&h);
+    b.clear();
+    CHECK(tower_share_held(shared, 3));
+    CHECK_EQ(host_mapped_bytes(), before + n);
+    CHECK_EQ(tower_share_freed_by(a), n);
+
+    /* A stop (Ctrl-Break) ends A the same way: everything back, nothing held. */
+    for (TowerHold& h : a) tower_share_release(&h);
+    a.clear();
+    CHECK_EQ(host_mapped_bytes(), before);
+    CHECK(!tower_share_held(shared));
+    /* A hold already given up is no holder: releasing it again frees nothing twice. */
+    TowerHold gone;
+    tower_share_release(&gone);
+    CHECK_EQ(host_mapped_bytes(), before);
+}
+
+/* Brilliance: a tower that cannot be pinned is refused with the reason and leaves nothing behind:
+ * no allocation, no entry another engine would wait for, and the next holder fills afresh. The
+ * size asked for is past what any machine could pin, so the allocator (or, on a card, the pin
+ * limit) refuses it at once; no memory is used up to get there. */
+TEST(towers_a_pin_refused_leaves_nothing_held) {
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    SKIP("a sanitizer's allocator stops the process on a size it cannot serve");
+#endif
+    const std::string id = "9999aaaabbbbcccc";
+    const int64_t before = host_mapped_bytes();
+    TowerHold h;
+    std::string why;
+    CHECK_EQ(tower_share_acquire(id, 5, (int64_t)1 << 62, &h, &why), (int)RAD_E_NOMEM);
+    CHECK(!why.empty());
+    CHECK(!h.entry && !h.base);
+    CHECK(!tower_share_held(id));
+    CHECK_EQ(host_mapped_bytes(), before);
+    CHECK_OK(tower_share_acquire(id, 5, 1 << 20, &h, &why));
+    CHECK(h.fill);
+    CHECK_EQ(host_mapped_bytes(), before + (1 << 20));
+    tower_share_release(&h);
+    CHECK_EQ(host_mapped_bytes(), before);
 }
 
 /* ------------------------------------------------------------------ reserving and writing */

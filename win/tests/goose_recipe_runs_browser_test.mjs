@@ -137,10 +137,24 @@ try {
   await wait(() => evalPage("Array.from(document.querySelectorAll('.recipe-run-dialog pre')).some(" +
     "node => node.textContent.includes('selected-word'))"), "rendered prompt");
   await click(".recipe-run-confirm input");
+  await evalPage("window.confirm = message => { window.question = message; return false; }");
+  await click(modal + " [type=submit]");
+  assert.match(await evalPage("window.question"), /Discard.*unsent/);
+  assert(await visible());
+  assert(await sourceIsCurrent());
+  assert.match(await evalPage("document.querySelector('#prompt').value"), /selected-word/);
+  await evalPage("window.confirm = () => true");
   await click(modal + " [type=submit]");
   await wait(() => evalPage("document.querySelector('#conversation').textContent.includes('Fixture answer')"),
     "activated recipe reply");
   assert.equal(await sourceIsCurrent(), false);
+  await wait(() => evalPage("!document.querySelector('#chat-form').inert && !document.querySelector('#recipe-run-context button').disabled"),
+    "ready to return");
+  await evalPage("document.querySelector('#prompt').value = 'recipe draft'; window.confirm = () => false");
+  await click("#recipe-run-context button");
+  assert.equal(await sourceIsCurrent(), false);
+  assert.equal(await evalPage("document.querySelector('#prompt').value"), "recipe draft");
+  await evalPage("window.confirm = () => true");
   await click("#recipe-run-context button");
   await wait(sourceIsCurrent, "original Sandbox session restored");
   console.log("RESULT recipe-consent-headless pass desktop and 390px in both themes");

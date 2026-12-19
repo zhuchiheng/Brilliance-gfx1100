@@ -34,9 +34,9 @@
 
 namespace rad {
 
-class StallWatch {
+class HipStallWatch {
 public:
-    explicit StallWatch(int64_t stall_ms = 5000) : stall_ms_(stall_ms) {}
+    explicit HipStallWatch(int64_t stall_ms = 5000) : stall_ms_(stall_ms) {}
 
     int64_t stall_ms() const { return stall_ms_; }
 

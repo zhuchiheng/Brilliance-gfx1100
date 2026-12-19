@@ -30,7 +30,7 @@ sys.path.insert(0, os.path.join(ROOT, "win", "tools"))
 from llp64_sweep import sweep  # noqa: E402
 
 # The fork commit this port was taken from (UPSTREAM.md, "Upstream").
-BASE = "bcb1674030363dc88dd8c9ac1092af6157deefa9"
+BASE = "7ccd5c4f8c1443404ada20cecf75f5e9c3b86052"
 
 # libr4d files the fork changed for Qwen4: the plugin builds its own copy (an overlay of main's libr4d);
 # Brilliance's libr4d keeps main's.

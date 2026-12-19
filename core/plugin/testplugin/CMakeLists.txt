@@ -23,6 +23,25 @@ if(WIN32)
     rad_add_plugin(radtest_${variant} testkernels/sdk SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/sdk_fixture.cc)
     target_compile_definitions(radtest_${variant} PRIVATE RADTEST_${variant}=1)
   endforeach()
+
+  # Brilliance: a valid SDK plugin that calls a host function no executable exports, for
+  # plugin_test's missing_host_imports case (core/plugin/loader.cpp). Its own directory, so the
+  # sdk/ scans are unchanged. The import library names that one function in brilliance_host.dll,
+  # made the way win/cmake/RadWindows.cmake makes the real host import library; the plugin's own
+  # brilliance::host_imports delay-loads the module as every plugin's does.
+  set(_brl_hostgap_def "${CMAKE_CURRENT_BINARY_DIR}/radtest_hostgap_imports.def")
+  set(_brl_hostgap_lib "${CMAKE_CURRENT_BINARY_DIR}/radtest_hostgap_imports.lib")
+  file(CONFIGURE OUTPUT "${_brl_hostgap_def}"
+       CONTENT "LIBRARY brilliance_host.dll\nEXPORTS\n  brl_radtest_absent_host_export\n" @ONLY)
+  execute_process(
+    COMMAND "${BRL_LIB_TOOL}" /nologo /machine:x64 "/def:${_brl_hostgap_def}" "/out:${_brl_hostgap_lib}"
+    RESULT_VARIABLE _brl_rc OUTPUT_VARIABLE _brl_out ERROR_VARIABLE _brl_err)
+  if(NOT _brl_rc EQUAL 0)
+    message(FATAL_ERROR "brilliance: making ${_brl_hostgap_lib} failed:\n${_brl_out}${_brl_err}")
+  endif()
+  rad_add_plugin(radtest_hostgap testkernels/hostgap SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/sdk_fixture.cc)
+  target_compile_definitions(radtest_hostgap PRIVATE RADTEST_hostgap=1)
+  target_link_libraries(radtest_hostgap PRIVATE "${_brl_hostgap_lib}")
 endif()
 
 # Two architecture plugins claiming one architecture id: the first is identified, the second

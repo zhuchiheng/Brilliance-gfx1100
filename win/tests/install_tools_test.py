@@ -38,15 +38,21 @@ def load(name):
 
 
 rq = load("recommended_quants")
+check(rq._total("187.6 · 32 streams†: 1,296.1 total") == 187.6, "Setup ignores override totals")
+check(rq._total("187.6 · 4 streams: 541.2 total") == 541.2, "Setup uses measured shipped totals")
+check(rq._total("Run failed") is None, "a failed run cannot win Setup")
 data, problems = rq.setup_list(REPO)
 check(not problems, "setup_list has no problems: %s" % problems)
 check(data["first_test"]["profile"] == "minicpm5-2b-1card" and data["first_test"]["download_gib"], "the first test: %s" % data["first_test"])
 check(data["first_test"]["family"] == "MiniCPM5-2B", "the first test has a display name")
 check(data["recommended"], "there are recommended profiles")
+check([(e["tp"], e["download_gib"]) for e in data["recommended"] if e["profile"] == "relic-y2k-20b-iq8r-v4-1card"] == [(1, 19.80)],
+      "Setup lists the single-card Relic conversion exactly once with its download size")
+check([(e["tp"], e["download_gib"]) for e in data["recommended"] if e["profile"] == "nemochonk-nano-2card"] == [(2, 56.11)],
+      "Setup lists the two-card Nano IQ8R profile exactly once with its download size")
 for e in data["recommended"]:
     check(e["download_gib"] and e["download_gib"] > 0, "%s has a download size" % e["profile"])
-    # A 16 GB card variant (README's "16 GB cards" row) has no speed card figure; every other entry has one.
-    check(e["total_tok_s"] is not None or e["profile"].endswith("-16g"), "%s has a speed" % e["profile"])
+    check((e["total_tok_s"] or 0) > 0, "%s has a measured speed" % e["profile"])
     check(os.path.isfile(os.path.join(REPO, "win", "profiles", e["profile"] + ".yaml")), "%s is a profile" % e["profile"])
 for k, prof in data["suggested"].items():
     same = [e for e in data["recommended"] if str(e["tp"]) == k]
@@ -68,6 +74,41 @@ for prof in sorted({r["recommended"] for r in smokes} | {data["first_test"]["pro
     check(len(lines) == 1, "%s has one brilliance-fetch line: %s" % (prof, lines))
     check(all(re.fullmatch(r"[0-9a-f]{40}", rev) for _, rev in lines),
           "%s fetches at a full commit id, not a branch: %s" % (prof, lines))
+
+# Keep the comparison profiles usable without letting them replace the suggested profiles.
+recommended = {e["profile"] for e in data["recommended"]}
+check(not any(n.endswith("-b32") for n in recommended), "setup lists only portable profiles")
+
+
+def settings(name):
+    with open(os.path.join(REPO, "win", "profiles", name + ".yaml"), encoding="utf-8") as f:
+        return [line.rstrip() for line in f if line.strip() and not line.lstrip().startswith("#")]
+
+
+def check_pair(default, suffix, key, value, previous):
+    control = default + suffix
+    check(default in recommended and control not in recommended, "setup selects " + default)
+    current, old = settings(default), settings(control)
+    field = "    " + key + ": "
+    after = [] if value is None else [field + value]
+    check([s for s in current if s.startswith(field)] == after, default + " " + key)
+    # Omitted keys use the engine default.
+    before = [] if previous is None else [field + previous]
+    check([s for s in old if s.startswith(field)] == before, control + " " + key)
+    check([s for s in current if not s.startswith(field)] == [s for s in old if not s.startswith(field)],
+          control + " matches every other setting")
+
+
+for default in ("nemotron-bolt-e4b-i8g-1card", "nemotron-bolt-74b-2card", "qwen4-35b-2card-df2"):
+    check_pair(default, "-fixed", "draft-window", "adaptive", "fixed")
+check_pair("ornith-1.5-35b-1card", "-depth3", "num-speculative-tokens", "2", "3")
+check_pair("flashnext-2card", "-depth3", "draft-depth-max", "2", None)
+
+check_pair("ling-sante-exl3-m300-2card", "-depth2", "num-speculative-tokens", "3", "2")
+check_pair("ling-sante-w4a8-2card", "-depth2", "num-speculative-tokens", "3", "2")
+check_pair("hy4-2card-m300", "-verify3", "draft-depth-lawless", None, "3")
+check_pair("hy4-2card-m300-batch2048", "-verify3", "draft-depth-lawless", None, "3")
+check_pair("ernie55-u21-2card", "-verify3", "draft-depth-lawless", None, "3")
 
 sm = load("scoop_manifest")
 base = os.environ.get("RAD_TEST_TMPDIR") or tempfile.gettempdir()

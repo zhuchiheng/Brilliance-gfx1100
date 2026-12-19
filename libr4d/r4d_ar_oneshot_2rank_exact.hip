@@ -32,13 +32,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 
 #define R4D_AR_SPIN_MAX 4000000000ULL
 #define R4D_AR_MAX_BLOCKS 512
-#define HIPOK(e) do { hipError_t _e = (e); if (_e != hipSuccess) \
-    throw std::runtime_error(std::string("hip: ") + hipGetErrorString(_e)); } while (0)
+#define HIPOK(e) do { hipError_t _e = (e); if (_e == hipErrorOutOfMemory) throw std::bad_alloc(); \
+    if (_e != hipSuccess) \
+        throw std::runtime_error(std::string("hip: ") + hipGetErrorString(_e)); } while (0)
 
 __device__ __forceinline__ void store_sys_rel(unsigned int* p, unsigned int v) {
   __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -369,8 +371,7 @@ __global__ void r4d_ar_hc_write_kernel(
 // beforehand, and the block count stays the all-reduce's. The gather's reads then overlap the push
 // of words already summed. The arithmetic is identical to the table form.
 
-/* inv[f] = i for every sorted row i holding slot f, -1 for a slot no row holds. One block, so the
- * clear and the scatter are separated by a barrier. */
+/* inv[f] = i for every sorted row i holding slot f, -1 for a slot no row holds. */
 __global__ void r4d_ar_gather_inv_kernel(int* __restrict__ inv, const int* __restrict__ sorted,
                                          int T) {
   for (int x = threadIdx.x; x < T; x += blockDim.x) inv[x] = -1;
@@ -378,6 +379,30 @@ __global__ void r4d_ar_gather_inv_kernel(int* __restrict__ inv, const int* __res
   for (int i = threadIdx.x; i < T; i += blockDim.x) {
     const int f = sorted[i];
     if (f >= 0 && f < T) inv[f] = i;
+  }
+}
+
+__global__ void r4d_ar_gather_inv_clear_kernel(int* __restrict__ inv, int T) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < T) inv[i] = -1;
+}
+
+__global__ void r4d_ar_gather_inv_scatter_kernel(int* __restrict__ inv,
+                                                 const int* __restrict__ sorted, int T) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < T) {
+    const int f = sorted[i];
+    if (f >= 0 && f < T) inv[f] = i;
+  }
+}
+
+static inline void r4d_launch_gather_inv(int* inv, const int* sorted, int T, hipStream_t st) {
+  if (T > 4096) {
+    const int nb = (T + 255) / 256;
+    r4d_ar_gather_inv_clear_kernel<<<nb, 256, 0, st>>>(inv, T);
+    r4d_ar_gather_inv_scatter_kernel<<<nb, 256, 0, st>>>(inv, sorted, T);
+  } else {
+    r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>(inv, sorted, T);
   }
 }
 
@@ -985,14 +1010,16 @@ long long r4d_ar_ipc_alloc(long long size, int finegrained, char* out_handle, in
   // The handle is for an out-of-process peer. libr4d's ranks are threads of one process and share
   // the pointer itself (r4d_ar_entry.hip), so a refused export is not fatal: beside another engine
   // on the same cards hipIpcGetMemHandle answers invalid argument while the allocation is fine.
-  hipIpcMemHandle_t h;
-  if (hipIpcGetMemHandle(&h, p) == hipSuccess) {
-    std::memcpy(out_handle, &h, sizeof(h));
-    *out_len = (int)sizeof(h);
-  } else {
-    (void)hipGetLastError();
-    std::memset(out_handle, 0, R4D_AR_HANDLE_BYTES);
-    *out_len = 0;
+  if (out_handle && out_len) {
+    hipIpcMemHandle_t h;
+    if (hipIpcGetMemHandle(&h, p) == hipSuccess) {
+      std::memcpy(out_handle, &h, sizeof(h));
+      *out_len = (int)sizeof(h);
+    } else {
+      (void)hipGetLastError();
+      std::memset(out_handle, 0, R4D_AR_HANDLE_BYTES);
+      *out_len = 0;
+    }
   }
   return (long long)p;
 }
@@ -1191,23 +1218,26 @@ int r4d_ar_gather_hc_write(long long peer_scratch, long long my_scratch, long lo
   int nb = (int)nblocks;
   if (nb < 1) nb = 1;
   /* Enough blocks that none spans more than R4D_ARG_ROWS rows: a block of w words touches at most
-   * (w - 1) / wpr + 2 rows. Both ranks compute the same count from the same M and n, as the
-   * per-block handshake requires. */
-  int wmax = (R4D_ARG_ROWS - 2) * wpr + 1;
+   * 2 + (w - 2) / wpr rows (1 for w == 1), which is <= R4D_ARG_ROWS whenever
+   * w <= (R4D_ARG_ROWS - 1) * wpr. Both ranks compute the same count from the same M and n, as
+   * the per-block handshake requires. */
+  int wmax = (R4D_ARG_ROWS - 1) * wpr;
   /* The coded form (r4d_ar_hc_write_coded_kernel) gives a block whole waves' chunks, so its LDS
-   * table bounds a block at the waves within R4D_ARG_ROWS - 2 rows. Rows too short for that to
+   * table bounds a block at the waves within R4D_ARG_ROWS - 1 rows. Rows too short for that to
    * be one wave leave the inverse table (a bound of one word asks for it below), or the plain
    * kernels. */
-  const int wmax_c = ((R4D_ARG_ROWS - 2) * wpr) & ~31;
+  const int wmax_c = ((R4D_ARG_ROWS - 1) * wpr) & ~31;
   bool cod = coded && r4d_ar_coded2_ok(n16, slot_stride16, stage);
   if (cod && wmax_c >= 32) wmax = wmax_c;
   else if (cod && inv != 0 && n16 > nb) wmax = 1;
   else cod = false;
   const int nb_min = (n16 + wmax - 1) / wmax;
   /* Use the inverse table when the LDS table would need more blocks than requested (a prefill
-   * chunk, never a decode step); both ranks decide from the same M and n. The block count stays
-   * the requested one: at a 2048-row chunk, 48, 96 and 192 blocks are no faster than 24. */
-  const bool by_inv = inv != 0 && nb_min > nb;
+   * chunk, never a chained decode step unless nb_min exceeds the flag limit); both ranks decide
+   * from the same M and n. The block count stays the requested one: at a 2048-row chunk, 48, 96
+   * and 192 blocks are no faster than 24. */
+  const int nb_lim = R4D_AR_MAX_BLOCKS < (int)nbw ? R4D_AR_MAX_BLOCKS : (int)nbw;
+  const bool by_inv = inv != 0 && nb_min > nb && (!chain || cod || M > 64 || nb_min > nb_lim);
   if (!by_inv && nb < nb_min) nb = nb_min;
   if (nb > n16) nb = n16;
   if (cod && nb > n16 / 32) nb = n16 / 32;
@@ -1257,7 +1287,7 @@ int r4d_ar_gather_hc_write(long long peer_scratch, long long my_scratch, long lo
         n16, (int)n, (int)hc, irow, hrow, (int)slot_stride16, (int)drain, (int)acq, nbw, G,    \
         inv_, (long long*)gate, (unsigned int*)gate_ctr, stg)
     if (by_inv) {
-      r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
+      r4d_launch_gather_inv((int*)inv, (const int*)sorted, G.T, st);
       R4D_ARGHWS(2, R4dUnchained, (const int*)inv);
     } else if (chain) {
       R4D_ARGHWS(1, r4dchain, nullptr);
@@ -1274,7 +1304,7 @@ int r4d_ar_gather_hc_write(long long peer_scratch, long long my_scratch, long lo
         n16, (int)n, (int)hc, irow, hrow, (int)slot_stride16, (int)drain, (int)acq, nbw, G,    \
         inv_, (long long*)gate, (unsigned int*)gate_ctr)
     if (by_inv) {
-      r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
+      r4d_launch_gather_inv((int*)inv, (const int*)sorted, G.T, st);
       R4D_ARGHWC(2, R4dUnchained, (const int*)inv);
     } else if (chain) {
       R4D_ARGHWC(1, r4dchain, nullptr);
@@ -1294,7 +1324,7 @@ int r4d_ar_gather_hc_write(long long peer_scratch, long long my_scratch, long lo
     if (chain) R4D_ARGHWR(r4dchain); else R4D_ARGHWR(R4dUnchained);
 #undef R4D_ARGHWR
   } else if (by_inv) {
-    r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
+    r4d_launch_gather_inv((int*)inv, (const int*)sorted, G.T, st);
     R4D_ARGHW_RS(true, R4dUnchained, (const int*)inv);
   } else if (chain) {
     R4D_ARGHW_RS(false, r4dchain, nullptr);
@@ -1310,8 +1340,7 @@ int r4d_ar_gather_hc_write(long long peer_scratch, long long my_scratch, long lo
  * kernel and launch as above. */
 int r4d_ar_gather_inv(long long inv, long long sorted, long long T, long long stream_i) {
   if (!inv || !sorted || T < 1) return -1;
-  r4d_ar_gather_inv_kernel<<<1, 1024, 0, (hipStream_t)stream_i>>>((int*)inv, (const int*)sorted,
-                                                                  (int)T);
+  r4d_launch_gather_inv((int*)inv, (const int*)sorted, (int)T, (hipStream_t)stream_i);
   return (int)hipGetLastError();
 }
 

@@ -37,13 +37,16 @@ set(AVX_KERNEL_SRC
   avx_elementwise.cpp
   avx_norm.cpp
   avx_hc.cpp
+  ../plugin/nemochonk/libavx/avx_wres.cpp
   avx_glm.cpp
   avx_ernie.cpp
   avx_dsa.cpp
+  ../plugin/nemochonk/libavx/avx_sdsa.cpp
   avx_mla.cpp
   avx_hy4.cpp
   avx_quant.cpp
   avx_gemm.cpp
+  avx_trellis.cpp
   avx_gemm_tile.cpp
   avx_planes.cpp
   avx_lora.cpp
@@ -57,6 +60,7 @@ set(AVX_KERNEL_SRC
   avx_qsa.cpp
   avx_moe.cpp
   avx_gdn.cpp
+  ../plugin/nemochonk/libavx/avx_gdp.cpp
   avx_rda.cpp
   avx_ssd.cpp
   avx_sample.cpp
@@ -67,6 +71,7 @@ set(AVX_KERNEL_SRC
   avx_wan.cpp
   avx_ltx.cpp
   avx_vsa.cpp
+  avx_block_sparse.cpp
   avx_audio.cpp
   avx_lili.cpp
   avx_ds41.cpp
@@ -113,6 +118,10 @@ endforeach()
 # Sampler outputs are token ids and thresholded candidate masks, where a 1-ulp FMA contraction
 # in `cum += exp(v - mx) * inv` flips a boundary draw (issue #795).
 set_source_files_properties(avx_sample.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+
+# Trellis dots are exact integers. Keep the two scale multiplies and the add in
+# libref's order too, including the scalar tail of a tile.
+set_source_files_properties(avx_trellis.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 
 # The GEMMs over llama.cpp's native blocks dequantise with libquant's one definition of them, its
 # sources compiled once into the plugin as libref compiles them (nothing is linked, so abi/ stays the

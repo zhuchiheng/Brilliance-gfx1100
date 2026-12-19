@@ -268,6 +268,7 @@ public:
     int      span_record(std::vector<uint8_t>* out) const { return builder_.span_record(out); }
     /* See BatchBuilder::step_seqs. */
     const std::vector<uint64_t>* step_seqs(const RadBatch* b) const { return builder_.step_seqs(b); }
+    const std::vector<int32_t>*  step_seq_ctx(const RadBatch* b) const { return builder_.step_seq_ctx(b); }
     /* The advance's view of that build on one rank; see BatchBuilder::advance_args. Also carries
      * the serial head's shape, which only the draft passes' modes read. */
     AdvanceArgs advance_args(int rank) const {
@@ -358,6 +359,29 @@ public:
     uint64_t step_record_count() const;
     size_t   step_record_capacity() const;   /* 0 without --diagnose */
     uint64_t step_records(uint64_t from, std::vector<diag::StepRecord>* out) const;
+
+    /* Private TP1 test only. Attach fresh caller-owned storage before starting producers,
+     * keep it alive through teardown and read only after join. No IDs or text. */
+    struct DraftTrace {
+        static constexpr int kReplies = 2, kTokens = 16, kSteps = 128;
+        enum Source : int { NoDraft = 0, Head = 1, Lookup = 2, Suffix = 3 };
+        struct Step {
+            int offset, emitted, context, matched, cached, restore;
+            int prefill_rows, verify_rows, proposed, accepted, source, ahead;
+            int depth, cap, cycle_depth, cycle_cap;
+            int64_t batch_rows;
+        };
+        struct Reply {
+            uint64_t arrival = 0;
+            int64_t prompt = 0;
+            int count = 0;
+            bool partial = true, overflow = false;
+            Step steps[kSteps]{};
+        };
+        int claimed = 0;
+        Reply replies[kReplies]{};
+    };
+    void attach_draft_trace_for_test(DraftTrace& trace) noexcept { draft_trace_ = &trace; }
 
     /* ---------------------------------------------------------- the lock, for the engine
      *
@@ -453,6 +477,8 @@ public:
     bool     encode_due() const;
     bool     has_running() const;
     void     take_encodes(std::vector<std::shared_ptr<mm::Item>>* out);
+    /* Recoverable refusal before the encoder has submitted any work. */
+    void     fail_encodes(const std::vector<BatchBuilder::EncoderPart>& parts, int status);
     void     requeue_encodes(std::vector<std::shared_ptr<mm::Item>>* items);
     /* The end of the pass take_encodes began: its finished items and encoded patches are added
      * to the counters with the time since it began (SchedMetrics::encode_items), and decode
@@ -507,7 +533,9 @@ public:
     /* One decision, one batch. Null when there is nothing to run, which is not an error;
      * when `status` is given, a step-wide or device build failure writes its error code there
      * (a per-request build failure closes the offending request and leaves *status RAD_OK). */
-    const RadBatch* step(int* status = nullptr);
+    /* Private card resets require the engine's confirmation that the preceding
+     * step has drained. Without it the opportunity is lost. */
+    const RadBatch* step(int* status = nullptr, bool prior_step_drained = false);
 
     /* ---------------------------------------------------- the next step, before this one commits
      *
@@ -708,6 +736,18 @@ public:
     const StepPlan&      plan_next() const { return plan_next_; }  // PP2XTP2: hugypufy
     const ChunkGeometry& geometry() const { return geo_; }
     DraftController&     draft() { return draft_; }
+    /* Private Windows start_card only. Install before serving, read after join.
+     * An explicit legacy trial takes exclusive precedence over this policy. */
+    struct IndependentCounts {
+        uint64_t candidates = 0, idle = 0, resets = 0;
+    };
+    void enable_independent_completions() { independent_ = true; }
+    IndependentCounts independent_counts() const { return independent_counts_; }
+    /* Private trial, installed before serve(). The filter runs under mu_ on the
+     * step thread. It must not allocate, block or re-enter the scheduler. */
+    using DraftResetFilter = bool (*)(const Request&) noexcept;
+    void set_draft_reset_filter_for_test(DraftResetFilter filter) { draft_reset_filter_ = filter; }
+    uint64_t draft_resets_for_test() const { return draft_resets_; }  /* after join */
     /* Depth 0 and the hybrid (draft.h; hybrid_ below) are set at load from the configuration
      * (--draft-depth0, --draft-probe, --draft-probe-backoff, --draft-hybrid, --draft-hybrid-match).
      * These change them between steps, for tests; each returns the value the scheduler now runs,
@@ -812,6 +852,7 @@ public:
     void    note_step_cost(bool chunk, double seconds);
 
 private:
+    friend struct CardAttemptTestAccess;   // read-only drain observations in win/tests/brt_card_attempt.cpp
     Program*      prog_ = nullptr;
     Config        cfg_{};
     ChunkGeometry geo_{};
@@ -904,6 +945,12 @@ private:
     bool          tree_ = false;
     BatchBuilder  builder_;
     DraftController draft_;
+    DraftResetFilter draft_reset_filter_ = nullptr;
+    bool draft_reset_pending_ = false;
+    uint64_t draft_resets_ = 0;
+    bool independent_ = false;
+    IndependentCounts independent_counts_;
+    const SchedReq* draft_boundary_locked(bool prior_step_drained);
 
     /* Where this sequence's block-drafter cache begins; block_begin's guard reads it and
      * block_end records it. */
@@ -1141,7 +1188,8 @@ private:
     /* The one planner of step() and step_sibling(): the plan into `P` -- plan_, or plan_next_ for
      * `next` -- for `group` (-1: every sequence), with the preamble and the per-step state of a
      * step that opens a cycle only when !next. */
-    const RadBatch* step_impl(StepPlan& P, bool next, int32_t group, int* status);
+    const RadBatch* step_impl(StepPlan& P, bool next, int32_t group, int* status,
+                              const SchedReq* independent = nullptr);
     /* Whether the split can run: no per-step policy is on that a step planned before the previous
      * commit would read or write out of turn. */
     bool split_allowed() const;
@@ -1208,6 +1256,7 @@ private:
     StepPlan           block_plan_;
     int32_t            block_len_ = 0;
     int32_t            block_depth_ = 0;   /* tokens proposed; the head takes the last this many */
+    int32_t            block_win_ = 0;     /* the drafter's sliding window, 0 when unbounded */
     /* `block` - 1 copies of the drafter's mask token, which a query entry's `draft` points at:
      * token_at() walks prompt ++ output ++ draft, so the mask positions come from the accessor
      * every other pass uses. */
@@ -1265,6 +1314,8 @@ private:
     void record_no_step(int64_t, int64_t) {}
     void (Scheduler::*record_step_)(int64_t, int64_t) = &Scheduler::record_no_step;
     diag::StepRing step_ring_;
+    DraftTrace* draft_trace_ = nullptr;
+    DraftTrace::Reply* trace_begin(const SchedReq& s, const StepEntry& e) const noexcept;
     /* --prefill-interleave: decode-only steps still owed before the next chunk, and how many
      * prefilling requests the last step() held back. step_next_locked issues the hold's decode-only
      * steps ahead while it runs, and the step that carries the chunk once it is spent, so the
@@ -1387,7 +1438,7 @@ private:
      * it. `reserve`: tokens of the step to leave for the requests queued behind this one
      * (--busy-prefill-chunk; busy_cap); 0 plans the chunk on the whole budget. */
     int  admit_one(SchedReq& s, int64_t budget, int64_t reserve = 0,
-                   int64_t mixed_target_shares = 0);
+                   int64_t mixed_target_shares = 0, bool independent = false);
     /* Positive sentinel from admit_one: the request waits (its context is still being read off
      * disk, or a preempted prefill has no room yet) and the walk may ask the one behind it. */
     static constexpr int kAdmitWait = 1;

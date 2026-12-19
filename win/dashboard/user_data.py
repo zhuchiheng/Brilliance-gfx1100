@@ -151,20 +151,6 @@ class UserData:
             prefs["model_scan"] = settings
             store_json(self.folder / "preferences.json", prefs)
 
-    def first_start_of_build(self, build):
-        """Whether this is the first model start of `build` on this PC, recording it. The first start after
-        installing a build can take about two minutes while Windows security checks its new files (once per
-        build per machine). An unknown build ("") is never a first start."""
-        if not isinstance(build, str) or not build:
-            return False
-        with disk_lock(self.folder):
-            prefs = self.load("preferences")
-            if prefs.get("started_build") == build:
-                return False
-            prefs["started_build"] = build
-            store_json(self.folder / "preferences.json", prefs)
-            return True
-
     def theme(self, value):
         if value not in ("system", "dark", "light"):
             raise ValueError("Choose System, Dark or Light.")

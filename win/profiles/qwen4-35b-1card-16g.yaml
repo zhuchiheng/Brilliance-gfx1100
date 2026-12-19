@@ -14,9 +14,9 @@
 #   host-pool-mib: 8960           stay on the card; the rest of the routed experts sit in an 8.75 GiB
 #                                 pinned host pool. Decode reads those over the link, so it is slower
 #                                 than on a 32 GB card; prefill streams them. Experts that fit in neither
-#                                 are read from the model file (Windows' file cache keeps the hot ones
-#                                 in RAM), which is slower still: that happens when the desktop holds
-#                                 more than about 1 GiB of the card (see "Memory" below).
+#                                 are kept in ordinary RAM if at least 6 GiB will stay free. Otherwise
+#                                 they are read from the model file on demand. Experts evicted from
+#                                 the pinned pool can still cause disk reads.
 #   max-model-len 65536 x 2       two requests of up to 64K tokens each share an int8 KV cache (ten of
 #   kv-cache-dtype: i8            the 40 layers keep one, about 10 KiB a token; the rest are
 #                                 linear-attention layers with a fixed state per request).
@@ -37,12 +37,14 @@
 # Memory: measured 2026-12-13 on a Radeon AI PRO R9700 held to 14 GiB by this file: it loaded, answered
 # text and a picture, accepted drafts and stopped cleanly with the card's use peaking at 13.23 GiB.
 # 7.46 GiB of routed experts stayed on the card and 7.67 GiB went to the host pool, which leaves room for
-# about 1 GiB more when the desktop holds part of the card; past that, experts are read from the file.
+# about 1 GiB more when the desktop holds part of the card.
 # The process pins 10.9 GiB of system RAM (the host pool, the token embedding and vision tower beside it,
 # and the checkpoints). Windows lets one process pin about half of RAM less 2.75 GiB, and a load keeps
 # 1 GiB of that for itself, so a PC with 32 GB (31.1-31.9 GiB usable) leaves 11.8-12.2 GiB; this file
-# stays 1 GiB under the low end. The PC needs 32 GB of RAM or more, with about 11 GiB free beyond
-# Windows and its other programs. With 48 GB or more, a larger host-pool-mib (up to 10240) and a
+# stays 1 GiB under the low end. The PC needs 32 GB of RAM or more. The 10.9 GiB pin estimate
+# excludes startup scratch, the system RAM floor and any extra expert spill on a busy GPU.
+# Check available RAM and the resolved plan before loading. With 48 GB or more, a larger
+# host-pool-mib (up to 10240) and a
 # prefix-cache-mib keep more experts off the drive on a display card and cache returning conversations.
 #
 #   .\serve.ps1 qwen4-35b-1card-16g -Advise      the plan only: what goes where; loads nothing

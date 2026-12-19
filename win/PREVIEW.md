@@ -1,14 +1,28 @@
-# Brilliance 2026.12.14 for Windows
+# Brilliance 2026.12.18-r2 for Windows
+
+Install [r2](https://github.com/adamczhang/Brilliance/releases/tag/v2026.12.18-r2) manually in a fresh folder. Existing hotfix installations stay on the stable channel.
 
 Brilliance is a Windows build of [Radiance](https://codeberg.org/StillDeadcode/radiance), an LLM
-server for **AMD Radeon AI PRO R9700** cards. Brilliance 2026.12.14 uses Radiance 2.9.0
-and AMD's ROCm 10.2.0. The support guide includes speed measurements from Brilliance 0.4.5.
+server for **AMD Radeon AI PRO R9700** cards. Brilliance 2026.12.18-r2 uses Radiance 2.10.1
+and AMD's ROCm 10.2.0. See the [recommended models](SUPPORT.md#recommended-quant-one-per-model-family)
+for measured speeds and test conditions.
+
+**New in this build** — Try NemoChonk Nano IQ8R on two 32 GB cards or
+Relic-Y2K-20B-Chat on one. Both previews support text. The ZIP includes
+RX 9060 preview support. RX 7900 changes require an experimental source build.
+
+**RX 9070 XT** — Avoid loading Qwen4 with `qwen4-35b-1card-16g` while the
+[Windows startup crash](https://github.com/adamczhang/Brilliance/issues/39) remains unresolved.
 
 **Desktop and server**
 
-- **Two ways in.** Desktop App Preview 3 lets you choose where to discover local models, estimate
-  planned GPU memory for a detected local model on one selected discrete GPU, switch the running
-  model, and open its live monitor or Sandbox chat. `Brilliance Server.cmd` starts the API server
+- **Brilliance Runtime** handles all Windows launches. One ZIP includes both gfx1201
+  and gfx1200. Desktop and the launcher automatically use a CPU-only supervisor for
+  supported process-per-card profiles. It verifies the launch files and GPU assignments
+  before the ranks start. A failed verification stops the launch.
+
+- **Two ways in.** Desktop lets you select a local model file, review its memory estimate,
+  apply changes to a running model and start a Sandbox chat. Update alerts are opt-in. `Brilliance Server.cmd` starts the API server
   for your clients.
   [Desktop guide](DASHBOARD.md) · [Server command sheet](SERVER.md)
 - **Profiles.** Inkling 2 Mini and Qwen4-35B-A3B IQ4R-V4 with DFlash2 are one-card recommendations.
@@ -19,8 +33,8 @@ and AMD's ROCm 10.2.0. The support guide includes speed measurements from Brilli
 - **Launcher.** `-Setup` saves your settings, and `-Update` verifies and installs a new version
   alongside the current one, with rollback.
 - **Plugins.** Use the bundled DLLs together. Rebuild older plugins with the matching Windows SDK
-  (Brilliance SDK ABI 1, Radiance ABI 50). RadianceQwen4 and the OpenCast steering plugin are
-  optional; no packaged profile selects them, and no OpenCast bundle ships. [Plugins](SUPPORT.md#plugins)
+  (Brilliance SDK ABI 2, Radiance ABI 51). RadianceQwen4 is optional.
+  Looper and HC-Cascade have separate RDNA4 presets. OpenCast remains disabled. [Plugins](SUPPORT.md#plugins)
 - **Support reports.** Prepare a local bundle for review with `tools\support-report.ps1 -Prepare`.
   [Support report guide](SUPPORT-UPLOADS.md)
 
@@ -73,8 +87,9 @@ Both run on one card and start the same way. Steps 1, 4 and 5 of the quick start
 
 In **Local Models**, browse **All** by family and variant. Review the download size, destination
 and estimated time before starting. Keep `!` and `%` out of package, profile and log paths for
-background starts. The first start may take longer while Windows checks the DLLs. When you stop
-the server, wait for **Stopping** to clear before starting it again.
+background starts. The first start after unpacking can take two to three minutes while Windows
+Security checks the new files, and **Starting the model** says so; later starts take seconds. When
+you stop the server, wait for **Stopping** to clear before starting it again.
 
 Desktop uses the engine's [Windows memory budget](SUPPORT.md#windows-memory-budget) for fit hints
 and checks the replacement's estimated RAM before **Switch** stops the running model. If other
@@ -103,8 +118,9 @@ profile has thinking off, so the answer arrives in `content` at once.
    repository `StillDeadcode/minicpm5-2b-iq8r` and serves it ([Fetching with serve.ps1](#fetching-with-serveps1)).
    Without a card, use `-Cpu` in place of `-Bus 3`. The server is ready when it prints
    `server: listening on http://127.0.0.1:8000`. The first start after unpacking a new release can
-   sit for about 2 minutes with nothing new in the window while Windows Defender checks the
-   package's plugins (see [Known limits](#known-limits)); let it finish.
+   sit for two to three minutes with nothing new in the window while Windows Security checks the
+   package's plugins. After 20 s the launcher prints a line saying so (see
+   [Known limits](#known-limits)); let it finish. Later starts take seconds.
 3. **To use a copy you already have**, replace `-Fetch` with `-Model <its path>`.
 4. **Ask it something**, from a second PowerShell window:
 
@@ -527,9 +543,10 @@ KV cache, which can hold fewer tokens than the two multiplied (see the notes bel
 | `hy4-2card-m300` | Hy4-flash EXL3-V3 m300 (text, tools) | 2 | Preview, **recommended** | 32K x 2 | DFly2 |
 | `hy4-4card-dfly-u4` | Hy4-flash IQR-V4 u4 (text, tools) | 4 | Preview | 64K x 8 | DFly2 |
 | `hy4-2card` | Hy4-flash IQR-V4 u3 (text, tools) | 2 | Preview | 8K x 1 | off |
-| `deepseek41-4card` | DeepSeek-V4.1-Flash-1017 UD-IQ1_S (text) | 4 | Runs, **recommended** | 32K x 2 | off |
-| `deepseek41-2card` | the same, one process a card | 2 | Runs, **recommended**; needs about 80 GiB free RAM | 32K x 3 | off |
-| `deepseek41-2card-oneproc` | the same, one process | 2 | Runs | 32K x 1 | off |
+| `deepseek41-4card-wave4` | DeepSeek-V4.1-Flash-1214 IQR-V4 u2fast (text), 44 GiB pool with recorded expert activity | 4 | **Recommended** | 32K x 1 | DSpark 5 |
+| `deepseek41-4card-heat36` | DeepSeek-V4.1-Flash-1214 IQR-V4 u2fast (text), 36 GiB pool with recorded expert activity | 4 | Alternative | 32K x 1 | off |
+| `deepseek41-2card` | the same, one process per card | 2 | **Recommended** | 32K x 1 | off |
+| `deepseek41-2card-oneproc` | the same, one process | 2 | Unverified on 1214 | 32K x 1 | off |
 | `ernie55-4card-iq3rs-ppc-dspark` | ERNIE-5.5-Flash-Preview IQ3R-S (text, tools), one process a card | 4 | Preview, **recommended** | 32K x 1 | DSpark |
 | `ernie55-4card-iq3rs-dspark` | the same, one process | 4 | Preview | 16K x 1 | DSpark |
 | `ernie55-4card-ppc` | ERNIE-5.5-Flash-Preview IQ8R trunk (text, tools), one process a card | 4 | Preview | 16K x 1 | off |
@@ -586,27 +603,17 @@ KV cache, which can hold fewer tokens than the two multiplied (see the notes bel
     32K-128K prompts, but greedy text can change.
 - **Flash-Next with several requests:** answers can vary slightly when requests share a step
   ([known issue 8](SUPPORT.md#known-issues)). To compare, repeat one request from the same cache state.
-- **DeepSeek-V4.1** (`deepseek41-*`):
-  - Send `temperature` with each request: the model sets no sampling of its own.
-  - Text only, 32,768 tokens (4,096 before v2026.12.13), no drafting. Its 103 GiB Engram table is
-    read from the file as each step needs it. The requests a profile serves at once (two on four
-    cards, three on `deepseek41-2card`) share about one full-length session of KV cache.
-  - A desktop Sandbox chat fits: its first request is about 8,600 tokens with its tools.
-    `deepseek41-2card-oneproc`, the engine Sandbox's two-card entry, prefills slowly: about 65 s for
-    that first request and about 2.5 minutes for a 26K-token prompt, against about 11 s and 20 s on
-    `deepseek41-2card`.
-  - The file is `deepseek-v4.1-flash-1017-ud-iq1_s-dspark-q8_0.rad` (257.85 GiB, joined from 26
-    parts) in `dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad`. bakon3's uncensored container, with
-    the same trunk, serves with the same profiles.
-  - Two decode speed switches are on in every profile but `deepseek41-2card-oneproc`. Greedy text is
-    identical with and without them. Turn them off with
-    `-Env RADIANCE_DS41_STEP_TRIM=0,RADIANCE_R4D_MOE_LIVE=0`.
-  - Greedy text differs token by token between two and four cards, and between the two two-card
-    profiles on long prompts. Both are valid answers ([known issue 14](SUPPORT.md#known-issues)).
-  - `deepseek41-2card` refuses to start, before pinning anything, if it would leave less than
-    6 GiB of RAM free. Use `deepseek41-2card-oneproc` on a machine that cannot admit it.
-  - To check a two-card layout on your machine without loading weights, run
-    `.\serve.ps1 deepseek41-2card -Advise -Bus 3,9` with your two buses.
+- **DeepSeek-V4.1-Flash-1214** (`deepseek41-*`) replaces the deprecated 1017 model.
+  - Use `deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad` (251.94 GiB) and
+    `deepseek41-1214-minja.jinja` from `Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD`.
+    If you have a saved 1017 profile, select the new profile and update both paths together.
+  - Use `deepseek41-4card-wave4` with at least 90 GiB available RAM for five-token DSpark.
+    For prose, use `deepseek41-4card-heat36` with at least 98 GiB available RAM and drafting off.
+  - Both recommended layouts run one process per card and serve one text request at a time
+    with a 32,768-token context. The two-card profile keeps drafting off. Its
+    `deepseek41-2card-oneproc` alternative runs both cards in a single process.
+  - Keep the model on a fast local SSD. The engine reads n-grams and overflow experts from it.
+    Leave at least 6 GiB of host RAM free after the load.
 - **ERNIE-5.5:** the IQ3R-S profiles are lossier than the IQ8R/MXFP4 ones but over twice as fast;
   every checkable answer was correct on both. One request at a time.
 - **GLM-5.3:** thinking cannot be turned off; `reasoning_effort: low` is the nearest. For pictures,
@@ -654,7 +661,7 @@ The [known-issue table](SUPPORT.md#known-issues) lists every limit with its stat
 | **Long-run stability** | Unproven on the current Flash-Next two- and four-card profiles. Don't stop a four-card server mid-prompt while a large build runs beside it: that case is untested. |
 | **Flash-Next on one card** | Needs about 80 GiB of free RAM and does not speed up with more requests at once. |
 | **Drafting and greedy text** | At temperature 0, drafting (EAGLE, MTP, DFlash2, DFly2, DSpark) can word an answer differently from `-Draft off` on some models; the answer stays correct. With an adaptive draft window the wording can also change from run to run. Mistral, Ornith, Nemotron and Ling W4A8 give the same text either way. `-Env BRILLIANCE_EXACT_VERIFY=1` makes `hy4-4card-m410`, `hy4-4card-dfly-u4` and Flash-Next match, at some decode speed; ERNIE, Qwen4, Qwen3.8-27B, Inkling, Ling EXL3 and `hy4-2card-m300` still differ with it. For repeatable text use `-Draft off`, or `qwen4-35b-1card-df2-fixed` ([known issue 5](SUPPORT.md#evidence-notes-for-numbered-issues)). |
-| **First start after unpacking** | With Windows Security's cloud-delivered protection on (the default), the first server start of a new release can sit for about 2 minutes with nothing new in its window or log. Defender sends each new plugin DLL for a cloud check (event 2050 in Windows Defender's Operational log) and holds the load until the answer comes. It happens once per release: later starts reach the model load in about a second. Wait; don't stop the server. |
+| **First start after unpacking** | With Windows Security's cloud-delivered protection on (the default), the first server start of a new release can sit for two to three minutes on a busy machine with nothing new in its window or log. Defender sends each new plugin DLL for a cloud check (event 2050 in Windows Defender's Operational log) and holds the load until the answer comes. It happens once per unpacked copy: later starts reach the model load in about a second. After 20 s with nothing new, a start in a console prints `serve: Windows Security is checking the new files. This happens once after unpacking and can take a few minutes.`, and Desktop shows the same line under **Starting the model**. Wait; don't stop the server. |
 | **Video generation** | Qualified with Windows' encoder: set `BRILLIANCE_H264_ENCODER=h264_mf`. The default tries AMD's `h264_amf` first, which is not qualified and can pick the integrated GPU. |
 | **Speech synthesis and music** | Not supported: `/v1/audio/speech` answers 501. |
 | **Dashboard card readings** | Load and power come from the AMD driver (ADL). Without it they show as not available. |
@@ -724,7 +731,7 @@ must pass to the people you serve.
 | GPT-OSS 120B IQ4R-V4 (`AustinM731/gpt-oss-120b-iq4r-v4`) | Apache 2.0 |
 | Ornith 1.5 (`keptn/ornith-1.5-9b-iq8r`, `keptn/ornith-1.5-35b-a3b-w4a8`, `keptn/ornith-1.5-122b-w4a8-dflash2`) | MIT, Copyright (c) 2026 deepreinforce.ai. The 122B DFlash2 drafter is Apache 2.0 |
 | Ling 3.0 Flash Sante (`keptn/ling-3.0-flash-sante-w4a8`, `keptn/ling-3.0-flash-sante-exl3`) | MIT, Copyright (c) inclusionAI |
-| DeepSeek-V4.1-Flash-1017 (`dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad`) | MIT, Copyright (c) 2023 DeepSeek: a copy keeps the notice and licence |
+| DeepSeek-V4.1-Flash-1214 (`Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD`) | MIT, Copyright (c) 2023 DeepSeek: a copy keeps the notice and licence |
 
 None of these repositories is gated; of the ones below, only those marked **Gated** are. Community containers are conversions, not releases of the
 original makers. bakon3's DeepSeek container is under the same MIT licence but edits 18

@@ -1,13 +1,13 @@
 # Brilliance profile: glm53-flash-4card-ppc-decode, a decode-first variant of glm53-flash-4card-ppc
 # (GLM-5.3-Flash IQR-V4, four cards, one process a card). Everything else as glm53-flash-4card-ppc; read
-# that profile for what each setting does. glm53-flash-4card-ppc-decode-b32 is its bus-32 variant.
+# that profile for what each setting does. The test machine runs its own -b32 variant, with more headroom on its fourth card.
 # What changes:
 #   prefill-stage: auto           the prefill stager is off on this static plan; its 547 MiB ring a card
 #                                 goes to expert slices, so decode reads fewer routed experts across the
 #                                 link, and a prompt step reads every pooled expert in place.
 # Placement only: greedy text identical to glm53-flash-4card-ppc's.
-# Measured on the test machine as its -b32 variant (2026-12-06, glm-041, each R9700 at -20% / -50 mV /
-# VRAM 2518, server step times, a solo window): one-stream decode 25.9 ms a step (glm53-flash-4card-ppc-b32:
+# Measured on the test machine as its -b32 variant (2026-12-06, each R9700 at -20% / -50 mV /
+# VRAM 2518, server step times, nothing else running): one-stream decode 25.9 ms a step (glm53-flash-4card-ppc-b32:
 # 27.6), golden-8 decode 40.1 tok/s (38.3), prefill 2K/8K 1,177/1,130 tok/s (1,472/1,407); greedy text 9 of 9
 # byte-identical. Pick it for long answers and short prompts; glm53-flash-4card-ppc for long prompts.
 #   .\serve.ps1 glm53-flash-4card-ppc-decode

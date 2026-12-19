@@ -1,5 +1,5 @@
 /* ctl.h -- PPC-1's control section: the one shared memory a process-per-card job's ranks talk
- * through (artifacts/pm/r034/ppc1/PPC-AUDIT.md, section 5.1).
+ * through.
  *
  * Brilliance, stage ppc4-procs. `Local\Brilliance-<job>-ctl` is pagefile-backed CPU memory the
  * supervisor creates before any rank starts and every rank maps. It is never registered with HIP,
@@ -35,16 +35,19 @@
 #include "ppc/job.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace rad {
 namespace ppc {
 
 constexpr uint64_t kCtlMagic    = 0x314c544350505242ull;   /* "BRPPCTL1" */
-constexpr uint32_t kCtlVersion  = 1;
+constexpr uint32_t kCtlVersion  = 2;
 constexpr int      kAgreeRounds = 512;
 constexpr int64_t  kAgreeBytes  = 4096;                    /* a rank's part of one round */
 constexpr int      kStatCount   = 128;                     /* RankStatus::stat */
@@ -87,6 +90,12 @@ struct alignas(64) CtlHeader {
     alignas(64) std::atomic<uint64_t> abort;          /* 0, or (rank + 1) << 32 | AbortReason */
     alignas(64) std::atomic<uint32_t> stop;           /* the leader's step loop has ended */
     alignas(64) CtlRank rank[kMaxRanks];
+
+    // Version 2 consumes unused space in this page. The supervisor is the only
+    // writer. Zero denotes a legacy launch, UINT32_MAX publication in progress,
+    // otherwise this is the exact length of the immutable BRT packet.
+    alignas(64) std::atomic<uint32_t> launch_bytes;
+    unsigned char launch[1536];
 };
 static_assert(sizeof(CtlHeader) <= 4096, "CtlHeader fits its 4 KiB region");
 
@@ -107,12 +116,15 @@ struct alignas(64) JobLedger {
 };
 static_assert(sizeof(JobLedger) <= 4096, "JobLedger fits its 4 KiB region");
 
+/* A failed start has no step. -1 already denotes an unknown step in the running loop. */
+constexpr int kStartStep = -2;
+
 struct alignas(64) RankStatus {
     std::atomic<uint64_t> consumed_seq;   /* the last ring frame this rank finished */
     std::atomic<uint64_t> consumed_off;   /* monotonic ring offset past that frame */
     std::atomic<uint64_t> cmd_seq;        /* the last StepCmd applied (wire.h CmdHdr::seq) */
     std::atomic<uint64_t> samp_seq;       /* the last sampler packet loaded */
-    std::atomic<int32_t>  err;            /* a step failure (RAD_E_*), 0 none */
+    std::atomic<int32_t>  err;            /* a start or step failure (RAD_E_*), 0 none */
     std::atomic<int32_t>  err_step;
     std::atomic<uint32_t> waiting;        /* parked on its doorbell */
     std::atomic<uint32_t> rsv0;
@@ -225,6 +237,7 @@ public:
 
     /* ---- STATUS */
     void post_error(int err, int step);    /* this rank's */
+    void startup_exception() noexcept;     /* publish before diagnostics or cleanup */
     /* The first follower that posted an error: RAD_OK when none, else its error, `*who`, `*step`. */
     int  follower_error(int* who, int* step) const;
 
@@ -263,6 +276,12 @@ public:
     void    ledger_release(int64_t bytes);
     void    ledger_plan(int64_t planned);              /* this rank's PINS figure */
     int64_t ledger_limit() const;
+    /* Read-only, for a reader (win/brt/live_job_room.h): the ledger's limit and total now, each
+     * loaded with acquire, the limit first. false, with both left unchanged, when this Ctl maps no
+     * section (never opened, closed, or off Windows): the figures are unavailable, which is never
+     * "no limit". Two loads, not one cut, and a reading only: ledger_reserve's CAS stays the
+     * authority on what is granted. */
+    bool    ledger_read(int64_t* limit, int64_t* total) const;
     void    ledger_set_limit(int64_t limit);           /* the supervisor, before any rank starts */
     void    ledger_set_shared(int64_t bytes);
     void    ledger_clear_rank(int r);                  /* the supervisor, for a rank that died */
@@ -295,12 +314,71 @@ public:
  * One per rank process, from its start: the Ctl it opened (null for none) and a thread that watches
  * the job's stop and abort events and the supervisor's process. On stop the leader is asked to drain
  * (os::request_terminate); on abort or the supervisor's death the job is marked aborted and every
- * wait above returns. A rank started by hand (no BRILLIANCE_PPC_SUPERVISOR) has no watcher. */
+ * wait above returns. Without BRILLIANCE_PPC_SUPERVISOR only the events are watched. */
+/* Owned abort watcher for collective gate-opening (core/engine_ppc.cpp). Replaces the detached
+ * poller. The owner starts it once and joins after drain, before releasing transport
+ * or the section. A callback can request stop but cannot join or destroy its own watch. */
+class GateWatch {
+public:
+    GateWatch() = default;
+    ~GateWatch() { stop(); }
+    GateWatch(const GateWatch&) = delete;
+    GateWatch& operator=(const GateWatch&) = delete;
+
+    void start(Ctl* c, std::function<bool(bool first)> on_abort);
+    void stop();
+    bool running() const;
+private:
+    mutable std::mutex      mu_;
+    std::condition_variable cv_;
+    bool                    stop_ = false;
+    bool                    active_ = false;
+    std::thread             thread_;
+    std::thread::id         joining_;
+};
+
 int  link_start(const std::string& job, int rank, int world);
 Ctl* link_ctl();                      /* null outside a PPC rank */
 bool link_stop_requested();
 bool link_abort_requested();
+bool link_leaving_requested();
+/* Leaving suppresses leader signals. Late aborts still reach the gate watch until drain. */
 void link_leaving();
+/* Stop and join the rank link watchers, clear link_ctl(), and close the control section. */
+void link_stop();
+
+/* Own only a link opened here. In particular an engine borrowing the entry's
+ * link must leave it mapped for the entry's startup exception handler. */
+class RankLink {
+public:
+    RankLink() = default;
+    RankLink(const RankLink&) = delete;
+    RankLink& operator=(const RankLink&) = delete;
+    ~RankLink() { if (ctl_) link_stop(); }
+    int start(const std::string& job, int rank, int world) {
+        const int rc = link_start(job, rank, world);
+        if (rc >= 0) ctl_ = link_ctl();
+        return rc;
+    }
+    Ctl* get() const { return ctl_; }
+private:
+    Ctl* ctl_ = nullptr;
+};
+
+/* Keep the link through exception publication, including final launch checks.
+ * Release it on every return or unwind, before the caller stops the host. */
+template<class Run, class Report>
+int run_rank_entry(Run&& run, Report&& report) {
+    RankLink link;
+    try {
+        return run(link);
+    } catch (...) {
+        if (Ctl* ctl = link.get()) ctl->startup_exception();
+        report(link.get());
+        return 2;
+    }
+}
+
 /* A follower's console: Ctrl-C and Ctrl-Break are the leader's to act on (every process of the job
  * shares the console); the supervisor shields itself the same way (supervise.cpp). */
 void shield_console_interrupt();

@@ -12,6 +12,10 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#if defined(_WIN32)
+#include "brt/rank_backing.h"
+#endif
+
 namespace rad {
 namespace {
 
@@ -86,10 +90,25 @@ int pwrite_exact(int fd, const void* src, int64_t bytes, int64_t off) {
 
 }  /* namespace */
 
-DirectFile::~DirectFile() { close(); }
+DirectFile::~DirectFile() {
+    close();
+#if defined(_WIN32)
+    if (backing_) {
+        backing_->detach_file();
+        backing_ = nullptr;
+    }
+#endif
+}
 
 int DirectFile::open(const char* path, int flags) {
     if (!path || !*path) return RAD_E_INVAL;
+#if defined(_WIN32)
+    // A bound reader owes its original handle to close_mover(), even on refusal.
+    if (backing_ && (flags != RAD_DIO_READ || is_open() || f_.valid())) {
+        backing_->refuse_untracked();
+        return RAD_E_STATE;
+    }
+#endif
     close();
 
 #if defined(_WIN32)
@@ -157,6 +176,12 @@ int DirectFile::open(const char* path, int flags) {
 }
 
 int DirectFile::open_named(const char* path, int flags) {
+#if defined(_WIN32)
+    if (backing_) {
+        backing_->refuse_untracked();
+        return RAD_E_STATE;
+    }
+#endif
     if (!path || !*path) return RAD_E_INVAL;
     close();
 
@@ -225,15 +250,27 @@ int DirectFile::open_named(const char* path, int flags) {
 #endif  /* !_WIN32 */
 }
 
+#if defined(_WIN32)
+bool DirectFile::close_mover() noexcept {
+    const bool closed = f_.close_checked();
+    close();  // empty wrapper, clear fd/direct state and release the bounce
+    return closed;
+}
+#endif
+
 void DirectFile::close() {
 #if defined(_WIN32)
     /* Brilliance: the handle, and a bounce from os::aligned_alloc, which free() cannot take. */
     f_.close();
     fd_ = -1;
     direct_ = false;
-    os::aligned_free(bounce_);
-    bounce_ = nullptr;
-    bounce_bytes_ = 0;
+    if (backing_) {
+        backing_->free_bounce(bounce_, bounce_bytes_);
+    } else {
+        os::aligned_free(bounce_);
+        bounce_ = nullptr;
+        bounce_bytes_ = 0;
+    }
 #else
     if (fd_ >= 0) ::close(fd_);
     fd_ = -1;
@@ -255,6 +292,9 @@ int64_t DirectFile::size() const {
 }
 
 int DirectFile::bounce_ready() {
+#if defined(_WIN32)
+    if (backing_) return backing_->ensure_bounce(bounce_, bounce_bytes_, kBounceBytes);
+#endif
     if (bounce_) return RAD_OK;
     void* p = nullptr;
 #if defined(_WIN32)
@@ -324,6 +364,12 @@ int DirectFile::read_covering(void* dst, int64_t off, int64_t bytes, int64_t nee
 
 /* Aligned writes go straight through; anything else is a read-modify-write of whole blocks. */
 int DirectFile::write_at(const void* src, int64_t off, int64_t bytes) {
+#if defined(_WIN32)
+    if (backing_) {
+        backing_->refuse_untracked();
+        return RAD_E_STATE;
+    }
+#endif
     if (fd_ < 0) return RAD_E_STATE;
     if (!src || off < 0 || bytes < 0) return RAD_E_INVAL;
     if (bytes == 0) return RAD_OK;

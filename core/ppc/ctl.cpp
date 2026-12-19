@@ -12,7 +12,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 #if defined(_WIN32)
@@ -50,7 +52,9 @@ static int64_t up64(int64_t v) { return (v + 63) & ~(int64_t)63; }
 
 CtlLayout ctl_layout(int world, int64_t ring_bytes) {
     CtlLayout l;
-    if (world < 1 || world > kMaxRanks || ring_bytes < 64 * 1024) return l;
+    // The supervisor accepts up to 256 MiB. Reject an invalid peer value
+    // before alignment or multiplication, even on the initial 4 KiB view.
+    if (world < 1 || world > kMaxRanks || ring_bytes < 64 * 1024 || ring_bytes > 256 * kMiB) return l;
     ring_bytes = up4k(ring_bytes);
     l.header = 0;
     l.ledger = 4096;
@@ -64,7 +68,8 @@ CtlLayout ctl_layout(int world, int64_t ring_bytes) {
     l.total = l.rings + (int64_t)(world - 1) * l.ring_stride;
     const int64_t f[] = { (int64_t)kCtlVersion, world, l.ledger, l.status, l.rpc, l.agree,
                           l.agree_round, l.rings, l.ring_bytes, l.ring_stride, l.total,
-                          (int64_t)sizeof(CtlHeader), (int64_t)sizeof(RankStatus), kAgreeRounds };
+                          (int64_t)sizeof(CtlHeader), (int64_t)offsetof(CtlHeader, launch),
+                          (int64_t)sizeof(CtlHeader::launch), (int64_t)sizeof(RankStatus), kAgreeRounds };
     l.sig = fnv1a(f, sizeof f);
     return l;
 }
@@ -114,6 +119,7 @@ std::atomic<bool> g_stop{ false }, g_abort{ false }, g_leaving{ false };
 Ctl* link_ctl() { return g_link.load(std::memory_order_acquire); }
 bool link_stop_requested() { return g_stop.load(std::memory_order_acquire); }
 bool link_abort_requested() { return g_abort.load(std::memory_order_acquire); }
+bool link_leaving_requested() { return g_leaving.load(std::memory_order_acquire); }
 
 /* ------------------------------------------------------------------ the section */
 
@@ -227,13 +233,16 @@ int Ctl::open(const std::string& job, int rank, int world) {
     auto* peek = (CtlHeader*)MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 4096);
     if (!peek) { close(); return RAD_E_NOMEM; }
     struct {
-        uint64_t magic, sig;
+        uint64_t magic, sig, generation;
+        uint32_t supervisor;
         uint32_t version;
         int32_t  world;
         int64_t  ring_bytes, total;
         char     job[72];
     } hv{};
     hv.magic = peek->magic;
+    hv.generation = peek->generation;
+    hv.supervisor = peek->supervisor_pid;
     hv.sig = peek->layout_sig;
     hv.version = peek->version;
     hv.world = peek->world;
@@ -243,7 +252,9 @@ int Ctl::open(const std::string& job, int rank, int world) {
     UnmapViewOfFile(peek);
     lay_ = ctl_layout(world, hv.ring_bytes);
     if (hv.magic != kCtlMagic || hv.version != kCtlVersion || hv.world != world ||
-        std::strncmp(hv.job, job.c_str(), sizeof hv.job) != 0 || lay_.total <= 0 ||
+        !hv.supervisor || std::strncmp(hv.job, job.c_str(), sizeof hv.job) != 0 ||
+        !std::all_of(hv.job + job.size(), hv.job + sizeof hv.job, [](char c) { return !c; }) ||
+        lay_.total <= 0 || hv.ring_bytes != lay_.ring_bytes ||
         hv.sig != lay_.sig || hv.total != lay_.total) {
         RAD_ERR("process-per-card: the control section %s is not this job's layout (magic %s, world %d "
                 "against %d, signature %s)", name.c_str(), hv.magic == kCtlMagic ? "ok" : "wrong",
@@ -253,6 +264,17 @@ int Ctl::open(const std::string& job, int rank, int world) {
     }
     base_ = (char*)MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, (SIZE_T)lay_.total);
     if (!base_) { close(); return RAD_E_NOMEM; }
+    // The initial view was only a sizing probe. Validate the view that will
+    // actually be used before opening events or publishing rank state.
+    const auto* actual = reinterpret_cast<const CtlHeader*>(base_);
+    if (actual->magic != hv.magic || actual->version != hv.version ||
+        actual->generation != hv.generation || actual->supervisor_pid != hv.supervisor ||
+        actual->world != world || actual->layout_sig != lay_.sig ||
+        actual->ring_bytes != lay_.ring_bytes || actual->total_bytes != lay_.total ||
+        std::memcmp(actual->job, hv.job, sizeof hv.job) != 0) {
+        close();
+        return RAD_E_STATE;
+    }
     job_ = job;
     world_ = world;
     rank_ = rank;
@@ -263,13 +285,22 @@ int Ctl::open(const std::string& job, int rank, int world) {
         read_seq_ = s->consumed_seq.load();
         read_off_ = s->consumed_off.load();
     }
-    header()->rank[rank].pid.store(GetCurrentProcessId());
+    // A supervised rank must not overwrite another process's assignment.
+    // Unsponsored host fixtures may still claim an empty row atomically.
+    const uint32_t self = GetCurrentProcessId();
+    uint32_t pid = 0;
+    if (!header()->rank[rank].pid.compare_exchange_strong(pid, self) && pid != self) {
+        RAD_ERR("process-per-card: rank %d belongs to pid %u, not %u", rank, pid, self);
+        close();
+        return RAD_E_STATE;
+    }
     return RAD_OK;
 }
 
 void Ctl::close() {
-    if (base_) UnmapViewOfFile(base_);
+    char* view = base_;
     base_ = nullptr;
+    if (view) UnmapViewOfFile(view);
     auto shut = [](void*& h) { if (h) CloseHandle((HANDLE)h); h = nullptr; };
     for (void*& e : ev_cmd_) shut(e);
     for (void*& e : ev_rpc_) shut(e);
@@ -563,11 +594,13 @@ int Ctl::agree_round(const char* tag, uint64_t th, int part, const void* mine, i
     Pace pace;
     while (h->arrived.load(std::memory_order_acquire) < world_) {
         if (aborted()) {
-            uint64_t w = 0;
-            aborted(&w);
-            RAD_ERR("process-per-card: the job was aborted during startup (agreement %d, '%s'%s): %s%s",
-                    k, tag, part ? ", a later part" : "", abort_reason_name((uint32_t)w),
-                    (w >> 32) ? (" from rank " + std::to_string((int)(w >> 32) - 1)).c_str() : "");
+            const Fault f = read_fault(*this);
+            if (f.reason == kAbortRankError && f.err_rank == f.rank && f.step == kStartStep)
+                RAD_ERR("process-per-card: startup aborted: %s", fault_text(f).c_str());
+            else
+                RAD_ERR("process-per-card: the job was aborted during startup (agreement %d, '%s'%s): %s%s",
+                        k, tag, part ? ", a later part" : "", abort_reason_name(f.reason),
+                        f.rank >= 0 ? (" from rank " + std::to_string(f.rank)).c_str() : "");
             return RAD_E_CANCELLED;
         }
         if (link_stop_requested()) {
@@ -727,6 +760,15 @@ void Ctl::ledger_plan(int64_t planned) {
     if (base_ && rank_ >= 0) ledger()->row[rank_].planned.store(planned, std::memory_order_release);
 }
 int64_t Ctl::ledger_limit() const { return base_ ? ledger()->limit.load(std::memory_order_acquire) : -1; }
+bool Ctl::ledger_read(int64_t* limit, int64_t* total) const {
+    if (!base_ || !limit || !total) return false;
+    const JobLedger* L = ledger();
+    const int64_t lim = L->limit.load(std::memory_order_acquire);
+    const int64_t tot = L->total.load(std::memory_order_acquire);
+    *limit = lim;
+    *total = tot;
+    return true;
+}
 void Ctl::ledger_set_limit(int64_t limit) { if (base_) ledger()->limit.store(limit, std::memory_order_release); }
 void Ctl::ledger_set_shared(int64_t bytes) {
     if (!base_) return;
@@ -742,75 +784,136 @@ void Ctl::ledger_clear_rank(int r) {
 /* ------------------------------------------------------------------ the job link */
 
 namespace {
-Ctl    g_ctl;
-HANDLE g_quit = nullptr;
+struct LinkState {
+    std::mutex  mu;
+    Ctl         ctl;
+    HANDLE      quit = nullptr, stop = nullptr, abort = nullptr, sup = nullptr;
+    std::thread watch;
+
+    int start_watch(const std::string& job, int rank);
+    void close() {
+        /* The owner holds mu. Neither watcher needs it, including on abort. */
+        link_leaving();
+        if (quit) SetEvent(quit);
+        if (watch.joinable()) watch.join();
+        g_link.store(nullptr, std::memory_order_release);
+        ctl.close();
+        for (HANDLE* h : {&quit, &stop, &abort, &sup}) {
+            if (*h) CloseHandle(*h);
+            *h = nullptr;
+        }
+    }
+    void stop_link() {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!link_ctl()) return;
+        link_leaving();
+        if (watch.get_id() == std::this_thread::get_id()) return;  /* owner must join */
+        rank_life_stop();
+        close();
+    }
+    ~LinkState() { if (watch.joinable() || quit) stop_link(); }
+};
+
+LinkState& link_state() {
+    static LinkState state;
+    return state;
+}
 
 BOOL WINAPI shield_handler(DWORD t) { return t == CTRL_C_EVENT || t == CTRL_BREAK_EVENT; }
 }  /* namespace */
 
 void shield_console_interrupt() { SetConsoleCtrlHandler(shield_handler, TRUE); }
 
-int link_start(const std::string& job, int rank, int world) {
-    if (link_ctl()) return RAD_E_STATE;
-    RAD_TRY(g_ctl.open(job, rank, world));
-    g_ctl.set_state(kRankStarting);
-    g_ctl.beat();
-    HANDLE stop = OpenEventA(SYNCHRONIZE, FALSE, object_name(job, "stop").c_str());
-    HANDLE abort = OpenEventA(SYNCHRONIZE, FALSE, object_name(job, "abort").c_str());
-    HANDLE sup = nullptr;
+int LinkState::start_watch(const std::string& job, int rank) {
+    stop = OpenEventA(SYNCHRONIZE, FALSE, object_name(job, "stop").c_str());
+    abort = OpenEventA(SYNCHRONIZE, FALSE, object_name(job, "abort").c_str());
     if (const char* s = std::getenv(kEnvSupervisor); s && *s) {
         sup = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)std::strtoul(s, nullptr, 10));
         if (!sup) {
             RAD_ERR("process-per-card: rank %d cannot watch its supervisor (pid %s, error %lu); it would "
                     "have nothing tying it to the job", rank, s, GetLastError());
-            g_ctl.close();
-            if (stop) CloseHandle(stop);
-            if (abort) CloseHandle(abort);
             return RAD_E_STATE;
         }
     }
     if (!stop || !abort) {
         RAD_ERR("process-per-card: rank %d could not open its job's stop and abort events", rank);
-        g_ctl.close();
-        if (sup) CloseHandle(sup);
-        if (stop) CloseHandle(stop);
-        if (abort) CloseHandle(abort);
         return RAD_E_STATE;
     }
-    g_quit = CreateEventA(nullptr, TRUE, FALSE, nullptr);
-    g_link.store(&g_ctl, std::memory_order_release);
-    std::thread([stop, abort, sup, rank] {
-        HANDLE hs[4] = { g_quit, stop, abort, sup };
-        const DWORD n = sup ? 4 : 3;
-        bool stop_seen = false;
+    quit = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    if (!quit) {
+        RAD_ERR("process-per-card: rank %d could not create its link quit event (error %lu)",
+                rank, GetLastError());
+        return RAD_E_STATE;
+    }
+    g_link.store(&ctl, std::memory_order_release);
+    watch = std::thread([this, rank] {
+        HANDLE hs[4] = { quit, stop, abort, sup };
+        DWORD n = sup ? 4 : 3;
         for (;;) {
             const DWORD w = WaitForMultipleObjects(n, hs, FALSE, 1000);
-            if (w == WAIT_OBJECT_0 || g_leaving.load()) break;
-            if (w == WAIT_OBJECT_0 + 1 && !stop_seen) {
-                stop_seen = true;
+            if (w >= WAIT_OBJECT_0 + n) continue;
+            const HANDLE event = hs[w - WAIT_OBJECT_0];
+            if (event == quit) break;
+            if (event == stop) {
                 g_stop.store(true, std::memory_order_release);
-                /* The leader drains as on Ctrl-Break; a follower waits for the leader's STOP. */
-                if (rank == 0) (void)os::request_terminate(SIGTERM);
-                hs[1] = g_quit;   /* manual-reset: stop watching it */
-            } else if (w == WAIT_OBJECT_0 + 2 || w == WAIT_OBJECT_0 + 3) {
-                if (w == WAIT_OBJECT_0 + 3) g_ctl.set_abort(-1, kAbortSupervisorGone);
+                /* The leader drains as on Ctrl-Break. Keep watching abort and
+                 * supervisor loss without waiting on the manual-reset STOP again. */
+                if (rank == 0 && !link_leaving_requested()) (void)os::request_terminate(SIGTERM);
+                hs[1] = abort;
+                hs[2] = sup;
+                --n;
+            } else {
+                if (event == sup) ctl.set_abort(-1, kAbortSupervisorGone);
                 g_abort.store(true, std::memory_order_release);
-                if (rank == 0) (void)os::request_terminate(SIGTERM);
+                if (rank == 0 && !link_leaving_requested()) (void)os::request_terminate(SIGTERM);
                 break;
             }
         }
-        CloseHandle(stop);
-        CloseHandle(abort);
-        if (sup) CloseHandle(sup);
-    }).detach();
-    /* ppc5: the rank's own bound, in every rank process, driven by this watcher's abort flag. */
-    rank_life_start(rank);
+    });
     return RAD_OK;
 }
 
+int link_start(const std::string& job, int rank, int world) {
+    auto& state = link_state();
+    std::lock_guard<std::mutex> lk(state.mu);
+    if (link_ctl()) return RAD_E_STATE;
+    g_stop.store(false, std::memory_order_release);
+    g_abort.store(false, std::memory_order_release);
+    g_leaving.store(false, std::memory_order_release);
+    bool claimed = false;
+    try {
+        RAD_TRY(state.ctl.open(job, rank, world));
+        claimed = true;
+        state.ctl.set_state(kRankStarting);
+        state.ctl.beat();
+        const int rc = state.start_watch(job, rank);
+        if (rc < 0) {
+            state.close();
+            return rc;
+        }
+        rank_life_start(rank);
+        return RAD_OK;
+    } catch (...) {
+        /* No caller owns the link yet. Never publish into a row before open
+         * validated the section and claimed it. The handles stay owned even
+         * if either thread constructor throws. */
+        struct Rollback {
+            LinkState& link;
+            ~Rollback() { link.close(); }
+        } rollback{state};
+        link_leaving();
+        if (claimed) state.ctl.startup_exception();
+        if (state.watch.joinable()) rank_life_stop();
+        return RAD_E_STATE;
+    }
+}
+
 void link_leaving() {
-    g_leaving.store(true);
-    if (g_quit) SetEvent(g_quit);
+    g_leaving.store(true, std::memory_order_release);
+}
+
+void link_stop() {
+    link_state().stop_link();
 }
 
 int job_pin_reserve(int64_t bytes, std::string* why) {
@@ -860,6 +963,7 @@ int  Ctl::ledger_reserve(int64_t, std::string*) { return RAD_E_UNSUPPORTED; }
 void Ctl::ledger_release(int64_t) {}
 void Ctl::ledger_plan(int64_t) {}
 int64_t Ctl::ledger_limit() const { return RAD_E_UNSUPPORTED; }
+bool Ctl::ledger_read(int64_t*, int64_t*) const { return false; }   /* no section: unavailable */
 void Ctl::ledger_set_limit(int64_t) {}
 void Ctl::ledger_set_shared(int64_t) {}
 void Ctl::ledger_clear_rank(int) {}
@@ -869,12 +973,92 @@ int  link_start(const std::string&, int, int) { return RAD_E_UNSUPPORTED; }
 Ctl* link_ctl() { return nullptr; }
 bool link_stop_requested() { return false; }
 bool link_abort_requested() { return false; }
+bool link_leaving_requested() { return false; }
 void link_leaving() {}
+void link_stop() {}
 void shield_console_interrupt() {}
 int  job_pin_reserve(int64_t, std::string*) { return RAD_OK; }
 void job_pin_release(int64_t) {}
 
 #endif
+
+/* A startup exception can itself be an allocation failure. Publish the
+ * rank_fault record without formatting or allocating, ahead of diagnostics.
+ * Unwinding may have already posted the error before draining the engine. */
+void Ctl::startup_exception() noexcept {
+    if (!on() || rank_ < 0) return;
+    if (status(rank_)->err.load(std::memory_order_acquire) >= 0)
+        post_error(RAD_E_STATE, kStartStep);
+    set_state(kRankFailed);
+    set_abort(rank_, kAbortRankError);
+}
+
+void GateWatch::start(Ctl* c, std::function<bool(bool first)> on_abort) {
+    stop();
+    if (!c || !on_abort) return;
+    std::lock_guard<std::mutex> start_lock(mu_);
+    stop_ = false;
+    thread_ = std::thread([this, c, cb = std::move(on_abort)] {
+        auto finish = [&] {
+            std::lock_guard<std::mutex> lk(mu_);
+            active_ = false;
+        };
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (stop_) { active_ = false; return; }
+            }
+            /* Leaving is not a fence. A peer can abort while our streams drain.
+             * aborted() checks both the shared word and the link's abort flag. */
+            if (c->aborted()) break;
+            std::unique_lock<std::mutex> lk(mu_);
+            if (cv_.wait_for(lk, std::chrono::milliseconds(2), [this] { return stop_; })) {
+                active_ = false;
+                return;
+            }
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!cb(true)) { finish(); return; }
+        for (;;) {
+            const bool early = std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5);
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                if (cv_.wait_for(lk, std::chrono::milliseconds(early ? 5 : 50),
+                                 [this] { return stop_; })) {
+                    active_ = false;
+                    return;
+                }
+            }
+            if (!cb(false)) { finish(); return; }
+        }
+    });
+    active_ = true;
+}
+
+void GateWatch::stop() {
+    std::unique_lock<std::mutex> lk(mu_);
+    stop_ = true;
+    cv_.notify_all();
+    const auto self = std::this_thread::get_id();
+    /* A callback can request a stop, never detach a reader of this and Ctl.
+     * A second external stop must also wait for the first join to finish. */
+    if (thread_.get_id() == self || joining_ == self) return;
+    cv_.wait(lk, [this] { return joining_ == std::thread::id{}; });
+    if (!thread_.joinable()) return;
+    joining_ = thread_.get_id();
+    std::thread t = std::move(thread_);
+    lk.unlock();
+    t.join();
+    lk.lock();
+    joining_ = {};
+    active_ = false;
+    cv_.notify_all();
+}
+
+bool GateWatch::running() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return active_;
+}
 
 }  /* namespace ppc */
 }  /* namespace rad */

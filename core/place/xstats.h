@@ -216,4 +216,9 @@ private:
  * missing or unreadable file and RAD_E_INVAL on one that is not this format. */
 int xs_profile_load(const std::string& path, std::vector<RadFileProfile>* out, int32_t* n_trunk);
 
+/* Same parser for readers that already own the verified bytes. The path is
+ * used only for diagnostics. Discard partial results on any error. */
+int xs_profile_parse(const std::string& path, const std::string& text,
+                     std::vector<RadFileProfile>* out, int32_t* n_trunk);
+
 }  /* namespace rad */

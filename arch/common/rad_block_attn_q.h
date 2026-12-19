@@ -93,7 +93,7 @@ struct AttnQ {
                  int64_t rotary_dim, const Wire& wire, const Src& src,
                  bool fold = false, bool add_out = true,
                  int ar_in = kArNone, bool ar_out_ = false);
-    void step(RadCtx* c, const RadBatch* batch) const;
+    void step(RadCtx* c, const RadBatch* batch, int kv_layer = -1) const;
 };
 
 inline int AttnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup group,
@@ -145,19 +145,17 @@ inline int AttnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad
     RAD_ARCH_TRY(nq_h.declare(b, g, w_norm, fold ? w.h.x : w.x, w.h, g.n_embd,
                               fold ? w.x : 0, 0, ar_in));
     auto decl_bias = [&](const char* name, const char* ckpt, int64_t n, int shard, rad_buf buf,
-                         rad_weight* out_w, rad_op* out_op, bool emit_op) -> int {
+                         rad_weight* out_w, rad_op* out_op) -> int {
         if (!ckpt) return RAD_OK;
         RAD_ARCH_TRY(map_copy(b, name, ckpt));
         *out_w = decl_w(b, name, RAD_BF16, {n}, RAD_ACCESS_PER_TOKEN, shard, grp_layer(l));
         if (!*out_w) return RAD_E_INVAL;
-        if (emit_op) {
-            *out_op = rw(b, RAD_OP(b, "table_add",
-                                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n),
-                                              RAD_INT("L", 1), RAD_STR("dtype", g.dtype)),
-                                   RAD_WEIGHTS(*out_w)),
-                         {buf}, {buf});
-            if (!*out_op) return RAD_E_INVAL;
-        }
+        *out_op = rw(b, RAD_OP(b, "table_add",
+                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n),
+                                          RAD_INT("L", 1), RAD_STR("dtype", g.dtype)),
+                               RAD_WEIGHTS(*out_w)),
+                     {buf}, {buf});
+        if (!*out_op) return RAD_E_INVAL;
         return RAD_OK;
     };
 
@@ -169,11 +167,11 @@ inline int AttnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad
         RAD_ARCH_TRY(v.declare(b, nm, g, nm.f("blk.%d.attn_v", l), kv_dim, g.n_embd,
                                RAD_SHARD_ROW, grp_layer(l), { src.v }, w.h, w.v));
         RAD_ARCH_TRY(decl_bias(nm.f("blk.%d.attn_q.bias", l), src.q_bias, q_dim, RAD_SHARD_ROW,
-                               w.q, &w_q_bias, &op_q_bias, true));
+                               w.q, &w_q_bias, &op_q_bias));
         RAD_ARCH_TRY(decl_bias(nm.f("blk.%d.attn_k.bias", l), src.k_bias, kv_dim, RAD_SHARD_ROW,
-                               w.k, &w_k_bias, &op_k_bias, true));
+                               w.k, &w_k_bias, &op_k_bias));
         RAD_ARCH_TRY(decl_bias(nm.f("blk.%d.attn_v.bias", l), src.v_bias, kv_dim, RAD_SHARD_ROW,
-                               w.v, &w_v_bias, &op_v_bias, true));
+                               w.v, &w_v_bias, &op_v_bias));
     } else {
         if (src.q_bias || src.k_bias || src.v_bias) return RAD_E_UNSUPPORTED;
         RAD_ARCH_TRY(qkv.declare(b, nm, g, nm.f("blk.%d.attn_qkv", l), q_dim + 2 * kv_dim, g.n_embd,
@@ -288,9 +286,10 @@ inline int AttnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad
     if (w.attn.cq() || w.attn.q8_fed) RAD_ARCH_TRY(q_attn.declare(b, g, w.attn, q_dim));
     RAD_ARCH_TRY(o.declare(b, nm, g, nm.f("blk.%d.attn_output", l), g.n_embd, q_dim,
                            RAD_SHARD_COL, grp_layer(l), { src.o }, w.attn, w.h.x));
-    /* Under TP > 1, o_proj is column-sharded and reduced across ranks; add bias only on rank 0. */
+    /* PPC compares declarations across ranks. Declare this operation everywhere
+     * so the following collective has the same index on every rank. */
     RAD_ARCH_TRY(decl_bias(nm.f("blk.%d.attn_output.bias", l), src.o_bias, g.n_embd,
-                           RAD_SHARD_NONE, w.h.x, &w_o_bias, &op_o_bias, g.rank == 0));
+                           RAD_SHARD_NONE, w.h.x, &w_o_bias, &op_o_bias));
 
     if (g.world > 1)
         op_ar = decl_all_reduce(b, g, w.h.x);
@@ -304,7 +303,8 @@ inline int AttnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad
     return RAD_OK;
 }
 
-inline void AttnQ::step(RadCtx* c, const RadBatch* batch) const {
+inline void AttnQ::step(RadCtx* c, const RadBatch* batch, int kv_layer) const {
+    const int kl = kv_layer >= 0 ? kv_layer : layer;
     const RadKVGroupBatch* kvb = kv_batch(batch, kv);
     const int32_t* slot  = kvb ? kvb->slot_mapping : nullptr;
     const int32_t* table = kvb ? kvb->block_table  : nullptr;
@@ -324,7 +324,7 @@ inline void AttnQ::step(RadCtx* c, const RadBatch* batch) const {
         if (op_qkr_store && T <= qkr_rows) {
             RAD_ISSUE_N(c, op_qkr_store, T, brows(w.q, T), brows(w.k, T), brows(w.v, T),
                         rope_posmc(g, batch, T), RAD_W(w_q_norm), RAD_W(w_k_norm),
-                        praw(slot, RAD_I32, T), kv_cache(kv, layer));
+                        praw(slot, RAD_I32, T), kv_cache(kv, kl));
         } else {
             if (head_norms) {
                 RAD_ISSUE_N(c, op_q_norm, T * g.n_head, brows(w.q, T), RAD_W(w_q_norm),
@@ -337,7 +337,7 @@ inline void AttnQ::step(RadCtx* c, const RadBatch* batch) const {
                 RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
             }
             RAD_ISSUE(c, op_kv_store, brows(w.k, T), brows(w.v, T),
-                      praw(slot, RAD_I32, T), kv_cache(kv, layer));
+                      praw(slot, RAD_I32, T), kv_cache(kv, kl));
         }
     } else {
         qkv.step(c, w.h, w.qkv, T);
@@ -354,13 +354,13 @@ inline void AttnQ::step(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE(c, op_kv_store,
                   head_norms ? brows(w.k, T) : bcol(w.qkv, q_dim, kv_dim, T),
                   bcol(w.qkv, q_dim + kv_dim, kv_dim, T),
-                  praw(slot, RAD_I32, T), kv_cache(kv, layer));
+                  praw(slot, RAD_I32, T), kv_cache(kv, kl));
         if (!head_norms) RAD_ISSUE(c, op_qlift, bcol(w.qkv, 0, q_dim, T), brows(w.q, T));
     }
 
     if (w_sink)
         RAD_ISSUE_N(c, op_attn, batch->max_q_len,
-                    brows(w.q, T), kv_cache(kv, layer),
+                    brows(w.q, T), kv_cache(kv, kl),
                     praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
                     praw(used, RAD_I32, batch->n_seq),
                     RAD_NONE, RAD_NONE,
@@ -368,7 +368,7 @@ inline void AttnQ::step(RadCtx* c, const RadBatch* batch) const {
                     RAD_W(w_sink), brows(w.attn.x, T));
     else
         RAD_ISSUE_N(c, op_attn, batch->max_q_len,
-                    brows(w.q, T), kv_cache(kv, layer),
+                    brows(w.q, T), kv_cache(kv, kl),
                     praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
                     praw(used, RAD_I32, batch->n_seq),
                     RAD_NONE, RAD_NONE,
@@ -377,7 +377,8 @@ inline void AttnQ::step(RadCtx* c, const RadBatch* batch) const {
 
     q_attn.step(c, T);
     o.step(c, w.attn, w.h.x, T);
-    if (op_o_bias)
+    /* The reduction sums the column shards. Include the replicated bias once. */
+    if (op_o_bias && g.rank == 0)
         RAD_ISSUE_N(c, op_o_bias, T, brows(w.h.x, T), RAD_W(w_o_bias), brows(w.h.x, T));
     if (op_ar && !ar_taken(g, T, ar_out, ar_out_take))
         RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);

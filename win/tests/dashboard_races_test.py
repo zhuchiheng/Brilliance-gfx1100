@@ -5,6 +5,12 @@ click lands inside a few milliseconds:
 - Scan settings must not open over another page (live defect: Detect local models, then Sandbox).
 - History actions must not reach the previously shown chat while another one loads or fails.
 - Editing only the engine port or API mode must keep a finished or pending memory estimate.
+- Estimate details (canned replies): requested against effective settings, tiers, refusals with their
+  shortfall, legacy and newer formats, the 600 s and 256 MiB stale thresholds and one below, and memory
+  readings that arrive late. Readings happen only on a new plan or Check memory now, never on a status
+  tick, and none of it changes Load. Rows shaped as the engine writes them: GPU budgets no flag sets and
+  the resolved pinned pool show only their planned values, the RAM fallback notice survives the
+  240-character limit, and a stage-prefixed refusal keeps its error, at 390 and 728 pixels in the dark theme.
 - A burst of navigation saves only the final view, once.
 - A hidden Sandbox keeps chat state current without repainting the transcript or fast polling.
 """
@@ -19,14 +25,50 @@ import tempfile
 import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dashboard"))
-from dashboard import Dashboard, Server  # noqa: E402
 
 CHROME = os.getenv("BRILLIANCE_COMPOSER_TEST_CHROME")
+
+
+class ExtrasAssets(BaseHTTPRequestHandler):
+    """No Dashboard instance, API handlers, scheduler, update worker or child launcher."""
+
+    folder = Path(__file__).resolve().parents[1] / "dashboard"
+    assets = {"/": (folder / "index.html", "text/html")}
+    for pattern, mime in (("*.js", "text/javascript"), ("*.css", "text/css")):
+        for asset in folder.glob(pattern):
+            assets["/" + asset.name] = asset, mime
+
+    def log_message(self, *_args):
+        pass
+
+    def do_GET(self):
+        if self.path == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+            return
+        if self.path not in self.assets:
+            self.server.unexpected.append("GET")
+            self.send_error(404)
+            return
+        asset, mime = self.assets[self.path]
+        data = asset.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", mime + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Security-Policy", "default-src 'self'; connect-src 'none'; "
+                         "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        self.server.unexpected.append("POST")
+        self.send_error(405)
 
 
 @unittest.skipUnless(CHROME, "Headless Chromium executable not supplied")
@@ -36,6 +78,17 @@ class DashboardRaceBrowserTests(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(scratch.cleanup)
         root = self.root = Path(scratch.name).resolve()
+        steps = self.steps = os.environ.get("DASHBOARD_RACE_STEPS", "")
+        if "extras" in (step.strip() for step in steps.split(",")):
+            self.assertEqual(steps, "extras", "Run extras alone with the static-only fixture")
+            self.chats = ["unused", "unused"]
+            self.server = ThreadingHTTPServer(("127.0.0.1", 0), ExtrasAssets)
+            self.server.unexpected = []
+            self.start_server()
+            return
+
+        from dashboard import Dashboard, Server
+
         profile = root / "profiles/tiny.yaml"
         profile.parent.mkdir()
         (profile.parent / "absent.yaml").write_text(
@@ -79,6 +132,9 @@ class DashboardRaceBrowserTests(unittest.TestCase):
         self.addCleanup(self.app.chat.shutdown)
         self.estimates = 0
         self.server = Server(0, self.app)
+        self.start_server()
+
+    def start_server(self):
         thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(self.server.server_close)
@@ -103,9 +159,10 @@ class DashboardRaceBrowserTests(unittest.TestCase):
         return Mock(**{"wait.return_value": 0})
 
     def test_click_races(self):
-        # Optional comma list of steps: scan, estimate, history, sandbox, view. Default: all.
-        steps = os.environ.get("DASHBOARD_RACE_STEPS", "")
-        chosen = set(steps.split(",")) if steps else {"estimate", "view"}
+        # Optional comma list of steps: scan, picker, review, estimate, plan, history, sandbox, status, polling, view.
+        # The default is unchanged. DASHBOARD_RACE_STEPS=extras runs separately.
+        steps = self.steps
+        chosen = set(steps.split(",")) if steps else {"estimate", "plan", "view"}
         script = Path(__file__).with_name("dashboard_races_browser_test.mjs")
         call = subprocess.run(["node", str(script), CHROME, f"http://127.0.0.1:{self.server.server_port}/",
                                str(self.root / "browser"), *self.chats, *([steps] if steps else [])],
@@ -113,6 +170,14 @@ class DashboardRaceBrowserTests(unittest.TestCase):
                               creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         self.assertEqual(call.returncode, 0, call.stdout + call.stderr)
         report = json.loads(call.stdout.strip().splitlines()[-1])
+        if "extras" in chosen:
+            self.assertEqual(self.server.unexpected, [])
+            self.assertEqual(report["extras"], [
+                "bench-browse", "bench-launch", "bench-cancel", "bench-save-report", "bench-save-data",
+                "open-monitor", "copy-monitor-key", "Save update settings", "check-update", "install-update",
+                "cancel-update", "install-update", "confirm-update", "reopen-update",
+            ])
+            print(json.dumps(report))
         if "view" in chosen:
             writes = report["view_writes"]
             self.assertEqual([write["view"] for write in writes], ["recipes"], report)
@@ -121,6 +186,15 @@ class DashboardRaceBrowserTests(unittest.TestCase):
             self.assertEqual(saved["view"], "recipes")
         if "estimate" in chosen:
             self.assertEqual(self.estimates, 2, "an engine-port or API edit never needs a second estimate")
+        if "plan" in chosen:
+            plan = report["plan"]
+            self.assertIsNotNone(plan, report)
+            self.assertGreater(plan["estimates"], 0, report)
+            self.assertGreater(plan["readings"], 0, report)
+            # Every memory reading the page asked for was one of the step's own; a legacy estimate made none.
+            self.assertEqual(plan["probes"], plan["readings"], report)
+            if "estimate" not in chosen:
+                self.assertEqual(self.estimates, 0, "canned plan replies must not start a plan process")
 
 
 if __name__ == "__main__":

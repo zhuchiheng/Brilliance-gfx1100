@@ -18,6 +18,10 @@ Windows 11.
   four-card process gets only 22.92 GiB: four times that is already the 99.67 GiB budget.
 - **Separate processes each get their own budget.** Four one-card processes pinned 24 GiB each
   (96 GiB in all); only free RAM stopped them. One process a card (section 4) serves a model that way.
+- **Start independent servers one at a time.** During a GPU model load Brilliance reserves
+  startup across Windows sessions. If another server is loading, retry after it finishes.
+  The new plan then sees the first server's RAM use. Both can serve together if they fit.
+  Leave room for later cache growth. Older binaries and other applications do not participate.
 - **Crossing the limit is not refused by Windows.** The pin succeeds and the next GPU operation
   fails (`hipError 719: unspecified launch failure`) or hangs. Brilliance refuses a pin past the
   limit, with a 2 GiB margin, for that reason. After a 719, stop using the cards, save your work and
@@ -47,6 +51,19 @@ The planner puts each weight in the fastest tier that has room, in this order:
    65-70 ms of a 107 ms decode step.
 4. **The drive**: read from the model file on demand. The slowest; the startup report warns about
    it.
+
+Windows can attribute the same GPU allocation to several processes. The log lists the
+individual charges for diagnosis. When Windows supplies a valid dedicated-memory total for
+the same adapter and sample, Brilliance bounds the charge for other processes by that total
+less the engine's own use, with 64 MiB for sampling differences. Missing or inconsistent
+readings retain the conservative per-process check. Driver and display reserves still apply.
+
+When other programs leave too little VRAM on a single card, eligible Qwen4 and Inkling models
+can use the file tier for experts that overflow the pinned pool. Brilliance tries to keep all
+of that overflow in ordinary RAM if at least 6 GiB will stay free. If memory runs short before
+the store is filled, Brilliance uses the drive instead. Experts evicted from the pinned pool
+can still cause disk reads. An explicit `expert-ram-mib` takes precedence, including zero to
+skip the store.
 
 What sets the speed of a big mixture-of-experts model is how many of the experts each step uses sit
 in tiers 1 and 2. Two levers matter most:

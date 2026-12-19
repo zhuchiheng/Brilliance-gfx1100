@@ -1035,7 +1035,11 @@ struct SamplingParams {
      * accepted draft is the token the target drew there. */
     int    n_probs = -1;
     uint64_t seed = 0;
-    bool   greedy() const { return top_k == 1 || temp <= 0.0f; }
+    bool greedy_at(float t) const { return top_k == 1 || t <= 0.0f; }
+    /* A request-wide greedy shortcut is safe only when both phases are greedy. */
+    bool greedy() const {
+        return greedy_at(temp) && (!uses_thinking_temp() || greedy_at(thinking_temp));
+    }
     std::string grammar;             /* GBNF, or "" */
     std::vector<std::string> dry_seq_breakers;
 
@@ -1045,6 +1049,12 @@ struct SamplingParams {
     ReasoningSpan reasoning;
     int32_t       thinking_min_tokens = 0;
     int32_t       thinking_budget = -1;
+
+    float thinking_temp = -1.0f;  /* unset follows temp, including a per-request override */
+    std::vector<std::string> thinking_breaks;  /* direct tool openers from the reply format */
+    bool uses_thinking_temp() const {
+        return thinking_temp >= 0.0f && thinking_temp != temp && reasoning.has_close_seq();
+    }
 
     /* A lazy grammar constrains nothing until a trigger fires. That is the only way to enforce a
      * tool-calling template: free prose until the model starts a call, grammar-shaped after. Treat
@@ -1261,6 +1271,9 @@ struct Request {
     /* The client's conversation id (OpenRouter's `session_id`), "" when absent. A label for the
      * prefix cache's session on /sessions and the dashboard; it does not affect serving. */
     std::string          session_label;
+    /* Server-generated response id, available before a failed drain can end the
+     * process. Never populate from a client header or session label. */
+    std::string          response_id;
 
     /* Disaggregated prefill (docs/DISAGG.md): a prompt computed by one engine and generated from
      * by another engine of the same model, the KV crossing in a parcel (core/mem/parcel.h).
@@ -1280,6 +1293,9 @@ struct Request {
 
     std::string          finish_reason;
     void*                sink = nullptr;      /* the server's per-request stream sink */
+    /* Positive provenance from the single-choice OpenAI completions parser only.
+     * An unlabelled prompt (even with no known history boundary) could be chat. */
+    bool                 independent_completion = false;
 };
 
 /* ================================================================== engine config */
@@ -1410,6 +1426,7 @@ struct Config {
     /* --gpu-memory-mib: claim this much of every card; 0 uses gpu_headroom_mib. Inverse of
      * headroom: N + headroom = the card, in MiB. Not with --gpu-headroom-mib. */
     int64_t gpu_memory_mib = 0;
+    int64_t adaptive_vram_mib = 0;  /* Windows: movable expert backing inside the card budget */
     /* --kv-cache-dtype bf16|i8|i6r|i4r|fp8. i8 keeps K and V as int8 codes with one f16 scale each
      * per (token, head) (abi/rad_builder.h); it halves the per-token cost, most of the KV pool at
      * production context. i6r/i4r keep them rotated (a signed Hadamard) at 6 or 4 bits with one f16
@@ -1458,6 +1475,14 @@ struct Config {
     /* Brilliance: --plan-only: plan placement and run the host admission, print both, and stop
      * before any pool is allocated or weight read (Engine::plan). */
     bool    plan_only = false;
+#if defined(_WIN32)
+    /* Brilliance (BRT W2 T3), private: the PCI bus `radiance --estimate-gpu-memory BUS` named, set
+     * only by main.cpp beside plan_only; -1 otherwise. Not an option: no flag, YAML key or
+     * environment variable sets it. It names the plan report's command and the selected card;
+     * nothing else reads it. */
+    int     plan_estimate_bus = -1;
+    std::string plan_profile_label;  /* estimate only, file name without its directory */
+#endif
 
     /* Copyless-resident experts: every movable expert keeps a host copy (a pool slot) for life,
      * seeded from the slab at load if resident, so a demotion is a copyless drop -- no D2H. The
@@ -1501,18 +1526,18 @@ struct Config {
     int64_t embedding_host_mib = 0;
     /* --vision-tower-placement: where encoder towers live. A tower is every weight declared
      * RAD_ACCESS_PER_REQUEST (the vision tower, and an audio encoder where present). Vram, the
-     * default, keeps it on the card. Ram pins it in its own host memory, `tower_host_mib` per rank
-     * on top of host_pool_mib like the embedding; the encoder reads it over the link once per
-     * image, and its VRAM goes to the KV cache. */
+     * default, keeps it on the card. Ram pins it in host memory outside every pool, once a process
+     * for every rank and model that holds the same (mem/tower_share.h); the encoder reads it over
+     * the link once per image, and its VRAM goes to the KV cache. Disk keeps only
+     * file offsets between passes and reads into a temporary mapped pin. */
     TablePlacement tower_placement = TablePlacement::Vram;
     /* Brilliance: whether the operator named --vision-tower-placement. Left to its default, the
      * towers go to host memory when the card cannot hold them beside a KV pool
      * (Engine::resolve_table_placement); named, the placement is kept as given. */
     bool           tower_placement_given = false;
     TablePlacement tower_resolved  = TablePlacement::Vram;
-    int64_t        tower_host_mib  = 0;
-    /* The pinned host pool one rank allocates: --host-pool-mib and the tables placed beside it. */
-    int64_t host_pool_total_mib() const { return host_pool_mib + embedding_host_mib + tower_host_mib; }
+    /* The pinned host pool one rank allocates: --host-pool-mib and the table placed beside it. */
+    int64_t host_pool_total_mib() const { return host_pool_mib + embedding_host_mib; }
     bool    deterministic = false;
     /* Brilliance: --prefill-stage auto|on. auto (false) keeps the prefill stager to a dynamic plan,
      * where the arena's top is lent to the expert slab between prompts. on (true) also sizes the
@@ -1959,6 +1984,7 @@ struct Config {
     /* The remaining sampler defaults for requests that omit the field. Optional, because -1 is a
      * legal value for some (presence penalty, DRY multiplier). Unset, SamplingParams' own value
      * applies. */
+    std::optional<float> sample_thinking_temp;
     std::optional<float> sample_typical_p, sample_rep_penalty, sample_pres_penalty,
                          sample_freq_penalty, sample_dry_multiplier, sample_dry_base,
                          sample_xtc_probability, sample_xtc_threshold;
@@ -1987,6 +2013,10 @@ struct Config {
      * key -> JSON text (a string arrives still quoted, as the template context wants it). A key
      * the request's own chat_template_kwargs names is the request's. */
     std::map<std::string, std::string> chat_template_kwargs;
+    /* --keep-token, repeatable: control tokens a chat reply keeps as text instead of dropping
+     * them (HuggingFace's skip_special_tokens=False for just these). For a model whose output
+     * format is built from control tokens, e.g. Unlimited-OCR's <td>/<tr> table cells. */
+    std::vector<std::string> keep_tokens;
     /* --reasoning-format auto|none: `auto` returns a reasoning block as reasoning_content, `none`
      * leaves it inline in content for a client that reads it there. */
     std::string reasoning_format = "auto";
@@ -2043,6 +2073,10 @@ struct Config {
      * `prompt_text` file of `<name>|<transcript>` lines. A request's `voice` naming one clips the
      * voice from it (server/audio_gen.cpp). Empty: none. */
     std::string voice_dir;
+    /* --aligner: the fleet model that aligns this speech model's audio with its input
+     * (RadAudioFormat::align_prompt), asked through the Front when a request sets
+     * `timestamp_granularities` (server/audio_gen.cpp). Empty: such a request is refused. */
+    std::string aligner;
 
     bool    debug_graph = false;
     bool    debug_selection = false;
@@ -2115,6 +2149,7 @@ struct ConfigFlag {
     const char* name;
     const char* arg;
     const char* help;
+    const char* alias = nullptr;
 };
 /* The table in order; *n is its length. */
 const ConfigFlag* config_flags(size_t* n);

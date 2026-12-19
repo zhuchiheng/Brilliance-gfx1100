@@ -340,12 +340,15 @@ TEST(mbsec_barrier_gives_up) {
     View b;
     CHECK_EQ(open_view(&b, uniq("abort"), L.total), std::string());
     Hdr* hb = (Hdr*)b.v;
+    hb->nomem[0].store(1u);   /* only the aborting rank's cause counts */
     hb->abort.store(2);   /* rank 1 gave up */
     const auto t1 = std::chrono::steady_clock::now();
     const std::string e2 = barrier(hb, 2, 1, 20000);
     const double s2 = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
     CHECK(e2.find("rank 1 gave up") != std::string::npos);
     CHECK(s2 < 2.0);
+    hb->nomem[1].store(1u);
+    CHECK_EQ(barrier(hb, 2, 2, 20000), std::string("rank 1 ran out of memory"));
     close_view(&a);
     close_view(&b);
 }

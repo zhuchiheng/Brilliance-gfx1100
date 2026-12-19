@@ -113,6 +113,107 @@ class RecipeRunTests(unittest.TestCase):
         self.assertIs(self.chat.current, original)
         self.assertEqual(original.messages, [])
 
+    def launch_instructions(self, identifier):
+        token = self.prepare(identifier)
+        self.bind(token, {})
+        self.approve(token)
+        self.state(token, "done")
+        self.api(URL + "cancel", {"review": token})  # Dismiss the completed review as the UI does.
+        return self.chat.current
+
+    def test_nine_abandoned_blank_sources_release_clients_and_leases(self):
+        recipe = self.recipe(prompt=None, parameters=[])
+        source = self.source()
+        for _ in range(9):
+            self.assertFalse(source.messages)
+            active = self.launch_instructions(recipe)
+            self.assertEqual(set(self.chat.parked), {source.id})
+            next_source = self.source()
+            self.assertFalse(self.chat.parked)
+            self.assertFalse(self.chat.history.recipe_sources)
+            for old in (source, active):
+                self.assertTrue(old.closed.wait(8))
+                self.assertTrue(old.acp.closed)
+                self.assertIsNone(old.lease)
+            source = next_source
+
+    def test_nested_return_and_abandonment(self):
+        recipe = self.recipe(prompt=None, parameters=[])
+        original = self.source()
+        parent = self.launch_instructions(recipe)
+        child = self.launch_instructions(recipe)
+        self.api(URL + "return", {"session": child.id})
+        self.assertIs(self.chat.current, parent)
+        self.assertEqual(set(self.chat.parked), {original.id})
+        self.api(URL + "return", {"session": parent.id})
+        self.assertIs(self.chat.current, original)
+        self.assertFalse(original.acp.closed)
+        parent = self.launch_instructions(recipe)
+        self.launch_instructions(recipe)
+        self.source()
+        self.assertFalse(self.chat.parked)
+        self.assertTrue(original.closed.wait(8))
+        self.assertTrue(parent.closed.wait(8))
+
+    def test_failed_replacement_does_not_abandon_source(self):
+        original = self.source()
+        self.launch_instructions(self.recipe(prompt=None, parameters=[]))
+        self.chat.bind(MODEL, "fixture", 4096, self.root / "missing-folder")
+        state = wait_for(self.chat.snapshot, lambda s: s["state"] == "failed")
+        self.assertEqual(state["recipe_source"], original.id)
+        self.api(URL + "return", {"session": state["session"]})
+        self.assertIs(self.chat.current, original)
+        self.assertFalse(original.acp.closed)
+
+    def test_provider_failure_does_not_replay_approved_initial_prompt(self):
+        review = self.prepare(self.recipe(prompt="Provider failure", parameters=[]))
+        self.bind(review, {})
+        self.approve(review)
+        self.state(review, "done")
+        state = wait_for(self.chat.snapshot, lambda s: s["recipe_detached"] and s["state"] == "ready")
+        self.assertFalse(state["recipe_source"])
+        self.assertFalse(state["recipe_active"])
+        self.assertEqual(state["mode"], "chat")
+        count = self.chat.current.root / "acp" / "fixture-prompt-count"
+        self.assertEqual(count.read_text(), "prompt\n")
+        self.approve(review, 400)
+
+    def test_stop_detaches_recipe_and_never_replays_prompt(self):
+        original = self.source()
+        active = self.launch_instructions(self.recipe(prompt=None, parameters=[], extensions=[]))
+        self.assertTrue(self.chat.snapshot()["recipe_active"])
+        self.assertTrue(active.recipe_instructions)
+        with self.assertRaisesRegex(ValueError, "recipe chat"):
+            self.chat.set_mode(active.id, "chat")
+        self.api("/api/chat/prompt", {"session": active.id, "text": "Hold for Stop"}, 202)
+        folder = active.root / "acp"
+        wait_for(lambda: (folder / "fixture-prompt-count").exists(), bool)
+        self.api("/api/chat/cancel", {"session": active.id}, 202)
+        state = wait_for(self.chat.snapshot, lambda s: s["recipe_detached"] and s["state"] == "ready")
+        self.assertEqual(state["mode"], "chat")
+        self.assertFalse(state["recipe_active"])
+        self.assertFalse(state["recipe_instructions"])
+        self.assertEqual(state["recipe_source"], original.id)
+        self.assertEqual(json.loads((folder / "fixture-recovery").read_text()), {"enabledExtensions": []})
+        self.assertEqual(active.live_extensions, {})
+        self.assertFalse(active.extension_error)
+        self.assertEqual((folder / "fixture-prompt-count").read_text(), "prompt\n")
+        self.assertTrue(self.chat.saved(active.id)["recipe_detached"])
+
+    def test_failed_detached_setup_can_return_without_replaying(self):
+        original = self.source()
+        active = self.launch_instructions(self.recipe(prompt=None, parameters=[]))
+        folder = active.root / "acp"
+        (folder / "fixture-retain-tool").touch()
+        self.api("/api/chat/prompt", {"session": active.id, "text": "Provider failure"}, 202)
+        state = wait_for(self.chat.snapshot, lambda s: s["state"] == "failed")
+        self.assertTrue(state["recipe_detached"])
+        self.assertIn("empty extension set", state["error"])
+        self.assertEqual((folder / "fixture-prompt-count").read_text(), "prompt\n")
+        self.api(URL + "return", {"session": active.id})
+        self.assertIs(self.chat.current, original)
+        self.assertFalse(original.acp.closed)
+
     def test_missing_invalid_denial_and_unauthenticated(self):
         identifier = self.recipe(parameters=[parameter(kind="number")])
         unauth = self.api(URL + "prepare", {"id": identifier}, 403, {"Content-Type": "application/json"})
@@ -178,6 +279,18 @@ class RecipeRunTests(unittest.TestCase):
         queue = self.chat.composer.state(source).queue
         queue.extend((first, second))
         get_review = lambda: self.prepare(recipe, source=source.id, draft_id=first.id, shortcut="read-fixture")
+        first.refs.append("notes.md")
+        denied = self.api(URL + "prepare", {"id": recipe, "source": source.id, "draft_id": first.id,
+                                          "shortcut": "read-fixture"}, 400)
+        self.assertIn("reviewed recipe parameters", denied["error"])
+        self.assertEqual(queue, [first, second])
+        first.refs.clear()
+        stale = get_review()
+        self.bind(stale, {"topic": "before edit"})
+        self.chat.composer.action({"session": source.id, "id": first.id, "text": "/read-fixture edited"}, "edit")
+        self.assertIn("changed", self.approve(stale, 400)["error"])
+        first = queue[0]
+        self.assertEqual(first.text, "/read-fixture edited")
         declined = get_review()
         self.api(URL + "cancel", {"review": declined})
         self.assertEqual(queue, [first, second])
@@ -186,6 +299,8 @@ class RecipeRunTests(unittest.TestCase):
         self.approve(approved)
         self.state(approved, "done")
         self.assertEqual(queue, [second])
+        self.assertEqual(self.chat.saved(source.id)["messages"], [])
+        self.assertNotIn(second.text, json.dumps(self.chat.saved(source.id)))
 
     def test_refuse_secret_schema_and_missing_subrecipe(self):
         private = self.recipe(prompt="Use {{ api_key }}.", parameters=[

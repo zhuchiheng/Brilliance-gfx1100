@@ -26,6 +26,7 @@
 #include "decision_e2e.h"
 #include "tiny_golden.h"
 #include "lfm3_golden.h"
+#include "nemochonk_golden.h"
 
 #include "mm/media.h"
 #include "server/oai.h"
@@ -931,7 +932,7 @@ TEST(an_admitted_plan_only_start_exits_0_and_a_refused_one_fails) {
 /* Brilliance (test-hygiene): no child of this test asks the HIP runtime for a card. On Windows
  * ROCR_VISIBLE_DEVICES does not hide the cards, so a HIP build's children found them (2026-11-22,
  * refused before allocating). engine_env now passes BRILLIANCE_DEVICE=host, which selects the host
- * backend before any HIP call (core/device/dispatch.cpp, select_backend): the backend line says so,
+ * backend before any HIP call (win/brt/device_binding.cpp, bind): the backend line says so,
  * and neither HIP outcome (a native HIP backend, or HIP asked and no card visible) appears. A
  * plan-only start selects the backend and loads nothing. */
 TEST(the_children_never_ask_hip_for_a_card) {
@@ -942,11 +943,13 @@ TEST(the_children_never_ask_hip_for_a_card) {
     CHECK_EQ(r.status, 0);
     CHECK(!has(r.log, "device: native HIP backend"));
     CHECK(!has(r.log, "built with HIP but no device is visible"));
+#if defined(_WIN32)
+    CHECK(has(r.log, "device: Brilliance Runtime (host)"));
+    CHECK(!has(r.log, "device: Brilliance Runtime (brt-hip)"));
+#else
     CHECK(has(r.log, "device: host backend, "));
-#if defined(_WIN32) && defined(RAD_HAVE_HIP)
-    CHECK(has(r.log, "device: this process uses no GPU (dev_host_only) -- the host backend, HIP not asked"));
 #endif
-    for (const char* line : { "device: this process uses no GPU", "device: host backend, " }) {
+    for (const char* line : { "device: Brilliance Runtime (host)", "device: host backend, " }) {
         const size_t at = r.log.find(line);
         if (at != std::string::npos)
             fprintf(stderr, "    %s\n", r.log.substr(at, r.log.find('\n', at) - at).c_str());
@@ -1187,7 +1190,8 @@ void check_ppc_matches_threads(int tp) {
     const std::string base = radtest::tmp_path("ppc" + std::to_string(tp) + ".log");
     std::string log;
     const std::vector<std::string> ppc =
-        seam_replies({ "BRILLIANCE_DEVICE=host", "BRILLIANCE_PPC_LOG=" + base }, tp,
+        seam_replies({ "BRILLIANCE_DEVICE=host", "BRILLIANCE_PPC_LOG=" + base,
+                       "BRILLIANCE_RANK_TIMING=1" }, tp,
                      { "--process-per-card" }, &log, model);
     REQUIRE_EQ(threads.size(), (size_t)7);
     if (ppc.size() != 7) {
@@ -1197,6 +1201,14 @@ void check_ppc_matches_threads(int tp) {
                     tail(tiny::read_text(base + ".rank" + std::to_string(r) + ".log"), 30).c_str());
     }
     REQUIRE_EQ(ppc.size(), (size_t)7);
+    const auto run = log.find("rank-arrival run=");
+    REQUIRE(run != std::string::npos);
+    const auto rank_field = log.find(" rank=", run);
+    REQUIRE(rank_field != std::string::npos);
+    const std::string timing = log.substr(run, rank_field - run);
+    CHECK(has(log, timing + " rank=0 world=" + std::to_string(tp)));
+    CHECK(has(log, "phase=prefill tokens="));
+    CHECK(has(log, "phase=decode tokens="));
     CHECK_EQ(threads.back(), std::string("threaded"));
     CHECK(has(ppc.back(), "process-per-card seam: "));
     for (size_t i = 0; i + 1 < threads.size(); ++i) {
@@ -1210,6 +1222,7 @@ void check_ppc_matches_threads(int tp) {
      * prefix hit's restore, the three release kinds, and sampler packets; and left on STOP. */
     for (int r = 1; r < tp; ++r) {
         const std::string fl = tiny::read_text(base + ".rank" + std::to_string(r) + ".log");
+        CHECK(has(fl, timing + " rank=" + std::to_string(r) + " world=" + std::to_string(tp)));
         for (const char* w : { "MODEL", "SAMPLER", "SPAN", "ADVANCE", "CLEARS", "SAVES", "RESTORES",
                                "KV_MARKS", "STOP" })
             if (!has(fl, w)) {
@@ -1278,6 +1291,113 @@ TEST(a_process_per_card_job_refuses_media_and_serves_text) {
     CHECK_EQ(status, 200);
     CHECK_EQ(tokens_of(t).size(), (size_t)6);
     CHECK_EQ(s.stop(), 0);
+}
+
+/* Upstream #1239 (PR #1242's collective commit): a collective whose init cannot allocate its
+ * scratch reports out of memory (RAD_E_NOMEM), not a device error, in libr4d and libhalo. The host
+ * backend's stand-in, BRILLIANCE_TEST_COLL_INIT_NOMEM=<rank> (libref/ref_collective.cpp, read only
+ * with BRILLIANCE_DEVICE=host), makes that rank's collective inits refuse so, and in one process
+ * the other rank's inits return RAD_E_STATE, as libr4d's peers do when they leave the rendezvous
+ * of a rank whose build failed. Nothing is allocated past any limit. Two ranks in one process: the start
+ * fails as out of memory whichever rank refused (Engine::declare puts a rank's out of memory ahead
+ * of a peer's state error), the request gets the fleet's existing 503 for it, and the server stays
+ * up: a one-rank model answers after it. */
+namespace {
+
+void collective_init_out_of_memory_in_one_process(int rank) {
+    REQUIRE(world().ok);
+    const std::string model = json(world().qwen35).dump();
+    const std::string yaml =
+        "server: {host: 127.0.0.1, port: 0, http-threads: 4, kernels: libref,\n"
+        "         debug-accept-reference-kernels: true}\n"
+        "scheduler: {warm-up: false}\n"
+        "models:\n"
+        "  big: {model: " + model + ", tp: 2, max-num-seqs: 1, num-speculative-tokens: 0}\n"
+        "  small: {model: " + model + ", max-num-seqs: 1, num-speculative-tokens: 0}\n";
+    const std::string r = std::to_string(rank);
+    Server s;
+    REQUIRE(s.start_yaml(yaml, { "RADIANCE_HOST_DEVICES=2", "BRILLIANCE_DEVICE=host",
+                                 "HIP_VISIBLE_DEVICES=-1", "BRILLIANCE_TEST_COLL_INIT_NOMEM=" + r }));
+    auto named = [](const char* m) {
+        json q = completion(prompt_ids(78, 20), 4);
+        q["model"] = m;
+        return q;
+    };
+    int st = 0;
+    const json refused = post(s.port, "/completion", named("big"), &st);
+    const std::string msg = refused.is_object() && refused.contains("error")
+                                ? refused["error"].value("message", "") : std::string();
+    CHECK_EQ(st, 503);
+    CHECK(has(msg, "model 'big' could not be loaded: startup failed with out of memory"));
+    CHECK(!has(msg, "device error"));
+    CHECK(!has(msg, "wrong phase"));   /* RAD_E_STATE's words */
+    const json served = post(s.port, "/completion", named("small"), &st);
+    CHECK_EQ(st, 200);
+    CHECK_EQ(tokens_of(served).size(), (size_t)4);
+    Call health;
+    std::string body;
+    CHECK(health.send(s.port, "GET", "/health", "") && health.read(&body) == 200);
+    CHECK_EQ(s.stop(), 0);
+    const std::string log = s.output();
+    const bool named_oom =
+        has(log, "BRILLIANCE_TEST_COLL_INIT_NOMEM: rank " + r + "'s collective inits report out of memory") &&
+        has(log, "model big: not loaded: startup failed with out of memory (see the log)");
+    CHECK(named_oom);
+    /* The peer's refusal is there too (only the peer's init returns RAD_E_STATE, "called in the
+     * wrong phase"): the out of memory was put ahead of it, not alone. */
+    bool peer_state = false;
+    for (size_t at = 0, nl = 0; at < log.size() && !peer_state; at = nl + 1) {
+        nl = log.find('\n', at);
+        if (nl == std::string::npos) nl = log.size();
+        const std::string line = log.substr(at, nl - at);
+        peer_state = has(line, "failed to initialise") && has(line, ": called in the wrong phase");
+    }
+    CHECK(peer_state);
+    CHECK(!has(log, "startup failed with device error"));
+    CHECK(!has(log, "startup failed with called in the wrong phase"));
+    /* The host backend has no PCI address or other VRAM holders to name. */
+    CHECK(!has(log, "out of VRAM with other processes holding some of it"));
+    if (!named_oom || !peer_state || !has(msg, "startup failed with out of memory"))
+        fprintf(stderr, "    rank %d: the refusal: %s\n%s\n", rank, refused.dump().c_str(),
+                tail(log, 30).c_str());
+}
+
+}  // namespace
+
+TEST(a_collective_init_out_of_memory_fails_the_start_as_out_of_memory) {
+    collective_init_out_of_memory_in_one_process(1);
+}
+
+TEST(a_collective_init_out_of_memory_on_rank_0_fails_the_start_as_out_of_memory) {
+    collective_init_out_of_memory_in_one_process(0);
+}
+
+/* The same stand-in in a process-per-card job: rank 1's process stops on out of memory, naming it,
+ * and the job ends without waiting out any collective or agreement (a startup that fails is not
+ * served, as before). */
+TEST(a_collective_init_out_of_memory_in_a_rank_process_ends_the_job_naming_it) {
+    REQUIRE(world().ok);
+    const std::string base = radtest::tmp_path("ppcnomem.log");
+    const auto t0 = std::chrono::steady_clock::now();
+    const Ran r = radiance(world().qwen35, { "--host", "127.0.0.1", "--port", "0", "--tp", "2",
+                                             "--max-num-seqs", "2", "--num-speculative-tokens", "0",
+                                             "--process-per-card" },
+                           { "BRILLIANCE_PPC_LOG=" + base, "BRILLIANCE_TEST_COLL_INIT_NOMEM=1",
+                             "BRILLIANCE_PPC_LAST_RESORT=off" }, 120);
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const std::string fl = tiny::read_text(base + ".rank1.log");
+    const bool named = has(fl, "rank 1 stopped: out of memory");
+    if (r.status == 0 || r.status == 124 || !named)
+        fprintf(stderr, "    exit %d after %.1f s:\n%s\n    rank 1:\n%s\n", r.status, secs,
+                tail(r.log, 20).c_str(), tail(fl, 20).c_str());
+    CHECK(r.status != 0);
+    CHECK(r.status != 124);
+    CHECK(named);
+    CHECK(has(r.log, "process-per-card: startup aborted: rank 1 ran out of memory"));
+    CHECK(has(r.log, "process-per-card: the job's fault: rank 1 ran out of memory"));
+    CHECK(!has(r.log, "declared a different program"));
+    CHECK(!has(fl, "device error"));
+    CHECK(!has(r.log, "listening on http://"));
 }
 #endif
 
@@ -1414,7 +1534,7 @@ void check_stop_journal(const std::string& path, int tp, const std::string& phas
  * bounded stop to the journal BRILLIANCE_STOP_LOG names, in the contract's order: the drain, the
  * step loop and the rank threads, every stream found drained, each rank's teardown, the releases,
  * the process's return. The machine-level evidence for a four-card stop comes from the same
- * journal (artifacts/pm/r030/tp4-stop-matrix-plan.md). */
+ * journal. */
 TEST(qwen35_two_ranks_stop_writes_the_bounded_stop_to_the_journal) {
     REQUIRE(world().ok);
     tiny::TempDir d("e2e_stoplog");
@@ -1863,6 +1983,36 @@ TEST(lfm3_iq8r_container_tracks_the_bf16_one) {
 /* (Inkling 2 end-to-end golden check was permanently blocked by ~3 nat bf16 drift; removed
  * unconditional skip and orphan inkling2_logp_golden.h.) */
 
+static void check_golden(const TinyGold& g, const std::string& top) {
+    struct Top { int32_t id; float lp; };
+    const size_t row = 16 * sizeof(Top);
+    REQUIRE_EQ(top.size(), (size_t)(kTinyGoldPositions - 1) * row);
+    int bad = 0;
+    double worst = 0;
+    for (int p = 0; p + 1 < kTinyGoldPositions; ++p) {
+        Top t;
+        std::memcpy(&t, top.data() + (size_t)p * row, sizeof t);
+        REQUIRE(std::isfinite(t.lp));
+        if (t.id == g.id[p][0]) {
+            worst = std::max(worst, (double)std::fabs(t.lp - g.logp[p][0]));
+            bad += std::fabs(t.lp - g.logp[p][0]) > 0.2f;
+            continue;
+        }
+        /* A near tie in transformers' own ranking may fall either way. */
+        float lp_mine = -1e30f;
+        for (int k = 0; k < kTinyGoldTop; ++k) if (g.id[p][k] == t.id) lp_mine = g.logp[p][k];
+        if (g.logp[p][0] - lp_mine > 0.2f) {
+            ++bad;
+            fprintf(stderr, "    %s at %d: top token %d, transformers' is %d\n", g.family, p,
+                    t.id, g.id[p][0]);
+        }
+    }
+    if (bad || worst > 0.2)
+        fprintf(stderr, "    %s: %d position(s) off, largest log-probability gap %g\n",
+                g.family, bad, worst);
+    CHECK_EQ(bad, 0);
+}
+
 TEST(each_family_computes_what_transformers_computes) {
     World& w = world();
     REQUIRE(w.ok);
@@ -1888,33 +2038,48 @@ TEST(each_family_computes_what_transformers_computes) {
         const std::string out = d / family;
         Ran r = radiance(model, { "--kld-record", out, "--kld-corpus", d / "corpus.jsonl" });
         REQUIRE_RAN(r);
-        const std::string top = tiny::read_text(out + "/top.bin");
-        struct Top { int32_t id; float lp; };
-        const size_t row = 16 * sizeof(Top);
-        REQUIRE_EQ(top.size(), (size_t)(kTinyGoldPositions - 1) * row);
-        int bad = 0;
-        double worst = 0;
-        for (int p = 0; p + 1 < kTinyGoldPositions; ++p) {
-            Top t;
-            std::memcpy(&t, top.data() + (size_t)p * row, sizeof t);
-            if (t.id == g.id[p][0]) {
-                worst = std::max(worst, (double)std::fabs(t.lp - g.logp[p][0]));
-                bad += std::fabs(t.lp - g.logp[p][0]) > 0.2f;
-                continue;
-            }
-            /* A near tie in transformers' own ranking may fall either way. */
-            float lp_mine = -1e30f;
-            for (int k = 0; k < kTinyGoldTop; ++k) if (g.id[p][k] == t.id) lp_mine = g.logp[p][k];
-            if (g.logp[p][0] - lp_mine > 0.2f) {
-                ++bad;
-                fprintf(stderr, "    %s at %d: top token %d, transformers' is %d\n", g.family, p,
-                        t.id, g.id[p][0]);
-            }
+        check_golden(g, tiny::read_text(out + "/top.bin"));
+    }
+}
+
+/* A small Mistral checkpoint with GDP, sparse MQA, wide residuals and shortcut MXFP4 MoE.
+ * Keep the conversions local so unrelated engine tests never build this fixture. The weights
+ * hash ties all three forward passes to the same independent float32 reference. */
+TEST(nemochonk_checkpoint_and_containers_match_float32) {
+    tiny::TempDir d("e2e_nano", std::getenv("RAD_E2E_KEEP") != nullptr);
+    REQUIRE(d.ok());
+    if (std::getenv("RAD_E2E_KEEP"))
+        fprintf(stderr, "    Nano checkpoint kept in %s\n", d.path.c_str());
+    const std::string ckpt = d / "nemochonk";
+    REQUIRE_EQ(mkdir(ckpt.c_str(), 0755), 0);
+    REQUIRE(tiny::write_nemochonk(ckpt, {}));
+    REQUIRE_EQ(fnv1a(tiny::read_text(ckpt + "/consolidated.safetensors")), kNemoChonkGold.weights_fnv);
+    REQUIRE(World::write_corpus(d / "corpus.jsonl", { kTinyGoldPrompt }));
+
+    std::string baseline;
+    for (const std::string kind : { "checkpoint", "native", "iq8r" }) {
+        const std::string model = kind == "checkpoint" ? ckpt : d / (kind + ".rad");
+        if (kind != "checkpoint") {
+            // The synthetic checkpoint has no MTP head. Native preserves the original encodings.
+            std::vector<std::string> args{ RAD_E2E_CONVERT, "--cpu", ckpt, "-o", model, "--max-spec", "0" };
+            if (kind == "iq8r")
+                args.insert(args.end(), { "--recipe", RAD_E2E_RECIPES "/nemochonk-nano-iq8r.recipe",
+                                          "--set", "quantization_config.quant_method=w8a8",
+                                          "--set", "quantization_config.fmt=fwht128" });
+            Ran conv;
+            conv.status = tiny::run(args, engine_env(), &conv.log);
+            REQUIRE_RAN(conv);
+            // Two GDP pairs, three attention projections, two dense and two pairs of MoE projections.
+            if (kind == "iq8r") REQUIRE(has(conv.log, " 13 quantised by the recipe"));
         }
-        if (bad || worst > 0.2)
-            fprintf(stderr, "    %s: %d position(s) off, largest log-probability gap %g\n",
-                    g.family, bad, worst);
-        CHECK_EQ(bad, 0);
+        const std::string out = d / (kind + ".rec");
+        Ran r = radiance(model, { "--kld-record", out, "--kld-corpus", d / "corpus.jsonl" });
+        REQUIRE_RAN(r);
+        const std::string top = tiny::read_text(out + "/top.bin");
+        check_golden(kNemoChonkGold, top);
+        if (kind == "checkpoint") baseline = top;
+        if (kind == "native") CHECK(top == baseline);
+        if (kind == "iq8r") CHECK(top != baseline);
     }
 }
 
@@ -5392,6 +5557,52 @@ void check_qwen3_conversion(const char* kernels, const std::vector<std::string>&
 }
 }
 
+/* The FFN runs over a step's rows in chunks (qwen3_embed's plugin option ffn-chunk), so at 2
+ * tokens a batch's rows cross several chunk boundaries, one chunk ends part-full, and an input
+ * straddles two chunks. Every vector must equal the whole step's (ffn-chunk 0), for the bf16 FFN
+ * and for the IQ8R one, whose product codes are chunk-sized too. */
+void check_qwen3_ffn_chunks(const char* kernels, const std::vector<std::string>& env, bool ffn_iq8r) {
+    tiny::TempDir d("qwen3_embed_chunk");
+    REQUIRE(d.ok());
+    REQUIRE(write_qwen3_retrieval(d.path, false, true, false));
+    const std::string converted = d / "embedding.rad";
+    std::vector<std::string> convert = {RAD_E2E_CONVERT, d.path, "-o", converted};
+    if (ffn_iq8r)
+        convert.insert(convert.end(), {"--recipe", RAD_E2E_RECIPES "/qwen3-retrieval-ffn-iq8r-rtn.recipe",
+            "--set", "quantization_config.quant_method=w8a8",
+            "--set", "quantization_config.fmt=ffn_fwht128"});
+    std::string log;
+    REQUIRE_EQ(tiny::run(convert, engine_env(), &log), 0);
+    const json input = {{"input", {"A", "ABCD", "ZC", "ABCDZ", std::string(63, 'Z')}}};
+    std::vector<std::vector<float>> got[2];
+    for (int k = 0; k < 2; ++k) {
+        Server s;
+        REQUIRE(s.start_yaml(std::string(
+            "server: {host: 127.0.0.1, port: 0, http-threads: 4, kernels: \"") + kernels + "\",\n"
+            "         debug-accept-reference-kernels: true}\n"
+            "models:\n"
+            "  e: {model: " + converted + ", max-num-seqs: 8, max-num-batched-tokens: 2048,\n"
+            "      max-model-len: 1024, plugin-options: {qwen3_embed: {ffn-chunk: " +
+            (k ? "2" : "0") + "}}}\n", env));
+        int status = 0;
+        const auto batch = post(s.port, "/v1/embeddings", input, &status);
+        REQUIRE_EQ(status, 200);
+        REQUIRE_EQ(batch["data"].size(), input["input"].size());
+        for (const auto& e : batch["data"]) got[k].push_back(e["embedding"].get<std::vector<float>>());
+        CHECK(s.output().find(k ? "ffn-chunk=2" : "ffn-chunk=0") != std::string::npos);
+        REQUIRE_EQ(s.stop(), 0);
+    }
+    for (size_t i = 0; i < got[0].size(); ++i) {
+        REQUIRE_EQ(got[1][i].size(), got[0][i].size());
+        for (size_t j = 0; j < got[0][i].size(); ++j) CHECK_NEAR(got[1][i][j], got[0][i][j], 1e-5);
+    }
+}
+
+TEST(qwen3_embedding_ffn_chunks_match_the_whole_step) {
+    for (const char* kernels : host_kernels())
+        for (bool ffn_iq8r : {false, true}) check_qwen3_ffn_chunks(kernels, {}, ffn_iq8r);
+}
+
 TEST(qwen3_retrieval_ffn_iq8r_matches_bf16_on_host) {
     check_qwen3_conversion("libref", {}, true);
 }
@@ -5403,7 +5614,11 @@ TEST(qwen3_retrieval_gpu_matches_host) {
     const std::vector<std::string> gpu_env = {
         std::string("ROCR_VISIBLE_DEVICES=") + (visible ? visible : "0")};
     check_qwen3_conversion(kernels, gpu_env, false);
-    if (std::getenv("RAD_QWEN3_GPU_FFN_IQ8R")) check_qwen3_conversion(kernels, gpu_env, true);
+    check_qwen3_ffn_chunks(kernels, gpu_env, false);
+    if (std::getenv("RAD_QWEN3_GPU_FFN_IQ8R")) {
+        check_qwen3_conversion(kernels, gpu_env, true);
+        check_qwen3_ffn_chunks(kernels, gpu_env, true);
+    }
 }
 
 TEST(undersized_guidance_is_rejected_without_blocking_the_image_server) {

@@ -7,7 +7,7 @@
 # Brilliance 0.4.0 carries. Checked on Windows 2026-12-05 on two different cards: loads in about
 # 11 s, every greedy check answers. Measured there: the card
 # 28.7 GiB at its peak (the plan: 18.53 GiB weights, 8.68 GiB KV backing all four 200K requests,
-# 0.97 GiB arena; under the 30.5 GiB bus-32 limit), about 7.0 GiB of private host memory, DFlash2
+# 0.97 GiB arena; under the 30.5 GiB the test machine's fourth card allows), about 7.0 GiB of private host memory, DFlash2
 # acceptance about 42-47% adaptive (about 30% at a fixed depth 7) on the checked prompts (Radiance 2.6). Numbers still marked
 # "estimate" below are from the container's README or its tensor sizes.
 #
@@ -31,8 +31,8 @@
 #                                 occurred earlier in its prompt or output, the step verifies what
 #                                 followed there (up to the draft depth) instead of the drafter's
 #                                 block. The verify decides, so the output is the same. Measured
-#                                 2026-12-06 on TensorFold's public bench prompts (one card, bus 3,
-#                                 build 5ac7b448, 256 greedy tokens), single-stream decode
+#                                 2026-12-06 on TensorFold's public bench prompts (one card, a
+#                                 0.4.1 development build, 256 greedy tokens), single-stream decode
 #                                 without -> with it: edit (a file copied back
 #                                 with a small change, 8 prompts) 479.9 -> 512.4 tok/s, acceptance
 #                                 0.69-0.91 -> 0.87-1.00; code 259.9 -> 270.2; chat 207.3 -> 207.2.

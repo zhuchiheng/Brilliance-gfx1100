@@ -445,6 +445,9 @@ int Sampler::stage_alloc() {
 }
 
 void Sampler::stage_free() {
+    if (packet_copy_) rad_event_destroy(packet_copy_);
+    packet_copy_ = nullptr;
+    packet_copy_armed_ = false;
     if (params_stage_) rad_dev_free(params_stage_, RAD_MEM_HOST_PINNED);
     if (greedy_stage_) rad_dev_free(greedy_stage_, RAD_MEM_HOST_PINNED);
     if (late_stage_)   rad_dev_free(late_stage_,   RAD_MEM_HOST_PINNED);
@@ -529,6 +532,9 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
         return refuse("typical_p is outside (0,1]", RAD_E_INVAL);
     if (!(sp.temp >= 0.0f) || !std::isfinite(sp.temp) || (sp.temp > 0.0f && sp.temp < 1e-6f))
         return refuse("temperature must be 0 or finite and >= 1e-6", RAD_E_INVAL);
+    if (sp.thinking_temp != -1.0f && sp.thinking_temp != 0.0f &&
+        !(sp.thinking_temp >= 1e-6f && sp.thinking_temp <= 2.0f))
+        return refuse("thinking_temperature must be 0 or in [1e-6, 2]", RAD_E_INVAL);
     if (!std::isfinite(sp.freq_penalty) || !std::isfinite(sp.pres_penalty))
         return refuse("frequency_penalty and presence_penalty must be finite", RAD_E_INVAL);
     if (!(sp.xtc_probability >= 0.0f && sp.xtc_probability <= 1.0f))
@@ -589,15 +595,18 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
      * rather than the argmax. run() issues the temperature stage only when some chain row has a
      * temperature other than 0 or 1, the two the stage leaves as they are. */
     const bool lp = sp.n_probs >= 0;
-    const bool greedy_chain = sp.greedy() && (vocab_parallel() || lp);
+    const bool any_greedy = sp.greedy_at(sp.temp) ||
+                            (sp.uses_thinking_temp() && sp.greedy_at(sp.thinking_temp));
+    const bool need_argmax = any_greedy && !vocab_parallel() && !lp;
+    const bool need_chain = !sp.greedy() || vocab_parallel() || lp;
     const char* missing = nullptr;
     if (!missing) missing = need(lp, op_logprobs_, "sample_logprobs");
-    if (!missing) missing = need(sp.greedy() && !greedy_chain, op_argmax_, "sample_argmax");
-    if (!missing) missing = need(!sp.greedy() || greedy_chain, op_temp_, "sample_temp");
-    if (!missing) missing = need(!sp.greedy() || greedy_chain, op_pick_, "sample_pick");
+    if (!missing) missing = need(need_argmax, op_argmax_, "sample_argmax");
+    if (!missing) missing = need(need_chain, op_temp_, "sample_temp");
+    if (!missing) missing = need(need_chain, op_pick_, "sample_pick");
     /* Every chain row needs top-k, whatever its top_k: it writes the candidate set the later
      * stages read. top_k = 0 means the whole candidate width (max_candidates). */
-    if (!missing) missing = need(!sp.greedy() || greedy_chain, op_topk_, "sample_topk");
+    if (!missing) missing = need(need_chain, op_topk_, "sample_topk");
     if (!missing) missing = need(sp.top_p < 1.0f, op_topp_, "sample_topp");
     if (!missing) missing = need(sp.min_p > 0.0f, op_minp_, "sample_minp");
     if (!missing) missing = need(sp.typical_p < 1.0f, op_typical_, "sample_typical");
@@ -617,6 +626,8 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
 
     if (!sp.grammar.empty() && !vocab_)
         return refuse("a grammar was requested before the vocabulary was attached", RAD_E_STATE);
+    if (sp.uses_thinking_temp() && !sp.thinking_breaks.empty() && !vocab_)
+        return refuse("thinking_temperature needs a vocabulary to recognize tool calls", RAD_E_STATE);
 
     /* Resolved here as well as in begin_request, so unsupported triggers are refused at
      * admission rather than cancelling the request on the scheduler thread. */
@@ -696,8 +707,19 @@ int Sampler::begin_request(uint64_t req_id, const SamplingParams& sp, std::strin
         }
     }
 
-    st.think.start(sp.reasoning);
+    st.think.start(sp.reasoning, sp.uses_thinking_temp());
+    if (sp.uses_thinking_temp() && !sp.thinking_breaks.empty()) {
+        if (!vocab_) {
+            if (err) *err = "thinking_temperature needs a vocabulary to recognize tool calls";
+            return RAD_E_STATE;
+        }
+        st.tool_breaks = std::make_unique<WordScanner>();
+        RAD_TRY(st.tool_breaks->build(sp.thinking_breaks, err));
+    }
     st.gate = st.grammar && sp.grammar_lazy && sp.grammar_after_reasoning && sp.reasoning.countable();
+    if (st.gate && sp.thinking_budget >= 0)
+        for (const auto& trigger : sp.grammar_triggers)
+            if (trigger.value == "<tool_call>") st.hermes = true;
     st.span = sp.reasoning;
     st.gthink.start(sp.reasoning);
     seqs_[req_id] = std::move(st);
@@ -711,6 +733,38 @@ std::vector<uint64_t> Sampler::take_failed() {
     std::vector<uint64_t> v;
     v.swap(failed_);
     return v;
+}
+
+/* Do not inject a reasoning close into a possible call. Even immediately after the envelope
+ * it would turn the call into a quotation: allow end-of-turn, whitespace or another call.
+ * Prose resumes the budget. This does not arm the grammar or decide whether the call is valid. */
+void Sampler::ThinkingBudget::advance(const ReasoningSpan& span, int32_t token,
+                                      const VocabView* hermes) {
+    push(span, token);
+    if (!hermes || !inside()) return;
+    for (char c : hermes->token_piece(token)) {
+        if (phase == Open || (phase == After && matched == 0)) {
+            if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
+            if (phase == Open) phase = c == '{' ? Object : Prose;
+        }
+        if (phase == Object) {
+            if (quoted) {
+                if (escaped) escaped = false;
+                else if (c == '\\') escaped = true;
+                else if (c == '"') quoted = false;
+                continue;
+            }
+            if (c == '"') { quoted = true; matched = 0; continue; }
+        }
+        /* Neither tag contains a second '<', so a mismatch can restart only there. */
+        const char* tag = phase == Object ? "</tool_call>" : "<tool_call>";
+        matched = c == tag[matched] ? matched + 1 : c == '<' ? 1 : 0;
+        if (phase == After && matched == 0) phase = Prose;
+        if (!tag[matched]) {
+            phase = phase == Object ? After : Open;
+            matched = 0;
+        }
+    }
 }
 
 /* Whether `token`, read after `c`, is reasoning a gated lazy grammar does not see: inside the
@@ -873,21 +927,33 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
         bool dead = false;
         ReasoningCount gwalk = st ? st->gthink : ReasoningCount{};
 
-        /* The reasoning budget is walked over the window like the grammar: position k is
-         * judged by the committed reply plus drafts 0..k-1. */
+        /* Temperature and budget use the same prefix. Only the committed reply advances
+         * st->think. A proposed close or tool opener affects just its descendants. */
         const bool bounded = st && (sp.thinking_min_tokens > 0 || sp.thinking_budget >= 0) &&
                              sp.reasoning.countable();
-        ReasoningCount think;
-        if (bounded) {
+        const bool phased = st && sp.uses_thinking_temp();
+        const bool track = bounded || phased;
+        ThinkingBudget think;
+        const VocabView* hermes = st && st->hermes ? vocab_ : nullptr;
+        auto advance_think = [&](ThinkingBudget& state, int32_t token) {
+            state.advance(sp.reasoning, token, hermes);
+            if (st->tool_breaks && state.inside() && !state.tool_started) {
+                const auto& piece = vocab_->token_piece(token);
+                state.tool_started = st->tool_breaks->feed(state.tool_scan, piece.data(),
+                                                           piece.size()) != WordScanner::npos;
+            }
+        };
+        if (track) {
             if (st->think_seen > (size_t)n_out) {
-                st->think.start(sp.reasoning);
+                st->think = {};
+                st->think.start(sp.reasoning, phased);
                 st->think_seen = 0;
             }
             for (; st->think_seen < (size_t)n_out; ++st->think_seen)
-                st->think.push(sp.reasoning, r->output[st->think_seen]);
+                advance_think(st->think, r->output[st->think_seen]);
             think = st->think;
         }
-        const ReasoningCount think0 = think;
+        const ThinkingBudget think0 = think;
         /* --draft-verify block: the chain rows bound from round 1 on, consecutively, are one block
          * (abi/rad_spechub.h); each carries the block's length in `blk` so the verify's round-1
          * row decides them together. */
@@ -928,12 +994,15 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                     row_dead = gr->accept_token(anc[t]) < 0;
                 }
             }
-            if (bounded && tpar) {
+            if (track && tpar) {
                 think = think0;
-                for (int32_t t = 0; t < dk; ++t) think.push(sp.reasoning, anc[t]);
-            } else if (bounded && k > 0) {
-                think.push(sp.reasoning, r->draft[k - 1]);
+                for (int32_t t = 0; t < dk; ++t) advance_think(think, anc[t]);
+            } else if (track && k > 0) {
+                advance_think(think, r->draft[k - 1]);
             }
+            const float temp = phased && think.inside() && !think.tool_started
+                                   ? sp.thinking_temp : sp.temp;
+            const bool greedy = sp.greedy_at(temp);
             const int64_t row = n_seq_++;
             /* The traversal verify's tree: this row's parent row in the step (-1 for the
              * request's first row) and its own draft token. A chain's row k hangs off row k - 1. */
@@ -955,7 +1024,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                 /* A suffix or hybrid prompt-lookup chain (Request::draft_suffix / draft_ngram) was
                  * not drawn from the head's law: no row of it binds a state, so each is the
                  * target's plain draw. */
-                if (sit != seqs_.end() && !sp.greedy() && r->draft && !r->draft_suffix &&
+                if (sit != seqs_.end() && !greedy && r->draft && !r->draft_suffix &&
                     !r->draft_ngram && k + 1 < n_pos && k < sit->second.couple_n) {
                     const RadMtpCoupleState& c = sit->second.couple[k];
                     /* Same request and seed, this row's round, position and proposed token
@@ -992,7 +1061,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
              * length, hence a coordinate, hence the target's draw there. */
             p.pos = (uint64_t)(n_out + dk);
 
-            p.temp        = sp.temp;
+            p.temp        = temp;
             p.top_p       = sp.top_p;
             p.min_p       = sp.min_p;
             p.typical_p   = sp.typical_p;
@@ -1050,7 +1119,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
              * Such a row does not carry RAD_SP_GREEDY: candidate stages skip flagged rows, so the
              * pick does not overwrite the argmax's token. */
             const bool want_lp = sp.n_probs >= 0;
-            if (sp.greedy()) {
+            if (greedy) {
                 if (vocab_parallel() || want_lp) p.top_k = 1;
                 else                             p.flags |= RAD_SP_GREEDY;
             }
@@ -1059,10 +1128,10 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             /* Temperature last: the row's temperature goes in the late row and 1 (skipped) in the
              * early one; otherwise the reverse. Every row gets a late row, because the late stage
              * is issued over the whole batch. */
-            const bool late = sp.temp_last && !sp.greedy() && sp.temp != 1.0f;
+            const bool late = sp.temp_last && !greedy && temp != 1.0f;
             DeviceSampleParams& lp = late_stage_[row];
             lp = p;
-            lp.temp = late ? sp.temp : 1.0f;
+            lp.temp = late ? temp : 1.0f;
             if (late) {
                 p.temp = 1.0f;
                 any_late_ = true;
@@ -1234,7 +1303,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                         if (pos == 0) suppress_ids(p, row, span.close_first_alt, span.close_first_alt_n);
                     }
                 } else if (sp.thinking_budget >= 0 && think.body >= sp.thinking_budget &&
-                           defer_still_thinking) {
+                           defer_still_thinking && think.phase == ThinkingBudget::Prose) {
                     const int32_t next = last && pos > 0 && span.close_last_alt_n
                                              ? span.close_last_alt[0] : span.effective_close_tok(pos);
                     force_close(p, row, next);
@@ -1551,6 +1620,11 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
         RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_trav_), trav_stage_,
                                  n_seq_ * 2 * (int64_t)sizeof(int32_t), s));
 
+    if (packet_copy_ && cur_stage_ == params_stage_) {
+        RAD_TRY(rad_event_record(packet_copy_, s));
+        packet_copy_armed_ = true;
+    }
+
     const RadOperand o_logits = opd_rows(logits, n_seq_);
     const RadOperand o_params = opd_rows(buf_params_, n_seq_);
     const RadOperand o_hist = opd_rows(buf_hist_, n_seq_);
@@ -1826,8 +1900,10 @@ int64_t Sampler::packet_bound(int peer) const {
     if (peer < 0 || peer >= (int)peers_.size()) return 0;
     const int64_t rows = rows_for(cfg_);
     const int64_t words = peers_[(size_t)peer].w.words;
+    const int64_t extra = trav_ ? sizeof(RadMtpCoupleState) + 2 * sizeof(int32_t) : 0;
     return (int64_t)sizeof(ppc::SampHdr) +
-           rows * (2 * (int64_t)sizeof(DeviceSampleParams) + cfg_.max_hist * 5 + 8 + 2 * words * 4);
+           rows * (2 * (int64_t)sizeof(DeviceSampleParams) + cfg_.max_hist * 5 + 8 + 2 * words * 4 +
+                   extra);
 }
 
 /* The packet's planes, in wire.h's order. */
@@ -1849,13 +1925,10 @@ int64_t Sampler::write_packet(int peer, uint8_t* dst, int64_t cap, uint64_t seq,
         std::memcpy(dst, &h, sizeof h);
         return (int64_t)sizeof h;
     }
-    /* A coupled build carries bound states each rank's sampler keeps per request, which no
-     * packet carries; process-per-card refuses --draft-coupling before it gets here. */
-    if (any_couple_) {
-        RAD_ERR("sampler: a coupled build (--draft-coupling) cannot be sent to a follower "
-                "(process-per-card does not carry the bound states)");
-        return RAD_E_UNSUPPORTED;
-    }
+    /* Only traversal has a coupled packet layout. Never attach stale states. */
+    if (any_couple_ && (!trav_ || cfg_.draft_verify_block)) return RAD_E_UNSUPPORTED;
+    if (any_couple_ && (cur_stage_ != params_stage_ || couple_build_.step != step ||
+                        !couple_stage_ || !trav_stage_)) return RAD_E_STATE;
     /* ppcdraft-041: a drafter pass's greedy build is the header alone; the follower makes the
      * same build itself (load_packet). Nothing of the step's staging rides it. */
     if (cur_stage_ == greedy_stage_) {
@@ -1885,6 +1958,8 @@ int64_t Sampler::write_packet(int peer, uint8_t* dst, int64_t cap, uint64_t seq,
     h.any_wl = any_wl;
     h.logprobs = staged_logprobs();
     h.greedy = 0;
+    h.traversal = any_couple_;
+    if (cap < (int64_t)sizeof h) return RAD_E_FULL;
     uint8_t* const body = dst + sizeof h;
     int64_t at = 0;
     auto put = [&](const void* src, int64_t bytes) -> bool {
@@ -1905,7 +1980,11 @@ int64_t Sampler::write_packet(int peer, uint8_t* dst, int64_t cap, uint64_t seq,
             ok = put(pe.mask.data() + i * pe.w.words, pe.w.words * 4);
             ++masked;
         }
-    if (!ok) {
+    if (ok && h.traversal) {
+        ok = put(couple_stage_, n * (int64_t)sizeof(*couple_stage_)) &&
+             put(trav_stage_, n * 2 * (int64_t)sizeof(*trav_stage_));
+    }
+    if (!ok || at > UINT32_MAX) {
         RAD_ERR("sampler: the packet for follower window at %lld does not fit its %lld-byte "
                 "section", (long long)pe.w.off, (long long)cap);
         return RAD_E_FULL;
@@ -1917,7 +1996,8 @@ int64_t Sampler::write_packet(int peer, uint8_t* dst, int64_t cap, uint64_t seq,
     return (int64_t)sizeof h + at;
 }
 
-int Sampler::load_packet(const uint8_t* src, int64_t cap, uint64_t want_seq, bool* skip) {
+int Sampler::load_packet(const uint8_t* src, int64_t cap, uint64_t want_seq, bool* skip,
+                         const RadBatch* batch) {
     if (skip) *skip = false;
     if (!declared_) return RAD_E_STATE;
     ppc::SampHdr h{};
@@ -1927,11 +2007,16 @@ int Sampler::load_packet(const uint8_t* src, int64_t cap, uint64_t want_seq, boo
                 (unsigned long long)want_seq, why ? why : "?");
         return RAD_E_STATE;
     }
+    if (batch && h.step != batch->step) return RAD_E_STATE;
     if (h.status < 0) {
         if (skip) *skip = true;
         return RAD_OK;
     }
     const int64_t n = h.n_seq;
+    if (h.traversal && (!trav_ || cfg_.draft_verify_block || !couple_stage_ || !trav_stage_))
+        return RAD_E_STATE;
+    if (trav_ && batch && ((h.greedy != 0) != (batch->draft_pass != 0) ||
+                           (h.greedy ? n != 0 : n != batch->n_out))) return RAD_E_STATE;
     /* ppcdraft-041: a drafter pass's greedy build, made here as rank 0 made its own: into the
      * greedy stage, leaving params_stage_ to the step's sampler upload still queued behind it. */
     if (h.greedy) {
@@ -1950,6 +2035,13 @@ int Sampler::load_packet(const uint8_t* src, int64_t cap, uint64_t want_seq, boo
                 (long long)n, (long long)h.max_hist, (long long)h.mask_words,
                 (long long)rows_for(cfg_), (long long)cfg_.max_hist, (long long)mask_words_);
         return RAD_E_STATE;
+    }
+    /* A new trunk packet may arrive before this stream has read the last one.
+     * Greedy drafter packets above never touch the pinned trunk staging. */
+    if (trav_ && !packet_copy_) RAD_TRY(rad_event_create(&packet_copy_));
+    if (packet_copy_armed_) {
+        RAD_TRY(rad_event_sync(packet_copy_));
+        packet_copy_armed_ = false;
     }
     const uint8_t* const body = src + sizeof h;
     int64_t at = 0;
@@ -1971,6 +2063,26 @@ int Sampler::load_packet(const uint8_t* src, int64_t cap, uint64_t want_seq, boo
             ok = take(mask_stage_ + i * mask_words_, mask_words_ * 4);
             ++masked;
         }
+    if (ok && h.traversal) {
+        ok = take(couple_stage_, n * (int64_t)sizeof(*couple_stage_)) &&
+             take(trav_stage_, n * 2 * (int64_t)sizeof(*trav_stage_));
+        /* Only a linear chain is carried. Each bound row verifies its immediate
+         * child at this row's sampling coordinate. */
+        int64_t root = 0, bound = 0;
+        for (int64_t i = 0; ok && i < n; ++i) {
+            const int32_t parent = trav_stage_[2 * i];
+            if (parent == -1) root = i;
+            else if (parent != i - 1 || i - root > cfg_.max_spec) return RAD_E_STATE;
+            const auto& c = couple_stage_[i];
+            if (!c.status) continue;
+            if (i + 1 >= n || trav_stage_[2 * (i + 1)] != i || c.blk || c.nkids > 1 ||
+                c.pos != params_stage_[i].pos || c.draw.seed != params_stage_[i].seed ||
+                c.round != i - root + 1 || c.x != trav_stage_[2 * (i + 1) + 1] ||
+                !rad_mtp_couple_state_valid(c, cfg_.n_vocab)) return RAD_E_STATE;
+            ++bound;
+        }
+        ok = ok && bound > 0;
+    }
     if (!ok || at != (int64_t)h.payload_bytes || masked != h.n_masked) {
         RAD_ERR("sampler: rank %d: a sampler packet's planes do not match its header", cfg_.rank);
         return RAD_E_STATE;
@@ -1980,7 +2092,8 @@ int Sampler::load_packet(const uint8_t* src, int64_t cap, uint64_t want_seq, boo
     any_brk_ = h.any_brk != 0;
     any_ngram_ = h.any_ngram != 0;
     any_ngram_wl_ = h.any_wl != 0;
-    any_couple_ = false;
+    any_couple_ = h.traversal != 0;
+    if (any_couple_) couple_build_.step = h.step;
     cur_stage_ = params_stage_;
     lp_rows_.clear();
     lp_loaded_ = h.logprobs != 0;

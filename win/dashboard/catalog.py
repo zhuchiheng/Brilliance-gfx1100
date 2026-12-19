@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 from dataclasses import dataclass
+from datetime import datetime
 from functools import cached_property
 from pathlib import Path
 from urllib.parse import quote
@@ -35,6 +36,108 @@ HOST_MISC_MIB = 8192  # core/place/host_admit.h kHostMiscAllowance; core/ppc/job
 PPC_FOLLOWER_MISC_MIB = 2048  # core/ppc/job.h kFollowerMisc
 
 
+# The engine's machine report schema (core/ppc/supervise.h kReportSchema, kReportMajor). A report without
+# "schema" is the legacy 1.0 layout; a newer minor only adds fields, which this reader ignores.
+REPORT_SCHEMA = "brilliance.machine-report"
+REPORT_MAJOR = 1
+UTC_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z")
+# Byte counts the Desktop passes on are integers in [0, 2^53): exact in JavaScript. Anything else is unknown.
+SAFE_INTEGER = 2**53
+
+
+def utc_stamp(value):
+    """A UTC ISO-8601 stamp ("...Z") that names a real instant, else None."""
+    if not isinstance(value, str) or not UTC_STAMP.fullmatch(value):
+        return None
+    try:
+        datetime.strptime(value[:19], "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return None
+    return value
+
+
+def stamp_order(stamp):
+    """A key that orders valid UTC stamps by instant, to the nanosecond (fractions of any length)."""
+    whole, _, fraction = stamp[:-1].partition(".")
+    return whole, fraction.ljust(9, "0")
+
+
+def sample_span(value):
+    """When one reading in a machine report was taken: {"from", "to"} when both ends are real UTC instants
+    in order, "unknown" when the report left an end unread (null), "malformed" for anything else it wrote,
+    and None when the report gives no time for the reading at all. Only valid stamps are passed on."""
+    if not isinstance(value, dict):
+        return None
+    ends = [value.get("from"), value.get("to")]
+    stamps = [utc_stamp(end) for end in ends]
+    if any(end is not None and stamp is None for end, stamp in zip(ends, stamps)):
+        return "malformed"
+    if None in stamps:
+        return "unknown"
+    if stamp_order(stamps[0]) > stamp_order(stamps[1]):
+        return "malformed"
+    return {"from": stamps[0], "to": stamps[1]}
+
+
+def safe_size(value):
+    """A byte count or other size in [0, 2^53), else None (unknown, never 0)."""
+    return value if type(value) is int and 0 <= value < SAFE_INTEGER else None
+
+
+def report_facts(report):
+    """The report's version and the facts the Desktop may show, or None when this reader must not use the
+    report: an unsupported major or a malformed schema block. Then the Desktop estimates, and the engine's
+    live admission decides at launch, as with no report at all. A malformed optional fact reads as unknown
+    and does not discard the byte counts, which machine_budget checks on their own."""
+    if not isinstance(report, dict):
+        return None
+    if "schema" not in report:
+        return {"major": 1, "minor": 0, "legacy": True, "captured_utc": None,
+                "samples": {"machine": None, "budget": None, "other_processes": None}, "cards": []}
+    schema = report["schema"]
+    if not isinstance(schema, dict) or schema.get("name") != REPORT_SCHEMA:
+        return None
+    major, minor = schema.get("major"), schema.get("minor")
+    if type(major) is not int or type(minor) is not int or minor < 0 or major != REPORT_MAJOR:
+        return None
+
+    def stamp(value):
+        return value if isinstance(value, str) and UTC_STAMP.fullmatch(value) else None
+
+    def index(value, top):
+        return value if type(value) is int and 0 <= value <= top else None
+
+    def size(value):
+        return value if type(value) is int and value >= 0 else None
+
+    # 1.2: each sample's own read time. Either end unread leaves that sample's time unknown.
+    samples = report.get("samples") if isinstance(report.get("samples"), dict) else {}
+    times = {}
+    for name in ("machine", "budget", "other_processes"):
+        span = samples.get(name) if isinstance(samples.get(name), dict) else {}
+        start, end = stamp(span.get("from")), stamp(span.get("to"))
+        times[name] = {"from": start, "to": end} if start and end else None
+    rows = report.get("card_facts") if isinstance(report.get("card_facts"), list) else []
+    pcis = [row.get("pci") if isinstance(row, dict) and isinstance(row.get("pci"), dict) else {} for row in rows]
+    buses = [pci.get("bus") for pci in pcis]
+    cards = []
+    for row, pci, bus in zip(rows, pcis, buses):
+        ident = row.get("id") if isinstance(row, dict) else None
+        # A bus two rows report identifies neither card.
+        if index(bus, 255) is None or ident != f"pci-bus:{bus}" or buses.count(bus) > 1:
+            continue
+        # Only this report process's DXGI local reading; it is not the card's VRAM, free space or others' use.
+        local = row.get("process_local")
+        local = ({"budget": size(local.get("budget")), "usage": size(local.get("usage"))}
+                 if isinstance(local, dict) and local.get("scope") == "reporting-process" else None)
+        others = row.get("other_processes")   # every other process's dedicated memory; 0 is a reading
+        cards.append({"id": ident, "bus": bus, "slot": index(pci.get("slot"), 31),
+                      "function": index(pci.get("function"), 7), "process_local": local,
+                      "other_processes": size(others.get("bytes")) if isinstance(others, dict) else None})
+    return {"major": major, "minor": minor, "legacy": False, "captured_utc": stamp(report.get("captured_utc")),
+            "samples": times, "cards": cards}
+
+
 def machine_budget(exe):
     """Read the engine's byte counts once per Desktop session, without loading HIP."""
     try:
@@ -43,7 +146,11 @@ def machine_budget(exe):
         report = subprocess.run([str(exe.resolve()), "--machine-report", "--json"], check=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        block = json.loads(report.stdout)["budget"]
+        report = json.loads(report.stdout)
+        facts = report_facts(report)
+        if facts is None:
+            return None
+        block = report["budget"]
         for key in ("floor", "ppc_floor", "misc", "leader_misc", "follower_misc", "staging_reserve"):
             if type(block[key]) is not int or block[key] < 0:
                 return None
@@ -59,8 +166,38 @@ def machine_budget(exe):
             if cap is not None and (type(cap) is not int or type(room) is not int or not 0 <= room <= cap):
                 return None
             rooms[count] = room
-        return {**block, "rooms": rooms}
+        return {**block, "rooms": rooms, "report": facts}
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return None
+
+
+def machine_snapshot(exe):
+    """A fresh host-only machine reading for the estimate panel, or None when it is
+    unavailable. Each call runs the trusted engine's --machine-report --json once (DXGI and the OS memory
+    status, no HIP), with no caller-supplied argument or path and a 10 s limit. It never reads or fills the
+    session's cached budget. Only an undamaged 1.x report with a valid capture time is used; a reading the
+    report could not make is None, never 0. A card is named only by a PCI bus one row alone reports.
+    "samples" gives when Available RAM ("machine") and other programs' GPU memory ("other_processes") were
+    each actually read (sample_span). The capture time can come after both, so freshness compares
+    these, not captured_utc, with the plan's own reading."""
+    try:
+        if not exe or not exe.is_file():
+            return None
+        done = subprocess.run([str(exe.resolve()), "--machine-report", "--json"], check=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        report = json.loads(done.stdout)
+        facts = report_facts(report)
+        captured = utc_stamp(report.get("captured_utc")) if facts is not None and not facts["legacy"] else None
+        if captured is None:
+            return None
+        ram = report.get("ram") if isinstance(report.get("ram"), dict) else {}
+        samples = report.get("samples") if isinstance(report.get("samples"), dict) else {}
+        return {"captured_utc": captured, "available": safe_size(ram.get("available")),
+                "cards": {card["id"]: {"other_processes": safe_size(card["other_processes"])}
+                          for card in facts["cards"]},
+                "samples": {name: sample_span(samples.get(name)) for name in ("machine", "other_processes")}}
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return None
 
 
@@ -103,7 +240,9 @@ VARIANT_WORDS = {
     "dfly": "DFly drafter", "dspark": "DSpark drafter", "vision": "pictures", "16g": "16 GB cards",
     "b32": "bus 32 trimmed", "ppc": "process per card", "decode": "decode split", "oneproc": "one process",
     "looper": "Looper", "ktq": "KTQ", "pp2tp2": "PP2xTP2 pipeline", "fixed": "fixed draft", "hc": "",
-    "cascade": "cascade", "nodraft": "no drafting", "preview": "preview",
+    "wave4": "Experimental DSpark", "pearcenator": "Pearcenator prefill with DSpark",
+    "pool36": "Experimental 36 GiB host pool", "heat36": "36 GiB BF16, drafting off",
+    "cascade": "HC-Cascade (Looper)", "nodraft": "no drafting", "preview": "preview",
 }
 CARD_WORD = re.compile(r"\d+card")
 # Words that name a feature: a variant carrying one says so even when its family's recommended profile does.
@@ -180,13 +319,21 @@ def family_and_variant(entries, recommendations):
             item["variant"] = label
 
 
+# These opt-in downloads have no setup recommendation from which to get a
+# size hint. Only apply the hint to the pinned revision and file.
+EXPERIMENTAL_BYTES = {
+    ("640356d15c98956f79b83c9803dcb6bfc53be5c5", "nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r.rad"): 54682120192,
+    ("68675b76221ad90de109982d763fd0b489ea6e60", "nemochonk-flash-422b-a24b-preview-iq8r.rad"): 246696266440,
+}
+
+
 def download_info(kind, repo, rev, filename):
     return {"kind": kind, "repo": repo, "revision": rev, "file": filename,
             "url": f"https://huggingface.co/{repo}/tree/{quote(rev, safe='')}"}
 
 
 def scalar(value):
-    return re.split(r"\s+#", value, 1)[0].strip().strip("\"'")
+    return re.split(r"\s+#", value, maxsplit=1)[0].strip().strip("\"'")
 
 
 INTEGRATED_MEMORY = 2 * 1024**3
@@ -314,79 +461,71 @@ def local_path(raw, base=None):
     return path
 
 
-LOOPER_ADAPTER = re.compile(r"^ {4,}looper-adapter:[ \t]*(\S[^#\n]*?)[ \t]*(?:#.*)?$", re.M)
+COMPANIONS = {"draft": "draft-model", "sidecar": "weight-sidecar", "template": "override-chat-template",
+              "adapter": "looper-adapter"}
 
 
-def missing_adapters(text, downloads, roots, win):
-    """The download entries (a .safetensors and its .json) of each Looper adapter the profile declares
-    that is neither at its looper-adapter: path nor at <root>/<owner>/<repo>/<file> in a model folder:
-    serve.ps1's adapter check (THE LOOPER ADAPTER) in short. Without a declared source there is nothing
-    to offer, so such an adapter is left to the launcher's message."""
-    configured = [scalar(m[1]) for m in LOOPER_ADAPTER.finditer(text)]
-    sources = [d for d in downloads if d["kind"] == "adapter" and (d["file"] or "").endswith(".safetensors")]
-    missing = []
-    for source in sources:
-        def whole(path):
-            try:
-                return path.is_file() and path.with_suffix(".json").is_file()
-            except OSError:
-                return False
-        here = False
-        for value in configured:
-            try:
-                here = here or whole(local_path(value, win))
-            except (OSError, ValueError):
-                pass
-        candidates = [root / source["repo"] / source["file"] for root in roots]
-        hf = [value.replace("\\", "/").split("/hf/", 1) for value in configured]
-        candidates += [Path(parts[0] + "/hf") / source["repo"] / source["file"] for parts in hf if len(parts) == 2]
-        if here or any(whole(path) for path in candidates):
-            continue
-        json_file = source["file"][:-len(".safetensors")] + ".json"
-        missing += [source, *(d for d in downloads if d["kind"] == "adapter" and d["repo"] == source["repo"]
-                              and d["file"] == json_file)]
-    return missing
+def companion_plan(text, downloads, folder, store, win, drafting="default"):
+    """Mirror serve.ps1's single-entry lookup, including the different sidecar/template priority.
+    Return ordered hfget calls and the local files that replace transfers."""
+    lines = text.splitlines()
+    (start, end), = models_in(lines)
+    options = {m[1]: scalar(m[2]) for line in lines[start + 1:end]
+               if (m := re.fullmatch(r"\s{3,}([\w-]+)\s*:\s*(.*)", line))}
+    missing, resolved = [], {}
 
-
-# A model entry's own companion files and the fetch kind that declares each one's source.
-COMPANIONS = {"draft": "draft-model", "sidecar": "weight-sidecar", "template": "override-chat-template"}
-
-
-def missing_files(companions, downloads, detected, store, win):
-    """The download entry of each drafter, weight sidecar or chat template the profile declares a source
-    for that a start of the detected model would not find, in serve.ps1's order (THE DRAFTER, THE SIDECAR,
-    THE CHAT TEMPLATE): the profile's path; for a sidecar or template, the same file name beside the model;
-    a complete fetch in the store (<store>/<owner>/<repo>/<file> with its .hfget-manifest-<file>). Without a
-    declared source there is nothing to offer, and the launcher's message says what to do."""
-    def here(path):
+    def existing(raw, pair=False):
         try:
-            return path.is_file()
-        except OSError:
-            return False
-    folder = None
-    if detected:
-        try:
-            folder = Path(detected) if Path(detected).is_dir() else Path(detected).parent
-        except OSError:
-            folder = None
-    missing = []
-    for kind, configured in companions.items():
-        source = next((d for d in downloads if d["kind"] == kind), None)
-        if source is None:
-            continue
-        found = False
-        try:
-            found = here(local_path(configured, win))
+            path = local_path(raw, win)
+            if path.is_file() and (not pair or path.with_suffix(".json").is_file()):
+                return path
         except (OSError, ValueError):
             pass
-        if not found and kind != "draft" and folder is not None:
-            found = here(folder / configured.replace("\\", "/").rsplit("/", 1)[-1])
-        if not found and store and source["file"]:
-            dest = Path(store) / source["repo"]
-            found = here(dest / source["file"]) and here(dest / (".hfget-manifest-" + re.sub(r"[\\/]", "_", source["file"])))
-        if not found:
-            missing.append(source)
-    return missing
+        return None
+
+    for kind, key in COMPANIONS.items():
+        value = options.get(key, "")
+        if not value or (kind != "template" and value.lower() == "none"):
+            continue
+        if kind == "draft" and drafting == "off":
+            continue
+        adapter = kind == "adapter"
+        if adapter and (value.lower() == "off" or options.get("looper-mode", "").lower() == "off"):
+            continue
+        sources = [d for d in downloads if d["kind"] == kind]
+        source = sources[0] if sources else None
+        found = existing(value, adapter)
+        if not found and adapter and source and source["file"]:
+            # These are Get-AdapterRoots, not arbitrary scan folders.
+            roots = [store, win / "user/models", win / "models"]
+            hf = re.split("/hf/", value.replace("\\", "/"), maxsplit=1, flags=re.I)
+            if len(hf) == 2:
+                roots.append(Path(hf[0] + "/hf"))
+            if folder and len(folder.parents) >= 2:
+                roots.append(folder.parents[1])
+            for root in roots:
+                if root:
+                    found = existing(Path(root) / source["repo"] / source["file"], True)
+                    if found:
+                        break
+        if not found and not adapter:
+            beside = folder / value.replace("\\", "/").split("/")[-1] if folder and kind != "draft" else None
+            if beside and kind == "template":
+                found = existing(beside)
+            if not found and store and source and source["file"]:
+                dest = Path(store) / source["repo"]
+                manifest = ".hfget-manifest-" + re.sub(r"[\\/]", "_", source["file"])
+                if existing(dest / manifest):
+                    found = existing(dest / source["file"])
+            if not found and beside and kind == "sidecar":
+                found = existing(beside)
+        if found:
+            resolved[kind] = found
+            if adapter:
+                resolved["adapter_json"] = found.with_suffix(".json")
+        else:
+            missing.extend(sources)
+    return missing, resolved
 
 
 @dataclass
@@ -460,8 +599,6 @@ class Profile:
                 detected_bytes = selected.stat().st_size if selected is not None else None
             except OSError:
                 selected, detected_bytes = None, None
-            companions = {kind: options[key] for kind, key in COMPANIONS.items()
-                          if options.get(key) and options[key] != "none"}
             entries.append({
                 "id": model,
                 "capability": NON_CHAT.get(model) if self.source == "Built-in" else None,
@@ -471,6 +608,11 @@ class Profile:
                 "defaults": {k: options[k] for k in ("tp", "max-model-len", "max-num-seqs") if k in options},
                 "placement": options.get("placement") or None,
             })
+        download_gib = self.download_gib
+        if self.source == "Experimental" and primary:
+            size = EXPERIMENTAL_BYTES.get((primary["revision"], primary["file"]))
+            if size:
+                download_gib = round(size / 2**30, 2)
         pool = None
         try:
             host_bytes = self.switch_host_bytes(text) if len(entries) == 1 else None
@@ -484,25 +626,16 @@ class Profile:
         ppc = bool(PROCESS_PER_CARD.search(text))
         visible = 1 if ppc else ranks
         room = self.budget["rooms"].get(visible) if self.budget else None
-        adapter_missing = []
-        own = {}
-        if len(entries) == 1 and self.source != "Custom":
-            adapter_missing = missing_adapters(text, downloads, roots, win)
-            own = companions
         return {"title": self.title, "source": self.source, "entries": entries, "host_bytes": host_bytes,
                 "host_estimated": self.budget is None, "host_pool_mib": pool,
                 "pin_room": room, "pin_ranks": ranks if ppc else 1,
-                "download_gib": self.download_gib,
+                "download_gib": download_gib,
                 "gpu_memory_mib": int(cap[1]) if cap else None,
                 "pipeline": pipeline,
                 # Every card count the dashboard shows or checks (the GPU picker, Discover's fit) reads this.
                 "gpus": profile_gpus(ranks, pipeline),
                 "downloads": downloads if primary and len(entries) == 1 else [],
-                # A Looper adapter that is not on this PC (serve.ps1 looks for it the same way), then
-                # (Catalog.profile_info, once the model is found) a missing drafter, weight sidecar or chat
-                # template; the load page offers a download of these files alone when the model is here.
-                "missing_companions": adapter_missing,
-                "_companions": own,
+                "missing_companions": [],
                 "generated_fetch": generated_fetch}
 
     def switch_host_bytes(self, source):
@@ -543,6 +676,14 @@ class Profile:
         return "\n".join(lines) + "\n"
 
 
+def index_models(models):
+    """Preserve duplicate names so only unambiguous files are auto-selected."""
+    by_name = {}
+    for item in models:
+        by_name.setdefault(item["name"].casefold(), []).append(item)
+    return by_name
+
+
 class Catalog:
     def __init__(self, win, user, configured_dirs=(), desktop=False, exe=None):
         self.win = win
@@ -566,6 +707,20 @@ class Catalog:
         self.configured_dirs = (*configured_dirs, self.download_root, cache,
                                 str(user / "models"), str(win / "models"))
         self.user = user
+        self.stores = {}
+
+    def store_for(self, name):
+        # A reviewed destination belongs to one profile. Changing the configured
+        # base (environment > settings > default) supersedes that choice.
+        saved = self.stores.get(name)
+        if isinstance(saved, dict) and saved.get("base") == self.download_root:
+            folder = saved.get("folder")
+            if isinstance(folder, str) and folder:
+                try:
+                    return str(local_path(folder))
+                except (ValueError, OSError):
+                    pass
+        return self.download_root
 
     @cached_property
     def budget(self):
@@ -606,7 +761,7 @@ class Catalog:
             entries.setdefault(first["profile"], first)
         return entries
 
-    def profiles(self, recommendations=None):
+    def profiles(self, recommendations=None, *, sources_out=None):
         if recommendations is None:
             recommendations = self.recommendations()
         items = {}
@@ -623,7 +778,10 @@ class Catalog:
                 title = recommendation.get("family")
                 if not title:
                     try:
-                        title = profile_title(path.read_text(encoding="utf-8-sig"), path.stem)
+                        text = path.read_text(encoding="utf-8-sig")
+                        if sources_out is not None:
+                            sources_out[name] = text
+                        title = profile_title(text, path.stem)
                     except (OSError, UnicodeError):
                         title = path.stem
                 items[name] = Profile(path, title, source, recommendation.get("download_gib"), self.budget)
@@ -633,36 +791,48 @@ class Catalog:
                 profile.title = fallback_title(name, titles) or profile.title
         return items
 
-    def profile_info(self, profile, roots, source=None, local_models=None):
+    def profile_info(self, profile, roots, source=None, local_models=None, *, name=None, models_by_name=None):
+        store = self.store_for(name)
+        if store and store != self.download_root:
+            roots = (*roots, Path(store))
+        if source is None:
+            source = profile.path.read_text(encoding="utf-8-sig")
         info = profile.info(roots, self.win, source)
-        if local_models is None:
-            local_models = self.model_scan.catalog() if self.model_scan else []
+        pool = info["host_pool_mib"]
+        if (pool in (36864, 45056) and info["gpus"] == 4
+                and info["entries"][0]["id"] == "deepseek-v4.1-flash"):
+            available = 90 if pool == 45056 else 98
+            info["profile_warning"] = f"{pool // 1024} GiB host pool. Allow {available} GiB available RAM."
+        if models_by_name is None:
+            if local_models is None:
+                local_models = self.model_scan.catalog() if self.model_scan else []
+            models_by_name = index_models(local_models)
         for entry in info["entries"]:
             if entry["detected"] or not entry["configured"].casefold().endswith(".rad"):
                 continue
-            name = entry["configured"].replace("\\", "/").split("/")[-1].casefold()
-            matches = [item for item in local_models if item["name"].casefold() == name]
+            leaf = entry["configured"].replace("\\", "/").split("/")[-1].casefold()
+            matches = models_by_name.get(leaf, ())
             if len(matches) == 1:
                 entry["detected"] = matches[0]["path"]
                 entry["detected_bytes"] = matches[0]["bytes"]
-        companions = info.pop("_companions", {})
-        if companions and info["downloads"]:
-            # Plain loads pass the detected model with -Model and no -ModelDir: serve.ps1's store is then
-            # BRILLIANCE_HF_CACHE or the settings' model folder, the download root.
-            info["missing_companions"] = info["missing_companions"] + missing_files(
-                companions, info["downloads"], info["entries"][0]["detected"], self.download_root, self.win)
+        if info["downloads"]:
+            detected = info["entries"][0]["detected"]
+            info["missing_companions"], _ = companion_plan(
+                source, info["downloads"], Path(detected).parent if detected else None, store, self.win)
         return info
 
     def list(self):
         roots = self.roots()
         models = self.model_scan.catalog() if self.model_scan else []
+        models_by_name = index_models(models)
         recommendations = self.recommendations()
+        texts = {}
         entries = []
-        for name, profile in self.profiles(recommendations).items():
+        for name, profile in self.profiles(recommendations, sources_out=texts).items():
             if name == "sandbox":
                 continue
             try:
-                info = self.profile_info(profile, roots, local_models=models)
+                info = self.profile_info(profile, roots, source=texts.get(name), name=name, models_by_name=models_by_name)
             except (OSError, ValueError):
                 continue
             if len(info["entries"]) == 1:

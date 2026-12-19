@@ -24,6 +24,7 @@
 #include "util/simd.h"
 #include "wtab.h"
 #if defined(_WIN32)
+#include <brl_plane_prefetch.h>
 #include "device/coll_trace.h"   /* Brilliance: win/device, the collective trace a stall prints */
 #endif
 
@@ -196,6 +197,13 @@ void* Ctx::resolve_weight(rad_weight w) {
  * legal for a table the declaration did not describe. Returns the slot in wtabs_. */
 int Ctx::ensure_weight_table(uint64_t key, rad_weight first, int64_t n, size_t* slot_out) {
     auto it = wtab_of_.find(key);
+#if defined(_WIN32)
+    // A declared position is created exactly once. Repeated handle runs
+    // at different positions still have different full keys.
+    if (declared_tables_only() && (wtab_mode_ != WtabMode::Carving ||
+                                   n <= 0 || n > INT32_MAX || it != wtab_of_.end()))
+        return RAD_E_STATE;
+#endif
     if (it != wtab_of_.end()) { *slot_out = it->second; return RAD_OK; }
 
     WeightTable t;
@@ -204,6 +212,12 @@ int Ctx::ensure_weight_table(uint64_t key, rad_weight first, int64_t n, size_t* 
     t.n     = n;
     const int64_t arr = n * (int64_t)sizeof(void*);
     const int64_t take = align_up(arr, kWtabAlign);
+#if defined(_WIN32)
+    if (declared_tables_only() &&
+        (!wtab_host_ || !wtab_dev_ || wtab_bytes_ != wtab_limit_ ||
+         wtab_used_ < 0 || take > wtab_bytes_ - wtab_used_))
+        return RAD_E_STATE;   // no per-table fallback, even while binding
+#endif
     if (wtab_used_ + take <= wtab_bytes_) {
         t.host = reinterpret_cast<void**>(static_cast<char*>(wtab_host_) + wtab_used_);
         t.dev  = static_cast<char*>(wtab_dev_) + wtab_used_;
@@ -238,6 +252,13 @@ int Ctx::ensure_weight_table(uint64_t key, rad_weight first, int64_t n, size_t* 
  * smallest declared handle at that operand position plus the count; rad_decl_weight hands out
  * consecutive indices, so a gap is a plugin bug and is refused (it would read the wrong expert). */
 int Ctx::bind_weight_tables() {
+#if defined(_WIN32)
+    if (declared_tables_only()) {
+        if (wtab_mode_ != WtabMode::Pending || wtab_limit_ < 0 || wtab_host_ || wtab_dev_ ||
+            wtab_bytes_ || wtab_used_ || !wtabs_.empty() || !wtab_of_.empty()) return RAD_E_STATE;
+        wtab_mode_ = WtabMode::Carving;
+    }
+#endif
     const Program& P = *program_;
     int64_t tables = 0, bytes = 0;
     /* One pinned block and one device block for all of them: a model can declare hundreds of
@@ -252,11 +273,25 @@ int Ctx::bind_weight_tables() {
                 if (op.schema->operands[p].role != RAD_OPD_WTAB) continue;
                 int64_t cnt = 0;
                 for (int opd : op.weight_opd) cnt += opd == p;
+#if defined(_WIN32)
+                // claim also bounds aggregate membership. Keep this native
+                // calculation checked independently against the remaining slab.
+                if (declared_tables_only() && (cnt > INT32_MAX ||
+                    align_up(cnt * (int64_t)sizeof(void*), kWtabAlign) > wtab_limit_ - total))
+                    return RAD_E_INVAL;
+#endif
                 total += align_up(cnt * (int64_t)sizeof(void*), kWtabAlign);
             }
         }
+#if defined(_WIN32)
+        // One exact raw allocation per side, or neither. Check before the first pin.
+        if (declared_tables_only() && total != wtab_limit_) return RAD_E_INVAL;
+#endif
         if (total > 0) {
             wtab_host_ = rad_dev_alloc(total, RAD_MEM_HOST_PINNED);
+#if defined(_WIN32)
+            if (declared_tables_only() && !wtab_host_) return RAD_E_NOMEM;
+#endif
             wtab_dev_  = rad_dev_alloc(total, RAD_MEM_DEVICE);
             if (!wtab_host_ || !wtab_dev_) {
                 RAD_ERR("weight tables: %s of pointer arrays could not be allocated",
@@ -301,6 +336,12 @@ int Ctx::bind_weight_tables() {
             bytes += cnt * 2 * (int64_t)sizeof(void*);
         }
     }
+#if defined(_WIN32)
+    if (declared_tables_only()) {
+        if (wtab_used_ != wtab_limit_ || wtabs_.size() != (size_t)tables) return RAD_E_STATE;
+        wtab_mode_ = WtabMode::Bound;
+    }
+#endif
     if (tables > 0)
         RAD_DEBUG("weight tables: %lld bound at prepare, %s of pointer arrays",
                   (long long)tables, humanb(bytes).c_str());
@@ -369,6 +410,11 @@ int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n
     } else if (it != wtab_of_.end()) {
         slot = it->second;
     } else {
+#if defined(_WIN32)
+        if (declared_tables_only())
+            return abort_step_msg(h, RAD_E_UNSUPPORTED,
+                                  fmt("operand %d issued an undeclared weight table", operand));
+#endif
         /* A plugin issued a table at an operand position its declaration did not name. Legal, but
          * it allocates on the step path. */
         RAD_DEBUG("op %u operand %d issued a weight table of %lld entries that the declaration did "
@@ -380,6 +426,12 @@ int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n
                                       "needs could not be allocated", operand, (long long)n,
                                       (long long)(n * 2 * (int64_t)sizeof(void*))));
     }
+#if defined(_WIN32)
+    if (declared_tables_only() &&
+        (wtab_mode_ != WtabMode::Bound || slot >= wtabs_.size() ||
+         wtabs_[slot].key != key || !wtabs_[slot].carved))
+        return abort_step_msg(h, RAD_E_STATE, "invalid declared weight table slot");
+#endif
     if (wtabs_[slot].first != first || wtabs_[slot].n != n)
         return abort_step_msg(h, RAD_E_INVAL,
                               fmt("operand %d named weights [%u, +%lld) and now names "
@@ -578,6 +630,13 @@ void Ctx::free_weight_tables() {
     }
     wtabs_.clear();
     wtab_of_.clear();
+#if defined(_WIN32)
+    if (declared_tables_only()) {
+        for (auto& entry : wtab_cache_) entry = {};
+        wmemb_head_.clear();
+        wmemb_.clear();
+    }
+#endif
     if (wtab_host_) rad_dev_free(wtab_host_, RAD_MEM_HOST_PINNED);
     if (wtab_dev_)  rad_dev_free(wtab_dev_,  RAD_MEM_DEVICE);
     wtab_host_ = wtab_dev_ = nullptr;
@@ -1063,6 +1122,11 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
              * first, `rows` the count. */
             const uint32_t w0  = o.handle;
             const int64_t  cnt = o.rows;
+#if defined(_WIN32)
+            // No declared table can exceed the checked membership index range.
+            if (declared_tables_only() && cnt > INT32_MAX)
+                return abort_step_msg(h, RAD_E_INVAL, "weight table count exceeds declaration range");
+#endif
             if (w0 == RAD_NULL_HANDLE || cnt <= 0 ||
                 (size_t)((int64_t)w0 + cnt) > w_tmpl_.size())
                 return abort_step_msg(h, RAD_E_INVAL,
@@ -1246,6 +1310,16 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     if (dom == RAD_DOMAIN_HOST && p.row_gather && row_prefetch_on_ &&
         !(ip.row && ip.row->fetches_rows)) {
         row_prefetch_plan(ip.args, opd, n_opd, t, &rowpf);
+#if defined(_WIN32)
+        // libref still reads the mapping (not a fetches_rows kernel), but
+        // already batches large Engram hints. Do not first submit each run
+        // separately, or defeat BRILLIANCE_NGRAM_PREFETCH=off on replay.
+        if (rowpf.n && rowpf.opd[0] == 1 && ip.row && ip.row->reference &&
+            ip.row->info && ip.row->info->name && t[1].rank == 2 &&
+            brl::reference_prefetch(ip.row->plugin, ip.row->info->name, rowpf.rows,
+                                    rad_dtype_bytes(t[1].dtype, t[1].shape[1])))
+            rowpf.n = 0;
+#endif
         if (rowpf.n) {
             if (profiling_) {
                 const auto r0 = std::chrono::steady_clock::now();
@@ -1667,13 +1741,28 @@ int Ctx::abort_step(rad_op h, int band, int dom, const IssuePlan& ip, int64_t n,
     const Resolved& r     = o.bands[(size_t)band].dom[dom];
     const char*     key   = o.ranged_key.empty() ? "n" : o.ranged_key.c_str();
 
-    /* Allocating is fine here: the step is already lost, and the diagnostic must be complete. */
+    /* Allocating is fine here: the step is already lost, and the diagnostic must be complete. The
+     * operands as issued say which one a dtype or shape refusal is about. */
+    std::string opds;
+    for (int i = 0; i < ip.args.n_t; ++i) {
+        const RadTensor& t = ip.args.t[i];
+        opds += i ? " " : "";
+        if (!t.data) {
+            opds += "null";
+            continue;
+        }
+        opds += rad_dtype_name(t.dtype);
+        opds += '[';
+        for (uint32_t d = 0; d < t.rank && d < RAD_MAX_RANK; ++d)
+            opds += (d ? "," : "") + std::to_string(t.shape[d]);
+        opds += ']';
+    }
     step_fail_ = fmt("kernel %s (%s, %s, %s domain) refused op '%s' at %s=%lld "
-                     "[band %s<=%lld] geometry {%s}: %s",
+                     "[band %s<=%lld] geometry {%s} operands {%s}: %s",
                      kname, pname, r.choice.empty() ? "no tunables" : r.choice.c_str(),
                      dom == RAD_DOMAIN_HOST ? "host" : "device",
                      o.op.c_str(), key, (long long)n, key,
-                     (long long)o.bands[(size_t)band].hi, r.geom.str().c_str(),
+                     (long long)o.bands[(size_t)band].hi, r.geom.str().c_str(), opds.c_str(),
                      rad_strerror(status));
 
     /* A kernel refusing at issue is a selection bug, not a runtime condition: the step fails

@@ -178,7 +178,7 @@ if (sizeMount) {
   let shown = null;
   open.addEventListener("click", async () => {
     await findModelProfile(shown?.model);
-    const settings = document.getElementById("load-settings");
+    const settings = document.getElementById("context-picker");
     if (settings) settings.open = true;
     document.getElementById("context")?.focus();
   });
@@ -247,7 +247,7 @@ if (mount) {
     refresh.disabled = Boolean(busy || loading || context.report === "unavailable");
     compact.disabled = Boolean(busy || loading || !context.can_compact || report?.providerManagesContext);
     status.textContent = starting || context.compacting ? "Compacting conversation…" :
-      error || (loading ? "Loading context breakdown…" : "") ||
+      error || (loading ? "Loading context breakdown…" : "") || context.compact_block ||
       (chat.busy ? "Breakdown and Compact are available when this turn finishes." : "") ||
       (context.report === "managed" ? "This provider manages its own context." : "") ||
       (!context.can_compact ? "Compact becomes available when Goose supports it and the conversation has a reply." : "");

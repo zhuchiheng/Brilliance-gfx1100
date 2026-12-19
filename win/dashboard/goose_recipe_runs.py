@@ -15,6 +15,7 @@ from goose_chat import Session
 from goose_composer import slash
 from goose_events import message_id, obj
 from goose_extensions import CATALOG, SENSITIVE_ARG, checked_key, checked_url, extension_key, wire_extension
+from goose_computer_use import KEY as COMPUTER_USE
 from goose_models import LOCAL_PROVIDER, Selection, applied, model_id
 from goose_recipes import MAX_RECIPE, bounded_json, recipe_id, text
 from goose_scheduler_relay import SCHEDULER_RADIANCE_PROVIDER
@@ -197,6 +198,8 @@ def reviewed_extensions(recipe, settings):
     for extension in recipe.get("extensions") or []:
         name = extension["name"]
         key = checked_key(extension_key(name))
+        if key == COMPUTER_USE:
+            raise ValueError("Computer Use needs an interactive Agent chat and cannot be a recipe extension.")
         kind = extension["type"]
         if key in names:
             raise ValueError("Use unique extension names in the recipe.")
@@ -383,13 +386,17 @@ class RecipeRuns:
         if (source is not review.source or (source and (source.generation != review.source_generation
                 or source.state != "ready" or source.busy or source.operating))):
             raise ValueError("The source chat changed or is busy. Review the recipe again when Sandbox is ready.")
-        if review.draft is not None and not any(
-                item is review.draft for item in self.chat.composer.state(source).queue):
-            raise ValueError("The queued recipe shortcut changed. Review it again.")
+        if review.draft is not None:
+            state = self.chat.composer.state(source)
+            if state.editing == review.draft.id or not any(item is review.draft for item in state.queue):
+                raise ValueError("The queued recipe shortcut changed. Review it again.")
+            review.draft.check_recipe_inputs()
 
     def prepare(self, body, *, scheduled_providers=None):
         """Open a review for a library snapshot and inspect its static dependencies."""
         identifier = recipe_id(body.get("id"))
+        if any(body.get(key) for key in ("attachments", "images", "references")):
+            raise ValueError("Remove attachments and references and use reviewed recipe parameters.")
         with self.chat.lock:
             source = self.chat.current
             if body.get("source") is not None and (not source or source.id != body["source"]):
@@ -403,6 +410,7 @@ class RecipeRuns:
                                   if item.id == draft_id and slash(item.text)[0] == body.get("shortcut")), None)
                 if draft is None:
                     raise ValueError("The queued recipe shortcut changed. Review it again.")
+                draft.check_recipe_inputs()
         library = self.app.recipes
         try:
             with library.connection() as acp:
@@ -614,12 +622,23 @@ class RecipeRuns:
                 if session.local and self.app.generation != session.engine_generation:
                     raise GooseError("The server changed while starting the recipe. Review it again.")
                 source = review.source
+                session.recipe_origin = True
                 session.launch_setup = None
                 session.client_handlers.pop(PARAMETER_METHOD, None)
                 session.title = setup.bound.recipe["title"]
                 session.recipe_instructions = setup.instructions if not setup.prompt else ""
                 session.recipe_source = source.id if source else None
                 if source:
+                    # Give an otherwise blank source a History entry if it has
+                    # other queued drafts. Attachments remain in memory only.
+                    queue = self.chat.composer.state(source).queue
+                    if (not source.title and not source.existing and not source.messages
+                            and any(item is not review.draft for item in queue)):
+                        source.title = "New chat"
+                        source.archive(commit=False)
+                        if source.error:
+                            source.title = None
+                            raise GooseError("Could not preserve the source chat. Review its queued drafts.")
                     self.chat.park_recipe_source(source)
                 self.chat.current = session
                 try:
@@ -690,13 +709,13 @@ class RecipeRuns:
     def return_to_source(self, body):
         with self.chat.lock:
             current = self.chat.current
-            if not current or current.id != body.get("session") or current.busy or current.operating:
+            if (not current or current.id != body.get("session") or current.busy or current.operating
+                    or current.state not in ("ready", "failed")):
                 raise ValueError("Wait for the current recipe turn to finish before returning.")
             source = self.chat.parked.get(current.recipe_source)
             if source is None:
                 raise ValueError("The source chat is no longer open. Check History for the saved chat.")
-            self.chat.reset()
-            self.chat.current = self.chat.take_recipe_source(source.id)
+            self.chat.reset(next_session=source)
             if source.local and self.app.generation != source.engine_generation:
                 source.invalidate_engine()
             self.chat.touch()

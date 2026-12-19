@@ -6,7 +6,7 @@
  * relaying them. Bring-up adds them up before any of it is allocated and refuses the plan when the
  * pins would pass the limit, or when the peak would leave less than kHostRamFloor of physical
  * memory available (6 GiB stays free through launch, serving and unload; Brilliance lowered it
- * from upstream's 24 GiB on the owner's word, 2026-11-30).
+ * from upstream's 24 GiB on 2026-11-30).
  *
  * The check is arithmetic on figures the caller measures (os::mem_info, rad_dev_pin_limit,
  * rad_dev_alloc_totals), so a host test can hand it any machine and see the refusal at the floor

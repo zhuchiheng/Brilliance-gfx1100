@@ -28,6 +28,7 @@
 #include "diag/diag.h"
 #include "mem/hostarena.h"
 #include "mem/ckpt_store.h"
+#include "mem/tower_share.h"
 #include "mem/parcel.h"
 #include "mem/vram_others.h"   /* Brilliance: other processes on the serving cards */
 #include "runtime/ctx.h"   /* KVStageRun */
@@ -46,6 +47,7 @@
 #include "lora/slots.h"
 #include "fleet/broker.h"
 #include "place/expert_restore.h"
+#include "place/protect_gate.h"   /* BRT M2: the private last-copy protection opt-in */
 #include "ppc/wire.h"   /* Brilliance, PPC-1: the step and sampler messages */
 #include "ppc/ctl.h"    /* Brilliance, PPC-1: the job's control section (ppc4-engine) */
 #include "ppc/advise.h" /* Brilliance, PPC-1 ppc6: the advisor's plan-only figures */
@@ -56,11 +58,23 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
 #include <unordered_map>  // PP2XTP2: hugypufy
+
+/* Brilliance (BRT W2 T3): a Windows --plan-only start's plan-report capture (win/brt/plan_capture.h),
+ * held by pointer so this header needs no BRT include. */
+namespace brl::brt { struct PlanCapture; }
+#if defined(_WIN32)
+#include "brt/device_binding.h"
+namespace brl::brt { struct CardPlacementSink; class CardStore; struct RankEngine; }
+#if defined(BRL_BRT_PPC_CONSUME)
+namespace brl::brt::ppc_consume { struct Adapter; }
+#endif
+#endif
 
 namespace rad {
 
@@ -101,6 +115,13 @@ struct LoadProgress {
 };
 
 class Engine {
+#if defined(_WIN32)
+    // Close the host session only after ranks, file readers and lazy pins leave.
+    brl::brt::EngineSession runtime_session_;
+    std::shared_ptr<brl::brt::RankEngine> threaded_;
+#endif
+    /* Only a direct PPC start owns a link here. Destroy it after all PPC readers and pins. */
+    ppc::RankLink ppc_owned_link_;
 public:
     friend struct EngineMemoryTestAccess;
     explicit Engine(Config cfg);
@@ -145,10 +166,12 @@ public:
      * since only this engine's own steps need the bring-up lock (engine_bringup.cpp). Called on
      * the starting thread, inside the grant. */
     /* What this engine keeps pinned in host memory: its pools, its tables and its prefix cache's
-     * host tier, as configured, and a prefill end's handoff pool as opened. */
+     * host tier, as configured, a prefill end's handoff pool as opened, and the encoder towers no
+     * other engine holds (what unloading it frees). */
     int64_t host_pinned_bytes() const {
-        return (((int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib + cfg_.tower_host_mib) +
-                 cfg_.prefix_cache_mib) << 20) + handoff_host_bytes_;
+        std::lock_guard<std::mutex> lk(towers_mu_);
+        return (((int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib) +
+                 cfg_.prefix_cache_mib) << 20) + handoff_host_bytes_ + tower_share_freed_by(towers_);
     }
     void bringup_pause()  { if (bringup_lk_ && bringup_lk_->owns_lock()) bringup_lk_->unlock(); }
     void bringup_resume() { if (bringup_lk_ && !bringup_lk_->owns_lock()) bringup_lk_->lock(); }
@@ -373,6 +396,7 @@ private:
     /* Per KV group, the ranges a staged pass of the next step copies (kvstream_step_runs), refilled
      * in place each step. */
     std::vector<std::vector<KVStageRun>> stage_runs_;
+    std::vector<std::vector<KVStageRun>> stage_copy_runs_;
     /* The tiers' work in flight: the host-memory copies the transfer streams are running. */
     std::unique_ptr<TierPump> pump_;
     /* ---- disaggregated prefill (docs/DISAGG.md).
@@ -567,12 +591,29 @@ private:
 
     int load_plugins();
     int read_metadata();
+    int read_container_metadata(const RadFile& container);
+    int install_vocab(VocabBuild& vb, const RadFile* container);
+    int validate_expert_profile(int32_t trunk);
+#if defined(_WIN32) && defined(BRL_BRT_PPC_CONSUME)
+    friend struct brl::brt::ppc_consume::Adapter;
+#endif
     int read_checkpoint_metadata();
     /* --rope-scaling over the free-form keys, then the startup line and the context checks;
      * runs on meta_kv_k_/meta_kv_v_ before their pointer arrays are built. */
     int apply_rope_scaling();
     int declare();
-    int plan();
+#if defined(_WIN32)
+    friend struct CardAttemptTestAccess;   // defined only in win/tests/brt_card_attempt.cpp
+    struct CardAttempt;
+    CardAttempt* card_attempt_ = nullptr;   // scoped to start_card on a fresh engine
+    // Borrowed from the engine lifetime owner. Never armed by the placement observer.
+    brl::brt::CardStore* card_store_ = nullptr;
+    // Private in-process request consumer, installed only by CardAttemptTestAccess.
+    int (*card_run_)(Engine&) noexcept = nullptr;
+    int start_card(brl::brt::CardPlacementSink&);
+    int start_impl();
+#endif
+    StartupStatus plan();
     /* Runtime LoRA (core/engine_lora.cpp). Targets are fixed before declare; adapters are loaded
      * into slots after every rank's Ctx is bound, and a request's `model` names one. */
     int lora_targets();
@@ -612,6 +653,10 @@ private:
     int gen_lora_start();
     int gen_lora_request(const std::vector<LoraUse>& uses, int32_t* slot, std::shared_ptr<void>* hold,
                          std::string* note, std::string* err, bool validate_only);
+    /* The slot path of gen_lora_request; gen_lora_request itself first routes --lora-merge
+     * (engine_lora_merge.cpp). */
+    int gen_lora_slot(const std::vector<LoraUse>& uses, int32_t* slot, std::shared_ptr<void>* hold,
+                      std::string* note, std::string* err, bool validate_only);
     struct LoraReplacement {
         rad_buf buffer;
         std::vector<uint16_t> values;
@@ -654,6 +699,40 @@ private:
     std::set<std::string> unloaded_gen_adapters_;
     std::set<std::string> gen_bias_modules_; // Bias operands supported on every tensor-parallel rank.
     uint64_t next_adapter_version_ = 1;
+    /* --lora-merge (core/engine_lora_merge.cpp): the combination added into the base weights,
+     * the requests running on it, and per rank the pristine bytes of every weight a merge has
+     * touched (pinned host, taken before the first write) and which of them differ now. */
+    struct MergePlan;
+    struct MergeRank {
+        std::map<rad_weight, void*> backup;
+        std::set<rad_weight>        dirty;
+        void*   scratch = nullptr;          /* device: a^T, t, slot and scale of one launch */
+        int64_t scratch_bytes = 0;
+    };
+    struct MergeState {
+        std::mutex              mu;
+        std::string             key;        /* the combination the weights hold; "" = the base */
+        int                     holds = 0;  /* requests admitted on `key` and not yet done */
+        std::map<std::string, bool> heavy;  /* auto: combination key -> merged (true) or slot */
+        std::list<std::pair<std::string, std::shared_ptr<const MergePlan>>> cache;
+        std::vector<MergeRank>  ranks;
+    };
+    std::unique_ptr<MergeState> merge_;
+    /* A hold on the weights holding `key`: at once when they do, after `swap` when no request
+     * holds them, else RAD_E_FULL (the caller retries in its turn). */
+    int merge_gate(const std::string& key, const std::function<int(std::string*)>& swap,
+                   std::shared_ptr<void>* hold, std::string* err);
+    /* Put the pristine bytes back into every weight a merge changed. Under merge_->mu. */
+    int merge_restore(std::string* err);
+    /* Compose `ss` exactly and add it into the weights (restored first), from the plan cache
+     * when `key` was merged recently. Under merge_->mu. */
+    int merge_plan(const std::vector<lora::Strength>& ss, MergePlan* plan, std::string* err);
+    int merge_apply(const std::string& key, const std::vector<lora::Strength>& ss,
+                    std::string* note, std::string* err);
+    /* Restore pristine base weights and drop pinned host backups before Engine::park() pages or
+     * discards weight memory (container-backed refills assume unmodified base bytes). */
+    int merge_before_park(std::string* err);
+    void merge_release();
 private:
     std::atomic<uint64_t>      lora_epoch_{0};   /* step-loop iterations, for slot reuse */
     lora::SlotTable            lora_table_;      /* reads lora_epoch_, so declared after it */
@@ -668,6 +747,10 @@ private:
     /* What a table's or a stream's pin leaves free: the headroom, and in a fleet what the fleet
      * keeps (VramBroker::host_margin). */
     int64_t host_margin_bytes() const;
+#if defined(_WIN32)
+    // Pins after the pools, with zero slots while sizing the checkpoint store.
+    int64_t pending_kv_pins(int64_t slot, int64_t slots) const;
+#endif
     /* Why a fleet's load put an embedding left to its default on the card; empty if it did not. */
     std::string emb_on_card_why_;
     /* Resolves --embedding-placement, --vision-tower-placement and --ngram-placement into Config
@@ -675,11 +758,11 @@ private:
      * rank's footprint, read for its towers. `host_late` is the pinned host memory startup
      * allocates after the tables and outside every pool (the checkpoint store, the host
      * activation arenas), which a table pinned in host memory must leave room for. */
-    int resolve_table_placement(const std::vector<VramFacts>& facts,
-                                const std::vector<int64_t>& emb_bytes,
-                                const std::vector<WeightFootprint>& wfs, int64_t kv_floor,
-                                int64_t ngram_bytes, bool ngram_device, bool ngram_host,
-                                int64_t host_late);
+    StartupStatus resolve_table_placement(const std::vector<VramFacts>& facts,
+                                          const std::vector<int64_t>& emb_bytes,
+                                          const std::vector<WeightFootprint>& wfs, int64_t kv_floor,
+                                          int64_t ngram_bytes, bool ngram_device, bool ngram_host,
+                                          int64_t host_late);
     /* --ngram-placement ram: one copy of the container's [src, src + n) at file offset `foff`,
      * shared by every rank. Locked for the host gather, or pinned for a device kernel to read
      * over the link (`card`); with ram=DIR the pinned copy is a file other engines map too.
@@ -726,6 +809,25 @@ private:
      * ngram_warm_plan (format/table_warm.h) says so. Logs what it read and how long it took, or why
      * it skipped; a failed read is a warning and the load goes on. */
     void warm_ngram_table(const std::vector<std::pair<int64_t, int64_t>>& ranges, bool own_file);
+    /* --vision-tower-placement ram (mem/tower_share.h). `tower_source`: the container to name the
+     * towers `ws` by, or null where some come from elsewhere and cannot be shared. `tower_need`:
+     * what every rank's towers (footprints `wfs`, the embedding at `emb`) would pin that this
+     * process does not hold yet, each distinct allocation once. `hold_towers`: hold them for the
+     * load, giving each rank's tower weights their address and whether this load fills it.
+     * `withdraw_tower_fills`: give up those this load has not filled. The holds, released in
+     * ~Engine, are read by host_pinned_bytes from the fleet's thread, hence the lock. */
+    const RadFile* tower_source(const Program& prog, const std::vector<rad_weight>& ws) const;
+    int tower_need(const std::vector<WeightFootprint>& wfs, TablePlacement emb, int64_t* need);
+    int hold_towers(std::vector<std::map<rad_weight, std::pair<uint8_t*, bool>>>* at);
+    void withdraw_tower_fills();
+    mutable std::mutex     towers_mu_;
+    std::vector<TowerHold> towers_;
+    /* Brilliance: what the towers will pin that this process did not hold when they were placed
+     * (tower_need, resolve_table_placement), 0 on the card. The host checks that counted each
+     * rank's copy inside its pool (host_pool_total_mib) count this instead: the job object's
+     * commit, the expert tiers' admission, process per card's PINS agreement, and a busy card's
+     * smaller layout. */
+    int64_t tower_pin_ = 0;
     /* --expert-profile: the decode ranking loaded once, before any rank declares, handed to the
      * plugin (rad_expert_profile) and to every rank's planner in place of the container's
      * activation profile. */
@@ -736,7 +838,7 @@ private:
      * directory numbers no expert unit of the program (a checkpoint served directly). */
     int profile_to_local(const Program& prog, const RadFileProfile* prof, int64_t n,
                          std::vector<RadFileProfile>* out) const;
-    int load_weights();
+    StartupStatus load_weights();
     void seal_base_weights();
     /* After a page-in: every weight with a byte in `spans` (memory the page-in mapped back empty,
      * dev_page_refilled) is read from the container and laid out again at its current address,
@@ -748,7 +850,7 @@ private:
                        RefillDestination destination = RefillDestination::Device);
     /* dev_page_in (or the live form with `left`) and the refill of what it mapped back empty. */
     int page_back_in(int64_t* left);
-    int configure_kv();
+    StartupStatus configure_kv();
     /* Resolves --checkpoint-slots auto for snapshots of `slot` bytes (`what` names their kind;
      * `stored`, appended to the line, what --checkpoint-dtype narrowed). */
     int size_checkpoint_store(int64_t slot, const char* what, const std::string& stored = "");
@@ -879,6 +981,17 @@ public:
     int follow();
     bool ppc_child() const { return cfg_.ppc_rank >= 0; }
 private:
+    /* Private opt-in for protecting the last in-memory copy of each routed expert.
+     * Decided once at the end of start(), after the model, the RAM store and the stagers are up
+     * and before the first request (place/protect_gate.h; BRT_TEST_MEM_PROTECT); never changed
+     * after. brt_mem_protect_end() logs the authoritative end counters from the destructor, once
+     * the streams are drained. Unasked, both do nothing. */
+    int  brt_mem_protect_start();
+    void brt_mem_protect_end() const;
+    ProtectAsk   brt_protect_ask_ = ProtectAsk::Unset;
+    ProtectState brt_protect_state_ = ProtectState::NotAsked;
+    const char*  brt_protect_why_ = "not-asked";
+    ProtectBase  brt_protect_base_;
     ppc::Ctl* ppc_ = nullptr;   /* ppc/ctl.h, the process's job link (ppc::link_ctl) */
     bool ppc_leader() const { return ppc_ != nullptr && cfg_.ppc_rank == 0; }
     bool ppc_follower() const { return ppc_ != nullptr && cfg_.ppc_rank > 0; }
@@ -897,6 +1010,8 @@ private:
     /* The leader: each follower's sampler window, from the agreement (set_peer_windows). */
     std::vector<VocabWindow> ppc_windows_;
     int  ppc_link_start();
+    void ppc_gate_watch_start();
+    ppc::GateWatch ppc_gate_watch_;
     /* After declare: every rank's program and kernel selection agree (audit CO8). */
     int  ppc_agree_program();
     /* Brilliance (0.4.0, GitHub #5): every serving card's host link, timed at startup one card at a
@@ -1060,6 +1175,12 @@ private:
     int64_t                       xflex_cap_ = 0;
     int64_t                       xflex_claimed_ = 0;       /* the claim's expert bytes a card */
     uint64_t                      xflex_ns_ = 0, xflex_busy_ns_ = 0, xflex_retry_ns_ = 0;
+    int64_t                       desktop_capacity_ = 0, desktop_reserve_ = 0;
+    uint64_t                      desktop_poll_ns_ = 0;
+    bool                          desktop_blind_ = false;
+    int64_t                       desktop_target();
+    int                           desktop_resize(int64_t target);
+    int                           xflex_grow(int64_t bytes);
     void                          xflex_tick(bool busy);
     int64_t                       xflex_give(int64_t bytes);
     int64_t                       xflex_settle();
@@ -1442,6 +1563,8 @@ private:
     int  depth_readback_issue(int round, int n);
     int  depth_observe_upto(int round, int n, const StepOut& so);
     void depth_log_stats(const char* when);
+    int upload_couple_draws(size_t local, int n);
+    int follow_couple_draws(size_t local, const uint8_t* data, int n);
     /* `rows` are serial_row_ or block_row_ (Scheduler::SerialRow / BlockRow). */
     template <class Row> int stage_couple_draws(const Row* rows, int n);
     int  bind_couple(uint64_t seq, int i, int done, bool drafted, int32_t card);
@@ -1728,6 +1851,12 @@ private:
      * <BRILLIANCE_PLAN_FIGURES>.rank<r>.json for the advisor (ppc/advise.h). */
     ppc::PlanFigures plan_fig_;
     void plan_figures_write(int status);
+    /* Brilliance (BRT W2 T3): the optional plan report beside those figures (Windows, --plan-only
+     * with a figures destination; core/engine_bringup.cpp). plan_cap_ is made at Engine::start's
+     * entry and filled by bring-up; null everywhere else. plan_report_attach fills
+     * plan_fig_.report or leaves it empty, and never changes another figure or the status. */
+    std::shared_ptr<brl::brt::PlanCapture> plan_cap_;
+    void plan_report_attach();
     /* Runtime device identity (PCI address, name, integrated flag, runtime version), read once in
      * start() beside usable_devices. Later reports make no runtime call: after a failed start
      * there may have been a device fault, and on an HTTP thread (/diagnostics) a runtime call can
@@ -1736,6 +1865,10 @@ private:
     std::vector<DevId> dev_ids_;
     std::string        runtime_version_;
     void identify_devices(const std::vector<std::string>& names);
+    /* Under an uneven --expert-split, moves the ranks' cards so the ranks with the most experts
+     * take the widest links (rank_cards.h); `devs` and, when given, cfg_.devices are reordered in
+     * place, before anything names a rank's card. */
+    void pair_ranks_with_links(std::vector<int>* devs);
     /* The machine settings startup refuses (diag::incompatible) for the cards the ranks take, asked
      * before anything loads: RAD_E_UNSUPPORTED with each one and its fix on an E line, or under
      * --proceed-with-incompatible-configuration each on a W line and the start goes on. */

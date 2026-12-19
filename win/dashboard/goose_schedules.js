@@ -116,7 +116,7 @@ const live = element(detail, "p", "", "hint");
 const providerNote = element(detail, "p", "", "hint");
 const controls = element(detail, "div", "", "recipe-actions");
 const run = button(controls, "Run now", () => void mutate("run-now"));
-const stop = button(controls, "Cancel run", () => void mutate("cancel-run"));
+let stop;
 const pause = button(controls, "Pause", () => void mutate(current.paused ? "unpause" : "pause"));
 const edit = button(controls, "Edit cron", () => openTiming());
 const replace = button(controls, "Replace recipe or setup", () => void chooseRecipe(current, replace));
@@ -133,8 +133,13 @@ element(providerDialog, "p", "Removing access pauses this provider's schedules."
 const providerRows = element(providerDialog, "ul", "", "schedule-list");
 const providerStatus = status(providerDialog);
 button(providerDialog, "Close", () => providerDialog.close());
-providerDialog.addEventListener("close", () => access.focus());
+providerDialog.addEventListener("close", () => {
+  if (providerDialog.open) return; // A queued close may follow a fresh open.
+  ++accessGeneration;
+  access.focus();
+});
 let accessBusy = false;
+let accessGeneration = 0;
 
 function renderProviders(data) {
   providerRows.replaceChildren();
@@ -159,27 +164,30 @@ function renderProviders(data) {
 }
 
 async function openProviderAccess() {
+  const generation = ++accessGeneration;
   providerRows.replaceChildren();
   providerStatus.textContent = "Loading custom providers…";
-  providerDialog.showModal();
+  if (!providerDialog.open) providerDialog.showModal();
+  if (accessBusy) return; // The pending write refreshes the reopened dialog.
   try {
     const data = await json(api + "/provider-access");
-    if (!providerDialog.open) return;
+    if (!providerDialog.open || generation !== accessGeneration) return;
     renderProviders(data);
     providerStatus.textContent = "";
   } catch (error) {
-    if (providerDialog.open) providerStatus.textContent = error.message;
+    if (providerDialog.open && generation === accessGeneration) providerStatus.textContent = error.message;
   }
 }
 
 async function changeProvider(provider, enabled) {
   if (accessBusy) return;
   accessBusy = true;
+  const generation = ++accessGeneration;
   providerStatus.textContent = "";
   for (const control of providerRows.querySelectorAll("button")) control.disabled = true;
   try {
     const data = await json(api + "/provider-access", { id: provider.id, revision: provider.revision, enabled });
-    if (providerDialog.open) {
+    if (providerDialog.open && generation === accessGeneration) {
       renderProviders(data);
       providerStatus.textContent = enabled ? "Provider enabled for schedules." : "Provider access removed.";
       providerDialog.querySelector(".schedule-list button, button")?.focus();
@@ -187,10 +195,11 @@ async function changeProvider(provider, enabled) {
     ++revision;
     void refresh();
   } catch (error) {
-    if (providerDialog.open) providerStatus.textContent = error.message;
+    if (providerDialog.open && generation === accessGeneration) providerStatus.textContent = error.message;
   } finally {
     accessBusy = false;
-    for (const control of providerRows.querySelectorAll("button")) control.disabled = false;
+    if (providerDialog.open && generation !== accessGeneration) void openProviderAccess();
+    else for (const control of providerRows.querySelectorAll("button")) control.disabled = false;
   }
 }
 
@@ -391,8 +400,22 @@ function renderDetail(data) {
   edit.disabled = replace.disabled = remove.disabled = busy || mutating;
   run.disabled = busy || mutating || !current.provider_enabled;
   pause.disabled = busy || mutating || (current.paused && !current.provider_enabled);
-  stop.disabled = !data.active.running || mutating;
+  // A poll that changes the run must not retarget a button already being pressed.
+  const id = current.id, session = data.active.session_id;
+  if (!stop || stop.dataset.job !== id || stop.dataset.session !== (session || "")) {
+    stop?.remove();
+    const control = button(controls, "Cancel run", () => {
+      if (control === stop && current?.id === id && session) void mutate("cancel-run", { session_id: session });
+    });
+    control.dataset.job = id;
+    control.dataset.session = session || "";
+    pause.before(control);
+    stop = control;
+  }
   stop.hidden = !data.active.running;
+  stop.disabled = !data.active.can_cancel || data.active.cancelling || mutating;
+  if (data.active.cancelling) live.textContent += " · Cancellation pending";
+  else if (data.active.running && !data.active.can_cancel) live.textContent += " · Individual cancellation unavailable";
   const key = JSON.stringify(data.runs);
   if (key !== historyKey) {
     historyKey = key;
@@ -428,7 +451,7 @@ async function viewRun(id, session, trigger) {
 }
 
 async function refresh() {
-  if (loading || mutating || location.hash !== "#recipes") return;
+  if (loading || mutating || location.hash !== "#recipes" || document.hidden) return;
   loading = true;
   const generation = revision;
   try {
@@ -479,7 +502,7 @@ async function mutate(action, fields = {}, message = notice, modal) {
     } else if (action === "run-now") {
       notice.textContent = result.accepted ? "Run requested." : "A run is already active.";
     } else if (action === "cancel-run") {
-      notice.textContent = result.cancellation_requested ? "Cancellation requested." : "The run already ended.";
+      if (result.cancellation_requested) live.textContent = "Cancellation pending…";
     } else {
       notice.textContent = "Schedule updated.";
     }
@@ -493,5 +516,6 @@ async function mutate(action, fields = {}, message = notice, modal) {
 }
 
 window.addEventListener("hashchange", () => void refresh());
+document.addEventListener("visibilitychange", () => { if (!document.hidden) void refresh(); });
 setInterval(() => void refresh(), 3_000);
 void refresh();

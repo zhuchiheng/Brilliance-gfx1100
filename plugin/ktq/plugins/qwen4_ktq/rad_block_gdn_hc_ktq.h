@@ -100,6 +100,7 @@ struct GdnHcKTQ {
     LinearQ        in_lin{}, z_lin{}, out_lin{};
     QuantAct       q_o{};
     KtqAq          aq_in{}, aq_out{};
+    KtqI8In        i8_in{}, i8_out{};
     bool           cr_codes = false;
 
     rad_op  op_in = 0, op_a = 0, op_b = 0, op_ab = 0, op_z = 0;
@@ -231,8 +232,8 @@ inline int GdnHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
         if (cfg.ab_rows > 0) {
             RAD_ARCH_TRY(decl_ktq_weight(b, nm.f("blk.%d.ssm_ab.weight", l), cfg.ab_rows, g.n_embd,
                                          RAD_SHARD_NONE, grp_layer(l), 0, nullptr, &wt_ab, g.world));
-            if (!wt_ab.is_ktq) {
-                std::fprintf(stderr, "radiance: blk.%d.ssm_ab.weight is not an ktqi weight\n", l);
+            if (!wt_ab.is_ktq && !wt_ab.is_i8) {
+                std::fprintf(stderr, "radiance: blk.%d.ssm_ab.weight is not an ktqi or int8 weight\n", l);
                 return RAD_E_FORMAT;
             }
         } else if (bf16_fused_ab) {
@@ -258,6 +259,8 @@ inline int GdnHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
         if (cfg.ab_rows > 0) {
             RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "none", 0.0, 0.0, g.act_dtype,
                                        {&wt_in, &wt_z, &wt_ab}, w.aq, w.h.x, 0, 0, 0));
+            RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.ssm_in", l), g.max_tok, g.n_embd, w.h.x,
+                                       {&wt_in, &wt_z, &wt_ab}));
             op_in = decl_ktq_proj(b, g.max_tok, conv_dim, g.n_embd, g.dtype, wt_in, w.h.x, w.in,
                                   &aq_in, KtqAq::plane_of({&wt_in, &wt_z, &wt_ab}, &wt_in));
             op_ab = decl_ktq_proj(b, g.max_tok, cfg.ab_rows, g.n_embd, g.dtype, wt_ab, w.h.x, w.ab,
@@ -267,6 +270,8 @@ inline int GdnHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
         } else {
             RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "none", 0.0, 0.0, g.act_dtype,
                                        {&wt_in, &wt_z}, w.aq, w.h.x, 0, 0, 0));
+            RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.ssm_in", l), g.max_tok, g.n_embd, w.h.x,
+                                       {&wt_in, &wt_z}));
             op_in = decl_ktq_proj(b, g.max_tok, conv_dim, g.n_embd, g.dtype, wt_in, w.h.x, w.in,
                                   &aq_in, KtqAq::plane_of({&wt_in, &wt_z}, &wt_in));
             if (bf16_fused_ab) {
@@ -395,6 +400,8 @@ inline int GdnHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
             RAD_ARCH_TRY(aq_out.declare(b, g.max_tok, v_dim, "none", 0.0, 0.0, g.act_dtype,
                                         {&wt_out}, w.aq, w.o.x, 0, 0, 0, /*allow_xb=*/false));
         }
+        RAD_ARCH_TRY(i8_out.declare(b, nm.f("blk.%d.ssm_out", l), g.max_tok, v_dim, w.o.x,
+                                    {&wt_out}));
         op_out = decl_ktq_proj(b, g.max_tok, g.n_embd, v_dim, g.dtype, wt_out, w.o.x, w.h.x,
                                aq_out.op ? &aq_out : nullptr, 0);
     }
@@ -449,6 +456,7 @@ inline void GdnHcKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         }
     } else {
         const KtqAq* aqi = aq_in.issue(c, T);
+        i8_in.issue(c, T);
         issue_ktq_proj(c, op_in, T, wt_in, w.h.x, w.in, aqi);
         if (cfg.ab_rows > 0) {
             issue_ktq_proj(c, op_ab, T, wt_ab, w.h.x, w.ab, aqi);
@@ -586,6 +594,7 @@ inline void GdnHcKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                         q_o.step(c, T, r0, n);
                         out_lin.step(c, w.o, w.h.x, T, r0, n);
                     } else {
+                        i8_out.issue_rows(c, r0, n);
                         issue_ktq_proj_rows(c, op_out, n, r0, wt_out, w.o.x, v_dim,
                                             w.h.x, g.n_embd);
                     }
@@ -604,6 +613,7 @@ inline void GdnHcKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         out_lin.step(c, w.o, w.h.x, T);
     } else {
         const KtqAq* aqo = aq_out.issue(c, T);
+        i8_out.issue(c, T);
         issue_ktq_proj(c, op_out, T, wt_out, w.o.x, w.h.x, aqo);
     }
     if (own_ar && op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);

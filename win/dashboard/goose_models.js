@@ -16,7 +16,7 @@ function effortChoices(chat) {
   return (entry?.options || []).flatMap(option => option.options || [option]).filter(option => option.value);
 }
 
-export function mountModelPicker({ refresh, setConfiguring }) {
+export function mountModelPicker({ applyChange, setConfiguring }) {
   const mount = document.querySelector('[data-sandbox-mount="models"]');
   mount.innerHTML = `
     <button type="button" class="secondary sandbox-model-button" aria-haspopup="dialog"></button>
@@ -144,12 +144,13 @@ export function mountModelPicker({ refresh, setConfiguring }) {
     sync();
     showStatus("Applying model…");
     try {
-      await json("/api/goose/chat-models", body);
-      await refresh();
+      await applyChange("/api/goose/chat-models", body);
       dialog.close();
     } catch (error) {
-      await refresh();
-      showStatus(error.message, true);
+      confirmed.checked = false;
+      provider.value = chat?.provider || "";
+      model.value = chat?.model || "";
+      showStatus(error.message + (chat?.model ? " Current model: " + modelLabel(chat) : ""), true);
     } finally {
       busy = false;
       setConfiguring(false);

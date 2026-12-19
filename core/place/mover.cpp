@@ -17,16 +17,106 @@
 #include <map>
 #include <queue>
 #include <thread>
+#include <unistd.h>
 #include <unordered_map>
+
+#if defined(_WIN32)
+#include "brt/card_attempt_monitor.h"
+#include "brt/rank_backing.h"
+#include "brt/rank_mover_file.h"
+#endif
 
 namespace rad {
 
 /* ------------------------------------------------------------------ the file tier */
+#if defined(_WIN32)
+bool Mover::bind_threaded_file(brl::brt::RankMoverFile& owner) noexcept {
+    if (file_.owner_) file_.owner_->receipt_.refuse();
+    if (backing_) backing_->refuse_untracked();
+#if defined(BRL_BRT_THREADED) && BRL_BRT_THREADED == 1
+    if (!file_.owner_ && !backing_ && !prog_ && !file_.ok() && owner.receipt_.bind()) {
+        file_.owner_ = &owner;
+        return true;
+    }
+#endif
+    return owner.receipt_.refuse();
+}
+
+bool Mover::bind_threaded_backing(brl::brt::RankBacking& backing) noexcept {
+    if (backing_) backing_->refuse_untracked();
+#if defined(BRL_BRT_THREADED) && BRL_BRT_THREADED == 1
+    if (!backing_ && file_.owner_ && !prog_ && !file_.ok() && !ram_ && relay_in_.empty() &&
+        !file_.f_.backing_ && backing.bind(this, &file_.f_)) {
+        backing_ = &backing;
+        file_.f_.backing_ = &backing;
+        return true;
+    }
+#endif
+    backing.refuse_untracked();
+    if (file_.owner_) file_.owner_->receipt_.refuse();
+    return false;
+}
+
+bool Mover::check_threaded_file() noexcept {
+    if (file_.owner_ && file_.check_reader()) return true;
+    // The receipt already refused the shared guard. Invalidate this rank's
+    // backing too, even when no file read or scratch request follows.
+    if (backing_) backing_->refuse_untracked();
+    return false;
+}
+
+bool FileTier::direct_reader() const noexcept {
+    return f_.is_open() && f_.direct() && f_.file().valid() &&
+           f_.file().flags() == (os::File::Read | os::File::Private | os::File::Direct);
+}
+
+bool FileTier::check_reader(bool handoff) noexcept {
+    auto& receipt = owner_->receipt_;
+    const auto h = f_.file().native();
+    const auto live = f_.size();
+    return handoff ? receipt.handoff(h, direct_reader(), size_, live)
+                   : receipt.check(h, direct_reader(), size_, live);
+}
+
+FileTier::~FileTier() {
+    if (owner_) close();
+}
+
+void FileTier::close() noexcept {
+    if (!owner_) return f_.close();
+    auto& receipt = owner_->receipt_;
+    if (receipt.ended()) return;
+    receipt.end(f_.file().native(), direct_reader(), size_, f_.size(),
+                [this]() noexcept { return f_.close_mover(); });
+    if (!receipt.released() && !receipt.no_open())
+        brl::brt::attempt_monitor::report("rank_mover_close", RAD_E_IO);
+}
+#endif
+
 int FileTier::open(const std::string& path) {
+#if defined(_WIN32)
+    // Never enter DirectFile::open's implicit replacement with a live file.
+    if (owner_ && (!owner_->receipt_.opening() || f_.is_open() || f_.file().valid() ||
+                   path.empty() || path.find('\0') != path.npos)) {
+        owner_->receipt_.refuse();
+        return RAD_E_STATE;
+    }
+#endif
     /* No RAD_DIO_ALLOW_BUFFERED: a silent buffered fallback would make the tier a page-cache pump
      * that is several times slower, evicts the container's own mapped pages and does not show in
      * a profile. A tier pointed at tmpfs gets an error instead. */
     const int rc = f_.open(path.c_str(), RAD_DIO_READ);
+#if defined(_WIN32)
+    if (owner_) {
+        size_ = f_.size();
+        if (rc < 0 || !owner_->receipt_.opened(f_.file().native(), direct_reader(), size_)) {
+            owner_->receipt_.refuse();
+            close();
+            return rc < 0 ? rc : RAD_E_IO;
+        }
+        return RAD_OK;
+    }
+#endif
     if (rc < 0)
         RAD_ERR("file tier: cannot open %s with O_DIRECT. The tier needs a filesystem that "
                 "supports it -- tmpfs and some overlay mounts do not.", path.c_str());
@@ -36,6 +126,31 @@ int FileTier::open(const std::string& path) {
 }
 
 int FileTier::read(uint64_t offset, int64_t bytes, void* dst, int64_t dst_cap) {
+#if defined(_WIN32)
+    if (owner_) {
+        // A failed read can return before the next Mover guard check.
+        auto refuse = [&](int rc) {
+            owner_->receipt_.refuse();
+            if (f_.backing_) f_.backing_->refuse_untracked();
+            return rc;
+        };
+        if (!check_reader() || !dst || bytes <= 0 || offset > (uint64_t)size_ ||
+            bytes > size_ - (int64_t)offset ||
+            (int64_t)offset + bytes > INT64_MAX - DirectFile::alignment())
+            return refuse(RAD_E_IO);
+        const int rc = read_impl(offset, bytes, dst, dst_cap);
+        if (rc < 0) {
+            RAD_ERR("W5 direct read at %llu for %lld bytes failed with %d",
+                    (unsigned long long)offset, (long long)bytes, rc);
+            return refuse(rc);
+        }
+        return check_reader() ? RAD_OK : refuse(RAD_E_IO);
+    }
+#endif
+    return read_impl(offset, bytes, dst, dst_cap);
+}
+
+int FileTier::read_impl(uint64_t offset, int64_t bytes, void* dst, int64_t dst_cap) {
     if (!f_.is_open()) return RAD_E_STATE;
     if (!dst || bytes <= 0) return RAD_E_INVAL;
     /* The extent rounded up to the alignment: the unit stride already covers it, and reading
@@ -189,6 +304,16 @@ constexpr int64_t kDmaBehindMax = 512;
 }  /* namespace */
 
 Mover::~Mover() {
+    /* BRT M1: the dump's path and identity were built at enable; write_tsv neither allocates
+     * nor throws, and the counters are plain copies, so nothing here can throw. */
+    if (xtrace_own_ && xtrace_ == xtrace_own_.get() && !xtrace_path_.empty()) {
+        xtrace_info_.now = xtrace_counters();
+        xtrace_info_.have_counters = true;
+        const int rc = xtrace_own_->write_tsv(xtrace_path_.c_str(), &xtrace_info_);
+        if (rc != 0)
+            RAD_WARN("mover: could not write the residency trace to %s (%s)", xtrace_path_.c_str(),
+                     rc == -2 ? "it exists; not overwritten" : "I/O error");
+    }
     /* Copies still queued (never issued) may point into memory ~Engine has already released;
      * nothing reads their results once the mover is gone. Drop them, then drain what was already
      * issued. When sharing the compute stream, the engine detaches the mover first
@@ -232,8 +357,22 @@ Mover::~Mover() {
      * not a device-visible budget and nothing else contends for it. */
     if (pageable_) rad_dev_free(pageable_, RAD_MEM_HOST);
     /* Brilliance: the RAM store and the relayout inputs are ordinary host memory of our own. */
-    host_free(ram_);
-    for (RelayIn& in : relay_in_) host_free(in.p);
+#if defined(_WIN32)
+    if (backing_) {
+        backing_->free_store(ram_);
+        ram_bytes_ = 0;
+        ram_at_.clear();
+        for (size_t i = 0; i < relay_in_.size(); ++i)
+            backing_->free_input(static_cast<int>(i), relay_in_[i].p, relay_in_[i].cap);
+        relay_in_.clear();
+        backing_->detach_mover();
+        backing_ = nullptr;
+    } else
+#endif
+    {
+        host_free(ram_);
+        for (RelayIn& in : relay_in_) host_free(in.p);
+    }
 }
 
 /* The one place the mover asks for memory. Device and pinned memory come out of the resolved
@@ -252,11 +391,57 @@ void* Mover::reserve(const char* what, int64_t bytes, int kind, bool readonly) {
 }
 
 int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, Pools* budget) {
+#if defined(_WIN32)
+    if (file_.owner_) {
+        // No workers exist during first initialization. A duplicate start
+        // refuses without closing the first start's live handle.
+        if (!file_.owner_->receipt_.start(plan.rank, plan.world_size)) {
+            if (backing_) backing_->fail_start();
+            return RAD_E_STATE;
+        }
+        if (backing_ && !backing_->start(plan.rank, plan.world_size, plan.ram_bytes)) {
+            file_.owner_->receipt_.refuse();
+            return RAD_E_STATE;
+        }
+        struct Pending {
+            FileTier& file;
+            brl::brt::RankBacking* backing;
+            bool accepted = false;
+            ~Pending() {
+                if (!accepted) {
+                    file.close();
+                    if (backing) backing->fail_start();
+                }
+            }
+        } pending{file_, backing_};
+        const int rc = init_impl(prog, plan, cfg, budget);
+        if (rc < 0) return rc;
+        if (!file_.check_reader(true)) return RAD_E_IO;
+        if (backing_ && !backing_->init_ready(relay_threads_)) {
+            file_.owner_->receipt_.refuse();
+            return RAD_E_STATE;
+        }
+        pending.accepted = true;
+        return RAD_OK;
+    }
+    if (backing_) {
+        backing_->fail_start();
+        return RAD_E_STATE;
+    }
+#endif
+    return init_impl(prog, plan, cfg, budget);
+}
+
+int Mover::init_impl(const Program& prog, const Plan& plan, const MoverConfig& cfg, Pools* budget) {
     prog_ = &prog;
     plan_ = &plan;
     cfg_ = cfg;
     budget_ = budget;
     stats_ = MoverCounters{};
+    protect_ = false;
+    no_deposits_ = false;   /* BRT M2 control: a new layout starts with deposits on */
+    prot_ = ProtectCounters{};
+    seeded_ = false;   /* BRT M2: a new layout's funded host copies are empty until seeded */
     if (!budget_)
         RAD_WARN("mover: no Pools given; allocating the slab and host pool directly (test only)");
 
@@ -356,7 +541,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         if (plan.file_stage_vram > 0) {
             planned_pool += align_up((int64_t)RAD_PLACE_FILE_WINDOWS * RAD_PLACE_FILE_WINDOW_BYTES,
                                      RAD_ALIGN_UNIT);
-            planned_pool += align_up((int64_t)RAD_PLACE_FILE_ZERO_BYTES, RAD_ALIGN_UNIT);
+            planned_pool += align_up((int64_t)file_zero_bytes(), RAD_ALIGN_UNIT);
         }
         spare_host = std::max<int64_t>(0, budget_->host_pinned().avail() - planned_pool -
                                               RAD_ALIGN_UNIT);
@@ -478,6 +663,12 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         static_bytes_ = static_need;
     }
     if (pageable_need > 0) {
+#if defined(_WIN32)
+        if (backing_) {
+            backing_->refuse_untracked();
+            return RAD_E_STATE;
+        }
+#endif
         pageable_ = rad_dev_alloc(pageable_need, RAD_MEM_HOST);
         if (!pageable_) {
             RAD_ERR("mover: no pageable host memory for %s of weights",
@@ -566,12 +757,12 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
          * through a dummy (a scale plane re-read, a dropped slot) sees zeros, which dequantise
          * finite -- pointing it at the staging buffer's base handed it real weight bytes whose
          * reinterpretation produced NaNs. */
-        zero_region_ = (char*)reserve("file-tier dummy region", RAD_PLACE_FILE_ZERO_BYTES, RAD_MEM_HOST_PINNED);
+        zero_region_ = (char*)reserve("file-tier dummy region", file_zero_bytes(), RAD_MEM_HOST_PINNED);
         if (!zero_region_) {
             RAD_ERR("mover: no pinned memory for the file tier's dummy region");
             return RAD_E_NOMEM;
         }
-        std::memset(zero_region_, 0, RAD_PLACE_FILE_ZERO_BYTES);
+        std::memset(zero_region_, 0, file_zero_bytes());
     }
 
     /* ---- the file tier's cache cycle (stage_file_units) -------------------------------------
@@ -626,6 +817,17 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
              (long long)total_turn, cfg.turnover_adaptive ? " as swaps ask for them" : "",
              (long long)total_pool,
              humanb(static_bytes_).c_str(), file_.ok() ? ", file tier open" : "");
+    /* BRT M1: opt-in diagnostic. A bad value or a refused bind leaves the trace off and the
+     * load unchanged; it never fails init. */
+    if (const char* n = std::getenv("BRILLIANCE_XTRACE_EVENTS"); n && *n) {
+        size_t cap = 0;
+        if (!ResidencyTrace::parse_count(n, &cap))
+            RAD_WARN("mover: BRILLIANCE_XTRACE_EVENTS=%s is not a record count in 1..%llu; "
+                     "residency trace off", n, (unsigned long long)ResidencyTrace::kMaxRecords);
+        else if (enable_residency_trace(cap, plan_->rank) != RAD_OK)
+            RAD_WARN("mover: residency trace refused (over its %llu MiB cap or out of memory); off",
+                     (unsigned long long)(ResidencyTrace::kMaxBytes >> 20));
+    }
     /* The pageable region is charged to no budget, so this is the only place it is reported. */
     if (pageable_bytes_ > 0)
         RAD_INFO("mover: %s of pageable host memory for the units no tier could hold",
@@ -746,6 +948,7 @@ int Mover::begin_dispatch(int dispatch, HeatEngine* heat) {
     dispatch_ = dispatch;
     heat_ = heat;
     ++stats_.dispatches;
+    if (xtrace_) xtrace_->set_dispatch(dispatch);
     RAD_TRY(retire(heat));
 
     /* The lead gate: a host wait bounding how far ahead of the cards this thread queues work,
@@ -830,16 +1033,55 @@ int Mover::resolve_stage_source(int32_t unit, const void** src_out) {
     const UnitState& us = unit_[(size_t)unit];
     const ClassPools& cp = pools_[(size_t)us.klass];
     const void* src = nullptr;
+#if defined(_WIN32)
+    if (backing_ && us.tier == Tier::SSD) {
+        backing_->refuse_untracked();
+        if (file_.owner_) file_.owner_->receipt_.refuse();
+        return RAD_E_STATE;
+    }
+#endif
     if (us.tier == Tier::HostPinned && us.pool_slot >= 0 && cp.pool_base) {
         src = (const char*)cp.pool_base + us.pool_slot * cp.stride;
     } else if (us.tier == Tier::HostPageable && us.static_off >= 0 && pageable_) {
         src = (const char*)pageable_ + us.static_off;
+    } else if (us.tier == Tier::SSD && protect_ && stage_ && xbacked(unit)) {
+        /* BRT M2: every stored weight of the unit is in the RAM store, at the bytes a read would
+         * have produced (build_ram_store keeps the container's form where it is stored as it
+         * lies and the relayout where it is not), so the stage copies the store instead of
+         * reading the drive. The ring's reuse fence is the drive path's: once the ring wraps,
+         * the copies out of its slots must have left before a slot is overwritten. The store is
+         * immutable after the load, so its side needs no fence. */
+        if (stage_next_ == 0 && (stats_.ssd_reads > 0 || prot_.stage_ram_units > 0)) {
+            if (stage_stream_) RAD_TRY(rad_stream_sync(stage_stream_));
+            RAD_TRY(rad_stream_sync(mover_));
+        }
+        char* stage = (char*)stage_ + (int64_t)stage_next_ * stage_stride_;
+        const MoveUnit& mu = plan_->units[(size_t)unit];
+        for (size_t k = 0; k < mu.weights.size(); ++k) {
+            const WeightInfo& w = prog_->weights[mu.weights[k]];
+            if (w.stored_bytes > 0 && w.stored_bytes > stage_stride_ - mu.offset[k])
+                return RAD_E_SCRATCH;
+        }
+        stage_next_ = (stage_next_ + 1) % std::max(1, cfg_.stage_slots);
+        for (size_t k = 0; k < mu.weights.size(); ++k) {
+            const rad_weight wi = mu.weights[k];
+            const WeightInfo& w = prog_->weights[wi];
+            if (w.stored_bytes <= 0) continue;
+            std::memcpy(stage + mu.offset[k], ram_of(wi), (size_t)w.stored_bytes);
+            ++stats_.ram_weights;
+            stats_.ram_bytes += (uint64_t)w.stored_bytes;
+            if (xtrace_)
+                xtrace_->read(unit, (int32_t)wi, w.stored_bytes, XSource::Ram, xtrace_->join(unit));
+        }
+        ++prot_.stage_ram_units;
+        src = stage;
     } else if (us.tier == Tier::SSD) {
         /* A blocking host read inside the dispatch, counted in ssd_reads. */
         if (!file_.ok() || !stage_) return RAD_E_STATE;
+        if (protect_) ++prot_.stage_file_units;   /* BRT M2: visible, never silent */
         /* The ring has wrapped: the copies out of its slots may still be queued on the mover or
          * staging stream, and the pread below would overwrite a source they have not read yet. */
-        if (stage_next_ == 0 && stats_.ssd_reads > 0) {
+        if (stage_next_ == 0 && (stats_.ssd_reads > 0 || prot_.stage_ram_units > 0)) {
             if (stage_stream_) RAD_TRY(rad_stream_sync(stage_stream_));
             RAD_TRY(rad_stream_sync(mover_));
         }
@@ -879,6 +1121,7 @@ int Mover::resolve_stage_source(int32_t unit, const void** src_out) {
         }
         ++stats_.ssd_reads;
         stats_.ssd_bytes += (uint64_t)us.bytes;
+        if (xtrace_) xtrace_->read(unit, -1, us.bytes, XSource::Stage, xtrace_->join(unit));
         src = stage;
     }
     if (!src) return RAD_E_STATE;
@@ -1174,6 +1417,13 @@ int32_t Mover::pick_victim(int32_t klass, const int32_t* protect, int n_protect,
         if (layer_file_[(size_t)layer] + align_up(vs.bytes, RAD_ALIGN_UNIT) > file_cap_) continue;
         /* Every candidate further in is at least as warm. */
         if (!(vr.by_heat[k].first < below)) return -1;
+        /* BRT M2: a protected layout relabels only a victim the RAM store still backs; one whose
+         * pool slot is its last in-memory copy stays (it may qualify again on a later dispatch
+         * only by gaining a copy, so leave it in the rank). */
+        if (protect_ && !copy_survives(v, Home::Pool)) {
+            ++prot_.victims_refused;
+            continue;
+        }
         vr.by_heat[k].second = -1;
         while (!vr.by_heat.empty() && vr.by_heat.back().second < 0) vr.by_heat.pop_back();
         return v;
@@ -1186,6 +1436,14 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
                             int32_t n_expert, const int32_t* protect, int n_protect) {
     if (!plan_ || !dst || !rd || !done) return RAD_E_INVAL;
     if (!file_.ok() || !windows_ || n_windows_ <= 0) return RAD_E_STATE;
+#if defined(_WIN32)
+    if (backing_ && !backing_->serving_ready()) {
+        backing_->refuse_untracked();
+        if (file_.owner_) file_.owner_->receipt_.refuse();
+        return RAD_E_STATE;
+    }
+    if ((file_.owner_ || backing_) && !check_threaded_file()) return RAD_E_IO;
+#endif
 
     const RadStream xs = transfer_stream();
 
@@ -1224,6 +1482,7 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
                 }
                 us.tier = Tier::SSD;
                 us.site = Site::DeviceStaged;
+                if (xtrace_) xtrace_->transition(XKind::Rollback, u, us.bytes, xbacked(u));
                 if (heat_) {
                     heat_->set_tier(u, Tier::SSD);
                     heat_->set_movable(u, false);
@@ -1286,6 +1545,7 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
                 ++stats_.ssd_promotions;
                 for (size_t k = 0; k < mu.weights.size(); ++k)
                     add_ext(mu, k, base + mu.offset[k], true, false);
+                if (xtrace_) xtrace_->transition(XKind::Admit, u, us.bytes, xbacked(u));
                 rd->promoted.push_back(u);
                 fbase_.push_back(base);
                 frec_.push_back((int32_t)rec);
@@ -1300,7 +1560,11 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
          * relabelled back to the file tier, copyless (the container holds every unit's bytes),
          * provided it is colder than this one (pick_victim). The slot it gives up feeds a later
          * deposit after the quarantine; this read takes the buffer path. */
-        if (plan_->dynamic && heat_ && !unit_in_flight(u)) {
+        /* BRT M2 control (set_no_deposit_control): no deposit and so no relabel for one; the
+         * unit takes the buffer path below, counted. Hot admission above and swaps are unchanged. */
+        if (no_deposits_ && plan_->dynamic && heat_ && !unit_in_flight(u))
+            ++prot_.deposits_withheld;
+        if (!no_deposits_ && plan_->dynamic && heat_ && !unit_in_flight(u)) {
             ClassPools& cp = pools_[(size_t)us.klass];
             const int rec = free_move_record();
             int64_t g = -1;
@@ -1310,6 +1574,7 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
                 /* The deposit's own record is still free (nothing uses it this read), so the
                  * relabel may take the same one. */
                 const int r2 = free_move_record();
+                const uint64_t refused0 = prot_.victims_refused;   /* BRT M2 */
                 const int32_t victim =
                     r2 >= 0 ? pick_victim(us.klass, protect, n_protect, heat_->heat(u)) : -1;
                 if (victim >= 0) {
@@ -1333,6 +1598,13 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
                     heat_->set_movable(victim, false);
                     heat_->set_busy(victim, true);
                     ++stats_.pool_evictions;
+                    if (protect_) ++prot_.evictions_backed;
+                    if (xtrace_)
+                        xtrace_->transition(XKind::PoolEvict, victim, vs.bytes, xbacked(victim));
+                } else if (protect_ && r2 >= 0 && prot_.victims_refused != refused0) {
+                    /* BRT M2: no victim keeps a copy, so this unit takes the buffer path below
+                     * and the pool is left as it is. */
+                    ++prot_.deposits_to_buffer;
                 }
             }
             if (g >= 0) {
@@ -1355,6 +1627,7 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
                 char* const slot = (char*)cp.pool_base + g * cp.stride;
                 for (size_t k = 0; k < mu.weights.size(); ++k)
                     add_ext(mu, k, slot + mu.offset[k], false, true);
+                if (xtrace_) xtrace_->transition(XKind::Deposit, u, us.bytes, xbacked(u));
                 for (size_t k = 0; k < mu.weights.size(); ++k)
                     res_.publish(mu.weights[k],
                                  (char*)cp.pool_dev + g * cp.stride + mu.offset[k]);
@@ -1419,6 +1692,9 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
      * however much the drive streamed. */
     stats_.ssd_reads += (uint64_t)fext_.size();
     for (const FileExt& e : fext_) stats_.ssd_bytes += (uint64_t)e.bytes;
+    if (xtrace_)
+        for (const FileExt& e : fext_)
+            xtrace_->read(e.xunit, (int32_t)e.h, e.bytes, XSource::Direct, e.xj);
     for (const std::vector<FileExt>* v : { &fext_, &frel_ })
         for (const FileExt& e : *v) {
             /* The copies below move the same bytes from the windows to their destination, which
@@ -1532,6 +1808,10 @@ void Mover::add_ext(const MoveUnit& mu, size_t k, char* dst, bool hot, bool depo
     const WeightInfo& w = prog_->weights[h];
     if (w.stored_bytes <= 0) return;                  /* nothing to read, and nothing to place */
     FileExt e{ (int64_t)w.file_offset, w.stored_bytes, dst, hot, deposit, nullptr, h };
+    if (xtrace_) {
+        e.xunit = (int32_t)(&mu - plan_->units.data());
+        e.xj = xtrace_->join(e.xunit);
+    }
     if (ram_of(h) || !weight_file_direct(w, prog_->ctx.world_size)) {
         e.w = &w;
         frel_.push_back(e);
@@ -1547,8 +1827,34 @@ void Mover::add_ext(const MoveUnit& mu, size_t k, char* dst, bool hot, bool depo
 int Mover::read_aligned(int64_t off, int64_t bytes, RelayIn* in, int64_t* skew) {
     if (!in || off < 0 || bytes <= 0) return RAD_E_INVAL;
     const int64_t A = DirectFile::alignment();
+    if (bytes > INT64_MAX - off) return RAD_E_INVAL;
     const int64_t a0 = off / A * A;
+    if (off + bytes - a0 > INT64_MAX - A) return RAD_E_INVAL;
     const int64_t n = align_up(off + bytes - a0, A);
+#if defined(_WIN32)
+    // The requested end can fit while the end of its final block does not.
+    if ((file_.owner_ || backing_) && n > INT64_MAX - a0) {
+        if (backing_) backing_->refuse_untracked();
+        if (file_.owner_) file_.owner_->receipt_.refuse();
+        return RAD_E_INVAL;
+    }
+    if (backing_) {
+        if (relay_in_.empty() || in < relay_in_.data() ||
+            in >= relay_in_.data() + relay_in_.size()) {
+            backing_->refuse_untracked();
+            if (file_.owner_) file_.owner_->receipt_.refuse();
+            return RAD_E_STATE;
+        }
+        const int slot = static_cast<int>(in - relay_in_.data());
+        const int rc = backing_->ensure_input(slot, n, in->p, in->cap);
+        if (rc < 0) {
+            RAD_ERR("W5 rank %d relay %d needs %lld bytes, has %lld, status %d",
+                    plan_->rank, slot, (long long)n, (long long)in->cap, rc);
+            if (file_.owner_) file_.owner_->receipt_.refuse();
+            return rc;
+        }
+    } else
+#endif
     if (in->cap < n) {
         host_free(in->p);
         in->p = (uint8_t*)host_alloc(A, n);
@@ -1638,10 +1944,85 @@ int Mover::read_held(const WeightInfo& w, void* dst, int64_t dst_cap, RelayIn* i
     return read_relaid(w, dst, dst_cap, in);
 }
 
+#if defined(_WIN32)
+// A partial thread launch must join its readers before jobs, relay buffers
+// or the file can unwind. Catch worker exceptions on the originating thread.
+template<class Work>
+static bool guarded_relay(int count, Work& work) noexcept {
+    std::atomic<bool> failed{false};
+    auto run = [&](int t) noexcept {
+        try {
+            work(t);
+        } catch (...) {
+            failed = true;
+        }
+    };
+    try {
+        std::vector<std::jthread> readers;
+        for (int t = 1; t < count; ++t) readers.emplace_back(run, t);
+        run(0);
+    } catch (...) {
+        return false;
+    }
+    return !failed;
+}
+#endif
+
 int Mover::build_ram_store(int64_t* bytes) {
     if (bytes) *bytes = 0;
     if (!plan_ || !prog_ || ram_) return RAD_E_STATE;
-    if (plan_->ram_units <= 0) return RAD_OK;
+#if defined(_WIN32)
+    struct BackingFillGuard {
+        brl::brt::RankBacking* backing = nullptr;
+        brl::brt::RankMoverFile* file_owner = nullptr;
+        uint8_t** ram = nullptr;
+        int64_t* ram_bytes = nullptr;
+        std::vector<const uint8_t*>* ram_at = nullptr;
+        bool committed = false;
+        ~BackingFillGuard() {
+            if (!backing || committed) return;
+            if (ram && *ram) backing->free_store(*ram);
+            if (ram_bytes) *ram_bytes = 0;
+            if (ram_at) ram_at->clear();
+            (void)backing->end_fill(false, 0);
+            if (file_owner) file_owner->receipt_.refuse();
+        }
+    } fill_guard{nullptr, file_.owner_, &ram_, &ram_bytes_, &ram_at_, false};
+    if (backing_) {
+        if (!file_.owner_ || !backing_->begin_fill(plan_->ram_bytes) || !check_threaded_file()) {
+            if (file_.owner_) file_.owner_->receipt_.refuse();
+            (void)backing_->end_fill(false, 0);
+            return RAD_E_STATE;
+        }
+        fill_guard.backing = backing_;
+        // A cold fill sees only the RAM subset. The first routed step may
+        // dispatch any disk weight to any worker. Provision the charged
+        // maxima while the tracker still permits allocations.
+        const auto& cost = backing_->tracker_.cost();
+        if (relay_threads_ < 1 || relay_threads_ > brl::brt::rank_tiers::workers)
+            return RAD_E_STATE;
+        relay_in_.resize(static_cast<size_t>(relay_threads_));
+        if (cost.input_max) {
+            for (int i = 0; i < relay_threads_; ++i) {
+                auto& input = relay_in_[static_cast<size_t>(i)];
+                RAD_TRY(backing_->ensure_input(i, cost.input_max, input.p, input.cap));
+            }
+        }
+        if (cost.bounce) RAD_TRY(file_.f_.bounce_ready());
+        RAD_INFO("threaded rank %d: prepared %d relay inputs of %lld bytes, EOF bounce %lld",
+                 plan_->rank, relay_threads_, (long long)cost.input_max, (long long)cost.bounce);
+    }
+#endif
+    if (plan_->ram_units <= 0) {
+#if defined(_WIN32)
+        if (backing_) {
+            if (plan_->ram_bytes != 0 || !check_threaded_file() || !backing_->end_fill(true, 0))
+                return RAD_E_STATE;
+            fill_guard.committed = true;
+        }
+#endif
+        return RAD_OK;
+    }
     if (!file_.ok()) {
         RAD_ERR("expert ram: the plan holds %lld units in RAM and the container is not open for "
                 "the file tier", (long long)plan_->ram_units);
@@ -1683,6 +2064,10 @@ int Mover::build_ram_store(int64_t* bytes) {
                 (long long)units);
         return RAD_E_STATE;
     }
+#if defined(_WIN32)
+    if (backing_) ram_ = backing_->alloc_store(at);
+    else
+#endif
     ram_ = (uint8_t*)host_alloc(RAD_ALIGN_UNIT, at);
     if (!ram_) {
         RAD_ERR("expert ram: no %s of host memory for --expert-ram-mib", humanb(at).c_str());
@@ -1699,18 +2084,41 @@ int Mover::build_ram_store(int64_t* bytes) {
             if (rc < 0) failed.store(rc);
         }
     };
-    std::vector<std::thread> th;
-    for (int t = 1; t < relay_threads_ && (size_t)t < jobs.size(); ++t) th.emplace_back(work, t);
-    work(0);
-    for (std::thread& x : th) x.join();
+#if defined(_WIN32)
+    if (file_.owner_) {
+        const int nt = (int)std::min<size_t>(relay_threads_, std::max<size_t>(1, jobs.size()));
+        if (!guarded_relay(nt, work) || failed.load() < 0 || !check_threaded_file()) {
+            file_.owner_->receipt_.refuse();
+            if (failed.load() == RAD_OK) failed.store(RAD_E_IO);
+        }
+    } else
+#endif
+    {
+        std::vector<std::thread> th;
+        for (int t = 1; t < relay_threads_ && (size_t)t < jobs.size(); ++t) th.emplace_back(work, t);
+        work(0);
+        for (std::thread& x : th) x.join();
+    }
     if (failed.load() != RAD_OK) {
-        host_free(ram_);
-        ram_ = nullptr;
+#if defined(_WIN32)
+        if (backing_) backing_->free_store(ram_);
+        else
+#endif
+        {
+            host_free(ram_);
+            ram_ = nullptr;
+        }
         return failed.load();
     }
     ram_at_.assign(prog_->weights.size(), nullptr);
     for (const Job& jb : jobs) ram_at_[(size_t)jb.h] = ram_ + jb.off;
     ram_bytes_ = at;
+#if defined(_WIN32)
+    if (backing_) {
+        if (!check_threaded_file() || !backing_->end_fill(true, at)) return RAD_E_STATE;
+        fill_guard.committed = true;
+    }
+#endif
     if (bytes) *bytes = at;
     RAD_INFO("expert ram: rank %d holds %lld routed units (%zu weights), %s of ordinary RAM, read "
              "and relaid in %.1f s on %d threads; a read copies them into the pinned windows",
@@ -1729,6 +2137,14 @@ int Mover::stage_relay() {
     const RadStream xs = transfer_stream();
     const int64_t W = RAD_PLACE_FILE_WINDOW_BYTES;
     if (!windows_ || n_windows_ <= 0) return RAD_E_STATE;
+#if defined(_WIN32)
+    if (backing_ && !backing_->serving_ready()) {
+        backing_->refuse_untracked();
+        if (file_.owner_) file_.owner_->receipt_.refuse();
+        return RAD_E_STATE;
+    }
+    if ((file_.owner_ || backing_) && !check_threaded_file()) return RAD_E_IO;
+#endif
     if ((int)relay_in_.size() < relay_threads_) relay_in_.resize((size_t)relay_threads_);
     const auto t_all = std::chrono::steady_clock::now();
     struct Job { size_t r; int64_t wo; };
@@ -1745,6 +2161,10 @@ int Mover::stage_relay() {
                                        std::chrono::steady_clock::now() - t0).count();
             win_rec_[(size_t)w] = 0;
         }
+#if defined(_WIN32)
+        // Entry covered the first window. A peer may refuse between windows.
+        if (i != 0 && file_.owner_ && !check_threaded_file()) return RAD_E_IO;
+#endif
         jobs.clear();
         int64_t used = 0, held_bytes = 0;
         bool all_held = true;
@@ -1776,11 +2196,25 @@ int Mover::stage_relay() {
          * window is worth the threads. */
         const int nt = all_held && held_bytes < ((int64_t)16 << 20)
                            ? 1 : (int)std::min<size_t>((size_t)relay_threads_, jobs.size());
-        std::vector<std::thread> th;
-        for (int t = 1; t < nt; ++t) th.emplace_back(work, t);
-        work(0);
-        for (std::thread& x : th) x.join();
+#if defined(_WIN32)
+        if (file_.owner_) {
+            if (!guarded_relay(nt, work)) {
+                if (backing_) backing_->refuse_untracked();
+                file_.owner_->receipt_.refuse();
+                return RAD_E_IO;
+            }
+        } else
+#endif
+        {
+            std::vector<std::thread> th;
+            for (int t = 1; t < nt; ++t) th.emplace_back(work, t);
+            work(0);
+            for (std::thread& x : th) x.join();
+        }
         for (size_t j = 0; j < jobs.size(); ++j) RAD_TRY(rc[j]);
+#if defined(_WIN32)
+        if (file_.owner_ && !check_threaded_file()) return RAD_E_IO;
+#endif
         for (const Job& jb : jobs) {
             const FileExt& e = frel_[jb.r];
             dev_page_invalidate(e.dst, e.bytes);
@@ -1788,14 +2222,17 @@ int Mover::stage_relay() {
             if (ram_of(e.h)) {
                 ++stats_.ram_weights;
                 stats_.ram_bytes += (uint64_t)e.bytes;
+                if (xtrace_) xtrace_->read(e.xunit, (int32_t)e.h, e.bytes, XSource::Ram, e.xj);
             } else {
                 ++stats_.relaid_weights;
                 stats_.relaid_bytes += (uint64_t)e.bytes;
                 /* A drive read like a direct one: the expert SSD traffic ssd_reads names. Its
                  * bytes are what the drive gave, the planes (or the stored form as it lies). */
+                const int64_t drive = weight_file_direct(*e.w, prog_->ctx.world_size)
+                                          ? e.w->stored_bytes : weight_plane_bytes(*e.w);
                 ++stats_.ssd_reads;
-                stats_.ssd_bytes += (uint64_t)(weight_file_direct(*e.w, prog_->ctx.world_size)
-                                                   ? e.w->stored_bytes : weight_plane_bytes(*e.w));
+                stats_.ssd_bytes += (uint64_t)drive;
+                if (xtrace_) xtrace_->read(e.xunit, (int32_t)e.h, drive, XSource::Relaid, e.xj);
             }
         }
         RAD_TRY(rad_event_record(win_ev_[(size_t)w], xs));
@@ -1839,6 +2276,11 @@ int Mover::issue(const Swap& s, HeatEngine* heat) {
          * The quarantine below is the same as any demotion's: kernels issued in earlier
          * layers may still name the slot. */
         if (!promote && us.hot && us.slab_slot >= 0) {
+            /* BRT M2: a protected layout drops a hot unit only onto a RAM-store copy. */
+            if (protect_ && !copy_survives(unit, Home::Slab)) {
+                ++prot_.hot_drops_refused;
+                return false;
+            }
             const int rec = free_move_record();
             if (rec < 0) { ++stats_.no_record; return false; }
             if (record_gate() < 0) return false;
@@ -1855,6 +2297,8 @@ int Mover::issue(const Swap& s, HeatEngine* heat) {
             republish(unit);                     /* the pointer stops naming the slot first */
             ++stats_.demotions;
             ++stats_.dropped;                    /* a copyless demotion, like a lent unit's drop */
+            if (protect_) ++prot_.hot_drops_backed;
+            if (xtrace_) xtrace_->transition(XKind::HotDrop, unit, us.bytes, xbacked(unit));
             if (heat) {
                 heat->set_evictable(unit, false);
                 heat->set_tier(unit, Tier::SSD);
@@ -2118,6 +2562,7 @@ int Mover::seed_host_copies() {
     if (n > 0)
         RAD_INFO("mover: seeded %lld resident host copies (%s) for copyless demotion",
                  (long long)n, humanb(bytes).c_str());
+    seeded_ = true;   /* BRT M2: only now is a resident's pool slot a copy of its slab */
     return RAD_OK;
 }
 
@@ -2150,8 +2595,8 @@ int Mover::drop(int32_t unit, HeatEngine* heat) {
  * n_turn donors per class, and 78.5% for one resident set with no regions.
  *
  * A donor loses its cheap recall: a recall or shrink must move it into a free budgeted slot or
- * back across the link (reclaim, balance). There is always room once quarantine has emptied,
- * since each donation left a budgeted slot free. Donors are capped at the turnover slots and come
+ * back across the link (reclaim, balance). A donation leaves a budgeted slot free, but a later
+ * admission can take it before recall. Donors are capped at the turnover slots and come
  * only from the KV cache's loan, so the arena's per-prompt recall stays an address change.
  *
  * The hottest unit (of the victim's layer, when asked) donates, since a donor later demoted needs
@@ -2504,7 +2949,44 @@ int Mover::idle_tick(HeatEngine* heat) {
     return balance(heat);
 }
 
+/* A file-covered expert must also have a usable source for every weight. Match the
+ * stager's RAM window, direct read and single-span relayout paths. In particular an
+ * unset offset points at the file header, and a planned RAM slot is not a loaded copy. */
+bool Mover::reclaim_backing(int32_t unit, bool ram) const {
+    const MoveUnit& mu = plan_->units[(size_t)unit];
+    if (!mu.file_direct || mu.weights.empty() || (protect_ && !ram)) return false;
+    auto extent = [&](uint64_t off, int64_t n) {
+        return off > 0 && n > 0 && n <= file_.size() && off <= (uint64_t)(file_.size() - n);
+    };
+    for (rad_weight h : mu.weights) {
+        const WeightInfo& w = prog_->weights[h];
+        if (w.stored_bytes <= 0) return false;
+        if (ram_of(h)) {
+            if (w.stored_bytes > RAD_PLACE_FILE_WINDOW_BYTES) return false;
+        } else if (weight_file_direct(w, prog_->ctx.world_size)) {
+            if (!extent(w.file_offset, w.stored_bytes)) return false;
+        } else {
+            if (!mu.file_relaid || !relayout_ || w.stored_bytes > RAD_PLACE_FILE_WINDOW_BYTES ||
+                !weight_file_relaid(*prog_, w, prog_->ctx.world_size)) return false;
+            int64_t lo = INT64_MAX, hi = 0;
+            for (int k = 0; k < w.n_sel; ++k) {
+                const int64_t bytes = weight_plane_bytes(w, k);
+                if (w.file_plane_bytes[k] < bytes || !extent(w.file_plane_offset[k], bytes)) return false;
+                const int64_t off = (int64_t)w.file_plane_offset[k];
+                lo = std::min(lo, off);
+                hi = std::max(hi, off + bytes);
+            }
+            if (hi - lo > RAD_PLACE_FILE_WINDOW_BYTES) return false;
+        }
+    }
+    return true;
+}
+
 int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
+    return reclaim_impl(lender, amount, heat, rad_memcpy_async);
+}
+
+int Mover::reclaim_impl(int lender, int64_t amount, HeatEngine* heat, decltype(&rad_memcpy_async) copy) {
     RAD_TRY(set_loan(lender, amount));
     if (loan_held(lender) <= loan_[lender]) return RAD_OK;
     if (!compute_ || !mover_) {
@@ -2520,15 +3002,126 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
     RAD_TRY(rad_stream_sync(mover_));
     RAD_TRY(retire(heat));
     /* Drain quarantine too: the slots owed to the donors below come back through it (see
-     * donor_slot). Nothing goes on the compute stream from here to the end of the recall. */
+     * donor_slot). No new kernels issue during the recall. */
     RAD_TRY(rad_stream_sync(compute_));
     RAD_TRY(retire(heat));
+    if (lane1_ && *lane1_ && *lane1_ != compute_) RAD_TRY(rad_stream_sync(*lane1_));
 
-    /* Every unit past the loan goes back to its host copy. A donor has none, so it moves into a
-     * free budgeted slot or else across the link into a free pool slot, published once the
-     * copies land. A donor with nowhere to go stays and the recall finishes short by its slot
-     * (a later recall or balance() moves it); aborting instead would leak the slots already
-     * taken off their units. */
+    /* A later promotion or file deposit can consume the last destination a donation freed.
+     * Only on that slow path, find a second copy. No dispatch can start between the drains
+     * above and publication below. A unit already moved in this recall still names its OLD
+     * address until the final sync, so require the complete, settled home in the table too. */
+    auto settled = [&](int32_t v) {
+        if (unit_in_flight(v) || (heat && heat->busy(v))) return false;
+        const MoveUnit& mu = plan_->units[(size_t)v];
+        const char* base = (const char*)unit_base(v);
+        if (!base || mu.weights.empty()) return false;
+        for (size_t k = 0; k < mu.weights.size(); ++k) {
+            const WeightSlot* w = res_.lookup(mu.weights[k]);
+            if (!w || w->ready || w->ptr != base + mu.offset[k]) return false;
+        }
+        return true;
+    };
+    auto replacement = [&](int32_t donor) -> int32_t {
+        if (!heat || heat != heat_ || !plan_->dynamic) return -1;
+        const int32_t klass = unit_[(size_t)donor].klass;
+        const ClassPools& cp = pools_[(size_t)klass];
+        bool staging = file_.ok() && file_vram_ && windows_ && n_windows_ > 0 && zero_region_;
+#if defined(_WIN32)
+        if (staging && backing_ && !backing_->serving_ready()) staging = false;
+        if (staging && (file_.owner_ || backing_) && !check_threaded_file()) staging = false;
+#endif
+        int32_t best = -1;
+        int priority = 0;
+        for (int32_t v = 0; v < (int32_t)unit_.size(); ++v) {
+            const UnitState& vs = unit_[(size_t)v];
+            if (vs.klass != klass) continue;
+            const MoveUnit& mu = plan_->units[(size_t)v];
+            if (mu.pinned || mu.host_forced || mu.access != RAD_ACCESS_CONDITIONAL ||
+                mu.expert < 0 || (!mu.movable && mu.tier != Tier::SSD)) continue;
+            const bool fixed = vs.tier == Tier::VRAM && vs.site == Site::Device &&
+                               vs.slab_slot >= 0 && !cp.is_flex(vs.slab_slot);
+            const bool pool = vs.tier == Tier::HostPinned && vs.site == Site::DeviceZeroCopy &&
+                              vs.slab_slot < 0 && vs.pool_slot >= 0;
+            if (v != donor && !fixed && !pool) continue;
+            if (!settled(v)) continue;
+
+            /* Prefer a retained pool copy, then RAM, then a disk read on the next route.
+             * Within a tier keep the warmer units, breaking ties by unit number. */
+            int rank;
+            if (fixed && vs.pool_slot >= 0) {
+                /* A funded slot is empty until load seeds it. */
+                if (!cfg_.copyless_residents || !seeded_) continue;
+                rank = 1;
+            } else {
+                /* A hot admission is still charged to its layer. A deposited unit left
+                 * that charge behind, so returning it must fit again (as in pick_victim). */
+                if (!staging || !file_ok_[(size_t)v] || mu.layer < 0 ||
+                    (size_t)mu.layer >= layer_file_.size()) continue;
+                const int64_t room = file_cap_ - layer_file_[(size_t)mu.layer];
+                if (!vs.hot && align_up(vs.bytes, RAD_ALIGN_UNIT) > room) continue;
+                const bool ram = xbacked(v);
+                if (fixed && !vs.hot && !ram) continue;  /* keep ordinary disk-only residents */
+                if (pool && protect_ && !ram) {
+                    ++prot_.victims_refused;
+                    continue;
+                }
+                if (!reclaim_backing(v, ram)) continue;
+                if (ram && v == donor) return v;  /* no copy or displacement */
+                rank = ram ? 2 : 3;
+            }
+            if (best < 0 || rank < priority ||
+                (rank == priority && heat->heat(v) < heat->heat(best))) {
+                best = v;
+                priority = rank;
+            }
+        }
+        return best;
+    };
+
+    /* A borrowed destination stays held throughout. Commit the old owner's transition only
+     * after enqueue succeeds. On submission failure it still owns its slot and publication. */
+    auto return_to_file = [&](int32_t v) {
+        UnitState& vs = unit_[(size_t)v];
+        const MoveUnit& mu = plan_->units[(size_t)v];
+        const bool pool = vs.pool_slot >= 0;
+        const XKind kind = pool ? XKind::PoolEvict : vs.hot ? XKind::HotDrop : XKind::SlabDrop;
+        if (!vs.hot) layer_file_[(size_t)mu.layer] += align_up(vs.bytes, RAD_ALIGN_UNIT);
+        if (pool) {
+            ++stats_.pool_evictions;
+            if (protect_) ++prot_.evictions_backed;
+        } else {
+            ++stats_.demotions;
+            ++stats_.dropped;
+            if (protect_) {
+                if (vs.hot) ++prot_.hot_drops_backed;
+                else ++prot_.slab_drops_backed;
+            }
+        }
+        vs.slab_slot = vs.pool_slot = -1;
+        vs.tier = Tier::SSD;
+        vs.site = Site::DeviceStaged;
+        vs.hot = false;
+        for (rad_weight w : mu.weights) res_.publish(w, zero_region_);
+        heat->set_movable(v, false);
+        heat->set_evictable(v, false);
+        heat->set_tier(v, Tier::SSD);
+        if (xtrace_) xtrace_->transition(kind, v, vs.bytes, xbacked(v));
+    };
+    auto return_to_pool = [&](int32_t v) {
+        UnitState& vs = unit_[(size_t)v];
+        vs.slab_slot = -1;
+        vs.tier = Tier::HostPinned;
+        vs.site = Site::DeviceZeroCopy;
+        republish(v);
+        ++stats_.demotions;
+        ++stats_.dropped;
+        if (heat) {
+            heat->set_tier(v, Tier::HostPinned);
+            heat->set_busy(v, false);
+        }
+    };
+
     std::vector<std::pair<size_t, int64_t>> freed;
     std::vector<int32_t> moved;
     int stuck = 0;
@@ -2539,29 +3132,54 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
         ClassPools& cp = pools_[(size_t)us.klass];
         if (!cp.is_flex(us.slab_slot) || cp.slab.covered(us.slab_slot)) continue;
         if (us.pool_slot < 0) {
+            if (us.tier != Tier::VRAM || us.site != Site::Device || us.hot || !settled(u)) {
+                ++stuck;
+                continue;
+            }
             const int64_t from = us.slab_slot;
             int64_t to = cp.slab.take();
             if (to >= cp.n_fixed) {
                 cp.slab.add_free(to);
                 to = -1;
             }
-            const int64_t g = to < 0 ? cp.pool.take() : -1;
+            int64_t g = to < 0 ? cp.pool.take() : -1;
+            int32_t victim = -1;
+            if (to < 0 && g < 0) {
+                victim = replacement(u);
+                if (victim < 0) {
+                    ++stuck;
+                    continue;
+                }
+                if (victim == u) {
+                    return_to_file(u);
+                    --cp.n_donated;
+                    freed.push_back({ (size_t)us.klass, from });
+                    continue;
+                }
+                const UnitState& vs = unit_[(size_t)victim];
+                to = vs.slab_slot;
+                if (to < 0) g = vs.pool_slot;
+            }
             if (to >= 0) {
                 note_write(cp.slot_ptr(to), us.bytes);
-                if (const int rc = rad_memcpy_async(cp.slot_ptr(to), cp.slot_ptr(from), us.bytes, mover_);
-                    rc < 0) {
-                    cp.slab.add_free(to);
+                if (const int rc = copy(cp.slot_ptr(to), cp.slot_ptr(from), us.bytes, mover_); rc < 0) {
+                    if (victim < 0) cp.slab.add_free(to);
                     copy_rc = rc;
                     break;
+                }
+                if (victim >= 0) {
+                    if (unit_[(size_t)victim].pool_slot >= 0) return_to_pool(victim);
+                    else return_to_file(victim);
                 }
                 us.slab_slot = to;
-            } else if (g >= 0) {
-                if (const int rc = rad_memcpy_async((char*)cp.pool_base + g * cp.stride, cp.slot_ptr(from),
-                                                    us.bytes, mover_); rc < 0) {
-                    cp.pool.add_free(g);
+            } else {
+                if (const int rc = copy((char*)cp.pool_base + g * cp.stride, cp.slot_ptr(from),
+                                        us.bytes, mover_); rc < 0) {
+                    if (victim < 0) cp.pool.add_free(g);
                     copy_rc = rc;
                     break;
                 }
+                if (victim >= 0) return_to_file(victim);
                 us.pool_slot = g;
                 us.slab_slot = -1;
                 us.tier = Tier::HostPinned;
@@ -2572,9 +3190,6 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
                     heat->set_tier(u, Tier::HostPinned);
                     heat->set_busy(u, false);
                 }
-            } else {
-                ++stuck;
-                continue;
             }
             --cp.n_donated;
             ++stats_.relocated;
@@ -2583,16 +3198,7 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
             continue;
         }
         freed.push_back({ (size_t)us.klass, us.slab_slot });
-        us.slab_slot = -1;
-        us.tier = Tier::HostPinned;
-        us.site = Site::DeviceZeroCopy;
-        republish(u);
-        ++stats_.demotions;
-        ++stats_.dropped;
-        if (heat) {
-            heat->set_tier(u, Tier::HostPinned);
-            heat->set_busy(u, false);
-        }
+        return_to_pool(u);
     }
 
     if (!moved.empty()) {
@@ -2606,9 +3212,8 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
         for (int32_t u : moved) republish(u);
     }
 
-    /* No kernel still names a freed slot: the compute stream is the slab's only reader (the
-     * quarantine relies on the same fact), it drained above with nothing issued since, and work
-     * issued from here reads the host copies. */
+    /* Both compute lanes drained before reuse. No kernels were issued since, and every
+     * relocation has landed and been published before the lender can reuse its memory. */
     for (const auto& f : freed) pools_[f.first].slab.add_free(f.second);
 
     /* Every record waiting on one of those slots is done: its barrier is behind the drain. A
@@ -2668,6 +3273,12 @@ int Mover::drop_slab(HeatEngine* heat, std::vector<std::pair<const void*, int64_
             /* The container is its copy, and the file stager reads it back when routing needs it
              * (a hot-cache unit, or one the stager covers). Native budgeted units are not yet
              * counted in layer_file_, so only drop them while the layer still fits file_cap_. */
+            /* BRT M2: a protected layout treats a slot with no RAM-store copy behind it as the
+             * unit's only copy, like the branch below: it stays charged and resident. */
+            if (protect_ && !copy_survives(u, Home::Slab)) {
+                ++prot_.slab_drops_kept;
+                continue;
+            }
             const bool was_hot = us.hot;
             if (!was_hot) {
                 const int32_t layer = plan_->units[(size_t)u].layer;
@@ -2680,6 +3291,8 @@ int Mover::drop_slab(HeatEngine* heat, std::vector<std::pair<const void*, int64_
             us.tier = Tier::SSD;
             us.site = Site::DeviceStaged;
             us.hot = false;
+            if (protect_) ++prot_.slab_drops_backed;
+            if (xtrace_) xtrace_->transition(XKind::SlabDrop, u, us.bytes, xbacked(u));
         } else {
             continue;   /* its only copy is this slot */
         }
@@ -3178,6 +3791,141 @@ int Mover::retire(HeatEngine* heat, bool with_held) {
         m.clear();
     }
     count_flex();
+    return RAD_OK;
+}
+
+/* ---- BRT M1: residency trace ------------------------------------------------------------- */
+std::vector<XUnitDesc> Mover::xtrace_units() const {
+    std::vector<XUnitDesc> v;
+    if (!plan_) return v;
+    v.resize(plan_->units.size());
+    for (size_t u = 0; u < plan_->units.size(); ++u) {
+        const MoveUnit& mu = plan_->units[u];
+        v[u].layer = (int16_t)mu.layer;
+        v[u].expert = (int16_t)mu.expert;
+        v[u].initial_file = mu.tier == Tier::SSD;
+        v[u].initial_ram = mu.tier == Tier::SSD && mu.ram_held;
+    }
+    return v;
+}
+
+int Mover::enable_residency_trace(size_t capacity, int rank) {
+    if (!plan_ || capacity == 0) return RAD_E_INVAL;
+    if (xtrace_ && xtrace_ != xtrace_own_.get()) return RAD_E_STATE;   /* a caller's is attached */
+    try {
+        std::unique_ptr<ResidencyTrace> t(new (std::nothrow) ResidencyTrace());
+        if (!t || !t->bind(xtrace_units(), capacity, rank)) return RAD_E_NOMEM;
+        /* One process-wide instance number, the pid and the session (wall-clock start) keep two
+         * movers, ranks, processes or runs from ever writing the same dump. */
+        static std::atomic<long long> instances{ 0 };
+        xtrace_info_ = XDumpInfo{};
+        xtrace_info_.pid = (long long)::getpid();
+        xtrace_info_.session = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::system_clock::now().time_since_epoch()).count();
+        xtrace_info_.instance = instances.fetch_add(1, std::memory_order_relaxed);
+        xtrace_info_.device = device_;
+        xtrace_path_.clear();
+        if (const char* p = std::getenv("BRILLIANCE_XTRACE_FILE"); p && *p)
+            xtrace_path_ = fmt("%s.p%lld.s%lld.m%lld.r%d.d%d.tsv", p, xtrace_info_.pid,
+                               xtrace_info_.session, xtrace_info_.instance, rank, device_);
+        xtrace_ = nullptr;
+        xtrace_own_ = std::move(t);
+        xtrace_base_ = xtrace_counters();
+        xtrace_info_.base = xtrace_base_;
+        xtrace_ = xtrace_own_.get();
+        RAD_INFO("mover: residency trace on, rank %d, %llu of %llu records kept, %llu KiB",
+                 rank, (unsigned long long)xtrace_->capacity(), (unsigned long long)capacity,
+                 (unsigned long long)(xtrace_->held_bytes() >> 10));
+        return RAD_OK;
+    } catch (...) {
+        xtrace_ = nullptr;
+        xtrace_own_.reset();
+        xtrace_path_.clear();
+        return RAD_E_NOMEM;
+    }
+}
+
+XCounters Mover::xtrace_counters() const {
+    const MoverStats s = stats_.snapshot();
+    XCounters c;
+    c.ssd_reads = s.ssd_reads;
+    c.ssd_bytes = s.ssd_bytes;
+    c.ram_weights = s.ram_weights;
+    c.ram_bytes = s.ram_bytes;
+    c.pool_evictions = s.pool_evictions;
+    return c;
+}
+
+bool Mover::xbacked(int32_t unit) const {
+    if (!plan_ || unit < 0 || (size_t)unit >= plan_->units.size()) return false;
+    const MoveUnit& mu = plan_->units[(size_t)unit];
+    for (rad_weight h : mu.weights)
+        if (prog_->weights[h].stored_bytes > 0 && !ram_of(h)) return false;
+    return !mu.weights.empty();
+}
+
+/* ---- BRT M2: last in-memory copy protection ---------------------------------------------- */
+bool Mover::copy_survives(int32_t unit, Home losing) const {
+    if (!plan_ || unit < 0 || (size_t)unit >= unit_.size()) return false;
+    const UnitState& us = unit_[(size_t)unit];
+    /* A whole unit in a slab slot that is not the one given up, and not one still being filled. */
+    if (losing != Home::Slab && us.slab_slot >= 0 && !copying_[(size_t)unit]) return true;
+    /* The pinned pool is a unit's copy only while the unit is served from it (a funded pool slot
+     * kept behind a copyless resident is empty until seed_host_copies runs). */
+    if (losing != Home::Pool && us.pool_slot >= 0 && us.tier == Tier::HostPinned &&
+        !copying_[(size_t)unit])
+        return true;
+    /* Every stored weight, plane for plane, in the immutable RAM store. */
+    return xbacked(unit);
+}
+
+bool Mover::fully_backed() const {
+    if (!plan_ || !prog_ || !plan_->dynamic) return false;
+    bool any = false;
+    for (size_t u = 0; u < unit_.size(); ++u) {
+        const UnitState& us = unit_[u];
+        if (us.klass < 0) continue;
+        any = true;
+        if (us.slab_slot >= 0 || (us.tier == Tier::HostPinned && us.pool_slot >= 0) ||
+            (us.static_off >= 0 && (us.tier == Tier::VRAM || us.tier == Tier::HostPageable)))
+            continue;
+        if (!xbacked((int32_t)u)) return false;
+    }
+    return any;
+}
+
+int Mover::set_copy_protection(bool on) { return set_protect_mode(on, false); }
+
+/* BRT M2 control: the same protection, eligibility and refusals, with deposits off. */
+int Mover::set_no_deposit_control(bool on) { return set_protect_mode(on, on); }
+
+int Mover::set_protect_mode(bool on, bool no_deposits) {
+    if (!plan_) return RAD_E_INVAL;
+    if (!on) {
+        protect_ = false;
+        no_deposits_ = false;
+        return RAD_OK;
+    }
+    if (!fully_backed()) {
+        RAD_INFO("mover: last-copy protection declined: the plan is not dynamic or a routed unit "
+                 "has no in-memory home; the reference policy stays");
+        return RAD_E_STATE;
+    }
+    /* A copyless resident's funded pool slot is empty until seed_host_copies fills it, yet a drop
+     * (issue) and a park (drop_slab) give up the slab onto it without asking copy_survives. Until
+     * the seed has completed, that slot cannot be shown to be a copy: refuse. */
+    if (cfg_.copyless_residents && !seeded_) {
+        RAD_INFO("mover: last-copy protection declined: the copyless residents' host copies are "
+                 "not seeded; the reference policy stays");
+        return RAD_E_STATE;
+    }
+    protect_ = true;
+    no_deposits_ = no_deposits;
+    if (no_deposits)
+        RAD_INFO("mover: last-copy protection on with deposits off (private no-deposits control, "
+                 "not a candidate; heat moves on, rank %d)", plan_->rank);
+    else
+        RAD_INFO("mover: last-copy protection on (private candidate policy, rank %d)", plan_->rank);
     return RAD_OK;
 }
 

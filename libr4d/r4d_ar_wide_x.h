@@ -74,11 +74,15 @@
 #define R4D_AR_OP_W_GHC     21u   // ar_gather_hc_write_4rank
 #define R4D_AR_OP_W_GATHER  22u   // ar_gather_4rank
 #define R4D_AR_OP_W_NORM    23u
+// PCN identifies its own faults but uses the exact one-shot transport's counters.
+// Keep the existing section layout and the public counter vector unchanged.
+#define R4D_AR_OP_W_PCN     24u
 #define R4D_ARW_OPS 8u
 // The entries of r4d_ar_mailbox_counters (r4d_ar_entry.hip): the two-rank host twins' 31, then W1's
 // 22 (to 53), then the four-rank exchange's 28 (W2/W3, to 81), then the coded two-shot's 6 (W4, to 87).
 #define R4D_AR_MB_COUNTERS 87
 __host__ __device__ __forceinline__ unsigned int r4d_arw_op_index(unsigned int op) {
+  if (op == R4D_AR_OP_W_PCN) op = R4D_AR_OP_W_ONESHOT;
   return op >= R4D_AR_OP_W_ONESHOT && op < R4D_AR_OP_W_ONESHOT + R4D_ARW_OPS ? op - R4D_AR_OP_W_ONESHOT
                                                                              : 0u;
 }
@@ -773,6 +777,10 @@ __device__ __forceinline__ void r4d_arw_exchange(const R4DArWidePeers<int4, NP>&
             fast = true;
             t_arr[p] = now;
           } else if (now - t_re[p] > R4D_ARX_T_RE0) {
+#if defined(_WIN32)
+            r4d_diag::record(my_flags, R4D_ARW_CTL_OFF(WS, nbw), R4D_ARW_FLAG_WORDS(WS, nbw),
+                             WS, nbw, op, ub, 1, &peers.flags[p][(size_t)ub * WS + rank], nullptr, v);
+#endif
             r4d_ar_store_sys_rel(&peers.flags[p][(size_t)ub * WS + rank], v);
             ++c_re;
             t_re[p] = now;
@@ -797,6 +805,11 @@ __device__ __forceinline__ void r4d_arw_exchange(const R4DArWidePeers<int4, NP>&
             acked |= bit;
           } else if (now - t_re[p] > per[p]) {
             /* q may wait on this rank's flag (it never arrived there) or its ack. */
+#if defined(_WIN32)
+            r4d_diag::record(my_flags, R4D_ARW_CTL_OFF(WS, nbw), R4D_ARW_FLAG_WORDS(WS, nbw),
+                             WS, nbw, op, ub, 1, &peers.flags[p][(size_t)ub * WS + rank],
+                             r4d_arw_ack(peers.flags[p], WS, nbw, phase, ub, (unsigned)rank), v);
+#endif
             r4d_ar_store_sys_rel(&peers.flags[p][(size_t)ub * WS + rank], v);
             r4d_ar_st(r4d_arw_ack(peers.flags[p], WS, nbw, phase, ub, (unsigned)rank), v);
             ++c_re;
@@ -921,6 +934,12 @@ __device__ __forceinline__ void r4d_arw_exchange(const R4DArWidePeers<int4, NP>&
     if (!(cmd & (full | (full << 8)))) __builtin_amdgcn_s_sleep(1);
   }
   if (tid == 0) {
+#if defined(_WIN32)
+    // Each hop exchanges one block with each peer, including on graph replay.
+    if (!ub)
+      r4d_diag::record(my_flags, R4D_ARW_CTL_OFF(WS, nbw), R4D_ARW_FLAG_WORDS(WS, nbw),
+                       WS, nbw, op, ub, NP * gridDim.x);
+#endif
     if (c_rq | c_rs | c_re | c_ack) {
       unsigned int* const k = my_flags + R4D_ARW_CNT_OFF(WS, nbw) + (r4d_arw_op_index(op) * nbw + ub) * 8u;
       if (c_rq) r4d_ar_st(k + R4D_ARW_CNT_RQ, r4d_ar_ld(k + R4D_ARW_CNT_RQ) + c_rq);

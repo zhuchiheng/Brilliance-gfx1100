@@ -64,6 +64,8 @@ public:
 
     bool     valid() const { return h_ != nullptr; }
     unsigned flags() const { return flags_; }
+    /* Consume one owned handle even on failure. An empty wrapper has no close to attest. */
+    [[nodiscard]] bool close_checked() noexcept;
     void     close();
 
     /* Bytes moved, which is short only at end of file; -1 with errno on an error. */
@@ -212,6 +214,17 @@ void        futex_wake_all(volatile uint32_t* addr);
 /* pthread_setaffinity_np to one logical CPU (the calling thread, CPUs 0-63 of its group). 0, or -1
  * with errno. */
 int         pin_this_thread(int cpu);
+/* Best-effort TP2/TP4 binding of this worker only. PPC followers supply the
+ * leader's pid to verify a common process mask. No waits or rank agreement. */
+struct RankBinding {
+    int rank = -1;
+    int cpu = -1;
+    uint64_t process = 0;
+    uint64_t initial = 0;
+    uint64_t repairs = 0;
+    void check(const char* phase);
+};
+[[nodiscard]] RankBinding bind_rank_thread(int rank, int world, long long leader_pid = -1);
 /* mkdir -p. `owner_only` gives each directory it creates an owner-only, inherited DACL. */
 int         make_dirs(const std::string& p, bool owner_only = false);
 /* rename(2): replaces an existing target atomically on one volume. */
@@ -458,12 +471,14 @@ struct GpuHolders {
     std::string              bdf;
     bool                     known = false;
     std::vector<GpuProcVram> procs;     /* those holding more than 0 bytes on the card */
+    int64_t                  adapter_bytes = -1;  /* adapter-wide dedicated use, same sample */
     int64_t                  self_bytes = 0;   /* this process's own use, from the same reading
                                                 * (core/mem/vram_others.h, vram_held_call) */
 };
 std::vector<GpuHolders> gpu_vram_holders(const std::vector<std::string>& bdfs);
 /* A counter instance's name, "pid_19340_luid_0x00000000_0x000181BB_phys_0", as pid and LUID (high
  * 32 bits from the first number). False for any other shape. */
+bool gpu_adapter_instance(const std::string& instance, uint64_t* luid, unsigned* phys);
 bool gpu_process_instance(const std::string& instance, uint32_t* pid, uint64_t* luid);
 
 /* ----------------------------------------------------------------------------- service

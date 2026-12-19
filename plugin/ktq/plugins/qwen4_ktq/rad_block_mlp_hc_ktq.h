@@ -39,6 +39,7 @@ struct MlpHcKTQ {
 
     KtqDenseWeight wt_gate_up{}, wt_down{};
     KtqAq          aq_gu{}, aq_down{};
+    KtqI8In        i8_gu{}, i8_down{};
 
     rad_op op_gate_up = 0, op_act = 0, op_down = 0, op_ar = 0, op_ar_ov = 0;
     int    ar_overlap = 0;
@@ -77,6 +78,8 @@ inline int MlpHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, 
         RAD_ARCH_TRY(aq_gu.declare(b, g.max_tok, g.n_embd, "none", 0.0, 0.0, g.act_dtype,
                                    {&wt_gate_up}, w.aq, w.h, 0, 0, 0, /*allow_xb=*/false));
     }
+    RAD_ARCH_TRY(i8_gu.declare(b, nm.f("blk.%d.ffn_gu", l), g.max_tok, g.n_embd, w.h,
+                               {&wt_gate_up}));
     op_gate_up = decl_ktq_proj(b, g.max_tok, 2 * g.n_ff, g.n_embd, g.dtype, wt_gate_up,
                                 w.h, w.gate_up, aq_gu.op ? &aq_gu : nullptr, 0);
     op_act = rw(b, RAD_OP(b, "silu_mul",
@@ -89,6 +92,8 @@ inline int MlpHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, 
         RAD_ARCH_TRY(aq_down.declare(b, g.max_tok, g.n_ff, "silu_mul", 0.0, 0.0, g.act_dtype,
                                      {&wt_down}, w.aq, w.gate_up, 0, 0, 0));
     }
+    RAD_ARCH_TRY(i8_down.declare(b, nm.f("blk.%d.ffn_dn", l), g.max_tok, g.n_ff, w.ffn,
+                                 {&wt_down}));
     op_down = decl_ktq_proj(b, g.max_tok, g.n_embd, g.n_ff, g.dtype, wt_down,
                              w.ffn, w.h, w.aq ? &aq_down : nullptr, 0);
 
@@ -113,20 +118,24 @@ inline void MlpHcKTQ::step(RadCtx* c, const RadBatch* batch, bool do_ar) const {
 
 inline void MlpHcKTQ::step_rows(RadCtx* c, int64_t T, bool do_ar) const {
     const KtqAq* aqg = aq_gu.issue(c, T);
+    i8_gu.issue(c, T);
     issue_ktq_proj(c, op_gate_up, T, wt_gate_up, w.h, w.gate_up, aqg);
     const KtqAq* aqd = aq_down.issue(c, T);
     if (!aqd) RAD_ISSUE(c, op_act, brows(w.gate_up, T), brows(w.ffn, T));
+    i8_down.issue(c, T);
     issue_ktq_proj(c, op_down, T, wt_down, w.ffn, w.h, aqd);
     if (do_ar && op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
 }
 
 inline void MlpHcKTQ::pass(RadCtx* c, int64_t, int64_t r0, int64_t rows, bool own_ar) const {
+    i8_gu.issue_rows(c, r0, rows);
     issue_ktq_proj_rows(c, op_gate_up, rows, r0, wt_gate_up, w.h, g.n_embd,
                         w.gate_up, 2 * g.n_ff);
     const KtqAq* aqd = aq_down.issue_rows(c, r0, rows);
     if (!aqd)
         RAD_ISSUE_N(c, op_act, rows, brow_slice(w.gate_up, r0, rows, 2 * g.n_ff),
                     brow_slice(w.ffn, r0, rows, g.n_ff));
+    i8_down.issue_rows(c, r0, rows);
     issue_ktq_proj_rows(c, op_down, rows, r0, wt_down, w.ffn, g.n_ff, w.h, g.n_embd, aqd);
     if (own_ar && op_ar)
         RAD_ISSUE_N(c, op_ar, rows * g.n_embd, brow_slice(w.h, r0, rows, g.n_embd), RAD_NONE);

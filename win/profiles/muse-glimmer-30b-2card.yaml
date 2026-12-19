@@ -26,6 +26,7 @@
 #
 # Loopback only and no key. To serve the local network: .\serve.ps1 muse-glimmer-30b-2card -Bus 3,9
 # -Listen 0.0.0.0 -ApiKey env:NAME (or -ApiKey off), and allow the port for the private network only.
+# brilliance-fetch: StillDeadcode/muse-glimmer-30b-iq8r-dflash 84a19f7cd9f9076d170f2f06f2592cdb14e85081 muse-glimmer-30b-iq8r-dflash.rad
 server:
   host: 127.0.0.1
   port: 8000

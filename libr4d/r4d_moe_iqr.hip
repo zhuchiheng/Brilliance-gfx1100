@@ -131,9 +131,55 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
                                         float (&v)[kDotRows]) {
     using D = Dec<F>;
     constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
-    const uint32_t* ab = (const uint32_t*)(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
-    const float* cf = (const float*)(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
-    const uint32_t A = ab[0], Bc = ab[1];
+    const r4d_iqr_gu32 ab = (r4d_iqr_gu32)(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
+    const r4d_iqr_gf32 cf = (r4d_iqr_gf32)(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
+    const uint32_t A = (uint32_t)__builtin_amdgcn_readfirstlane((int)ab[0]);
+    const uint32_t Bc = (uint32_t)__builtin_amdgcn_readfirstlane((int)ab[1]);
+    if constexpr (KW == 1u) {
+        if (c.nkb == 1u) {
+            const typename D::Raw cur1 = D::fetch(c, rt, 0u, lane, true);
+            uint32_t xc1[NR], xs1[NR][4];
+            float s1[NR], acc1[NR][16];
+            int b01[NR];
+            const float fb1 = cf[0];
+#pragma unroll
+            for (uint32_t m = 0; m < NR; ++m) {
+                xc1[m] = *(const uint32_t*)(xrow[m] + 4u * lane);
+#pragma unroll
+                for (uint32_t e = 0; e < 4; ++e)
+                    xs1[m][e] = __builtin_amdgcn_perm(0u, xc1[m], e * 0x01010101u);
+                s1[m] = fb1 * xsr[m][0];
+                b01[m] = kRbBias -
+                         __builtin_amdgcn_sudot4(true, (int)xc1[m], false, 0x7E7E7E7E, 0, false);
+            }
+            uint32_t cw1[4][D::NW], mw1[4][D::NW];
+            D::columns(cur1, cw1);
+            D::mids(cw1, mw1);
+#pragma unroll
+            for (uint32_t q = 0; q < 16; ++q) {
+                int d1[NR];
+#pragma unroll
+                for (uint32_t m = 0; m < NR; ++m) d1[m] = b01[m];
+#pragma unroll
+                for (uint32_t e = 0; e < 4; ++e) {
+                    const uint32_t h = (__umul24(D::state(cw1, mw1, q, e), A) + Bc) & 0x3F3F3F3Fu;
+#pragma unroll
+                    for (uint32_t m = 0; m < NR; ++m)
+                        d1[m] = __builtin_amdgcn_sudot4(false, (int)h, true, (int)xs1[m][e], d1[m], false);
+                }
+#pragma unroll
+                for (uint32_t m = 0; m < NR; ++m) {
+                    const float p = __builtin_fmaf(__int_as_float(d1[m]), s1[m], 0.0f);
+                    acc1[m][15u - q] = __builtin_fmaf(-kRbBiasF, s1[m], p);
+                }
+            }
+#pragma unroll
+            for (uint32_t m = 0; m < NR; ++m) v[m] = red16(acc1[m], lane);
+#pragma unroll
+            for (uint32_t m = NR; m < kDotRows; ++m) v[m] = 0.0f;
+            return;
+        }
+    }
     float acc[NR][16], fsum[NR];
 #pragma unroll
     for (uint32_t m = 0; m < NR; ++m) {
@@ -281,6 +327,7 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
     /* `mode`: bit 0 `a_sorted`, bits 1-2 the class shift, bit 3 the activation's scale per 256 of
      * K, bit 4 the short token-order parity grid, bits 8+ `parts` (r4d_moe.hip's). */
     const uint32_t a_sorted = mode & 1u, cshift = (mode >> 1) & 3u, ash = (mode >> 3) & 1u;
+    const bool yfast = (mode & 32u) != 0u;
     (void)(mode >> 8);
     /* the waves' transpose tiles, then their partials (8 x 32 floats a wave, in its own tile) */
     __shared__ __attribute__((aligned(16))) uint8_t s_tr[NW * kTrBytes];
@@ -289,7 +336,9 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
     auto red = [&](uint32_t w) { return (float*)(s_tr + w * kTrBytes); };
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
-    const uint32_t ycol0 = blockIdx.y * kCols;
+    const uint32_t bx = yfast ? blockIdx.y : blockIdx.x;
+    const uint32_t by = yfast ? blockIdx.x : blockIdx.y;
+    const uint32_t ycol0 = by * kCols;
     /* Rows [ra, rb) of the block's columns, zeroed: dropped slots, which no run owns. */
     auto zero_rows = [&](uint32_t ra, uint32_t rb) {
         for (uint32_t x = tid; x < (rb - ra) * kCols; x += NTHR)
@@ -299,9 +348,9 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
     /* ---- the block's run: expert e, sorted rows [rs, re). */
     uint32_t e, rs, re;
     if constexpr (MAP) {
-        if (blockIdx.x >= map[0]) return;
-        e = map[1 + 2 * blockIdx.x];
-        rs = map[2 + 2 * blockIdx.x];
+        if (bx >= map[0]) return;
+        e = map[1 + 2 * bx];
+        rs = map[2 + 2 * bx];
         if (e == kTail) {
             zero_rows(rs, rs + kRows * NT < T ? rs + kRows * NT : T);
             return;
@@ -319,7 +368,7 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
         /* A short verification batch must use the single-token dot and K reduction even when
          * several tokens route to the same expert. One block owns one sorted slot; locate its
          * expert from the monotonic offsets. Dropped slots are zeroed just as in the run grid. */
-        rs = blockIdx.x;
+        rs = bx;
         if (rs >= T) return;
         if (rs >= (uint32_t)off[n_expert]) { zero_rows(rs, rs + 1u); return; }
         uint32_t lo = 0, hi = n_expert;
@@ -336,12 +385,12 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
          * decoded once and not twice. Each thread holds NPT consecutive experts' offsets and the
          * next, clamped to T; it counts its own run tiles, the threads before it in its wave scan
          * them and the waves before it read the per-wave counts from LDS after one barrier, so the
-         * thread holding tile `blockIdx.x` hands over its expert and the tile's rows. The last
+         * thread holding tile `bx` hands over its expert and the tile's rows. The last
          * block owns no run: it zeroes the dropped slots' rows, past the live count. */
         constexpr uint32_t NPT = kMaxExpert / NTHR;
         static_assert(NPT * NTHR == kMaxExpert && NPT <= 16, "a thread's experts in one round");
         __shared__ uint32_t s_rc[NW];
-        if (blockIdx.x == gridDim.x - 1u) {
+        if (bx == (yfast ? gridDim.y : gridDim.x) - 1u) {
             const uint32_t live = (uint32_t)off[n_expert];
             if (live < T) zero_rows(live, T);
             return;
@@ -369,10 +418,10 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
             ntile += c;
             if (w < wave) before += c;
         }
-        if (blockIdx.x >= ntile) return;
-        if (blockIdx.x >= before && blockIdx.x < before + cnt) {
-            /* the thread's (blockIdx.x - before)-th tile: its expert and the tile's first row */
-            uint32_t rem = blockIdx.x - before, k = 0;
+        if (bx >= ntile) return;
+        if (bx >= before && bx < before + cnt) {
+            /* the thread's (bx - before)-th tile: its expert and the tile's first row */
+            uint32_t rem = bx - before, k = 0;
             bool hit = false;
 #pragma unroll
             for (uint32_t q = 0; q < NPT; ++q) {
@@ -398,11 +447,12 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
     const uint32_t nrows = re - rs;
 
     /* ---- the expert's class and buffers, and this wave's tile of it. */
+    typedef const void* const __attribute__((address_space(1)))* r4d_iqr_gvp;
     const uint32_t cls = e & ((1u << cshift) - 1u);
-    const IqrCls& C = cls == 0u ? c_0 : cls == 1u ? c_1 : cls == 2u ? c_2 : c_3;
+    const IqrCls C = cls == 0u ? c_0 : cls == 1u ? c_1 : cls == 2u ? c_2 : c_3;
     Ctx c{};
-    c.W = uniform((const uint8_t*)C.w[e >> cshift]);
-    c.S = uniform((const uint8_t*)C.s[e >> cshift]);
+    c.W = uniform((const uint8_t*)((r4d_iqr_gvp)C.w)[e >> cshift]);
+    c.S = uniform((const uint8_t*)((r4d_iqr_gvp)C.s)[e >> cshift]);
     c.tab = nullptr;
     c.N = C.n;
     c.nkb = C.k / kBlock;
@@ -421,24 +471,25 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
      * Token tile j is the run's rows 16 j .. 16 j + 15, and a lane's token in it is its fragment
      * column's sorted row, the run's last row past the run (those columns are not stored).
      * gate_up gathers the token's row, down reads the sorted row. */
-    const bool dot = !MAP && nrows <= kDotRows;
+    const bool allow_dot = (mode & 64u) != 0u;
+    const bool dot = (!MAP || allow_dot) && nrows <= kDotRows;
     const uint32_t col = frag_c(lane);
     const int8_t* drow[kDotRows];
     const float* dsr[kDotRows];
     bool dok[kDotRows];
+    /* Past four token tiles a block the rows' token indices fit in one 32-bit VGPR per tile
+     * instead of two separate byte/scale offsets (`-NT` VGPRs), keeping NT=8/10 spill-free. */
+    constexpr bool XO = NT > 4u;
     const int8_t* xrow[NT];
     const float* xsr[NT];
     bool okr[NT];
-    /* Past four token tiles a block the rows' addresses are 32-bit offsets off the launch's uniform
-     * bases and their live flags one mask, a register a tile instead of two and a half (eight tiles
-     * at pointers spill sixteen registers). The same loads and values. */
-    constexpr bool XO = NT > 4u;
-    uint32_t xo[NT], xso[NT], okm = 0u;
+    uint32_t tok_v[NT], okm = 0u;
+    const uint32_t fk0 = frag_k0(lane);
     if (dot) {
 #pragma unroll
         for (uint32_t m = 0; m < kDotRows; ++m) {
             const uint32_t sr = rs + (m < nrows ? m : nrows - 1u);
-            const int32_t fr = (int32_t)__builtin_amdgcn_readfirstlane((uint32_t)sorted[sr]);
+            const int32_t fr = a_sorted ? 0 : (int32_t)__builtin_amdgcn_readfirstlane((uint32_t)sorted[sr]);
             const uint32_t tk = a_sorted ? sr : (fr < 0 ? 0u : slot_token((uint32_t)fr, inv_k));
             dok[m] = a_sorted || fr >= 0;
             drow[m] = X + (size_t)tk * x_ld;
@@ -449,14 +500,13 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
         for (uint32_t j = 0; j < NT; ++j) {
             const uint32_t rj = j * kRows + col;
             const uint32_t srow = rs + (rj < nrows ? rj : nrows - 1u);
-            const int32_t f = sorted[srow];
+            const int32_t f = a_sorted ? 0 : sorted[srow];
             const uint32_t tok = a_sorted ? srow : (f < 0 ? 0u : slot_token((uint32_t)f, inv_k));
             if constexpr (XO) {
-                xo[j] = tok * x_ld + frag_k0(lane);
-                xso[j] = tok * xs_ld;
+                tok_v[j] = tok;
                 okm |= ((a_sorted || f >= 0) ? 1u : 0u) << j;
             } else {
-                xrow[j] = X + (size_t)tok * x_ld + frag_k0(lane);
+                xrow[j] = X + (size_t)tok * x_ld + fk0;
                 xsr[j] = XS + (size_t)tok * xs_ld;
                 okr[j] = a_sorted || f >= 0;
             }
@@ -553,44 +603,58 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
     }
     if (!pad) {
         uint32_t nflush = 0;
-        auto bload = [&](uint32_t j, uint32_t kb, i2v (&b)[8]) {
+        uint32_t mad_A = 0u, mad_Bc = 0u;
+        D::mad_ab(c, mad_A, mad_Bc);
+        constexpr Form ff_cf{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
+        const r4d_iqr_gf32 cf_ptr = (r4d_iqr_gf32)uniform((const float*)(c.S + cf_off(ff_cf, c.N, (int64_t)c.nkb * 128)));
+        auto bload = [&](uint32_t j, uint32_t kb, i2v (&b)[8], float& sv) {
+            const uint8_t* xp;
+            if constexpr (XO) {
+                xp = (const uint8_t*)(X + (size_t)(tok_v[j] * x_ld + fk0 + kb * kBlock));
+                sv = XS[(size_t)(tok_v[j] * xs_ld + (kb >> ash))];
+            } else {
+                xp = (const uint8_t*)(xrow[j] + kb * kBlock);
+                sv = xsr[j][kb >> ash];
+            }
 #pragma unroll
             for (uint32_t ks = 0; ks < 8; ++ks) {
-                uint2 v;
-                if constexpr (XO) v = *(const uint2*)(X + (size_t)(xo[j] + kb * kBlock + ks * kK));
-                else              v = *(const uint2*)(xrow[j] + kb * kBlock + ks * kK);
+                const uint2 v = *(const uint2*)(xp + ks * kK);
                 b[ks][0] = (int)v.x;
                 b[ks][1] = (int)v.y;
             }
         };
-        /* The weight and the first tile's activation fragments are asked for a unit ahead (16-token
-         * tile: 2-3 % behind without), each further tile's before the WMMA steps of the tile
-         * before it. */
+        /* For packed prefill (XO: NT > 4), omit the 16-VGPR bn[8] prefetch buffer and issue
+         * bq[0] just before rows_mad + frag (~250 cycles of pure VALU/LDS hide L2 latency),
+         * freeing 16 VGPRs so 3..6-bit NT=8/12 run spill-free. */
         typename D::Raw cur = D::fetch(c, rt, kph, lane, kph < c.nkb), nxt;
-        i2v bq[2][8], bn[8];
-        if (kph < c.nkb) bload(0u, kph, bq[0]);
+        i2v bq[2][8];
+        [[maybe_unused]] i2v bn[XO ? 1 : 8];
+        float xsv_q[2];
+        [[maybe_unused]] float xsv_n = 0.0f;
+        if constexpr (!XO) {
+            if (kph < c.nkb) bload(0u, kph, bq[0], xsv_q[0]);
+        }
         for (uint32_t kb = kph; kb < c.nkb; kb += KW) {
             if (kb + KW < c.nkb) {
                 nxt = D::fetch(c, rt, kb + KW, lane, true);
-                bload(0u, kb + KW, bn);
+                if constexpr (!XO) bload(0u, kb + KW, bn, xsv_n);
             }
+            if constexpr (XO) bload(0u, kb, bq[0], xsv_q[0]);
             uint32_t w[16];
-            D::rows(cur, c, 1.0f, w);
+            D::rows_mad(cur, mad_A, mad_Bc, w);
             Stage8 a8[2];
             frag(w, s_tr + wave * kTrBytes, lane, a8);
-            const float fb = fold_f32<F>(c, row0, kb);
+            const float fb = cf_ptr[kb];
 #pragma unroll
             for (uint32_t j = 0; j < NT; ++j) {
                 if (j * kRows < nrows) {
-                    if (j + 1u < NT && (j + 1u) * kRows < nrows) bload(j + 1u, kb, bq[(j + 1u) & 1u]);
+                    if (j + 1u < NT && (j + 1u) * kRows < nrows)
+                        bload(j + 1u, kb, bq[(j + 1u) & 1u], xsv_q[(j + 1u) & 1u]);
                     f8v raw = __builtin_bit_cast(f8v, (i8v)(kRbBias));
 #pragma unroll
                     for (uint32_t ks = 0; ks < kBlock / kK; ++ks)
                         raw = mma_i8(frag_of(a8[ks / 4u], ks % 4u), bq[j & 1u][ks], raw);
-                    float xsv;
-                    if constexpr (XO) xsv = XS[(size_t)(xso[j] + (kb >> ash))];
-                    else              xsv = xsr[j][kb >> ash];
-                    const float sb = fb * xsv;
+                    const float sb = fb * xsv_q[j & 1u];
                     corr[j] += sb;
 #pragma unroll
                     for (uint32_t t = 0; t < 8; ++t)
@@ -608,8 +672,11 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
                 nflush = 0;
             }
             cur = nxt;
+            if constexpr (!XO) {
 #pragma unroll
-            for (uint32_t ks = 0; ks < 8; ++ks) bq[0][ks] = bn[ks];
+                for (uint32_t ks = 0; ks < 8; ++ks) bq[0][ks] = bn[ks];
+                xsv_q[0] = xsv_n;
+            }
         }
     }
 #pragma unroll
@@ -655,15 +722,15 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
     /* A wave whose tile is all of its K (KW 1) takes TPW tiles in turn: the run search and the
      * rows above are paid once for them, which a narrow-K projection (two or three units a tile)
      * otherwise pays as a third of its work. */
-    for (uint32_t tw = 0; tw < TPW; ++tw) tile((blockIdx.y * RTB + rtb) * TPW + tw);
+    for (uint32_t tw = 0; tw < TPW; ++tw) tile((by * RTB + rtb) * TPW + tw);
 }
 
 /* The kernel around the body, whose blocks return where their work ends: CH `r4dchain` is the
  * chained form (r4d_chain.h), every block waiting before its first read and adding once after
- * its last write. Eight token tiles a block hold 237 registers: six waves a SIMD. */
+ * its last write. Eight token tiles a block hold <200 registers under rows_mad: seven waves a SIMD. */
 template <class F, uint32_t KW, uint32_t RTB, bool MAP, uint32_t NT, uint32_t TPW, class CH,
           bool PK = false, bool PAIRS = false>
-__global__ __launch_bounds__(KW * RTB * kWave) R4D_WAVES(NT > 4u ? 6 : 8)
+__global__ __launch_bounds__(KW * RTB * kWave) R4D_WAVES(NT >= 10u ? 6 : (NT > 4u ? 7 : 8))
 void moe_iqr_kernel(R4D_MOEIQR_PARAMS) {
     if (CH::on) r4d_chain_wait();
     moe_iqr_body<F, KW, RTB, MAP, NT, TPW, PK, PAIRS>(X, XS, c_0, c_1, c_2, c_3, sorted, off, Y, map,
@@ -835,10 +902,11 @@ constexpr uint32_t kOneWaveMinRows = 20;
 #define R4D_MOEIQR_FORMS(X)                                                                       \
     X(2, 15) X(2, 16) X(3, 16) X(4, 16) X(5, 16) X(6, 16)
 
-/* The forms the packed map's grid is built for: the 4-bit, 2^16-state one (Qwen3.8-Flash-Next's
- * gate_up) and the 3-bit one (Hy4-flash's gate_up, 1536 rows by K 1536 at TP2). */
+/* The forms the packed map's grid is built for: all 3- to 6-bit 2^16-state computed-trellis
+ * forms (Hy4-flash 3-bit, Qwen3.8-Flash-Next 4-bit, Qwen4-35B-A3B 5/6-bit IQ5R/IQ6R, ERNIE 3..6-bit). */
 constexpr bool pack_map_form(uint32_t bits, uint32_t L) {
-    return L == 16u && (bits == 3u || bits == 4u);
+    return (L == 16u && bits >= 3u && bits <= 6u) ||
+           (bits == 2u && (L == 15u || L == 16u));
 }
 
 struct Launch {
@@ -849,10 +917,11 @@ struct Launch {
     uint16_t* y;
     uint32_t* map;
     uint32_t T, N, n_expert, inv_k, x_ld, xs_ld, y_ld, mode, run_tiles, inv_ft;
-    uint32_t gx, nkb;
+    uint32_t gx, nkb, pack_tiles;
     uint32_t dispatch_rows; /* one-token routed-row count for stable verification */
-    bool packed;  /* the map is the packed one, at kPackTiles token tiles a block */
-    bool chain;   /* the chained form (r4d_chain.h) */
+    bool packed;   /* the map is the packed one, at pack_tiles token tiles a block */
+    bool dec_map;  /* compact 16-row run map inside the decode band (c=4/c=8) */
+    bool chain;    /* the chained form (r4d_chain.h) */
     bool dot_wide; /* deterministic: the one-token accumulation at every decode length */
 };
 
@@ -870,9 +939,13 @@ static inline long long pack_cap_split(long long T, long long n_expert) {
 template <class F>
 int launch_form(const Launch& g, RadStream stream) {
     int rc;
+    const bool yfast = (g.mode & 32u) != 0u;
+    auto make_grid = [&](uint32_t ny) -> dim3 {
+        return yfast ? dim3(ny, g.gx) : dim3(g.gx, ny);
+    };
 #define R4D_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, ch_, pairs_)                                     \
     rc = R4D_EMIT(stream, (moe_iqr_kernel<F, kw_, rtb_, map_, nt_, tpw_, ch_, false, pairs_>),    \
-                  dim3(g.gx, g.N / (16u * rtb_ * tpw_)), dim3(kw_ * rtb_ * kWave), 0, g.x, g.xs,  \
+                  make_grid(g.N / (16u * rtb_ * tpw_)), dim3(kw_ * rtb_ * kWave), 0, g.x, g.xs,   \
                   g.c[0], g.c[1], g.c[2], g.c[3], g.sorted, g.off, g.y, (const uint32_t*)g.map,   \
                   g.T, g.N / (g.mode >> 8), g.n_expert, g.inv_k, g.x_ld, g.xs_ld, g.y_ld, g.mode, \
                   g.run_tiles, g.inv_ft)
@@ -906,12 +979,22 @@ int launch_form(const Launch& g, RadStream stream) {
     if (g.map && g.packed) {
         /* the packed map's grid, the forms built with it (see moe_iqr_launch) */
         rc = R4D_NO(RAD_E_UNSUPPORTED);
-        if constexpr (pack_map_form(F::B, F::L))
-            rc = R4D_EMIT(stream, (moe_iqr_kernel<F, 1u, 4u, true, kPackTiles, 1u, R4dUnchained, true>),
-                          dim3(g.gx, g.N / 64u), dim3(4u * kWave), 0, g.x, g.xs, g.c[0], g.c[1],
-                          g.c[2], g.c[3], g.sorted, g.off, g.y, (const uint32_t*)g.map, g.T,
-                          g.N / (g.mode >> 8), g.n_expert, g.inv_k, g.x_ld, g.xs_ld, g.y_ld, g.mode,
-                          g.run_tiles, g.inv_ft);
+        if constexpr (pack_map_form(F::B, F::L)) {
+#define R4D_MOEIQR_PK(nt_)                                                                        \
+            rc = R4D_EMIT(stream, (moe_iqr_kernel<F, 1u, 4u, true, nt_, 1u, R4dUnchained, true>), \
+                          make_grid(g.N / 64u), dim3(4u * kWave), 0, g.x, g.xs, g.c[0], g.c[1],   \
+                          g.c[2], g.c[3], g.sorted, g.off, g.y, (const uint32_t*)g.map, g.T,      \
+                          g.N / (g.mode >> 8), g.n_expert, g.inv_k, g.x_ld, g.xs_ld, g.y_ld,      \
+                          g.mode, g.run_tiles, g.inv_ft)
+            if (g.pack_tiles == 10u) R4D_MOEIQR_PK(10u);
+            else                     R4D_MOEIQR_PK(kPackTiles);
+#undef R4D_MOEIQR_PK
+        }
+    } else if (g.map && g.dec_map) {
+        /* Brilliance: two weight tiles a wave on kTwoTileMaxUnits' narrow K only (draft-042b's
+         * measurement); upstream takes them below eight units. The same bytes either way. */
+        if (g.nkb <= kTwoTileMaxUnits && (g.N % 128u) == 0u) R4D_MOEIQR_GO(1u, 4u, true, 1u, 2u);
+        else                                  R4D_MOEIQR_GO(1u, 4u, true, 1u, 1u);
     }
     else if (g.map)                R4D_MOEIQR_GO(1u, 4u, true, kMapTiles, 1u);
     else if (dot_wide && rtb2)     R4D_MOEIQR_PAIRS(4u, 2u);
@@ -1055,23 +1138,45 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
     g.mode = (a_sorted ? 1u : 0u) | cshift << 1 | (a_group == 2 * (long long)kBlock ? 8u : 0u) |
              (parity_rows ? 16u : 0u) | (uint32_t)parts << 8;
 
+    /* Compact 16-row run map inside the decode band: precomputing the live run list once cuts
+     * per-block find_run overhead on batched decode and 512-expert top_k>=16 verify steps. */
+    const long long dec_map_min = (n_expert >= 512 && top_k >= 16) ? 64 : 240;
     if (band) {
-        g.map = nullptr;
-        /* The runs' 16-row tiles, numbered in expert order from each run's own first row: a run of
-         * r rows is ceil(r / 16) tiles, and a run of one row is one, so the T rows over at most
-         * min(T, n_expert) experts make at most (T + 15 * min(T, n_expert)) / 16 tiles. One block
-         * past them zeroes the dropped slots' rows. */
-        g.gx = parity_rows ? g.T : (uint32_t)((T + (kRows - 1) * std::min(T, n_expert)) / kRows + 1);
-        /* The band's one launch has a chained form; the run map's two launches stay plain. */
-        g.chain = r4d_geti_or(a, "chain", 0) != 0;
         g.dot_wide = r4d_geti_or(a, "dot_wide", 0) != 0;
+        const long long dcap = r4d_moe_blockmap_cap(T, n_expert, kRows);
+        /* Brilliance: never for the parity grid (one block a sorted slot, the one-token
+         * arithmetic), and plain: upstream #1225's chained run map is not taken (hipnative never
+         * chains). The map's entries are the run-tile grid's below, each run's 16-row tiles from
+         * its own first row. */
+        if (!parity_rows && !g.dot_wide && dec_map_min > 0 && T >= dec_map_min &&
+            (N / 16) % 4 == 0 && a->scratch &&
+            a->scratch_bytes >= r4d_moe_blockmap_bytes(dcap)) {
+            g.map = (uint32_t*)a->scratch;
+            g.chain = false;
+            const int rc = r4d_moe_blockmap_emit(stream, g.off, g.n_expert, g.T, kRows,
+                                                 (uint32_t)dcap, g.map);
+            if (rc != RAD_OK) return rc;
+            g.dec_map = true;
+            g.gx = (uint32_t)dcap;
+            g.mode |= 64u;
+        } else {
+            g.map = nullptr;
+            /* The runs' 16-row tiles, numbered in expert order from each run's own first row: a
+             * run of r rows is ceil(r / 16) tiles, and a run of one row is one, so the T rows over
+             * at most min(T, n_expert) experts make at most (T + 15 * min(T, n_expert)) / 16
+             * tiles. One block past them zeroes the dropped slots' rows. */
+            g.gx = parity_rows ? g.T
+                               : (uint32_t)((T + (kRows - 1) * std::min(T, n_expert)) / kRows + 1);
+            /* The band's one launch has a chained form; the run map's two launches stay plain. */
+            g.chain = r4d_geti_or(a, "chain", 0) != 0;
+        }
     } else {
         g.dot_wide = false;
         long long cap = r4d_moe_blockmap_cap(T, n_expert, kRows * kMapTiles);
         if (!a->scratch || a->scratch_bytes < r4d_moe_blockmap_bytes(cap))
             return R4D_NO(RAD_E_SCRATCH);
         g.map = (uint32_t*)a->scratch;
-        /* The packed map: the forms built with it (the 3-bit and 4-bit 2^16-state ones, see
+        /* The packed map: the forms built with it (3- to 6-bit 2^16-state ones, see
          * pack_map_form), from kPackMinRowsPerExpert rows an expert or as pinned, where the rows'
          * 32-bit offsets reach all of the activation and the scratch holds its entries (an expert
          * at most one per 128 rows begun and one for its dot remainder, and the tail). */
@@ -1086,11 +1191,13 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
                        (1ull << 32) &&
                    (unsigned long long)Ms * (unsigned long long)as_ld < (1ull << 32) &&
                    a->scratch_bytes >= r4d_moe_blockmap_bytes(capp);
+        const uint32_t auto_pt = (fm.bits != 2u && K >= 1024 && T >= n_expert * 64) ? 10u : kPackTiles;
+        g.pack_tiles = (pin == kPackTiles) ? kPackTiles : auto_pt;
         int rc;
         if (g.packed) {
             cap = capp;
             rc = R4D_EMIT(stream, moe_iqr_packmap_kernel, dim3(1), dim3(256), 0, g.off, g.n_expert,
-                          g.T, kRows * kPackTiles, (uint32_t)cap, g.map, g.sorted,
+                          g.T, kRows * g.pack_tiles, (uint32_t)cap, g.map, g.sorted,
                           split_on ? (const int32_t*)split->data : nullptr, (uint32_t)top_k);
         } else {
             rc = r4d_moe_blockmap_emit(stream, g.off, g.n_expert, g.T, kRows * kMapTiles,
@@ -1099,6 +1206,18 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         if (rc != RAD_OK) return rc;
         g.gx = (uint32_t)cap;
     }
+    /* Y-fastest dispatch (all N-tiles of one expert run together on adjacent CUs, keeping each
+     * expert's 64-512 KiB activation slice hot in L2 instead of re-reading X across all
+     * experts per N-tile; bit-identical). RADIANCE_MOE_IQR_YFAST: 0=off, 1=prefill map (default),
+     * 2=prefill+all decode, 3=prefill+dec_map only. */
+    static const int yfast_mode = []() {
+        const char* s = std::getenv("RADIANCE_MOE_IQR_YFAST");
+        if (!s || !*s) return 1;
+        return std::atoi(s);
+    }();
+    if (g.gx <= 65535u &&
+        ((yfast_mode == 1 && !band) || yfast_mode == 2 || (yfast_mode == 3 && (!band || g.dec_map))))
+        g.mode |= 32u;
 
     int rc = R4D_NO(RAD_E_DTYPE);
 #define R4D_MOEIQR_CASE(b_, l_)                                                                   \
@@ -1117,7 +1236,10 @@ int64_t moe_iqr_scratch(const RadArgs* a) {
     const long long M        = r4d_geti_or(a, "M", 0);
     if (n_expert <= 0 || n_expert > (long long)kMaxExpert || top_k <= 0 || M <= 0) return 0;
     const long long T = M * top_k;
-    if (r4d_moe_in_decode_band(T, n_expert)) return 0;
+    if (r4d_moe_in_decode_band(T, n_expert)) {
+        if (T >= 128) return r4d_moe_blockmap_bytes(r4d_moe_blockmap_cap(T, n_expert, kRows));
+        return 0;
+    }
     /* the run map's entries or the packed map's, whichever are more */
     return r4d_moe_blockmap_bytes(std::max(r4d_moe_blockmap_cap(T, n_expert, kRows * kMapTiles),
                                            pack_cap_split(T, n_expert)));
