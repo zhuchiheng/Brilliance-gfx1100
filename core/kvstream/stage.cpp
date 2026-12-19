@@ -151,7 +151,7 @@ static bool ring_prefill_from_mirror(Ctx* c, KVPoolBinding* kb, const RadKVStrea
 static bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, StageSrc* o);
 static bool dma_stage(Ctx* c);
 static bool arm_and_submit(Ctx* c, StageState& st, int group, int layer, const StageSrc& s,
-                           void* mark);
+                           void* mark, int slot);
 
 /* A view switch alone leaves the ring intact. Before a store or DMA can alias its bytes,
  * clear both directions and CLOCK state. Even a store with no slot_block operand can write
@@ -183,8 +183,8 @@ static int begin_stage_write(Ctx* c, KVPoolBinding& kb, const RadKVStream* ks, u
             /* Upstream's covered prefill reset also clears the handoff lists, so the covered
              * pass restores its own prefix (via copy_runs/stage_runs) instead of the previous
              * pass's. */
-            kb->stage_dirty = false;
-            kb->handoff_runs.clear();
+            kb.stage_dirty = false;
+            kb.handoff_runs.clear();
         }
     }
     remember_stage(kb, pass_id);
@@ -306,7 +306,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
             kb->handoff_runs.clear();
         } else if (kb->depth == 1 && b->draft_pass == 0) {
             /* Leave untouched groups alone. A zero-history pass still clears at its first store. */
-            if (dma_stage(c) && st.pipe.inflight < 0) {
+            if (dma_stage(c)) {
                 /* Pre-stage the first bound layer at pass start so its host->VRAM stage copy
                  * overlaps behind earlier layers instead of stalling at the first streamed layer. */
                 int first = -1;
@@ -314,19 +314,28 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                     if (c->kv_layer_index((int)b->kv[i].group, l) >= 0) { first = l; break; }
                 if (first >= 0 && stage_src(c, (int)b->kv[i].group, &b->kv[i], first, &st.src) &&
                     st.src.bytes > 0) {
-                    if (!st.pipe.done && rad_event_create_local(&st.pipe.done) < 0)
-                        st.pipe.done = nullptr;
-                    /* The next dispatch after rad_ride must be the arm, never a map clear.
-                     * Once cleared we owe a refill even if the ride fails. An already dirty
-                     * group keeps the prior pass's runs until a new list is submitted. */
-                    if (st.pipe.done && !kb->stage_dirty &&
-                        begin_stage_write(c, *kb, ks, st.pass_id) < 0) continue;
-                    void* mark = nullptr;
-                    if (st.pipe.done && rad_ride(c->stream(), &mark) == RAD_OK) {
-                        if (arm_and_submit(c, st, (int)b->kv[i].group, first, st.src, mark))
-                            remember_stage(*kb, st.pass_id);
-                        else
-                            rad_ride_release(mark, nullptr, 0);
+                    /* GFX1100-FORK: this branch came in with upstream's single-pipe rewrite; with
+                     * the shipped dual stripe it must take the stripe `first` lands on, the same
+                     * parity kvstage_run uses below, and skip when that stripe is already busy. */
+                    const int64_t li0 = c->kv_layer_index((int)b->kv[i].group, first);
+                    const bool dual = kb->stage.depth >= 2;
+                    const int slot = (dual && li0 >= 0) ? (int)(li0 % kb->stage.depth) : 0;
+                    StagePipe& q = st.pipe[slot];
+                    if (q.inflight < 0) {
+                        if (!q.done && rad_event_create_local(&q.done) < 0)
+                            q.done = nullptr;
+                        /* The next dispatch after rad_ride must be the arm, never a map clear.
+                         * Once cleared we owe a refill even if the ride fails. An already dirty
+                         * group keeps the prior pass's runs until a new list is submitted. */
+                        if (q.done && !kb->stage_dirty &&
+                            begin_stage_write(c, *kb, ks, st.pass_id) < 0) continue;
+                        void* mark = nullptr;
+                        if (q.done && rad_ride(c->stream(), &mark) == RAD_OK) {
+                            if (arm_and_submit(c, st, (int)b->kv[i].group, first, st.src, mark, slot))
+                                remember_stage(*kb, st.pass_id);
+                            else
+                                rad_ride_release(mark, nullptr, 0);
+                        }
                     }
                 }
             }
@@ -984,7 +993,7 @@ int kvstage_run(Ctx* c, int group, int layer, bool after) {
         for (int i = 0; i < b->n_kv_groups; ++i)
             if ((int)b->kv[i].group == group) { kvb = &b->kv[i]; break; }
     if (!kvb || !kvb->stream) return 0;
-    const KVPoolBinding* kb = c->kv_binding(group);
+    KVPoolBinding* kb = c->kv_binding(group);   /* GFX1100-FORK merge: begin_stage_write mutates */
     if (!kb || !kb->has_stage || kb->depth < 1) return 0;
 
     StageState& st = *stage_state(c, true);
