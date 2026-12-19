@@ -1,7 +1,10 @@
 # Radiance-Looper
 
-The source pin below describes upstream, not DLL compatibility. Rebuild Windows plugins with
-the matching [Brilliance SDK ABI 1](../../win/PLUGINS.md) on Radiance ABI 50.
+## Windows integration
+
+Brilliance builds revision `51df99a0` as a separate plugin for the
+[Windows SDK ABI 2](../../win/PLUGINS.md) and Radiance ABI 51. The three opt-in profiles live
+in `win/profiles/`. Build both DLLs with the matching Brilliance SDK.
 
 - Upstream: adamczhang/Radiance-Looper, https://github.com/adamczhang/Radiance-Looper (Apache-2.0, a
   fork of radiance). Modes: alesha-pro's recurrent two-pass adapter on Qwen3.8-Flash-Next
@@ -38,6 +41,9 @@ shared blocks still need `rad_loop_hook.h` for the stock expansions of their inl
 Brilliance's own: `CMakeLists.txt` (this folder), this file, the two stock seams, the private
 `looper_impl.inc.h`, and the tests `loop_fingerprint.py` (the Windows port of
 upstream's `loop_fingerprint.sh`), `loop_stock_source.py` and `loop_stock_home.py`.
+Also Brilliance's: `arch/qwen4exp_fp8/loop/tests/ref/`, the numpy reference that writes
+`loop_module_test`'s goldens (upstream ships neither the goldens nor their generator; `ref/README.md`
+has the provenance).
 Not taken: upstream's `tests/arch_test_stream_stubs.cpp` and `loop_fingerprint.sh`.
 
 ## Changes from upstream, one line each
@@ -50,7 +56,7 @@ Taken unchanged at the port: `loopk/` (all six files), `loop_adapter.cpp`, `loop
   folder level here. Path only.
 - loopk/cascade_kernels.hip: refuse a step of more than 65535 rows (grid.y) with RAD_E_SHAPE, as
   tests/gpu_kernel_audit.py requires.
-- ABI stays 50 (upstream 51). Upstream's `RadBatch::reasoning_h` field became two additive host
+- Both projects use ABI number 51 with different layouts. The fork's `RadBatch::reasoning_h` field became two additive host
   functions, `abi/rad_reasoning_rows.h` (`rad_declare_reasoning_rows`, `rad_batch_reasoning_rows`),
   served by core/build/rad_builder.cpp, core/sched/batch.cpp and core/rad_core.h. cascade.h and
   cascade.inc.h read the mask through them. Reason: the stock plugins and the ABI layout table stay
@@ -67,6 +73,9 @@ Taken unchanged at the port: `loopk/` (all six files), `loop_adapter.cpp`, `loop
   only, both tests use unbuffered stdout: the UCRT rejects a zero-sized line buffer at startup.
 - loop_qwen4exp.inc.h: the missing-kernel message names `kernels\loopk.dll` of the looper home.
 - The `RADIANCE_DRAFTER=mtp` benchmark switch is left out.
+- tests/loop_tests.cmake: the fixture `loop_module_golden` writes the goldens into the build tree
+  from tests/ref/ when LOOP_TEST_ADAPTER is set and LOOP_TEST_GOLDEN is not, so loop_module_test
+  runs instead of skipping.
 - tests/loop_tests.cmake: Brilliance's test registration (the three stock tests above, the Windows
   fingerprint script); tests/loop_graph_test.cpp: the refusal above and the `looper-mode: off`
   declare on the kit's own meta.

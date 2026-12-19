@@ -22,10 +22,11 @@ from goose_context import ChatContext, compacted_control_rows
 from goose_conversation import Conversation
 from goose_events import Projection, items, message_id, native_key, obj, reconcile
 from goose_extensions import AGENT_MODE, CHAT_MODE, CHAT_MODE_DROPS
+from goose_computer_use import KEY as COMPUTER_USE
 from goose_models import (LOCAL_PROVIDER, PROVIDER_COMPLETIONS, PROVIDER_ROOT, RELAY_KEY, UNBOUND_RELAY_KEY,
                           Relay, Selection, applied, configure, write_relay)
 from goose_sessions_store import Locator, SessionStores, StoreBusy
-from goose_settings import GooseSettings, safe_config
+from goose_settings import MODES, GooseSettings, safe_config
 from goose_tools import Elicitation, FORM_METHOD
 from user_data import atomic_bytes, checked_path
 
@@ -65,6 +66,7 @@ class GooseChat:
         self.lock = threading.RLock()
         self.revision = 0
         self.current = None
+        self.approval_mode = None
         self.recipe_opening = None
         self.parked = {}
         self.composer = Composer(self)
@@ -92,8 +94,10 @@ class GooseChat:
                     self.workers.remove(threading.current_thread())
 
         thread = threading.Thread(target=run, daemon=True)
-        self.workers.add(thread)
-        thread.start()
+        with self.lock:
+            # shutdown() must never see a worker that it cannot join yet.
+            thread.start()
+            self.workers.add(thread)
 
     def touch(self):
         self.revision += 1
@@ -109,10 +113,23 @@ class GooseChat:
             self.history.recipe_sources = frozenset(self.parked)
         return session
 
+    def release_unused_sources(self):
+        # Only the active Return chain can reach parked clients. Keep nested ancestors.
+        keep = set()
+        source = self.current.recipe_source if self.current else None
+        while source in self.parked and source not in keep:
+            keep.add(source)
+            source = self.parked[source].recipe_source
+        for ident in self.parked.keys() - keep:
+            self.worker(self.take_recipe_source(ident).close)
+
     def bind(self, model, key, context, workspace=None, record=None, local=True, provider=LOCAL_PROVIDER, vision=False,
              media=(), *, engine_generation=None, setup=None, client_handlers=None, relay=None, if_empty=False,
-             mode=CHAT_MODE):
+             mode=CHAT_MODE, source=None):
         with self.lock:
+            if source is not None and (source["revision"] != self.revision
+                                       or source["session"] != (self.current.id if self.current else None)):
+                raise GooseError("The current chat changed. Review it before continuing from History.")
             if not self.command:
                 raise GooseError(self.missing)
             if if_empty and self.current:
@@ -122,26 +139,24 @@ class GooseChat:
             if record and self.current and self.current.id == record["id"]:
                 if (self.current.state != "failed" and self.current.engine_generation == engine_generation):
                     return
-                if self.current.operating or self.current.busy:
-                    raise GooseError("Wait for this conversation to finish before rebinding.")
+            if self.current and self.current.busy:
+                raise GooseError("Wait for the current reply to finish before opening another chat.")
             parked = self.parked.get(record["id"]) if record else None
             if parked and parked.state == "ready" and not parked.model_blocked and (
                     not local or parked.engine_generation == engine_generation and not parked.engine_unavailable):
-                self.reset()
-                self.current = self.take_recipe_source(parked.id)
-                self.touch()
+                self.reset(next_session=parked)
                 return
-            predecessor = self.reset()
-            if parked:
-                self.take_recipe_source(parked.id)
-                self.worker(parked.close)
             session = Session(self, model, key, context, workspace, record, local, provider, vision, media,
                               engine_generation=engine_generation, setup=setup, client_handlers=client_handlers,
                               relay=relay, mode=mode)
-            self.current = session
-            self.touch()
+            # Keep Return available if opening the replacement fails. A stale
+            # parked target must itself close before its store can be rebound.
+            if self.current:
+                session.recipe_source = (parked or self.current).recipe_source
+            predecessor = self.reset(next_session=session)
             session.opening.clear()
             self.worker(session.open_after, predecessor, parked.closed if parked else None)
+            return session.id
 
     def expire(self):
         # History writes journal entries before hiding expired/deleted records.
@@ -154,6 +169,7 @@ class GooseChat:
             self.worker(self.collect)
 
     def collect(self):
+        done = False
         try:
             while True:
                 with self.lock:
@@ -164,12 +180,15 @@ class GooseChat:
                     if not self.cleanup_requested:
                         self.collecting = False
                         self.cleanup_idle.set()
+                        done = True
                         return
         except (OSError, ValueError) as error:
-            with self.lock:
-                self.collecting = False
-                self.cleanup_idle.set()
             print(f"Could not reconcile Goose history cleanup: {error}", file=sys.stderr)
+        finally:
+            if not done:
+                with self.lock:
+                    self.collecting = False
+                    self.cleanup_idle.set()
 
     @contextmanager
     def store_client(self, store_id, *, branch_local=False, **acp_options):
@@ -215,10 +234,12 @@ class GooseChat:
         with self.lock:
             if self.current and self.current.id == chat_id:
                 raise GooseError("Start a new chat or stop the model before deleting the open chat.")
-            if parked := self.take_recipe_source(chat_id):
-                self.worker(parked.close)
             try:
                 self.history.delete(chat_id)
+                if parked := self.take_recipe_source(chat_id):
+                    self.worker(parked.close)
+                    self.release_unused_sources()
+                    self.touch()
                 self.composer.states.pop(chat_id, None)
             except sqlite3.Error as error:
                 raise GooseError(f"Could not delete the saved chat: {error}") from error
@@ -245,10 +266,13 @@ class GooseChat:
                 session.operating = False
                 self.touch()
 
-    def reset(self):
+    def reset(self, *, next_session=None):
         with self.lock:
             session = self.current
             if not session:
+                if next_session:
+                    self.current = next_session
+                    self.touch()
                 return None
             session.cancel()
             self.composer.turn_finished(session, normal=False)
@@ -257,7 +281,10 @@ class GooseChat:
             if session.busy and not session.replacement:
                 session.retire_context()
                 session.archive(interrupted=True)
-            self.current = None
+            if next_session and self.parked.get(next_session.id) is next_session:
+                self.take_recipe_source(next_session.id)
+            self.current = next_session
+            self.release_unused_sources()
             self.touch()
             self.worker(session.close)
             return session.closed
@@ -296,11 +323,6 @@ class GooseChat:
         with self.lock:
             self.composer.closed = True
             self.reset()
-            for session in self.parked.values():
-                self.worker(session.close)
-            self.parked.clear()
-            if self.history:
-                self.history.recipe_sources = frozenset()
             self.composer.states.clear()
         while True:
             with self.lock:
@@ -314,13 +336,60 @@ class GooseChat:
         with self.lock:
             session = self.current
             if (session and session.local and session.relay_enabled and session.state == "ready"
-                    and not session.model_switching
+                    and not session.model_switching and not session.policy_error
                     and not session.engine_unavailable and not session.model_blocked
                     and token.isascii() and secrets.compare_digest(session.token, token)
                     and (session.engine_generation is None or engine_generation is None
                          or session.engine_generation == engine_generation)):
                 return session
         return None
+
+    def update_approval(self, body):
+        mode = body.get("mode")
+        if not isinstance(mode, str) or mode not in MODES:
+            raise ValueError("Choose a Goose mode.")
+        with self.lock:
+            active = self.current
+            if self.recipe_opening:
+                raise GooseError("Wait for recipe setup before changing tool approval.")
+            if not active:
+                # Serialize the global-only write with the first bind.
+                self.settings.update(body, None)
+                self.record_approval(mode)
+                return
+            if active.busy or active.operating or active.state != "ready":
+                self.composer.pause(active, "Tool approval was not changed. Review the queue before sending.")
+                raise GooseError("Tool approval was not saved. Wait for this chat to be idle and try again.")
+
+        def apply(session):
+            with self.lock:
+                session.approval_error = "Tool approval is unverified. Save tool approval again before sending."
+                session.approval_notice.clear()
+                self.composer.pause(session, "Review the queue after changing tool approval.")
+            result = session.acp.request("session/set_mode", {"sessionId": session.session_id, "modeId": mode}, 12)
+            # A mode notification may arrive just after the acknowledgement.
+            if "currentModeId" not in result:
+                session.approval_notice.wait(1)
+            with self.lock:
+                if not session.approval_notice.is_set() and result.get("currentModeId") == mode:
+                    session.projection.mode["currentModeId"] = mode
+                elif not session.approval_notice.is_set() or result.get("currentModeId", mode) != mode:
+                    raise GooseError(session.approval_error)
+                if session.state != "ready" or session.projection.mode.get("currentModeId") != mode:
+                    raise GooseError(session.approval_error)
+            self.settings.update(body, None)
+            with self.lock:
+                self.record_approval(mode)
+                if session.state != "ready" or session.projection.mode.get("currentModeId") != mode:
+                    raise GooseError(session.approval_error)
+                session.approval_error = ""
+
+        self.idle(apply, chat_id=active.id)
+
+    def record_approval(self, mode):
+        self.approval_mode = mode
+        for parked in self.parked.values():
+            parked.approval_error = "Tool approval changed. Save tool approval again before sending."
 
     def set_mode(self, chat_id, mode):
         """Switch the open chat between Chat and Agent, from its next message."""
@@ -390,6 +459,8 @@ class Session:
         self.token = secrets.token_urlsafe(32)
         self.id = record["id"] if record else chat_id or secrets.token_hex(16)
         self.existing = record is not None
+        self.recipe_origin = bool(record and record.get("recipe_origin"))
+        self.recipe_detached = bool(self.recipe_origin and record.get("recipe_detached"))
         self.recipe_source = None
         self.recipe_instructions = ""
         self.title = record["title"] if record else None
@@ -436,11 +507,15 @@ class Session:
         self.projection = self.new_projection()
         self.context_view = ChatContext()
         self.live_extensions = {}
+        self.computer_use_error = ""
         self.extension_failures = set()
         self.extension_error = ""
         self.extension_revision = 0
         # The setup of each default extension Chat mode removed, so a switch to Agent can add it back.
         self.mode_restore = {}
+        self.mode_error = ""
+        self.approval_notice = threading.Event()
+        self.approval_error = ""
         self.extension_tools = []
         self.tool_permission_error = {}
         self.provider_registry = ""
@@ -506,6 +581,7 @@ class Session:
                 provider=self.provider, local=self.local, effort=self.effort, needs_provider=False,
                 title=self.title if not self.existing and self.generation == 0 else None,
                 private_form_tools=True if self.private_form_results else sorted(self.private_form_tools),
+                recipe_origin=self.recipe_origin, recipe_detached=self.recipe_detached,
                 native_rows=list(self.projection.rows.values()), edit_draft=self.edit_draft, mode=self.mode)
             self.generation += int(commit and not pending)
             if self.title is None:
@@ -514,6 +590,10 @@ class Session:
         except (OSError, ValueError, sqlite3.Error) as error:
             self.error = f"Could not save local chat history: {error}"
             print(self.error, file=sys.stderr)
+
+    @property
+    def policy_error(self):
+        return self.approval_error or self.mode_error or self.computer_use_error
 
     def attachment_types(self):
         types = list(self.media)
@@ -537,10 +617,14 @@ class Session:
                 "model_context": self.context if self.local else None, "mode": self.mode,
                 "generation": self.generation, "failure": self.failure, "operating": self.operating,
                 "extension_revision": self.extension_revision, "extension_error": self.extension_error,
+                "computer_use": COMPUTER_USE in self.live_extensions,
+                "policy_error": self.policy_error, "mode_error": self.mode_error,
                 "composer": self.chat.composer.snapshot(self),
                 "engine_unavailable": self.engine_unavailable, "model_blocked": self.model_blocked,
                 "recipe_source": self.recipe_source if self.recipe_source in self.chat.parked else None,
                 "recipe_instructions": self.recipe_instructions,
+                "recipe_active": self.recipe_origin and not self.recipe_detached,
+                "recipe_detached": self.recipe_detached,
                 "elicitation": deepcopy(self.elicitation.snapshot()),
                 "editable_context": bool(self.locator and self.session_id),
                 "edit_draft": deepcopy(self.edit_draft),
@@ -566,12 +650,21 @@ class Session:
         for predecessor in predecessors:
             if predecessor:
                 predecessor.wait()
-        self.open()
+        self.open(new_binding=True)
 
     def opening_active(self):
         return self.chat.current is self or self.chat.recipe_opening is self
 
-    def open(self, *, require_resume=False):
+    def detach_recipe(self, params=None):
+        # Approval was for a single native session. Never replay its setup or prompt.
+        self.recipe_detached = True
+        self.recipe_instructions = ""
+        self.mode = CHAT_MODE
+        self.mode_restore.clear()
+        if params is not None:
+            params["_meta"] = {"enabledExtensions": []}
+
+    def open(self, *, require_resume=False, new_binding=False):
         acp = None
         try:
             with self.chat.lock:
@@ -637,10 +730,14 @@ class Session:
                 self.staging = {}
             hello = initialize(acp, recipe_parameters=PREFIX + "session/recipe/request-params" in self.client_handlers,
                                form_elicitation=True)
+            acp.computer_use_forms = obj(hello.get("agentInfo")).get("version") == "1.62.0"
             capabilities = obj(obj(hello.get("agentCapabilities")).get("promptCapabilities"))
             params = {"cwd": str(self.workspace), "mcpServers": []}
             if self.resume_id:
                 params["sessionId"] = self.resume_id
+            elif self.recipe_origin:
+                with self.chat.lock:
+                    self.detach_recipe(params)
             method = "session/load" if self.resume_id else "session/new"
             launch = self.launch_setup if not self.resume_id else None
             run_setup = getattr(launch, "request", None)
@@ -658,6 +755,8 @@ class Session:
                 with self.chat.lock:
                     self.staging.clear()
                     self.resume_id = None
+                    if self.recipe_origin:
+                        self.detach_recipe(params)
                     self.context_reset = True
                     for row in self.messages:
                         row.update(display_only=True, context_retired=True)
@@ -674,8 +773,11 @@ class Session:
             if verified:
                 options = configure(acp, session_id, options, expected)
                 result["configOptions"] = options
+            fresh_after_recipe = self.recipe_detached and not self.resume_id
             live_extensions, extension_failures, extension_error = self.chat.settings.extensions.initial(
                 acp, session_id, result)
+            if fresh_after_recipe and (extension_error or extension_failures or live_extensions):
+                raise GooseError("Goose could not verify an empty extension set for the fresh chat.")
             if (self.mode == CHAT_MODE and not self.launch_setup
                     and any(key in live_extensions for key in CHAT_MODE_DROPS)):
                 # Each open, also a History reopen: Goose may restore a loaded session's saved extensions.
@@ -690,12 +792,18 @@ class Session:
                     self.session_id = session_id
                     self.locator = Locator(self.store_id, session_id)
                     self.live_extensions = live_extensions
+                    self.computer_use_error = ""
                     self.extension_failures = extension_failures
                     self.extension_error = extension_error
+                    if self.mode == CHAT_MODE and not self.launch_setup:
+                        self.mode_error = extension_error
                     self.tool_permission_error.clear()
                     self.extension_revision += 1
                     projection = self.staging.pop(session_id, None) or self.new_projection()
                     projection.setup(result)
+                    if (self.chat.approval_mode and not self.launch_setup
+                            and projection.mode.get("currentModeId") != self.chat.approval_mode):
+                        self.approval_error = "Tool approval is unverified. Save tool approval again before sending."
                     if verified:
                         projection.options(options)
                     if chosen := applied(options):
@@ -708,6 +816,9 @@ class Session:
                     self.transport_images = capabilities.get("image") is True
                     self.accepts_images = self.vision and self.transport_images
                     self.accepts_text_files = capabilities.get("embeddedContext") is True
+                    if new_binding and self.recipe_source:
+                        self.recipe_source = None
+                        self.chat.release_unused_sources()
                     self.state = "ready"
                     self.failure = ""
                     if self.chat.current is self and not self.operating:
@@ -754,19 +865,33 @@ class Session:
         Goose's instructions change with the tools."""
         if mode not in (CHAT_MODE, AGENT_MODE):
             raise ValueError("Choose Chat or Agent.")
-        if self.launch_setup:
+        if self.launch_setup or (self.recipe_origin and not self.recipe_detached):
             raise ValueError("A recipe chat keeps its own extensions.")
-        if mode == self.mode:
+        if mode == self.mode and not self.mode_error:
             return
         extensions = self.chat.settings.extensions
-        live = extensions.session_entries(self.acp, self.session_id)
+        with self.chat.lock:
+            self.mode_error = "Goose could not verify the tools for this chat."
+        try:
+            live = extensions.session_entries(self.acp, self.session_id)
+        except GooseError:
+            live, error = extensions.after_failure(self.acp, self.session_id, self.mode_error)
+            self.apply_live(live, error=error)
+            raise GooseError(error) from None
         if mode == CHAT_MODE:
+            if COMPUTER_USE in live:
+                # Never put the interactive grant in the Agent restore set.
+                live, error = extensions.drop(self.acp, self.session_id, (COMPUTER_USE,), live)
+                if error:
+                    self.apply_live(live, error=error)
+                    raise GooseError(error)
             live, error = extensions.drop(self.acp, self.session_id, CHAT_MODE_DROPS, live, self.mode_restore)
         else:
             live, error = extensions.restore(self.acp, self.session_id, CHAT_MODE_DROPS, live, self.mode_restore,
                                              installed)
-        if not error:
-            with self.chat.lock:
+        with self.chat.lock:
+            self.mode_error = error
+            if not error:
                 self.mode = mode
                 # History remembers the latest mode.
                 self.archive(commit=False)
@@ -788,6 +913,8 @@ class Session:
             self.extension_revision += 1
             if verified:
                 self.extension_failures.discard(verified)
+                if verified == COMPUTER_USE:
+                    self.computer_use_error = ""
             self.extension_tools = [self.cleaned(item["name"], 256) for item in tools[:512]
                                     if isinstance(item, dict) and isinstance(item.get("name"), str)
                                     ] if isinstance(tools, list) else []
@@ -843,13 +970,16 @@ class Session:
                 self.release()
             self.closed.set()
 
+    def inference_block(self):
+        if self.engine_unavailable or self.model_blocked:
+            return "Choose and apply a ready model before sending another message."
+        return self.policy_error or next(iter(self.tool_permission_error.values()), "")
+
     def prompt(self, text, files=(), *, file_refs=(), conversation_edit=False):
         if self.state != "ready" or self.busy or (self.operating and not conversation_edit):
             raise GooseError("Wait for Goose to be ready or for the current turn to finish.")
-        if self.engine_unavailable or self.model_blocked:
-            raise GooseError("Choose and apply a ready model before sending another message.")
-        if self.tool_permission_error:
-            raise GooseError(next(iter(self.tool_permission_error.values())))
+        if reason := self.inference_block():
+            raise GooseError(reason)
         if self.edit_draft and not conversation_edit:
             raise GooseError("Retry or discard the replacement draft before sending another prompt.")
         self.error = self.stop_reason = ""
@@ -1022,6 +1152,8 @@ class Session:
         self.chat.touch()
 
     def retire_context(self):
+        if self.recipe_origin:
+            self.detach_recipe()
         self.retired_id = self.session_id
         self.session_id = self.resume_id = None
         self.locator = None
@@ -1192,6 +1324,12 @@ class Session:
         message = self.projection.apply(method, update, self.user_message if self.busy else None)
         if kind == "status_message":
             view.status(self, self.projection.status[-1])
+        if kind == "current_mode_update":
+            self.approval_notice.set()
+            if not isinstance(update.get("currentModeId"), str):
+                self.projection.mode.pop("currentModeId", None)
+            if self.chat.approval_mode and update.get("currentModeId") != self.chat.approval_mode:
+                self.approval_error = "Tool approval changed. Save tool approval again before sending."
         if kind == "config_option_update" and not self.operating:
             actual = applied(self.projection.config_options)
             if actual and (actual.provider, actual.model) != (self.provider, self.model):
@@ -1256,6 +1394,9 @@ class Session:
     def switch_model(self, selected, relay, media, check_binding, refresh=None):
         with self.chat.lock:
             previous = self.selection()
+            if (COMPUTER_USE in self.live_extensions and
+                    (previous.provider, previous.model) != (selected.provider, selected.model)):
+                raise GooseError("Remove Computer Use in Extensions before switching models or providers.")
             previous_relay = self.relay
             previous_media = self.attachment_types()
             previous_unavailable = self.engine_unavailable

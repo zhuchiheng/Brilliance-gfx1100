@@ -762,8 +762,7 @@ endif()
 #   only thin wrappers over encoders their makers license: h264_amf (AMD's hardware encoder,
 #   through the AMF runtime the AMD driver installs) and h264_mf (Windows Media Foundation's).
 #   The package ships no H.264 encoder implementation of its own: no libopenh264, no x264, no
-#   other hardware H.264 encoder and no other video encoder. The owner's decisions of 2026-11-18
-#   (PLAN.md, decision log).
+#   other hardware H.264 encoder and no other video encoder (decided 2026-11-18).
 # - Video generation (core/mm/mp4.cpp, the /v1/videos writer) also needs the native aac encoder
 #   for its soundtrack and the mp4 muxer (FFmpeg's mov muxer); the RGB24 -> YUV420P conversion is
 #   swscale's.

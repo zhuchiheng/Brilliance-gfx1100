@@ -9,6 +9,9 @@
 #include "device.h"
 #if defined(_WIN32)
 #include "device/pin_snapshot.h"
+#include "tower_pin.h"
+#include "brt/card_attempt_monitor.h"
+#include "brt/device_binding.h"
 #endif
 #include "aql.h"
 #include "directio.h"
@@ -57,6 +60,7 @@ void device_set_error(const char* f, ...) {
 
 /* ------------------------------------------------------------------ selection */
 
+#if !defined(_WIN32)
 /* The startup line's list of every visible device by index and arch. A machine may report more
  * devices than accelerators: an APU shows up beside discrete cards and claims system RAM as
  * "VRAM". The arch tells them apart. Filtering is the engine's decision (via rad_dev_props). */
@@ -98,30 +102,8 @@ static void warn_cwsr_off() {
 static DeviceBackend g_host_beside_hip;
 #endif
 
-#if defined(_WIN32)
-/* Brilliance: dev_host_only (device.h). Read once, by select_backend. */
-static std::atomic<bool> g_host_only{false};
-void dev_host_only() { g_host_only.store(true, std::memory_order_release); }
-#endif
-
 static const DeviceBackend* select_backend() {
-#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP && defined(_WIN32)
-    /* Brilliance: Windows has no HSA queues, so no AQL backend (aql.cpp is left out of the build);
-     * the native HIP backend runs on the HIP runtime's own streams. A plugin's device code
-     * registers with amdhip64 itself there, so the host backend beside it has no code count. */
-    if (g_host_only.load(std::memory_order_acquire)) {
-        RAD_INFO("device: this process uses no GPU (dev_host_only) -- the host backend, HIP not asked");
-    } else if (const DeviceBackend* b = hipnative_backend_if_present()) {
-        RAD_INFO("device: native HIP backend, %d device(s) [%s]", b->count(),
-                 device_inventory(b).c_str());
-        return b;
-    } else {
-        RAD_INFO("device: built with HIP but no device is visible -- using the host backend");
-    }
-    g_host_beside_hip = *host_backend();
-    const DeviceBackend* b = &g_host_beside_hip;
-    (void)warn_cwsr_off;   /* a Linux amdgpu module parameter */
-#elif defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
     if (const DeviceBackend* b = aql_backend_if_present()) {
         RAD_INFO("device: AQL backend, %d device(s) [%s]", b->count(),
                  device_inventory(b).c_str());
@@ -148,17 +130,32 @@ static inline const DeviceBackend* dev() {
     return g_backend;
 }
 
-bool        device_is_host()      { return std::strcmp(dev()->name, "host") == 0; }
+bool device_is_host() { return std::strcmp(dev()->name, "host") == 0; }
+#else
+void dev_host_only() { brl::brt::require_host(); }
+static inline const DeviceBackend* dev() { return brl::brt::device().ops; }
+bool device_is_host() { return !brl::brt::device().gpu; }
+#endif
 const char* device_backend_name() { return dev()->name; }
 
 #if defined(_WIN32)
 hb::Snapshot device_pin_snapshot() {
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
-    if (std::strcmp(device_backend_name(), "hipnative") == 0) return hipnative_pin_snapshot();
+    if (brl::brt::device().gpu) return brt_pin_snapshot();
 #endif
     hb::Snapshot machine;
     machine.shared_budget = hb::Bytes::unbounded();
     return machine;
+}
+
+/* pin_snapshot.h. Reads the selection, never makes it: before the first device access, on the host
+ * backend and in a build without HIP the answer is inactive (no figure), never zeros. */
+PinCounters device_pin_counters() {
+#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+    const auto* binding = brl::brt::bound_device();
+    if (binding && binding->gpu) return brt_pin_counters();
+#endif
+    return PinCounters{};
 }
 #endif
 
@@ -193,7 +190,13 @@ Ledger g_ledger[4];        /* indexed by RAD_MEM_*; rad_dev_alloc bounds the kin
 /* Each live allocation's size, so rad_dev_free (which has none) takes it back off the ledger's
  * bytes: pinned ranges are freed and taken again during bring-up, and the pin-cap check reads the
  * ledger as what the process holds. Allocations are rare, never per step. */
-struct LiveAlloc { int64_t bytes; int kind; int owner; int device; };
+struct LiveAlloc {
+    int64_t bytes;
+    int kind, owner, device;
+#if defined(_WIN32) && defined(BRL_BRT_THREADED) && BRL_BRT_THREADED
+    uint64_t serial = 0; // nonzero only for a private TowerExclusive allocation
+#endif
+};
 /* Device bytes each engine holds on each card (dev_owner_bytes): its rad_dev_alloc allocations and
  * its elastic ranges' backing. */
 std::mutex                               g_owner_mu;
@@ -212,12 +215,15 @@ void ledger_add(void* p, int64_t bytes, int kind, int owner, int device) {
     std::lock_guard<std::mutex> lk(g_ledger_mu);
     g_ledger_live[p] = LiveAlloc{ bytes, kind, owner, device };
 }
-/* The allocation's bytes, or 0 when the ledger does not know it. */
+/* The allocation's bytes, 0 when unknown, -1 for a protected Windows tower. */
 int64_t ledger_drop(void* p) {
     if (!p) return 0;
     std::lock_guard<std::mutex> lk(g_ledger_mu);
     const auto it = g_ledger_live.find(p);
     if (it == g_ledger_live.end()) return 0;
+#if defined(_WIN32) && defined(BRL_BRT_THREADED) && BRL_BRT_THREADED
+    if (it->second.serial) return -1; // never consume a private ticket through the void ABI
+#endif
     const int64_t bytes = it->second.bytes;
     g_ledger[it->second.kind].bytes.fetch_sub(bytes, std::memory_order_relaxed);
     if (it->second.kind == RAD_MEM_DEVICE) owner_add(it->second.owner, it->second.device, -bytes);
@@ -288,6 +294,53 @@ const char* kind_name(int kind) {
 }
 
 }  /* namespace */
+
+#if defined(_WIN32) && defined(BRL_BRT_THREADED) && BRL_BRT_THREADED
+void* tower_pin::allocate(int64_t bytes, int owner, uint64_t serial) {
+#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+    if (owner <= 0 || owner != engine_owner() || !serial || bytes <= 0) return nullptr;
+    // W5 requires the already-selected native backend. No bootstrap or host fallback.
+    auto* p = native_alloc(brl::brt::bound_ops(), bytes, owner, serial);
+    if (!p) return nullptr;
+    constexpr int kind = RAD_MEM_HOST_MAPPED;
+    try {
+        std::lock_guard<std::mutex> lock(g_ledger_mu);
+        if (!g_ledger_live.try_emplace(p, LiveAlloc{bytes, kind, owner, t_device, serial}).second) {
+            // Conflicting ownership. Neither occupant is safe to release.
+            brl::brt::attempt_monitor::report("tower_collision", RAD_E_STATE);
+            return nullptr;
+        }
+        g_ledger[kind].bytes.fetch_add(bytes, std::memory_order_relaxed);
+        g_ledger[kind].count.fetch_add(1, std::memory_order_relaxed);
+    } catch (...) {
+        // Never published. Only the native record exists.
+        brl::brt::attempt_monitor::report("tower_ledger", RAD_E_NOMEM);
+        (void)native_release({p, bytes, kind, owner, serial});
+        throw;
+    }
+    return p;
+#else
+    (void)bytes; (void)owner; (void)serial;
+    return nullptr;
+#endif
+}
+
+bool tower_pin::release(const Ticket& t) noexcept {
+#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+    try {
+        if (retire(g_ledger_live, g_ledger_mu, t, engine_owner(), native_release, [](int64_t n) {
+                g_ledger[RAD_MEM_HOST_MAPPED].bytes.fetch_sub(n, std::memory_order_relaxed);
+            })) return true;
+    } catch (...) {
+        // Never fall back to a pointer-only free, including during unwinding.
+    }
+#else
+    (void)t;
+#endif
+    brl::brt::attempt_monitor::report("tower_release", RAD_E_STATE);
+    return false;
+}
+#endif
 
 void rad_dev_on_free(void (*fn)(const void* base, int64_t bytes)) {
     if (!fn) return;
@@ -911,6 +964,13 @@ void* rad_dev_alloc(int64_t bytes, int kind) {
 }
 void  rad_dev_free(void* p, int kind) {
     const int64_t bytes = rad::ledger_drop(p);
+#if defined(_WIN32) && defined(BRL_BRT_THREADED) && BRL_BRT_THREADED
+    if (bytes < 0) {
+        brl::brt::attempt_monitor::report("tower_void_free", RAD_E_STATE);
+        RAD_WARN("rad_dev_free(%p): private tower requires a checked release", p);
+        return;
+    }
+#endif
     /* Run rad_plugin_freed hooks BEFORE returning the device VA to the allocator, so another
      * thread cannot reuse `p` and populate fresh plugin state before our eviction hook runs. */
     if (p && bytes > 0 && kind == RAD_MEM_DEVICE) {
@@ -1153,6 +1213,22 @@ int rad_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStre
     for (int i = 0; i < n; ++i) RAD_TRY(dev()->memcpy_async(segs[i].dst, segs[i].src, segs[i].bytes, s));
     return RAD_OK;
 }
+int rad_memcpy_list_event(const RadCopySeg* segs, int n, unsigned flags, const RadEvent* after,
+                          int n_after, const RadEvent* done, int n_done, RadStream s) {
+    if (const auto f = dev()->memcpy_list_event) {
+        const int rc = f(segs, n, flags, after, n_after, done, n_done, s);
+        if (rc != RAD_E_UNSUPPORTED) return rc;
+    }
+    int rc = RAD_OK;
+    for (int i = 0; rc >= 0 && i < n_after; ++i) rc = rad_event_wait(s, after[i]);
+    if (rc >= 0) rc = rad_memcpy_list_async(segs, n, flags, s);
+    /* Recorded after a failed wait or list too: a caller polling them must not be left waiting. */
+    for (int i = 0; i < n_done; ++i) {
+        const int er = rad_event_record(done[i], s);
+        if (rc >= 0) rc = er;
+    }
+    return rc;
+}
 int rad_link_hold(RadStream s, int on) {
     if (const auto f = dev()->link_hold) return f(s, on);
     return RAD_OK;
@@ -1168,8 +1244,7 @@ void rad_dev_peer_launch(int on) {
 /* Brilliance: device.h. Only the native HIP backend batches; any other submits as it launches. */
 void rad_dev_submit(RadStream s) {
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
-    const rad::DeviceBackend* b = dev();
-    if (s && b->name && std::strcmp(b->name, "hipnative") == 0) rad::hipnative_submit(s);
+    if (s && brl::brt::device().gpu) rad::brt_submit(s);
 #else
     (void)s;
 #endif
@@ -1177,8 +1252,7 @@ void rad_dev_submit(RadStream s) {
 /* Brilliance: device.h. Only the native HIP backend keeps an op log. */
 void rad_dev_note_launch(RadStream s, const char* op, const char* kernel) {
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
-    const rad::DeviceBackend* b = dev();
-    if (s && b->name && std::strcmp(b->name, "hipnative") == 0) rad::hipnative_note_launch(s, op, kernel);
+    if (s && brl::brt::device().gpu) rad::brt_note_launch(s, op, kernel);
 #else
     (void)s; (void)op; (void)kernel;
 #endif
@@ -1186,8 +1260,7 @@ void rad_dev_note_launch(RadStream s, const char* op, const char* kernel) {
 /* Brilliance: device.h. Only the native HIP backend limits what a process pins. */
 int64_t rad_dev_pin_limit(void) {
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
-    const rad::DeviceBackend* b = dev();
-    if (b->name && std::strcmp(b->name, "hipnative") == 0) return rad::hipnative_pin_limit();
+    if (brl::brt::device().gpu) return rad::brt_pin_limit();
 #endif
     return -1;
 }
@@ -1225,6 +1298,10 @@ int rad_xp_list(int device, void* mark, int n, const uint64_t* src, const uint64
 int64_t rad_xp_behind(int device) {
     if (const auto f = dev()->xp_behind) return f(device);
     return 0;
+}
+int rad_xp_after(int device, RadEvent ev) {
+    if (const auto f = dev()->xp_after) return f(device, ev);
+    return RAD_E_UNSUPPORTED;
 }
 void* rad_dev_alloc_uncached(int64_t bytes) {
     if (const auto f = dev()->alloc_uncached) return f(bytes);

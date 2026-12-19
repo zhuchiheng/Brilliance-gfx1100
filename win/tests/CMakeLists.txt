@@ -40,11 +40,12 @@ set_tests_properties(serve_service_test PROPERTIES LABELS unit TIMEOUT 120
 # -Port and -ApiKey as radiance's own reader applies them over any profile layout; the cards by PCI
 # bus, the integrated GPU hidden by default; -Background -Log with a bare name. The HIP runtime is
 # never asked (BRILLIANCE_SERVE_TEST_DEVICES is the device table); radiance runs as --check, and once
-# with HIP_VISIBLE_DEVICES=-1 on a model that is not there (loopback port 18375).
+# with HIP_VISIBLE_DEVICES=-1 on a model that is not there (loopback port 18375). It starts a
+# powershell.exe for every case, which a loaded machine slows most: TIMEOUT 600 (2026-12-14, from 300).
 add_test(NAME serve_launcher_test
          COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
                  -File "${CMAKE_CURRENT_SOURCE_DIR}/serve_launcher_test.ps1" -Exe "$<TARGET_FILE:radiance>")
-set_tests_properties(serve_launcher_test PROPERTIES LABELS unit TIMEOUT 300
+set_tests_properties(serve_launcher_test PROPERTIES LABELS unit TIMEOUT 600
   ENVIRONMENT "BRILLIANCE_SERVE_TEST_DEVICES=0:33:1,1:6:0,2:3:0,3:9:0,4:32:0;HIP_VISIBLE_DEVICES=-1")
 
 # win\tools\serve-bg.ps1 refuses a bin, profile or log path holding '!' or '%' (cmd /v:on would expand
@@ -64,14 +65,27 @@ add_test(NAME serve_hip_probe_test
                  -File "${CMAKE_CURRENT_SOURCE_DIR}/serve_hip_probe_test.ps1")
 set_tests_properties(serve_hip_probe_test PROPERTIES LABELS unit TIMEOUT 120)
 
+# BRT W1: win\serve.ps1, -Setup and the card list (libexec\settings.ps1) take the private runtime
+# selector (BRL_BRT_PRIVATE_IMPL, win\brt\brt.h) as radiance does, before any radiance process: unset
+# and reference unchanged and handed on as they are; a value radiance refuses stops every command that
+# starts one, first, with the reason, the value unprinted; a value changed later in the launcher, a
+# profile line or -Env naming it, and a probe radiance refused stop it too. Each case is a PowerShell of
+# its own with a radiance.cmd stub as radiance and the probe: no radiance, HIP runtime, card or server.
+add_test(NAME serve_selector_test
+         COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+                 -File "${CMAKE_CURRENT_SOURCE_DIR}/serve_selector_test.ps1")
+set_tests_properties(serve_selector_test PROPERTIES LABELS unit TIMEOUT 600
+  ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
+
 # Issue #22: serve.ps1's card probe and tools\stop-server.ps1, each in a hidden PowerShell with its
 # output to files (as the validation kit runs them), start a stand-in radiance that carries the
 # internet zone mark (a package unpacked from a downloaded ZIP) without waiting on a hidden security
 # warning. .cmd stand-ins; no card, and the HIP runtime is never loaded. Skips (77) without NTFS streams.
+# Each script gets 120 s before it counts as stalled (the script says why): TIMEOUT 300.
 add_test(NAME zone_mark_launch_test
          COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
                  -File "${CMAKE_CURRENT_SOURCE_DIR}/zone_mark_launch_test.ps1")
-set_tests_properties(zone_mark_launch_test PROPERTIES LABELS unit TIMEOUT 150 SKIP_RETURN_CODE 77)
+set_tests_properties(zone_mark_launch_test PROPERTIES LABELS unit TIMEOUT 300 SKIP_RETURN_CODE 77)
 
 # radiance's own subcommands for what the scripts compiled into PowerShell before (issue #7):
 # --list-cards with no card shown (count 0), its --out/--for-pid file; --send-ctrl-break's command
@@ -81,6 +95,22 @@ add_test(NAME radiance_subcommands_test
          COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
                  -File "${CMAKE_CURRENT_SOURCE_DIR}/radiance_subcommands_test.ps1" -Exe "$<TARGET_FILE:radiance>")
 set_tests_properties(radiance_subcommands_test PROPERTIES LABELS unit TIMEOUT 180)
+
+# radiance --list-cards and the runtime host's private selector (BRT W1, core/main.cpp): the real
+# radiance.exe, one process a case. The reference (unset or `reference`) answers byte for byte on
+# stdout and in --out's file; a value it does not take and `candidate` are refused with exit 2
+# before the command line and before any HIP call, nothing printed or written; malformed command
+# lines get the usage; --send-ctrl-break and --service-config are untouched by a refused selector.
+# HIP hidden; in a HIP build the cases that would ask the HIP runtime are skipped, so no card or
+# HIP runtime is ever asked.
+add_test(NAME list_cards_selector_cli_test
+         COMMAND ${CMAKE_COMMAND}
+                 "-DEXE=$<TARGET_FILE:radiance>"
+                 "-DWORK=${CMAKE_BINARY_DIR}/tmp/list_cards_selector_cli_test"
+                 "-DHIP=$<BOOL:${RAD_HIP_FOUND}>"
+                 -P "${CMAKE_CURRENT_SOURCE_DIR}/list_cards_selector_cli_test.cmake")
+set_tests_properties(list_cards_selector_cli_test PROPERTIES LABELS unit TIMEOUT 120
+  ENVIRONMENT "HIP_VISIBLE_DEVICES=-1;ROCR_VISIBLE_DEVICES=99")
 
 # serve.ps1's answers for removed profiles and deprecated containers (by file name, repository, a
 # synthetic .rad header, a block-FP8 config.json, a -Fetch line), and every shipped profile left
@@ -107,6 +137,31 @@ add_test(NAME plan_only_cli_test
 set_tests_properties(plan_only_cli_test PROPERTIES LABELS unit TIMEOUT 30
   ENVIRONMENT "BRILLIANCE_DEVICE=host;HIP_VISIBLE_DEVICES=-1;RADIANCE_HOST_DEVICES=1")
 
+# radiance --ppc-advise's command line (core/main.cpp), on the refusals it makes before the advisor
+# reads the machine: no --config (with and without --json), a profile of two models in either
+# order, and no folder after the flag. Host backend, HIP hidden, no model, no card.
+add_test(NAME ppc_advise_cli_test
+         COMMAND ${CMAKE_COMMAND}
+                 "-DEXE=$<TARGET_FILE:radiance>"
+                 "-DWORK=${CMAKE_BINARY_DIR}/tmp/ppc_advise_cli_test"
+                 -P "${CMAKE_CURRENT_SOURCE_DIR}/ppc_advise_cli_test.cmake")
+set_tests_properties(ppc_advise_cli_test PROPERTIES LABELS unit TIMEOUT 30
+  ENVIRONMENT "BRILLIANCE_DEVICE=host;HIP_VISIBLE_DEVICES=-1;RADIANCE_HOST_DEVICES=1")
+
+# rad-convert --gpus on Windows (tools/rad_convert.cpp, host-only conversion): refused
+# with exit 2 and its reason wherever it stands on the command line, with or without a list, and
+# beside --cpu; nothing is written. HIP hidden, and no model: the input does not exist. A command
+# line with no -o is the control: exit 2 without the --gpus reason.
+if(TARGET rad-convert)
+  add_test(NAME rad_convert_gpus_cli_test
+           COMMAND ${CMAKE_COMMAND}
+                   "-DEXE=$<TARGET_FILE:rad-convert>"
+                   "-DWORK=${CMAKE_BINARY_DIR}/tmp/rad_convert_gpus_cli_test"
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/rad_convert_gpus_cli_test.cmake")
+  set_tests_properties(rad_convert_gpus_cli_test PROPERTIES LABELS unit TIMEOUT 30
+    ENVIRONMENT "HIP_VISIBLE_DEVICES=-1;ROCR_VISIBLE_DEVICES=99;RADIANCE_HOME=${CMAKE_BINARY_DIR}/tmp/rad_convert_gpus_cli_test/home")
+endif()
+
 # serve.ps1 on a profile of several models (profiles\sandbox.yaml): the entries needing more cards
 # than radiance will see are dropped and named, and radiance reads a copy without them. The HIP
 # runtime is never asked; radiance runs as --check only.
@@ -120,12 +175,13 @@ set_tests_properties(serve_sandbox_test PROPERTIES LABELS unit TIMEOUT 300
 # Python's standard library; skipped, 77, without python.exe): the plan before a transfer, a fresh
 # destination, a warm cache, a cut transfer resumed by the next run and, try by try, within a run, a
 # repo of several containers, and the verified file served with no edit to the profile. Fixture
-# bytes only; radiance runs as --check. About 60 s, most of it hfget's 5 s between tries on the cut
-# transfers.
+# bytes only; radiance runs as --check. About 2 minutes alone (118 s, 2026-12), much of it
+# hfget's 5 s between tries on the cut transfers and a powershell.exe start for every fetch, which a
+# loaded machine stretches: TIMEOUT 900 (2026-12-14, from 300).
 add_test(NAME fetch_launch_test
          COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
                  -File "${CMAKE_CURRENT_SOURCE_DIR}/fetch_launch_test.ps1" -Exe "$<TARGET_FILE:radiance>")
-set_tests_properties(fetch_launch_test PROPERTIES LABELS unit TIMEOUT 300 SKIP_RETURN_CODE 77)
+set_tests_properties(fetch_launch_test PROPERTIES LABELS unit TIMEOUT 900 SKIP_RETURN_CODE 77)
 
 # win\tools\build-identity.ps1 on fixture headers: the "build identity:" line win\build.ps1 prints
 # after a build, by which the release's G1.build gate binds a build log to its candidate. No build.
@@ -133,6 +189,19 @@ add_test(NAME build_identity_test
          COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
                  -File "${CMAKE_CURRENT_SOURCE_DIR}/build_identity_test.ps1")
 set_tests_properties(build_identity_test PROPERTIES LABELS unit TIMEOUT 60
+  ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
+
+if(TARGET libr3d)
+  add_test(NAME rdna3_swift_profile_test
+           COMMAND $<TARGET_FILE:radiance> --config "${CMAKE_SOURCE_DIR}/win/rdna3/swift-iq8r-512k-c4096.yaml" --check)
+  set_tests_properties(rdna3_swift_profile_test PROPERTIES LABELS unit TIMEOUT 60
+    ENVIRONMENT "HIP_VISIBLE_DEVICES=-1")
+endif()
+
+add_test(NAME setup_gpu_targets_test
+         COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+                 -File "${CMAKE_CURRENT_SOURCE_DIR}/setup_gpu_targets_test.ps1")
+set_tests_properties(setup_gpu_targets_test PROPERTIES LABELS unit TIMEOUT 60
   ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
 
 # win\tools\msvc-toolset.ps1, which win\setup.ps1 uses to choose the MSVC toolset, against fake
@@ -219,11 +288,13 @@ if(RAD_PYTHON3)
   # win\tools\speedcard.py, the speed card's helper: SSE parsing, the steady-window total, the stop rule
   # (a gain under 10%, a refusal), the plan, the derived profile and the report, and its ladder against
   # a fake streaming server. Loopback only. Kept out of the public source like the A/B bench, so the
-  # test is registered only beside it.
+  # test is registered only beside it. About 13 s alone and 16 s with the CPU twice oversubscribed (its
+  # ladder streams last about a second each, so that late thread starts do not move a level's
+  # total): TIMEOUT 120.
   if(EXISTS ${CMAKE_SOURCE_DIR}/win/tools/speedcard.py)
     add_test(NAME speedcard_test
              COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_SOURCE_DIR}/win/tools/speedcard_test.py)
-    set_tests_properties(speedcard_test PROPERTIES LABELS unit TIMEOUT 60
+    set_tests_properties(speedcard_test PROPERTIES LABELS unit TIMEOUT 120
                          ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
   endif()
 
@@ -261,6 +332,10 @@ if(RAD_PYTHON3)
   add_test(NAME pipe_proxy_test
            COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/pipe_proxy_test.py)
   set_tests_properties(pipe_proxy_test PROPERTIES LABELS unit TIMEOUT 60)
+  # Mock ACP sessions and a single-use Windows launch grant, without DSH.
+  add_test(NAME goose_computer_use_test COMMAND ${RAD_PYTHON3} -B ${CMAKE_CURRENT_SOURCE_DIR}/goose_computer_use_test.py)
+  set_tests_properties(goose_computer_use_test PROPERTIES LABELS unit TIMEOUT 120)
+
   # The Desktop Dashboard, host only (no radiance, no network): package.ps1's Dashboard file list covers
   # every module it imports and every asset its page loads; Discover's Hub filter, caps, cache and fit
   # hints against recorded Hub answers (its browser arm runs only with BRILLIANCE_COMPOSER_TEST_CHROME);
@@ -269,9 +344,9 @@ if(RAD_PYTHON3)
   # Profile and settings selection: fit hints for capped and unsized profiles, one profile per shared
   # file, pipeline profiles, the GPU count, remembered load settings, Goose's default model.
   # BetterBench: held scheduler admission, the direct path, results, and benchmark_cli's summary.json
-  # (the host hardware line from BetterBench 26.12, none from older ones) against a fake package.
+  # (stream updates and optional legacy client hardware) against a fake package.
   foreach(test dashboard_package_files_test dashboard_discover_test dashboard_qol_test
-               dashboard_profile_settings_test dashboard_benchmarks_test)
+               dashboard_profile_settings_test dashboard_benchmarks_test dashboard_model_plugins_test)
     add_test(NAME ${test} COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/${test}.py)
     set_tests_properties(${test} PROPERTIES LABELS unit TIMEOUT 120
       ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
@@ -279,6 +354,12 @@ if(RAD_PYTHON3)
   add_test(NAME dashboard_host_memory_test COMMAND ${RAD_PYTHON3} -B dashboard_host_memory_test.py)
   set_tests_properties(dashboard_host_memory_test PROPERTIES LABELS unit TIMEOUT 120
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
+  # BRT W2: the Desktop's reader of the versioned machine report (core/ppc/supervise.h): legacy and 1.x
+  # reports give the same byte counts, an unsupported major or malformed schema falls back to estimates and
+  # the engine's live admission, a malformed optional fact reads as unknown, and the schema copy matches.
+  add_test(NAME dashboard_machine_report_test COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/dashboard_machine_report_test.py)
+  set_tests_properties(dashboard_machine_report_test PROPERTIES LABELS unit TIMEOUT 120
+    ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
   # Desktop density over the checkout's own profiles: a title and family label for every profile, and in
   # the page (browser arm with BRILLIANCE_COMPOSER_TEST_CHROME) family groups, the pipeline command, short
   # buttons, the scan line, glossary marks and History's titles and load-and-continue.
@@ -312,6 +393,15 @@ add_test(NAME settings_test
                  -File "${CMAKE_CURRENT_SOURCE_DIR}/settings_test.ps1")
 set_tests_properties(settings_test PROPERTIES LABELS unit TIMEOUT 300
   ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
+# The first start of an unpacked copy (win\libexec\settings.ps1): which start is one, the marker only
+# after ready, the Windows Security note once after 20 s of silence and never on a later start or in a
+# redirected output, the Desktop app's decision file, and the watch in its runspace against this
+# console when there is one. No build, no card, no server.
+add_test(NAME first_start_test
+         COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+                 -File "${CMAKE_CURRENT_SOURCE_DIR}/first_start_test.ps1")
+set_tests_properties(first_start_test PROPERTIES LABELS unit TIMEOUT 120
+  ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
 # Issue #22: tools\validate-rdna4.ps1 and serve.ps1 -Setup read a card's PCI bus in any Windows
 # language (DEVPKEY_Device_BusNumber, else the location text: "PCI-Bus 3, ..." in German), and the
 # validation report's server-log excerpts keep the "E " lines a long startup report pushes out of
@@ -336,6 +426,18 @@ add_test(NAME gate_lib_test
                  -File "${CMAKE_CURRENT_SOURCE_DIR}/gate_lib_test.ps1"
                  -Lib "${CMAKE_SOURCE_DIR}/win/tools/gate-lib.ps1")
 set_tests_properties(gate_lib_test PROPERTIES LABELS unit TIMEOUT 120)
+
+# win\tools\test-log.ps1 -Regex, the scheduler's host-target-test runner, and its evidence reader
+# (win\tools\ctest-evidence.ps1) under Windows PowerShell 5.1, against fixture ctest logs (labelled,
+# skipped, not run, failed with long output, no test, missing, stale) and a stub ctest.cmd: the named
+# outcome and "100% tests passed" reach the output ahead of label timing, ctest's exit code is the
+# script's, and the suite form still prints the last 3 lines. No build tree, no real ctest.
+add_test(NAME test_log_test
+         COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+                 -File "${CMAKE_CURRENT_SOURCE_DIR}/test_log_test.ps1"
+                 -Tools "${CMAKE_SOURCE_DIR}/win/tools")
+set_tests_properties(test_log_test PROPERTIES LABELS unit TIMEOUT 120
+  ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
 
 # The process's pinned-memory limit (win/device/pin_ledger.h): BRILLIANCE_PIN_LIMIT_GIB lowers it
 # and is clamped to the shared-memory budget's figure, never raises it. Pure arithmetic on a budget
@@ -396,6 +498,263 @@ set_tests_properties(job_limit_test PROPERTIES
   TIMEOUT 60
   ENVIRONMENT "HIP_VISIBLE_DEVICES=-1;RAD_TEST_STRICT=1;RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
 
+# The runtime host (win/brt/brt.h, BRT W1), with no GPU: its lifecycle against a fake platform, then
+# the real process entry, one case per process because the selector and the device gate are
+# process-wide. The device is reached only through dev_host_only, so HIP is never asked. Each entry
+# sets the private selector itself (empty means unset).
+add_executable(brt_host_test brt_host_test.cpp)
+target_include_directories(brt_host_test PRIVATE "${CMAKE_SOURCE_DIR}/tests")
+target_link_libraries(brt_host_test PRIVATE rad_core)
+target_compile_features(brt_host_test PRIVATE cxx_std_20)
+set_target_properties(brt_host_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+set(_brt_env "HIP_VISIBLE_DEVICES=-1;RAD_TEST_STRICT=1;RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
+foreach(_brt_case
+    "fake|fake_|"
+    "process_order|process_bootstrap_precedes_first_device_access|"
+    "process_late|process_device_first_refuses_late_bootstrap|"
+    "process_duplicate|process_second_host_in_one_process_is_refused|"
+    "process_candidate|process_bootstrap_refuses_selector|candidate"
+    "process_unknown|process_bootstrap_refuses_selector|bogus"
+    "process_gate|process_gate_refuses_candidate_without_bootstrap|candidate")
+  string(REPLACE "|" ";" _brt_case "${_brt_case}")
+  list(GET _brt_case 0 _brt_name)
+  list(GET _brt_case 1 _brt_filter)
+  list(LENGTH _brt_case _brt_len)
+  set(_brt_sel "")
+  if(_brt_len GREATER 2)
+    list(GET _brt_case 2 _brt_sel)
+  endif()
+  add_test(NAME brt_host_${_brt_name}_test COMMAND brt_host_test ${_brt_filter})
+  set_tests_properties(brt_host_${_brt_name}_test PROPERTIES
+    LABELS unit
+    SKIP_RETURN_CODE 77
+    TIMEOUT 60
+    ENVIRONMENT "${_brt_env};BRL_BRT_PRIVATE_IMPL=${_brt_sel}")
+endforeach()
+# The gate ends the process itself (exit 2): the entry passes on the gate's reason and fails on the
+# line the case prints if the process survived the device access.
+set_tests_properties(brt_host_process_gate_test PROPERTIES
+  PASS_REGULAR_EXPRESSION "E brt: BRL_BRT_PRIVATE_IMPL is retired"
+  FAIL_REGULAR_EXPRESSION "BRT GATE DID NOT STOP")
+
+# The runtime host's session ledger (win/brt/ledger.h, BRT W2), with no GPU and no machine reading:
+# every capacity is built by hand, and the host runs on a fake platform, so all cases share one
+# process.
+add_executable(brt_ledger_test brt_ledger_test.cpp)
+target_include_directories(brt_ledger_test PRIVATE "${CMAKE_SOURCE_DIR}/tests")
+target_link_libraries(brt_ledger_test PRIVATE rad_core)
+target_compile_features(brt_ledger_test PRIVATE cxx_std_20)
+set_target_properties(brt_ledger_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME brt_ledger_test COMMAND brt_ledger_test)
+set_tests_properties(brt_ledger_test PROPERTIES
+  LABELS unit
+  SKIP_RETURN_CODE 77
+  TIMEOUT 60
+  ENVIRONMENT "${_brt_env};BRL_BRT_PRIVATE_IMPL=")
+
+# The runtime host's dry plan (win/brt/plan.h, BRT W2) against today's host admission
+# (place/host_admit.h) on the same hand-built snapshots: dense and MoE spill, insufficient capacity,
+# a stale plan rechecked, and a dry run that reserves nothing. No GPU and no machine reading.
+set(_brt_rank_tests brt_tower_pin_test.cpp rank_cpu_test.cpp io_event_test.cpp brt_rank_probe_test.cpp brt_rank_transport_test.cpp brt_rank_session_test.cpp brt_rank_tiers_test.cpp brt_rank_tower_test.cpp brt_rank_backing_test.cpp brt_rank_mover_file_test.cpp brt_rank_ngram_test.cpp brt_rank_page_test.cpp brt_ppc_launch_test.cpp brt_ppc_identity_test.cpp brt_ppc_rank_test.cpp brt_ppc_mailbox_evidence_test.cpp)
+list(APPEND _brt_rank_tests brt_ppc_order_test.cpp brt_ppc_inputs_test.cpp brt_ppc_agreement_test.cpp
+            brt_ppc_consume_test.cpp brt_copy_list_test.cpp)
+# The private qualification job supplies the fixture root explicitly. Public
+# builds have no dependency on machine-specific profiles. Require the complete
+# set when selected, even if an earlier build staged copies of these files.
+set(BRL_PPC_TEST_PROFILES "" CACHE PATH "Optional root of PPC profile test inputs")
+if(NOT "${BRL_PPC_TEST_PROFILES}" STREQUAL "")
+  list(APPEND _brt_rank_tests brt_ppc_profiles_test.cpp)
+  configure_file("w5/deepseek41-1214-2card.yaml" "ppc-fixtures/deepseek41-1214-2card.yaml" COPYONLY)
+  foreach(_fixture IN ITEMS red/ernie55-4card-iq3rs-ppc-dspark-b32.yaml
+                            red/glm53-flash-4card-ppc-decode-mtp-b32.yaml
+                            ernie55-expert-profile.json glm53-expert-profile.json)
+    get_filename_component(_name "${_fixture}" NAME)
+    configure_file("${BRL_PPC_TEST_PROFILES}/${_fixture}" "ppc-fixtures/${_name}" COPYONLY)
+  endforeach()
+endif()
+set_source_files_properties(${_brt_rank_tests} PROPERTIES COMPILE_DEFINITIONS RAD_TEST_NO_MAIN)
+add_executable(brt_plan_test brt_plan_test.cpp ${_brt_rank_tests})
+target_include_directories(brt_plan_test PRIVATE "${CMAKE_SOURCE_DIR}/tests")
+target_link_libraries(brt_plan_test PRIVATE rad_core bcrypt psapi)
+target_compile_features(brt_plan_test PRIVATE cxx_std_20)
+set_target_properties(brt_plan_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+# __FILE__ is remapped for reproducible builds. Stage the actual device constants
+# in the CTest working directory and regenerate when the source changes.
+configure_file("${CMAKE_SOURCE_DIR}/libr4d/r4d_ar_seq.h" r4d_ar_seq.h COPYONLY)
+add_test(NAME brt_plan_test COMMAND brt_plan_test)
+set_tests_properties(brt_plan_test PROPERTIES
+  LABELS unit
+  SKIP_RETURN_CODE 77
+  TIMEOUT 60
+  ENVIRONMENT "${_brt_env};BRL_BRT_PRIVATE_IMPL=")
+
+# The machine portion of a live capture (win/brt/live_machine.h, BRT W2): kept pin inputs, fresh
+# memory, commit and job-object readings, the ticket, unknown against zero and unbounded, against a
+# fake operating system, then one read-only reading of this process. Built from the two sources and
+# brl_os only, not rad_core: no dispatch, no device gate and no HIP.
+add_executable(brt_live_machine_test brt_live_machine_test.cpp
+               "${CMAKE_SOURCE_DIR}/win/brt/live_machine.cpp"
+               "${CMAKE_SOURCE_DIR}/win/brt/live_machine_win32.cpp")
+target_include_directories(brt_live_machine_test PRIVATE "${CMAKE_SOURCE_DIR}/tests" "${CMAKE_SOURCE_DIR}/win")
+target_compile_features(brt_live_machine_test PRIVATE cxx_std_20)
+set_target_properties(brt_live_machine_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME brt_live_machine_test COMMAND brt_live_machine_test)
+set_tests_properties(brt_live_machine_test PROPERTIES
+  LABELS unit
+  SKIP_RETURN_CODE 77
+  TIMEOUT 60
+  ENVIRONMENT "${_brt_env};BRL_BRT_PRIVATE_IMPL=")
+
+# Exercise bus matching and device restoration with a fake probe only.
+add_executable(brt_live_cards_test brt_live_cards_test.cpp)
+target_include_directories(brt_live_cards_test PRIVATE "${CMAKE_SOURCE_DIR}/tests")
+target_link_libraries(brt_live_cards_test PRIVATE rad_core)
+target_compile_features(brt_live_cards_test PRIVATE cxx_std_20)
+set_target_properties(brt_live_cards_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME brt_live_cards_test COMMAND brt_live_cards_test)
+set_tests_properties(brt_live_cards_test PROPERTIES
+  LABELS unit
+  SKIP_RETURN_CODE 77
+  TIMEOUT 60
+  ENVIRONMENT "${_brt_env};BRL_BRT_PRIVATE_IMPL=")
+
+# Exercise all four live readers together with fake inputs. No device is selected.
+add_executable(brt_live_source_test brt_live_source_test.cpp)
+target_include_directories(brt_live_source_test PRIVATE "${CMAKE_SOURCE_DIR}/tests")
+target_link_libraries(brt_live_source_test PRIVATE rad_core)
+target_compile_features(brt_live_source_test PRIVATE cxx_std_20)
+set_target_properties(brt_live_source_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME brt_live_source_test COMMAND brt_live_source_test)
+set_tests_properties(brt_live_source_test PROPERTIES
+  LABELS unit
+  SKIP_RETURN_CODE 77
+  TIMEOUT 60
+  ENVIRONMENT "${_brt_env};BRL_BRT_PRIVATE_IMPL=")
+
+# Check job and process pin readings. Isolate the first device call in its own process.
+add_executable(brt_live_job_room_test brt_live_job_room_test.cpp)
+target_include_directories(brt_live_job_room_test PRIVATE "${CMAKE_SOURCE_DIR}/tests")
+target_link_libraries(brt_live_job_room_test PRIVATE rad_core)
+target_compile_features(brt_live_job_room_test PRIVATE cxx_std_20)
+set_target_properties(brt_live_job_room_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME brt_live_job_room_test COMMAND brt_live_job_room_test)
+set_tests_properties(brt_live_job_room_test PROPERTIES
+  LABELS unit
+  SKIP_RETURN_CODE 77
+  TIMEOUT 60
+  ENVIRONMENT "${_brt_env};BRL_BRT_PRIVATE_IMPL=")
+
+add_executable(brt_live_pins_test brt_live_pins_test.cpp)
+target_include_directories(brt_live_pins_test PRIVATE "${CMAKE_SOURCE_DIR}/tests")
+target_link_libraries(brt_live_pins_test PRIVATE rad_core)
+target_compile_features(brt_live_pins_test PRIVATE cxx_std_20)
+set_target_properties(brt_live_pins_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME brt_live_pins_test COMMAND brt_live_pins_test -process_)
+add_test(NAME brt_live_pins_process_test COMMAND brt_live_pins_test process_)
+set_tests_properties(brt_live_pins_test brt_live_pins_process_test PROPERTIES
+  LABELS unit
+  SKIP_RETURN_CODE 77
+  TIMEOUT 60
+  ENVIRONMENT "${_brt_env};BRL_BRT_PRIVATE_IMPL=")
+
+# Private class F observer. Explicit build only, outside bin/ and CTest.
+if(WIN32 AND RAD_HIP_FOUND)
+  if(BRL_BRT_THREADED)
+    # One private entry, outside bin/ and the install, ALL and CTest sets.
+    add_executable(brt_threaded EXCLUDE_FROM_ALL "${CMAKE_SOURCE_DIR}/win/brt/threaded_main.cpp")
+    target_compile_definitions(brt_threaded PRIVATE BRL_BRT_THREADED=1)
+    # Pin a reviewed, separately built launch authority. Do not learn
+    # the digest from a runtime path or rebuild against a changed file.
+    if(BRL_BRT_W5_BROKER_SHA256)
+      string(LENGTH "${BRL_BRT_W5_BROKER_SHA256}" _w5_length)
+      if(NOT _w5_length EQUAL 64 OR NOT BRL_BRT_W5_BROKER_SHA256 MATCHES "^[0-9a-f]+$")
+        message(FATAL_ERROR "Expected a lowercase SHA-256 digest for the private W5 broker")
+      endif()
+      foreach(_target IN ITEMS brt_threaded rad_core brl_brt brt_plan_test)
+        target_compile_definitions(${_target} PRIVATE BRL_BRT_W5_BROKER_SHA256="${BRL_BRT_W5_BROKER_SHA256}")
+      endforeach()
+    endif()
+    target_link_libraries(brt_threaded PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,rad_core>" bcrypt psapi)
+    set_target_properties(brt_threaded PROPERTIES ENABLE_EXPORTS ON
+                          RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  endif()
+  add_executable(brt_card_observe EXCLUDE_FROM_ALL brt_card_observe.cpp)
+  target_link_libraries(brt_card_observe PRIVATE rad_core)
+  target_compile_features(brt_card_observe PRIVATE cxx_std_20)
+  set_target_properties(brt_card_observe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+
+  # Private one-model attempt. Like radiance, host the plugins' declare ABI.
+  add_executable(brt_card_attempt EXCLUDE_FROM_ALL brt_card_attempt.cpp)
+  target_link_libraries(brt_card_attempt PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,rad_core>")
+  target_compile_features(brt_card_attempt PRIVATE cxx_std_20)
+  set_target_properties(brt_card_attempt PROPERTIES ENABLE_EXPORTS ON
+                        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+
+  # Real console parser, private W3 TP1 serve path. No install or CTest entry.
+  add_executable(brt_card_cli EXCLUDE_FROM_ALL "${CMAKE_SOURCE_DIR}/core/main.cpp" brt_card_attempt.cpp)
+  target_compile_definitions(brt_card_cli PRIVATE BRL_BRT_CARD_CLI=1)
+  target_link_libraries(brt_card_cli PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,rad_core>")
+  target_compile_features(brt_card_cli PRIVATE cxx_std_20)
+  set_target_properties(brt_card_cli PROPERTIES ENABLE_EXPORTS ON
+                        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
+
+include("${CMAKE_SOURCE_DIR}/win/brt/ppc_host.cmake")
+
+# How every Windows executable meets the runtime host's private selector (BRT W1): the table
+# win/brt/entry-classes.tsv against the build's executables, which the inventory reads -- their
+# import tables, and whether they carry the gate -- and never starts, in the host and the HIP build
+# alike. They are listed once every target exists, by a call deferred to the end of the top-level
+# directory. An executable that imports the HIP runtime or carries the gate without a row fails it.
+function(brl_brt_entry_manifest)
+  _brl_collect_targets("${CMAKE_SOURCE_DIR}" _all)
+  set(_lines "")
+  foreach(_t IN LISTS _all)
+    get_target_property(_type ${_t} TYPE)
+    if(_type STREQUAL "EXECUTABLE")
+      string(APPEND _lines "${_t}\t$<TARGET_FILE:${_t}>\n")
+    endif()
+  endforeach()
+  file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/brt-entry-executables.tsv" CONTENT "${_lines}")
+endfunction()
+cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL brl_brt_entry_manifest)
+add_test(NAME brt_entry_inventory_test
+         COMMAND ${CMAKE_COMMAND}
+                 "-DTABLE=${CMAKE_SOURCE_DIR}/win/brt/entry-classes.tsv"
+                 "-DSRC=${CMAKE_SOURCE_DIR}"
+                 "-DMANIFEST=${CMAKE_BINARY_DIR}/brt-entry-executables.tsv"
+                 "-DHIP=$<BOOL:${RAD_HIP_FOUND}>"
+                 -P "${CMAKE_CURRENT_SOURCE_DIR}/brt_entry_inventory_test.cmake")
+set_tests_properties(brt_entry_inventory_test PROPERTIES LABELS unit TIMEOUT 600)
+
+# The same classes on the real executables of a host build (brt_entry_cli_test.cmake): radiance's
+# entries and rad-convert refuse a selection at entry, rad-info --plugins, rad-kbench and rad-sidecar
+# with a recipe at the gate, and the host-only helpers answer the same whatever it says. HIP hidden,
+# no card; not registered in a HIP build, where the reference's runs would start the HIP runtime.
+if(NOT RAD_HIP_FOUND)
+  set(_brt_cli_args "")
+  foreach(_pair "RADIANCE=radiance" "RAD_CONVERT=rad-convert" "RAD_INFO=rad-info"
+                "RAD_KBENCH=rad-kbench" "RAD_SIDECAR=rad-sidecar" "RAD_YAML=rad-yaml"
+                "RAD_TOKCHECK=rad-tokcheck" "RAD_SCHEMAS=rad-schemas"
+                "RAD_WARM_BENCH=rad-warm-bench" "RAD_GBNF_CHECK=rad-gbnf-check")
+    string(REPLACE "=" ";" _pair "${_pair}")
+    list(GET _pair 0 _var)
+    list(GET _pair 1 _tool)
+    if(TARGET ${_tool})
+      list(APPEND _brt_cli_args "-D${_var}=$<TARGET_FILE:${_tool}>")
+    endif()
+  endforeach()
+  set(_brt_cli_work "${CMAKE_BINARY_DIR}/tmp/brt_entry_cli_test")
+  add_test(NAME brt_entry_cli_test
+           COMMAND ${CMAKE_COMMAND} ${_brt_cli_args}
+                   "-DPLUGINS=${RAD_PLUGIN_OUT}"
+                   "-DWORK=${_brt_cli_work}"
+                   "-DHIP=$<BOOL:${RAD_HIP_FOUND}>"
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/brt_entry_cli_test.cmake")
+  set_tests_properties(brt_entry_cli_test PROPERTIES LABELS unit TIMEOUT 600
+    ENVIRONMENT "HIP_VISIBLE_DEVICES=-1;ROCR_VISIBLE_DEVICES=99;RAD_TEST_STRICT=1;OMP_WAIT_POLICY=passive;RADIANCE_HOME=${_brt_cli_work}/home")
+endif()
+
 add_executable(transport_binding_test transport_binding_test.cpp)
 target_include_directories(transport_binding_test PRIVATE "${CMAKE_SOURCE_DIR}/tests")
 target_link_libraries(transport_binding_test PRIVATE rad_core)
@@ -419,6 +778,39 @@ brl_transport_fixture(REFERENCE 4 libref)
 add_test(NAME transport_binding_test COMMAND transport_binding_test)
 set_tests_properties(transport_binding_test PROPERTIES LABELS unit TIMEOUT 60
   ENVIRONMENT "HIP_VISIBLE_DEVICES=-1;RAD_TEST_STRICT=1;RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
+
+# Exercise partial encoder copies and exception unwinding with simulated streams.
+add_executable(encoder_drain_test encoder_drain_test.cpp)
+target_compile_features(encoder_drain_test PRIVATE cxx_std_20)
+set_target_properties(encoder_drain_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME encoder_drain_test COMMAND encoder_drain_test)
+set_tests_properties(encoder_drain_test PROPERTIES LABELS unit TIMEOUT 30)
+
+# Checked mailbox diagnostic layout and rate arithmetic, without a device.
+add_executable(ar_diagnostics_test ar_diagnostics_test.cpp)
+target_compile_features(ar_diagnostics_test PRIVATE cxx_std_20)
+set_target_properties(ar_diagnostics_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME ar_diagnostics_test COMMAND ar_diagnostics_test)
+set_tests_properties(ar_diagnostics_test PROPERTIES LABELS unit TIMEOUT 30)
+
+# Host pass arrival windows and cross-rank log matching.
+add_executable(rank_timing_test rank_timing_test.cpp)
+target_compile_features(rank_timing_test PRIVATE cxx_std_20)
+set_target_properties(rank_timing_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME rank_timing_test COMMAND rank_timing_test)
+set_tests_properties(rank_timing_test PROPERTIES LABELS unit TIMEOUT 30)
+if(BRL_TEST_PYTHON)
+  add_test(NAME rank_timing_log_test COMMAND "${BRL_TEST_PYTHON}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/rank_timing_test.py")
+  set_tests_properties(rank_timing_log_test PROPERTIES LABELS unit TIMEOUT 30)
+endif()
+
+# Cross-process Windows admission. Self-spawned helpers use a private test name.
+add_executable(load_reservation_test load_reservation_test.cpp)
+target_compile_features(load_reservation_test PRIVATE cxx_std_20)
+set_target_properties(load_reservation_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME load_reservation_test COMMAND load_reservation_test)
+set_tests_properties(load_reservation_test PROPERTIES LABELS unit TIMEOUT 30)
 
 # The native HIP backend's stall watch (win/device/stall_watch.h): a long step whose progress
 # beacons move is never a stall, a real one is still reported once, 5 s after they stop. Driven with

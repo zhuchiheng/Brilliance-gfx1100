@@ -181,6 +181,8 @@ public:
 
     /* ---------------------------------------------------------- the adaptive policy */
     bool adaptive() const { return adapt_; }
+    /* At an idle boundary only. Keep effective controls and cumulative diagnostics. */
+    void reset_adaptation();
 
     /* ---------------------------------------------------------- depth 0 (see the top)
      * Set at load from Params; the setters are for tests. Off returns to the drafting depth at

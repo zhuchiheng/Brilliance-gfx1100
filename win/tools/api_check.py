@@ -37,8 +37,8 @@ Without --only, the checks are chosen from the model's capabilities at /v1/model
   rerank_limits       a pair past the context is a 400, not truncated; no documents, no query or a
                       number as a document is a 400; top_n 0 returns all
   rerank_image        (capability image) a red picture outranks a blue one for "red", and the reverse
-  speech              by default on Windows: the build refuses speech (Brilliance on Windows, the owner's
-                      decision): /v1/audio/speech and /audio/speech answer 501 with an error body,
+  speech              by default on Windows: the build refuses speech (Brilliance on Windows, by
+                      design): /v1/audio/speech and /audio/speech answer 501 with an error body,
                       type not_implemented_error, saying "not supported in this build", and the
                       /v1/audio/speech/stream socket sends that as an error event and closes 1008.
                       With --speech served (the default elsewhere): /v1/audio/speech returns a WAV

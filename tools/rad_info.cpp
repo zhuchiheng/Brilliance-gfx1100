@@ -8,6 +8,7 @@
  * it registered, with the file it came from and the options it declares.
  */
 #include "iface.h"
+#include "rad_device.h"
 #include "format/encoding.h"
 #include "format/recipe.h"
 
@@ -408,6 +409,19 @@ int print_plugins(const std::string& home) {
     LoadedPlugins lp;
     if (rad_tools_load_plugins(home, rad_hierarchy_from_env(), "", "", &lp) < 0) return 1;
     const Registry& reg = rad_tools_registry();
+#if defined(_WIN32)
+    // The Windows runtime logs only the count. The RDNA4 validation kit needs
+    // the actual visible architecture, independent of plugin build targets.
+    const int count = rad_dev_count();
+    std::string inventory;
+    for (int i = 0; i < count; ++i) {
+        RadDeviceProps props{};
+        if (rad_dev_props(i, &props) >= 0 && !props.is_host_backend)
+            inventory += fmt("%s%d:%s", inventory.empty() ? "" : " ", i, props.arch);
+    }
+    if (!inventory.empty())
+        std::printf("%d visible device(s) [%s]\n", count, inventory.c_str());
+#endif
     std::printf("plugins on %s\n", home.c_str());
     for (const Plugin& p : reg.plugins()) {
         std::string what;

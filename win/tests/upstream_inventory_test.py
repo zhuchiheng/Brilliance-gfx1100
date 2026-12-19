@@ -101,7 +101,7 @@ def main():
     inventory.check_transport(mutated, errors)
     require(errors, 'collective entry mismatch: r4d_ar_traffic_rank')
     require(errors, 'collective entry coverage changed:')
-    for path in ('core/device/host.cpp', 'win/device/hipnative.cpp', 'win/device/hip_copy.hip'):
+    for path in ('core/device/host.cpp', 'win/brt/hip_device.cpp', 'win/device/hip_copy.hip'):
         require(errors, f'ranged copy drift: {path}:')
     return 0
 

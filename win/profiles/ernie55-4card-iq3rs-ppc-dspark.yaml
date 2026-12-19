@@ -39,7 +39,7 @@
 # at its 10th token, 0.22 nat), also with BRILLIANCE_EXACT_VERIFY=1; the answers stay correct
 # (SUPPORT.md, known issue 5). For plain decoding's text, use -Draft off.
 #
-# Measured with the reserved-memory variant on the test machine (2026-12-06 7:42-7:47 PM CT, Brilliance pm/ppcdraft-041 5ac7b448, -20% / -50 mV /
+# Measured with the reserved-memory variant on the test machine (2026-12-06, a Brilliance 0.4.1 development build, -20% / -50 mV /
 # 2518 MHz; the golden 8 greedy, server timings, two passes): decode 81.2 / 80.8 tok/s
 # (3.0 tokens a step at 37.3 ms), against 62.9 with drafting off under process-per-card and 76.6 for
 # ernie55-4card-iq3rs-dspark in one process (fixed window); prefill 1,250 / 1,220 tok/s at 2K / 8K; the lowest

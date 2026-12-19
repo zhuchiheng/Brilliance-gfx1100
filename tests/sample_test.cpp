@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <set>
 #include <string>
@@ -1186,6 +1187,11 @@ TEST(admission_refuses_a_sampling_parameter_outside_its_range) {
     sp = plain_params(); sp.min_p = 2.0f;                    check_admit_inval(s, sp, "min_p");
     sp = plain_params(); sp.typical_p = -1.0f;               check_admit_inval(s, sp, "typical_p");
     sp = plain_params(); sp.temp = -0.5f;                    check_admit_inval(s, sp, "temperature");
+    for (float bad : { -0.5f, 1e-8f, 2.1f, std::numeric_limits<float>::quiet_NaN() }) {
+        sp = plain_params();
+        sp.thinking_temp = bad;
+        check_admit_inval(s, sp, "thinking_temperature");
+    }
     sp = plain_params(); sp.thinking_min_tokens = -1;        check_admit_inval(s, sp, "thinking_min_tokens");
     sp = plain_params(); sp.thinking_budget = -2;            check_admit_inval(s, sp, "thinking_budget");
     sp = plain_params(); sp.thinking_min_tokens = 2;
@@ -1533,6 +1539,10 @@ struct HostChain {
         }
         const int bs = s.build_step(reqs, step_no++);
         if (bs < 0) return bs;
+        return run_staged(lg, out);
+    }
+
+    int run_staged(const std::vector<float>& lg, std::vector<int32_t>* out) {
         int64_t n = 0;
         s.staged_params(&n);
         if ((int64_t)lg.size() != n * nv) return RAD_E_SHAPE;
@@ -2261,6 +2271,90 @@ TEST(split_reasoning_masks_only_a_complete_close_then_forces_each_remaining_toke
     CHECK(!count.inside());
 }
 
+TEST(thinking_temperature_matches_the_target_draw_on_each_side_of_a_drafted_close) {
+    HostChain ch(4, 1, 2);
+    NEED_CHAIN(ch)
+    const int32_t draft[] = { 1, 3 };
+    const std::vector<float> row = { 0.1f, 0.9f, 0.4f, -0.3f };
+    std::vector<float> logits;
+    for (int k = 0; k < 3; ++k) logits.insert(logits.end(), row.begin(), row.end());
+    struct Temps { float answer, thinking; };
+    const Temps cases[] = { { 0, 0.75f }, { 1.5f, 0 }, { 1.5f, 0.75f }, { 1.5f, -1 } };
+    for (int i = 0; i < 32; ++i) {
+        SamplingParams sp;
+        sp.temp = cases[i % 4].answer;
+        sp.thinking_temp = cases[i % 4].thinking;
+        sp.seed = 100 + i;
+        sp.reasoning.starts_open = true;
+        sp.reasoning.close = 3;
+        Request r = make_req(1, { 0 }, sp);
+        r.draft = draft;
+        r.n_draft = 2;
+        std::vector<int32_t> tok;
+        CHECK_OK(ch.step({ &r }, logits, &tok));
+        REQUIRE_EQ(tok.size(), 3u);
+        const auto* p = ch.s.staged_params(nullptr);
+        for (int k = 0; k < 3; ++k) {
+            SamplingParams want;
+            want.seed = sp.seed;
+            want.temp = k < 2 && sp.thinking_temp >= 0 ? sp.thinking_temp : sp.temp;
+            HostRefInput in;
+            in.pos = k;
+            CHECK_EQ(p[k].temp, want.temp);
+            CHECK_EQ((p[k].flags & RAD_SP_GREEDY) != 0, want.greedy());
+            CHECK_EQ(tok[k], host_sample(row.data(), 4, want, in));
+        }
+        ch.s.end_request(r.id);
+    }
+}
+
+TEST(thinking_temperature_tracks_only_the_current_branch_and_committed_prefix) {
+    SimpleVocab v;
+    for (const char* piece : { "a", "<tool", "_call>", "<think>", "</", "think>", "x", "y" })
+        v.add(piece);
+    HostChain ch(8, 1, 3, &v);
+    NEED_CHAIN(ch)
+    SamplingParams sp;
+    sp.temp = 0.0f;
+    sp.thinking_temp = 0.5f;
+    sp.temp_last = true;
+    sp.n_probs = 1;
+    sp.reasoning.open = 3;
+    const int32_t close[] = { 4, 5 };
+    sp.reasoning.set_close_seq(close, 2);
+    sp.thinking_breaks = { "<tool_call>" };
+    Request r = make_req(1, { 0 }, sp);
+    std::string err;
+    CHECK_OK(ch.s.begin_request(r.id, sp, &err));
+    auto check = [&](std::vector<int32_t> drafts, std::vector<int32_t> parents,
+                     std::vector<bool> thinking) {
+        r.n_draft = (int)drafts.size();
+        r.draft = drafts.empty() ? nullptr : drafts.data();
+        r.draft_parent = parents.empty() ? nullptr : parents.data();
+        REQUIRE_OK(ch.s.build_step({ &r }));
+        int64_t n = 0;
+        const auto* p = ch.s.staged_params(&n);
+        const auto* late = ch.s.staged_late();
+        REQUIRE_EQ((size_t)n, thinking.size());
+        for (size_t k = 0; k < thinking.size(); ++k) {
+            CHECK_EQ(p[k].flags & RAD_SP_GREEDY, 0);  /* logprobs use a top-1 chain */
+            CHECK_EQ(p[k].top_k, thinking[k] ? 0 : 1);
+            CHECK_EQ(late ? late[k].temp : 1.0f, thinking[k] ? 0.5f : 1.0f);
+        }
+    };
+    check({ 3, 4, 5 }, {}, { false, true, true, false });
+    r.output = { 3, 4 };
+    check({ 5, 0, 0 }, { 0, 0, 1 }, { true, false, true, false });
+    r.output.push_back(0);  /* proposed close rejected */
+    check({ 1, 2, 0 }, { 0, 1, 1 }, { true, true, false, true });
+    r.output.push_back(1);
+    check({ 2 }, {}, { true, false });
+    r.output.push_back(2);
+    check({}, {}, { false });
+    r.output = { 0, 3 };  /* rewind into a reply that never opened a block */
+    check({}, {}, { false });
+}
+
 TEST(a_thinking_minimum_follows_each_speculative_tree_path) {
     HostChain ch(8, 1, 3);
     NEED_CHAIN(ch)
@@ -2409,6 +2503,77 @@ TEST(a_lazy_grammar_waits_for_the_reasoning_block_to_close) {
     CHECK(masked(true, { 0 }, { 1, 2 }) == (M{ false, false, false }));
     CHECK(masked(false, { 0 }, { 1, 2 }) == (M{ false, true, true }));
     CHECK(masked(true, { 0 }, { 5, 1 }) == (M{ false, false, true }));
+}
+
+TEST(a_thinking_maximum_does_not_interrupt_a_pending_lazy_hermes_call) {
+    SimpleVocab v;
+    const int prose = v.add("note"), open = v.add("<tool_call>"), close = v.add("</tool_call>");
+    const int body = v.add(R"({"name":"read","arguments":{"text":"\"</tool_call>)");
+    const int rest = v.add(R"(still quoted"}})");
+    const int space = v.add("\n"), end = v.add("<end>", true), think = v.add("</think>");
+    const int first = v.add("<tool_"), last = v.add("call>");
+    HostChain ch(v.n_tokens(), 1, 4, &v);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    sp.reasoning.close = think;
+    sp.reasoning.starts_open = true;
+    sp.thinking_budget = 2;
+    sp.grammar = R"(root ::= "<tool_call>" [^<]* "</tool_call>")";
+    sp.grammar_lazy = sp.grammar_after_reasoning = true;
+    sp.grammar_triggers = { { 1, "<tool_call>" } };
+    Request r = make_req(1, { prose }, sp);
+    std::string err;
+    REQUIRE_EQ(ch.s.begin_request(r.id, sp, &err), RAD_OK);
+    auto commit = [&](int token) {
+        CHECK_OK(ch.s.accept_token(r.id, token));
+        r.output.push_back(token);
+    };
+    auto sample = [&](int preferred, int expected) {
+        std::vector<float> logits((size_t)v.n_tokens(), -5.0f);
+        logits[preferred] = 10.0f;
+        std::vector<int32_t> tok;
+        CHECK_OK(ch.step({ &r }, logits, &tok));
+        REQUIRE_EQ(tok.size(), 1u);
+        CHECK_EQ(tok[0], expected);
+    };
+    commit(prose);
+    /* A tree must protect the call branch only. A rejected draft must not affect the next row. */
+    const int32_t draft[] = { open, body, prose };
+    const int32_t parent[] = { 0, 1, 0 };
+    r.draft = draft;
+    r.draft_parent = parent;
+    r.n_draft = 3;
+    CHECK_OK(ch.s.build_step({ &r }));
+    int64_t n = 0;
+    const auto* rows = ch.s.staged_params(&n);
+    REQUIRE_EQ(n, 4);
+    CHECK(!(rows[1].flags & RAD_SP_MASK));
+    CHECK(!(rows[2].flags & RAD_SP_MASK));
+    CHECK(rows[3].flags & RAD_SP_MASK);
+    r.draft = r.draft_parent = nullptr;
+    r.n_draft = 0;
+    commit(open);
+    sample(body, body);
+    commit(body);
+    sample(rest, rest);  /* a literal closing tag inside a JSON string */
+    commit(rest);
+    sample(close, close);
+    commit(close);
+    sample(end, end);    /* forcing </think> here would quote the entire call */
+    commit(space);
+    sample(end, end);
+    commit(prose);
+    sample(prose, think);
+    ch.s.end_request(r.id);
+
+    r = make_req(2, { prose }, sp);
+    REQUIRE_EQ(ch.s.begin_request(r.id, sp, &err), RAD_OK);
+    commit(first);
+    commit(last);
+    sample(body, body);
+    commit(prose);       /* a bare opener followed by ordinary text */
+    sample(prose, think);
+    ch.s.end_request(r.id);
 }
 
 /* A grammar keeps the last word. The close is forced only where the grammar admits it; elsewhere
@@ -3522,6 +3687,38 @@ TEST(a_dry_row_with_breakers_has_its_raw_logprob) {
 
 /* ================================================== the coupled verify row */
 
+TEST(dflash_verification_binds_the_proposal_only_on_sampled_rows_across_a_close) {
+    HostChain ch(64, 1, 3, nullptr, 8, "spechub.so", true, false, true);
+    NEED_CHAIN(ch)
+    const int32_t draft[] = { 21, 22, 23 };
+    for (bool greedy_answer : { true, false }) {
+        SamplingParams sp;
+        sp.temp = greedy_answer ? 0.0f : 0.75f;
+        sp.thinking_temp = greedy_answer ? 0.5f : 0.0f;
+        sp.reasoning.close = 22;
+        sp.reasoning.starts_open = true;
+        Request r = make_req(1, { 1 }, sp);
+        r.draft = draft;
+        r.n_draft = 3;
+        std::string err;
+        CHECK_OK(ch.s.begin_request(r.id, sp, &err));
+        RadMtpCoupleState bound[3];
+        couple_states(r.id, sp.seed, draft, 3, rad_mtp_couple_verify_pos(0, 1), bound);
+        CHECK_OK(ch.s.set_mtp_couple(r.id, bound, 3));
+        std::vector<float> lg(4 * 64, 0.0f);
+        for (int k = 0; k < 4; ++k) lg[k * 64 + 21 + k] = 80.0f;
+        std::vector<int32_t> tok;
+        CHECK_OK(ch.step({ &r }, lg, &tok));
+        REQUIRE_EQ(tok.size(), 4u);
+        for (int k = 0; k < 4; ++k) {
+            const bool sampled = k < 2 ? greedy_answer : !greedy_answer;
+            CHECK_EQ(ch.s.staged_couple(k).round, sampled && k < 3 ? k + 1 : 0);
+            CHECK_EQ(tok[k], 21 + k);
+        }
+        ch.s.end_request(r.id);
+    }
+}
+
 /* THE COUPLED STATE AT THE SAMPLER'S OWN BUILD.
  *
  * The engine binds a round's state at `n_out + (round - 1)` (core/sched/mtp_couple_bind.h, through
@@ -3708,6 +3905,72 @@ TEST(traversal_verification_walks_the_staged_chain_through_the_sampler) {
     CHECK_EQ(tok[1], 22);
     CHECK_EQ(tok[2], 23);
     CHECK_EQ(tok[3], 9);
+}
+
+/* DSpark shape, with no requests on the follower. A greedy row shifts the
+ * chain's root. The bonus and greedy rows must arrive without bound states. */
+TEST(ppc_replays_the_leaders_five_draft_traversal_without_follower_requests) {
+    HostChain leader(64, 2, 5, nullptr, 8, "spechub.so", true, false, true);
+    HostChain follower(64, 2, 5, nullptr, 8, "spechub.so", true, false, true);
+    NEED_CHAIN(leader)
+    NEED_CHAIN(follower)
+    leader.s.set_peer_windows({follower.s.window()});
+    Request greedy = make_req(6, {1}, greedy_params());
+    const int32_t draft[] = {21, 22, 23, 24, 25};
+    Request r = bind_couple_req(leader, 7, {1, 2, 3}, draft, 5);
+    std::vector<float> logits(7 * 64, 0.0f);
+    for (int i = 0; i < 7; ++i) logits[i * 64 + 20 + i] = 20.0f;
+    std::vector<int32_t> expected, actual;
+    REQUIRE_OK(leader.step({&greedy, &r}, logits, &expected));
+    REQUIRE(leader.s.staged_any_couple());
+    std::vector<uint8_t> packet((size_t)leader.s.packet_bound(0));
+    const int64_t cap = (int64_t)packet.size();
+    CHECK_EQ(leader.s.write_packet(0, packet.data(), cap, 1, 1, RAD_OK), RAD_E_STATE);
+    const int64_t n = leader.s.write_packet(0, packet.data(), cap, 1, 0, RAD_OK);
+    REQUIRE(n > 0 && n <= cap);
+    RadBatch batch{};
+    batch.n_out = 7;
+    bool skip = false;
+    REQUIRE_OK(follower.s.load_packet(packet.data(), n, 1, &skip, &batch));
+    CHECK(!skip && !follower.s.has_request(r.id));
+    REQUIRE(follower.s.staged_any_couple());
+    for (int i = 0; i < 7; ++i)
+        CHECK_EQ(std::memcmp(&leader.s.staged_couple(i), &follower.s.staged_couple(i),
+                             sizeof(RadMtpCoupleState)), 0);
+    REQUIRE_OK(follower.run_staged(logits, &actual));
+    CHECK(actual == expected);
+    CHECK_EQ(follower.s.staged_couple_issued_step(), 0);
+    CHECK_EQ(follower.s.staged_couple(0).status, 0);
+    CHECK_EQ(follower.s.staged_couple(6).status, 0);
+    for (int i = 1; i <= 5; ++i) CHECK_EQ(follower.s.staged_couple(i).round, i);
+
+    batch.step = 1;
+    CHECK_EQ(follower.s.load_packet(packet.data(), n, 1, &skip, &batch), RAD_E_STATE);
+    batch.step = 0;
+    CHECK_EQ(follower.s.load_packet(packet.data(), n - 1, 1, &skip, &batch), RAD_E_STATE);
+    /* A checksum-valid packet whose last child names the wrong token. */
+    ppc::SampHdr h{};
+    std::memcpy(&h, packet.data(), sizeof h);
+    packet[(size_t)n - sizeof(int32_t)] ^= 1;
+    h.checksum = ppc::fnv1a(packet.data() + sizeof h, h.payload_bytes);
+    std::memcpy(packet.data(), &h, sizeof h);
+    CHECK_EQ(follower.s.load_packet(packet.data(), n, 1, &skip, &batch), RAD_E_STATE);
+    REQUIRE_OK(leader.s.build_greedy(0));
+    const int64_t ng = leader.s.write_packet(0, packet.data(), cap, 2, 0, RAD_OK);
+    REQUIRE_EQ(ng, (int64_t)sizeof h);
+    batch.draft_pass = 1;
+    REQUIRE_OK(follower.s.load_packet(packet.data(), ng, 2, &skip, &batch));
+    CHECK(!follower.s.staged_any_couple());
+
+    /* A subsequent ordinary trunk build has no traversal payload. */
+    REQUIRE_OK(leader.s.build_step({&greedy}, 1));
+    const int64_t plain = leader.s.write_packet(0, packet.data(), cap, 3, 1, RAD_OK);
+    REQUIRE(plain > 0);
+    batch.step = 1;
+    batch.draft_pass = 0;
+    batch.n_out = 1;
+    REQUIRE_OK(follower.s.load_packet(packet.data(), plain, 3, &skip, &batch));
+    CHECK(!follower.s.staged_any_couple());
 }
 
 /* The planes are sized for the rows a step can sample: one per token the step carries, so never

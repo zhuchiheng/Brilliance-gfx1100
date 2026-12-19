@@ -132,7 +132,9 @@ int r3d_rad_rope_mc       (const RadArgs* a, RadStream s);
 /* --- r3d_qk_norm_rope.hip --- */
 int r3d_rad_qk_norm_rope  (const RadArgs* a, RadStream s);
 /* rope / rope_rows / rope_mc: the per-instance frequency ladder, built once at declare. */
+int halo_rad_attn_prefix_self(const RadArgs* a, RadStream s);
 int halo_rad_attn_dense_h128(const RadArgs* a, RadStream s);
+int halo_rad_attn_cross(const RadArgs* a, RadStream s);
 int halo_rad_attn_dense(const RadArgs* a, RadStream s);
 int halo_rad_attn_dense_wide(const RadArgs* a, RadStream s);
 int halo_rad_conv2d_nhwc(const RadArgs* a, RadStream s);
@@ -332,6 +334,7 @@ int r3d_rad_hc_project(const RadArgs* a, RadStream s);
 /* --- r3dh_qsa_score_bf16.hip (libhalo's kernel, r3dh_ renamed): the QSA indexer's block score. */
 int halo_rad_qsa_score(const RadArgs* a, RadStream s);
 
+
 /* --- r3d_shapes.cpp --- */
 int r3d_shape_rmsnorm         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_hc_enter        (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
@@ -422,6 +425,9 @@ int r3d_rad_gemm_nt_q_w2a8     (const RadArgs* a, RadStream s);
 int r3d_rad_gemm_nt_q_gated  (const RadArgs* a, RadStream s);
 
 /* --- r3d_attn_decode_h256.hip: the paged split-KV decode at head_dim 256 over the int8 cache. */
+/* --- r3d_attn_dense_rope_h64.hip: attn_dense_rope over short segments (Ming flow head). */
+int r3d_rad_attn_dense_rope_h64(const RadArgs* a, RadStream s);
+
 int     r3d_rad_attn_decode_h256_i8        (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_decode_h256_i8_scratch(const RadArgs* a);
 /* The rotated int4 / int6 caches (kv-cache-dtype i4r, i6r): h256 gqa6 decode at 4-token pages
@@ -536,7 +542,8 @@ int64_t r3d_rad_attn_qrow_decode_h256_gqa2_scratch   (const RadArgs* a);
 int     r3d_rad_attn_qrow_decode_h256_gqa2_i8        (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_qrow_decode_h256_gqa2_i8_scratch(const RadArgs* a);
 
-/* --- r3dh_attn_window.hip: libhalo's windowed paged attention at the two geometries Gemma 4 asks, renamed. */
+/* --- r3dh_attn_window.hip: libhalo's windowed paged attention at the geometries RDNA3 asks, renamed. */
+int     r3dh_rad_attn_window_h128_gqa8_bf16(const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_h256_gqa2_bf16(const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_h256_gqa2_i8  (const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_h512_gqa8_bf16(const RadArgs* a, RadStream s);
@@ -544,6 +551,8 @@ int     r3dh_rad_attn_window_h512_gqa8_i8  (const RadArgs* a, RadStream s);
 /* The tree verify: the same kernel with TREE, reading spec_parent as its ninth operand. */
 int     r3dh_rad_attn_window_tree_h256_gqa2_bf16(const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_tree_h256_gqa2_i8   (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h128_gqa8_i8  (const RadArgs* a, RadStream s);
+int64_t r3dh_rad_attn_window_h128_scratch   (const RadArgs* a);
 int64_t r3dh_rad_attn_window_h256_scratch   (const RadArgs* a);
 int64_t r3dh_rad_attn_window_h512_scratch   (const RadArgs* a);
 
@@ -639,6 +648,13 @@ int r3d_shape_logits_gemm_bf16  (const RadParam*, int, int, RadOpdDesc*);
 /* --- r3dh_model_act.hip: libhalo's logit_softcap (bf16 and f32 legs) and gelu_mul, renamed. */
 int r3d_rad_rmsnorm_quant_fp8    (const RadArgs* a, RadStream s);
 int r3d_shape_rmsnorm_quant_fp8  (const RadParam*, int, int, RadOpdDesc*);
+
+/* --- R3D-owned gfx11 WMMA shims (R4D kernels kept unchanged) --- */
+int r4d_rad_attn_kv_sink_h256(const RadArgs* a, RadStream s);
+int r4d_rad_vsa_select(const RadArgs* a, RadStream s);
+int r4d_rad_attn_vsa(const RadArgs* a, RadStream s);
+int64_t r4d_rad_vsa_select_scratch(const RadArgs* a);
+int r3d_shape_attn_kv_sink(const RadParam*, int, int, RadOpdDesc*);
 
 }  /* extern "C" */
 

@@ -8,6 +8,7 @@
  * tear a block table) and the host can stage several passes ahead of the card.
  */
 #pragma once
+#include <array>
 #include "advance.h"
 #include "device/device.h"
 #include "geometry.h"
@@ -153,8 +154,17 @@ public:
 
     /* Bytes init() allocates on each rank's card (the step slab and, with an encoder, the media
      * regions), computed without allocating, for the VRAM budget. -1 if init() would refuse. */
+    // Separate device calls for the step slab, rows, pixels, coordinates and segment offsets.
+    using DeviceRegions = std::array<int64_t, 5>;
     static int64_t device_bytes(Program& prog, const Config& cfg, const KVGeom& kvg,
                                 int64_t* shared_host_bytes = nullptr);
+    static int64_t device_layout(Program& prog, const Config& cfg, const KVGeom& kvg,
+                                 int64_t* shared_host_bytes, DeviceRegions* regions);
+    /* Pinned host bytes init() reserves (the staging ring and the media regions' host mirrors),
+     * computed the same way, for the host memory still to be allocated when bring-up sizes what
+     * it pins (checkpoint slots, tables). On unified memory these are the card's own pages.
+     * -1 if init() would refuse. */
+    static int64_t host_bytes(Program& prog, const Config& cfg, const KVGeom& kvg);
 
     /* Cause of a null return from build(): status == RAD_OK means the plan was empty (nothing to
      * do); status < 0 means staging failed. When seq != 0 the failure belongs to that single
@@ -217,6 +227,8 @@ public:
      * order; null for another batch (an encoder pass). What a streamed group's prefill stage
      * copies is read from their tables (kvstream/stage.h, "Volume"). */
     const std::vector<uint64_t>* step_seqs(const RadBatch* b) const;
+    /* Pre-step context lengths (tokens already in KV cache before this step) matching step_seqs. */
+    const std::vector<int32_t>*  step_seq_ctx(const RadBatch* b) const;
 
     /* Longest sequence a batch can describe, in tokens, as sized into the block-table rows at
      * init. A position at or past it cannot be addressed. */
@@ -225,7 +237,9 @@ public:
     /* An encoder pass (RadBatch::enc): patches of whole segments of one or more media items,
      * staged into every rank's encoder input, since each rank runs the tower itself. Returns rank
      * 0's batch like build(); batch_for() serves the rest. The caller must synchronise every
-     * rank's stream before the next encoder build. */
+     * rank's stream before the next encoder build. On Windows a failed build
+     * drains its attempted uploads itself. A non-null return transfers that
+     * obligation to the caller immediately, including on exception paths. */
     struct EncoderPart {
         const mm::Item* item = nullptr;
         int32_t         seg0 = 0, n_seg = 0;
@@ -359,6 +373,7 @@ private:
         bool                                      reasoning_live = false;
         /* The build's sequences in row order (step_seqs); none for an encoder pass. */
         std::vector<uint64_t>                     seqs;
+        std::vector<int32_t>                      seq_ctx;
         bool                                      has_seqs = false;
     };
 
@@ -506,7 +521,7 @@ private:
     int  reserve(int64_t need, int64_t* off);
     int  run_derivations(const StepPlan& plan, Set& s, int32_t step, int64_t n_out, int32_t ckpt_cut,
                          const int32_t*& tail);
-    int  build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o,
+    int  build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o, int step,
                       uint64_t* bad_seq = nullptr);
 };
 

@@ -267,6 +267,23 @@ TEST(the_pool_answers_every_mailbox_with_the_tails_rows) {
     CHECK_EQ(p.x.n_layers, (uint64_t)seq);
 }
 
+TEST(iq8r_single_rank_has_four_scales_per_row_at_the_fallback_limit) {
+    CHECK_EQ(kCtFbFf, 512);
+    CHECK_EQ(kCtFbScaleCols, 4);
+    if (!have_vnni()) SKIP("the host has neither AVX-512 VNNI nor AVX-VNNI");
+    const int64_t E = 256;
+    std::vector<Expert> ex;
+    for (int i = 0; i < 4; ++i) ex.push_back(make_expert(512, E));
+    Pool p(3);
+    p.x.layers[0].wq[0] = p.x.layers[0].wq[1] = p.x.layers[0].wmax = 512;
+    p.start();
+    const Pass ps = make_pass(kCtMaxRows, 2, E, 128, (int)ex.size());
+    double rel = 1;
+    run_pass(p, ps, ex, 0, 1, &rel);
+    p.stop();
+    CHECK(rel < 1e-2);
+}
+
 TEST(an_idle_pool_sleeps_and_a_kick_wakes_it) {
     if (!have_vnni()) SKIP("the host has neither AVX-512 VNNI nor AVX-VNNI");
     const int64_t E = 128;

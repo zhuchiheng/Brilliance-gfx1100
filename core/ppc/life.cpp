@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -42,7 +44,11 @@ Fault decode_abort(uint64_t word) {
 std::string fault_text(const Fault& f) {
     if (!f.any) return "no fault";
     std::string posted;
-    if (f.err_rank >= 0) {
+    if (f.err_rank >= 0 && f.step == kStartStep) {
+        posted = f.err == RAD_E_NOMEM ? fmt("rank %d ran out of memory", f.err_rank)
+                                     : fmt("rank %d stopped: %s", f.err_rank, rad_strerror(f.err));
+        if (f.rank == f.err_rank && f.reason == kAbortRankError) return posted;
+    } else if (f.err_rank >= 0) {
         posted = fmt("rank %d failed", f.err_rank);
         if (f.step >= 0) posted += fmt(" at step %d", f.step);
         if (f.err < 0) posted += fmt(": %s", rad_strerror(f.err));
@@ -192,10 +198,22 @@ bool stop_seen(const Ctl& c) { return c.stopped(); }
 
 namespace {
 std::atomic<bool> g_rank_leaving{ false };
+struct LifeState {
+    std::mutex              mu;
+    std::condition_variable cv;
+    std::string             exe;   /* empty: brl-stacks.exe beside this executable */
+    std::thread             thread;
+};
+/* Heap-allocated so cross-TU static teardown can still call rank_life_stop() safely. */
+LifeState& life_state() {
+    static auto* const s = new LifeState;
+    return *s;
+}
 }  /* namespace */
 
 void rank_leaving(Ctl& c, bool failed) {
     g_rank_leaving.store(true, std::memory_order_release);
+    life_state().cv.notify_all();
     if (c.on()) c.set_state(failed ? kRankFailed : kRankDone);
     link_leaving();
 }
@@ -242,39 +260,45 @@ std::string own_stacks_path(int rank, const std::string& job) {
 }  /* namespace */
 
 namespace {
-std::mutex            g_life_mu;
 std::atomic<bool>     g_life_started{ false };
 std::atomic<uint32_t> g_life_grace{ 0 };   /* 0: from the env when the bound starts */
-std::string           g_life_exe;          /* empty: brl-stacks.exe beside this executable */
 }  /* namespace */
 
 void rank_life_start(int rank, uint32_t exit_grace_ms, const std::string& stacks_exe) {
     /* Settings first: a later call (the engine's, a test's) refines what link_start started. */
     if (exit_grace_ms) g_life_grace.store(exit_grace_ms);
-    if (!stacks_exe.empty()) {
-        std::lock_guard<std::mutex> lk(g_life_mu);
-        g_life_exe = stacks_exe;
-    }
+    LifeState& ls = life_state();
+    std::lock_guard<std::mutex> lk(ls.mu);
+    if (!stacks_exe.empty()) ls.exe = stacks_exe;
     Ctl* c = link_ctl();
-    if (!c || g_life_started.exchange(true)) return;   /* one bound a process */
+    if (!c || g_life_started.load(std::memory_order_acquire)) return;   /* one bound a process */
+    g_life_started.store(true, std::memory_order_release);
+    g_rank_leaving.store(false, std::memory_order_release);
     if (rank > 0) shield_console_interrupt();
     const bool may_end = last_resort_enabled();
     const std::string stacks = own_stacks_path(rank, c->job());
-    std::thread([rank, may_end, stacks] {
+    ls.thread = std::thread([rank, may_end, stacks] {
+        LifeState& st = life_state();
         /* Driven by the link's flag (ctl.cpp's watcher sets it on the job's abort event and on the
          * supervisor's death, in every rank). This thread never reads the section, which the
          * process unmaps as it leaves. A rank that has announced its leaving (rank_leaving) is not
          * bounded: it is releasing its card. */
         while (!link_abort_requested()) {
             if (g_rank_leaving.load(std::memory_order_acquire)) return;
-            Sleep(100);
+            std::unique_lock<std::mutex> wlk(st.mu);
+            st.cv.wait_for(wlk, std::chrono::milliseconds(100), [] {
+                return g_rank_leaving.load(std::memory_order_acquire) || link_abort_requested();
+            });
         }
         const uint32_t g = g_life_grace.load();
         const uint32_t grace = g ? g : exit_grace_ms_from_env();
         const uint64_t t0 = now_ms();
         while (now_ms() - t0 < grace) {
             if (g_rank_leaving.load(std::memory_order_acquire)) return;
-            Sleep(100);
+            std::unique_lock<std::mutex> wlk(st.mu);
+            st.cv.wait_for(wlk, std::chrono::milliseconds(100), [] {
+                return g_rank_leaving.load(std::memory_order_acquire);
+            });
         }
         if (!may_end) {
             RAD_ERR("process-per-card: rank %d is still here %.0f s after its job's abort; "
@@ -287,8 +311,8 @@ void rank_life_start(int rank, uint32_t exit_grace_ms, const std::string& stacks
                 "it ends itself (the last resort)", rank, grace / 1000.0);
         std::string exe;
         {
-            std::lock_guard<std::mutex> lk(g_life_mu);
-            exe = g_life_exe;
+            std::lock_guard<std::mutex> elk(st.mu);
+            exe = st.exe;
         }
         if (exe.empty()) exe = os::exe_dir() + "\\brl-stacks.exe";
         std::string why;
@@ -302,7 +326,24 @@ void rank_life_start(int rank, uint32_t exit_grace_ms, const std::string& stacks
         std::fflush(stdout);
         std::fflush(stderr);
         TerminateProcess(GetCurrentProcess(), (UINT)kExitTerminated);
-    }).detach();
+    });
+}
+
+void rank_life_stop() {
+    g_rank_leaving.store(true, std::memory_order_release);
+    LifeState& ls = life_state();
+    std::thread t;
+    {
+        std::lock_guard<std::mutex> lk(ls.mu);
+        ls.cv.notify_all();
+        t = std::move(ls.thread);
+    }
+    if (t.joinable()) {
+        if (t.get_id() == std::this_thread::get_id()) t.detach();
+        else t.join();
+    }
+    std::lock_guard<std::mutex> lk(ls.mu);
+    g_life_started.store(false, std::memory_order_release);
 }
 
 /* ------------------------------------------------------------------ the test hook */
@@ -553,6 +594,7 @@ void leader_stopped(Ctl&) {}
 bool stop_seen(const Ctl&) { return false; }
 void rank_leaving(Ctl&, bool) {}
 void rank_life_start(int, uint32_t, const std::string&) {}
+void rank_life_stop() {}
 bool last_resort_enabled() { return true; }
 uint32_t exit_grace_ms_from_env() { return 45000; }
 int  test_fail_check(int, int) { return RAD_OK; }

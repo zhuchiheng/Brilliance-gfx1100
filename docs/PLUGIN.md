@@ -1,6 +1,6 @@
 # Writing a plugin
 
-Brilliance on Windows requires **Brilliance SDK ABI 1** on **Radiance ABI 50**. Rebuild even
+Brilliance on Windows requires **Brilliance SDK ABI 2** on **Radiance ABI 51**. Rebuild even
 older Brilliance DLLs reporting 50: they lack the Windows SDK identity. Use one installation's
 engine, headers and plugins together. New DLLs with older engines are unsupported.
 
@@ -519,7 +519,7 @@ if(WIN32)
   if(NOT matched OR NOT BRILLIANCE_WINDOWS_SDK OR
      NOT "${BRILLIANCE_PLUGIN_ABI_VERSION}" STREQUAL "1" OR
      NOT "${RADIANCE_ABI_VERSION}" STREQUAL "50")
-    message(FATAL_ERROR "Expected Brilliance SDK ABI 1 (Radiance 50) under ${prefix}")
+    message(FATAL_ERROR "Expected Brilliance SDK ABI 2 (Radiance 50) under ${prefix}")
   endif()
 endif()
 rad_plugin_defaults()                  # C++20, an optimising build type unless one was asked for
@@ -537,7 +537,7 @@ builds inside the tree or on its own.
 
 On Windows, [RadianceOpenCast](../plugin/opencast/UPSTREAM.md) is an example of a kernel
 plugin with host and HIP rows for existing operations. Its `RAD_PLUGIN_ABI_LAYOUT_EXPORT`
-uses the Brilliance SDK ABI 1 headers (Radiance ABI 50). Build it against the installed SDK,
+uses the Brilliance SDK ABI 2 headers (Radiance ABI 51). Build it against the installed SDK,
 not a stock ABI 49 binary. Set `RAD_PLUGIN_INSTALL_HOME` to a separate home when building
 it standalone. The packaged home and activation steps are in [Windows plugins](../win/PLUGINS.md#27-radianceopencast-code000).
 

@@ -631,13 +631,14 @@ int ref_scale_rows(const RadArgs* a, RadStream) {
     if (ad && numel(ad) < rows * n) return RAD_E_SHAPE;
     const char* act = p_str(a, "act", "none");
     const bool sig = act && !std::strcmp(act, "sigmoid");
-    if (act && std::strcmp(act, "sigmoid") && std::strcmp(act, "none")) return RAD_E_INVAL;
+    const bool soft = act && !std::strcmp(act, "softplus");
+    if (act && !sig && !soft && std::strcmp(act, "none")) return RAD_E_INVAL;
 
     const int64_t ss = laststride(sc);
     REF_PAR_FOR(rows * n)
     for (int64_t r = 0; r < rows; ++r) {
         const float v0 = ldt(sc, r * ss);
-        const float v  = sig ? act_sigmoid(v0) : v0;
+        const float v  = sig ? act_sigmoid(v0) : soft ? act_softplus(v0, 20.0f) : v0;
         const int64_t xb = rowoff(x, r, n), yb = rowoff(y, r, n);
         const int64_t xs = laststride(x), ys = laststride(y);
         const int64_t ab = ad ? rowoff(ad, r, n) : 0;
@@ -978,6 +979,33 @@ static int row_unary(const RadArgs* a, const RadTensor* X, const RadTensor* Y, i
 int ref_relu(const RadArgs* a, RadStream) {
     if (!have(a, 2)) return RAD_E_INVAL;
     return row_unary(a, &a->t[0], &a->t[1], 1, [](float v) { return v > 0.0f ? v : 0.0f; });
+}
+
+/* Mistral's clamped_relu2 (NemoChonk's routed, shared and dense feed-forwards; spec moe.md §3):
+ *
+ *   t = limit * tanh(x / limit)      f32, on the (bf16) GEMM output
+ *   y = max(t, 0)^2                  rounded once to y's dtype
+ *
+ * which is the dense/shared Triton kernel (ML5/mlp.py:17-35: fp32 throughout, one rounding). With
+ * `round` 1, t is rounded to y's dtype before it is squared: the routed-expert reference
+ * (ML5/moe.py:195-199, `clamped.to(input.dtype)` then `relu().square()` in bf16), whose square of a
+ * bf16 value is exact in f32 and so rounds once more. The two differ only in rounding.
+ *
+ * x / limit, not x * (1 / limit): the Triton kernel multiplies by the reciprocal, the torch
+ * reference divides, and the model's limit (16) is a power of two, where they agree exactly. NaN
+ * propagates (max(NaN, 0) is NaN here, as tl.PropagateNan.ALL makes it there). */
+int ref_relu2_clamped(const RadArgs* a, RadStream) {
+    if (!have(a, 2)) return RAD_E_INVAL;
+    const float limit = p_f32(a, "limit", 0.0f);
+    const bool rnd = p_int(a, "round", 0) != 0;
+    if (!std::isfinite(limit) || !(limit > 0.0f)) return RAD_E_SHAPE;
+    const uint32_t ydt = a->t[1].dtype;
+    return row_unary(a, &a->t[0], &a->t[1], 4, [limit, rnd, ydt](float v) {
+        float t = limit * std::tanh(v / limit);
+        if (rnd) t = round_dt(ydt, t);
+        if (!(t >= 0.0f) && !std::isnan(t)) t = 0.0f;
+        return t * t;
+    });
 }
 
 /* y = min(max(x, lo), hi), the bounds being one-element weights (Gemma 4's audio tower). */

@@ -10,6 +10,11 @@
     host  RAD_WITH_HIP=OFF: the host backend, every tool, plugin and test that needs no card (M1)
     hip   RAD_WITH_HIP=ON for the pinned GPU target (M2)
 
+  Optional host CI settings in the local .toolchain\host-ci directory:
+    no-symbols    Create this empty file to skip CodeView and PDBs at the usual -O2.
+    ccache.exe    Place ccache here to cache C and C++ objects in host-ci\cache.
+  Remove either file and run this script again to disable that setting.
+
 .PARAMETER Flavor
   host (default) or hip.
 .PARAMETER Test
@@ -51,7 +56,19 @@ if ($GpuTargets) {
   $env:BRILLIANCE_GPU_TARGETS = (@($GpuTargets | ForEach-Object { "$_" -split '[,; ]+' } | Where-Object { $_ }) -join ';')
   Write-Host "GPU targets for this build: $env:BRILLIANCE_GPU_TARGETS (-GpuTargets)" -ForegroundColor Yellow
 }
-if ($Flavor -eq 'hip') { $cfg += "-DRAD_GPU_TARGETS=$env:BRILLIANCE_GPU_TARGETS" }
+if ($Flavor -eq 'hip') {
+  # CMake does not remove DLLs belonging to targets omitted by a later configure.
+  # The engine would still discover those kernels when loading the source tree.
+  $chips = $env:BRILLIANCE_GPU_TARGETS -split ';'
+  $kernels = Join-Path $build 'radiance_home\kernels'
+  if (($chips -notcontains 'gfx1100' -and (Test-Path -LiteralPath (Join-Path $kernels 'libr3d.dll'))) -or
+      (-not ($chips -match '^gfx12') -and (Test-Path -LiteralPath (Join-Path $kernels 'libr4d.dll')))) {
+    throw "Incompatible kernels remain in $kernels. Move the old build-win\hip folder aside before switching GPU families."
+  }
+  foreach ($key in 'RAD_GPU_TARGETS','GPU_TARGETS','CMAKE_HIP_ARCHITECTURES') {
+    $cfg += "-D$key=$env:BRILLIANCE_GPU_TARGETS"
+  }
+}
 & cmake @cfg
 if ($LASTEXITCODE -ne 0) { Write-Host 'configure failed' -ForegroundColor Red; exit 1 }
 

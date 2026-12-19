@@ -16,6 +16,7 @@ from urllib.parse import urlencode
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dashboard"))
+from attachments import GooseError
 from dashboard import Dashboard, Server
 from goose_composer import ROUTE
 from goose_file_refs import listing, references
@@ -89,6 +90,65 @@ class ComposerTests(unittest.TestCase):
             "title": "Weekly review", "description": "Review the week", "instructions": "Summarize the fixture.",
         }})["id"]
 
+    def test_hints_require_displayed_version_and_workspace(self):
+        folder = self.root / "Resumed"
+        folder.mkdir()
+        self.bind(workspace=folder)
+        path = folder / ".goosehints"
+        route = "/api/goose/settings"
+        sentinel = b"x" * 64_001
+        path.write_bytes(sentinel)
+        shown = self.api(route)
+        self.assertEqual(shown["hints_path"], str(path))
+        self.assertIsNone(shown["hints"])
+        self.assertIn("64,000", shown["hints_error"])
+        clear = {"action": "hints", "text": "", "hints_path": str(path), "hints_version": None}
+        self.api(route, clear, 400)
+        self.assertEqual(path.read_bytes(), sentinel)
+        path.write_bytes(b"original")
+        clear["hints_version"] = self.api(route)["hints_version"]
+        for changed in (b"new version", b"\xff", sentinel):
+            path.write_bytes(changed)
+            self.api(route, clear, 400)
+            self.assertEqual(path.read_bytes(), changed)
+        path.write_bytes(b"original")
+        self.api(route, {**clear, "hints_path": str(self.workspace / ".goosehints")}, 400)
+        self.assertEqual(path.read_bytes(), b"original")
+        receipt = self.api(route, clear)
+        self.assertEqual(path.read_bytes(), b"")
+        self.assertEqual(receipt["hints_version"], self.api(route)["hints_version"])
+
+    def test_approval_rejects_busy_pauses_queue_and_requires_live_confirmation(self):
+        self.bind()
+        route = "/api/goose/settings"
+        body = {"action": "mode", "mode": "approve"}
+        config = self.chat.settings.config
+        settings = json.loads(config.read_bytes())
+        settings["GOOSE_MODE"] = "auto"
+        config.write_text(json.dumps(settings), encoding="utf-8")
+        session = self.chat.current
+        session.projection.mode["currentModeId"] = "auto"
+        self.hold()
+        queued = self.queue("review first")
+        self.api(route, body, 400)
+        self.assertEqual(json.loads(config.read_bytes())["GOOSE_MODE"], "auto")
+        self.native("release")
+        state = self.idle()["composer"]
+        self.assertEqual(state["queue"][0]["id"], queued)
+        self.assertEqual(self.native("last")["prompt"][0]["text"], "hold")
+        for response in (GooseError("refused"), {}, {"currentModeId": "auto"}):
+            with patch.object(session.acp, "request", side_effect=[response]):
+                self.api(route, body, 400)
+            self.assertEqual(json.loads(config.read_bytes())["GOOSE_MODE"], "auto")
+            self.assertTrue(self.chat.snapshot()["policy_error"])
+            self.act("resume", draft=queued, status=400)
+        self.api(route, body)
+        self.assertEqual(session.projection.mode["currentModeId"], "approve")
+        self.assertEqual(json.loads(config.read_bytes())["GOOSE_MODE"], "approve")
+        self.assertFalse(self.chat.snapshot()["policy_error"])
+        self.act("resume", draft=queued)
+        self.assertFalse(self.idle()["composer"]["queue"])
+
     def test_discovery_without_registration_and_recipe_guard_both_routes(self):
         with patch.dict(self.app.feature_routes):
             del self.app.feature_routes[("GET", RECIPES + "/shortcuts")]
@@ -143,6 +203,42 @@ class ComposerTests(unittest.TestCase):
         self.assertIn("cannot accept text", paused["paused"])
         self.assertEqual(paused["queue"][0]["id"], guarded)
 
+    def test_resume_requires_the_same_idle_source_through_bind(self):
+        origin = self.bind()["session"]
+        self.act("send", "save this chat")
+        self.idle()
+        other = self.bind()
+        current = self.chat.current
+        route = "/api/chat/resume"
+        source = {"session": other["session"], "revision": other["revision"]}
+        self.api(route, {"id": origin}, 400)
+        self.api(route, {"id": origin, "source": {**source, "session": None}}, 400)
+        # A reply can begin while the handler is resolving the target model.
+        relay = self.app.model_routes.relay
+
+        def start_reply():
+            self.hold()
+            return relay()
+
+        with patch.object(self.app.model_routes, "relay", side_effect=start_reply):
+            self.api(route, {"id": origin, "source": source}, 400)
+        busy = self.chat.snapshot()
+        self.assertTrue(busy["busy"])
+        self.api(route, {"id": origin, "source": {
+            "session": busy["session"], "revision": busy["revision"]}}, 400)
+        self.assertIs(self.chat.current, current)
+        self.assertFalse(current.cancelling)
+        self.native("release")
+        self.idle()
+        self.api(route, {"id": origin, "source": source}, 400)
+        self.assertIs(self.chat.current, current)
+        self.assertTrue(self.chat.reset().wait(3))
+        empty = self.chat.snapshot()
+        self.api(route, {"id": origin, "source": {"session": None, "revision": empty["revision"] - 1}}, 400)
+        self.assertIsNone(self.chat.current)
+        self.api(route, {"id": origin, "source": {"session": None, "revision": empty["revision"]}}, 202)
+        self.assertEqual(self.chat.current.id, origin)
+
     def test_terminal_cancel_error_switch_and_quit_hold_drafts(self):
         self.bind()
         self.hold()
@@ -166,7 +262,8 @@ class ComposerTests(unittest.TestCase):
                 other = self.bind()
                 self.assertFalse(other["composer"]["queue"])
                 self.assertTrue(cleanup_entered.wait(3))
-                self.api("/api/chat/resume", {"id": origin}, 202)
+                self.api("/api/chat/resume", {"id": origin, "source": {
+                    "session": other["session"], "revision": other["revision"]}}, 202)
                 self.assertEqual(self.api("/api/chat")["state"], "starting")
                 self.assertFalse(self.chat.current.opening.wait(.15))
             finally:
@@ -185,6 +282,31 @@ class ComposerTests(unittest.TestCase):
         self.assertEqual(failed["composer"]["queue"][0]["id"], pending)
         self.chat.shutdown()
         self.assertEqual(self.chat.composer.states, {})
+
+    def test_shortcuts_reject_files_and_references_without_consuming_drafts(self):
+        self.bind()
+        (self.workspace / "notes.md").write_text("private", encoding="utf-8")
+        files = [{"name": "source.txt", "mimeType": "text/plain", "data": base64.b64encode(b"draft").decode()}]
+        for attachments, refs in ((files, []), ([], ["notes.md"]), (files, ["notes.md"])):
+            with self.subTest(files=bool(attachments), refs=bool(refs)):
+                fields = {"attachments": attachments, "references": refs}
+                result = self.act("send", "/daily report", status=400, **fields)
+                self.assertIn("reviewed recipe parameters", result["error"])
+                queued = self.queue("/daily report", **fields)
+                result = self.act("resume", draft=queued, status=400)
+                self.assertIn("reviewed recipe parameters", result["error"])
+                state = self.chat.snapshot()["composer"]
+                self.assertIn("reviewed recipe parameters", state["paused"])
+                self.assertEqual(state["queue"], [{"id": queued, "text": "/daily report",
+                                 "files": [item["name"] for item in attachments], "references": refs}])
+                self.assertIsNone(self.native("last")["prompt"])
+                self.act("remove", draft=queued)
+        self.hold()
+        queued = self.queue("/daily", attachments=files, references=["notes.md"])
+        self.native("release")
+        state = wait_for(self.chat.snapshot, lambda s: "reviewed recipe parameters" in s["composer"]["paused"])
+        self.assertEqual(state["composer"]["queue"][0]["id"], queued)
+        self.assertEqual(self.native("last")["prompt"][0]["text"], "hold")
 
     def test_active_edit_and_queued_recipe_pause_before_dispatch(self):
         self.bind()
@@ -329,6 +451,8 @@ class ComposerTests(unittest.TestCase):
         settings["GOOSE_MODE"] = "chat"
         config.write_text(json.dumps(settings), encoding="utf-8")
         (self.workspace / "résumé notes.txt").touch()
+        hints = self.workspace / ".goosehints"
+        hints.write_bytes(b"x" * 64_001)
         recipe = self.save_recipe()
 
         def fixture_action(_, body):
@@ -345,10 +469,11 @@ class ComposerTests(unittest.TestCase):
         script = Path(__file__).with_name("goose_composer_browser_test.mjs")
         call = subprocess.run(["node", str(script), os.environ["BRILLIANCE_COMPOSER_TEST_CHROME"],
                                f"http://127.0.0.1:{self.server.server_port}/", str(self.root / "browser"), recipe],
-                              capture_output=True, text=True, encoding="utf-8", timeout=100,
+                              capture_output=True, text=True, encoding="utf-8", timeout=135,
                               creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         self.assertEqual(call.returncode, 0, call.stdout + call.stderr)
         saved = json.loads(config.read_text(encoding="utf-8"))
+        self.assertEqual(hints.read_bytes(), b"x" * 64_001)
         self.assertEqual(saved["GOOSE_MODE"], "smart_approve")
         self.assertIs(saved["GOOSE_DISABLE_SESSION_NAMING"], False)
 

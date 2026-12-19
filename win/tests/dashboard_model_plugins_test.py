@@ -1,0 +1,276 @@
+"""Container metadata selection and patch precedence without a device or plugin execution."""
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+WIN = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(WIN / "dashboard"))
+import model_plugins as mp
+import catalog
+
+
+class ModelPlugins(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.path = self.root / "unrelated-file.rad"
+        self.rad()
+
+    def rad(self, arch="qwen4exp", quant="", model="qwen4_moe", scheme=b"plain", layers=40, width=2048, layer_alias=None):
+        strings = bytearray(b"\0")
+
+        def ref(text):
+            p = len(strings)
+            strings.extend(text.encode() + b"\0")
+            return p
+
+        h = [b"RAD1", 2] + [0] * 30
+        h[3], h[5] = ref(arch), ref(quant)
+        keys = [("model_type", 2, ref(model)), ("n_layers", 1, layers), ("n_embd", 1, width)]
+        if layer_alias is not None:
+            keys.append(("n_layers", 2, ref(layer_alias)))
+        meta = b"".join(mp.KV.pack(ref(name), t, 0, v) for name, t, v in keys)
+        h[8], h[9] = mp.HEADER.size, len(strings)
+        h[10], h[11] = h[8] + h[9], len(keys)
+        h[16], h[17] = h[10] + len(meta), 2
+        h[2] = h[16] + h[17] * mp.ENC_SIZE
+        self.path.write_bytes(mp.HEADER.pack(*h) + strings + meta +
+                              b"plain".ljust(mp.ENC_SIZE, b"\0") + scheme.ljust(mp.ENC_SIZE, b"\0"))
+
+    def patch(self, name="second", **change):
+        home = self.root / "share" / ("radiance-" + name)
+        (home / "kernels").mkdir(parents=True)
+        (home / "kernels" / "fast.dll").touch()
+        row = dict(id=name, label="Developer B", arch="qwen4exp", quant="", kernel="fast")
+        (home / "brilliance-plugin.json").write_text(json.dumps({**row, **change}), encoding="utf8")
+
+    def choose(self, source="", plugin=""):
+        return mp.resolve(self.path, source, self.root, plugin)
+
+    def test_gfx1100_source_build_uses_stock_and_keeps_developer_choices(self):
+        self.root = self.root / "win"
+        kernels = self.root.parent / "build-win/hip/radiance_home/kernels"
+        kernels.mkdir(parents=True)
+        (kernels / "libr3d.dll").touch()
+        self.assertEqual(self.choose()[0]["choices"], [])
+        self.assertIsNone(self.choose()[1])
+        self.assertEqual(self.choose(plugin="off")[1][0], "libr3d")
+        with self.assertRaises(ValueError):
+            self.choose(plugin="qwen4")
+        source = "server:\n  kernels: libr4d_qwen4,libr4d,spechub\n"
+        self.assertIsNone(self.choose(source)[1])
+        self.assertEqual(self.choose(source, "off")[1], ["libr3d", "spechub"])
+        self.patch()
+        self.assertEqual(self.choose()[1][:2], ["fast", "libr3d"])
+        self.rad(quant="ktq", scheme=b"ktqi")
+        self.assertEqual(self.choose()[0]["choices"], [])
+        self.assertIn("RDNA4", self.choose()[0]["off_warning"])
+
+    def test_effective_kernel_homes_override_launcher_location(self):
+        rdna3, rdna4 = self.root / "external", self.root / "stock"
+        for home, name in [(rdna3, "libr3d.dll"), (rdna4, "libr4d.dll")]:
+            (home / "kernels").mkdir(parents=True)
+            (home / "kernels" / name).touch()
+        self.assertEqual(mp.resolve(self.path, "", self.root, homes=[rdna3])[0]["choices"], [])
+        self.assertEqual(mp.resolve(self.path, "", self.root, homes=[rdna4])[0]["selected"], "qwen4")
+        with self.assertRaisesRegex(ValueError, "RDNA3 and RDNA4"):
+            mp.resolve(self.path, "", self.root, homes=[rdna4, rdna3])
+
+    def test_installed_package_wins_over_neighboring_source_build(self):
+        self.root = self.root / "win"
+        kernels = self.root.parent / "build-win/hip/radiance_home/kernels"
+        kernels.mkdir(parents=True)
+        (kernels / "libr3d.dll").touch()
+        (self.root / "bin").mkdir(parents=True)
+        (self.root / "bin/radiance.exe").touch()
+        self.assertEqual(self.choose()[0]["selected"], "qwen4")
+        self.assertEqual(self.choose(plugin="off")[1][0], "libr4d")
+
+    def test_model_geometry_and_quant_are_not_filename_guesses(self):
+        self.assertEqual(self.choose()[0]["selected"], "qwen4")
+        self.rad(model="qwen4_exp", layers=48)
+        self.assertFalse(self.choose()[0]["choices"])
+        self.rad(quant="ktq", scheme=b"ktqi")
+        self.assertEqual(self.choose()[0]["selected"], "ktq")
+        with self.assertRaises(ValueError):
+            self.choose(plugin="qwen4")
+
+    def test_mixed_experts(self):
+        self.rad("hyv4flash", model="hy_v4_flash", scheme=b"exl3i")
+        self.assertIn("ktqi", self.choose()[1])
+        self.assertNotIn("ktqi", self.choose(plugin="off")[1])
+        self.assertIn("EXL3", self.choose(plugin="off")[0]["off_warning"])
+        self.rad("bailinghybrid", quant="exl3")
+        self.assertEqual(self.choose()[0]["selected"], "ktq")
+        self.rad("bailinghybrid")
+        self.assertFalse(self.choose()[0]["choices"])
+
+    def test_multiple_choices_require_selection(self):
+        self.patch()
+        self.assertTrue(self.choose()[0]["required"])
+        for choice in ("", "auto"):
+            with self.assertRaisesRegex(ValueError, "second"):
+                mp.validate(self.path, "", self.root, choice)
+        _, order, home = self.choose(plugin="second")
+        self.assertEqual((order[0], home), ("fast", "second"))
+        self.assertFalse(self.choose(plugin="off")[0]["required"])
+
+    def test_profile_and_command_precedence(self):
+        self.patch()
+        profile = "server:\n  kernels: libr4d_qwen4,libr4d,spechub\n"
+        self.assertEqual(self.choose(profile)[1:], (None, ""))
+        self.assertEqual(self.choose(profile, "off")[1], ["libr4d", "spechub"])
+        self.assertEqual(self.choose("# brilliance-plugin: second\n" + profile)[1],
+                         ["fast", "libr4d", "spechub"])
+        self.assertTrue(self.choose(profile, "auto")[0]["required"])
+        self.assertEqual(self.choose("# brilliance-plugin: second\n" + profile, "qwen4")[1][0],
+                         "libr4d_qwen4")
+
+    def test_shipped_qwen4_defaults_and_auto_override(self):
+        for name in ("2card-df2", "iq8r-df2-2card", "2card-df2-fixed", "1card-df2-fixed",
+                     "1card-df2", "1card-16g", "1card-mtp"):
+            source = (WIN / "profiles" / f"qwen4-35b-{name}.yaml").read_text(encoding="utf8")
+            with self.subTest(name=name):
+                standard = "2card" in name or "fixed" in name
+                self.assertEqual(self.choose(source)[0]["selected"], "off" if standard else "qwen4")
+                self.assertEqual(self.choose(source, "auto")[0]["selected"], "qwen4")
+                self.assertNotIn("libr4d_qwen4", self.choose(source, "off")[1])
+
+    def test_nano_native_metadata_and_kernel_list(self):
+        self.rad(arch="mistrallarge5", model="mistrallarge5", layers=72, width=3072, layer_alias="72")
+        self.assertEqual(mp.identity(self.path)["n_layers"], 72)
+        source = (WIN / "profiles/nemochonk-nano-2card.yaml").read_text(encoding="utf-8")
+        expected = ["nano_r4d", "libr4d", "libgeneric", "libavx", "libref"]
+        for choice in ("", "auto", "off"):
+            _, order, _ = self.choose(source, choice)
+            self.assertEqual(order or mp.profile_choice(source)[1], expected)
+        rdna3 = self.root / "rdna3"
+        (rdna3 / "kernels").mkdir(parents=True)
+        (rdna3 / "kernels/libr3d.dll").touch()
+        with self.assertRaisesRegex(ValueError, "RDNA4"):
+            mp.resolve(self.path, source, self.root, homes=[rdna3])
+        for arch, value in (("mistrallarge5", "71"), ("mistrallarge5", "072"), ("qwen4exp", "72")):
+            self.rad(arch=arch, layers=72, layer_alias=value)
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                mp.identity(self.path)
+        self.rad()
+        with self.assertRaisesRegex(ValueError, "NemoChonk"):
+            self.choose(source)
+
+    def test_nemochonk_experimental_kernel_order_and_claims(self):
+        folder = WIN / "profiles/experimental"
+        ktq = (folder / "nemochonk-nano-ktq-2card.yaml").read_text(encoding="utf-8")
+        flash = (folder / "nemochonk-flash-4card.yaml").read_text(encoding="utf-8")
+        stock = (WIN / "profiles/nemochonk-nano-2card.yaml").read_text(encoding="utf-8")
+        order = ["nano_r4d", "libr4d", "libgeneric", "libavx", "libref"]
+        self.assertEqual(mp.profile_choice(flash)[1], order)
+        self.assertEqual(mp.profile_choice(ktq)[1], ["nano_r4d", "ktqi", *order[1:]])
+        for quant in ("ktq", "exl3"):
+            self.rad(arch="mistrallarge5", quant=quant, layers=72, width=3072, layer_alias="72")
+            for choice in ("", "auto", "ktq"):
+                decision, override, home = self.choose(ktq, choice)
+                self.assertEqual((decision["selected"], decision["fixed"], override, home), ("ktq", True, None, ""))
+            with self.assertRaisesRegex(ValueError, "requires the KTQ"):
+                self.choose(ktq, "off")
+            for preset in (stock, flash):
+                with self.assertRaisesRegex(ValueError, "KTQ"):
+                    self.choose(preset)
+        self.rad(arch="mistrallarge5", layers=72, width=3072)
+        with self.assertRaisesRegex(ValueError, "Nano or Flash"):
+            self.choose(flash)
+        self.rad(arch="mistrallarge5", layers=92, width=5632, layer_alias="92")
+        with self.assertRaisesRegex(ValueError, "Nano or Flash"):
+            self.choose(stock)
+        with self.assertRaisesRegex(ValueError, "KTQ"):
+            self.choose(ktq)
+        for choice in ("", "auto", "off"):
+            _, override, home = self.choose(flash, choice)
+            self.assertEqual((override or mp.profile_choice(flash)[1], home), (order, ""))
+        self.rad(arch="qwen4exp", quant="ktq")
+        rdna3 = self.root / "rdna3"
+        (rdna3 / "kernels").mkdir(parents=True)
+        (rdna3 / "kernels/libr3d.dll").touch()
+        for preset in (ktq, flash):
+            with self.assertRaisesRegex(ValueError, "NemoChonk"):
+                self.choose(preset)
+            with self.assertRaisesRegex(ValueError, "RDNA4"):
+                mp.resolve(self.path, preset, self.root, homes=[rdna3])
+
+    def test_looper_is_profile_only_and_preserves_kernel_discovery(self):
+        self.patch()
+        self.patch("looper")
+        self.patch("masquerade", kernel="loopk")
+        (self.root / "share/radiance-masquerade/kernels/loopk.dll").touch()
+        for name in ("flashnext-2card-looper", "flashnext-4card-looper", "qwen4-35b-1card-df2-hc-cascade"):
+            with self.subTest(name=name):
+                source = (WIN / "profiles" / (name + ".yaml")).read_text(encoding="utf8")
+                qwen4 = name.startswith("qwen4")
+                self.rad(layers=48 if qwen4 else 40, width=2560 if qwen4 else 2048)
+                with self.assertRaisesRegex(ValueError, "This Looper preset needs"):
+                    self.choose(source)
+                self.rad(model="qwen4_moe" if qwen4 else "qwen4_exp",
+                         layers=40 if qwen4 else 48, width=2048 if qwen4 else 2560)
+                for choice in ("", "auto", "looper"):
+                    decision, order, home = self.choose(source, choice)
+                    self.assertEqual((decision["selected"], order, home), ("looper", None, ""))
+                    self.assertEqual([r["id"] for r in decision["choices"]], ["looper"])
+                    self.assertFalse(decision["required"])
+                    self.assertTrue(decision["fixed"])
+                for choice in ("qwen4", "off", "second", "opencast"):
+                    with self.assertRaisesRegex(ValueError, "requires Looper"):
+                        self.choose(source, choice)
+                local = source.replace("D:/models/hf/", self.root.as_posix() + "/hf/")
+                profile = catalog.Profile(WIN / "profiles" / (name + ".yaml"), name, "Built-in", None)
+                downloads = profile.info([], self.root, local)["downloads"]
+                self.assertEqual([d["kind"] for d in downloads], ["model", "adapter", "adapter"])
+                for download in downloads:
+                    self.assertRegex(download["revision"], r"^[a-f0-9]{40}$")
+                missing, _ = catalog.companion_plan(local, downloads, None, None, self.root)
+                self.assertEqual([d["kind"] for d in missing], ["adapter", "adapter"])
+                self.assertEqual(Path(missing[0]["file"]).with_suffix(".json").name, missing[1]["file"])
+        stock = "# looper-mode: hc-cascade\n"
+        self.assertEqual([r["id"] for r in self.choose(stock)[0]["choices"]], ["qwen4", "second"])
+        for name in ("looper", "loopk", "opencast"):
+            with self.assertRaises(ValueError):
+                self.choose(stock, name)
+
+    def test_looper_off_keeps_schema_and_rejects_incompatible_models_and_rdna3(self):
+        source = ("server:\n  kernels: libr4d,loopk\nmodels:\n  a:\n    plugin-options:\n"
+                  "      qwen4exp_fp8:\n        looper-mode: 'off'\n")
+        self.assertEqual(self.choose(source)[0]["selected"], "looper")
+        self.assertIsNone(self.choose(source)[1])
+        kdir = self.root / "stock/kernels"
+        kdir.mkdir(parents=True)
+        (kdir / "libr3d.dll").touch()
+        with self.assertRaisesRegex(ValueError, "RDNA4"):
+            mp.resolve(self.path, source, self.root, homes=[kdir.parent])
+        for arch, quant in (("ernie55", ""), ("qwen4exp", "ktq")):
+            self.rad(arch, quant)
+            with self.assertRaisesRegex(ValueError, "compatible Flash-Next"):
+                self.choose(source)
+
+    def test_container_folder_is_not_a_plugin_home(self):
+        (self.root / "brilliance-plugin.json").write_text("{}", encoding="utf8")
+        self.patch(kernel="../fast")
+        self.patch("opencast")
+        self.assertEqual([r["id"] for r in self.choose()[0]["choices"]], ["qwen4"])
+        self.path.write_bytes(b"RAD1")
+        self.assertFalse(self.choose()[0]["choices"])
+        with self.assertRaises(ValueError):
+            self.choose(plugin="qwen4")
+
+    def test_bounded_reads(self):
+        h = list(mp.HEADER.unpack(self.path.read_bytes()[:mp.HEADER.size]))
+        for i in (3, 8, 11, 16, 17):
+            bad = h.copy()
+            bad[i] = 2**63
+            with self.path.open("r+b") as stream:
+                stream.write(mp.HEADER.pack(*bad))
+            self.assertFalse(self.choose()[0]["choices"])
+
+
+if __name__ == "__main__":
+    unittest.main()

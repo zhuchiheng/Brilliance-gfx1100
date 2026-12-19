@@ -7,6 +7,7 @@
 #include "mm/processor.h"
 #include "sched/mtp_couple_bind.h"
 #include "sched/scheduler.h"
+#include "../win/brt/card_draft_trial.h"
 #include "sched/advance_impl.h"
 #include "sched/derive.h"
 #include "sample/grammar.h"
@@ -1018,6 +1019,28 @@ TEST(a_follow_up_turn_resumes_where_the_history_ended) {
     }
 }
 
+TEST(a_span_without_room_to_cross_an_interval_uses_ordinary_prefill) {
+    for (int budget : { 1024, 2048, 8192 }) {
+        Fixture f(/*blocks=*/4096, /*states=*/64, budget);
+        f.cfg.checkpoint_interval = 2048;
+        f.cfg.prefill_span = 4;
+        f.cfg.prefill_span_step = true;
+        f.cfg.prefill_span_first = true;
+        CHECK_OK(f.start());
+        const bool full = budget == 8192;
+        CHECK_EQ(f.sch.geometry().span, full ? 4 : 1);
+        CHECK_EQ(f.sch.geometry().shared_tok, full ? 2048 : budget);
+        int64_t ck = -1;
+        CHECK_EQ(f.sch.plan_chunk(0, 16384, budget, &ck), budget);
+        if (!full) {
+            f.submit(100, 3);
+            f.submit(100, 3);
+            REQUIRE(f.sch.step() != nullptr);
+            CHECK_EQ(f.sch.plan().e.size(), (size_t)2);
+        }
+    }
+}
+
 TEST(prefill_chunks_span_intervals_on_the_same_pieces) {
     Fixture f;                            /* interval 256, budget 512 */
     f.cfg.prefill_span = 2;
@@ -2020,7 +2043,7 @@ TEST(a_scored_request_names_at_most_the_candidate_cap) {
         rs[i]->max_tokens = 1;
         rs[i]->prompt.assign(16, 7);
         rs[i]->token_scores = std::make_shared<TokenScores>();
-        rs[i]->token_scores->tokens.assign(4096 + i, 1);
+        rs[i]->token_scores->tokens.assign(65536 + i, 1);
     }
     int rc[2] = { -1, -1 };
     f.sch.add_all(rs, 2, rc);
@@ -3700,6 +3723,36 @@ TEST(draft_max_lanes_gates_the_block_drafter_above_k_and_resumes_below) {
     f.step_commit();
     CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4), 2);
     CHECK_EQ(f.sch.metrics().draft_gated_steps, (int64_t)1);   /* not counted while drafting */
+    if (const RadBatch* bc = f.sch.block_context(1)) CHECK_EQ(bc->n_spec, 0);
+    f.sch.block_end();
+}
+
+/* Verify passes with speculative tokens must pass n_spec through block_context and block_query so
+ * streamed KV groups stay on the ring view instead of staging and wiping residency every step. */
+TEST(block_context_and_query_carry_verify_n_spec) {
+    Fixture f;
+    f.start_block_drafter(7, 2);
+    const uint64_t a = f.submit(16, 64);
+    for (int k = 0; k < 6; ++k) {
+        f.step_commit();
+        if (!f.sch.find(a)->output.empty()) break;
+    }
+    REQUIRE(!f.sch.find(a)->output.empty());
+    /* Queue 3 speculative draft tokens so the next step is a verify with n_spec == 3. */
+    std::vector<int32_t> draft = { 5, 6, 7 };
+    REQUIRE_OK(f.sch.set_draft(a, draft.data(), (int)draft.size()));
+    const RadBatch* vb = f.sch.step();
+    REQUIRE(vb != nullptr);
+    REQUIRE_EQ(vb->n_spec, 3);
+    /* Commit 2 accepted + 1 bonus token, then enter block_begin for the drafter passes. */
+    REQUIRE_OK(f.commit(8, 0, [](const StepEntry&) { return 2; }));
+    Scheduler::BlockRow rows[4];
+    REQUIRE_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4), 1);
+    const RadBatch* ctx = f.sch.block_context(1);
+    const RadBatch* qry = f.sch.block_query(1);
+    REQUIRE(ctx != nullptr && qry != nullptr);
+    CHECK_EQ(ctx->n_spec, 3);
+    CHECK_EQ(qry->n_spec, 7);
     f.sch.block_end();
 }
 
@@ -6560,6 +6613,290 @@ std::vector<int> probe_gaps(DraftController& z, DraftAdapt** zf, int n) {
     return g;
 }
 }  /* namespace */
+
+TEST(reset_adaptation_keeps_controls_and_cumulative_diagnostics) {
+    DraftAdapt u[4];
+    DraftAdapt* rows[4];
+    DraftController c = zero_controller(3, u, rows);
+    (void)probe_gaps(c, rows, 50);
+    REQUIRE(c.backoff_k() > 0 && c.plain_samples(4) > 0 && c.cost_samples(8) > 0);
+    c.set_probe_every(23);
+    for (auto& s : u) { s.n[0] = 100; c.adapt_retire(s); }
+    REQUIRE(c.prior_at(0) < 0.7);
+    c.observe(4, 2);
+    const auto zero = c.zero_cycles(), probes = c.probe_cycles(), moves = c.zero_moves();
+
+    c.reset_adaptation();
+    CHECK(c.adaptive() && c.depth0() && c.head_runs());
+    CHECK_EQ(c.next_depth(), 5);
+    CHECK_EQ(c.probe_every(), 23);
+    CHECK_EQ(c.backoff(), 3);
+    CHECK_EQ(c.backoff_k(), 0);
+    CHECK_EQ(c.step_depth(), 0);
+    CHECK_EQ(c.step_window(), 5);
+    CHECK_EQ(c.plain_samples(4), (int64_t)0);
+    CHECK_EQ(c.cost_samples(8), (int64_t)0);
+    CHECK_NEAR(c.prior_at(0), DraftController::kPrior, 1e-9);
+    CHECK_EQ(c.zero_cycles(), zero);
+    CHECK_EQ(c.probe_cycles(), probes);
+    CHECK_EQ(c.zero_moves(), moves);
+    CHECK_EQ(c.drafted(), (int64_t)4);
+    CHECK_EQ(c.accepted(), (int64_t)2);
+    CHECK_EQ(c.depth_seen(), 4);
+    CHECK_EQ(c.verified_at(4), (int64_t)1);
+    CHECK_EQ(c.hits(1), (int64_t)1);
+    CHECK_EQ(c.reached(2), (int64_t)1);
+    DraftAdapt fresh[4];
+    for (int i = 0; i < 4; ++i) rows[i] = &fresh[i];
+    CHECK(c.plan_step(rows, 4, 4) > 0);  /* no stale plain probe */
+    time_four_windows(c);
+    CHECK_EQ(c.plan_step(rows, 4, 4), 0);  /* learns again */
+}
+
+TEST(private_card_restarts_a_later_completion_after_unlabelled_chat_with_or_without_trace) {
+    // The real parser is tested in server_test. Linking it here pulls in
+    // device dispatch, which would override the scheduler's weak device fakes.
+    for (bool tracing : { false, true }) {
+        Scheduler::DraftTrace trace;
+        server::Sink sink;
+        Fixture f;
+        adaptive_fixture(f, 4);
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        f.sch.enable_independent_completions();
+        if (tracing) f.sch.attach_draft_trace_for_test(trace);
+        CHECK_OK(f.start());
+        auto& c = f.sch.draft();
+        std::vector<uint64_t> done;
+        /* Fill both trace slots when attached. An unlabelled chat with an
+         * unknown history boundary even looks like a traceable completion. */
+        for (bool chat : { false, true }) {
+            auto q = f.request(32, 16);
+            q->sp.temp = 0;
+            q->independent_completion = !chat;
+            c.step_time(2, 1.0);
+            const auto id = f.add(std::move(q));
+            REQUIRE(id != 0);
+            REQUIRE(f.sch.step(nullptr, true) != nullptr);
+            CHECK_EQ(c.cost_samples(2), chat ? (int64_t)1 : (int64_t)0);
+            CHECK_OK(f.commit(7, 1));
+            f.sch.step_finished();
+            f.sch.take_completed(&done);
+            CHECK_OK(f.sch.reap(id));
+            CHECK_EQ(f.sch.independent_counts().resets, (uint64_t)1);
+        }
+        CHECK_EQ(trace.claimed, tracing ? 2 : 0);
+        /* Deterministically price every depth above one out of the old history. */
+        for (int d = 2; d <= 4; ++d) c.step_time(1 + d, 100.0);
+        DraftAdapt old;
+        DraftAdapt* one[] = { &old };
+        REQUIRE_EQ(c.plan_step(one, 1, 1), 1);
+        c.observe(3, 2);
+        auto q = f.request(32, 23);
+        q->prompt = {101, 102, 103};
+        q->sp.temp = 0;
+        q->sp.n_probs = 1;
+        q->independent_completion = true;
+        sink.enable_logprobs(1);
+        q->sink = &sink;
+        const auto id = q->id;
+        int rc = RAD_E_STATE;
+        f.sch.add_all(&q, 1, &rc);  /* the HTTP bridge's path */
+        REQUIRE_EQ(rc, (int)RAD_OK);
+        CHECK_EQ(c.cost_samples(2), (int64_t)1);
+        REQUIRE(f.sch.step(nullptr, true) != nullptr);
+        CHECK_EQ(c.cost_samples(2), (int64_t)0);
+        CHECK_EQ(c.step_depth(), 0);
+        CHECK_EQ(c.drafted(), (int64_t)3);
+        CHECK_EQ(c.accepted(), (int64_t)2);
+        CHECK_EQ(f.sch.independent_counts().candidates, (uint64_t)2);
+        CHECK_EQ(f.sch.independent_counts().idle, (uint64_t)2);
+        CHECK_EQ(f.sch.independent_counts().resets, (uint64_t)2);
+        CHECK_EQ(f.sch.draft_resets_for_test(), (uint64_t)0);
+
+        TokenLogprobs lp;
+        lp.token = 17;
+        lp.logprob = -0.25f;
+        lp.n_top = 1;
+        lp.top_id[0] = 17;
+        lp.top_lp[0] = lp.logprob;
+        int32_t first = 0, accepted = 0;
+        uint8_t eos = 0;
+        Scheduler::StepResult result;
+        result.n_seq = 1;
+        result.n_accepted = &accepted;
+        result.token = &lp.token;
+        result.eos = &eos;
+        result.first_row = &first;
+        result.lp = &lp;
+        CHECK_OK(f.sch.commit(result));
+        server::SinkToken token;
+        server::SinkAlt alt;
+        REQUIRE_EQ(sink.read(&token, 1, &alt), (size_t)1);
+        CHECK_EQ(token.token, 17);
+        CHECK_EQ(token.logprob, lp.logprob);
+        CHECK_EQ(token.n_alt, 1);
+        CHECK_EQ(alt.id, 17);
+        CHECK_EQ(alt.logprob, lp.logprob);
+        CHECK_OK(f.set_draft(id, { 21, 22, 23, 24 }));
+        f.sch.step_finished();
+        c.step_time(5, 2.0);
+        REQUIRE(f.sch.step(nullptr, true) != nullptr);
+        REQUIRE_EQ(f.sch.plan().n_spec, 4);
+        CHECK_EQ(c.cost_samples(5), (int64_t)1);
+        CHECK_EQ(f.sch.independent_counts().resets, (uint64_t)2);
+        /* Token two was accepted from the draft. Its logprob is the target's
+         * first verify row, followed by the bonus row. */
+        TokenLogprobs verify[5] = { lp, lp };
+        verify[0].token = verify[0].top_id[0] = 21;
+        verify[0].logprob = verify[0].top_lp[0] = -0.125f;
+        accepted = 1;
+        result.lp = verify;
+        CHECK_OK(f.sch.commit(result));
+        REQUIRE_EQ(sink.read(&token, 1, &alt), (size_t)1);
+        CHECK_EQ(token.token, 21);
+        CHECK_EQ(token.n_alt, 1);
+        CHECK_EQ(token.logprob, verify[0].logprob);
+        CHECK_EQ(alt.id, 21);
+        CHECK_EQ(alt.logprob, verify[0].logprob);
+        CHECK_EQ(c.drafted(), (int64_t)7);
+        CHECK_EQ(c.accepted(), (int64_t)3);
+    }
+}
+
+TEST(private_card_skips_busy_reference_controls_and_owned_prefix) {
+    enum Case { Reference, Busy, Peer, Session, Fixed, Sampling, History, Checkpoint,
+                Penalty, Mask, Media, Prefix, NoSpeculation, Trial, TrialMiss };
+    for (Case mode : { Reference, Busy, Peer, Session, Fixed, Sampling, History, Checkpoint,
+                       Penalty, Mask, Media, Prefix, NoSpeculation, Trial, TrialMiss }) {
+        Scheduler::DraftTrace trace;
+        Fixture f;
+        adaptive_fixture(f, 4);
+        if (mode == Fixed) f.cfg.draft_window = DraftWindow::Fixed;
+        if (mode != Reference) f.sch.enable_independent_completions();
+        if (mode == Trial || mode == TrialMiss) {
+            if (mode == TrialMiss) f.sch.attach_draft_trace_for_test(trace);
+            REQUIRE(brl::brt::arm_card_draft_trial(f.sch, "qwen4-35b-1card-df2"));
+        }
+        CHECK_OK(f.start());
+        auto r = f.request(384, 12);
+        r->independent_completion = true;
+        r->sp.top_k = 1;
+        if (mode == Sampling) r->sp.top_k = 0;
+        if (mode == Session) r->session_label = "chat";
+        if (mode == History) r->history_end = 64;
+        if (mode == Checkpoint) r->checkpoint_at = 256;
+        if (mode == Penalty) r->sp.rep_penalty = 1.2f;
+        if (mode == Mask) r->sp.suppress_tokens.push_back(11);
+        if (mode == Media) r->media = std::make_shared<mm::PromptMedia>();
+        if (mode == NoSpeculation) r->may_speculate = false;
+        if (mode == Prefix) f.seed_pc(304, 256, 3);
+        const auto id = f.add(std::move(r));
+        REQUIRE(id != 0);
+        if (mode == Peer) {
+            const auto peer = f.submit(32);
+            CHECK_OK(f.sch.cancel(peer));
+            CHECK_OK(f.sch.reap(peer));
+            std::vector<uint64_t> done;
+            f.sch.take_completed(&done);
+        }
+        auto& c = f.sch.draft();
+        c.step_time(2, 1.0);
+        REQUIRE(f.sch.step(nullptr, mode != Busy) != nullptr);
+        if (mode == Prefix) {
+            REQUIRE(f.sch.find(id) != nullptr);
+            CHECK_EQ(f.sch.find(id)->n_cached, 256);
+        }
+        CHECK_EQ(f.sch.independent_counts().resets, (uint64_t)0);
+        CHECK_EQ(f.sch.draft_resets_for_test(), mode == Trial ? (uint64_t)1 : (uint64_t)0);
+        CHECK_EQ(c.cost_samples(2), mode == Trial || mode == Fixed ? (int64_t)0 : (int64_t)1);
+        f.commit_plain();
+        if (mode == Busy) {
+            f.sch.step_finished();
+            REQUIRE(f.sch.step(nullptr, true) != nullptr);
+            CHECK_EQ(f.sch.independent_counts().resets, (uint64_t)0);
+            f.commit_plain();
+        }
+    }
+}
+
+TEST(private_draft_trial_resets_once_before_an_isolated_greedy_request) {
+    Fixture f;
+    adaptive_fixture(f, 4);
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    REQUIRE(brl::brt::arm_card_draft_trial(f.sch, "qwen4-35b-1card-df2"));
+    CHECK_OK(f.start());
+    auto& c = f.sch.draft();
+    auto request = [&] {
+        auto r = f.request(32, 16);
+        r->sp.temp = 0;
+        return r;
+    };
+    auto first = request();
+    first->session_label = "conversation";
+    first->max_tokens = 1;
+    c.step_time(2, 1.0);
+    const auto id = f.add(std::move(first));
+    REQUIRE(id != 0);
+    REQUIRE(f.sch.step(nullptr, true) != nullptr);
+    f.commit_plain();
+    CHECK_EQ(c.cost_samples(2), (int64_t)1);
+    CHECK_OK(f.sch.reap(id));
+    const auto next = f.add(request());  /* sink drained before the last timing */
+    REQUIRE(next != 0);
+    CHECK_EQ(c.cost_samples(2), (int64_t)1);
+    f.sch.step_finished();
+    std::vector<uint64_t> done;
+    f.sch.take_completed(&done);
+    for (int d = 2; d <= 4; ++d) c.step_time(1 + d, 100.0);
+    DraftAdapt old;
+    DraftAdapt* one[] = { &old };
+    REQUIRE_EQ(c.plan_step(one, 1, 1), 1);
+    REQUIRE(f.sch.step(nullptr, true) != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.draft_resets_for_test(), (uint64_t)1);
+    CHECK_EQ(c.cost_samples(2), (int64_t)0);
+    CHECK_OK(f.set_draft(next, { 21, 22, 23, 24 }));
+    REQUIRE(f.sch.find(next) != nullptr);
+    CHECK_EQ(f.sch.find(next)->n_draft, 4);
+    f.sch.step_finished();
+    c.step_time(5, 2.0);
+    REQUIRE(f.sch.step(nullptr, true) != nullptr);
+    f.commit_plain();
+    CHECK_EQ(c.cost_samples(5), (int64_t)1);
+    CHECK_EQ(f.sch.draft_resets_for_test(), (uint64_t)1);
+}
+
+TEST(private_draft_trial_skips_controls_and_overlapping_arrivals) {
+    enum Case { Off, Fixed, Sampling, Chat, Busy, Concurrent, CancelledPeer };
+    for (Case mode : { Off, Fixed, Sampling, Chat, Busy, Concurrent, CancelledPeer }) {
+        Fixture f;
+        adaptive_fixture(f, 4);
+        if (mode == Fixed) f.cfg.draft_window = DraftWindow::Fixed;
+        if (mode != Off) {
+            REQUIRE(brl::brt::arm_card_draft_trial(f.sch, "inkling2-mini-iqr-v4-1card"));
+        }
+        CHECK_OK(f.start());
+        auto r = f.request(32, 16);
+        if (mode != Sampling) r->sp.temp = 0;
+        if (mode == Chat) r->history_end = 16;
+        REQUIRE(f.add(std::move(r)) != 0);
+        if (mode == Concurrent || mode == CancelledPeer) {
+            const auto other = f.submit(32);
+            REQUIRE(other != 0);
+            if (mode == CancelledPeer) {
+                CHECK_OK(f.sch.cancel(other));
+                CHECK_OK(f.sch.reap(other));
+                std::vector<uint64_t> done;
+                f.sch.take_completed(&done);
+            }
+        }
+        f.sch.draft().step_time(2, 1.0);
+        REQUIRE(f.sch.step(nullptr, mode != Busy) != nullptr);
+        f.commit_plain();
+        CHECK_EQ(f.sch.draft_resets_for_test(), (uint64_t)0);
+        CHECK_EQ(f.sch.draft().cost_samples(2), mode == Fixed ? (int64_t)0 : (int64_t)1);
+    }
+}
 
 TEST(probe_back_off_doubles_the_interval_while_depth_zero_keeps_winning) {
     DraftAdapt u[4];
@@ -11582,6 +11919,102 @@ TEST(a_step_issued_ahead_with_each_rows_own_draft_depth_equals_the_step_built_af
     }
 }
 
+TEST(the_tp1_draft_trace_follows_committed_offsets_and_the_cycle_that_sized_an_ahead_row) {
+    Scheduler::DraftTrace trace;
+    Fixture f;
+    adaptive_fixture(f, 4);
+    f.cfg.draft_hybrid = true;
+    f.cfg.draft_hybrid_match = 8;
+    f.sch.attach_draft_trace_for_test(trace);
+    CHECK_OK(f.start());
+    auto greedy = [&] {
+        auto r = f.request(768, 16);
+        r->sp.temp = 0;
+        r->speculation_fixed = true;
+        return r;
+    };
+    const uint64_t sampled = f.submit(32, 16);
+    CHECK_OK(f.sch.cancel(sampled));
+    CHECK_OK(f.sch.reap(sampled));
+    CHECK_EQ(trace.claimed, 0);
+
+    f.seed_pc(304, 256, 3);
+    const uint64_t id = f.add(greedy());
+    f.step_commit();
+    REQUIRE(f.sch.step() != nullptr);
+    f.sch.expect_draft(id, 4);
+    REQUIRE(f.sch.step_next() != nullptr);
+    f.commit_plain(11);
+    CHECK_OK(f.set_draft(id, {21, 22, 23, 24}));
+    f.sch.promote_next();
+    CHECK_OK(f.commit(99, 0, [](const StepEntry&) { return 2; }));
+
+    const auto& first = trace.replies[0];
+    REQUIRE_EQ(first.count, 3);
+    CHECK(first.partial);
+    const auto& p = first.steps[0];
+    CHECK_EQ(first.prompt, 768);
+    CHECK_EQ(p.matched, 304);
+    CHECK_EQ(p.cached, 256);
+    CHECK_EQ(p.restore, 1);
+    CHECK_EQ(p.prefill_rows, 256);
+    CHECK_EQ(p.emitted, 0);
+    CHECK_EQ(first.steps[1].offset, 0);
+    CHECK_EQ(first.steps[1].emitted, 1);
+    const auto& v = first.steps[2];
+    CHECK_EQ(v.offset, 1);
+    CHECK_EQ(v.ahead, 1);
+    CHECK_EQ(v.depth, 0);  /* no decode cycle had selected D at issue */
+    CHECK(v.cycle_depth > 0);
+    CHECK_EQ(v.cap, 4);
+    CHECK_EQ(v.source, (int)Scheduler::DraftTrace::Head);
+    CHECK_EQ(v.verify_rows, 5);
+    CHECK_EQ(v.proposed, 4);
+    CHECK_EQ(v.accepted, 2);
+    CHECK_EQ(v.emitted, 3);
+
+    /* A long repeat replaces the last head proposal with a lookup. */
+    for (int i = 4; i < 15; ++i) f.step_commit(100);
+    CHECK_OK(f.set_draft(id, {31, 32, 33, 34}));
+    f.step_commit(90, 0, [](const StepEntry& e) { return e.n_spec; });
+    const auto& last = first.steps[first.count - 1];
+    CHECK_EQ(last.offset, 15);
+    CHECK_EQ(last.source, (int)Scheduler::DraftTrace::Lookup);
+    CHECK_EQ(last.accepted, 4);
+    CHECK_EQ(last.emitted, 1);
+    CHECK(!first.partial && !first.overflow);
+    CHECK_OK(f.sch.reap(id));
+
+    const uint64_t cancelled = f.add(greedy());
+    CHECK_OK(f.sch.cancel(cancelled));
+    CHECK_OK(f.sch.reap(cancelled));
+    auto later = greedy();
+    later->id = cancelled;
+    CHECK_EQ(f.add(std::move(later)), cancelled);
+    f.step_commit();
+    CHECK_EQ(trace.claimed, 2);
+    CHECK(trace.replies[1].partial);
+    CHECK_EQ(trace.replies[1].count, 0);
+}
+
+TEST(the_tp1_draft_trace_preserves_the_first_chunks_on_overflow) {
+    Scheduler::DraftTrace trace;
+    Fixture f(4096, 64, /*max_tok=*/128, /*max_ctx=*/32768);
+    f.cfg.prefix_cache = false;
+    f.sch.attach_draft_trace_for_test(trace);
+    CHECK_OK(f.start());
+    constexpr int limit = Scheduler::DraftTrace::kSteps;
+    auto r = f.request((limit + 1) * 128, 16);
+    r->sp.top_k = 1;
+    REQUIRE(f.add(std::move(r)) != 0);
+    for (int i = 0; i <= limit; ++i) f.step_commit();
+    const auto& reply = trace.replies[0];
+    CHECK_EQ(reply.count, limit);
+    CHECK(reply.partial && reply.overflow);
+    CHECK_EQ(reply.steps[0].context, 0);
+    CHECK_EQ(reply.steps[limit - 1].context, (limit - 1) * 128);
+}
+
 /* The count a step issued ahead was planned with is binding: a proposal of another length for it is
  * refused (the card verifies the planned rows), under a fixed window as under any other. */
 TEST(a_draft_of_another_depth_than_the_step_issued_ahead_was_planned_with_is_refused) {
@@ -14540,6 +14973,40 @@ TEST(publish_prefix_trims_sparing_the_just_published_chain) {
     CHECK_EQ(f.pc.spared_trims[0].id, id);
     CHECK_EQ(f.pc.spared_trims[0].n_tokens, f.pc.published[0].n_tokens);
     CHECK_EQ(f.pc.spared_trims[0].n_entries, 4ll);
+}
+
+TEST(vision_tower_refusal_closes_only_the_pass_and_allows_more_text) {
+    for (int status : {RAD_E_NOMEM, RAD_E_IO}) {
+        Fixture f;
+        f.cfg.prefill_interleave = 2;
+        REQUIRE_OK(f.start());
+        const auto text = f.submit(4, 16);
+        f.step_commit();
+        std::shared_ptr<mm::Item> a, b;
+        const auto failed = f.submit_unencoded(160, 8, &a);
+        const auto next = f.submit_unencoded(160, 8, &b);
+        f.step_commit();
+        std::vector<std::shared_ptr<mm::Item>> items;
+        f.sch.take_encodes(&items);
+        REQUIRE_EQ(items.size(), 2u);
+        f.sch.fail_encodes({{a.get(), 0, 1}}, status);
+        f.sch.requeue_encodes(&items);
+        f.sch.encodes_done(0, 0);
+        CHECK(a->cancelled.load() && !b->cancelled.load());
+        CHECK(f.sch.find(failed)->state == ReqState::Failed);
+        CHECK_EQ(f.sch.find(failed)->finish_reason, std::string("vision_tower_unavailable"));
+        CHECK(f.sch.find(next)->state == ReqState::Waiting);
+        f.step_commit();
+        CHECK_EQ(f.sch.find(text)->output.size(), 3u);
+        f.sch.take_encodes(&items);
+        REQUIRE_EQ(items.size(), 1u);
+        CHECK(items[0] == b);
+        REQUIRE_OK(f.sch.cancel(next));
+        f.sch.fail_encodes({{b.get(), 0, 1}}, status);
+        f.sch.encodes_done(0, 0);
+        CHECK(f.sch.find(next)->state == ReqState::Cancelled);
+        CHECK_EQ(f.sch.metrics().failed, 1);
+    }
 }
 
 TEST(cancelled_multimodal_request_prunes_queued_and_requeued_encodes) {

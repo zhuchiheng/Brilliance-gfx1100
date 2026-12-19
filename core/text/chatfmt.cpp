@@ -1451,7 +1451,7 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                  * (chatparse.cpp, St::ValClose). This is where the grammar differs from the
                  * vendored one. */
                 /* Brilliance: a required call's whole-reply grammar that takes the reasoning first
-                 * (fec588d3) ends the reasoning at the call opener, so a call written inside the
+                 * ends the reasoning at the call opener, so a call written inside the
                  * thinking can only begin the call. Past a quoted suffix the value may not hold the
                  * reasoning close: otherwise such a "value" could carry on thinking through
                  * "</think>" into a second call, which the parser reads as two calls and content

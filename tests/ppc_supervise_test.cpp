@@ -36,6 +36,58 @@
 using namespace rad;
 using namespace rad::ppc;
 
+TEST(ppc_probe_bdfs) {
+    using namespace rad::ppc;
+    const std::string head = "ppc-probe total=3 cards=0,2";
+    const std::string legacy = head + " buses=32,10";
+    const std::string prefix = legacy + " bdfs=";
+    const std::string ids = "0000:20:1f.7,0000:0a:03.2";
+    const std::string good = prefix + ids;
+    Probe p;
+    CHECK(parse_staged_probe("startup\r\n" + good + "\r\n", &p) == RAD_OK);
+    CHECK(p.total == 3 && p.budget == -1);
+    CHECK((p.cards == std::vector<int>{0, 2}));
+    CHECK((p.buses == std::vector<int>{32, 10}));
+    CHECK((p.bdfs == std::vector<std::string>{"0000:20:1f.7", "0000:0a:03.2"}));
+    std::string why;
+    CHECK((physical_cards(p.cards, p.total, "5,4,1", &why) == std::vector<int>{5, 1}));
+    CHECK(parse_probe(head + " budget=123 buses=32,10", &p) == RAD_OK);
+    CHECK(p.budget == 123 && p.buses.size() == 2 && p.bdfs.empty());
+    CHECK(parse_probe(head, &p) == RAD_OK && p.buses.empty() && p.bdfs.empty());
+    CHECK(parse_probe(prefix + "0000:20:1f.7", &p) == RAD_OK && p.bdfs.empty());
+    const std::string other = prefix + "0001:20:1f.7,0000:0a:03.2";
+    CHECK(parse_probe(other, &p) == RAD_OK && p.bdfs.size() == 2 && p.bdfs[0] == "0001:20:1f.7");
+    CHECK(parse_staged_probe("ppc-probe total=256 cards=255,0 buses=255,0 "
+                             "bdfs=0000:ff:1f.7,0000:00:00.0", &p) == RAD_OK);
+    const auto reject = [&](const std::string& line) {
+        CHECK(parse_staged_probe(good, &p) == RAD_OK);
+        CHECK(parse_staged_probe(line, &p) == RAD_E_DEVICE);
+        CHECK(p.total == 0 && p.budget == -1 && p.cards.empty() && p.buses.empty() && p.bdfs.empty());
+    };
+    reject(legacy);
+    reject(head + " bdfs=" + ids);
+    reject(prefix);
+    reject(prefix + "0000:20:1f.7");
+    reject(prefix + ",0000:0a:03.2");
+    reject(good + ",");
+    reject(good + ",0000:03:00.0");
+    reject(good + " bdfs=" + ids);
+    reject(good + "\n" + good);
+    reject(good + std::string("\0x", 2));
+    reject(other);
+    reject(prefix + "0000:0a:03.2,0000:20:1f.7");
+    reject(head + " buses=32,32 bdfs=0000:20:1f.7,0000:20:1f.7");
+    reject(head + " buses=32,32 bdfs=0000:20:1f.7,0000:20:00.0");
+    reject("ppc-probe total=3 cards=0,0 buses=32,10 bdfs=" + ids);
+    reject("ppc-probe total=2 cards=0,2 buses=32,10 bdfs=" + ids);
+    reject("ppc-probe total=3 cards=0,2, buses=32,10 bdfs=" + ids);
+    reject(head + " buses=32,10 buses=32,10 bdfs=" + ids);
+    for (const char* bad : {"0000:0A:03.2", "0000:0a:20.0", "0000:0a:03.8",
+                            "0000:0a:03", "0000:0a:03.2!", "0000:0a:3.2",
+                            "0000:0a:03.02", "0000:0a:0g.2", "0000:0a:03/2"})
+        reject(prefix + "0000:20:1f.7," + bad);
+}
+
 /* ppc6: the abort grace sits between libr4d's W1 bounded wait (30 s) and a rank's own exit bound
  * (45 s by default), so a W1 timeout is not "ranks did not leave" and the supervisor acts first. */
 TEST(abort_grace_lies_between_the_w1_bound_and_the_rank_bound) {
@@ -167,6 +219,212 @@ TEST(the_advisor_recommends_by_card_count) {
     MachineInfo none;
     none.ram_total = 64 * G;
     CHECK(has(advise(none, kDefaultFloor, -1).verdict, "no discrete card"));
+}
+
+/* BRT W2: the report's versioned facts are additive. The legacy fields keep their order and values, the
+ * text report (serve.ps1 and setup.ps1 print it) is unchanged, and unknowns are null with a reason. */
+TEST(machine_report_schema_is_additive_and_unknowns_stay_unknown) {
+    CHECK_EQ(utc_text(0), std::string("1970-01-01T00:00:00.000Z"));
+    CHECK_EQ(utc_text(951782400000), std::string("2000-02-29T00:00:00.000Z"));
+    CHECK_EQ(utc_text(1797212345123), std::string("2026-12-14T01:39:05.123Z"));
+    CHECK(utc_text(-1).empty());
+
+    const int64_t G = (int64_t)1 << 30;
+    MachineInfo m;
+    m.ram_total = 125 * G;
+    m.ram_avail = 100 * G;
+    CardInfo known;
+    known.name = "R9700";
+    known.vram = 32 * G;
+    known.shared = 60 * G;
+    known.bus = 3;
+    known.vendor = 0x1002;
+    known.device = 0x7551;
+    CardInfo lost = known;
+    lost.bus = -1;
+    lost.shared_from_formula = true;
+    m.cards = {known, lost};
+    const Advice a = advise(m, kDefaultFloor, -1);
+    const std::string legacy_text = machine_report_text(m, a);
+    CHECK(!has(legacy_text, "schema"));
+    CHECK(!has(legacy_text, "pci-bus"));
+
+    const std::string j = machine_report_json(m, a, nullptr, 1797212345123);
+    /* Legacy prefix and fields first, byte for byte as before. */
+    CHECK(has(j, "{\"ram_total\":" + std::to_string(125 * G) + ",\"ram_avail\":" + std::to_string(100 * G) +
+                     ",\"floor\":"));
+    CHECK(has(j, "\"bus\":3,\"vram\":" + std::to_string(32 * G)));
+    CHECK(has(j, "\"bus\":-1,"));
+    CHECK(has(j, "\"recommendation\":"));
+    CHECK(j.find("\"schema\":") > j.find("\"recommendation\":"));
+    /* The additions. */
+    CHECK(has(j, "\"schema\":{\"name\":\"brilliance.machine-report\",\"major\":1,\"minor\":2}"));
+    CHECK(has(j, "\"captured_utc\":\"2026-12-14T01:39:05.123Z\""));
+    CHECK(has(j, "\"units\":{\"memory\":\"bytes\""));
+    CHECK(has(j, "\"id\":\"pci-bus:3\",\"pci\":{\"vendor\":4098,\"device\":30033,\"domain\":null,\"bus\":3,"
+                 "\"slot\":null,\"function\":null,\"source\":\"d3dkmt-adapter-address\"}"));
+    CHECK(has(j, "\"index\":1,\"id\":null,"));
+    CHECK(has(j, "{\"field\":\"card_facts[1].pci.bus\",\"reason\":\"adapter-address-unavailable\"}"));
+    CHECK(has(j, "\"source\":\"wddm-formula\""));
+    CHECK(has(j, "\"job_limit\":null,\"job_limit_source\":\"unset\""));
+    CHECK(has(j, "\"card_vram_other_processes\""));
+    CHECK(!has(j, "luid"));
+
+    /* An unread clock and unread RAM are null with a reason, never 0 or a guess. */
+    MachineInfo blind;
+    blind.cards = {lost};
+    const std::string u = machine_report_json(blind, advise(blind, kDefaultFloor, -1), nullptr, -1);
+    CHECK(has(u, "\"captured_utc\":null"));
+    CHECK(has(u, "{\"field\":\"captured_utc\",\"reason\":\"clock-unavailable\"}"));
+    CHECK(has(u, "\"ram\":{\"total\":null,\"available\":null"));
+    CHECK(has(u, "{\"field\":\"limits.ppc_room\",\"reason\":\"ram-total-unknown\"}"));
+    CHECK(has(u, "\"ppc_room\":null"));
+    /* The legacy field keeps its legacy -1. */
+    CHECK(has(u, "{\"ram_total\":-1,\"ram_avail\":-1,"));
+#if defined(_WIN32)
+    const Json doc = Json::parse(j);
+    CHECK(doc["schema"]["major"] == kReportMajor);
+    CHECK(doc["card_facts"].size() == size_t{2});
+    CHECK(doc["card_facts"][1]["pci"]["bus"].is_null());
+    CHECK(doc["limits"]["ppc_room"] == a.ppc_room);
+    CHECK(Json::parse(u)["captured_utc"].is_null());
+#endif
+}
+
+/* BRT W2 machine facts (schema 1.2). Each sample keeps its own time; the PCI device and function come from
+ * the adapter address already read; DXGI's local reading is labelled as this process's and kept apart from
+ * VRAM and the non-local budget; a bus two adapters report names neither; a missing or partial reading is
+ * null with a reason, and a real 0 stays 0. */
+TEST(machine_report_facts_keep_samples_scopes_and_partial_readings_apart) {
+    const int64_t G = (int64_t)1 << 30;
+    MachineInfo m;
+    m.ram_total = 125 * G;
+    m.ram_avail = 100 * G;
+    m.read_from_unix_ms = 1797212345000;
+    m.read_to_unix_ms = 1797212345007;
+    m.others_from_unix_ms = 1797212345010;
+    m.others_to_unix_ms = 1797212345090;
+    CardInfo full;
+    full.name = "R9700";
+    full.vram = 32 * G;
+    full.shared = 60 * G;
+    full.bus = 3;
+    full.pci_slot = 0;
+    full.pci_function = 0;
+    full.vendor = 0x1002;
+    full.device = 0x7551;
+    full.local_budget = 30 * G;
+    full.local_usage = 0;                 /* a real reading: this process holds nothing on the card */
+    full.others_vram = 0;                 /* the counters answered: no other process holds memory there */
+    CardInfo partial = full;              /* address read but device and function out of range; no local query */
+    partial.bus = 9;
+    partial.pci_slot = partial.pci_function = -1;
+    partial.local_budget = partial.local_usage = partial.others_vram = -1;
+    CardInfo twin_a = full, twin_b = full;   /* two adapters report bus 32 (the domain is not read) */
+    twin_a.bus = twin_b.bus = 32;
+    twin_b.pci_function = 1;
+    twin_b.local_budget = -1;             /* DXGI answered with a zero budget: usage known, budget not */
+    twin_a.others_vram = twin_b.others_vram = -1;   /* not asked: their address is not unique */
+    CardInfo busy = full;                 /* another process holds 720 MiB on bus 6 */
+    busy.bus = 6;
+    busy.others_vram = 720 << 20;
+    m.cards = {full, partial, twin_a, twin_b, busy};
+    const Advice a = advise(m, kDefaultFloor, -1);
+    const std::string text = machine_report_text(m, a);
+    CHECK(!has(text, "process_local"));
+    CHECK(!has(text, "samples"));
+#if defined(_WIN32)
+    hb::Snapshot sample;
+    sample.shared_budget = hb::Bytes::known(a.budget);
+    const std::string j = machine_report_json(m, a, &sample, 1797212345123);
+    CHECK(has(j, "{\"field\":\"samples.budget\",\"reason\":\"budget-sample-supplied-by-caller\"}"));
+#else
+    const std::string j = machine_report_json(m, a, nullptr, 1797212345123);
+    CHECK(has(j, "{\"field\":\"samples.budget\",\"reason\":\"no-budget-block-on-this-platform\"}"));
+#endif
+    CHECK(has(j, "\"major\":1,\"minor\":2}"));
+    CHECK(has(j, "\"captured_utc\":\"2026-12-14T01:39:05.123Z\""));
+    CHECK(has(j, "\"samples\":{\"machine\":{\"from\":\"2026-12-14T01:39:05.000Z\",\"to\":\"2026-12-14T01:39:05.007Z\","
+                 "\"source\":\"system-clock\",\"covers\":[\"ram\",\"card_facts\",\"limits\"]},"
+                 "\"budget\":{\"from\":null,\"to\":null,\"source\":\"system-clock\",\"covers\":[\"budget\"]},"
+                 "\"other_processes\":{\"from\":\"2026-12-14T01:39:05.010Z\",\"to\":\"2026-12-14T01:39:05.090Z\","
+                 "\"source\":\"system-clock\",\"covers\":[\"card_facts.other_processes\"]}}"));
+    CHECK(!has(j, "samples.machine"));
+    /* Legacy rows unchanged, including both cards on bus 32. */
+    CHECK(has(j, "\"bus\":32,\"vram\":" + std::to_string(32 * G) + ",\"shared_budget\":" + std::to_string(60 * G)));
+    /* A full reading. */
+    CHECK(has(j, "{\"index\":0,\"id\":\"pci-bus:3\",\"pci\":{\"vendor\":4098,\"device\":30033,\"domain\":null,"
+                 "\"bus\":3,\"slot\":0,\"function\":0,\"source\":\"d3dkmt-adapter-address\"}"));
+    CHECK(has(j, "\"process_local\":{\"scope\":\"reporting-process\",\"budget\":" + std::to_string(30 * G) +
+                 ",\"usage\":0,\"source\":\"dxgi-local-segment\"}"));
+    CHECK(has(j, "\"vram\":{\"bytes\":" + std::to_string(32 * G) + ",\"source\":\"dxgi-dedicated-video-memory\"}"));
+    CHECK(has(j, "\"shared_budget\":{\"bytes\":" + std::to_string(60 * G) + ",\"source\":\"dxgi-non-local-budget\"}"));
+    CHECK(!has(j, "card_facts[0].id"));
+    CHECK(!has(j, "card_facts[0].pci.slot"));
+    CHECK(!has(j, "card_facts[0].process_local"));
+    CHECK(has(j, "{\"field\":\"card_facts[0].pci.domain\",\"reason\":\"not-in-adapter-address\"}"));
+    /* A partial reading: null with a reason, never 0. */
+    CHECK(has(j, "{\"index\":1,\"id\":\"pci-bus:9\","));
+    CHECK(has(j, "\"bus\":9,\"slot\":null,\"function\":null,"));
+    CHECK(has(j, "{\"field\":\"card_facts[1].pci.slot\",\"reason\":\"adapter-address-out-of-range\"}"));
+    CHECK(has(j, "{\"field\":\"card_facts[1].pci.function\",\"reason\":\"adapter-address-out-of-range\"}"));
+    CHECK(has(j, "\"process_local\":{\"scope\":\"reporting-process\",\"budget\":null,\"usage\":null,"
+                 "\"source\":\"unavailable\"}"));
+    CHECK(has(j, "{\"field\":\"card_facts[1].process_local.usage\",\"reason\":\"dxgi-local-segment-unavailable\"}"));
+    CHECK(has(j, "\"process_local\":{\"scope\":\"reporting-process\",\"budget\":null,\"usage\":0,"
+                 "\"source\":\"dxgi-local-segment\"}"));
+    CHECK(has(j, "{\"field\":\"card_facts[3].process_local.budget\",\"reason\":\"dxgi-local-segment-unavailable\"}"));
+    CHECK(!has(j, "card_facts[3].process_local.usage"));
+    /* A duplicate bus names neither card; the bus itself is still reported. */
+    CHECK(has(j, "{\"index\":2,\"id\":null,"));
+    CHECK(has(j, "{\"index\":3,\"id\":null,"));
+    CHECK(has(j, "\"bus\":32,\"slot\":0,\"function\":1,"));
+    CHECK(has(j, "{\"field\":\"card_facts[2].id\",\"reason\":\"pci-bus-not-unique\"}"));
+    CHECK(has(j, "{\"field\":\"card_facts[3].id\",\"reason\":\"pci-bus-not-unique\"}"));
+    CHECK(!has(j, "pci-bus:32"));
+    /* Other processes' VRAM: a real 0 stays 0, a reading keeps its bytes, an unasked card is null with a reason;
+     * totals only, no process name or pid. */
+    CHECK(has(j, "\"other_processes\":{\"bytes\":0,\"source\":\"windows-gpu-process-memory-dedicated\"}"));
+    CHECK(has(j, "\"other_processes\":{\"bytes\":" + std::to_string(720 << 20) +
+                 ",\"source\":\"windows-gpu-process-memory-dedicated\"}"));
+    CHECK(has(j, "\"other_processes\":{\"bytes\":null,\"source\":\"unavailable\"}"));
+    CHECK(has(j, "{\"field\":\"card_facts[1].other_processes.bytes\",\"reason\":\"pci-address-unknown\"}"));
+    CHECK(has(j, "{\"field\":\"card_facts[2].other_processes.bytes\",\"reason\":\"pci-bus-not-unique\"}"));
+    CHECK(!has(j, "card_facts[0].other_processes"));
+    CHECK(!has(j, "card_vram_other_processes"));
+    CHECK(has(j, "\"not_measured\":[\"card_vram_in_use\",\"card_live_local_budget\","));
+    CHECK(!has(j, "\"pid\""));
+    CHECK(!has(j, "luid"));
+
+    /* A machine read with no time recorded. */
+    MachineInfo untimed = m;
+    untimed.read_to_unix_ms = -1;
+    untimed.others_from_unix_ms = untimed.others_to_unix_ms = -1;
+    for (CardInfo& c : untimed.cards) c.others_vram = -1;
+    const std::string u = machine_report_json(untimed, a, nullptr, 1797212345123);
+    CHECK(has(u, "\"machine\":{\"from\":\"2026-12-14T01:39:05.000Z\",\"to\":null,"));
+    CHECK(has(u, "{\"field\":\"samples.machine\",\"reason\":\"machine-read-time-not-recorded\"}"));
+    CHECK(has(u, "{\"field\":\"samples.other_processes\",\"reason\":\"gpu-process-counters-not-read\"}"));
+    CHECK(has(u, "{\"field\":\"card_facts[0].other_processes.bytes\","
+                 "\"reason\":\"gpu-process-counters-unavailable\"}"));
+    CHECK(has(u, "\"not_measured\":[\"card_vram_in_use\",\"card_vram_other_processes\","));
+#if defined(_WIN32)
+    /* With no sample supplied the report times its own budget probe (DXGI and OS memory only, no HIP). */
+    const Json own = Json::parse(u);
+    CHECK(own["samples"]["budget"]["from"].is_string());
+    CHECK(own["samples"]["budget"]["to"].is_string());
+    CHECK(own["budget"].is_object());
+    const Json doc = Json::parse(j);
+    CHECK(doc["card_facts"].size() == size_t{5});
+    CHECK(doc["card_facts"][0]["other_processes"]["bytes"] == int64_t{0});
+    CHECK(doc["card_facts"][2]["other_processes"]["bytes"].is_null());
+    CHECK(doc["card_facts"][0]["process_local"]["usage"] == int64_t{0});
+    CHECK(doc["card_facts"][0]["process_local"]["budget"] == 30 * G);
+    CHECK(doc["card_facts"][1]["process_local"]["usage"].is_null());
+    CHECK(doc["card_facts"][2]["id"].is_null());
+    CHECK(doc["card_facts"][3]["pci"]["bus"] == int64_t{32});
+    CHECK(doc["samples"]["budget"]["from"].is_null());
+#endif
 }
 
 #if defined(_WIN32)

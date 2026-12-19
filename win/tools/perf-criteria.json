@@ -4,7 +4,7 @@
     "tag": "v0.3.4",
     "public_commit": "006a333a9fce0d1ae3928548f25b4aafb2b0c16a",
     "zip_sha256": "682a1e0d4743030fef0fdee342c2631278d90fac51fd30890bffa10122d5e11d",
-    "note": "0.4.0's G6 (the owner's trimmed G6, 2026-12-05) compares flashnext-2card (3+9) and flashnext-4card (3+6+9+32, bus 32's link state recorded) against 0.3.4's own G6. The cases after the g6_040_* and qwen4_* ones keep alpha.5's references and protocols as history (mode historical, gating_until their earlier mode); they no longer gate.",
+    "note": "0.4.0's G6 (the trimmed G6, 2026-12-05) compares flashnext-2card (3+9) and flashnext-4card (3+6+9+32, bus 32's link state recorded) against 0.3.4's own G6. The cases after the g6_040_* and qwen4_* ones keep alpha.5's references and protocols as history (mode historical, gating_until their earlier mode); they no longer gate.",
     "earlier": {
       "tag": "v0.3.0-alpha.5",
       "public_commit": "88bd8fc01021b7d2949101301fc69f3c65fa9d92",
@@ -31,7 +31,7 @@
       "tp4": [3, 6, 9, 32],
       "tp1": [3]
     },
-    "bus32_vram_limit_gib": 30.5,
+    "bus32_vram_limit_gib": 31.1,
     "link_state_rule": "Four-card throughput depends on bus 32's link (PCIe 5.0 x4 or 4.0 x4 on the test machine). A four-card case with a bus32_link entry must record its arm's link probe in the measurements (cases.<id>.bus32_link: gbps, gen); the gate fails without it. A link below 0.8 of the reference's GB/s is said in the gate's details: a shortfall measured there needs a written verdict (with a same-link comparison if one is needed), not a numeric fail."
   },
   "models": {
@@ -42,11 +42,11 @@
       "sha256": "25aff8c950f4b823bc8b77c8184ed48827cb47058ffce08ae2c83b12e021fea0"
     },
     "deepseek_v41": {
-      "repository": "dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad",
-      "file": "deepseek-v4.1-flash-1017-ud-iq1_s-dspark-q8_0.rad",
-      "size_bytes": 276864962560,
-      "sha256": "ca919496c90b2011bf867130225c578ca78fdad85a1f50875a6ee2759f6ba5ee",
-      "note": "Since 0.4.0 the profiles serve the stock UD-IQ1_S container. Earlier DeepSeek figures were measured with bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad (deepseek-v4.1-flash-1017-uncensored.rad, 269650269832 bytes), which has the same trunk and routed experts at the same encodings and sizes."
+      "repository": "Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD",
+      "file": "deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad",
+      "size_bytes": 270517260288,
+      "sha256": "411239f9611dc6fc47ea30d881ff586f65e0451b79b0ed23a4ba1eb96ec54910",
+      "note": "Use the matching 1214 chat template. Measurements from 1017 do not apply."
     },
     "hy4_flash_u4": {
       "repository": "keptn/hy4-flash-iqr",
@@ -96,8 +96,8 @@
       "wire": "exact",
       "sdma": false
     },
-    "deepseek41-4card": {
-      "config": "profiles/deepseek41-4card.yaml",
+    "deepseek41-4card-wave4": {
+      "config": "profiles/deepseek41-4card-wave4.yaml",
       "model": "deepseek_v41",
       "card_set": "tp4",
       "wire": "exact",
@@ -327,12 +327,12 @@
       "starts_per_setting": 1
     },
     "betterbench_standard_031": {
-      "tool": "BetterBench 0.6.1 standard, 0.3.1's settings (artifacts/pm/r034/rc/bench/bb-standard.json: temperature 0.7, top_p 0.95, top_k 20, 3 warm-ups, 20 runs a category, c1 and c8 with 48 requests, prefill 2K-128K with 1 warm-up and 5 runs)",
+      "tool": "BetterBench 0.6.1 standard, 0.3.1's settings (temperature 0.7, top_p 0.95, top_k 20, 3 warm-ups, 20 runs a category, c1 and c8 with 48 requests, prefill 2K-128K with 1 warm-up and 5 runs)",
       "start": "a fresh server per arm from the RC's verified unpack: serve.ps1 <profile> -Bus <set> -Port 8050 -Background; greedy 8-prompt probe before and after; Ctrl-Break stop with exit status 0",
       "summary": "weighted decode (the category weights), c1 and c8 aggregate tok/s, weighted TTFT p50 and update p99, prefill tok/s at each depth"
     },
     "qwen4_dflash2_kit": {
-      "tool": "artifacts/pm/r040/qwen4-bringup/measure (measure.ps1, measure.py, prefill_bench.py, ttft_probe.py)",
+      "tool": "the Qwen4 bring-up's measuring kit (measure.ps1, measure.py, prefill_bench.py, ttft_probe.py), kept on the test machine",
       "arms": "A DFlash2 adaptive (qwen4-35b-1card-df2), B DFlash2 fixed depth 7, C MTP (qwen4-35b-1card-mtp), D no drafter, E DFlash2 with the n-gram table in RAM; PA and PD untimed per-op profiles",
       "per_arm": "one discarded decode pass, then two passes of c1 decode on the mixed golden set (with acceptance and tokens a step from the server's counters), prefill 2K/8K/32K (fresh text, 3 repeats), and a c8 probe (120 s, 192 tokens; the profiles serve 4 at once)",
       "bus": 3
@@ -604,7 +604,7 @@
           "noise_floor_pct": 3.0
         }
       ],
-      "note": "Dropped from 0.4.0's G6 by the owner's trimmed G6 (2026-12-05): TP2 and flashnext-4card only."
+      "note": "Dropped from 0.4.0's G6 by the trimmed G6 (2026-12-05): TP2 and flashnext-4card only."
     },
     {
       "id": "qwen4_1card_dflash2",
@@ -668,7 +668,7 @@
       "mode": "not_run",
       "evidence": "rc040_g6",
       "what": "the two-card DFlash2 profile on buses 3 and 9",
-      "note": "Dropped from 0.4.0's G6 by the owner's trimmed G6 (2026-12-05).",
+      "note": "Dropped from 0.4.0's G6 by the trimmed G6 (2026-12-05).",
       "metrics": [
         {
           "id": "decode_c1",
@@ -1310,7 +1310,7 @@
     },
     {
       "id": "deepseek_tp4",
-      "profile": "deepseek41-4card",
+      "profile": "deepseek41-4card-wave4",
       "protocol": "deepseek_probe",
       "comparison": "previous_release",
       "mode": "historical",

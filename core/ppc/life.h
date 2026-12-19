@@ -1,5 +1,5 @@
 /* life.h -- how a process-per-card job ends: the ordered stop, the abort and its fault record, and
- * the supervisor's last resort (artifacts/pm/r034/ppc1/PPC-AUDIT.md, sections 3.9 and 9).
+ * the supervisor's last resort.
  *
  * Brilliance, stage ppc5-life, on ppc4-procs' control section (ctl.h) and job link.
  *
@@ -20,7 +20,7 @@
  * never leaves the leader serving on a broken job. The supervisor reads the record from every
  * rank's STATUS (read_fault) and logs the failing rank, its step and its error.
  *
- * THE LAST RESORT (the owner's decision, 2026-11-30; AGENTS.md "PPC-1 rank termination"): a rank
+ * THE LAST RESORT (a deliberate choice, 2026-11-30: the supervisor may end its own ranks): a rank
  * still alive after its grace is ended by the supervisor, in this order: its stacks are saved
  * (brl-stacks, the TP2-hang grant's procedure), the rank's figures logged, the rank's job object
  * terminated (exit code 3), and the operator's post-checks printed (the cards' power settings, device_test on
@@ -30,7 +30,7 @@
  * A rank's own bound (audit 9.4, the orphan rule): once its job is aborted or its supervisor is
  * gone, a rank still here after BRILLIANCE_PPC_EXIT_GRACE_MS (45 s, longer than the supervisor's
  * abort grace, so a living supervisor's last resort comes first) saves its own stacks and ends
- * itself with code 3, saying so, unless it is already leaving (the owner's word, 2026-11-30). The
+ * itself with code 3, saying so, unless it is already leaving (since 2026-11-30). The
  * same switch turns it off.
  *
  * Windows only, like the rest of PPC-1; off Windows every entry point is inert. */
@@ -102,6 +102,8 @@ void rank_leaving(Ctl& c, bool failed);
  * itself with code 3. A later call only refines the settings: `exit_grace_ms` (0: keep; unset, the
  * env), `stacks_exe` (empty: keep; unset, brl-stacks.exe beside this executable). */
 void rank_life_start(int rank, uint32_t exit_grace_ms = 0, const std::string& stacks_exe = {});
+/* Wake and join the rank exit-bound thread before the job link unmaps its section or exits. */
+void rank_life_stop();
 /* Whether the last resort (the supervisor's termination, a rank's own bound) is on:
  * BRILLIANCE_PPC_LAST_RESORT, default on; off/0/false reports instead. */
 bool last_resort_enabled();

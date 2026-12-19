@@ -20,6 +20,7 @@
 #include "rad_block_mlp_hc_ktq.h"
 #include "rad_block_moe_q_ktq.h"
 #include "ktq_dense_op.h"
+#include "ktq_host_table.h"
 
 #include <cstdio>
 
@@ -76,6 +77,9 @@ struct MtpHcKTQ {
     static int64_t head_rows(const Geom& g)    { return vocab_head_rows(g); }
 
     rad_weight             w_tok = 0;
+    KtqHostTable           tok_host{};
+    rad_buf                b_e_host = 0;
+    rad_op                 op_embed_copy = 0, op_embed_zero = 0;
     const KtqDenseWeight*  wt_lm = nullptr;
     rad_weight             w_lm_rr = 0;
     rad_op                 op_rr_ext = 0;
@@ -103,7 +107,7 @@ struct MtpHcKTQ {
                  rad_kvgroup* qsa_bk, int64_t rotary_dim, rad_weight tok_embd,
                  const KtqDenseWeight* lm_head, const HyperConn::Config& hc,
                  const MoeQKTQ::Config& moecfg, int draft_depth, const Wire& wire,
-                 const Src& src);
+                 const Src& src, const KtqHostTable* host_tok = nullptr);
     void step(RadCtx* c, const RadBatch* batch) const;
 };
 
@@ -111,11 +115,14 @@ inline int MtpHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, 
                               rad_kvgroup* qsa_bk, int64_t rotary_dim, rad_weight tok_embd,
                               const KtqDenseWeight* lm_head, const HyperConn::Config& hc,
                               const MoeQKTQ::Config& moecfg, int draft_depth, const Wire& wire,
-                              const Src& src) {
+                              const Src& src, const KtqHostTable* host_tok) {
     g = geom;
     w = wire;
     layer = l;
     w_tok = tok_embd;
+    tok_host = host_tok ? *host_tok : KtqHostTable{};
+    b_e_host = 0;
+    op_embed_copy = op_embed_zero = 0;
     wt_lm = lm_head;
     rows = g.max_tok;
     depth = draft_depth;
@@ -167,15 +174,33 @@ inline int MtpHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, 
                                   RAD_STR("dtype", g.dtype)),
                        RAD_NOWEIGHTS),
                    {w.src}, {w.hin});
-    op_embed = rw(b, RAD_OP(b, "embed_lookup",
-                      RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", g.n_embd),
-                                 RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
-                                 RAD_INT("vocab_offset", g.vocab_off)),
-                      RAD_WEIGHTS(w_tok)),
-                  {}, {w.e});
+    if (tok_host.active()) {
+        b_e_host = decl_b(b, nm.f("mtp_e_host"), g.act_dtype, {rows, g.n_embd}, RAD_BUF_TRANSIENT,
+                          RAD_DOMAIN_HOST);
+        if (!b_e_host) return RAD_E_INVAL;
+        op_embed = tok_host.declare_op(b, rows, g.dtype, 1.0, 0, b_e_host);
+        op_embed_copy = cast_op(b, rows, g.n_embd, g.dtype, g.dtype, b_e_host, w.e);
+        if (!op_embed || !op_embed_copy) return RAD_E_INVAL;
+    } else {
+        op_embed = rw(b, RAD_OP(b, "embed_lookup",
+                          RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", g.n_embd),
+                                     RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
+                                     RAD_INT("vocab_offset", g.vocab_off)),
+                          RAD_WEIGHTS(w_tok)),
+                      {}, {w.e});
+    }
     if (media) RAD_ARCH_TRY(mrows.declare(b, rows, g.n_embd, w.e));
-    if (g.world > 1)
+    if (g.world > 1 && (!tok_host.active() || media)) {
+        if (tok_host.active() && g.rank > 0) {
+            op_embed_zero = rw(b, RAD_OP(b, "fill",
+                                   RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
+                                              RAD_STR("dtype", g.dtype), RAD_F64("value", 0.0)),
+                                   RAD_NOWEIGHTS),
+                               {}, {w.e});
+            if (!op_embed_zero) return RAD_E_INVAL;
+        }
         op_embed_ar = decl_all_reduce_exact(b, g, w.e, g.n_embd, rows, g.dtype);
+    }
 
     op_enter = rw(b, RAD_OP(b, "mtp_enter",
                       RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
@@ -186,15 +211,30 @@ inline int MtpHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, 
                       RAD_WEIGHTS(w_pre_h, w_pre_e, w_fc_h, w_fc_e)),
                   {w.hin, w.e}, {w.hw});
 
-    /* Probe MTP attention encoding: support rotated i8a8h (fwht128) alongside legacy BF16/KTQ. */
+    /* Probe MTP attention encoding: use fused rotated i8a8h LinearQ path only when MTP attention
+     * has no ktqi weight (mixed ktqi + per-tensor i8a8h falls through to AttnQsaKTQ + KtqI8In). */
     {
         const char* qg_wn = nm.f("blk.%d.attn_qg.weight", l);
         if (!attn.qg_lin.mapped) {
             RAD_ARCH_TRY(map_copy(b, qg_wn, src.attn.qg));
             attn.qg_lin.mapped = true;
         }
+        bool any_mtp_ktq = false;
+        const char* mtp_wns[4] = {
+            qg_wn,
+            nm.f("blk.%d.attn_k.weight", l),
+            nm.f("blk.%d.attn_v.weight", l),
+            nm.f("blk.%d.attn_output.weight", l),
+        };
+        for (const char* wn : mtp_wns) {
+            RadEncoding te{};
+            if (weight_enc(b, wn, &te) && ktqi_encoding_is(&te)) {
+                any_mtp_ktq = true;
+                break;
+            }
+        }
         RadEncoding qg_enc{};
-        if (weight_enc(b, qg_wn, &qg_enc) && !ktqi_encoding_is(&qg_enc) &&
+        if (!any_mtp_ktq && weight_enc(b, qg_wn, &qg_enc) && !ktqi_encoding_is(&qg_enc) &&
             (linear_is_w8h(qg_enc) || linear_is_wnh(qg_enc))) {
             if (linear_w8h_group(qg_enc) != RAD_SCALE_GROUP) {
                 std::fprintf(stderr,
@@ -480,9 +520,23 @@ inline void MtpHcKTQ::step(RadCtx* c, const RadBatch* batch) const {
                     RAD_B(w.src), praw(batch->out_ids, RAD_I32, batch->n_out),
                     brows(w.hin, batch->n_out));
     }
-    RAD_ISSUE_N(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), brows(w.e, T));
-    if (media) mrows.step(c, batch, w.e, T);
-    if (op_embed_ar) RAD_ISSUE_N(c, op_embed_ar, T * g.n_embd, brows(w.e, T), RAD_NONE);
+    if (tok_host.active()) {
+        const bool mm_active = media && mrows.op && batch->n_mm_rows > 0;
+        if (op_embed_zero && mm_active) {
+            RAD_ISSUE_N(c, op_embed_zero, T, brows(w.e, T));
+        } else {
+            tok_host.issue(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), brows(b_e_host, T));
+            RAD_ISSUE_N(c, op_embed_copy, T, brows(b_e_host, T), brows(w.e, T));
+        }
+        if (mm_active) {
+            mrows.step(c, batch, w.e, T);
+            if (op_embed_ar) RAD_ISSUE_N(c, op_embed_ar, T * g.n_embd, brows(w.e, T), RAD_NONE);
+        }
+    } else {
+        RAD_ISSUE_N(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), brows(w.e, T));
+        if (media) mrows.step(c, batch, w.e, T);
+        if (op_embed_ar) RAD_ISSUE_N(c, op_embed_ar, T * g.n_embd, brows(w.e, T), RAD_NONE);
+    }
 
     RAD_ISSUE_N(c, op_enter, T,
                 brows(w.hin, T), brows(w.e, T),
@@ -598,6 +652,9 @@ struct MtpHcDenseKTQ {
     static int64_t head_rows(const Geom& g)    { return vocab_head_rows(g); }
 
     rad_weight             w_tok = 0;
+    KtqHostTable           tok_host{};
+    rad_buf                b_e_host = 0;
+    rad_op                 op_embed_copy = 0, op_embed_zero = 0;
     const KtqDenseWeight*  wt_lm = nullptr;
     rad_weight             w_lm_rr = 0;
     rad_op                 op_rr_ext = 0;
@@ -624,7 +681,8 @@ struct MtpHcDenseKTQ {
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup kv,
                  rad_kvgroup* qsa_bk, int64_t rotary_dim, rad_weight tok_embd,
                  const KtqDenseWeight* lm_head, const HyperConn::Config& hc,
-                 int draft_depth, const Wire& wire, const Src& src);
+                 int draft_depth, const Wire& wire, const Src& src,
+                 const KtqHostTable* host_tok = nullptr);
     void step(RadCtx* c, const RadBatch* batch) const;
 };
 
@@ -632,11 +690,14 @@ inline int MtpHcDenseKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, in
                                    rad_kvgroup kv, rad_kvgroup* qsa_bk, int64_t rotary_dim,
                                    rad_weight tok_embd, const KtqDenseWeight* lm_head,
                                    const HyperConn::Config& hc, int draft_depth, const Wire& wire,
-                                   const Src& src) {
+                                   const Src& src, const KtqHostTable* host_tok) {
     g = geom;
     w = wire;
     layer = l;
     w_tok = tok_embd;
+    tok_host = host_tok ? *host_tok : KtqHostTable{};
+    b_e_host = 0;
+    op_embed_copy = op_embed_zero = 0;
     wt_lm = lm_head;
     rows = g.max_tok;
     depth = draft_depth;
@@ -686,15 +747,33 @@ inline int MtpHcDenseKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, in
                                   RAD_STR("dtype", g.dtype)),
                        RAD_NOWEIGHTS),
                    {w.src}, {w.hin});
-    op_embed = rw(b, RAD_OP(b, "embed_lookup",
-                      RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", g.n_embd),
-                                 RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
-                                 RAD_INT("vocab_offset", g.vocab_off)),
-                      RAD_WEIGHTS(w_tok)),
-                  {}, {w.e});
+    if (tok_host.active()) {
+        b_e_host = decl_b(b, nm.f("mtp_e_host"), g.act_dtype, {rows, g.n_embd}, RAD_BUF_TRANSIENT,
+                          RAD_DOMAIN_HOST);
+        if (!b_e_host) return RAD_E_INVAL;
+        op_embed = tok_host.declare_op(b, rows, g.dtype, 1.0, 0, b_e_host);
+        op_embed_copy = cast_op(b, rows, g.n_embd, g.dtype, g.dtype, b_e_host, w.e);
+        if (!op_embed || !op_embed_copy) return RAD_E_INVAL;
+    } else {
+        op_embed = rw(b, RAD_OP(b, "embed_lookup",
+                          RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", g.n_embd),
+                                     RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
+                                     RAD_INT("vocab_offset", g.vocab_off)),
+                          RAD_WEIGHTS(w_tok)),
+                      {}, {w.e});
+    }
     if (media) RAD_ARCH_TRY(mrows.declare(b, rows, g.n_embd, w.e));
-    if (g.world > 1)
+    if (g.world > 1 && (!tok_host.active() || media)) {
+        if (tok_host.active() && g.rank > 0) {
+            op_embed_zero = rw(b, RAD_OP(b, "fill",
+                                   RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
+                                              RAD_STR("dtype", g.dtype), RAD_F64("value", 0.0)),
+                                   RAD_NOWEIGHTS),
+                               {}, {w.e});
+            if (!op_embed_zero) return RAD_E_INVAL;
+        }
         op_embed_ar = decl_all_reduce_exact(b, g, w.e, g.n_embd, rows, g.dtype);
+    }
 
     op_enter = rw(b, RAD_OP(b, "mtp_enter",
                       RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
@@ -858,9 +937,23 @@ inline void MtpHcDenseKTQ::step(RadCtx* c, const RadBatch* batch) const {
                     RAD_B(w.src), praw(batch->out_ids, RAD_I32, batch->n_out),
                     brows(w.hin, batch->n_out));
     }
-    RAD_ISSUE_N(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), brows(w.e, T));
-    if (media) mrows.step(c, batch, w.e, T);
-    if (op_embed_ar) RAD_ISSUE_N(c, op_embed_ar, T * g.n_embd, brows(w.e, T), RAD_NONE);
+    if (tok_host.active()) {
+        const bool mm_active = media && mrows.op && batch->n_mm_rows > 0;
+        if (op_embed_zero && mm_active) {
+            RAD_ISSUE_N(c, op_embed_zero, T, brows(w.e, T));
+        } else {
+            tok_host.issue(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), brows(b_e_host, T));
+            RAD_ISSUE_N(c, op_embed_copy, T, brows(b_e_host, T), brows(w.e, T));
+        }
+        if (mm_active) {
+            mrows.step(c, batch, w.e, T);
+            if (op_embed_ar) RAD_ISSUE_N(c, op_embed_ar, T * g.n_embd, brows(w.e, T), RAD_NONE);
+        }
+    } else {
+        RAD_ISSUE_N(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), brows(w.e, T));
+        if (media) mrows.step(c, batch, w.e, T);
+        if (op_embed_ar) RAD_ISSUE_N(c, op_embed_ar, T * g.n_embd, brows(w.e, T), RAD_NONE);
+    }
 
     RAD_ISSUE_N(c, op_enter, T,
                 brows(w.hin, T), brows(w.e, T),

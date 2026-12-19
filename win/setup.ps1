@@ -39,12 +39,9 @@
 .PARAMETER Force
   Re-extract and recreate everything under .toolchain\ (the downloads are kept when they match).
 .PARAMETER GpuTarget
-  The card architectures the device libraries and kernels are built for, one or both of gfx1201
-  (Radeon AI PRO R9700, RX 9070 series) and gfx1200 (RX 9060 series; preview), as a list
-  (-GpuTarget gfx1201,gfx1200, or "gfx1201;gfx1200"). The released package is built for both: each
-  GPU module then holds a code object per chip and the engine loads the card's own. One target
-  makes a smaller, faster developer toolchain. Without it, the targets already in
-  .toolchain\toolchain.json are kept; a fresh setup uses both.
+  New installations default to the package pair gfx1201 (R9700 and RX 9070) and
+  gfx1200 (RX 9060). For a Radeon RX 7900 source build, specify -GpuTarget gfx1100.
+  Repeated setup keeps the last selection.
 #>
 [CmdletBinding()]
 param(
@@ -67,10 +64,14 @@ $Manifest  = Join-Path $Toolchain 'toolchain.json'
 # THE GPU TARGETS, in a fixed order (gfx1201 first: the package's primary chip). A list may come as
 # an array or as one string split on commas or semicolons (powershell -File joins an array into one
 # comma-joined argument).
-$KnownTargets = @('gfx1201', 'gfx1200')
+$DefaultTargets = @('gfx1201', 'gfx1200')
+$KnownTargets = $DefaultTargets + @('gfx1100')
 function ConvertTo-TargetList([string[]]$Names) {
   $want = @($Names | ForEach-Object { "$_" -split '[,; ]+' } | Where-Object { $_ } | ForEach-Object { $_.Trim().ToLowerInvariant() })
   foreach ($t in $want) { if ($KnownTargets -notcontains $t) { throw "-GpuTarget: '$t' is not one of $($KnownTargets -join ', ')" } }
+  if ($want -contains 'gfx1100' -and ($want -match '^gfx12')) {
+    throw 'Build gfx1100 separately from RDNA4. Use -GpuTarget gfx1100 in a clean checkout.'
+  }
   return @($KnownTargets | Where-Object { $want -contains $_ })
 }
 # No -GpuTarget: keep the targets this toolchain was set up for, so re-running setup (or an update)
@@ -78,7 +79,7 @@ function ConvertTo-TargetList([string[]]$Names) {
 # setup uses both.
 if ($GpuTarget) { $GpuTargets = @(ConvertTo-TargetList $GpuTarget) }
 else {
-  $GpuTargets = $KnownTargets
+  $GpuTargets = $DefaultTargets
   if (Test-Path $Manifest) {
     try {
       $prevM = Get-Content -Raw -Path $Manifest | ConvertFrom-Json
@@ -95,8 +96,9 @@ $RocmVersion = '10.2.0'
 # The device wheel's pin, per architecture (-GpuTarget): one wheel per target. gfx1200's was computed
 # from the file as downloaded (2026-12-10), the same way as the others.
 $DeviceSha = @{
-  # GFX1100-FORK: the RDNA3 device wheel this fork builds against (win/BUILD.md), pinned from the
-  # file as downloaded (2026-12-10), the same way as the others.
+  # GFX1100-FORK: this fork builds against the RDNA3 wheel below (win/BUILD.md). As of upstream
+  # 2026.12.18 gfx1100 is an official experimental target with the same wheel pin, so this entry
+  # is no longer fork-only.
   gfx1100 = '3b7e70b6ac994570c3167efd1347501c05fdce81a0c1a52b5befd83a4cab13c7'
   gfx1201 = '1a002f3552287c49886f57afc8868db34603cd7189fd3431256dc7c724e57577'
   gfx1200 = '7f1145898c2c7789c96696dcfa7fba2b94326e97fdbfb677ddc6ac6b11c4d3d0'
@@ -185,14 +187,18 @@ $git = Get-Command git.exe -ErrorAction SilentlyContinue
 if ($git) { Say-Ok ((& git.exe --version) -join '') } else { Say-Bad 'git is not on PATH' }
 
 Say-Step 'AMD driver'
-# Any RDNA4 card: gfx1201 (Radeon AI PRO R9700 and R9600 cards, the RX 9070 series) or gfx1200 (the RX
-# 9060 series), by the name Windows gives it.
-$rdna4 = @(Get-PnpDevice -Class Display -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -match '(?i)\bR9[0-9]00\b|\bRX\s*90[67]0' })
-if ($rdna4.Count -eq 0) { Say-Warn 'no RDNA4 card (Radeon AI PRO R9700, RX 9070 or RX 9060 series) present (fine for a host-only build)' }
+# Installation hints only. HIP supplies the architecture when a device is opened.
+function Get-BrillianceSetupChip([string]$Name) {
+  if ($Name -match '\bRX\s*7900(?:\s|XT|GRE|$)') { return 'gfx1100' }
+  if ($Name -match '\bRX\s*9060') { return 'gfx1200' }
+  if ($Name -match '\bR9[67]00\b|\bRX\s*9070') { return 'gfx1201' }
+}
+$cards = @(Get-PnpDevice -Class Display -PresentOnly -ErrorAction SilentlyContinue | Where-Object { Get-BrillianceSetupChip $_.FriendlyName })
+if (!$cards.Count) { Say-Warn 'no recognized Radeon card found (fine for a host-only build)' }
 else {
-  $chips = @($rdna4 | ForEach-Object { if ($_.FriendlyName -match '(?i)RX\s*9060') { 'gfx1200' } else { 'gfx1201' } })
-  $drv = (Get-PnpDeviceProperty -InstanceId $rdna4[0].InstanceId -KeyName DEVPKEY_Device_DriverVersion -ErrorAction SilentlyContinue).Data
-  Say-Info ("{0} x RDNA4: {1}; driver {2}" -f $rdna4.Count, ((@(for ($i = 0; $i -lt $rdna4.Count; $i++) { "$($rdna4[$i].FriendlyName) ($($chips[$i]))" })) -join ', '), $drv)
+  $chips = @($cards | ForEach-Object { Get-BrillianceSetupChip $_.FriendlyName })
+  $drv = (Get-PnpDeviceProperty -InstanceId $cards[0].InstanceId -KeyName DEVPKEY_Device_DriverVersion -ErrorAction SilentlyContinue).Data
+  foreach ($card in $cards) { Say-Info "$($card.FriendlyName) ($(Get-BrillianceSetupChip $card.FriendlyName))" }
   $missing = @($chips | Sort-Object -Unique | Where-Object { $GpuTargets -notcontains $_ })
   if ($missing.Count) { Say-Warn "this machine has a $($missing -join ' and ') card, which -GpuTarget $($GpuTargets -join ',') leaves out" }
   if ($drv -and ([version]$drv -lt $MinDriver)) { Say-Warn "driver $drv is older than $MinDriver (idle VRAM is moved to system RAM) and than $TestedDriver, the tested driver; update it" }

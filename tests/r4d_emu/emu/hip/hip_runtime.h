@@ -99,6 +99,21 @@ int emu_update_dpp(int old, int src, int ctrl, int row_mask, int bank_mask, bool
 /* v_permlanex16_b32: lane L reads the lane of the other row of sixteen that L's selector names */
 int emu_permlanex16(int old, int src, unsigned sel_lo, unsigned sel_hi, bool fi, bool bc);
 #define __builtin_amdgcn_permlanex16(o, s, lo, hi, fi, bc) emu_permlanex16((o), (s), (lo), (hi), (fi), (bc))
+/* Signed byte dot product for the routed int8 decode kernels. Accumulate modulo
+ * 2^32 and reject any new instruction mode until its semantics are covered. */
+template<bool SignedA, bool SignedB, bool Clamp>
+constexpr int emu_sudot4(uint32_t a, uint32_t b, uint32_t acc) {
+    static_assert(SignedA && SignedB && !Clamp, "unsupported v_dot4 mode");
+    for (int i = 0; i < 4; ++i) {
+        const int x = int((a >> (8 * i)) & 255u);
+        const int y = int((b >> (8 * i)) & 255u);
+        acc += uint32_t((x < 128 ? x : x - 256) * (y < 128 ? y : y - 256));
+    }
+    return int(acc);
+}
+#define __builtin_amdgcn_sudot4(sa, a, sb, b, d, clamp) emu_sudot4<sa, sb, clamp>((a), (b), (d))
+static_assert(emu_sudot4<true, true, false>(0x807fff01u, 0x0102feffu, 7) == 134);
+static_assert(emu_sudot4<true, true, false>(1u, 1u, 0x7fffffffu) == -2147483647 - 1);
 /* v_perm_b32: result byte i is the byte of {a, b} (b low) that selector byte i names; 8-11 a sign
  * byte (bit 15 or 31 of b, then of a), 12 zero, 13 and up 0xff */
 inline unsigned emu_perm(unsigned a, unsigned b, unsigned sel) {
@@ -222,6 +237,9 @@ extern int emu_last_block;     /* threads a block of the last grid had: which ke
  * order and an atomic is a plain read-modify-write. Enough for the split-K arrival pattern
  * (r4d_lora_bf16.hip): the last block of a group in launch order is the one that reduces. */
 inline void __threadfence() {}
+inline void __threadfence_block() {}
+struct hipFuncAttributes { int numRegs; size_t localSizeBytes; };
+inline hipError_t hipFuncGetAttributes(hipFuncAttributes*, const void*) { return hipErrorInvalidValue; }
 #define __HIP_MEMORY_SCOPE_AGENT 3
 #define __hip_atomic_fetch_add(p, v, order, scope) emu_atomic_fetch_add((p), (v))
 template <typename T> inline T emu_atomic_fetch_add(T* p, T v) { const T o = *p; *p = o + v; return o; }

@@ -1,0 +1,25 @@
+# Brilliance profile: Qwen4 IQ4R DFlash2 on two cards, RadianceQwen4 kernels first.
+# Fixed seven-token draft window for kernel comparisons.
+# brilliance-fetch: davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2 7cec5d629cdc6d933266bef30302212e95e1ba53 qwen4-35b-a3b-iq4r-v4-df2.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d_qwen4,libr4d,libavx,libgeneric,spechub
+memory:
+  gpu-headroom-mib: 768
+scheduler:
+  load-timeout: 600s
+models:
+  qwen4-35b-a3b:
+    model: D:/models/hf/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2/qwen4-35b-a3b-iq4r-v4-df2.rad
+    tp: 2
+    max-num-seqs: 8
+    max-model-len: 200000
+    kv-cache-dtype: i8
+    checkpoint-slots: 32
+    num-speculative-tokens: 7
+    draft-window: fixed
+    draft-hybrid: on
+    checkpoint-draft-window: true
+    weight-prefetch: off
+    ngram-placement: disk

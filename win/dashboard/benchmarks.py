@@ -11,6 +11,7 @@ import time
 import uuid
 from pathlib import Path
 
+from catalog import local_path
 from user_data import disk_lock, load_json, store_json
 
 PHASES = ("decode", "prefill", "concurrency")
@@ -48,6 +49,17 @@ def schedule_number(value, label, maximum):
     return value
 
 
+def benchmark_patch(launch, model, source):
+    from dashboard import WIN, model_plugins, plugin_choice
+
+    # Keep the caller's override (including explicit Auto) separate from its
+    # effective ID. Inheriting a profile can also preserve its kernel order.
+    choice = plugin_choice(launch, model, source)
+    if choice not in ("", "auto"):
+        return choice
+    return model_plugins.resolve(model, source, WIN, choice)[0]["selected"]
+
+
 def scheduler_command(script, args, cwd):
     return subprocess.run([sys.executable, "-X", "utf8", "-B", "-u", str(script), *args], cwd=cwd, stdin=subprocess.DEVNULL,
                           capture_output=True, encoding="utf-8", errors="replace", timeout=12,
@@ -63,6 +75,40 @@ def read_scheduler_job(script, job_id, cwd):
         return value if value.get("id") == job_id else None
     except (AttributeError, ValueError):
         return None
+
+
+def submission_title(run):
+    return f"BetterBench {run['launch']['profile']} [{run['submission']}]"
+
+
+def scheduled_job(run, folder):
+    """Only show can establish identity. A listing can lag submit or omit archived jobs."""
+    job_id = run.get("job")
+    if not job_id:
+        if run.get("submission") != folder.name or run.get("dispatched") is not True:
+            return None
+        result = scheduler_command(run["scheduler"], ["ls", "--all"], folder)
+        if result.returncode:
+            return None
+        rows = [line.split() for line in result.stdout.splitlines() if f"[{folder.name}]" in line]
+        if len(rows) != 1 or len(rows[0]) < 2:
+            return None
+        job_id = rows[0][1]
+    if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
+        return None
+    job = read_scheduler_job(run["scheduler"], job_id, folder)
+    if not job or "submission" not in run:  # Older records only have the scheduler ID.
+        return job
+    if (job.get("state") not in ("held", "queued", "running", "lingering", "done", "failed", "cancelled")
+            or run["submission"] != folder.name or job.get("title") != submission_title(run)
+            or job.get("owner") != "dashboard-betterbench" or job.get("kind") != "betterbench"
+            or job.get("cls") != "M" or job.get("cwd") != str(folder)
+            or not run.get("worker") or job.get("cmd") != run["worker"]
+            or job.get("buses") != [int(bus) for bus in run["launch"]["buses"].split(",")]):
+        return None
+    if not run.get("job"):
+        store_json(folder / "run.json", {**run, "job": job_id})
+    return job
 
 
 def process_alive(pid):
@@ -103,31 +149,54 @@ class Benchmarks:
         status = load_json(folder / "status.json", {"phase": "submitting", "message": ""})
         phase, message = status["phase"], status.get("message", "")
         job_id = run.get("job")
-        if job_id and JOB_ID.fullmatch(job_id) and phase in ACTIVE:
+        job = None
+        if run.get("scheduler") and phase in ACTIVE:
             try:
-                job = read_scheduler_job(run["scheduler"], job_id, folder)
-            except (OSError, subprocess.TimeoutExpired):
-                job = None
+                if job_id:
+                    job = scheduled_job(run, folder)
+                else:
+                    # The submitter holds this lock through publication of the dispatch marker.
+                    # Re-read after taking it so a live submitter cannot be declared dead.
+                    with disk_lock(folder):
+                        current = load_json(folder / "run.json", {})
+                        if (current.get("submission") == folder.name and not current.get("job")
+                                and current.get("dispatched") is False and phase == "submitting"):
+                            phase, message = "failed", "BetterBench was interrupted before scheduler submission."
+                        else:
+                            job = scheduled_job(current, folder)
+            except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+                # Even failure to publish a recovered ID must leave the run active.
+                pass
+            if not job and phase == "submitting":
+                message = f"Waiting to verify scheduler submission {folder.name}. Check the local scheduler."
             if job:
+                job_id = job["id"]
                 state = job.get("state")
                 if state in ("held", "queued", "cancelled", "lingering"):
                     phase = state
                     message = {"held": "Waiting for manager approval.", "queued": "Waiting for a solo benchmark window.",
                                "cancelled": "Cancelled before starting.", "lingering": "Waiting for engine processes to exit."}[state]
                 elif state in ("failed", "done"):
-                    phase = state
-                    message = message or ("BetterBench finished." if state == "done" else
-                                          "The local scheduler reported a failed run. See its job log.")
+                    # An active worker message ("Waiting for manager approval", "Stopping…")
+                    # cannot describe the outcome. A worker's own terminal status wins above.
+                    if state == "done" and (folder / "summary.json").is_file():
+                        phase, message = "done", "BetterBench finished."
+                    else:
+                        message = (f"The local scheduler reported failure. Last recorded phase was {phase}."
+                                   if state == "failed" else "The benchmark job ended without a summary.")
+                        phase, message = "failed", f"{message} See the scheduler log for {job_id}."
                 elif state == "running" and phase in ("submitting", "held", "queued", "cancelling"):
                     phase, message = "starting", "The local scheduler admitted the benchmark."
         elif phase in ACTIVE and not run.get("scheduler") and time.time() - run["created"] > 15:
             if not process_alive(status.get("pid") or run.get("pid")):
-                phase, message = "failed", "The benchmark runner exited before reporting a result."
+                step = "startup" if phase == "submitting" else phase
+                phase, message = "failed", (f"The benchmark runner exited before reporting a result. Last phase was {step}. "
+                                            f"See dashboard/benchmarks/{folder.name}/worker.log in the user folder.")
         return {"id": folder.name, "created": run["created"], "profile": run["launch"]["profile"],
                 "phases": run["phases"], "quick": run["quick"], "buses": run["launch"]["buses"],
                 "job": job_id, "phase": phase, "message": message, "model": status.get("model"),
                 "has_result": phase == "done" and (folder / "summary.json").is_file(),
-                "can_cancel": bool(job_id and phase in ("held", "queued"))}
+                "can_cancel": bool(job and job.get("state") in ("held", "queued"))}
 
     def runs(self, active_only=False):
         if not self.root.is_dir():
@@ -150,7 +219,11 @@ class Benchmarks:
                 else:
                     records.append(record)
             except (ValueError, OSError, KeyError):
-                continue
+                # A broken record is not proof that its worker has stopped.
+                records.append({"id": folder.name, "created": 0, "profile": "Unverified BetterBench run",
+                                "phases": [], "quick": False, "buses": "", "job": None, "phase": "submitting",
+                                "message": f"Could not verify dashboard/benchmarks/{folder.name}. Check the run files.",
+                                "model": None, "has_result": False, "can_cancel": False})
         return sorted(records, key=lambda item: item["created"], reverse=True)
 
     def active(self):
@@ -167,7 +240,7 @@ class Benchmarks:
         return {"runs": self.runs(), "scheduled": scheduled, "error": error, "observe": self.app.observe}
 
     def enqueue(self, body):
-        from dashboard import model_file
+        from dashboard import check_local_preset, model_file
 
         scheduler = scheduler_script()
         python = betterbench_python()
@@ -177,10 +250,15 @@ class Benchmarks:
         quick = body.get("quick", True)
         if not isinstance(phases, list) or not phases or any(item not in PHASES for item in phases) or type(quick) is not bool:
             raise ValueError("Choose at least one BetterBench phase.")
-        launch = {key: body[key] for key in ("profile", "model_path", "buses", "context", "parallel", "drafting")
+        launch = {key: body[key] for key in ("profile", "model_path", "buses", "context", "parallel", "drafting", "plugin")
                   if key in body}
         name, profile, source, info, buses, *_rest = self.app.launch_options(launch)
-        model = model_file(launch.get("model_path") or info["entries"][0]["detected"])
+        entry = info["entries"][0]
+        if entry.get("capability"):
+            raise ValueError("Choose a chat profile for BetterBench.")
+        model = model_file(launch.get("model_path") or entry["detected"])
+        check_local_preset(model, entry["detected"])
+        selected_plugin = benchmark_patch(launch, model, source)
         launch.update({"model_path": str(model), "buses": buses})
         cards = buses.split(",") if buses else []
         if scheduler:
@@ -193,10 +271,11 @@ class Benchmarks:
         supplied_ram = body.get("ram")
         ram = schedule_number(default_ram if supplied_ram is None else supplied_ram, "Host RAM estimate", 4096)
         worker_script = self.package / "dashboard/benchmark_runner.py"
-        try:
-            compile(worker_script.read_bytes(), str(worker_script), "exec")
-        except (SyntaxError, OSError) as error:
-            raise ValueError("Brilliance could not read its BetterBench runner. Extract the complete app package.") from error
+        for script in (worker_script, worker_script.with_name("benchmark_cli.py")):
+            try:
+                compile(script.read_bytes(), str(script), "exec")
+            except (SyntaxError, OSError) as error:
+                raise ValueError(f"Brilliance could not read {script.name}. Extract the complete app package.") from error
         with disk_lock(self.root):
             if self.active():
                 raise ValueError("Finish or cancel the current BetterBench run first.")
@@ -204,43 +283,57 @@ class Benchmarks:
             folder.mkdir()
             config = {
                 "schema": 1, "created": time.time(), "launch": launch,
+                "selected_plugin": selected_plugin,
                 "profile": str(profile.path), "profile_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
                 "model_size": identity.st_size, "model_mtime": identity.st_mtime_ns,
                 "user_dir": str(self.app.user), "desktop": self.app.desktop,
+                "download_store": (str(local_path(self.app.catalog.store_for(name), self.package))
+                                   if self.app.desktop else None),
                 "engine": str(self.app.exe) if self.app.exe else None,
                 "betterbench_python": str(python), "scheduler": str(scheduler) if scheduler else None,
                 "phases": [phase for phase in PHASES if phase in phases], "quick": quick, "job": None,
             }
-            store_json(folder / "run.json", config)
-            store_json(folder / "status.json", {"schema": 1, "phase": "submitting", "message": "Submitting BetterBench…"})
             worker = [sys.executable, "-E", "-s", "-B", "-X", "utf8", str(worker_script), str(folder)]
+            if scheduler:
+                config.update(submission=folder.name, dispatched=False, worker=worker)
+            with disk_lock(folder):
+                store_json(folder / "run.json", config)
+                store_json(folder / "status.json", {"schema": 1, "phase": "submitting", "message": "Submitting BetterBench…"})
+                if scheduler:
+                    # From this write on, absence from ls cannot prove a job was never accepted.
+                    config["dispatched"] = True
+                    store_json(folder / "run.json", config)
             try:
                 if scheduler:
-                    args = ["submit", "--owner", "dashboard-betterbench", "--title", f"BetterBench {name}",
+                    args = ["submit", "--owner", "dashboard-betterbench", "--title", submission_title(config),
                             "--cls", "M", "--hold", "--est", str(estimate), "--ram", str(ram),
                             "--kind", "betterbench", "--buses", buses, "--ports", "1", "--cwd", str(folder)]
+                    refused = False
                     try:
                         result = scheduler_command(scheduler, args + ["--"] + worker, folder)
                         stdout, detail = result.stdout, result.stderr
+                        refused = result.returncode == 2 and any(line.startswith("REFUSED:") for line in stdout.splitlines())
                     except subprocess.TimeoutExpired as timeout:
-                        stdout = (timeout.stdout or b"").decode("utf-8", errors="replace")
+                        stdout = timeout.stdout or ""
+                        if isinstance(stdout, bytes):
+                            stdout = stdout.decode("utf-8", errors="replace")
                         detail = "Scheduler submission timed out."
-                    match = re.search(rf"(?m)^({JOB_ID.pattern}) \(held until the manager approves\)", stdout)
-                    if not match:
-                        raise ValueError("The local scheduler did not confirm a held job. " + (stdout + detail).strip()[-1200:])
-                    config["job"] = match[1]
-                    initial = {"phase": "held", "message": "Waiting for manager approval."}
+                    matches = re.findall(rf"(?m)^({JOB_ID.pattern}) \(held until the manager approves\)\r?$", stdout)
+                    if len(matches) != 1:
+                        message = "The local scheduler did not confirm a held job. " + (stdout + detail).strip()[-1200:]
+                        if refused and not matches:
+                            store_json(folder / "status.json", {"schema": 1, "phase": "failed", "message": message})
+                        raise ValueError(message)
+                    config["job"] = matches[0]
                 else:
                     with (folder / "worker.log").open("wb") as log:
                         process = subprocess.Popen(worker, cwd=folder, stdin=subprocess.DEVNULL, stdout=log,
                                                    stderr=log, creationflags=NO_WINDOW)
                     config["pid"] = process.pid
-                    initial = None
                 store_json(folder / "run.json", config)
-                if initial:
-                    store_json(folder / "status.json", {"schema": 1, **initial})
             except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-                store_json(folder / "status.json", {"schema": 1, "phase": "failed", "message": str(error)})
+                if not scheduler:
+                    store_json(folder / "status.json", {"schema": 1, "phase": "failed", "message": str(error)})
                 raise ValueError(str(error)) from error
             return {"id": folder.name, "job": config["job"], "phase": "held" if scheduler else "starting"}
 

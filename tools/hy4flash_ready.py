@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Readiness check for Hy4-flash quantisation: the tier-A checklist A1..A11 (PLAN section 4.4), run
+"""Readiness check for Hy4-flash quantisation: the port's tier-A checklist A1..A11, run
 where it can be run, printed as a pass/fail table.
 
     python3 tools/hy4flash_ready.py --build build [--ref REF_DIR] [--release DIR] [--only A1,A9] [--gpu]
@@ -195,7 +195,7 @@ def a3(c):
     rc, nrun, nfail, nskip, out = ctest(c, "hyv4flash_arch|ref_hy4|hyv4flash_calib|hyv4flash_convert|hyv4flash_chat", "a3-ctest")
     ok = rc == 0 and nrun > 0 and nfail == 0
     say("A3", "PASS" if ok else "FAIL",
-        f"hyv4flash unit/trap tests: {nrun} run, {nfail} failed, {nskip} skipped (list of the traps: PLAN 1.2; each is a case of "
+        f"hyv4flash unit/trap tests: {nrun} run, {nfail} failed, {nskip} skipped (each trap is a case of "
         f"hyv4flash_arch_test / ref_hy4_ops_test / hyv4flash_convert_test)")
 
 
@@ -401,7 +401,7 @@ def a7(c):
     a7_gate(c, w, rad, cfg, ids)
 
 
-# The coordinator's gate for the calibration (DECISIONS.md, A7): PLAN's "1e-3 against X^T X from HF activations" is below the
+# The port's gate for the calibration (A7): the first target, "1e-3 against X^T X from HF activations", is below the
 # bf16 noise of the activations (0.3 to 1.6 % measured, TP4 vs TP1 up to 2.2 %), so the Grams must
 #   (a) equal X^T X of radiance's own tapped activations to 1e-6 relative (Frobenius), and
 #   (b) sit within the bf16 noise band of X^T X of the HF f32 activations: <= 2 % relative (WP4's floor logic).
@@ -600,7 +600,7 @@ def a9(c):
                                                 f"rank 0: {r.get('held')} of weights, arena {r.get('arena')}, scratch {r.get('scratch')}")
 
 
-# What "runs and is not garbage" means per format (PLAN 4.4 A8: top-1 >= 80 % at 8 bits, reported for 4 bits): the KL of the quantised
+# What "runs and is not garbage" means per format (A8: top-1 >= 80 % at 8 bits, reported for 4 bits): the KL of the quantised
 # container's logits against the bf16 container with the same Engram rows (radiance's own --kld-record, same kernels and TP), as
 # (max mean KL in nats, min top-1 agreement). The bounds are about 3x the means WP8/WP10 measured on gpu-mini on the cards
 # (w4 0.054 / 0.75, w4nl64-gptq 0.048 / 0.77, w5 0.027 / 0.84, w6 0.018 / 0.88, i8 0.022 / 0.90, iqr-gptq 0.064 / 0.75) and 10 points of top-1 under them:
@@ -919,7 +919,8 @@ UPSTREAM_ALSO = {"quant_test"}
 
 
 def baseline_failures():
-    """Test names BASELINE_TESTS.md lists as failing before the Hy4-flash commits (the coordinator's file, beside PLAN.md)."""
+    """Test names BASELINE_TESTS.md lists as failing before the Hy4-flash commits (a file of the port's
+    workspace, looked for one and two folders above the source; absent in a plain checkout)."""
     for d in (os.path.join(SRC, "..", ".."), os.path.join(SRC, "..")):
         f = os.path.join(d, "BASELINE_TESTS.md")
         if os.path.exists(f):

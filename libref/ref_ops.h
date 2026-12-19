@@ -75,6 +75,8 @@ REF_OP_DECL(ref_mhc_collapse);
 REF_OP_DECL(ref_kda_update);
 REF_OP_DECL(ref_rda_v_scale);
 REF_OP_DECL(ref_ssd_update);
+REF_OP_DECL(ref_gdp_update);
+REF_OP_DECL(ref_gdp_chunk);
 REF_OP_DECL(ref_hc_read);
 REF_OP_DECL(ref_hc_write);
 REF_OP_DECL(ref_hc_write_read);
@@ -136,6 +138,7 @@ REF_OP_DECL(ref_pool_rows);
 REF_OP_DECL(ref_pool_cols);
 REF_OP_DECL(ref_point_fourier);
 REF_OP_DECL(ref_relu);
+REF_OP_DECL(ref_relu2_clamped);
 REF_OP_DECL(ref_clamp);
 REF_OP_DECL(ref_conv2d);
 REF_OP_DECL(ref_conv2d_unfold);
@@ -284,6 +287,8 @@ REF_OP_DECL(ref_s2d3d);
 REF_OP_DECL(ref_pix_patch);
 REF_OP_DECL(ref_vol_index);
 REF_OP_DECL(ref_attn_na3d);
+REF_OP_DECL(ref_attn_block_select);
+REF_OP_DECL(ref_attn_block_sparse);
 REF_OP_DECL(ref_tile_grid);
 REF_OP_DECL(ref_tile_crop);
 REF_OP_DECL(ref_tile_stitch);
@@ -339,6 +344,7 @@ REF_OP_DECL(ref_gelu_tanh);
 REF_OP_DECL(ref_gelu_quick);
 REF_OP_DECL(ref_add_scaled);
 REF_OP_DECL(ref_pixel_unshuffle);
+REF_OP_DECL(ref_wavelet_blur);
 REF_OP_DECL(ref_pixel_shuffle);
 REF_OP_DECL(ref_conv2d_dw);
 REF_OP_DECL(ref_attn_swin);
@@ -365,6 +371,7 @@ REF_OP_DECL(ref_router_gemm_topk_scatter);
 REF_OP_DECL(ref_moe_gemm);
 REF_OP_DECL(ref_moe_gemm_q);
 REF_OP_DECL(ref_moe_gemm_q_mod4);
+REF_OP_DECL(ref_moe_gemm_q_sparse6);
 REF_OP_DECL(ref_moe_gemm_w4a8);
 REF_OP_DECL(ref_moe_gemm_w4a4);
 REF_OP_DECL(ref_scale_rows);
@@ -469,6 +476,11 @@ REF_OP_DECL(ref_dsa_token_score);
 REF_OP_DECL(ref_dsa_token_select);
 REF_OP_DECL(ref_mla_attn_sparse);
 
+/* NemoChonk sparse attention (ref_sdsa.cpp) */
+REF_OP_DECL(ref_dsa_quant);
+REF_OP_DECL(ref_kv_store_fp8ds);
+REF_OP_DECL(ref_mqa_attn_sparse);
+
 /* Hy4Flash ops */
 REF_OP_DECL(ref_attn_kv_sink);
 REF_OP_DECL(ref_dfly_sel);
@@ -494,6 +506,10 @@ REF_OP_DECL(ref_mla_kv_split);
 REF_OP_DECL(ref_mla_project_kv);
 REF_OP_DECL(ref_rmsnorm_ihc_junction);
 REF_OP_DECL(ref_swiglu_clamped_had_quant_i8g);
+
+/* NemoChonk's wide residual (ref_wres.cpp) */
+REF_OP_DECL(ref_wres_read);
+REF_OP_DECL(ref_wres_write);
 
 REF_OP_DECL(ref_had_quant_act_fp8);
 int64_t ref_row_i8_bytes(int64_t L, int64_t R);

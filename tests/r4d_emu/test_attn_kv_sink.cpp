@@ -6,7 +6,7 @@
  *   - causality: changing the keys and values after a row's own position leaves its bytes;
  *   - the absorbed form: keys and values expanded from a latent through per-head matrices (bf16,
  *     as kv_b and mla_kv_split produce them) against the f64 latent-space attention the absorbed
- *     kernel computes, within 5e-3 of a row's norm (PLAN WP6c);
+ *     kernel computes, within 5e-3 of a row's norm;
  *   - a malformed sequence (n_s < m_s) writes zero rows, and the launch's refusals. */
 #include "rad_abi.h"
 #include "rad_plugin.h"

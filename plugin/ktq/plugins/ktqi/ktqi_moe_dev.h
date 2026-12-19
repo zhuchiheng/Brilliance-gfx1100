@@ -67,10 +67,12 @@ static inline int ktqi_moe_rw_for_exp(int64_t T, int64_t top_k, int64_t n_expert
 #define KTQI_MOE_I8_GU_MT 4
 #endif
 static inline int ktqi_moe_rw_i8(int gate_up) { return 16 * (gate_up ? KTQI_MOE_I8_GU_MT : KTQI_MOE_I8_MT); }
-/* LDS bytes of the int8 prefill tile at rw rows a unit: two activation tiles of [mats][rw][136] B + [mats][rw] f32 (double
- * buffered: ktqi_moe.hip.h moe_i8_pass). gate_up at 4 tiles 35.8 KB, down / up 17.9 KB -- R9700: gate_up ran the same
- * from 20 to 49 KB, down the same to 21.5 KB and x1.03-1.06 / x1.19-1.30 slower at 25.6 / 38 KB. */
-#define KTQI_MOE_I8_LDS(mats, rw) ((size_t)2 * (size_t)(mats) * (size_t)(rw) * (136 + 4))
+/* LDS bytes of the int8 prefill tile at rw rows a unit:
+ *   gate_up (mats == 2): single-buffered [2][rw][136] B + [2][rw] f32 = 17.9 KiB at rw=64 (with VGPR prefetch of
+ *     kb+1 across the WMMA loop; halves LDS from 35.8 KiB so 2 WGs/CU = 4 waves/SIMD fit on gfx1201).
+ *   down / up (mats == 1): double-buffered [2][1][rw][136] B + [2][1][rw] f32 = 17.9 KiB at rw=64 (fits 3 WGs/CU
+ *     and accommodates the 16 KiB epilogue staging for 8-wave 2-column-block down prefill). */
+#define KTQI_MOE_I8_LDS(mats, rw) ((size_t)((mats) == 2 ? 1 : 2) * (size_t)(mats) * (size_t)(rw) * (136 + 4))
 
 #define KTQI_A8_ROW_BYTES(K) (((int64_t)(K) + 4 * ((int64_t)(K) / 128) + 255) / 256 * 256)
 

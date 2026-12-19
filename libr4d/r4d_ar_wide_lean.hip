@@ -17,7 +17,7 @@
 // mailbox, checked against that copy's own check word (the writer stores one per destination, all
 // the same sum), and so on round the three copies. A copy that agrees is right whichever mailbox it
 // came from; the mirror gets it, and the reduce reads the mirror as in W1. The fault this guards
-// against (TP2-HANG-LEDGER: one 64-byte line of one push lost on its way to host memory) damages one
+// against (seen in the two-card hang: one 64-byte line of one push lost on its way to host memory) damages one
 // copy, so the next try finds a good one. Three bad copies past the deadline end as in W1: a CHECK
 // fault on record and the engine's loud stop.
 //

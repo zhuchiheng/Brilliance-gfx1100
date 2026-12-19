@@ -492,6 +492,19 @@ struct StallWatch::Impl {
         }
 #endif
         if (n_others > 8) others += fmt("\n  and %d more threads in a driver call", n_others - 8);
+        /* Brilliance: the first start of an unpacked copy waits while Windows Security checks the
+         * new files, so serve.ps1 sets BRILLIANCE_FIRST_START=1 for that start (libexec\brilliance\
+         * settings.ps1, "the first start") and its startup report says so instead of asking for a
+         * report. Every other report is worded as before. */
+        const char* first = std::getenv("BRILLIANCE_FIRST_START");
+        if (phase == "startup" && first && std::strcmp(first, "1") == 0) {
+            RAD_WARN("%s: nothing has been logged for %.0f s since the line above. Windows Security "
+                     "is still checking the new files: this is the first start after unpacking, "
+                     "and it can take a few more minutes.\n  The thread doing the %s is %s%s",
+                     phase.c_str(), (double)silent_ns / 1e9, phase.c_str(),
+                     stall_describe_thread(holder, true).c_str(), others.c_str());
+            return;
+        }
         RAD_WARN("%s: nothing has been logged for %.0f s since the line above. The thread doing "
                  "the %s is %s%s\n  A report of a %s that stops here should include these lines.",
                  phase.c_str(), (double)silent_ns / 1e9, phase.c_str(),

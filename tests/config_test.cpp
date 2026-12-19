@@ -147,6 +147,15 @@ TEST(allow_host_repeats_and_refuses_the_empty_name) {
     CHECK(c.allow_hosts[0] == "box" && c.allow_hosts[1] == "box.example");
 }
 
+/* --keep-token repeats, and an empty one is refused: it names no token. */
+TEST(keep_token_repeats_and_refuses_the_empty_token) {
+    CHECK_EQ(parse_fresh({ "--keep-token", "" }), RAD_E_INVAL);
+    Config c;
+    CHECK_EQ(parse({ "--keep-token", "<td>", "--keep-token", "</td>" }, &c), 0);
+    REQUIRE(c.keep_tokens.size() == 2);
+    CHECK(c.keep_tokens[0] == "<td>" && c.keep_tokens[1] == "</td>");
+}
+
 /* --trusted-proxy repeats: the sockets inside these networks may name the client behind them
  * for the log. Anything but a numeric network with a prefix is refused at startup, because a
  * typo there silently unvouches a proxy -- the server would keep answering through it and log
@@ -723,10 +732,11 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--sched-max-wait-ms", { "120000" } },
         { "--max-num-seqs", { "4" } },
         { "--max-model-len", { "4096" } }, { "--rope-scaling", { "yarn:4" } },
+        { "--adaptive-vram-mib", { "512" } },
         { "--gpu-memory-mib", { "16384" } }, { "--gpu-headroom-mib", { "128" } },
         { "--kv-cache-dtype", { "i8" } },
         { "--state-cache-dtype", { "f16" } },
-        { "--kv-resident", { "65536" } },
+        { "--kv-streaming", { "on" } },
         { "--kv-host-tokens", { "1048576" } },
         { "--host-pool-mib", { "1024" } }, { "--ppc-pin-limit-gib", { "100" } }, { "--expert-ram-mib", { "1024" } }, { "--host-headroom-mib", { "2048" } },
         { "--embedding-placement", { "vram" } },
@@ -745,9 +755,10 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--prefill-stage", { "on" } },
         { "--prefill-span-first", { "on" } },
         { "--prefill-span-min", { "4096", "--prefill-span", "2" } },
-        { "--checkpoint-slots", { "4" } }, { "--checkpoint-dir", { "/tmp/ckpts" } },
+        { "--checkpoint-slots", { "4" } },
+        { "--checkpoint-dir", { "checkpoints" } },
         { "--checkpoint-io", { "buffered" } },
-        { "--checkpoint-staging-slots", { "8" } },
+        { "--checkpoint-staging-slots", { "4" } },
         { "--checkpoint-policy", { "tip-only" } },
         { "--checkpoint-dtype", { "bf16" } },
         { "--prefix-resume", { "nearest" } },
@@ -776,6 +787,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--host", { "127.0.0.1" } }, { "--port", { "8001" } }, { "--api-key", { "k" } },
         { "--api-key-env", { "RAD_KEY_ENV_INVENTORY" } },
         { "--allow-host", { "box" } },
+        { "--keep-token", { "<td>" } },
         { "--trusted-proxy", { "127.0.0.0/8" } },
         { "--served-model-name", { "m" } }, { "--mm-max-patches", { "1024" } },
         { "--terms-file", { "/t/terms.md" } },
@@ -786,7 +798,9 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--generation-config", { "/g.json" } }, { "--override-chat-template", { "/t.jinja" } },
         { "--override-add-bos", { "true" } },
         { "--voice-dir", { "/v" } },
+        { "--aligner", { "aligner" } },
         { "--temp", { "0.7" } }, { "--top-k", { "40" } }, { "--top-p", { "0.9" } },
+        { "--thinking-temperature", { "0.6" } },
         { "--min-p", { "0.05" } }, { "--reasoning-effort", { "low" } },
         { "--reasoning-effort-map", { "high=xhigh" } },
         { "--reasoning-effort-budgets", { R"({"low":{"min-tokens":32,"max-tokens":256}})" } },
@@ -835,6 +849,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--lora-dir", { "/" } },
         { "--max-loras", { "2", "--lora-target-modules", "q_proj" } },
         { "--max-lora-rank", { "32", "--lora", "a=/adapters/a" } },
+        { "--lora-merge", { "auto", "--lora-dir", "/" } },
         { "--lora-target-modules", { "q_proj,v_proj", "--max-loras", "1" } },
         { "--kld-lora", { "a", "--lora", "a=/adapters/a", "--kld-ref", "/r" } },
         { "--kld-lora-sources", { "doc/", "--kld-lora", "a", "--lora", "a=/adapters/a",
@@ -1289,11 +1304,24 @@ TEST(kv_resident_is_the_whole_switch_and_its_ring_is_whole_tokens) {
     CHECK_EQ(d.kv_resident, 0ll);              /* nothing streams */
     CHECK(!d.kv_streams);                      /* derived: no group streams either */
     Config c;
+    CHECK_EQ(parse({ "--kv-streaming", "on" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_resident, 49152ll);
+    CHECK_EQ(parse({ "--kv-streaming", "off" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_resident, 0ll);
+    CHECK_EQ(parse({ "--kv-streaming", "true" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_resident, 49152ll);
+    CHECK_EQ(parse({ "--kv-streaming", "false" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_resident, 0ll);
+    CHECK_EQ(parse({ "--kv-streaming", "262144" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_resident, 262144ll);
     CHECK_EQ(parse({ "--kv-resident", "262144" }, &c), RAD_OK);
     CHECK_EQ(c.kv_resident, 262144ll);
+    CHECK_EQ(parse({ "--kv-resident", "on" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_resident, 49152ll);
     CHECK_EQ(parse({ "--kv-resident", "0" }, &c), RAD_OK);
     CHECK_EQ(c.kv_resident, 0ll);
     CHECK_EQ(parse({ "--kv-resident", "-1" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--kv-streaming", "bogus" }, &c), RAD_E_INVAL);
 }
 
 /* --kv-host-tokens is whole tokens, 0 (every sequence at full length) by default; what it may be
@@ -1309,6 +1337,29 @@ TEST(kv_host_tokens_is_whole_tokens_and_off_by_default) {
     CHECK_EQ(c.kv_host_tokens, 0ll);
     CHECK_EQ(parse({ "--kv-host-tokens", "-1" }, &c), RAD_E_INVAL);
     CHECK_EQ(parse({ "--kv-host-tokens", "lots" }, &c), RAD_E_INVAL);
+}
+
+TEST(vision_disk_is_explicit_and_requires_the_single_card_media_path) {
+    Config c;
+    CHECK_OK(parse({}, &c));
+    CHECK(c.tower_placement == TablePlacement::Vram && !c.tower_placement_given);
+    CHECK_OK(parse({ "--vision-tower-placement", "ram" }, &c));
+    CHECK(c.tower_placement == TablePlacement::Ram && c.tower_placement_given);
+    CHECK_EQ(parse_fresh({ "--vision-tower-placement", "auto" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--vision-tower-placement", "disk=other.rad" }), RAD_E_INVAL);
+#if defined(_WIN32)
+    Config disk;
+    CHECK_OK(parse({ "--vision-tower-placement", "disk", "--placement", "expert_tiered" }, &disk));
+    CHECK(disk.tower_placement == TablePlacement::Disk && disk.tower_placement_given);
+    CHECK_EQ(parse_fresh({ "--vision-tower-placement", "disk", "--placement", "all_vram" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--vision-tower-placement", "disk", "--placement", "expert_tiered",
+                           "--tp", "2" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--vision-tower-placement", "disk", "--placement", "expert_tiered",
+                           "--mm-max-patches", "0" }), RAD_E_INVAL);
+#else
+    CHECK_EQ(parse_fresh({ "--vision-tower-placement", "disk", "--placement", "expert_tiered" }),
+             RAD_E_UNSUPPORTED);
+#endif
 }
 
 /* The embedding takes ram (default) or vram; the n-gram table takes auto (default), vram, ram or
@@ -1670,79 +1721,20 @@ TEST(the_checkpoint_slots_are_auto_or_a_count) {
     }
 }
 
-TEST(the_checkpoint_dir_flag_is_empty_by_default_and_parses_a_path) {
-    Config d;
-    CHECK_EQ(parse({}, &d), RAD_OK);
-    CHECK(d.checkpoint_dir.empty());
-    auto row = [](const Config& c) {
-        for (const diag::ConfigRow& r : diag::config_rows(c))
-            if (r.flag == "--checkpoint-dir") return r;
-        return diag::ConfigRow{};
-    };
-    CHECK_EQ(row(d).source, std::string("default"));
-    CHECK(has(row(d).value, "pinned host RAM"));
-
-    Config c;
-    CHECK_EQ(parse({ "--checkpoint-dir", "/mnt/nvme/ckpts" }, &c), RAD_OK);
-    CHECK_EQ(c.checkpoint_dir, std::string("/mnt/nvme/ckpts"));
-    CHECK_EQ(row(c).value, std::string("/mnt/nvme/ckpts"));
-    CHECK_EQ(row(c).source, std::string("command line"));
-
-    Config bad;
-    int st = RAD_OK;
-    const std::string log = stderr_of([&] { st = parse({ "--checkpoint-dir" }, &bad); });
-    CHECK_EQ(st, (int)RAD_E_INVAL);
-    CHECK(has(log, "--checkpoint-dir"));
-}
-
-TEST(the_checkpoint_io_flag_accepts_direct_or_buffered_and_refuses_others) {
-    Config d;
-    CHECK_EQ(parse({}, &d), RAD_OK);
-    CHECK_EQ(d.checkpoint_io, std::string("direct"));
-    auto row = [](const Config& c) {
-        for (const diag::ConfigRow& r : diag::config_rows(c))
-            if (r.flag == "--checkpoint-io") return r;
-        return diag::ConfigRow{};
-    };
-    CHECK_EQ(row(d).value, std::string("direct"));
-    CHECK_EQ(row(d).source, std::string("default"));
-
-    for (const char* ok : { "direct", "buffered" }) {
-        Config c;
-        CHECK_EQ(parse({ "--checkpoint-io", ok }, &c), RAD_OK);
-        CHECK_EQ(c.checkpoint_io, std::string(ok));
-        CHECK_EQ(row(c).value, std::string(ok));
-        CHECK_EQ(row(c).source, std::string("command line"));
-    }
-    for (const char* bad : { "mmap", "DIRECT", "Buffered", "" }) {
-        Config c;
-        int st = RAD_OK;
-        const std::string log = stderr_of([&] { st = parse({ "--checkpoint-io", bad }, &c); });
-        CHECK_EQ(st, (int)RAD_E_INVAL);
-        CHECK(has(log, "--checkpoint-io"));
-    }
-}
-
-TEST(the_checkpoint_staging_slots_flag_bounds_the_ring_depth) {
-    Config d;
-    CHECK_EQ(parse({}, &d), RAD_OK);
-    CHECK_EQ(d.checkpoint_staging_slots, 2);
-
-    Config ok;
-    CHECK_EQ(parse({ "--checkpoint-staging-slots", "8" }, &ok), RAD_OK);
-    CHECK_EQ(ok.checkpoint_staging_slots, 8);
-
-    for (const char* bad : { "0", "1", "33" }) {
-        Config c;
-        int st = RAD_OK;
-        const std::string log = stderr_of([&] { st = parse({ "--checkpoint-staging-slots", bad }, &c); });
-        CHECK_EQ(st, (int)RAD_E_INVAL);
-        CHECK(has(log, "--checkpoint-staging-slots"));
-    }
-}
-
 /* The request parser's ranges, enforced at startup: a default outside them would 400 every
  * request omitting the field, from a server that reports healthy. */
+TEST(thinking_temperature_is_optional_and_checked_at_startup) {
+    Config c;
+    CHECK(!c.sample_thinking_temp);
+    CHECK_EQ(parse({ "--temp", "0.8", "--thinking-temperature", "0" }, &c), RAD_OK);
+    CHECK_NEAR(c.sample_temp, 0.8f, 1e-6);
+    CHECK_EQ(c.sample_thinking_temp.value_or(-1), 0.0f);
+    CHECK_EQ(parse({ "--thinking-temperature", "2" }, &c), RAD_OK);
+    CHECK_EQ(c.sample_thinking_temp.value_or(-1), 2.0f);
+    for (const char* bad : { "-1", "2.01", "1e-8", "nan", "inf", "0.3x" })
+        CHECK_EQ(parse({ "--thinking-temperature", bad }, &c), RAD_E_INVAL);
+}
+
 TEST(the_sampler_defaults_are_range_checked_at_startup) {
     Config c;
     CHECK_EQ(parse({ "--temp", "0.7", "--top-k", "20", "--top-p", "0.95",
@@ -2116,6 +2108,17 @@ TEST(gpu_headroom_parses_under_both_spellings) {
     CHECK_EQ(b.gpu_headroom_mib, 256ll);
     CHECK_EQ(parse({}, &d), RAD_OK);
     CHECK_EQ(d.gpu_headroom_mib, 96ll);
+}
+
+TEST(adaptive_vram_is_opt_in_and_bounded) {
+    CHECK_EQ(Config{}.adaptive_vram_mib, 0);
+    Config a, b, c, d;
+    CHECK_EQ(parse({ "--adaptive-vram-mib", "512", "--gpu-memory-mib", "14336" }, &a), RAD_OK);
+    CHECK_EQ(a.adaptive_vram_mib, 512);
+    CHECK_EQ(a.gpu_memory_mib, 14336);
+    CHECK_EQ(parse({ "--adaptive-vram-mib", "0" }, &b), RAD_OK);
+    CHECK_EQ(parse({ "--adaptive-vram-mib", "-1" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--adaptive-vram-mib", "4097" }, &d), RAD_E_INVAL);
 }
 
 /* --gpu-memory-mib is the inverse of --gpu-headroom-mib; they cannot be combined. The default

@@ -11,7 +11,7 @@
   ("dirty" in place of "clean" when the build was made from uncommitted changes; the commit then
   ends "-dirty", as the header has it). win\build.ps1 prints it after a successful build, so a build
   log names the commit it built: the release gate runner's G1.build gate binds the log to the
-  candidate by that line (win\investigations\release\gate-plan.json).
+  candidate by that line (the release's gate plan).
 
   Exit 0 when the line was printed; 1 when the header is missing or does not name a commit, after
   printing "build identity: none (...)".

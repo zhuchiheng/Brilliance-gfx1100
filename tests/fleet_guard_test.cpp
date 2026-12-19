@@ -183,7 +183,9 @@ struct FleetLoadCancelTestAccess {
         CHECK(!fleet.load_host_room(*model, 1, 0, true));
         CHECK_EQ(fleet.host_reserve_.load(), 0);
         std::string why;
-        CHECK_EQ(fleet.make_room_waiting(*model, {}, &why), (int)RAD_E_NOMEM);
+        bool shortfall = true;
+        CHECK_EQ(fleet.make_room_waiting(*model, {}, &why, {}, -1, {}, &shortfall), (int)RAD_E_NOMEM);
+        CHECK(!shortfall);
         CHECK(!model->waiting.load());
         model->op = Fleet::kIdle;
         model->load_again = true;
@@ -464,7 +466,9 @@ struct FleetSwapHoldTestAccess {
         REQUIRE_EQ(residents.size(), 1u);
         CHECK(residents.front().keep);
         std::string why;
-        CHECK_EQ(fleet.make_room(*fixture.secondary, {}, &why), (int)RAD_E_NOMEM);
+        bool shortfall = true;
+        CHECK_EQ(fleet.make_room(*fixture.secondary, {}, &why, &shortfall), (int)RAD_E_NOMEM);
+        CHECK(!shortfall);
         CHECK(why.find("exclusive") != std::string::npos);
         CHECK(!fleet.make_host_room(INT64_MAX / 2, fixture.secondary, true, true, true));
         CHECK(fixture.primary->resident);
@@ -715,7 +719,9 @@ struct FleetSwapHoldTestAccess {
             f.fleet->reserved_.push_back(r);
         }
         std::string why;
-        const int rc = f.fleet->make_room(*other, { { 0, (int64_t)1 << 50 } }, &why);
+        bool shortfall = false;
+        const int rc = f.fleet->make_room(*other, { { 0, (int64_t)1 << 50 } }, &why, &shortfall);
+        CHECK(shortfall);
         CHECK_EQ(rc, (int)RAD_E_NOMEM);
         CHECK(f.primary->resident);
         CHECK(f.primary->engine != nullptr);

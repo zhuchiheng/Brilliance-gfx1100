@@ -14,8 +14,8 @@ namespace {
 const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "opencast",
-    "4.1.0",
-    "CAST v4 out-of-tree plugin: Low-Rank Geodesic Steering, Multi-Prototype Token Gates, .ocast v1/v2",
+    "6.5.0",
+    "CAST v6.5 out-of-tree plugin: Multi-View SiLU Residual-MLP Router, Top-2 Geodesic Soft-Blending, Difficulty Value-Head, TTC Gateway",
     OPENCAST_BUILD_TARGET,
 };
 }  /* namespace */
@@ -30,6 +30,16 @@ RAD_PLUGIN_ABI_LAYOUT_EXPORT
 extern "C" __attribute__((visibility("default")))
 const RadPluginInfo* rad_plugin_info(void) {
     return &kInfo;
+}
+
+extern "C" __attribute__((visibility("default")))
+int rad_plugin_option_count(void) {
+    return opencast_option_count();
+}
+
+extern "C" __attribute__((visibility("default")))
+const RadOptionSpec* rad_plugin_option_at(int i) {
+    return opencast_option_at(i);
 }
 
 extern "C" __attribute__((visibility("default")))
@@ -92,6 +102,7 @@ const RadKernelInfo* rad_kernel_at(int i) {
         opencast_make_row(2, ocast_hc_token_gate_eval_hip, RAD_DOMAIN_DEVICE, 200, "opencast_hc_token_gate_eval_hip"),
         opencast_make_row(3, ocast_hc_token_gate_add_hip,  RAD_DOMAIN_DEVICE, 200, "opencast_hc_token_gate_add_hip"),
         opencast_make_row(4, ocast_hc_cast_tgate_add_hip,  RAD_DOMAIN_DEVICE, 200, "opencast_hc_cast_tgate_add_hip"),
+        opencast_make_row(5, ocast_hc_token_gate_pid_hip,  RAD_DOMAIN_DEVICE, 200, "opencast_hc_token_gate_pid_hip"),
     };
     if (i >= 0 && i < OPENCAST_N_OPS) return &dev[i];
     i -= OPENCAST_N_OPS;
@@ -102,11 +113,14 @@ const RadKernelInfo* rad_kernel_at(int i) {
         opencast_make_row(2, ocast_hc_token_gate_eval_host, RAD_DOMAIN_HOST, 200, "opencast_hc_token_gate_eval_host"),
         opencast_make_row(3, ocast_hc_token_gate_add_host,  RAD_DOMAIN_HOST, 200, "opencast_hc_token_gate_add_host"),
         opencast_make_row(4, ocast_hc_cast_tgate_add_host,  RAD_DOMAIN_HOST, 200, "opencast_hc_cast_tgate_add_host"),
+        opencast_make_row(5, ocast_hc_token_gate_pid_host,  RAD_DOMAIN_HOST, 200, "opencast_hc_token_gate_pid_host"),
     };
     return (i >= 0 && i < OPENCAST_N_OPS) ? &host[i] : nullptr;
 }
 
-/* Re-export `r4d_cast_think_exit_bias` for engines that resolve it via `dlsym`. */
+/* Re-export `r4d_cast_think_exit_bias` ONLY for HIP device builds so a host-only plugin
+ * loaded ahead of a device plugin cannot bind a CPU function to device-memory logits. */
+#if defined(OCAST_WITH_HIP) || defined(OPENCAST_HAVE_HIP)
 extern "C" __attribute__((visibility("default")))
 int r4d_cast_think_exit_bias(float* logits, int64_t width,
                              const int32_t* rows, const int32_t* cols,
@@ -114,3 +128,4 @@ int r4d_cast_think_exit_bias(float* logits, int64_t width,
                              RadStream stream) {
     return ocast_think_exit_bias(logits, width, rows, cols, boosts, count, stream);
 }
+#endif

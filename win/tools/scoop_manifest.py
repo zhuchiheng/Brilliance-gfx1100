@@ -3,10 +3,10 @@
 
     python -I win/tools/scoop_manifest.py --assets DIR [--out FILE]
 
-DIR is the release's assets folder (win/investigations/RELEASE-PROCESS.md, section 5.3): it holds
+DIR is the release's assets folder (what the release uploads to GitHub): it holds
 exactly one Brilliance-<ver>-<sha>-win64.zip and its .sha256 (sha256sum format). The manifest takes
 the version from the name, the URL GitHub will serve it from, and the hash from the .sha256, after
-checking the ZIP against it. Nothing is published: where the bucket lives is the owner's decision.
+checking the ZIP against it. Nothing is published: where the bucket lives is decided separately.
 
 What the manifest does in Scoop:
   - extract_to "Brilliance": the package one folder down, because Scoop writes its own manifest.json

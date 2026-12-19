@@ -46,6 +46,9 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 #if defined(_WIN32)
+#if defined(BRL_BRT_THREADED)
+#include "brt/thread_validation.h"
+#endif
 #include "device/pin_snapshot.h"
 #include "os/os.h"   /* Brilliance: Ctrl-C, available memory and process liveness (win/os) */
 #endif
@@ -467,7 +470,9 @@ private:
     struct LoadBroker final : VramBroker {
         Fleet* f = nullptr;
         Model* m = nullptr;
-        int grant(const VramAsk& ask, int64_t* g, std::string* why) override { return f->grant(*m, ask, g, why); }
+        int grant(const VramAsk& ask, int64_t* g, std::string* why, bool* vram_shortfall) override {
+            return f->grant(*m, ask, g, why, vram_shortfall);
+        }
         bool host_room(int64_t bytes) override {
             return f->load_host_room(*m, bytes, 0, /*reserve=*/true);
         }
@@ -617,14 +622,16 @@ private:
      * plan its load would make with every busy model kept, and no busy exclusive partner. */
     bool   room_beside_busy(Model& m, const std::vector<CardRoom>* cached_rooms = nullptr);
     void   yield_op(Model& m);
-    int    grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why);
+    int    grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why,
+                 bool* vram_shortfall = nullptr);
     bool   flex_grow(const std::vector<int>& cards, int64_t bytes);
     void   flex_done();
     void   settle_flex();
     int64_t flex_room(const std::vector<int>& cards);
 
     /* Room decisions; under room_mu_. */
-    int    make_room(Model& m, const std::map<int, int64_t>& need, std::string* why);
+    int    make_room(Model& m, const std::map<int, int64_t>& need, std::string* why,
+                     bool* vram_shortfall = nullptr);
     /* make_room, retried while what stands in the way is passing (another model loading,
      * restoring or leaving on those cards, or its reserved room), up to the load timeout (or
      * `max_ms`, when shorter). Called without room_mu_ held. `commit` runs under the room lock in
@@ -632,7 +639,7 @@ private:
      * before the caller's reservation says it is taken. */
     int    make_room_waiting(Model& m, const std::map<int, int64_t>& need, std::string* why,
                              const std::function<void()>& commit = {}, int64_t max_ms = -1,
-                             const std::function<bool()>& fallback = {});
+                             const std::function<bool()>& fallback = {}, bool* vram_shortfall = nullptr);
     /* 2: something on those cards is passing (a load, restore or park in flight, reserved room, a
      * model inside its quantum); 1: only other models waiting for room are; 0: nothing. */
     int    passing_on(const Model& m, const std::map<int, int64_t>& need);
@@ -1477,7 +1484,9 @@ void Fleet::reclaim_flex(const Model& m, const std::map<int, int64_t>& need) {
 
 /* `need` bytes free on each card of the map for `m`: flex first, then the policy's models leave,
  * each only as much as is still missing (docs/MULTIMODEL.md §7: partial parking). */
-int Fleet::make_room(Model& m, const std::map<int, int64_t>& need, std::string* why) {
+int Fleet::make_room(Model& m, const std::map<int, int64_t>& need, std::string* why,
+                     bool* vram_shortfall) {
+    if (vram_shortfall) *vram_shortfall = false;
     std::lock_guard<std::recursive_mutex> room(room_mu_);
     reclaim_flex(m, need);
     std::vector<int> cards;
@@ -1575,7 +1584,10 @@ int Fleet::make_room(Model& m, const std::map<int, int64_t>& need, std::string* 
                         break;
                     }
             }
-            if (!staying.empty() || other_reserved || passing_on(m, need) != 0) return RAD_E_NOMEM;
+            if (!staying.empty() || other_reserved || passing_on(m, need) != 0) {
+                if (vram_shortfall) *vram_shortfall = !sh.empty();
+                return RAD_E_NOMEM;
+            }
             for (const Resident& r : res) {
                 const auto ids = unit_ids(r);
                 const bool must = std::any_of(ids.begin(), ids.end(), [&](size_t id) {
@@ -1679,6 +1691,7 @@ int Fleet::make_room(Model& m, const std::map<int, int64_t>& need, std::string* 
     }
     forced = exclusive_victims(m);
     if (shortfall().empty() && forced.empty()) return RAD_OK;
+    if (vram_shortfall) *vram_shortfall = forced.empty();
     *why = !forced.empty()
         ? "an exclusive group partner of " + m.entry.name + " could not be evicted"
         : "the models that may leave did not free enough on card(s) " + cards_str(cards);
@@ -1731,7 +1744,7 @@ int Fleet::passing_on(const Model& m, const std::map<int, int64_t>& need) {
 
 int Fleet::make_room_waiting(Model& m, const std::map<int, int64_t>& need, std::string* why,
                              const std::function<void()>& commit, int64_t max_ms,
-                             const std::function<bool()>& fallback) {
+                             const std::function<bool()>& fallback, bool* vram_shortfall) {
     const auto t0 = std::chrono::steady_clock::now();
     const auto until = t0 + std::chrono::milliseconds(
         max_ms >= 0 ? std::min<int64_t>(max_ms, fc_.load_timeout_ms) : fc_.load_timeout_ms);
@@ -1748,13 +1761,14 @@ int Fleet::make_room_waiting(Model& m, const std::map<int, int64_t>& need, std::
     for (auto& [c, n] : need) free_was[c] = free_on(c);
     for (;;) {
         if (stop_here(m)) {
+            if (vram_shortfall) *vram_shortfall = false;
             *why = "its load was cancelled";
             return RAD_E_NOMEM;
         }
         int rc;
         {
             std::lock_guard<std::recursive_mutex> room(room_mu_);
-            rc = make_room(m, need, why);
+            rc = make_room(m, need, why, vram_shortfall);
             if (rc >= 0 && commit) commit();
             else if (rc < 0 && fallback && fallback()) rc = RAD_OK;
         }
@@ -1935,7 +1949,7 @@ bool Fleet::unload(Model& m, int64_t drain_ms, const std::string& why) {
     if (m.engine->prepare_unload() < 0) {
         /* All producers are joined, but the device can still read the allocations. Keeping
          * this process serving other engines would conceal a terminal device failure. */
-        front_.fail(m.entry.name, "device streams did not drain during unload", 15000);
+        front_.fail(m.entry.name, "device streams did not drain during unload", "model_load_failed", 15000);
         fatal("model %s: refusing unsafe unload after producer shutdown; exiting for restart",
               m.entry.name.c_str());
     }
@@ -2439,7 +2453,9 @@ bool Fleet::make_host_room(int64_t need, const Model* keep, bool force, bool unl
 
 /* ------------------------------------------------------------------ work */
 
-int Fleet::grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why) {
+int Fleet::grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why,
+                 bool* vram_shortfall) {
+    if (vram_shortfall) *vram_shortfall = false;
     const Config& cfg = m.entry.cfg;
     int64_t claim = 0;
     if (cfg.given.count("--gpu-memory-mib")) {
@@ -2556,7 +2572,7 @@ int Fleet::grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why)
     Engine* const eng = m.engine.get();
     if (eng) eng->bringup_pause();
     int wrc = make_room_waiting(m, need, why, [&] { commit_claim(claim); },
-                                m.warm.load() ? 0 : -1, try_empty_card_cap);
+                                m.warm.load() ? 0 : -1, try_empty_card_cap, vram_shortfall);
     if (wrc < 0 && !g_stop.load() && cards_of(m).size() > ask.cards.size()) {
         /* If another card can now serve this model (either because we just learned a larger real
          * claim than the initial file-size guess, or because a higher-priority/pinned model landed
@@ -2601,6 +2617,7 @@ int Fleet::grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why)
         return wrc;
     }
     *grant = claim;
+    if (vram_shortfall) *vram_shortfall = false;
     return RAD_OK;
 }
 
@@ -2628,7 +2645,7 @@ void Fleet::fail(Model& m, const std::string& why, bool planned) {
     }
     if (planned) RAD_INFO("model %s: not loaded: %s", m.entry.name.c_str(), why.c_str());
     else         RAD_ERR("model %s: not loaded: %s", m.entry.name.c_str(), why.c_str());
-    front_.fail(m.entry.name, why, 15000);
+    front_.fail(m.entry.name, why, "model_load_failed", 15000);
 }
 
 bool Fleet::at_work(const Model& model) {
@@ -2873,7 +2890,7 @@ void Fleet::restore_op(Model& m) {
         RAD_INFO("model %s: no room to come back on card(s) %s (%s); it loads fresh",
                  m.entry.name.c_str(), cards_str(m.cards).c_str(), why.c_str());
         if (!unload(m, 0, "it could not come back on its cards")) {
-            front_.fail(m.entry.name, "device fence prevents restore reload", 15000);
+            front_.fail(m.entry.name, "device fence prevents restore reload", "model_load_failed", 15000);
             return;
         }
         room.unlock();
@@ -2902,7 +2919,7 @@ void Fleet::restore_op(Model& m) {
     if (urc < 0) {
         RAD_ERR("model %s: could not come back: %s", m.entry.name.c_str(), w.c_str());
         if (!unload(m, 0, "it could not come back")) {
-            front_.fail(m.entry.name, "device fence prevents restore reload", 15000);
+            front_.fail(m.entry.name, "device fence prevents restore reload", "model_load_failed", 15000);
             return;
         }
         room.unlock();
@@ -3136,7 +3153,27 @@ void Fleet::load_op(Model& m) {
     auto watch = std::make_unique<StallWatch>("startup", 120000);
     m.room_retry.store(false);
     m.no_room.clear();
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+    // Preload is synchronous. Relay the console flag during start (including
+    // sweep) without touching Engine from the handler or retaining it at reset.
+    const int s = [&] {
+        auto* run = brl::brt::validation::active.load();
+        if (!run) return e->start();
+        run->engine = e;
+        std::jthread cancel([run, raw = e.get()](std::stop_token done) {
+            while (!done.stop_requested()) {
+                if (g_stop.load() || run->failure()) {
+                    raw->request_stop(0);
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        });
+        return e->start();
+    }();
+#else
     const int s = e->start();
+#endif
     if (s < 0 || estimate_bus_ >= 0) {
         watch.reset();
         /* Brilliance (rc-fixes): --plan-only stopped it on purpose with its plan admitted. */
@@ -3213,6 +3250,13 @@ void Fleet::load_op(Model& m) {
     m.ended = std::make_shared<std::atomic<bool>>(false);
     m.serve = std::thread([raw, done = m.ended, w = std::move(watch)]() mutable {
         const int rc = raw->serve(std::move(w));
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+        if (auto* run = brl::brt::validation::active.load()) {
+            if (rc != RAD_OK || !raw->producers_stopped() || raw->memory_fence_status() < 0 ||
+                !raw->fault_exit().empty() || !g_stop.load()) run->failed.store(true);
+            run->served.store(true);
+        }
+#endif
         if (rc < 0 && !raw->startup_report_printed()) raw->print_startup_report(rc);
         done->store(true);
     });
@@ -3581,8 +3625,8 @@ void Fleet::reap() {
             /* Brilliance (stage 9; every device error since 11-19): an engine whose step loop
              * stopped on a device error -- a collective's fault record, or any other RAD_E_DEVICE
              * (Engine::fault_exit) -- is not loaded again; the process ends, as spec §17 has a
-             * device fault do (the owner's decisions: no in-process resume after a loud stop, 11-18;
-             * every device-error stop exits, 11-19). An engine that stopped for any other reason
+             * device fault do (by design: no in-process resume after a loud stop, since 2026-11-18;
+             * every device-error stop exits, since 11-19). An engine that stopped for any other reason
              * (out of memory, a refused shape, a state error) is reaped as before, and a later
              * request loads it again; an unload, a swap or a park never reaches here (their op is
              * not kIdle). Its requests were already failed (fail_loop) and their responses drained
@@ -4519,7 +4563,7 @@ void Fleet::add_routes() {
     });
     /* Brilliance (fast-loop): ?warm=only refuses (409, nothing changed) a file whose changes would
      * unload a model; the answer's `models` says per model what was retuned in place and what
-     * reloaded (win/tools/AB-BENCH.md). */
+     * reloaded. */
     front_.route("POST", "/admin/reload", [this, guard, ok, bad, run_cmd](const server::HttpRequest& q) {
         if (auto g = guard(q)) return *g;
         const bool warm_only = q.query.count("warm") && q.query.at("warm") == "only";
@@ -4551,6 +4595,22 @@ void Fleet::add_routes() {
 }
 
 void Fleet::loop() {
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+    // No demand, reload, retry, flex, TTL or parking transitions. Preserve
+    // the existing device-fault handling and the normal stop_all drain.
+    if (auto* run = brl::brt::validation::active.load()) {
+        while (!g_stop.load() && !front_.stopping()) {
+            if (models_.front()->ended->load() || run->failure()) {
+                run->failed.store(true);
+                g_stop.store(true);
+                reap();
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return;
+    }
+#endif
     std::vector<std::string> waiting;   /* demanded while busy: asked again each round */
     while (!g_stop.load() && !front_.stopping()) {
         std::deque<std::function<void(bool)>> cmds;
@@ -4763,6 +4823,25 @@ int Fleet::run() {
         }
     }
 
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+    // Verify the existing selection before opening queues. Do not rewrite
+    // visibility or choose a different set to make the requested order fit.
+    if (auto* run = brl::brt::validation::active.load()) {
+        const auto& selected = cards_of(*models_.front());
+        if (usable.size() != run->order.size() || selected.size() != run->order.size() ||
+            rad_dev_count() != static_cast<int>(run->order.size()) || !integrated_cards_.empty() ||
+            run->failure()) {
+            RAD_ERR("W5: visibility must contain exactly the selected discrete ranks");
+            return 2;
+        }
+        for (std::size_t i = 0; i < selected.size(); ++i) {
+            if (card_bdf_.at(selected[i]) != run->order[i]) {
+                RAD_ERR("W5: Fleet card order differs from requested PCI address at rank %zu", i);
+                return 2;
+            }
+        }
+    }
+#endif
     /* Park and checkpoint files a process that died left in the disk tier or checkpoint dir:
      * radiance-park-PID-N.bin (pageable chunks), radiance-vmem-PID-N.bin (elastic ranges), and
      * radiance-ckpt-PID-N.bin (checkpoint snapshots) of a PID that no longer runs. */
@@ -4796,7 +4875,10 @@ int Fleet::run() {
     if (estimate_bus_ < 0) {
         rad::stoplog::arm_from_env();   /* before the handler: a stop records from its first moment */
         rad::os::on_terminate(on_stop);
-        rad::os::on_reload(on_hup);
+#if defined(BRL_BRT_THREADED)
+        if (!brl::brt::validation::active.load())
+#endif
+            rad::os::on_reload(on_hup);
     }
 #else
     rad::stoplog::arm_from_env();
@@ -4833,7 +4915,10 @@ int Fleet::run() {
                    {}, {}, v.metadata);
         front_.set_spill(v.name, v.spill);
     }
-    front_.set_demand([this](const std::string& n) { demand(n); });
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+    if (!brl::brt::validation::active.load())
+#endif
+        front_.set_demand([this](const std::string& n) { demand(n); });
     front_.set_caps_learnt([this](const std::string& n, const std::string& caps) {
         caps_cache_.remember(n, caps);
     });
@@ -4842,7 +4927,10 @@ int Fleet::run() {
     front_.set_operator_rule([this](const server::HttpRequest& q) { return operator_ok(q); });
     front_.set_describe([this](const std::string& n) { return describe(n); });
     front_.set_metrics([this] { return metrics(); });
-    add_routes();
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+    if (!brl::brt::validation::active.load())
+#endif
+        add_routes();
     const std::vector<int> qcards = startup_queue_cards();
     RAD_INFO("fleet: %zu model(s) on card(s) %s; queue-reserve %d hardware queue(s) (%s of a card, "
              "offload leaves %d) on card(s) %s; %s",
@@ -4886,6 +4974,16 @@ int Fleet::run() {
         return g_stop.load() || all_planned ? 0 : 1;
     }
 
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+    if (auto* run = brl::brt::validation::active.load()) {
+        if (up != 1 || planned || models_.size() != 1 || !models_.front()->engine ||
+            !models_.front()->engine->serving() || !run->ready() || run->failure()) {
+            RAD_ERR("W5: missing or inconsistent live grant before listen");
+            stop_all();
+            return 1;
+        }
+    }
+#endif
     /* §8.6: the rest load in the background, lowest priority first (later in the file first among
      * equals), so the models that matter most are the ones still on the cards at the end. */
     if (fc_.warm_up && models_.size() > 1) {

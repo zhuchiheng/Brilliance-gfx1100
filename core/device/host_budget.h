@@ -39,13 +39,24 @@ struct CardInfo {
     int64_t     shared = 0;            /* the shared-memory budget (DXGI non-local segment) */
     bool        shared_from_formula = false;   /* WDDM's fallback: half of RAM */
     int         bus = -1;              /* PCI bus, -1 unknown */
+    int         pci_slot = -1, pci_function = -1;   /* PCI device (0-31) and function (0-7), -1 unknown */
     uint64_t    luid = 0;
     bool        integrated = false;
     uint32_t    vendor = 0, device = 0;
+    /* The DXGI local segment as Windows reports it to the reading process: that process's budget and its
+     * own usage, -1 when not read. Neither is the card's physical VRAM, its free space, or another
+     * process's usage. */
+    int64_t     local_budget = -1, local_usage = -1;
+    /* Dedicated memory every other process holds on the card (Windows' GPU process counters), -1 not read;
+     * 0 is a reading. Only `radiance --machine-report --json` fills it, never machine_read. */
+    int64_t     others_vram = -1;
 };
 struct MachineInfo {
     int64_t ram_total = -1, ram_avail = -1;
     std::vector<CardInfo> cards;       /* every hardware adapter DXGI lists */
+    /* System-clock Unix milliseconds just before and just after the reading, -1 when not taken. */
+    int64_t read_from_unix_ms = -1, read_to_unix_ms = -1;
+    int64_t others_from_unix_ms = -1, others_to_unix_ms = -1;   /* around the others_vram reading */
 };
 
 struct Snapshot {

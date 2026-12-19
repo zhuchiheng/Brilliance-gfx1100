@@ -44,4 +44,14 @@ const RadOptionSpec* rad_plugin_option_at(int) { ++calls; return nullptr; }
 int rad_plugin_open(void) { ++calls; return RAD_OK; }
 int rad_kernel_schema_count(void) { ++calls; return 0; }
 const RadOpSchema* rad_kernel_schema_at(int) { ++calls; return nullptr; }
+
+#if defined(RADTEST_hostgap)
+/* Brilliance: a valid SDK plugin that also calls a host function no executable exports. Its
+ * import library (core/plugin/testplugin/CMakeLists.txt) names brl_radtest_absent_host_export in
+ * brilliance_host.dll, the module every plugin delay-loads the host ABI from, so it lands in the
+ * delay-import table the loader's missing_host_imports reads. Never called: the loader refuses the
+ * DLL before any metadata, and the reference only has to be linked. */
+int brl_radtest_absent_host_export(void);
+int radtest_hostgap_call(void) { return brl_radtest_absent_host_export(); }
+#endif
 }

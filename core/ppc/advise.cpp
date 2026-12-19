@@ -66,7 +66,17 @@ std::string plan_figures_json(const PlanFigures& f) {
         }
         s += "]}";
     }
+    if (plan_figures_keeps_report(f))
+        s += ",\"" + std::string(kPlanReportKey) + "\":" + f.report;
     return s + "}\n";
+}
+
+bool plan_figures_keeps_report(const PlanFigures& f) {
+    /* Json::accept consumes the entire input and rejects trailing values. The braces
+     * restrict it to an object. Append its original bytes without rewriting legacy fields. */
+    const auto& report = f.report;
+    return report.size() >= 2 && report.front() == '{' && report.back() == '}' &&
+           report.find_first_of("\r\n\0", 0, 3) == std::string::npos && Json::accept(report);
 }
 
 bool plan_figures_parse(const std::string& text, PlanFigures* out, std::string* err) {

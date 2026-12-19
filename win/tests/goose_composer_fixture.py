@@ -60,7 +60,9 @@ def main():
         elif method in ("session/new", "session/load"):
             session = session or "composer-" + secrets.token_hex(8)
             update(session, "available_commands_update", availableCommands=COMMANDS)
-            reply(wire, sessionId=session, configOptions=[
+            shared = Path(os.environ.get("GOOSE_ADDITIONAL_CONFIG_FILES", str(config)).strip('"'))
+            mode = json.loads(shared.read_text(encoding="utf-8")).get("GOOSE_MODE", "approve")
+            reply(wire, sessionId=session, modes={"currentModeId": mode}, configOptions=[
                 {"id": key, "type": "select", "currentValue": value}
                 for key, value in (("provider", "fixture"), ("model", "fixture"), ("thinking_effort", "off"))
             ])
@@ -102,7 +104,8 @@ def main():
             reply(wire)
         elif method == "session/set_mode":
             assert params["sessionId"] == session
-            assert params["modeId"] == "smart_approve"
+            assert params["modeId"] in ("approve", "smart_approve")
+            update(session, "current_mode_update", currentModeId=params["modeId"])
             reply(wire)
         elif method == "_goose/unstable/defaults/read":
             reply(wire, providerId="fixture", modelId="fixture")
@@ -111,7 +114,7 @@ def main():
                                   "configured": True, "available": True}])
         elif method == "_goose/unstable/providers/config/read":
             reply(wire, fields=[])
-        elif method == "_goose/unstable/config/extensions/list":
+        elif method in ("_goose/unstable/config/extensions/list", "_goose/unstable/session/extensions/list"):
             reply(wire, extensions=[])
         elif method == "_goose/unstable/config/read":
             settings = json.loads(config.read_text(encoding="utf-8")) if config.is_file() else {}

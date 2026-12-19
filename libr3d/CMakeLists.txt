@@ -26,6 +26,14 @@ endif()
 # listing both a chip and the family gets both, and the engine prefers the chip's object
 # (docs/PLUGIN.md §10).
 rad_plugin_gpu_targets(R3D_GPU_TARGETS "^gfx11")
+# Offline tools select stored weight layouts without a live device. Windows has no KFD
+# topology check, so a single build must never offer both families to these tools.
+if(WIN32 AND R3D_GPU_TARGETS AND "${RAD_GPU_TARGETS}" MATCHES "(^|;)gfx12")
+  message(FATAL_ERROR "Build gfx1100 and RDNA4 in separate Windows checkouts.")
+endif()
+if("gfx11-generic" IN_LIST R3D_GPU_TARGETS)
+  list(FILTER R3D_GPU_TARGETS EXCLUDE REGEX "^gfx115[0-9]$")
+endif()
 if(NOT R3D_GPU_TARGETS)
   message(STATUS
     "libr3d: RDNA3 (gfx11xx) only, and this build targets ${RAD_GPU_TARGETS} -- not built")
@@ -47,6 +55,11 @@ set(R3D_UNITS
   "r3d_model_bf16|"
   # qk_norm_rope on a per-head grid: one block a (token, head), libgeneric's neox body.
   "r3d_qk_norm_rope|"
+  # attn_dense_rope at head_dim 64 over short segments: rope and bidirectional attention in one
+  # launch (Ming-3.0-tts's flow head).
+  "r3d_attn_dense_rope_h64|"
+  "r3d_attn_kv_sink_shim|"
+  "r3d_vsa_shim|"
   # A weight's leading bytes read into the on-die cache beside a collective; writes nothing.
   "r3d_prefetch|"
   # The rotated int4 / int6 KV caches' store (kv-cache-dtype i4r, i6r; abi/rad_kv_i4r.h).
@@ -245,10 +258,7 @@ target_compile_definitions(libr3d PRIVATE R3D_DENSE_IQR R3D_EXPERT_IQR HALO_QUAN
 # Catalogue dump: prints every row and, on a card, calls each launch with a minimal valid input, to
 # catch transcription errors in the constraint table. It dlopens the plugin so an undefined symbol
 # in the .so is caught too.
-#
-# Brilliance/Windows: r3d_selftest.cpp uses POSIX APIs MSVC has no equivalent for (sigaction at
-# line 8800, sincosf, dlfcn.h). It is a developer tool, not part of the plugin, so it is skipped on
-# Windows: libr3d.dll itself builds without it.
+# This standalone runner uses POSIX signals and dlopen.
 if(NOT WIN32)
   add_executable(r3d_selftest ${CMAKE_CURRENT_SOURCE_DIR}/r3d_selftest.cpp)
   # Links the HIP runtime to allocate the device buffers it feeds the kernels.

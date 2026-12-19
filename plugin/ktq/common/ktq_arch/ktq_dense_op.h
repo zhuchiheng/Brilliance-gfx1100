@@ -19,6 +19,10 @@
 #include <initializer_list>
 #include <rad_abi.h>
 #include <rad_builder.h>
+#include <arch/rad_linear.h>   /* the stock rotated-int8 (i8a8h) weight forms and views */
+#include <mutex>
+#include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace rad::ktq {
@@ -53,8 +57,17 @@ struct KtqDenseWeight {
     char act[KTQ_ACT_STR] = "f16";   /* the activation mode (ktq_act.h), from the container's metadata */
     int64_t codes_bytes = 0;         /* exact byte size of pf_weight() on this rank (for prefetch clamping) */
 
+    /* A stock rotated-int8 weight (ktq_i8_encoding: radiance's i8a8h form, int8 codes with a bf16 scale a (row, 128 of K)
+     * under fwht128, or IQ8R's u8 scale a (row, 256) under a bf16 one a row), read by stock gemm_nt_q (i8a8h) over the
+     * rotated int8 activation pair its shared-input group's KtqI8In writes once from the group's bf16 input. */
+    bool is_i8 = false;
+    rad_weight w_i8 = 0, w_i8_scale = 0;   /* the codes view and the scale view (rad_linear.h decl_w8h_views) */
+    int64_t i8_group = 0;                  /* the scale group along K, which the activation pair shares */
+    rad_buf i8_q8 = 0, i8_s8 = 0;          /* the activation pair, set by the group's KtqI8In::declare */
+    const char* name = nullptr;            /* the logical weight's name, for refusals */
+
     /* The primary weight handle read from memory during decode, for prefetch_beside. */
-    rad_weight pf_weight() const { return is_ktq ? w_codes : w_bf16; }
+    rad_weight pf_weight() const { return is_ktq ? w_codes : is_i8 ? w_i8 : w_bf16; }
 
     /* Clamped prefetch byte count for pf_weight(): KTQI_DT_TILES has rad_dtype_bits() == 0 so
      * libr4d's prefetch cannot self-clamp past the end of the weight buffer. */
@@ -133,10 +146,30 @@ inline int ktq_act_of(const char* name, char* out) {
     return RAD_OK;
 }
 
+/* Declared names outlive the declare that made them (rad_arch.h Names); the helpers here have no Names in hand. The engine's
+ * arena probe declares at several step sizes on parallel threads, so the pool is locked, and node-based: a stored string never
+ * moves, and a name asked again (every re-declare) is the same string. */
+inline const char* ktq_name(const std::string& s) {
+    static std::mutex mu;
+    static std::unordered_set<std::string> pool;
+    std::lock_guard<std::mutex> lock(mu);
+    return pool.insert(s).first->c_str();
+}
+
+/* A container entry stored as one of radiance's own rotated-int8 forms, served per tensor beside the ktqi weights:
+ * plain int8 codes under fwht128 with a bf16 scale a (row, 128 of K) (libquant `codes=i8 group=128 scale=bf16
+ * transform=fwht128`), or IQ8R (the same at a u8 scale a (row, 256) under a bf16 one a row). The narrower i8a8h forms
+ * (signed, zero point, table, grid, trellis codes) are not taken. */
+inline bool ktq_i8_encoding(const RadEncoding& e) {
+    return rad::arch::linear_w8h_form(e) == rad::arch::W8hForm::I8;
+}
+
 /* A shared-input group (attention q / k / v, GDN qkv / z; gate_up is one weight) runs one activation mode: the
  * mix writes one mode for the group, and a container whose metadata gives its members different
  * modes is refused here, by name, instead of serving a mode mix no search priced. */
 inline int ktq_act_same(const char* group, int layer, std::initializer_list<const KtqDenseWeight*> ws) {
+    /* a group with an int8 member reads stock's int8 pair, whatever the metadata's mode: KtqI8In checks it whole */
+    for (const KtqDenseWeight* w : ws) if (w->is_i8) return RAD_OK;
     const KtqDenseWeight* first = nullptr;
     for (const KtqDenseWeight* w : ws) {
         if (!first) { first = w; continue; }
@@ -214,7 +247,60 @@ inline int decl_ktq_weight_span(RadBuilder* b, const char* name, int64_t rows, i
      * it is the entry itself. Querying the checkpoint's source name would answer bf16 (the
      * checkpoint's own) and fall every weight back to a gemm_nt. */
     int status = rad_weight_encoding(b, name, &enc, logical_shape, &rank);
-    if (status == RAD_OK && ktqi_encoding_is(&enc)) {
+    if (status == RAD_OK && ktq_i8_encoding(enc)) {
+        /* A stock rotated-int8 entry: the views LinearQ declares for it (codes, and the scale plane named
+         * `<base>.scale`), split as the ktqi record would be along the same shard, rows in 16s and K in whole scale
+         * groups. The op and its activation pair come from decl_ktq_proj and the group's KtqI8In. */
+        const int64_t wg = rad::arch::linear_w8h_group(enc);
+        const int64_t erw = (spanned && shard == RAD_SHARD_ROW)
+                                ? (n_parts > 0 ? span_total * n_parts : span_total)
+                                : ((shard == RAD_SHARD_ROW) ? rows * world : rows);
+        const int64_t ecw = (spanned && shard == RAD_SHARD_COL)
+                                ? span_total : ((shard == RAD_SHARD_COL) ? cols * world : cols);
+        if (rank != 2 || logical_shape[0] != erw || logical_shape[1] != ecw) {
+            std::fprintf(stderr, "radiance: %s: '%s' is an int8 weight [%lld, %lld] declared as [%lld, %lld] at %d rank(s)\n",
+                         ktq_log_tag(), name, (long long)logical_shape[0], (long long)logical_shape[1],
+                         (long long)rows, (long long)cols, world);
+            return RAD_E_SHAPE;
+        }
+        if (rows % 16 || cols % wg ||
+            (spanned && shard == RAD_SHARD_COL && (span_lo % wg || span_hi % wg))) {
+            std::fprintf(stderr, "radiance: %s: '%s' is an int8 weight of [%lld, %lld] on this rank: it takes rows in 16s "
+                                 "and K in whole %lld-column scale groups\n", ktq_log_tag(), name, (long long)rows,
+                         (long long)cols, (long long)wg);
+            return RAD_E_SHAPE;
+        }
+        rad::arch::RowParts rp;
+        for (int i = 0; i < n_parts; ++i) rp.w[i] = rp.s[i] = parts[i];
+        rp.n = n_parts;
+        std::string base(name);
+        if (base.size() > 7 && base.compare(base.size() - 7, 7, ".weight") == 0) base.resize(base.size() - 7);
+        const char* sn = ktq_name(base + ".scale");
+        bool two = false;
+        RAD_ARCH_TRY(rad::arch::decl_w8h_views(b, name, sn, enc, rows, cols, wg, false, RAD_ACCESS_PER_TOKEN, shard, grp,
+                                               rp, &out->w_i8, &out->w_i8_scale, &two));
+        if (spanned && world > 1) {
+            const bool col = shard == RAD_SHARD_COL;
+            if (!col) {
+                RAD_ARCH_TRY(apply_row_span(out->w_i8, 1));
+                RAD_ARCH_TRY(apply_row_span(out->w_i8_scale, 1));
+            } else {
+                if (rad_weight_shard_span(b, out->w_i8, span_lo, span_hi) != RAD_OK) return RAD_E_SHAPE;
+                /* a one-level scale plane is [N, K / group]: a column span is cut in groups (LinearQ::declare) */
+                const bool by_group = col && !two;
+                if (rad_weight_shard_span(b, out->w_i8_scale, by_group ? span_lo / wg : span_lo,
+                                          by_group ? span_hi / wg : span_hi) != RAD_OK)
+                    return RAD_E_SHAPE;
+            }
+        }
+        out->is_i8 = true;
+        out->i8_group = wg;
+        out->name = ktq_name(name);
+        out->bits = 8;
+        std::snprintf(out->rate, sizeof out->rate, "i8");
+        if (ktq_act_of(name, out->act) != RAD_OK) return RAD_E_FORMAT;
+        out->codes_bytes = rows * cols;
+    } else if (status == RAD_OK && ktqi_encoding_is(&enc)) {
         int m = 0, cb = 0, r16 = 0;
         int64_t er = 0, ec = 0;
         if (ktqi_encoding_read_r16(&enc, &m, &cb, &stacked, &er, &ec, &r16) != RAD_OK) {
@@ -725,12 +811,87 @@ inline int64_t ktq_aq_xb_row_width(std::initializer_list<std::pair<int64_t, int>
     return w;
 }
 
-/* Helper to declare projection op: ktqi_dense (if ktqi) or gemm_nt (if BF16). aq (a site that is on, so every consumer
- * is an AQ weight): the op also reads the producer-quantised rows, its planes from aq_plane (ktqi_abi.h). */
+/* The int8 activation pair of a shared-input group whose weights are stock rotated-int8 (KtqDenseWeight::is_i8): one
+ * had_quant_act_i8g over the group's bf16 input `x` (the 128-wide Hadamard, then int8 with an f32 scale a (row, group)),
+ * written once for every member, as stock LinearQ reads a fed pair (rad_linear.h ActQ::q8_fed / q8_rot). A group is
+ * int8 as a whole or not at all: its members share one input and one quantiser, so a group mixing int8 with ktqi or
+ * bf16 members is refused by name (the allocation switches q / k / v, GDN qkv / z / ab together). Its producer writes
+ * the bf16 input as for a bf16 weight (the group's KtqAq site is off: its consumers are not ktqi A8 weights). */
+struct KtqI8In {
+    rad_op  op_q = 0;   /* 0: the group is not int8 */
+    rad_buf x = 0, q8 = 0, s8 = 0;
+    int64_t K = 0, group = 0;
+
+    /* `site` names the pair's buffers (`<site>.q8`, `<site>.s8`); x_buf [max_tok, K] bf16, the members' input. */
+    int declare(RadBuilder* b, const char* site, int64_t max_tok, int64_t K_in, rad_buf x_buf,
+                std::initializer_list<KtqDenseWeight*> ws) {
+        *this = KtqI8In{};
+        const KtqDenseWeight* i8w = nullptr;
+        const KtqDenseWeight* other = nullptr;
+        for (const KtqDenseWeight* w : ws) (w->is_i8 ? i8w : other) = w;
+        if (!i8w) return RAD_OK;
+        if (other) {
+            std::fprintf(stderr, "radiance: %s: %s: a shared-input group is int8 as a whole or not at all: '%s' is int8 "
+                                 "and a sibling is %s\n", ktq_log_tag(), site, i8w->name,
+                         other->is_ktq ? "a ktqi weight" : "bf16");
+            return RAD_E_FORMAT;
+        }
+        const int64_t wg = i8w->i8_group;
+        for (const KtqDenseWeight* w : ws) {
+            if (w->i8_group != wg) {
+                std::fprintf(stderr, "radiance: %s: %s: the group's int8 weights keep one scale a %lld and a %lld of K; "
+                                     "they read one activation pair\n", ktq_log_tag(), site, (long long)wg,
+                             (long long)w->i8_group);
+                return RAD_E_FORMAT;
+            }
+        }
+        if (!b || !site || !x_buf || max_tok <= 0 || K_in <= 0 || K_in % wg) return RAD_E_INVAL;
+        q8 = rad::arch::decl_b(b, ktq_name(std::string(site) + ".q8"), RAD_I8, { max_tok, K_in });
+        s8 = rad::arch::decl_b(b, ktq_name(std::string(site) + ".s8"), RAD_F32, { max_tok, K_in / wg });
+        if (!q8 || !s8) return RAD_E_INVAL;
+        const rad_op o = rad::arch::decl_quant_act(b, "had_quant_act_i8g", max_tok, K_in, (int)wg, x_buf, q8, s8);
+        if (!o || !rad_op_resolved(b, o)) {
+            std::fprintf(stderr, "radiance: %s: %s: int8 weights need had_quant_act_i8g (libr4d), which no loaded kernel "
+                                 "library serves\n", ktq_log_tag(), site);
+            return RAD_E_UNSUPPORTED;
+        }
+        op_q = o; x = x_buf; K = K_in; group = wg;
+        for (KtqDenseWeight* w : ws) { w->i8_q8 = q8; w->i8_s8 = s8; }
+        return RAD_OK;
+    }
+
+    /* The pair for rows [0, T) of x, after the producer wrote them and before the members read them. */
+    void issue(RadCtx* c, int64_t T) const {
+        using rad::arch::brow_slice;
+        if (op_q && T > 0)
+            RAD_ISSUE_N(c, op_q, T, brow_slice(x, 0, T, K), brow_slice(q8, 0, T, K), brow_slice(s8, 0, T, K / group));
+    }
+    /* ... for rows [r0, r0 + n), into the same rows of the pair (issue_ktq_proj_rows reads them there) */
+    void issue_rows(RadCtx* c, int64_t r0, int64_t n) const {
+        using rad::arch::brow_slice;
+        if (op_q && n > 0)
+            RAD_ISSUE_N(c, op_q, n, brow_slice(x, r0, n, K), brow_slice(q8, r0, n, K),
+                        brow_slice(s8, r0, n, K / group));
+    }
+};
+
+/* Helper to declare projection op: ktqi_dense (if ktqi), gemm_nt_q at i8a8h (a stock rotated-int8 weight, over its group's
+ * KtqI8In pair) or gemm_nt (if BF16). aq (a site that is on, so every consumer is an AQ weight): the op also reads the
+ * producer-quantised rows, its planes from aq_plane (ktqi_abi.h). */
 inline rad_op decl_ktq_proj(RadBuilder* b, int64_t max_tok, int64_t N, int64_t K,
                             const char* default_dtype, const KtqDenseWeight& wt,
                             rad_buf in_act, rad_buf out_act,
                             const KtqAq* site = nullptr, int aq_plane = 0) {
+    if (wt.is_i8) {
+        if (!wt.i8_q8 || !wt.i8_s8) {
+            std::fprintf(stderr, "radiance: %s: '%s' is an int8 weight in a place that serves only ktqi or bf16 weights "
+                                 "(no int8 activation pair is declared for it)\n", ktq_log_tag(), wt.name);
+            return 0;
+        }
+        (void)in_act;
+        return rad::arch::decl_gemm_q(b, max_tok, N, K, (int)wt.i8_group, "i8a8h", wt.w_i8, wt.w_i8_scale,
+                                      { wt.i8_q8, wt.i8_s8 }, out_act);
+    }
     if (wt.is_ktq) {
         std::vector<rad_weight> wts = { wt.w_codes, wt.w_suh, wt.w_svh };
         if (wt.w_suh1) wts.push_back(wt.w_suh1);
@@ -771,7 +932,7 @@ inline rad_op decl_ktq_proj(RadBuilder* b, int64_t max_tok, int64_t N, int64_t K
  * the whole weight's (the replicated R16 head split over the ranks); no AQ. Issued as issue_ktq_proj issues the whole. */
 inline rad_op decl_ktq_proj_span(RadBuilder* b, int64_t max_tok, int64_t N, int64_t K, const KtqDenseWeight& wt,
                                  int64_t row0, int64_t rec_rows, rad_buf in_act, rad_buf out_act) {
-    if (!wt.is_ktqi) return 0;
+    if (!wt.is_ktqi) return 0;   /* int8 and bf16 weights have no row span op */
     std::vector<rad_weight> wts = { wt.w_codes, wt.w_suh, wt.w_svh };
     if (wt.w_suh1) wts.push_back(wt.w_suh1);
     RadParam params[] = {
@@ -795,6 +956,11 @@ inline rad_op decl_ktq_proj_span(RadBuilder* b, int64_t max_tok, int64_t N, int6
 inline void issue_ktq_proj(RadCtx* c, rad_op op, int64_t T,
                            const KtqDenseWeight& wt, rad_buf in_act, rad_buf out_act, const KtqAq* aq = nullptr) {
     /* RAD_ISSUE_N: the band is T's (the logits run at n_out rows, not the step's n_tok) */
+    if (wt.is_i8) {   /* the group's KtqI8In wrote the pair's rows [0, T); operands as LinearQ::step issues them */
+        RAD_ISSUE_N(c, op, T, rad::arch::brows(wt.i8_q8, T), rad::arch::brows(wt.i8_s8, T),
+                    RAD_W(wt.w_i8), RAD_W(wt.w_i8_scale), rad::arch::brows(out_act, T), RAD_NONE, RAD_NONE);
+        return;
+    }
     if (wt.is_ktq && aq) {
         RAD_ISSUE_N(c, op, T, rad::arch::brows(aq->x, T),
                   RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh), wt.w_suh1 ? RAD_W(wt.w_suh1) : RAD_NONE,
@@ -822,6 +988,12 @@ inline void issue_ktq_proj_rows(RadCtx* c, rad_op op, int64_t rows, int64_t r0,
                                 int64_t out_r0 = -1) {
     using rad::arch::brow_slice;
     const int64_t yr0 = out_r0 >= 0 ? out_r0 : r0;
+    if (wt.is_i8) {   /* the group's KtqI8In wrote the pair's rows [r0, r0 + rows) (issue_rows) */
+        RAD_ISSUE_N(c, op, rows, brow_slice(wt.i8_q8, r0, rows, in_w),
+                    brow_slice(wt.i8_s8, r0, rows, in_w / wt.i8_group), RAD_W(wt.w_i8), RAD_W(wt.w_i8_scale),
+                    brow_slice(out_act, yr0, rows, out_w), RAD_NONE, RAD_NONE);
+        return;
+    }
     if (wt.is_ktq && aq) {
         const int64_t aw = aq->x_width > 0 ? aq->x_width : in_w;
         RAD_ISSUE_N(c, op, rows, brow_slice(aq->x, r0, rows, aw),

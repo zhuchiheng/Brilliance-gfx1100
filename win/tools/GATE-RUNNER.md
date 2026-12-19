@@ -69,7 +69,7 @@ held it back, with the reason.
 
 A plan is a JSON file with the schema `brilliance-gate-plan/1`. Its first gate must be the
 identity gate. The release plan lives with the private release scripts, as `gate-plan.json` next
-to `make-snapshot.py`. It follows the release process's five steps (the owner, 2026-12-06): issues,
+to `make-snapshot.py`. It follows the release process's five steps (since 2026-12-06): issues,
 docs, final build, first-user walkthrough, release. Its gate ids carry the step (`S1.issues` to
 `S5.review`); before 0.4.1 they were G0 to G7.
 
@@ -144,9 +144,9 @@ A gate may also carry **`smokes`**, its model-smoke list, beside `judge`. It is 
 - With `"readme"`, the list is derived from the source tree's README "Recommended models" table by
   `win/tools/recommended_quants.py` when the gate runs. The release plan's `S4.models` (the
   walkthrough's load of every recommended profile) uses this, so a changed recommendation is loaded
-  by the next release. The public source uses the canonical README profile names. A private
-  checkout with the test machine's variants under `win/profiles/red/` expects the variant names
-  for the layouts that need extra headroom. A summary may hold a companion load of the same family (Mistral Medium's
+  by the next release. The public source uses the canonical README profile names. A checkout
+  that also holds the test machine's own variant profiles (not in the public source) expects the
+  variant names for the layouts that need extra headroom. A summary may hold a companion load of the same family (Mistral Medium's
   `-vision` profile) under a `companion <tag>: <profile> on bus(es) ...` line, which is not a layout line.
 - The gate fails when a listed profile has no summary, when a summary runs on another card count, or
   when a summary is for a profile outside the list. A summary is matched by its `layout <tag>:
@@ -184,6 +184,27 @@ another candidate fails its gate.
 - It names the earlier candidate's evidence, and that evidence passes this gate's rules.
 
 Anything less is an `error`. A gate cannot be both skipped and carried over.
+
+## Where the logs come from
+
+The runner judges logs; it does not make them. For a release they come from two sets of private
+release scripts that live beside the plan:
+
+- **The release kit**, one versioned kit used for every release. Each candidate has a run folder whose
+  `candidate.json` holds everything that changes per candidate (version, snapshot commit, previous
+  release, model files, limits); the model list comes from README through
+  `win/tools/recommended_quants.py` and the test machine's bus 32 VRAM limit from
+  `run_conditions.bus32_vram_limit_gib` in `win/tools/perf-criteria.json`. Its jobs print one
+  `RESULT <arm> pass|fail|skip` line per arm and keep their logs in the run folder; those logs, the
+  ZIP and its `.sha256` are what the inputs file names.
+- **The release-shaped main check**, run on the private `main` between releases. It builds the host
+  flavour and runs the host suite in the private tree, then makes the public snapshot of the same
+  commit, reaches it through a drive mapping as a release build does, and there configures HIP and
+  builds and tests the host flavour (with the full HIP build before a release). A public-tree or
+  drive-mapping failure shows there rather than at `S3.build`.
+
+In the public tree `upstream_inventory_test` and `public_tree_test` skip (exit 77) by design: they read
+files only the private tree has. A host-suite gate over the public tree expects those two skips.
 
 ## Extension points
 
@@ -226,7 +247,7 @@ own options gets its own `checks` gate in the plan.
 
 ### Performance criteria (`criteria` gates)
 
-**The release plan has no `criteria` gate** (the owner, 2026-12-06: no speed benchmarks in the release
+**The release plan has no `criteria` gate** (since 2026-12-06: no speed benchmarks in the release
 checks). Speed is measured as separate engineering work. The gate kind stays as a capability, with its
 tests, and `win/tools/perf-criteria.json` stays as the criteria for that work.
 
@@ -335,6 +356,6 @@ check plug-ins, a criteria file and measurements. The test exercises:
 - release steps: each result's step, the Step column, and a step the plan lacks or a plan without
   steps refused.
 
-`win/investigations/release/gate_plan_test.py` (private, not in ctest) checks the release plan
-itself: the five steps, every gate in one, `S2.docs_check --release`, the `S3.build` rule on fixture
+A separate check of the release plan, kept with the plan outside the public source and not in
+ctest, checks the five steps, every gate in one, `S2.docs_check --release`, the `S3.build` rule on fixture
 logs, `S4.models` derived from README, and no speed or soak gate.

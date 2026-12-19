@@ -155,6 +155,70 @@ try {
   assert.equal(small.main, "minicpm5-2b-1card");
   pass("first-run-by-card", "16 GB: MiniCPM without the 16g profile, 16g + quick test with it; 8 GB: MiniCPM");
 
+  // Exercise the same review controls without touching the system clipboard,
+  // scanning real drives or starting a transfer.
+  const press = async selector => {
+    await wait(async () => await visible(selector) && await evalPage("!" + $(selector) + ".disabled"), selector);
+    await evalPage($(selector) + ".click()");
+  };
+  const browse = `fake:() => {
+    // Deliver a queued close from the first opening while the new request is pending.
+    if (window.__latePickerClose) document.querySelector("#picker").dispatchEvent(new Event("close"));
+    return { folder: "C:/fixture", parent: "C:/fixture", entries: [] };
+  }`;
+  await open({ "/api/browse": browse, "/api/download-review": "fake:init => ({files: [], " +
+    "destination: JSON.parse(init.body).destination || 'C:/fixture', free_bytes: 2000, confirmation: 'test'})" });
+  await evalPage("Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.__copied=text}}})");
+  await press("#open-welcome");
+  assert.equal(await evalPage($("#welcome-developer") + ".open"), false);
+  await press("#welcome-developer > summary");
+  assert(await visible("#welcome-copy"));
+  await press("#welcome-copy");
+  await wait(() => evalPage("Boolean(window.__copied)"), "copy prompt");
+  for (const [selector, title] of [['[data-welcome-doc="server"]', "SERVER.md"], ["#welcome-readme", "README.txt"]]) {
+    await press(selector);
+    await wait(async () => await text("#welcome-document-title") === title && await visible("#welcome-text"), title);
+  }
+  await press("#welcome-close");
+  await press("#open-settings");
+  await press('#settings form[method="dialog"] button');
+  await wait(() => evalPage("!document.querySelector('#settings').open"), "close settings");
+  await press("#first-run-start");
+  await press("#browse-destination");
+  await press("#close-picker");
+  await evalPage("window.__latePickerClose = true");
+  await press("#browse-destination");
+  await press("#folder-form button");
+  await press("#use-picker-folder");
+  await wait(async () => await calls("^/api/download-review$") >= 2, "review after browsing");
+  await evalPage("const field = document.querySelector('#download-destination'); field.value='C:/other'; field.dispatchEvent(new Event('input'))");
+  await press("#check-destination");
+  await wait(async () => await calls("^/api/download-review$") >= 3, "check edited folder");
+  await press("#close-download");
+  assert.equal(await calls("^/api/launch$"), 0);
+  await open({ "/api/browse": browse, "/api/model-scan/settings": "fake:()=>({})",
+    "/api/model-scan/start": "fake:()=>({phase:'scanning',scope:'folders',folders:0,found:0})",
+    "/api/model-scan/cancel": "fake:()=>({phase:'cancelled',scope:'folders',folders:0,found:0})" }, "#models");
+  await press("#scan-settings-open");
+  await press('#scan-settings form[method="dialog"] button');
+  await press("#scan-settings-open");
+  await wait(() => visible("#scan-scope-choice"), "scan preferences loaded");
+  await evalPage("const scope = document.querySelector('#scan-scope-choice'); scope.value='folders'; scope.dispatchEvent(new Event('change'))");
+  await evalPage("document.querySelector('#scan-folders').value='C:/fixture'");
+  await press("#choose-scan-folder");
+  await press("#use-picker-folder");
+  await press('#scan-settings-form button[value="save"]');
+  await wait(async () => await calls("^/api/model-scan/settings$") === 1, "saved scope");
+  await press("#scan-settings-open");
+  await press("#rescan");
+  await press("#scan-cancel");
+  await wait(async () => await calls("^/api/model-scan/cancel$") === 1, "cancel scan");
+  await open({ "/api/status": "s=>({...s,stage:'downloading',can_start:false,download:{phase:'transferring',can_cancel:true,bytes:4,total:8}})",
+    "/api/download-cancel": "fake:()=>({})" }, "#running-model");
+  await press("#cancel-download");
+  await wait(async () => await calls("^/api/download-cancel$") === 1, "cancel download");
+  pass("welcome-and-folders", "guides, copy, settings, folder review, scan and download cancellation");
+
   // 3. The quick test opens the usual download review; cancelling downloads nothing and the card returns.
   await open();
   await wait(() => visible("#first-run-starter"), "quick test button");
@@ -164,7 +228,7 @@ try {
   const review = await evalPage(`({ title: ${$("#download-title")}.textContent, confirm: ${$("#confirm-download")}.textContent,
     fit: ${$("#download-fit")}.textContent })`);
   assert.match(review.title, /MiniCPM5-2B/, JSON.stringify(review));
-  assert.match(review.fit, /Fits this PC/, JSON.stringify(review));
+  assert.match(review.fit, /Likely fits/, JSON.stringify(review));
   await evalPage($("#close-download") + ".click()");
   await wait(() => evalPage("!" + $("#download") + ".open"), "review cancelled");
   assert.equal(await calls("^/api/launch$"), 0);
@@ -183,13 +247,19 @@ try {
       models: ["minicpm5-2b"], active: { profile: "minicpm5-2b-1card", model: "minicpm5-2b", title: "MiniCPM5-2B",
         requested_buses: [3], port: 8000, devices: [], model_vram: null, chat_model: "minicpm5-2b", monitor: "", monitor_key: "" } };
   }`;
-  await open({ "/api/launch": launchFake, "/api/status": statusRace, "/api/chat": "fake:() => ({ session: null })" });
+  await open({ "/api/launch": launchFake, "/api/status": statusRace, "/api/chat": "fake:() => ({ session: null })",
+    "/api/chat/session": "fake:init => ({ ok: true })" });
   await wait(() => visible("#first-run-starter"), "quick test button (race)");
   await evalPage($("#first-run-starter") + ".click()");
   await wait(() => evalPage($("#download") + ".open && !" + $("#confirm-download") + ".disabled"), "download review (race)");
   await evalPage($("#confirm-download") + ".click()");
-  await wait(() => calls("^/api/chat$"), "chat opened after ready", 20_000);
+  await wait(() => calls("^/api/chat/session$"), "chat created after ready", 20_000);
+  await wait(() => visible("#chat"), "first-run opens Sandbox");
   assert.equal(await calls("^/api/launch$"), 1);
+  await evalPage("location.hash = '#models'");
+  await press("#open-chat");
+  await wait(() => visible("#chat"), "explicit chat button opens Sandbox");
+  assert.equal(await calls("^/api/chat/session$"), 2);
   pass("first-run-opens-chat", "a stale idle poll during the launch doesn't disarm it; ready opens the chat");
 
   // 4. Recommended: fit badges, a starter tag, and the 4-card profile hidden until asked for.
@@ -199,7 +269,7 @@ try {
     profile: row.dataset.profile, badge: row.querySelector(".fit-badge")?.textContent || "",
     start: Boolean(row.querySelector(".start-here")), reason: row.querySelector(".fit-reason")?.textContent || "" }))`);
   const fitting = await wait(async () => { const list = await rows(); return list.length && list; }, "recommended rows");
-  assert(fitting.every((row) => row.badge === "Fits this PC"), JSON.stringify(fitting));
+  assert(fitting.every((row) => row.badge === "Likely fits"), JSON.stringify(fitting));
   assert(!fitting.some((row) => row.profile === "flashnext-4card"), "a 4-card profile shown on a one-card PC");
   assert(fitting.find((row) => row.profile === "minicpm5-2b-1card")?.start, "starter not marked");
   assert.equal(await text("#model-list > p.hint"), "Host memory estimated: machine report unavailable. Pin caps are unknown.");
@@ -211,7 +281,7 @@ try {
   assert.equal(four.badge, "Needs more hardware");
   assert.equal(four.reason, "Needs 4 GPUs (this PC has 1).");
   await evalPage($("#show-unfit") + ".click()");
-  await evalPage(`${$('[data-filter="detected"]')}.click()`);
+  await evalPage(`${$('[data-filter="local"]')}.click()`);
   assert.match(await text("#model-list"), /^No model files on this PC yet\./);
   assert.doesNotMatch(await text("#model-list"), /Host memory estimated|Pin caps/);
   assert(!(await visible("#fit-toggle")), "the filter shows outside Recommended");
@@ -275,12 +345,17 @@ try {
   pass("load-progress", load.detail);
 
   // 9. A failed load names its cause and a next step.
-  const failed = `(s) => ({ ...s, stage: "failed", ready: false, message: "The server exited. See the server log.",
+  const failed = `(s) => ({ ...s, stage: "failed", profile: "previous-model", ready: false, message: "The server exited. See the server log.",
     cause: { cause: "vram", summary: "The model didn't fit in GPU memory.", next: "Choose a smaller model or a shorter context.", line: "hipErrorOutOfMemory" } })`;
   await open({ "/api/status": failed }, "#running-model");
-  const cause = await wait(async () => { const t = await text("#launch-message"); return /^Loading failed/.test(t) && t; }, "failure cause");
-  assert.equal(cause, "Loading failed. The model didn't fit in GPU memory. Choose a smaller model or a shorter context. The startup log below has the details.");
-  assert(await evalPage($("#launch-message") + ".classList.contains('error')"));
+  const cause = await wait(async () => { const t = await text("#running-message"); return /^previous-model · Loading failed/.test(t) && t; }, "failure cause");
+  assert.equal(cause, "previous-model · Loading failed. The model didn't fit in GPU memory. Choose a smaller model or a shorter context. The startup log below has the details.");
+  assert(await evalPage($("#running-message") + ".classList.contains('error')"));
+  await wait(() => visible("#model-list .catalog-row"), "library available after failed load");
+  await evalPage($("#model-list .catalog-row") + ".click()");
+  assert.equal(await text("#launch-message"), "", "the next selection does not inherit an engine error");
+  assert.equal(await text("#running-message"), cause);
+  assert.match(await text("#last-attempt-info"), /previous-model.*GPU memory/);
   assert(!(await visible("#load-progress")));
   pass("load-failure-cause", "vram cause and next step");
 
@@ -291,7 +366,7 @@ try {
   await wait(async () => (await evalPage(`document.querySelectorAll("#model-list .catalog-row").length`)) > 0, "list (context hint)");
   await evalPage(`${$('[data-filter="all"]')}.click()`);
   await evalPage(`document.querySelector('#model-list .catalog-row[data-profile="minicpm5-2b-1card"]').click()`);
-  await evalPage($("#load-settings") + ".open = true");
+  await evalPage($("#context-picker") + ".open = true");
   const hint = async (value) => {
     await evalPage(`(() => { const f = ${$("#context")}; f.value = ${JSON.stringify(value)}; f.dispatchEvent(new Event("input")); })()`);
     return visible("#context-hint");
@@ -315,18 +390,24 @@ try {
   await open({ "/api/chat": withContext(8192) }, "#chat");
   await wait(() => visible("#context-size-note"), "small-context notice");
   await evalPage($("#context-size-note button") + ".click()");
-  await wait(async () => await evalPage("location.hash") === "#models" && await evalPage($("#load-settings") + ".open"), "Local Models with Advanced open");
-  pass("small-context-warnings", "hint at <16,384; notice at 8,192 and 16,384, none at 32,768; button opens Advanced");
+  await wait(async () => await evalPage("location.hash") === "#models" && await evalPage($("#context-picker") + ".open"), "Local Models with Context open");
+  pass("small-context-warnings", "hint at <16,384; notice at 8,192 and 16,384, none at 32,768; button opens Context");
 
-  // 9c. The first start of a build says why it can be slow, once 30 s have passed with no phase or bytes.
-  const firstStart = (seconds) => `(s) => ({ ...s, stage: "loading", ready: false, message: "Starting the model. Chat opens when it is ready.",
-    load_elapsed: ${seconds}, load_progress: null, first_build_start: true })`;
-  await open({ "/api/status": firstStart(12) }, "#running-model");
+  // 9c. The first start of an unpacked copy shows the launcher's note (dashboard.py first_start_note: the
+  // launcher's decision and its 20 s of engine-log silence) beside the time, in "Starting the model".
+  const NOTE = "Windows Security is checking the new files. This happens once after unpacking and can take a few minutes.";
+  const firstStart = (seconds, note) => `(s) => ({ ...s, stage: "loading", ready: false, message: "Starting the model. Chat opens when it is ready.",
+    load_elapsed: ${seconds}, load_progress: null, first_start_note: ${JSON.stringify(note)} })`;
+  await open({ "/api/status": firstStart(12, null) }, "#running-model");
   await wait(() => visible("#load-progress"), "load progress (first start)");
   assert.equal(await text("#load-detail"), "12 s so far");
-  await open({ "/api/status": firstStart(45) }, "#running-model");
-  const note = await wait(async () => { const t = await text("#load-detail"); return /Windows security/.test(t) && t; }, "first-start note");
-  assert.equal(note, "45 s so far · The first start after installing can take about two minutes while Windows security checks the new files.");
+  assert.equal(await text("#load-stage"), "Starting the model");
+  await open({ "/api/status": firstStart(45, NOTE) }, "#running-model");
+  const note = await wait(async () => { const t = await text("#load-detail"); return /Windows Security/.test(t) && t; }, "first-start note");
+  assert.equal(note, `45 s so far · ${NOTE}`);
+  assert.equal(await text("#load-stage"), "Starting the model");
+  await open({ "/api/status": firstStart(300, null) }, "#running-model");
+  await wait(async () => await text("#load-detail") === "5 min 0 s so far", "no note on a later start, however long");
   pass("first-start-note", note);
 
   // 9d. A stop that outlasted stop-server.ps1's wait stays "Stopping", with the time and no Stop to press again.

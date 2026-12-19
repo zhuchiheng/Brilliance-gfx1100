@@ -33,6 +33,9 @@ class PackageFilesTests(unittest.TestCase):
     def test_imported_modules_are_packaged(self):
         seen = set()
         local_imports(DASHBOARD / "dashboard.py", seen)
+        # The worker and CLI bridge start as scripts, outside dashboard.py's import graph.
+        local_imports(DASHBOARD / "benchmark_runner.py", seen)
+        local_imports(DASHBOARD / "benchmark_cli.py", seen)
         self.assertEqual(sorted(seen - packaged()), [])
 
     def test_page_assets_are_packaged(self):

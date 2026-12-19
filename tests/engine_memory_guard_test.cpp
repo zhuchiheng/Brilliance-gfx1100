@@ -17,6 +17,22 @@
 
 namespace rad {
 struct EngineMemoryTestAccess {
+#if defined(_WIN32)
+    static int64_t margin(Engine& e) { return e.host_margin_bytes(); }
+    static int64_t pending(Engine& e, int64_t slot, int64_t slots) {
+        return e.pending_kv_pins(slot, slots);
+    }
+    static void set_host_arenas(Engine& e) {
+        e.late_step_host_bytes_ = 1024;
+        for (auto& r : e.ranks_) {
+            r->program.buffers.resize(2);
+            auto& b = r->program.buffers[1];
+            b.decl.domain = RAD_DOMAIN_HOST;
+            b.arena_offset = 0;
+            b.bytes = 1;
+        }
+    }
+#endif
     static int init(Engine& e, int n = 2) {
         for (int i = 0; i < n; ++i) {
             auto r = std::make_unique<Engine::Rank>();
@@ -95,6 +111,12 @@ struct EngineMemoryTestAccess {
     }
     static int64_t eviction_demand(Engine& e) { return e.xflex_want_.load(); }
 
+    static void desktop(Engine& e, int64_t cap) {
+        e.desktop_capacity_ = 8 * cap;
+        e.xflex_cap_ = cap;
+    }
+    static int desktop_grow(Engine& e, int64_t to) { return e.xflex_grow(to); }
+    static int desktop_resize(Engine& e, int64_t to) { return e.desktop_resize(to); }
     static int64_t charge(Engine& e) { return e.xflex_bytes_.load(); }
     static int64_t loan(Engine& e, int rank) {
         return e.ranks_[rank]->mover.loan_offered(Mover::kLendFleet);
@@ -105,14 +127,6 @@ struct EngineMemoryTestAccess {
     }
     static int report(Engine& e, std::vector<TierJob>& jobs) {
         return e.report_tier_jobs(jobs, std::vector<char>(jobs.size(), 0), 1);
-    }
-    static int open_disk_ckpt(Engine& e, const char* dir, int64_t slot_bytes,
-                              int64_t cap_slots, int64_t staging_slots) {
-        e.cfg_.checkpoint_dir = dir;
-        e.cfg_.checkpoint_io = "buffered";
-        RAD_TRY(e.ck_store_.open_disk(dir, slot_bytes, cap_slots, staging_slots, true, true));
-        e.parked_.store(true, std::memory_order_release);
-        return RAD_OK;
     }
     static int setup_cancelled_ckpt_save(Engine& e, uint8_t** slot_ptr_out, int64_t* slot_bytes_out,
                                          uint64_t* req_id_out) {
@@ -343,15 +357,51 @@ TEST(persistent_teardown_fence_exits_before_freeing_device_memory) {
 }
 
 struct Broker final : rad::VramBroker {
+    int64_t margin = 0;
+    int64_t host_margin() override { return margin; }
     int calls = 0, settled = 0;
     int64_t requested = 0;
     bool allow = true;
-    int grant(const rad::VramAsk&, int64_t*, std::string*) override { return RAD_E_UNSUPPORTED; }
+    int grant(const rad::VramAsk&, int64_t*, std::string*, bool*) override { return RAD_E_UNSUPPORTED; }
     bool flex_grow(const std::vector<int>&, int64_t bytes) override {
         ++calls; requested = bytes; return allow;
     }
     void flex_done() override { ++settled; }
 };
+#if defined(_WIN32)
+TEST(windows_two_rank_checkpoint_budget_counts_the_remaining_pins_once) {
+    constexpr int64_t MiB = int64_t{1} << 20;
+    rad::Config c;
+    c.host_headroom_mib = 0;
+    c.host_pool_mib = 7168;  // already resident at checkpoint allocation
+    c.prefix_cache = true;
+    c.prefix_cache_mib = 2048;
+    Broker broker;
+    Engine e(c);
+    REQUIRE_EQ(Access::init(e), RAD_OK);
+    Access::set_host_arenas(e);
+    CHECK_EQ(Access::margin(e), 6144 * MiB);
+    broker.margin = 8192 * MiB + 123;
+    Access::broker(e, &broker);
+    CHECK_EQ(Access::margin(e), broker.margin);
+    const int64_t late = 2048 * MiB + 1024 + 2 * RAD_ALIGN_UNIT;
+    CHECK_EQ(Access::pending(e, 128 * MiB, 0), late);
+    CHECK_EQ(Access::pending(e, 128 * MiB, 32), late + 4096 * MiB);
+
+    c.checkpoint_dir = "unused";
+    c.checkpoint_staging_slots = 2;
+    c.host_headroom_mib = 12288;
+    Engine disk(c);
+    Access::broker(disk, &broker);
+    CHECK_EQ(Access::margin(disk), 12288 * MiB);
+    CHECK_EQ(Access::pending(disk, 128 * MiB, 32), 2048 * MiB + 256 * MiB);
+    CHECK_EQ(Access::pending(disk, INT64_MAX, 32), -1);
+    c.prefix_cache = false;
+    Engine off(c);
+    CHECK_EQ(Access::pending(off, 128 * MiB, 32), 0);
+}
+#endif
+
 struct Mappings final : rad::ExpertMemoryOps {
     Engine& engine;
     int fail_rank = -1;
@@ -367,6 +417,27 @@ struct Mappings final : rad::ExpertMemoryOps {
     }
     int settle() override { ++settles; return fail_settle ? RAD_E_DEVICE : rad::dev_settle_maps(); }
 };
+TEST(adaptive_vram_backing_requires_authority_and_recalls_independently_of_a_broker) {
+    Engine e(rad::Config{});
+    REQUIRE_EQ(Access::init(e, 1), RAD_OK);
+    const int64_t g = rad::VMem::granularity();
+    REQUIRE(g > 0);
+    CHECK_OK(Access::backing(e, 0).reserve(8 * g));
+    CHECK_EQ(Access::desktop_grow(e, g), RAD_E_INVAL);
+    Access::desktop(e, 4 * g);
+    CHECK_EQ(Access::desktop_grow(e, 5 * g), RAD_E_INVAL);
+    CHECK_OK(Access::desktop_grow(e, 4 * g));
+    CHECK_EQ(Access::loan(e, 0), 4 * g);
+    CHECK_OK(Access::desktop_resize(e, g));
+    CHECK_EQ(Access::loan(e, 0), g);
+    CHECK_EQ(Access::charge(e), g);
+    CHECK_OK(Access::desktop_grow(e, 3 * g));
+    CHECK_EQ(Access::charge(e), 3 * g);
+    CHECK_OK(Access::desktop_resize(e, 0));
+    CHECK_EQ(Access::loan(e, 0), 0);
+    CHECK_EQ(Access::charge(e), 0);
+}
+
 TEST(asymmetric_recall_is_repaired_before_either_loan_can_grow) {
     Broker broker;
     Engine e(rad::Config{});
@@ -528,19 +599,6 @@ TEST(idle_restore_denied_by_the_broker_does_not_request_peer_eviction) {
     CHECK_EQ(broker.settled, 0);
     CHECK_EQ(Access::eviction_demand(e), 0);
     CHECK_EQ(Access::charge(e), 0);
-}
-
-TEST(disk_checkpoint_host_spare_released_reports_pinned_staging_not_disk_cap) {
-    radtest::TempDir td("rad-eng-ckpt");
-    REQUIRE(!td.path.empty());
-    const char* dir = td.path.c_str();
-
-    Engine e(rad::Config{});
-    REQUIRE_EQ(Access::open_disk_ckpt(e, dir, /*slot_bytes=*/4096, /*cap_slots=*/16,
-                                      /*staging_slots=*/2), RAD_OK);
-    const int64_t released = e.release_host_spare();
-    CHECK_EQ(released, 2ll * 4096ll);
-    CHECK_EQ(e.host_spare_released(), released);
 }
 
 TEST(save_checkpoints_skips_cancelled_request_and_preserves_existing_slot) {

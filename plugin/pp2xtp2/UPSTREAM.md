@@ -3,8 +3,8 @@
 - Upstream: hugypufy/radiance, branch `pp2xtp2`, https://codeberg.org/hugypufy/radiance (Apache-2.0, a
   fork of radiance).
 - Base: `5872a10f` (5872a10f5f822f36c690e26bd6ddfae3dbe7b954, 2026-12-12, on Radiance v2.9.0 `acd90986`,
-  the same tree as Brilliance's `v2.9.0`). Rebased from `78b84570` (on Radiance v2.6.0) on 2026-12-13
-  (pm/pp2-290): every commit between the two is ported or covered, as listed below, so a later update
+  the same tree as Brilliance's `v2.9.0`). Rebased from `78b84570` (on Radiance v2.6.0) on 2026-12-13:
+  every commit between the two is ported or covered, as listed below, so a later update
   diffs upstream from `5872a10f` and needs nothing older.
 - History: ported from `78b84570` for Brilliance 0.4.2, keeping hugypufy's authorship on the port's
   commits; Brilliance added the Flash-Next stages afterwards.
@@ -14,7 +14,7 @@
   - `342259a7`, the v2.9.0 merge: the prototype re-applied onto v2.9.0 (through keptn42's
     ktq-2.9.0-r0.6.6-exp-pp2xtp2 snapshot). Audited on 2026-12-13 against our tree, line by line, as the
     lines it adds over v2.9.0 that the v2.6.0 prototype did not add. One change was not yet ours and was
-    taken (2026-12-13, pm/pp2-290): the first stage's early return before the head calls
+    taken (2026-12-13): the first stage's early return before the head calls
     `m.calib.after_step(c, T)` first (`arch/qwen4exp_fp8/qwen4exp_fp8.cpp`, on the same line, so no line
     number moved), because v2.9.0's calibration otherwise never reaches its corpus target on stage 0 and
     never writes stage 0's Hessians. Everything else the merge carries is already here: the
@@ -28,7 +28,7 @@
     its layout check (`core/pipe_tokens.h`), `Engine::pipe_is_first_stage()`, and stage 0 skipping
     local draft coupling, block/traversal verify and adaptive depth (`declare_sampler`, `build_ctx`,
     `step_state_init`, `depth_rule_setup`). Not taken, already covered: the serial-drafter relay in
-    `Engine::pipe_draft_step`. Brilliance's own `b2a6caa41` relays whatever chain the scheduler
+    `Engine::pipe_draft_step`. Brilliance's own relay there passes on whatever chain the scheduler
     published (`Scheduler::copy_draft_chain`), serial or block, and refuses a chain longer than
     `kDraft` just as upstream's new check does. The `arch_fakes.h` stubs were already ours. Upstream's
     `sched_test` case (a POSIX file path) is `pipe_link_test`'s

@@ -21,7 +21,7 @@
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(ktqi LANGUAGES C CXX)
-  find_package(radiance 50 CONFIG REQUIRED)
+  find_package(radiance 51 CONFIG REQUIRED)
   if(RAD_HIP_FOUND)
     enable_language(HIP)
   endif()
@@ -56,6 +56,7 @@ target_include_directories(ktq_import_headers INTERFACE
 target_link_libraries(ktq_import_headers INTERFACE radiance::abi)
 
 add_library(ktq_import_c OBJECT
+  ${KTQ_OOT_ROOT}/common/ktqimport/common/ktq_hpack.c
   ${KTQ_OOT_ROOT}/common/ktqimport/common/ktq_decode.c
   ${KTQ_OOT_ROOT}/common/ktqimport/common/ktqi_decode.c)
 set_target_properties(ktq_import_c PROPERTIES
@@ -87,6 +88,16 @@ target_link_libraries(ktq_test_headers INTERFACE radiance::abi)
 
 # 3. The kernel plugin and its host and device tests, by keptn's own rules.
 add_subdirectory(plugins/ktqi)
+# Brilliance: a reproducible ktqi.dll. keptn's rules put the build id (`git describe` of this tree, so
+# Brilliance's commit) into rad_plugin_info's description. lld-link's tail-merged string table places
+# literals by their content, so a new id moved the strings beside it and the pointers to them (762
+# bytes of .rdata between two ids of one length), and every link wrote a new time stamp. Without tail
+# merging the strings keep their places, and /Brepro writes a hash of the image for the stamps: two
+# builds of the same source are then the same bytes, and two commits differ only in the id's own
+# bytes and that hash. The code and the ops are untouched.
+if(WIN32 AND TARGET ktqi)
+  target_link_options(ktqi PRIVATE "LINKER:/opt:nolldtailmerge" "LINKER:/Brepro")
+endif()
 
 # 4. keptn's Qwen4 KTQ architecture plugin (hy4ktq-042, K1): `qwen4_ktq` (claims qwen4exp, qwen4moe and
 #    qwen4, each at quant `ktq` and `exl3`), and his Bailing one (`bailing_ktq`, Ling). Load them with
@@ -120,3 +131,4 @@ endif()
 
 add_subdirectory(plugins/qwen4_ktq)
 add_subdirectory(plugins/bailing_ktq)
+add_subdirectory(plugins/nemochonk_ktq)

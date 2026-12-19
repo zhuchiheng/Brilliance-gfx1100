@@ -254,6 +254,7 @@ TEST(planner_reports_what_did_not_fit) {
 
     Plan p;
     CHECK_EQ(run_plan(f.prog, c, &p), RAD_E_NOMEM);
+    CHECK(p.vram_shortfall);
     CHECK(!p.fits());
     /* The report must say what did not fit; the status code alone does not. */
     CHECK(p.report(f.prog).find("DID NOT FIT") != std::string::npos);
@@ -351,6 +352,25 @@ TEST(planner_shards_under_world_size_2) {
     CHECK_EQ(digest(half0.prog, p0), digest(half1.prog, p1));
     CHECK_EQ(p0.rank, 0);
     CHECK_EQ(p1.rank, 1);
+}
+
+TEST(a_full_host_pool_without_disk_is_not_a_card_only_shortfall) {
+    Fixture f;
+    std::vector<rad_weight> ex;
+    build_moe(f, 8, 1 * MiB, &ex);
+    Config c = make_config("expert_tiered", 5, 1);
+    Plan p;
+    CHECK_EQ(run_plan(f.prog, c, &p), RAD_E_NOMEM);
+    CHECK(!p.vram_shortfall);
+    CHECK(!p.unfit.empty());
+    CHECK(p.report(f.prog).find("the host pool is full and no --weights-disk-tier") != std::string::npos);
+
+    Fixture d;
+    build_dense(d, 8, 1 * MiB, /*host_kernel=*/true);
+    Config layers = make_config("layer_offload", 5, 1);
+    CHECK_EQ(run_plan(d.prog, layers, &p), RAD_E_NOMEM);
+    CHECK(!p.vram_shortfall);
+    CHECK(!p.unfit.empty());
 }
 
 TEST(planner_spills_experts_before_dense_weights) {
@@ -1790,7 +1810,9 @@ struct FileCacheRig {
     FileStager fs;
     void* pooled[3] = {};
 
-    bool init(const char* leaf) {
+    /* `ram_mib` > 0 (BRT M2) holds that much of the file tier in the RAM store, hottest first;
+     * 0 is the original layout. */
+    bool init(const char* leaf, int64_t ram_mib = 0) {
         build_moe_layers(f, L, 4, MiB + 1000, MiB / 2 + 24);
         f.prog.meta.n_expert = 4;
         path = own_file(leaf);
@@ -1807,6 +1829,7 @@ struct FileCacheRig {
         Config c = make_config("expert_tiered", 15,
                                (file_stage_reserve(stride, true) + 4 * stride) / MiB + 1);
         c.weights_disk_tier = true;
+        c.expert_ram_mib = ram_mib;
         CHECK_OK(run_plan(f.prog, c, &p, prof.data(), (int64_t)prof.size()));
         CHECK(p.dynamic);
         if (!p.dynamic) return false;
@@ -1820,6 +1843,11 @@ struct FileCacheRig {
             if (tier_of(2, e) != Tier::SSD) return false;
         }
         CHECK_OK(rig.init(f.prog, p, path));
+        if (ram_mib > 0) {
+            CHECK_OK(rig.m.build_ram_store());
+            CHECK(rig.m.ram_store_bytes() > 0);
+            if (rig.m.ram_store_bytes() <= 0) return false;
+        }
         CHECK_OK(h.init(p, HeatParams{}));
         CHECK(h.enabled());
         if (!h.enabled()) return false;
@@ -2337,10 +2365,11 @@ struct LoanRig {
 
     explicit LoanRig(int n_expert = 8) : hf(n_expert) {}
 
-    int build() {
+    int build(bool copyless = false) {
         HeatParams hp;
         RAD_TRY(h.init(hf.plan, hp));
         MoverConfig mc;
+        mc.copyless_residents = copyless;
         mc.turnover_slots = turnover;
         mc.turnover_adaptive = adaptive;
         if (adaptive) mc.turnover_floor = floor;
@@ -4520,6 +4549,12 @@ TEST(a_tower_lookup_table_the_embedding_pins_leaves_the_card_once) {
     CHECK_EQ(fp.tower, 1 * MiB + 3 * 2 * MiB + 1 * MiB + 1 * MiB);  /* stem, blocks, merger, pos */
     CHECK_EQ(fp.tower_lookup, 1 * MiB);
     CHECK_EQ(tower_pin_bytes(fp, TablePlacement::Vram), fp.tower);
+    /* The weights the load pins for the towers: the lookup table goes with the embedding. */
+    const std::vector<rad_weight> tw_vram = tower_pin_weights(fp, TablePlacement::Vram),
+                                  tw_ram = tower_pin_weights(fp, TablePlacement::Ram);
+    CHECK_EQ(tw_ram.size() + 1, tw_vram.size());
+    CHECK(std::find(tw_vram.begin(), tw_vram.end(), pos) != tw_vram.end());
+    CHECK(std::find(tw_ram.begin(), tw_ram.end(), pos) == tw_ram.end());
 
     const int64_t emb = fp.embedding, towers = tower_pin_bytes(fp, TablePlacement::Ram);
     Config cfg = make_config("auto", (fp.statics - emb - towers) / MiB);       /* the layers and the head */
@@ -4528,7 +4563,6 @@ TEST(a_tower_lookup_table_the_embedding_pins_leaves_the_card_once) {
     cfg.embedding_resolved = TablePlacement::Ram;
     cfg.embedding_host_mib = emb / MiB;
     cfg.tower_resolved = TablePlacement::Ram;
-    cfg.tower_host_mib = towers / MiB;
     Plan plan;
     CHECK_OK(run_plan(f.prog, cfg, &plan));
     CHECK(plan.strategy == Strategy::AllVram);
@@ -4553,21 +4587,21 @@ TEST(a_tower_lookup_table_the_embedding_pins_leaves_the_card_once) {
     vc.embedding_placement = TablePlacement::Vram;
     vc.embedding_resolved = TablePlacement::Vram;
     vc.tower_resolved = TablePlacement::Ram;
-    vc.tower_host_mib = whole / MiB;
     Plan plan3;
     PlannerInput vin{&f.prog, &vc, 0, 1, nullptr, 0};
     CHECK_OK(Planner(vin).plan(&plan3));
     CHECK(plan3.strategy == Strategy::AllVram);
-    CHECK(plan3.weight[pos].tier == Tier::HostPinned);
+    CHECK(plan3.weight[pos].tier == Tier::Mapped);
     CHECK_EQ(plan3.embedding_host_bytes, 0ll);
     CHECK_EQ(plan3.tower_host_bytes, whole);
     CHECK_EQ(plan3.host_budget, 0ll);
 }
 
-/* --vision-tower-placement ram: every tower unit goes to the pinned pool, read in place, before
- * any strategy runs, so a weights budget sized for the text model alone still plans and keeps the
- * text model on the card. Vram keeps the tower with the other weights. */
-TEST(tower_ram_pins_every_tower_unit_in_the_pool_and_costs_no_vram) {
+/* --vision-tower-placement ram: every tower unit goes to the mapped tier, read in place from the
+ * memory the load pins once a process, before any strategy runs, so a weights budget sized for the
+ * text model alone still plans and keeps the text model on the card, and the host pool is not
+ * touched. Vram keeps the tower with the other weights. */
+TEST(tower_ram_maps_every_tower_unit_and_costs_no_vram_or_pool) {
     Fixture f;
     build_dense_lookup(f, /*layers=*/2, /*per_layer=*/4 * MiB);
     const size_t first_tower = f.prog.weights.size();
@@ -4575,7 +4609,6 @@ TEST(tower_ram_pins_every_tower_unit_in_the_pool_and_costs_no_vram) {
     Config cfg = make_config("all_vram", 10);          /* exactly the text model: layers, embedding and head */
     cfg.host_pool_mib = 0;
     cfg.tower_resolved = TablePlacement::Ram;
-    cfg.tower_host_mib = 8;             /* the resolver's room beside the pool */
     Plan plan;
     CHECK_OK(run_plan(f.prog, cfg, &plan));
     for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w) {
@@ -4583,19 +4616,19 @@ TEST(tower_ram_pins_every_tower_unit_in_the_pool_and_costs_no_vram) {
             CHECK(plan.weight[w].tier == Tier::VRAM);
             continue;
         }
-        CHECK(plan.weight[w].tier == Tier::HostPinned);
+        CHECK(plan.weight[w].tier == Tier::Mapped);
         CHECK(plan.weight[w].site == Site::DeviceZeroCopy);
         const MoveUnit& mu = plan.units[(size_t)plan.weight[w].unit];
         CHECK(!mu.movable);
         CHECK(mu.preplaced());
+        CHECK_EQ(mu.slab_class, -1);
     }
     CHECK_EQ(plan.tower_host_bytes, 8 * MiB);
-    CHECK_EQ(plan.forced_host_used, 8 * MiB);
+    CHECK_EQ(plan.forced_host_used, 0ll);
     CHECK_EQ(plan.host_budget, 0ll);
     CHECK(plan.report(f.prog).find("--vision-tower-placement ram") != std::string::npos);
 
     cfg.tower_resolved = TablePlacement::Vram;
-    cfg.tower_host_mib = 0;
     cfg.vram_weights_mib = 18;
     Plan plan2;
     CHECK_OK(run_plan(f.prog, cfg, &plan2));
@@ -4604,21 +4637,40 @@ TEST(tower_ram_pins_every_tower_unit_in_the_pool_and_costs_no_vram) {
     CHECK_EQ(plan2.tower_host_bytes, 0ll);
 }
 
-/* A tower too large for its room is refused, and so is ram for a program with no tower (the
- * resolver only picks Ram when the footprint found one, so that is a wiring fault). */
-TEST(tower_ram_refuses_a_pool_too_small_and_a_program_with_no_tower) {
+TEST(tower_disk_maps_only_the_encoder_and_charges_no_startup_pin) {
     Fixture f;
-    build_dense_lookup(f, /*layers=*/2, /*per_layer=*/4 * MiB);
-    add_tower(f, /*first_layer=*/2, /*blocks=*/3, /*per_block=*/2 * MiB);
+    build_dense_lookup(f, 2, 4 * MiB);
+    const auto first = f.prog.weights.size();
+    add_tower(f, 2, 3, 2 * MiB);
+    Config cfg = make_config("expert_tiered", 10);
+    cfg.tower_resolved = TablePlacement::Disk;
+    Plan plan;
+    REQUIRE_OK(run_plan(f.prog, cfg, &plan));
+    CHECK_EQ(plan.tower_host_bytes, 0ll);
+    CHECK_EQ(plan.tower_disk_bytes, 8 * MiB);
+    CHECK_EQ(plan.forced_host_used, 0ll);
+    CHECK_EQ(plan.host_budget, 0ll);
+    for (size_t i = 1; i < f.prog.weights.size(); ++i) {
+        if (i < first) CHECK(plan.weight[i].tier == Tier::VRAM);
+        else {
+            CHECK(plan.weight[i].tier == Tier::Mapped);
+            CHECK(plan.weight[i].site == Site::DeviceZeroCopy);
+            CHECK(!plan.units[(size_t)plan.weight[i].unit].movable);
+        }
+    }
+    CHECK(plan.report(f.prog).find("--vision-tower-placement disk") != std::string::npos);
+    Fixture t;
+    build_dense_lookup(t, 2, 4 * MiB);
+    CHECK_EQ(run_plan(t.prog, cfg, &plan), RAD_E_STATE);
+}
+
+/* Ram for a program with no tower is refused (the resolver only picks Ram when the footprint
+ * found one, so that is a wiring fault). */
+TEST(tower_ram_refuses_a_program_with_no_tower) {
     Config cfg = make_config("all_vram", 10, 0);
     cfg.tower_resolved = TablePlacement::Ram;
-    cfg.tower_host_mib = 7;
-    Plan plan;
-    CHECK_EQ(run_plan(f.prog, cfg, &plan), RAD_E_NOMEM);
-
     Fixture t;
     build_dense_lookup(t, /*layers=*/2, /*per_layer=*/4 * MiB);
-    cfg.tower_host_mib = 8;
     Plan plan2;
     PlannerInput tin{&t.prog, &cfg, 0, 1, nullptr, 0};
     CHECK_EQ(Planner(tin).plan(&plan2), RAD_E_STATE);
@@ -4674,6 +4726,7 @@ TEST(embedding_ram_that_does_not_fit_the_host_pool_is_refused_with_the_plan_fill
     cfg.embedding_resolved = TablePlacement::Ram;
     Plan plan;
     CHECK_EQ(run_plan(f.prog, cfg, &plan), RAD_E_NOMEM);
+    CHECK(!plan.vram_shortfall);
     CHECK_EQ(plan.weight.size(), f.prog.weights.size());   /* finish() ran, so the report prints */
     CHECK(!plan.notes.empty());
 }
@@ -7378,6 +7431,1903 @@ TEST(mapped_tier_misfits_fail_plan_and_survive_expert_fill) {
         CHECK(!plan.fits());
         CHECK(has(err, "mixes a mapped weight"));
     }
+}
+
+/* BRT M1 integration: the residency trace on a real host Mover. The rig has no slab slot and its
+ * four pinned pool slots all hold layer 0, so a deposit needs the slot a relabel gives up, which
+ * comes back only after its quarantine: the read that evicts takes the buffer path, and the
+ * deposit is the victim's own reread one quarantine later. Two such rounds give exactly two
+ * evictions and two deposits, each checked against MoverStats. The trace joins every reread to
+ * the eviction just before it, attributes the layer reads the plan put on the drive to the
+ * initial (capacity) miss, and reconciles exactly to MoverStats. */
+TEST(the_residency_trace_joins_a_real_file_reread_to_its_pool_eviction) {
+    FileCacheRig r;
+    if (!r.init("place_test_xtrace_cache.rad")) SKIP("the working directory has no O_DIRECT");
+    Mover& m = r.rig.m;
+    RadStream s = r.rig.s;
+    /* FileCacheRig allocates layer 0's pool slots without loading their contents.
+     * Seed each weight before tracing so the untouched slots also have a byte oracle. */
+    for (int e = 0; e < 4; ++e) {
+        const int32_t u = unit_at(r.p, 0, e);
+        REQUIRE(u >= 0);
+        for (rad_weight w : r.p.units[(size_t)u].weights) {
+            const WeightSlot* slot = m.residency()->lookup(w);
+            const WeightInfo& wi = r.f.prog.weights[w];
+            REQUIRE(slot && slot->ptr && wi.stored_bytes > 0);
+            REQUIRE((size_t)wi.file_offset <= r.img.size());
+            REQUIRE((size_t)wi.stored_bytes <= r.img.size() - (size_t)wi.file_offset);
+            REQUIRE(rad_memcpy_async(slot->ptr, r.img.data() + wi.file_offset, wi.stored_bytes, s) >= 0);
+        }
+    }
+    REQUIRE(rad_stream_sync(s) >= 0);
+    for (int e = 0; e < 4; ++e) REQUIRE(r.pub(0, e) == Pub::Bytes);
+    REQUIRE_EQ(m.residency_trace(), (ResidencyTrace*)nullptr);   /* off by default */
+    REQUIRE_EQ(m.enable_residency_trace(4096, r.p.rank), RAD_OK);
+    ResidencyTrace* t = m.residency_trace();
+    REQUIRE(t != nullptr);
+    CHECK_EQ(t->rank(), r.p.rank);
+    const XCounters base = m.xtrace_counters();
+    const MoverStats s0 = m.stats();
+    const int32_t victim = unit_at(r.p, 0, 0);
+    auto by_seq = [&] {
+        std::vector<XEvent> v = t->records();
+        std::sort(v.begin(), v.end(),
+                  [](const XEvent& a, const XEvent& b) { return a.seq < b.seq; });
+        return v;
+    };
+
+    /* Round 1, the replay of a_full_pool_gives_back_its_coldest_unit...: layer 2's warm expert 0
+     * relabels layer 0's expert 0 and is itself read into the buffer (the slot is quarantined). */
+    const int32_t hist[4] = {3, 0, 0, 0};
+    r.h.observe(2, hist, 4);
+    CHECK_OK(m.begin_dispatch(1, &r.h));
+    RadBatch b{};
+    bool resync = false;
+    CHECK(r.fs.begin_pass(&b));
+    CHECK_OK(r.fs.before_op(0, s, &resync));
+    r.counts.route({1, 0, 0, 0});
+    CHECK_OK(r.fs.before_op(1, s, &resync));
+    CHECK_OK(r.fs.before_op(2, s, &resync));
+    r.counts.route({0, 0, 2, 0});
+    CHECK_OK(r.fs.before_op(3, s, &resync));
+    CHECK_OK(r.fs.before_op(4, s, &resync));
+    r.counts.route({3, 0, 0, 0});
+    CHECK_OK(r.fs.before_op(5, s, &resync));
+    CHECK_EQ(m.stats().pool_evictions, s0.pool_evictions + 1);
+    CHECK_EQ(m.stats().ssd_deposits, s0.ssd_deposits);   /* no deposit into a quarantined slot */
+    CHECK(r.pub(0, 0) == Pub::Zeros);
+    CHECK(m.on_file_tier({victim}));
+    CHECK_OK(r.fs.before_op(6, s, &resync));
+    CHECK_OK(r.fs.end_pass(s));
+    r.advance_quarantine(2, 5);
+    CHECK(r.fs.begin_pass(&b));
+    CHECK_OK(r.fs.before_op(0, s, &resync));
+    r.counts.route({1, 0, 0, 0});
+    CHECK_OK(r.fs.before_op(1, s, &resync));             /* layer 0 rereads its evicted unit */
+    CHECK_EQ(m.stats().ssd_deposits, s0.ssd_deposits + 1);   /* into the slot it gave up */
+    CHECK(r.pub(0, 0) == Pub::Bytes);
+    CHECK(!m.on_file_tier({victim}));
+    r.counts.route({0, 0, 0, 0});
+    for (rad_op op = 2; op <= 6; ++op) CHECK_OK(r.fs.before_op(op, s, &resync));
+    CHECK_OK(r.fs.end_pass(s));
+    rad_stream_sync(m.transfer_stream());
+    {
+        const XTotals x1 = t->totals();
+        CHECK_EQ(x1.transitions[(size_t)XKind::PoolEvict], (uint64_t)1);
+        CHECK_EQ(x1.transitions[(size_t)XKind::Deposit], (uint64_t)1);
+    }
+
+    /* Round 2: once that deposit has landed and retired, the same stimulus relabels the coldest
+     * layer-0 unit again (named from the trace, then checked in place) and its reread is the
+     * second real deposit. */
+    r.advance_quarantine(5, 6);
+    CHECK(r.fs.begin_pass(&b));
+    CHECK_OK(r.fs.before_op(0, s, &resync));
+    r.counts.route({1, 0, 0, 0});
+    CHECK_OK(r.fs.before_op(1, s, &resync));
+    CHECK_OK(r.fs.before_op(2, s, &resync));
+    r.counts.route({0, 0, 2, 0});
+    CHECK_OK(r.fs.before_op(3, s, &resync));
+    CHECK_OK(r.fs.before_op(4, s, &resync));
+    r.counts.route({3, 0, 0, 0});
+    CHECK_OK(r.fs.before_op(5, s, &resync));
+    CHECK_EQ(m.stats().pool_evictions, s0.pool_evictions + 2);
+    CHECK_EQ(m.stats().ssd_deposits, s0.ssd_deposits + 1);
+    int32_t victim2 = -1;
+    for (const XEvent& e : by_seq())
+        if (e.kind == XKind::PoolEvict) victim2 = e.unit;
+    int e2 = -1;
+    for (int e = 0; e < 4; ++e)
+        if (unit_at(r.p, 0, e) == victim2) e2 = e;
+    REQUIRE(e2 >= 0);                                     /* a layer-0 unit, as in round 1 */
+    CHECK(r.pub(0, e2) == Pub::Zeros);
+    CHECK(m.on_file_tier({victim2}));
+    CHECK_OK(r.fs.before_op(6, s, &resync));
+    CHECK_OK(r.fs.end_pass(s));
+    r.advance_quarantine(6, 9);
+    CHECK(r.fs.begin_pass(&b));
+    CHECK_OK(r.fs.before_op(0, s, &resync));
+    r.counts.route({e2 == 0 ? 1 : 0, e2 == 1 ? 1 : 0, e2 == 2 ? 1 : 0, e2 == 3 ? 1 : 0});
+    CHECK_OK(r.fs.before_op(1, s, &resync));             /* layer 0 rereads it */
+    CHECK_EQ(m.stats().ssd_deposits, s0.ssd_deposits + 2);
+    CHECK(r.pub(0, e2) == Pub::Bytes);
+    CHECK(!m.on_file_tier({victim2}));
+    r.counts.route({0, 0, 0, 0});
+    for (rad_op op = 2; op <= 6; ++op) CHECK_OK(r.fs.before_op(op, s, &resync));
+    CHECK_OK(r.fs.end_pass(s));
+    rad_stream_sync(m.transfer_stream());
+    for (int e = 0; e < 4; ++e) CHECK(r.pub(0, e) == Pub::Bytes);
+
+    /* Exact, and equal to the mover's own counters: two relabels, two deposits, no rollback. */
+    const XTotals x = t->totals();
+    const MoverStats st = m.stats();
+    CHECK_EQ(x.transitions[(size_t)XKind::PoolEvict], (uint64_t)2);
+    CHECK_EQ(x.transitions[(size_t)XKind::PoolEvict], st.pool_evictions - s0.pool_evictions);
+    CHECK_EQ(x.transitions[(size_t)XKind::Deposit], (uint64_t)2);    /* the two rereads */
+    CHECK_EQ(x.transitions[(size_t)XKind::Deposit], st.ssd_deposits - s0.ssd_deposits);
+    CHECK_EQ(x.transitions[(size_t)XKind::Rollback], (uint64_t)0);
+    CHECK(x.reads_by_cause[(size_t)XCause::Initial] > 0); /* the plan's drive units: capacity */
+    CHECK(x.reads_by_cause[(size_t)XCause::PoolEvict] > 0);
+    CHECK_EQ(x.reads_backed_victim, (uint64_t)0);        /* no RAM store: the victim was unbacked */
+    CHECK_EQ(x.reads_unbacked_victim, x.reads_by_cause[(size_t)XCause::PoolEvict]);
+    CHECK_EQ(x.reads_by_cause[(size_t)XCause::Unexplained], (uint64_t)0);
+    const XReconcile rc = t->reconcile(m.xtrace_counters(), base);
+    CHECK(rc.reads_ok && rc.bytes_ok && rc.ram_ok && rc.evict_ok && rc.complete);
+
+    /* Location: each deposit is its round's victim coming back, after that eviction and before
+     * the next round's. */
+    const std::vector<XEvent> rec = by_seq();
+    std::vector<XEvent> ev, dep;
+    for (const XEvent& e : rec) {
+        if (e.kind == XKind::PoolEvict) ev.push_back(e);
+        if (e.kind == XKind::Deposit) dep.push_back(e);
+    }
+    REQUIRE_EQ(ev.size(), (size_t)2);
+    REQUIRE_EQ(dep.size(), (size_t)2);
+    CHECK_EQ(ev[0].unit, victim);
+    CHECK_EQ(ev[1].unit, victim2);
+    for (size_t i = 0; i < 2; ++i) {
+        CHECK_EQ(dep[i].unit, ev[i].unit);
+        CHECK(ev[i].seq < dep[i].seq);
+    }
+    CHECK(dep[0].seq < ev[1].seq);
+    /* Causality: every file read of an evicted unit is a reread that names that unit's latest
+     * eviction before it, both rounds reread, and no other read is blamed on an eviction. */
+    int rereads[2] = {0, 0}, unjoined = 0;
+    uint64_t evict_reads = 0;
+    for (const XEvent& e : rec) {
+        if (e.kind != XKind::FileRead) continue;
+        if (e.cause == XCause::PoolEvict) ++evict_reads;
+        if (e.unit != ev[0].unit && e.unit != ev[1].unit) continue;
+        int k = -1;
+        for (int i = 0; i < 2; ++i)
+            if (ev[(size_t)i].unit == e.unit && ev[(size_t)i].seq < e.seq) k = i;
+        if (k < 0 || e.cause != XCause::PoolEvict || e.cause_seq != ev[(size_t)k].seq) {
+            ++unjoined;
+            continue;
+        }
+        ++rereads[k];
+    }
+    CHECK(rereads[0] > 0 && rereads[1] > 0);
+    CHECK_EQ(unjoined, 0);
+    CHECK_EQ(evict_reads, (uint64_t)(rereads[0] + rereads[1]));
+}
+
+/* BRT M1 integration: on a real host Mover with a RAM store, the held expert is served from the
+ * store (a RAM-store hit counted as the RAM-backed initial tier, not a capacity miss) and the
+ * relaid one is read from the real container on every pass (the true capacity miss); both
+ * reconcile exactly to ram_weights / ram_bytes and ssd_reads / ssd_bytes. */
+TEST(the_residency_trace_tells_a_ram_store_hit_from_a_capacity_miss) {
+    RelaidPlan rp;
+    const std::string path = "place_test_xtrace_relaid.rad";
+    build_relaid_layers(rp.f, RelaidPlan::L, 4, RelaidPlan::gu, RelaidPlan::dn);
+    const std::vector<uint8_t> img = write_relaid_container(rp.f, path);
+    if (img.empty()) SKIP("the working directory has no O_DIRECT");
+    REQUIRE_EQ(rp.replan(3.5), RAD_OK);
+    Plan& p = rp.p;
+    Mover m;
+    MoverConfig mc;
+    mc.container_path = path;
+    REQUIRE_EQ(m.init(rp.f.prog, p, mc), RAD_OK);
+    use_kernel_relayout(m);
+    REQUIRE_EQ(m.build_ram_store(), RAD_OK);
+    REQUIRE_EQ(m.enable_residency_trace(4096, p.rank), RAD_OK);
+    ResidencyTrace* t = m.residency_trace();
+    REQUIRE(t != nullptr);
+    const XCounters base = m.xtrace_counters();          /* after the load-time store reads */
+
+    RadStream s = nullptr;
+    REQUIRE_EQ(rad_stream_create(&s, 0), RAD_OK);
+    REQUIRE_EQ(m.bind_compute_stream(s), RAD_OK);
+    FileStager fs;
+    REQUIRE_EQ(fs.init(rp.f.prog, p, &m), RAD_OK);
+    for (int pass = 0; pass < 2; ++pass) {
+        RadBatch b{};
+        CHECK(fs.begin_pass(&b));
+        bool resync = false;
+        for (rad_op op = 0; op <= 6; ++op) CHECK_OK(fs.before_op(op, s, &resync));
+        CHECK_OK(fs.end_pass(s));
+    }
+    rad_stream_sync(m.transfer_stream());
+    const MoverStats st = m.stats();
+    const XTotals x = t->totals();
+    CHECK(st.ram_weights > 0 && st.ssd_reads > 0);
+    CHECK_EQ(x.ram_copies, st.ram_weights - base.ram_weights);
+    CHECK_EQ(x.ram_by_cause[(size_t)XCause::InitialRam], x.ram_copies);   /* store hits */
+    CHECK_EQ(x.reads_by_cause[(size_t)XCause::InitialRam], (uint64_t)0);
+    CHECK_EQ(x.reads_by_cause[(size_t)XCause::Initial], x.file_reads);    /* capacity misses */
+    CHECK_EQ(x.reads_by_source[(size_t)XSource::Relaid], x.file_reads);
+    CHECK_EQ(x.ram_after_evict, (uint64_t)0);
+    CHECK(t->reconcile(m.xtrace_counters(), base).ok());
+    /* The same drive units are reread on the second pass: real rereads, still capacity. */
+    int reads_of_first = 0;
+    int32_t first = -1;
+    for (const XEvent& e : t->records())
+        if (e.kind == XKind::FileRead) {
+            if (first < 0) first = e.weight;
+            reads_of_first += e.weight == first;
+        }
+    CHECK_EQ(reads_of_first, 2);
+    rad_stream_destroy(s);
+    std::remove(path.c_str());
+}
+
+/* With the trace off (the default), a mover keeps no trace and reports no trace state. */
+TEST(the_residency_trace_is_off_unless_asked) {
+    Mover m;
+    CHECK(m.residency_trace() == nullptr);
+    CHECK_EQ(m.enable_residency_trace(16, 0), RAD_E_INVAL);   /* no plan bound yet */
+    CHECK(m.residency_trace() == nullptr);
+}
+
+/* ---- BRT M2: last in-memory copy protection on a real host Mover -------------------------------
+ * FileCacheRig's layout: layer 0's four experts fill the pinned pool, layers 1 and 2 are on the
+ * file tier. With a RAM store covering the file tier (ram_mib 32) every routed unit has an
+ * in-memory home: the fully backed dynamic layout M2 protects. The replay is the M1 fixture's:
+ * layer 2's hot expert 0 finds the pool full while layer 0 is not protected, then layer 0's
+ * expert 0 is routed again. The pooled units are loaded with their container bytes, as the
+ * engine's load fills them (Mover::init writes no slot), so a unit the policy keeps in its pool
+ * slot serves its real weights. The load is done for these cases only (m2_rig), so
+ * FileCacheRig's own cases run as they did. Every case starts from a fresh process-like Mover and
+ * never skips silently: no O_DIRECT is a SKIP with its reason, a rig that fails to build fails. */
+namespace {
+
+constexpr int64_t kM2BackedRamMib = 32;   /* all eight file-tier units (about 1.6 MiB each) */
+constexpr int64_t kM2PartialRamMib = 2;   /* one of them: partial coverage */
+
+/* Copies every routed unit the plan puts in memory (the pinned pool, or a slab slot) from the
+ * container to where its weights are published, then checks each reads back as those bytes. */
+bool m2_load_memory_units(FileCacheRig& r) {
+    Mover& m = r.rig.m;
+    std::vector<int32_t> loaded;
+    for (int32_t u = 0; u < (int32_t)r.p.units.size(); ++u) {
+        const MoveUnit& mu = r.p.units[(size_t)u];
+        if (mu.access != RAD_ACCESS_CONDITIONAL || mu.layer < 0) continue;
+        if (mu.tier != Tier::HostPinned && !(mu.tier == Tier::VRAM && mu.slab_slot >= 0)) continue;
+        for (rad_weight w : mu.weights) {
+            const WeightSlot* sl = m.residency()->lookup(w);
+            const WeightInfo& wi = r.f.prog.weights[w];
+            if (!sl || !sl->ptr || wi.stored_bytes <= 0) return false;
+            if (rad_memcpy_async(sl->ptr, r.img.data() + wi.file_offset, wi.stored_bytes,
+                                 r.rig.s) < 0)
+                return false;
+        }
+        loaded.push_back(u);
+    }
+    if (loaded.empty() || rad_stream_sync(r.rig.s) < 0) return false;
+    for (int32_t u : loaded)
+        if (published(m, r.p, r.f.prog, u, r.img, r.rig.s) != Pub::Bytes) return false;
+    return true;
+}
+
+/* 0: built; 1: no O_DIRECT here (a SKIP with its reason); 2: the rig did not build (a failure:
+ * the layout or the RAM store differs from what the fixture expects, or its in-memory units
+ * could not be loaded with their container bytes). */
+int m2_rig(FileCacheRig& r, const char* leaf, int64_t ram_mib) {
+    if (!r.init(leaf, ram_mib)) return r.img.empty() ? 1 : 2;
+    return m2_load_memory_units(r) ? 0 : 2;
+}
+#define M2_RIG(r, leaf, mib)                                                                     \
+    do {                                                                                         \
+        const int m2_rc_ = m2_rig((r), (leaf), (mib));                                           \
+        if (m2_rc_ == 1) SKIP("the working directory has no O_DIRECT");                          \
+        REQUIRE_EQ(m2_rc_, 0);                                                                   \
+    } while (0)
+
+/* Pass 1 routes layer 0 expert 0, layer 1 expert 2 and layer 2 expert 0 (heated past the pool),
+ * the quarantine drains, pass 2 routes layer 0 expert 0 again. */
+void m2_replay(FileCacheRig& r) {
+    Mover& m = r.rig.m;
+    RadStream s = r.rig.s;
+    const int32_t hist[4] = {3, 0, 0, 0};
+    r.h.observe(2, hist, 4);
+    CHECK_OK(m.begin_dispatch(1, &r.h));
+    RadBatch b{};
+    bool resync = false;
+    CHECK(r.fs.begin_pass(&b));
+    CHECK_OK(r.fs.before_op(0, s, &resync));
+    r.counts.route({1, 0, 0, 0});
+    CHECK_OK(r.fs.before_op(1, s, &resync));
+    CHECK_OK(r.fs.before_op(2, s, &resync));
+    r.counts.route({0, 0, 2, 0});
+    CHECK_OK(r.fs.before_op(3, s, &resync));
+    CHECK_OK(r.fs.before_op(4, s, &resync));
+    r.counts.route({3, 0, 0, 0});
+    CHECK_OK(r.fs.before_op(5, s, &resync));
+    CHECK(r.pub(2, 0) == Pub::Bytes);
+    CHECK_OK(r.fs.before_op(6, s, &resync));
+    CHECK_OK(r.fs.end_pass(s));
+    r.advance_quarantine(2, 5);
+    CHECK(r.fs.begin_pass(&b));
+    CHECK_OK(r.fs.before_op(0, s, &resync));
+    r.counts.route({1, 0, 0, 0});
+    CHECK_OK(r.fs.before_op(1, s, &resync));
+    CHECK(r.pub(0, 0) == Pub::Bytes);
+    r.counts.route({0, 0, 0, 0});
+    for (rad_op op = 2; op <= 6; ++op) CHECK_OK(r.fs.before_op(op, s, &resync));
+    CHECK_OK(r.fs.end_pass(s));
+    rad_stream_sync(m.transfer_stream());
+}
+
+bool m2_no_refusals(const Mover::ProtectCounters& c) {
+    return c.victims_refused == 0 && c.deposits_to_buffer == 0 && c.hot_drops_refused == 0 &&
+           c.slab_drops_kept == 0 && c.stage_file_units == 0;
+}
+
+}  /* namespace */
+
+/* Protected: the pool's victims are the plan's pool units, whose slot is their only copy, so the
+ * deposit of layer 2's expert 0 is skipped (counted) and its bytes go through the layer buffer
+ * from the RAM store. Layer 0's expert 0 never leaves its slot. No model-file read happens after
+ * the load, every RAM copy reconciles with the trace, and the file tier still moves through the
+ * relay windows on both passes. */
+TEST(copy_protection_keeps_the_last_copy_and_reads_no_file_when_fully_backed) {
+    FileCacheRig r;
+    M2_RIG(r, "place_test_m2_backed.rad", kM2BackedRamMib);
+    Mover& m = r.rig.m;
+    REQUIRE(m.fully_backed());
+    REQUIRE(!m.copy_protection());                       /* off until asked */
+    REQUIRE_EQ(m.set_copy_protection(true), RAD_OK);
+    REQUIRE(m.copy_protection());
+    REQUIRE_EQ(m.enable_residency_trace(4096, r.p.rank), RAD_OK);
+    ResidencyTrace* t = m.residency_trace();
+    REQUIRE(t != nullptr);
+    const XCounters base = m.xtrace_counters();
+    const MoverStats s0 = m.stats();
+    void* const home00 = r.addr(0, 0);
+
+    m2_replay(r);
+
+    const MoverStats st = m.stats();
+    const Mover::ProtectCounters pc = m.protect_counters();
+    CHECK_EQ(st.pool_evictions, s0.pool_evictions);      /* no relabel lost a last copy */
+    CHECK(pc.victims_refused >= 1);
+    CHECK(pc.deposits_to_buffer >= 1);                   /* the skip is counted, never silent */
+    CHECK_EQ(pc.evictions_backed, (uint64_t)0);
+    CHECK(r.addr(0, 0) == home00);                       /* still served from its pool slot */
+    CHECK(m.fully_backed());                             /* coverage held through the replay */
+    CHECK_EQ(st.ssd_reads, s0.ssd_reads);                /* zero post-load model-file reads */
+    CHECK_EQ(st.ssd_bytes, s0.ssd_bytes);
+    CHECK(st.ram_weights > s0.ram_weights);              /* the file tier still moved, from RAM */
+    const XTotals x = t->totals();
+    CHECK_EQ(x.file_reads, (uint64_t)0);
+    CHECK_EQ(x.ram_copies, st.ram_weights - base.ram_weights);
+    CHECK_EQ(x.transitions[(size_t)XKind::PoolEvict], (uint64_t)0);
+    CHECK(t->reconcile(m.xtrace_counters(), base).ok());
+}
+
+/* The same fully backed layout and replay with the policy left off (the reference): the plan's
+ * pool unit is relabelled although nothing else holds it, and its reroute reads the model file,
+ * joined by the trace to that eviction. This is the reread M2 removes. */
+TEST(copy_protection_off_rereads_the_evicted_unit_from_the_file_in_the_same_layout) {
+    FileCacheRig r;
+    M2_RIG(r, "place_test_m2_reference.rad", kM2BackedRamMib);
+    Mover& m = r.rig.m;
+    REQUIRE(m.fully_backed());
+    REQUIRE(!m.copy_protection());
+    REQUIRE_EQ(m.enable_residency_trace(4096, r.p.rank), RAD_OK);
+    ResidencyTrace* t = m.residency_trace();
+    REQUIRE(t != nullptr);
+    const MoverStats s0 = m.stats();
+
+    m2_replay(r);
+
+    const MoverStats st = m.stats();
+    CHECK_EQ(st.pool_evictions, s0.pool_evictions + 1);
+    CHECK(st.ssd_reads > s0.ssd_reads);
+    const XTotals x = t->totals();
+    CHECK(x.reads_by_cause[(size_t)XCause::PoolEvict] > 0);
+    CHECK_EQ(x.reads_unbacked_victim, x.reads_by_cause[(size_t)XCause::PoolEvict]);
+    CHECK(m2_no_refusals(m.protect_counters()));         /* nothing counted while off */
+}
+
+/* Partial coverage keeps the reference: with only part of the file tier in RAM the policy refuses
+ * to engage, and the replay evicts and rereads exactly as with the policy never asked for. */
+TEST(copy_protection_declines_partial_coverage_and_changes_nothing) {
+    MoverStats ref{};
+    {
+        FileCacheRig r;
+        M2_RIG(r, "place_test_m2_partial_ref.rad", kM2PartialRamMib);
+        REQUIRE(r.p.disk_units > 0 && r.p.ram_units > 0);
+        m2_replay(r);
+        ref = r.rig.m.stats();
+    }
+    FileCacheRig r;
+    M2_RIG(r, "place_test_m2_partial.rad", kM2PartialRamMib);
+    Mover& m = r.rig.m;
+    CHECK(!m.fully_backed());
+    CHECK_EQ(m.set_copy_protection(true), RAD_E_STATE);
+    CHECK(!m.copy_protection());
+    m2_replay(r);
+    const MoverStats st = m.stats();
+    CHECK_EQ(st.pool_evictions, ref.pool_evictions);
+    CHECK_EQ(st.ssd_deposits, ref.ssd_deposits);
+    CHECK_EQ(st.ssd_reads, ref.ssd_reads);
+    CHECK_EQ(st.ssd_bytes, ref.ssd_bytes);
+    CHECK_EQ(st.ram_weights, ref.ram_weights);
+    CHECK(m2_no_refusals(m.protect_counters()));
+}
+
+/* The control is private and off: a fresh mover reports it off and refuses it with no plan. */
+TEST(copy_protection_is_off_unless_asked) {
+    Mover m;
+    CHECK(!m.copy_protection());
+    CHECK(!m.fully_backed());
+    CHECK_EQ(m.set_copy_protection(true), RAD_E_INVAL);
+    CHECK(!m.copy_protection());
+    CHECK(m2_no_refusals(m.protect_counters()));
+}
+
+/* ---- BRT M2 paths: the protected moves FileCacheRig cannot reach --------------------------------
+ * FileCacheRig keeps no VRAM resident, so its class is not movable and its slab has no slot at
+ * all: no promotion, hot admission, hot drop or park drop can happen there. M2PathRig is the same
+ * three layers of four experts, the same container and a RAM store holding every file-tier unit,
+ * planned at the first VRAM budget from 16 MiB whose plan keeps movable residents, at least two
+ * free slab slots, pooled units and file-tier units in two layers. The budget is found by
+ * planning, not assumed; when no budget gives that layout the case fails by name. Whether such a
+ * budget exists depends on the pool's size (see init): with room for exactly two pooled units it
+ * is 20 MiB, with three or four there is none. The units that
+ * start in memory are loaded with their container bytes, as the engine's load does, so every byte
+ * check below compares real weight bytes with the container. Each case builds a fresh Mover; the
+ * only skip is the O_DIRECT one. */
+namespace {
+
+struct M2PathRig {
+    static constexpr int L = 3;
+    Fixture f;
+    std::string path;
+    std::vector<uint8_t> img;
+    Plan p;
+    MoverRig rig;
+    HeatEngine h;
+    SharedCounts counts{4};
+    FileStager fs;
+    int64_t vram_mib = 0;
+    int32_t klass = -1;
+    int d = 1;
+    std::vector<int32_t> resident, pooled, file;   /* routed units by their plan tier */
+    /* The copyless-resident variant (init's `copyless`): the planner and the mover both run with
+     * copyless_residents, and `funded` lists the residents whose host copy the pool funded. */
+    bool copyless = false;
+    std::vector<int32_t> funded;
+
+    /* Sorts `q`'s routed units by tier and says whether the layout is the one the cases need. */
+    bool sort_units(const Plan& q) {
+        resident.clear();
+        pooled.clear();
+        file.clear();
+        funded.clear();
+        klass = -1;
+        std::vector<int32_t> file_layers;
+        for (int32_t u = 0; u < (int32_t)q.units.size(); ++u) {
+            const MoveUnit& mu = q.units[(size_t)u];
+            if (mu.access != RAD_ACCESS_CONDITIONAL || mu.expert < 0 || mu.layer < 0) continue;
+            if (mu.slab_class < 0) return false;
+            if (klass < 0) klass = mu.slab_class;
+            if (mu.slab_class != klass) return false;      /* one class: one slab, one pool */
+            if (mu.tier == Tier::VRAM && mu.movable && mu.slab_slot >= 0) {
+                resident.push_back(u);
+                if (mu.copy) funded.push_back(u);
+            } else if (mu.tier == Tier::HostPinned) {
+                pooled.push_back(u);
+            } else if (mu.tier == Tier::SSD) {
+                if (!mu.ram_held) return false;             /* fully backed: every one held */
+                file.push_back(u);
+                if (std::find(file_layers.begin(), file_layers.end(), mu.layer) ==
+                    file_layers.end())
+                    file_layers.push_back(mu.layer);
+            } else {
+                return false;
+            }
+        }
+        /* The copyless variant needs a funded resident and a pooled unit (whose address places
+         * the pool, see pool_unit_ptr); the other cases need the classic layout below. */
+        if (copyless)
+            return q.dynamic && klass >= 0 && !funded.empty() && !pooled.empty() &&
+                   !file.empty() && q.disk_units == 0 && q.ram_units == (int64_t)file.size();
+        return q.dynamic && klass >= 0 && !resident.empty() && pooled.size() >= 2 &&
+               q.classes[(size_t)klass].n_shadow >= 2 && file_layers.size() >= 2 &&
+               q.disk_units == 0 && q.ram_units == (int64_t)file.size();
+    }
+
+    /* 0: built; 1: no O_DIRECT here (a SKIP with its reason); 2: no VRAM budget gives the layout
+     * (a failure); 3: the mover, RAM store, load, heat engine or stager failed (a failure).
+     * `copyless_residents` plans and runs the mover with copyless residents; their funded host
+     * copies are left as the engine's load leaves them, unseeded until seed_host_copies. */
+    int init(const char* leaf, bool copyless_residents = false) {
+        copyless = copyless_residents;
+        build_moe_layers(f, L, 4, MiB + 1000, MiB / 2 + 24);
+        f.prog.meta.n_expert = 4;
+        path = own_file(leaf);
+        img = write_container(f, path);
+        if (img.empty()) return 1;
+        rig.file_to_remove = path;
+        std::vector<RadFileProfile> prof;
+        for (int l = 0; l < L; ++l)
+            for (int e = 0; e < 4; ++e)
+                prof.push_back(RadFileProfile{l, e, 0.9f - 0.3f * (float)l - 0.05f * (float)e,
+                                              0.0f});
+        const int64_t stride = align_up(align_up(MiB + 1000, RAD_ALIGN_UNIT) + MiB / 2 + 24,
+                                        RAD_ALIGN_UNIT);
+        /* The pool's size decides whether the classic layout exists (Planner::assign_expert_tiered,
+         * a unit = one stride S of about 1.51 MiB, 1 MiB of fixed weights). The two-pass fill
+         * makes residents of what the room takes; only when it leaves a file-tier unit does the
+         * cap step residents down until fixed + 2S a resident (its slot and its shadow) + the
+         * file buffers (2 x 4S, two layers of four units) fit. With room for four pooled units
+         * the second pass keeps 8 or more of the 12 units resident from 17 MiB, so nothing
+         * reaches the file tier, and at 16 MiB the step-down ends at no resident. With room for
+         * three: 9 or more from 18 MiB, and no resident or one (one shadow slot) at 16 and
+         * 17 MiB. No budget gives the layout either way. With room for exactly two, the fill
+         * ends at no resident at 16 MiB, one from 17 to 19 MiB, and two (two shadow slots) at
+         * 20 MiB: layer 0's experts 0-1 resident, 2-3 pooled, layers 1-2 on the file tier, all
+         * eight held in the RAM store.
+         * The copyless variant's funded copies are charged to the pool too: room for eight. */
+        const int64_t host =
+            (file_stage_reserve(stride, true) + (copyless ? 8 : 2) * stride) / MiB + 1;
+        for (int64_t v = 16; v <= 64; ++v) {
+            Config c = make_config("expert_tiered", v, host);
+            c.weights_disk_tier = true;
+            c.expert_ram_mib = kM2BackedRamMib;
+            c.copyless_residents = copyless;
+            Plan q;
+            if (run_plan(f.prog, c, &q, prof.data(), (int64_t)prof.size()) < 0) continue;
+            if (!sort_units(q)) continue;
+            p = q;
+            vram_mib = v;
+            break;
+        }
+        if (vram_mib == 0) return 2;
+        if (copyless) {
+            /* MoverRig::init with the one MoverConfig field this variant changes. */
+            MoverConfig mc;
+            mc.container_path = path;
+            mc.copyless_residents = true;
+            if (rig.m.init(f.prog, p, mc) < 0 || rad_stream_create(&rig.s, 0) < 0 ||
+                rig.m.bind_compute_stream(rig.s, 0) < 0)
+                return 3;
+        } else if (rig.init(f.prog, p, path) < 0) {
+            return 3;
+        }
+        if (rig.m.build_ram_store() < 0 || rig.m.ram_store_bytes() <= 0) return 3;
+        for (const std::vector<int32_t>* set : { &resident, &pooled })
+            for (int32_t u : *set)
+                for (rad_weight w : p.units[(size_t)u].weights) {
+                    const WeightSlot* sl = rig.m.residency()->lookup(w);
+                    const WeightInfo& wi = f.prog.weights[w];
+                    if (!sl || !sl->ptr || wi.stored_bytes <= 0) return 3;
+                    if (rad_memcpy_async(sl->ptr, img.data() + wi.file_offset, wi.stored_bytes,
+                                         rig.s) < 0)
+                        return 3;
+                }
+        if (rad_stream_sync(rig.s) < 0) return 3;
+        if (h.init(p, HeatParams{}) < 0 || !h.enabled()) return 3;
+        if (fs.init(f.prog, p, &rig.m, &SharedCounts::get, &counts) < 0) return 3;
+        if (fs.n_layers() != (size_t)L) return 3;
+        return 0;
+    }
+
+    int32_t layer(int32_t u) const { return p.units[(size_t)u].layer; }
+    int32_t expert(int32_t u) const { return p.units[(size_t)u].expert; }
+    Pub pub(int32_t u) { return published(rig.m, p, f.prog, u, img, rig.s); }
+    void* addr(int32_t u) {
+        const WeightSlot* sl = rig.m.residency()->lookup(p.units[(size_t)u].weights.front());
+        return sl ? sl->ptr : nullptr;
+    }
+    /* The pinned-pool slot Mover::init numbers for unit `u` in its class, by the same rule: a
+     * slab resident has one only when copyless and funded, a HostPinned unit always; -1 if none. */
+    int64_t pool_index(int32_t u) const {
+        int64_t n = 0;
+        for (int32_t i = 0; i < (int32_t)p.units.size(); ++i) {
+            const MoveUnit& mu = p.units[(size_t)i];
+            if (mu.slab_class != klass) continue;
+            const bool has = mu.tier == Tier::VRAM && mu.slab_slot >= 0
+                                 ? copyless && mu.copy
+                                 : mu.tier == Tier::HostPinned;
+            if (!has) continue;
+            if (i == u) return n;
+            ++n;
+        }
+        return -1;
+    }
+    /* Where unit `u`'s first weight sits in its pool slot. The pool's base is placed from every
+     * pooled unit's published address, and they must all agree on it, or this returns null. */
+    char* pool_unit_ptr(int32_t u) {
+        const int64_t stride = p.classes[(size_t)klass].stride;
+        char* base = nullptr;
+        for (int32_t q : pooled) {
+            const int64_t k = pool_index(q);
+            char* at = static_cast<char*>(addr(q));
+            if (k < 0 || !at || p.units[(size_t)q].offset.empty()) return nullptr;
+            char* b = at - k * stride - p.units[(size_t)q].offset.front();
+            if (base && b != base) return nullptr;
+            base = b;
+        }
+        const int64_t k = pool_index(u);
+        if (!base || k < 0 || p.units[(size_t)u].offset.empty()) return nullptr;
+        return base + k * stride + p.units[(size_t)u].offset.front();
+    }
+    /* Fills `n` bytes at `at` with 0xA5, so bytes nothing has copied there since are known. */
+    bool poison(void* at, int64_t n) {
+        if (!at || n <= 0) return false;
+        std::vector<uint8_t> fill((size_t)n, 0xA5);
+        if (rad_memcpy_async(at, fill.data(), n, rig.s) < 0) return false;
+        return rad_stream_sync(rig.s) >= 0;
+    }
+    /* Unit `u`'s whole pool slot, from its first weight's address there. */
+    bool poison_pool_slot(int32_t u, void* first_weight) {
+        if (!first_weight) return false;
+        return poison(static_cast<char*>(first_weight) - p.units[(size_t)u].offset.front(),
+                      p.classes[(size_t)klass].stride);
+    }
+    bool poison_pool_slot(int32_t u) { return poison_pool_slot(u, pool_unit_ptr(u)); }
+    /* Every shadow slab slot, the free slots a promotion takes. Mover::init numbers the class's
+     * slab slots as the plan's resident slots, then n_shadow shadow slots; the slab's base is
+     * placed from every resident's published address, and they must all agree on it. Records the
+     * poisoned range in [shadow_lo, shadow_hi). */
+    char* shadow_lo = nullptr;
+    char* shadow_hi = nullptr;
+    bool poison_shadow_slots() {
+        const int64_t stride = p.classes[(size_t)klass].stride;
+        const int64_t shadow = p.classes[(size_t)klass].n_shadow;
+        int64_t n_slab = 0;
+        for (const MoveUnit& mu : p.units)
+            if (mu.slab_class == klass && mu.tier == Tier::VRAM && mu.slab_slot >= 0)
+                n_slab = std::max<int64_t>(n_slab, (int64_t)mu.slab_slot + 1);
+        char* base = nullptr;
+        for (int32_t q : resident) {
+            const MoveUnit& mu = p.units[(size_t)q];
+            char* at = static_cast<char*>(addr(q));
+            if (!at || mu.offset.empty()) return false;
+            char* b = at - (int64_t)mu.slab_slot * stride - mu.offset.front();
+            if (base && b != base) return false;
+            base = b;
+        }
+        if (!base || shadow <= 0) return false;
+        shadow_lo = base + n_slab * stride;
+        shadow_hi = shadow_lo + shadow * stride;
+        return poison(shadow_lo, shadow * stride);
+    }
+    bool in_shadow(const void* at) const {
+        return shadow_lo && (const char*)at >= shadow_lo && (const char*)at < shadow_hi;
+    }
+    /* `n` routes to unit `u` in its layer's histogram, as the engine credits a router's counts. */
+    void heat(int32_t u, int32_t n) {
+        int32_t hist[4] = {0, 0, 0, 0};
+        hist[expert(u)] = n;
+        h.observe(layer(u), hist, 4);
+    }
+    void dispatch() {
+        CHECK_OK(rad_stream_sync(rig.s));
+        CHECK_OK(rig.m.begin_dispatch(d++, &h));
+    }
+    /* Copies land, their records retire and the quarantine frees the slots behind them. */
+    void settle() {
+        for (int k = 0; k < 4; ++k) dispatch();
+    }
+    /* One pass with each layer's router output written just before its trigger: op 0 is the
+     * embedding, layer l's ops are 2l+1 and 2l+2. `at(l)` runs right after layer l's trigger,
+     * while its file-tier units are published. */
+    template <class At> void pass(const int32_t (&rt)[L][4], At at) {
+        RadStream s = rig.s;
+        RadBatch b{};
+        bool resync = false;
+        CHECK(fs.begin_pass(&b));
+        CHECK_OK(fs.before_op(0, s, &resync));
+        for (int l = 0; l < L; ++l) {
+            counts.route({rt[l][0], rt[l][1], rt[l][2], rt[l][3]});
+            CHECK_OK(fs.before_op(2 * l + 1, s, &resync));
+            at(l);
+            CHECK_OK(fs.before_op(2 * l + 2, s, &resync));
+        }
+        CHECK_OK(fs.end_pass(s));
+        CHECK_OK(rad_stream_sync(rig.m.transfer_stream()));
+    }
+    /* A pass routing only unit `u`, its bytes checked at its own trigger. */
+    void route_only(int32_t u, int32_t n = 1) {
+        int32_t rt[L][4] = {};
+        rt[layer(u)][expert(u)] = n;
+        pass(rt, [&](int l) { if (l == layer(u)) CHECK(pub(u) == Pub::Bytes); });
+    }
+    /* Whether any free range drop_slab handed back covers `p`. */
+    static bool freed(const std::vector<std::pair<const void*, int64_t>>& ranges, const void* at) {
+        for (const auto& rg : ranges)
+            if ((const char*)at >= (const char*)rg.first &&
+                (const char*)at < (const char*)rg.first + rg.second)
+                return true;
+        return false;
+    }
+    ~M2PathRig() {
+        if (rig.m.transfer_stream()) rad_stream_sync(rig.m.transfer_stream());
+        if (rig.s) rad_stream_sync(rig.s);
+    }
+};
+
+#define M2_PATH_RIG(r, leaf)                                                                     \
+    do {                                                                                         \
+        const int m2p_rc_ = (r).init(leaf);                                                      \
+        if (m2p_rc_ == 1) SKIP("the working directory has no O_DIRECT");                          \
+        REQUIRE_EQ(m2p_rc_, 0);                                                                  \
+    } while (0)
+#define M2_COPYLESS_RIG(r, leaf)                                                                 \
+    do {                                                                                         \
+        const int m2c_rc_ = (r).init((leaf), true);                                              \
+        if (m2c_rc_ == 1) SKIP("the working directory has no O_DIRECT");                          \
+        REQUIRE_EQ(m2c_rc_, 0);                                                                  \
+    } while (0)
+
+bool m2_counters_zero(const Mover::ProtectCounters& c) {
+    return m2_no_refusals(c) && c.evictions_backed == 0 && c.hot_drops_backed == 0 &&
+           c.slab_drops_backed == 0 && c.stage_ram_units == 0;
+}
+
+}  /* namespace */
+
+namespace rad {
+struct MoverReclaimTestAccess {
+    static int reject_copy(Mover& m, HeatEngine& heat) {
+        return m.reclaim_impl(Mover::kLendKV, 0, &heat,
+                              [](void*, const void*, int64_t, RadStream) -> int { return RAD_E_DEVICE; });
+    }
+    static int64_t donations(const Mover& m, int32_t c) { return m.pools_[(size_t)c].n_donated; }
+    static int64_t file_bytes(const Mover& m, int32_t l) { return m.layer_file_[(size_t)l]; }
+    static int64_t pool_free(const Mover& m, int32_t c) { return m.pools_[(size_t)c].pool.n_free(); }
+    static int with_full_layer(Mover& m, HeatEngine& heat, int32_t layer) {
+        int64_t& used = m.layer_file_[(size_t)layer];
+        const int64_t before = used;
+        used = m.file_cap_;  /* synthetic occupancy, without allocating any storage */
+        const int rc = m.reclaim(Mover::kLendKV, 0, &heat);
+        used = before;
+        return rc;
+    }
+};
+}  /* namespace rad */
+
+namespace {
+/* Fill the two shadow slots, replacing each vacated pool slot by a cold RAM deposit.
+ * Promote one pooled expert into the loan and have a resident take its host copy. Fill
+ * that resident's old slot and deposit once more. Now the only pooled experts are the
+ * former resident and a RAM deposit, and there is no free fixed or pinned slot. */
+struct RecallRig : M2PathRig {
+    int32_t donor = -1, victim = -1, cold = -1;
+
+    int move(Swap sw) {
+        if (sw.promote >= 0) h.set_busy(sw.promote, true);
+        if (sw.demote >= 0) h.set_busy(sw.demote, true);
+        RAD_TRY(rig.m.issue(sw, &h));
+        for (Deadline dl; any_busy(h, p) && !dl.passed();) dispatch();
+        return any_busy(h, p) ? RAD_E_STATE : RAD_OK;
+    }
+    int fill_loan(Loan& loan, bool ram_donor, bool hot = false) {
+        Mover& m = rig.m;
+        if (!loan.mem || pooled.size() != 2 || file.size() < 3 ||
+            p.classes[(size_t)klass].n_shadow != 2) return RAD_E_STATE;
+        RAD_TRY(m.lend_from(Mover::kLendKV, loan.strips));
+        RAD_TRY(m.set_loan(Mover::kLendKV, Loan::kAll));
+        dispatch();
+        RAD_TRY(move(Swap{pooled[0], -1}));
+        route_only(file[0]);
+        settle();
+        RAD_TRY(move(Swap{ram_donor ? pooled[1] : file[0], -1}));
+        route_only(file[1]);
+        settle();
+        donor = ram_donor ? file[0] : pooled[1];
+        cold = resident.front();
+        victim = file[2];
+        RAD_TRY(move(Swap{donor, -1}));
+        if (!loan.inside(addr(donor))) return RAD_E_STATE;
+        RAD_TRY(move(Swap{-1, cold}));
+        if (hot) heat(victim, 20);  /* admit into the slot the demotion just freed */
+        else RAD_TRY(move(Swap{file[1], -1}));
+        route_only(victim);
+        settle();
+        return m.stats().donated == 1 && m.stats().ssd_deposits == (hot ? 2u : 3u) &&
+                       h.tier(victim) == (hot ? Tier::VRAM : Tier::HostPinned) &&
+                       h.tier(cold) == Tier::HostPinned &&
+                       MoverReclaimTestAccess::pool_free(m, klass) == 0 &&
+                       MoverReclaimTestAccess::donations(m, klass) == 1
+                   ? RAD_OK : RAD_E_STATE;
+    }
+};
+}  /* namespace */
+
+/* With no file tier, keep each promoted expert's pool copy and leave the initial
+ * residents unfunded. The only possible destinations are the fixed copies. */
+TEST(reclaim_without_disk_waits_for_a_quiet_mirrored_fixed_slot) {
+    LoanRig r(24);
+    r.turnover = 1;
+    REQUIRE_OK(r.build(/*copyless=*/true));
+    REQUIRE_OK(stamp_units(r, false, nullptr));
+    REQUIRE_OK(r.m.seed_host_copies());
+    REQUIRE_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
+    REQUIRE_OK(r.m.begin_dispatch(r.d++, &r.h));
+    const Plan& p = r.hf.plan;
+    std::vector<int32_t> pool;
+    int32_t cold = -1;
+    for (int32_t u = 0; u < (int32_t)p.units.size(); ++u) {
+        const MoveUnit& mu = p.units[(size_t)u];
+        if (!mu.movable) continue;
+        if (mu.tier == Tier::HostPinned) pool.push_back(u);
+        if (mu.tier == Tier::VRAM && !mu.copy) cold = u;
+    }
+    REQUIRE(cold >= 0);
+    const int32_t c = p.units[(size_t)cold].slab_class;
+    const size_t n = (size_t)p.classes[(size_t)c].n_shadow;
+    REQUIRE(n > 0 && pool.size() >= n + 2);
+    auto move = [&](Swap sw) -> int {
+        if (sw.promote >= 0) r.h.set_busy(sw.promote, true);
+        if (sw.demote >= 0) r.h.set_busy(sw.demote, true);
+        RAD_TRY(r.m.issue(sw, &r.h));
+        for (Deadline dl; any_busy(r.h, p) && !dl.passed();)
+            RAD_TRY(r.m.begin_dispatch(r.d++, &r.h));
+        return any_busy(r.h, p) ? RAD_E_STATE : RAD_OK;
+    };
+    const void* const home = r.addr(pool[0]);
+    for (size_t i = 0; i <= n; ++i) REQUIRE_OK(move(Swap{pool[i], -1}));
+    const int32_t donor = pool[n];
+    const void* const fixed = r.addr(pool[0]);
+    REQUIRE(r.loan.inside(r.addr(donor)) && !r.loan.inside(fixed));
+    REQUIRE_OK(move(Swap{-1, cold}));
+    REQUIRE_OK(move(Swap{pool[n + 1], -1}));
+    REQUIRE_EQ(MoverReclaimTestAccess::donations(r.m, c), (int64_t)1);
+    REQUIRE_EQ(MoverReclaimTestAccess::pool_free(r.m, c), (int64_t)0);
+    const MoverStats before = r.m.stats();
+    for (size_t i = 0; i <= n + 1; ++i)
+        if (i != n) r.h.set_busy(pool[i], true);
+    CHECK_EQ(r.m.reclaim(Mover::kLendKV, 0, &r.h), RAD_E_FULL);
+    CHECK(r.m.loan_held(Mover::kLendKV) > 0 && r.loan.inside(r.addr(donor)));
+    CHECK_EQ(r.m.stats().stranded, before.stranded + 1);
+    r.h.set_busy(pool[0], false);
+    CHECK_EQ(MoverReclaimTestAccess::reject_copy(r.m, r.h), RAD_E_DEVICE);
+    CHECK(r.addr(pool[0]) == fixed && r.loan.inside(r.addr(donor)));
+    CHECK_EQ(MoverReclaimTestAccess::donations(r.m, c), (int64_t)1);
+    REQUIRE_OK(r.m.reclaim(Mover::kLendKV, 0, &r.h));
+    CHECK_EQ(r.m.loan_held(Mover::kLendKV), (int64_t)0);
+    CHECK_EQ(MoverReclaimTestAccess::donations(r.m, c), (int64_t)0);
+    CHECK(r.addr(pool[0]) == home && r.addr(donor) == fixed);
+    CHECK(r.h.tier(pool[0]) == Tier::HostPinned && r.h.tier(donor) == Tier::VRAM);
+    CHECK_EQ(r.m.stats().relocated, before.relocated + 1);
+    CHECK_EQ(r.m.stats().dropped, before.dropped + 1);
+    CHECK_EQ(r.m.stats().d2h_bytes, before.d2h_bytes);
+    CHECK_EQ(r.m.stats().pool_evictions, (uint64_t)0);
+    CHECK_EQ(r.m.stats().ssd_reads, (uint64_t)0);
+    int bad = 0;
+    CHECK_OK(stamp_units(r, true, &bad));
+    CHECK_EQ(bad, 0);
+}
+
+TEST(reclaim_returns_a_ram_backed_donor_without_displacing_a_pool_reader) {
+    Loan loan;
+    RecallRig r;
+    M2_PATH_RIG(r, "place_test_recall_self.rad");
+    Mover& m = r.rig.m;
+    REQUIRE_OK(m.set_copy_protection(true));
+    REQUIRE_OK(r.fill_loan(loan, true));
+    const MoverStats before = m.stats();
+    void* const home = r.addr(r.victim);
+    const int32_t l = r.layer(r.donor);
+    const int64_t charge = MoverReclaimTestAccess::file_bytes(m, l);
+    REQUIRE_OK(m.reclaim(Mover::kLendKV, 0, &r.h));
+    CHECK_EQ(m.loan_held(Mover::kLendKV), (int64_t)0);
+    CHECK_EQ(MoverReclaimTestAccess::donations(m, r.klass), (int64_t)0);
+    CHECK_EQ(m.stats().dropped, before.dropped + 1);
+    CHECK_EQ(m.stats().demotions, before.demotions + 1);
+    CHECK_EQ(m.stats().relocated, before.relocated);
+    CHECK_EQ(m.stats().d2h_bytes, before.d2h_bytes);
+    CHECK_EQ(m.stats().pool_evictions, before.pool_evictions);
+    CHECK_EQ(m.protect_counters().slab_drops_backed, (uint64_t)1);
+    CHECK_EQ(MoverReclaimTestAccess::file_bytes(m, l),
+             charge + align_up(r.p.units[(size_t)r.donor].bytes, RAD_ALIGN_UNIT));
+    CHECK(r.addr(r.victim) == home && r.pub(r.victim) == Pub::Bytes);
+    CHECK(m.on_file_tier({r.donor}) && r.pub(r.donor) == Pub::Zeros);
+    CHECK(r.h.tier(r.donor) == Tier::SSD && !r.h.busy(r.donor));
+    r.dispatch();
+    r.route_only(r.donor);
+    CHECK_EQ(m.stats().ssd_reads, before.ssd_reads);
+    CHECK(m.fully_backed());
+}
+
+TEST(reclaim_refuses_a_busy_last_backup_and_rolls_back_a_failed_pool_transfer) {
+    Loan loan;
+    RecallRig r;
+    M2_PATH_RIG(r, "place_test_recall_pool.rad");
+    Mover& m = r.rig.m;
+    REQUIRE_OK(m.set_copy_protection(true));
+    REQUIRE_OK(m.enable_residency_trace(4096, r.p.rank));
+    const XCounters base = m.xtrace_counters();
+    REQUIRE_OK(r.fill_loan(loan, false));
+    const MoverStats before = m.stats();
+    void* const from = r.addr(r.donor);
+    void* const to = r.addr(r.victim);
+    const int32_t l = r.layer(r.victim);
+    const int64_t charge = MoverReclaimTestAccess::file_bytes(m, l);
+    const int64_t held = m.loan_held(Mover::kLendKV);
+    REQUIRE(held > 0);
+    auto unchanged = [&]() {
+        CHECK_EQ(m.loan_held(Mover::kLendKV), held);
+        CHECK_EQ(MoverReclaimTestAccess::donations(m, r.klass), (int64_t)1);
+        CHECK_EQ(MoverReclaimTestAccess::pool_free(m, r.klass), (int64_t)0);
+        CHECK_EQ(MoverReclaimTestAccess::file_bytes(m, l), charge);
+        CHECK_EQ(m.stats().pool_evictions, before.pool_evictions);
+        CHECK_EQ(m.stats().relocated, before.relocated);
+        CHECK_EQ(m.stats().d2h_bytes, before.d2h_bytes);
+        CHECK_EQ(m.protect_counters().evictions_backed, (uint64_t)0);
+        CHECK(r.addr(r.donor) == from && r.pub(r.donor) == Pub::Bytes);
+        CHECK(r.addr(r.victim) == to && r.pub(r.victim) == Pub::Bytes);
+        CHECK(r.h.tier(r.victim) == Tier::HostPinned && r.h.tier(r.donor) == Tier::VRAM);
+        CHECK(m.fully_backed());
+    };
+    /* The first two deposits are now fixed residents with RAM copies. Hold them busy
+     * throughout so that the third deposit is the only eligible replacement. */
+    r.h.set_busy(r.file[0], true);
+    r.h.set_busy(r.file[1], true);
+    r.h.set_busy(r.victim, true);
+    CHECK_EQ(m.reclaim(Mover::kLendKV, 0, &r.h), RAD_E_FULL);
+    CHECK(r.h.busy(r.victim));
+    unchanged();
+    r.h.set_busy(r.victim, false);
+    CHECK_EQ(MoverReclaimTestAccess::with_full_layer(m, r.h, l), RAD_E_FULL);
+    unchanged();
+    CHECK_EQ(MoverReclaimTestAccess::reject_copy(m, r.h), RAD_E_DEVICE);
+    unchanged();
+
+    /* An already queued reader must see the victim, even though its slot is handed
+     * straight to the donor. Do not drain the reader in the fixture before recall. */
+    const rad_weight w = r.p.units[(size_t)r.victim].weights.front();
+    const WeightInfo& wi = r.f.prog.weights[w];
+    std::vector<uint8_t> read((size_t)wi.stored_bytes);
+    REQUIRE_OK(rad_memcpy_async(read.data(), to, wi.stored_bytes, r.rig.s));
+    REQUIRE_OK(m.reclaim(Mover::kLendKV, 0, &r.h));
+    CHECK(std::memcmp(read.data(), r.img.data() + wi.file_offset, read.size()) == 0);
+    CHECK_EQ(m.loan_held(Mover::kLendKV), (int64_t)0);
+    CHECK_EQ(m.flex_used_bytes(), (int64_t)0);
+    CHECK_EQ(MoverReclaimTestAccess::donations(m, r.klass), (int64_t)0);
+    CHECK_EQ(MoverReclaimTestAccess::pool_free(m, r.klass), (int64_t)0);
+    CHECK_EQ(MoverReclaimTestAccess::file_bytes(m, l),
+             charge + align_up(r.p.units[(size_t)r.victim].bytes, RAD_ALIGN_UNIT));
+    CHECK_EQ(m.stats().stranded, before.stranded + 2);
+    CHECK_EQ(m.stats().relocated, before.relocated + 1);
+    CHECK_EQ(m.stats().demotions, before.demotions + 1);
+    CHECK_EQ(m.stats().pool_evictions, before.pool_evictions + 1);
+    CHECK_EQ(m.stats().d2h_bytes, before.d2h_bytes + (uint64_t)r.p.units[(size_t)r.donor].bytes);
+    CHECK_EQ(m.protect_counters().evictions_backed, (uint64_t)1);
+    CHECK(r.h.tier(r.donor) == Tier::HostPinned && !r.h.busy(r.donor));
+    CHECK(r.h.tier(r.victim) == Tier::SSD && !r.h.busy(r.victim));
+    CHECK(r.pub(r.victim) == Pub::Zeros);
+    CHECK(r.addr(r.donor) == to && r.pub(r.donor) == Pub::Bytes);
+    CHECK(r.pub(r.cold) == Pub::Bytes);
+    r.dispatch();
+    r.route_only(r.victim);
+    CHECK_EQ(m.stats().ssd_reads, before.ssd_reads);
+    CHECK(m.fully_backed());
+    REQUIRE(m.residency_trace() != nullptr);
+    CHECK(m.residency_trace()->reconcile(m.xtrace_counters(), base).ok());
+}
+
+TEST(reclaim_reuses_a_hot_slot_without_charging_its_file_layer_twice) {
+    Loan loan;
+    RecallRig r;
+    M2_PATH_RIG(r, "place_test_recall_hot.rad");
+    Mover& m = r.rig.m;
+    REQUIRE_OK(m.set_copy_protection(true));
+    REQUIRE_OK(r.fill_loan(loan, false, true));
+    r.h.set_busy(r.file[0], true);
+    r.h.set_busy(r.file[1], true);
+    REQUIRE(r.h.evictable(r.victim));
+    const int32_t l = r.layer(r.victim);
+    const int64_t charge = MoverReclaimTestAccess::file_bytes(m, l);
+    void* const slot = r.addr(r.victim);
+    const MoverStats before = m.stats();
+    REQUIRE_OK(m.reclaim(Mover::kLendKV, 0, &r.h));
+    CHECK_EQ(m.loan_held(Mover::kLendKV), (int64_t)0);
+    CHECK_EQ(MoverReclaimTestAccess::file_bytes(m, l), charge);
+    CHECK_EQ(m.stats().d2h_bytes, before.d2h_bytes);
+    CHECK_EQ(m.stats().relocated, before.relocated + 1);
+    CHECK_EQ(m.protect_counters().hot_drops_backed, (uint64_t)1);
+    CHECK(m.on_file_tier({r.victim}) && !r.h.evictable(r.victim));
+    CHECK(r.addr(r.donor) == slot && r.pub(r.donor) == Pub::Bytes);
+    r.dispatch();
+    r.route_only(r.victim);
+    CHECK_EQ(m.stats().ssd_reads, before.ssd_reads);
+}
+
+TEST(reclaim_uses_a_covered_direct_file_copy_only_when_a_ram_return_is_unavailable) {
+    Loan loan;
+    RecallRig r;
+    M2_PATH_RIG(r, "place_test_recall_direct.rad");
+    Mover& m = r.rig.m;
+    REQUIRE_OK(r.fill_loan(loan, false));
+    r.heat(r.donor, 5);
+    r.h.set_busy(r.file[0], true);
+    r.h.set_busy(r.file[1], true);
+    r.h.set_busy(r.victim, true);
+    void* const to = r.addr(r.cold);
+    const MoverStats before = m.stats();
+    /* One unset offset and one past EOF. Neither complete expert is recoverable. */
+    WeightInfo& a = r.f.prog.weights[r.p.units[(size_t)r.cold].weights.back()];
+    WeightInfo& b = r.f.prog.weights[r.p.units[(size_t)r.donor].weights.back()];
+    const uint64_t oa = a.file_offset, ob = b.file_offset;
+    a.file_offset = 0;
+    b.file_offset = (uint64_t)r.img.size();
+    CHECK_EQ(m.reclaim(Mover::kLendKV, 0, &r.h), RAD_E_FULL);
+    a.file_offset = oa;
+    b.file_offset = ob;
+    CHECK(r.addr(r.cold) == to && loan.inside(r.addr(r.donor)));
+    CHECK_EQ(m.stats().pool_evictions, before.pool_evictions);
+    REQUIRE_OK(m.reclaim(Mover::kLendKV, 0, &r.h));
+    CHECK_EQ(m.loan_held(Mover::kLendKV), (int64_t)0);
+    CHECK_EQ(m.stats().pool_evictions, before.pool_evictions + 1);
+    CHECK_EQ(m.stats().ssd_reads, before.ssd_reads);
+    CHECK(r.addr(r.donor) == to && r.pub(r.donor) == Pub::Bytes);
+    CHECK(r.h.busy(r.victim) && r.pub(r.victim) == Pub::Bytes);
+    CHECK(m.on_file_tier({r.cold}) && r.pub(r.cold) == Pub::Zeros);
+    r.h.set_busy(r.victim, false);
+    r.dispatch();
+    r.route_only(r.cold);
+    CHECK(m.stats().ssd_reads > before.ssd_reads);
+}
+
+/* Heat moves that keep a copy still run under the policy. On M2PathRig, whose slab has free shadow
+ * slots (FileCacheRig's has none), a pooled unit loaded with its container bytes is promoted into
+ * a slab slot and demoted back into the pinned pool by a D2H. Each destination is filled with a
+ * 0xA5 pattern before its move: every shadow slab slot before the promotion, and the pool slot
+ * the promotion gave back (the pool has no other free slot) before the demotion. So the container
+ * bytes found at the unit's new address after each move can only have been copied there by that
+ * move. Nothing is refused or counted, no model-file read happens, and every other routed unit in
+ * memory keeps its bytes. */
+TEST(copy_protection_keeps_safe_heat_moves) {
+    M2PathRig r;
+    M2_PATH_RIG(r, "place_test_m2_heat.rad");
+    Mover& m = r.rig.m;
+    REQUIRE(m.fully_backed());
+    REQUIRE_EQ(m.set_copy_protection(true), RAD_OK);
+    const MoverStats s0 = m.stats();
+    const int32_t u = r.pooled.front();
+    void* const pool_home = r.addr(u);
+    REQUIRE(pool_home != nullptr);
+    REQUIRE(r.pub(u) == Pub::Bytes);                     /* loaded into its pool slot */
+    REQUIRE(r.poison_shadow_slots() || !"the residents do not place one slab base");
+    for (int32_t v : r.resident) REQUIRE(r.pub(v) == Pub::Bytes);   /* only free slots filled */
+
+    r.dispatch();
+    REQUIRE_EQ(m.issue(Swap{u, -1}, &r.h), RAD_OK);      /* a free shadow slot takes it */
+    for (Deadline dl; m.stats().promotions == s0.promotions && !dl.passed();) r.dispatch();
+    r.settle();                                          /* the source pool slot comes back */
+    REQUIRE_EQ(m.stats().promotions, s0.promotions + 1);
+    REQUIRE(!m.on_file_tier({u}));
+    void* const slab_home = r.addr(u);
+    REQUIRE(slab_home != nullptr);
+    CHECK(slab_home != pool_home);                       /* served from the slab now */
+    CHECK(r.in_shadow(slab_home));                       /* in a slot that held the pattern */
+    CHECK(r.pub(u) == Pub::Bytes);                       /* copied from its pool bytes */
+    REQUIRE(r.poison_pool_slot(u, pool_home));           /* the slot it left, now free */
+    for (int32_t v : r.pooled)
+        if (v != u) REQUIRE(r.pub(v) == Pub::Bytes);
+
+    r.dispatch();
+    REQUIRE_EQ(m.issue(Swap{-1, u}, &r.h), RAD_OK);      /* back to the pool: a D2H, not a drop */
+    for (Deadline dl; m.stats().demotions == s0.demotions && !dl.passed();) r.dispatch();
+    r.settle();
+    REQUIRE_EQ(m.stats().demotions, s0.demotions + 1);
+    CHECK_EQ(m.stats().dropped, s0.dropped);             /* the slab's bytes were copied out */
+    CHECK(!m.on_file_tier({u}));
+    void* const back = r.addr(u);
+    REQUIRE(back != nullptr);
+    CHECK(back == pool_home);                            /* the pool's one free slot */
+    CHECK(r.pub(u) == Pub::Bytes);                       /* copied from its slab bytes */
+
+    for (const std::vector<int32_t>* set : { &r.resident, &r.pooled })
+        for (int32_t v : *set) CHECK(r.pub(v) == Pub::Bytes);
+    CHECK(m2_counters_zero(m.protect_counters()));       /* nothing refused, nothing at risk */
+    CHECK_EQ(m.stats().ssd_reads, s0.ssd_reads);
+    CHECK_EQ(m.stats().ssd_bytes, s0.ssd_bytes);
+    CHECK(m.fully_backed());
+}
+
+/* The reference for the seed guard: why a copyless layout's unseeded host copy is not a copy. A
+ * copyless resident R whose pool slot the plan funded is loaded into its slab only, as the
+ * engine's load leaves it before seed_host_copies. Its pool slot is filled with a known 0xA5
+ * pattern. With the policy off, a swap demoting R is a drop (Mover::drop): R is published at that
+ * pool slot and its slab slot is given back, so what it serves is the pattern, not its weights.
+ * The drop is the one Mover::issue and drop_slab take for any unit holding both slots. */
+TEST(copy_protection_off_drops_an_unseeded_copyless_resident_onto_an_empty_host_copy) {
+    M2PathRig r;
+    M2_COPYLESS_RIG(r, "place_test_m2_unseeded_ref.rad");
+    Mover& m = r.rig.m;
+    REQUIRE(!m.copy_protection());
+    REQUIRE(!m.host_copies_seeded());
+    const int32_t rc = r.funded.front();
+    void* const slab_home = r.addr(rc);
+    REQUIRE(slab_home != nullptr);
+    REQUIRE(r.pub(rc) == Pub::Bytes);                    /* its weights, in its slab slot only */
+    char* const copy = r.pool_unit_ptr(rc);
+    REQUIRE(copy != nullptr || !"the pooled units do not place one pool base");
+    REQUIRE((void*)copy != slab_home);
+    REQUIRE(r.poison_pool_slot(rc));
+    for (int32_t v : r.pooled) REQUIRE(r.pub(v) == Pub::Bytes);   /* only R's slot was filled */
+    const MoverStats s0 = m.stats();
+
+    r.dispatch();
+    REQUIRE_EQ(m.issue(Swap{-1, rc}, &r.h), RAD_OK);
+    CHECK_EQ(m.stats().demotions, s0.demotions + 1);
+    CHECK_EQ(m.stats().dropped, s0.dropped + 1);         /* a copyless drop: nothing copied */
+    CHECK(r.addr(rc) == (void*)copy);                    /* published at its host copy */
+    CHECK(r.pub(rc) == Pub::Other);                      /* which holds the pattern, not R */
+    for (int32_t v : r.pooled) CHECK(r.pub(v) == Pub::Bytes);
+    CHECK(m2_counters_zero(m.protect_counters()));
+}
+
+/* The guard and the proven case. The same copyless layout is fully backed, but before its host
+ * copies are seeded the policy refuses it (RAD_E_STATE), with host_copies_seeded() false as the
+ * reason and nothing counted. R's pool slot is filled with 0xA5 first, so the bytes found there
+ * later can only have come from the seed. Once seed_host_copies succeeds the policy engages, and
+ * the moves that trust the pool slot keep R's bytes: a protected swap drops R onto that slot,
+ * where it serves its container bytes; R is promoted back (its copy kept for life) into a slab
+ * slot filled with the pattern beforehand; and a protected park returns R's slab slot while R
+ * serves the same bytes from the pool slot again. No model-file read happens. */
+TEST(copy_protection_refuses_a_copyless_layout_until_its_host_copies_are_seeded) {
+    M2PathRig r;
+    M2_COPYLESS_RIG(r, "place_test_m2_seeded.rad");
+    Mover& m = r.rig.m;
+    const int32_t rc = r.funded.front();
+    REQUIRE(m.fully_backed());                           /* coverage is not why it refuses */
+    CHECK(!m.host_copies_seeded());
+    CHECK_EQ(m.set_copy_protection(true), RAD_E_STATE);
+    CHECK(!m.copy_protection());
+    CHECK(m2_counters_zero(m.protect_counters()));
+    void* const slab_home = r.addr(rc);
+    REQUIRE(slab_home != nullptr);
+    REQUIRE(r.pub(rc) == Pub::Bytes);
+    char* const copy = r.pool_unit_ptr(rc);
+    REQUIRE(copy != nullptr || !"the pooled units do not place one pool base");
+    REQUIRE((void*)copy != slab_home);
+    REQUIRE(r.poison_pool_slot(rc));
+    REQUIRE(r.poison_shadow_slots() || !"the residents do not place one slab base");
+    for (const std::vector<int32_t>* set : { &r.resident, &r.pooled })
+        for (int32_t v : *set) REQUIRE(r.pub(v) == Pub::Bytes);   /* only free slots filled */
+    const MoverStats s0 = m.stats();
+
+    REQUIRE_EQ(m.seed_host_copies(), RAD_OK);
+    CHECK(m.host_copies_seeded());
+    REQUIRE_EQ(m.set_copy_protection(true), RAD_OK);
+    REQUIRE(m.copy_protection());
+
+    r.dispatch();
+    REQUIRE_EQ(m.issue(Swap{-1, rc}, &r.h), RAD_OK);     /* a drop onto the seeded copy */
+    CHECK_EQ(m.stats().demotions, s0.demotions + 1);
+    CHECK_EQ(m.stats().dropped, s0.dropped + 1);
+    CHECK(r.addr(rc) == (void*)copy);
+    CHECK(r.pub(rc) == Pub::Bytes);                      /* the seed's bytes, not the pattern */
+    r.settle();                                          /* its slab slot comes back */
+    REQUIRE(r.poison(static_cast<char*>(slab_home) - r.p.units[(size_t)rc].offset.front(),
+                     r.p.classes[(size_t)r.klass].stride));   /* every free slab slot: pattern */
+
+    r.dispatch();
+    REQUIRE_EQ(m.issue(Swap{rc, -1}, &r.h), RAD_OK);     /* promoted back; the copy is kept */
+    for (Deadline dl; m.stats().promotions == s0.promotions && !dl.passed();) r.dispatch();
+    r.settle();
+    REQUIRE_EQ(m.stats().promotions, s0.promotions + 1);
+    void* const slab_again = r.addr(rc);
+    REQUIRE(slab_again != nullptr);
+    CHECK(slab_again != (void*)copy);
+    CHECK(slab_again == slab_home || r.in_shadow(slab_again));   /* a slot that held the pattern */
+    CHECK(r.pub(rc) == Pub::Bytes);                      /* copied from the seeded host copy */
+
+    std::vector<std::pair<const void*, int64_t>> ranges;
+    CHECK_OK(m.drop_slab(&r.h, &ranges));
+    CHECK(r.addr(rc) == (void*)copy);                    /* the park serves its host copy */
+    CHECK(M2PathRig::freed(ranges, slab_again));         /* and gave its slab slot back */
+    CHECK(r.pub(rc) == Pub::Bytes);
+    for (int32_t v : r.pooled) CHECK(r.pub(v) == Pub::Bytes);
+    const Mover::ProtectCounters pc = m.protect_counters();
+    CHECK_EQ(pc.hot_drops_refused + pc.victims_refused + pc.deposits_to_buffer, (uint64_t)0);
+    CHECK_EQ(pc.stage_file_units, (uint64_t)0);
+    CHECK_EQ(m.stats().ssd_reads, s0.ssd_reads);
+    CHECK_EQ(m.stats().ssd_bytes, s0.ssd_bytes);
+    CHECK(m.fully_backed());
+}
+
+/* A protected full pool relabels a victim the RAM store backs. A protected promotion frees one
+ * plan pool slot (the classic model gives the source slot back after its quarantine); a cold
+ * file-tier unit F1 is deposited there from the RAM store; then a warmer unit F2 of an earlier
+ * layer finds the pool full. Every unbacked pooled unit outside the protected layers is passed
+ * over, F1 is relabelled (evictions_backed), and F1's next route is served from the RAM store.
+ * No model-file read happens, the trace reconciles, and the promoted unit keeps its bytes. */
+TEST(copy_protection_relabels_only_a_ram_backed_pool_victim_and_serves_it_from_ram) {
+    M2PathRig r;
+    M2_PATH_RIG(r, "place_test_m2p_relabel.rad");
+    Mover& m = r.rig.m;
+    REQUIRE(m.fully_backed());
+    REQUIRE_EQ(m.set_copy_protection(true), RAD_OK);
+    REQUIRE_EQ(m.enable_residency_trace(4096, r.p.rank), RAD_OK);
+    ResidencyTrace* t = m.residency_trace();
+    REQUIRE(t != nullptr);
+    const XCounters base = m.xtrace_counters();
+    const MoverStats s0 = m.stats();
+
+    /* F2 in the lowest layer with file-tier units, F1 in a later one: at F2's trigger F1's layer
+     * is neither read, held in the other buffer, nor running. */
+    int32_t lo = INT32_MAX;
+    for (int32_t u : r.file) lo = std::min(lo, r.layer(u));
+    int32_t f1 = -1, f2 = -1;
+    for (int32_t u : r.file) {
+        if (f2 < 0 && r.layer(u) == lo) f2 = u;
+        if (f1 < 0 && r.layer(u) > lo) f1 = u;
+    }
+    REQUIRE(f1 >= 0 && f2 >= 0);
+    const int32_t pu = r.pooled.front();
+
+    r.dispatch();
+    REQUIRE_EQ(m.issue(Swap{pu, -1}, &r.h), RAD_OK);
+    for (Deadline dl; m.stats().promotions == s0.promotions && !dl.passed();) r.dispatch();
+    r.settle();                                          /* the source pool slot comes back */
+    REQUIRE_EQ(m.stats().promotions, s0.promotions + 1);
+    CHECK(r.pub(pu) == Pub::Bytes);                      /* its slab copy, from its pool bytes */
+
+    r.dispatch();
+    r.route_only(f1);                                    /* cold: no admission, a deposit */
+    r.settle();
+    REQUIRE_EQ(m.stats().ssd_deposits, s0.ssd_deposits + 1);
+    REQUIRE(!m.on_file_tier({f1}));
+    CHECK(r.pub(f1) == Pub::Bytes);                      /* in the freed pool slot */
+
+    r.heat(f2, 3);                                       /* warmer than F1, below admission */
+    r.dispatch();
+    {
+        int32_t rt[M2PathRig::L][4] = {};
+        rt[r.layer(f2)][r.expert(f2)] = 3;
+        r.pass(rt, [&](int l) {
+            if (l != r.layer(f2)) return;
+            CHECK(r.pub(f2) == Pub::Bytes);              /* through the buffer, from RAM */
+            CHECK(r.pub(f1) == Pub::Zeros);              /* relabelled: the zero region */
+        });
+    }
+    const Mover::ProtectCounters pc = m.protect_counters();
+    CHECK_EQ(pc.evictions_backed, (uint64_t)1);
+    CHECK_EQ(pc.deposits_to_buffer, (uint64_t)0);        /* a safe victim was found */
+    CHECK_EQ(pc.hot_drops_refused + pc.slab_drops_kept + pc.stage_file_units, (uint64_t)0);
+    CHECK_EQ(m.stats().pool_evictions, s0.pool_evictions + 1);
+    CHECK(m.on_file_tier({f1}));
+    for (int32_t u : r.pooled)                           /* no unbacked unit lost its slot */
+        if (u != pu) CHECK(!m.on_file_tier({u}));
+    CHECK(m.fully_backed());
+
+    r.settle();
+    r.dispatch();
+    r.route_only(f1);                                    /* back, from the RAM store */
+    r.settle();
+
+    const MoverStats st = m.stats();
+    CHECK_EQ(st.ssd_reads, s0.ssd_reads);                /* zero post-load model-file reads */
+    CHECK_EQ(st.ssd_bytes, s0.ssd_bytes);
+    CHECK(st.ram_weights > s0.ram_weights);
+    CHECK(r.pub(pu) == Pub::Bytes);
+    for (int32_t u : r.pooled)
+        if (u != pu) CHECK(r.pub(u) == Pub::Bytes);
+    const XTotals x = t->totals();
+    CHECK_EQ(x.file_reads, (uint64_t)0);
+    CHECK_EQ(x.transitions[(size_t)XKind::PoolEvict], (uint64_t)1);
+    CHECK(x.ram_after_evict > 0);                        /* the relabel cost no drive read */
+    CHECK_EQ(x.reads_backed_victim + x.reads_unbacked_victim, (uint64_t)0);
+    CHECK_EQ(x.ram_copies, st.ram_weights - base.ram_weights);
+    CHECK(t->reconcile(m.xtrace_counters(), base).ok());
+    CHECK(m.fully_backed());
+}
+
+/* A protected hot cache: a RAM-held unit heated past the admission bar is read into a slab slot
+ * from the RAM store, dropped by a swap onto its RAM copy (hot_drops_backed), and read back from
+ * RAM. At park its slot is given back (slab_drops_backed) while every resident, whose slot is its
+ * only in-memory copy, stays charged, published and outside the free ranges (slab_drops_kept).
+ * No model-file read happens at any point. */
+TEST(copy_protection_drops_and_parks_only_ram_backed_slab_units) {
+    M2PathRig r;
+    M2_PATH_RIG(r, "place_test_m2p_hot.rad");
+    Mover& m = r.rig.m;
+    REQUIRE_EQ(m.set_copy_protection(true), RAD_OK);
+    REQUIRE_EQ(m.enable_residency_trace(4096, r.p.rank), RAD_OK);
+    ResidencyTrace* t = m.residency_trace();
+    REQUIRE(t != nullptr);
+    const XCounters base = m.xtrace_counters();
+    const MoverStats s0 = m.stats();
+    const int32_t fh = r.file.front();
+    std::vector<void*> home;
+    for (int32_t u : r.resident) home.push_back(r.addr(u));
+
+    r.heat(fh, 20);                                      /* past HeatParams::admit_heat (8) */
+    r.dispatch();
+    r.route_only(fh);
+    r.settle();
+    REQUIRE_EQ(m.stats().ssd_promotions, s0.ssd_promotions + 1);   /* admitted to a slab slot */
+    REQUIRE(!m.on_file_tier({fh}));
+    void* const slot = r.addr(fh);
+    CHECK(slot != nullptr);
+    CHECK(r.pub(fh) == Pub::Bytes);
+
+    r.dispatch();
+    CHECK_OK(m.issue(Swap{-1, fh}, &r.h));
+    Mover::ProtectCounters pc = m.protect_counters();
+    CHECK_EQ(pc.hot_drops_backed, (uint64_t)1);
+    CHECK_EQ(pc.hot_drops_refused, (uint64_t)0);
+    CHECK_EQ(m.stats().demotions, s0.demotions + 1);
+    CHECK(m.on_file_tier({fh}));
+    CHECK(r.pub(fh) == Pub::Null);                       /* its slot is no longer named */
+    r.settle();
+    CHECK(!r.h.busy(fh));
+
+    r.dispatch();
+    r.route_only(fh);                                    /* admitted again, from RAM */
+    r.settle();
+    REQUIRE(!m.on_file_tier({fh}));
+    CHECK(r.pub(fh) == Pub::Bytes);
+
+    std::vector<std::pair<const void*, int64_t>> ranges;
+    CHECK_OK(m.drop_slab(&r.h, &ranges));
+    pc = m.protect_counters();
+    CHECK_EQ(pc.slab_drops_backed, (uint64_t)1);
+    CHECK_EQ(pc.slab_drops_kept, (uint64_t)r.resident.size());
+    CHECK(m.on_file_tier({fh}));
+    for (size_t k = 0; k < r.resident.size(); ++k) {
+        const int32_t u = r.resident[k];
+        CHECK(!m.on_file_tier({u}));
+        CHECK(r.addr(u) == home[k]);
+        CHECK(!M2PathRig::freed(ranges, home[k]));
+        CHECK(r.pub(u) == Pub::Bytes);
+    }
+    CHECK(m.fully_backed());
+
+    r.dispatch();
+    r.route_only(fh);                                    /* after the park, from RAM */
+    r.settle();
+    const MoverStats st = m.stats();
+    CHECK_EQ(st.ssd_reads, s0.ssd_reads);
+    CHECK_EQ(st.ssd_bytes, s0.ssd_bytes);
+    pc = m.protect_counters();
+    CHECK_EQ(pc.victims_refused + pc.stage_file_units, (uint64_t)0);
+    const XTotals x = t->totals();
+    CHECK_EQ(x.file_reads, (uint64_t)0);
+    CHECK_EQ(x.transitions[(size_t)XKind::HotDrop], (uint64_t)1);
+    CHECK_EQ(x.transitions[(size_t)XKind::SlabDrop], (uint64_t)1);
+    CHECK(t->reconcile(m.xtrace_counters(), base).ok());
+}
+
+/* The same park with the policy off (the reference): a resident whose slot is its only in-memory
+ * copy is given back to the file tier, and its next route reads the model file. This is the
+ * reread the protected park keeps. */
+TEST(copy_protection_off_parks_a_resident_onto_the_file_and_rereads_it) {
+    M2PathRig r;
+    M2_PATH_RIG(r, "place_test_m2p_park_ref.rad");
+    Mover& m = r.rig.m;
+    REQUIRE(!m.copy_protection());
+    const int32_t r0 = r.resident.front();
+    const void* const home = r.addr(r0);
+    r.dispatch();
+    std::vector<std::pair<const void*, int64_t>> ranges;
+    CHECK_OK(m.drop_slab(&r.h, &ranges));
+    REQUIRE(m.on_file_tier({r0}));
+    CHECK(M2PathRig::freed(ranges, home));
+    const uint64_t reads0 = m.stats().ssd_reads;
+    r.dispatch();
+    r.route_only(r0);                                    /* the container's bytes, re-read */
+    CHECK(m.stats().ssd_reads > reads0);
+    CHECK(m2_counters_zero(m.protect_counters()));
+}
+
+/* A hot unit whose slot is its last in-memory copy is never dropped under the policy. With the
+ * policy off, a full pool relabels an unbacked pooled unit X and X's next hot route admits it into
+ * a slab slot from the model file. Its slot is now its only copy and the layout is fully backed
+ * again, so the policy engages. A swap demoting X is then refused (hot_drops_refused), and a park
+ * keeps X's slot (slab_drops_kept); X stays published with its bytes, its slot is not handed back,
+ * and nothing is read from the file once the policy is on. */
+TEST(copy_protection_refuses_to_drop_or_park_a_hot_unit_whose_slot_is_its_last_copy) {
+    M2PathRig r;
+    M2_PATH_RIG(r, "place_test_m2p_refuse.rad");
+    Mover& m = r.rig.m;
+    REQUIRE(!m.copy_protection());
+    int32_t hi = -1;
+    for (int32_t u : r.file) hi = std::max(hi, r.layer(u));
+    int32_t f2 = -1;
+    for (int32_t u : r.file)
+        if (f2 < 0 && r.layer(u) == hi) f2 = u;
+    REQUIRE(f2 >= 0);
+
+    r.heat(f2, 3);
+    r.dispatch();
+    r.route_only(f2, 3);                                 /* the reference relabel */
+    r.settle();
+    int32_t x = -1;
+    for (int32_t u : r.pooled)
+        if (x < 0 && m.on_file_tier({u})) x = u;
+    REQUIRE(x >= 0 || !"the reference relabel took no pooled unit in this layout");
+
+    r.heat(x, 20);
+    r.dispatch();
+    r.route_only(x);                                     /* admitted hot, read from the file */
+    r.settle();
+    REQUIRE(!m.on_file_tier({x}));
+    void* const slot = r.addr(x);
+    REQUIRE(slot != nullptr);
+    REQUIRE(m.fully_backed());
+    REQUIRE_EQ(m.set_copy_protection(true), RAD_OK);
+    const MoverStats s1 = m.stats();
+
+    r.dispatch();
+    r.h.set_busy(x, true);                               /* as HeatEngine::step marks a victim */
+    CHECK_EQ(m.issue(Swap{-1, x}, &r.h), RAD_E_FULL);
+    Mover::ProtectCounters pc = m.protect_counters();
+    CHECK_EQ(pc.hot_drops_refused, (uint64_t)1);
+    CHECK_EQ(pc.hot_drops_backed, (uint64_t)0);
+    CHECK_EQ(m.stats().demotions, s1.demotions);
+    CHECK(!r.h.busy(x));                                 /* a refused half is not left busy */
+    CHECK(r.addr(x) == slot);
+    CHECK(r.pub(x) == Pub::Bytes);
+
+    std::vector<std::pair<const void*, int64_t>> ranges;
+    CHECK_OK(m.drop_slab(&r.h, &ranges));
+    pc = m.protect_counters();
+    CHECK_EQ(pc.slab_drops_kept, (uint64_t)r.resident.size() + 1);
+    CHECK_EQ(pc.slab_drops_backed, (uint64_t)0);
+    CHECK(!m.on_file_tier({x}));
+    CHECK(r.addr(x) == slot);
+    CHECK(!M2PathRig::freed(ranges, slot));
+    CHECK(r.pub(x) == Pub::Bytes);
+    CHECK(m.fully_backed());
+    CHECK_EQ(m.stats().ssd_reads, s1.ssd_reads);
+    CHECK_EQ(m.stats().ssd_bytes, s1.ssd_bytes);
+}
+
+/* The protected swap-stage source. No production caller hands a RAM-held routed unit to
+ * start_stage or stage_layer_unit (the exact prefetch schedules only non-routed units, the layer
+ * stager only dense ones, and the RAM store holds only routed ones), so this case enters through
+ * the exact prefetch by appending schedule entries for the RAM-held units to the plan the mover
+ * reads (Mover keeps a pointer to it). Everything after that is the production path: start_stage,
+ * resolve_stage_source's RAM branch and its ring fence, the slab copy, retire and release. The
+ * ring has RAD_PLACE_FILE_STAGE_SLOTS (4) slots; cycles run until at least nine RAM stages have
+ * gone through it (two wraps), every staged unit's slab bytes are compared with the container each
+ * cycle, and no model-file read happens. The same cycles with the policy off read the drive and
+ * land the same bytes. */
+TEST(copy_protection_stages_ram_backed_units_from_the_store_across_ring_wraps) {
+    for (int arm = 0; arm < 2; ++arm) {
+        const bool protect = arm == 0;
+        M2PathRig r;
+        M2_PATH_RIG(r, protect ? "place_test_m2p_stage.rad" : "place_test_m2p_stage_ref.rad");
+        Mover& m = r.rig.m;
+        if (protect) REQUIRE_EQ(m.set_copy_protection(true), RAD_OK);
+        REQUIRE(r.p.prefetch.empty());
+        int32_t last = 0;
+        for (int32_t u : r.file) {
+            r.p.prefetch.push_back(Plan::Prefetch{0, u});
+            last = std::max(last, r.p.units[(size_t)u].last_use_op);
+        }
+        REQUIRE(last >= 0);
+        const MoverStats s0 = m.stats();
+        uint64_t staged = 0, weights = 0, wbytes = 0, ubytes = 0;
+        /* Every weight of each staged unit settled: the copy into its slab slot has landed. */
+        auto landed = [&]() {
+            for (int32_t u : r.file) {
+                if (m.on_file_tier({u})) continue;
+                for (rad_weight w : r.p.units[(size_t)u].weights) {
+                    const WeightSlot* sl = m.residency()->lookup(w);
+                    if (!sl || !sl->ptr || sl->ready != nullptr) return false;
+                }
+            }
+            return true;
+        };
+        for (int cycle = 0; cycle < 16 && staged < 9; ++cycle) {
+            r.dispatch();
+            const uint64_t pre = m.stats().prefetched;
+            CHECK_OK(m.prefetch_to_op(0));               /* rewinds: the schedule's prefix */
+            uint64_t now = 0;
+            for (int32_t u : r.file) {
+                if (m.on_file_tier({u})) continue;       /* staged units sit in a slab slot */
+                ++now;
+                ubytes += (uint64_t)r.p.units[(size_t)u].bytes;
+                for (rad_weight w : r.p.units[(size_t)u].weights)
+                    if (r.f.prog.weights[w].stored_bytes > 0) {
+                        ++weights;
+                        wbytes += (uint64_t)r.f.prog.weights[w].stored_bytes;
+                    }
+            }
+            CHECK_EQ(m.stats().prefetched - pre, now);
+            REQUIRE(now > 0 || !"no slab slot came back for the next cycle");
+            staged += now;
+            for (Deadline dl; !landed() && !dl.passed();) r.dispatch();
+            REQUIRE(landed());
+            for (int32_t u : r.file)                     /* the slab bytes are the container's */
+                if (!m.on_file_tier({u})) CHECK(r.pub(u) == Pub::Bytes);
+            CHECK_OK(m.prefetch_to_op(last + 1));        /* past the last use: released */
+            r.settle();
+            for (int32_t u : r.file) CHECK(m.on_file_tier({u}));
+        }
+        REQUIRE(staged >= 9);                            /* two wraps of the four-slot ring */
+        const MoverStats st = m.stats();
+        const Mover::ProtectCounters pc = m.protect_counters();
+        if (protect) {
+            CHECK_EQ(pc.stage_ram_units, staged);
+            CHECK_EQ(pc.stage_file_units, (uint64_t)0);
+            CHECK_EQ(st.ssd_reads, s0.ssd_reads);        /* zero model-file reads */
+            CHECK_EQ(st.ssd_bytes, s0.ssd_bytes);
+            CHECK_EQ(st.ram_weights - s0.ram_weights, weights);
+            CHECK_EQ(st.ram_bytes - s0.ram_bytes, wbytes);
+        } else {
+            CHECK(m2_counters_zero(pc));
+            CHECK_EQ(st.ssd_reads - s0.ssd_reads, staged);   /* one drive read a stage */
+            CHECK_EQ(st.ssd_bytes - s0.ssd_bytes, ubytes);
+            CHECK_EQ(st.ram_weights, s0.ram_weights);
+        }
+        CHECK_EQ(st.prefetched - s0.prefetched, staged);
+        CHECK(m.fully_backed());
+    }
+}
+
+/* Recall and park under the policy: the donor recall path never drops a unit without a copy, so
+ * the policy changes nothing there. A donation, a recall that moves the donor, and a park all run
+ * with the policy on, every unit's stamped bytes stay where its table entry says, and no counter
+ * of the policy moves. */
+TEST(copy_protection_leaves_a_recall_and_a_park_of_a_vram_and_pool_layout_unchanged) {
+    LoanRig r(24);
+    r.turnover = 2;
+    CHECK_OK(r.build());
+    REQUIRE(r.m.fully_backed());
+    REQUIRE_EQ(r.m.set_copy_protection(true), RAD_OK);
+    CHECK_OK(donate_once(r));
+    CHECK_EQ(r.m.stats().donated, (uint64_t)1);
+    int bad = 0;
+    CHECK_OK(stamp_units(r, true, &bad));
+    CHECK_EQ(bad, 0);
+
+    CHECK_OK(r.m.reclaim(Mover::kLendKV, 0, &r.h));
+    CHECK_EQ(r.m.stats().relocated, (uint64_t)1);
+    CHECK_EQ(r.m.stats().stranded, (uint64_t)0);
+    CHECK_EQ(r.m.loan_held(Mover::kLendKV), (int64_t)0);
+    for (int32_t u = 0; u < (int32_t)r.hf.plan.units.size(); ++u)
+        CHECK(!r.loan.inside(r.addr(u)));
+    CHECK_OK(stamp_units(r, true, &bad));
+    CHECK_EQ(bad, 0);
+    CHECK(r.m.fully_backed());
+
+    std::vector<std::pair<const void*, int64_t>> ranges;
+    CHECK_OK(r.m.drop_slab(&r.h, &ranges));
+    CHECK_OK(stamp_units(r, true, &bad));
+    CHECK_EQ(bad, 0);
+    CHECK(m2_counters_zero(r.m.protect_counters()));
+    CHECK(r.m.fully_backed());
+}
+
+/* ---- BRT M2 control: deposits off, heat on -------------------------------------------------------
+ * The separate deposits-disabled, heat-enabled control (Mover::set_no_deposit_control) is the M2
+ * protection with no pool deposit of a file-tier read, and so no relabel made for one. It is never
+ * the candidate. These cases run it on the M2 fixtures with the container's bytes: its eligibility
+ * is M2's, it withholds exactly the deposit path (each withheld read counted), heat moves still run
+ * and land real weight bytes, and a fully backed layout reads no model file. The matched case runs
+ * the candidate and the control on the same reachable layout and sequence. Each case builds a fresh
+ * Mover; the only skip is the O_DIRECT one. */
+TEST(no_deposit_control_is_off_unless_asked_and_shares_the_protection_eligibility) {
+    {
+        Mover m;
+        CHECK(!m.no_deposit_control());
+        CHECK_EQ(m.set_no_deposit_control(true), RAD_E_INVAL);   /* no plan bound yet */
+        CHECK(!m.no_deposit_control());
+        CHECK(!m.copy_protection());
+        CHECK_EQ(m.protect_counters().deposits_withheld, (uint64_t)0);
+    }
+    M2PathRig r;
+    M2_COPYLESS_RIG(r, "place_test_m2n_gate.rad");
+    Mover& m = r.rig.m;
+    REQUIRE(m.fully_backed());
+    REQUIRE(!m.host_copies_seeded());
+    CHECK_EQ(m.set_no_deposit_control(true), RAD_E_STATE);   /* M2's seed guard, unchanged */
+    CHECK(!m.no_deposit_control());
+    CHECK(!m.copy_protection());
+    REQUIRE_EQ(m.seed_host_copies(), RAD_OK);
+    REQUIRE_EQ(m.set_no_deposit_control(true), RAD_OK);
+    CHECK(m.no_deposit_control());
+    CHECK(m.copy_protection());                              /* the protection runs under it */
+    CHECK_EQ(m.set_copy_protection(true), RAD_OK);           /* the candidate: deposits back on */
+    CHECK(m.copy_protection());
+    CHECK(!m.no_deposit_control());
+    REQUIRE_EQ(m.set_no_deposit_control(true), RAD_OK);
+    CHECK_EQ(m.set_no_deposit_control(false), RAD_OK);       /* off: the reference policy */
+    CHECK(!m.no_deposit_control());
+    CHECK(!m.copy_protection());
+    CHECK(m2_counters_zero(m.protect_counters()));
+    CHECK_EQ(m.protect_counters().deposits_withheld, (uint64_t)0);
+}
+
+/* Partial coverage refuses the control as it refuses the candidate, and the replay then deposits,
+ * evicts and rereads exactly as the reference never asked for anything. */
+TEST(no_deposit_control_declines_partial_coverage_and_changes_nothing) {
+    MoverStats ref{};
+    {
+        FileCacheRig r;
+        M2_RIG(r, "place_test_m2n_partial_ref.rad", kM2PartialRamMib);
+        REQUIRE(r.p.disk_units > 0 && r.p.ram_units > 0);
+        m2_replay(r);
+        ref = r.rig.m.stats();
+    }
+    CHECK(ref.pool_evictions > 0);                       /* the reference ran the deposit path */
+    FileCacheRig r;
+    M2_RIG(r, "place_test_m2n_partial.rad", kM2PartialRamMib);
+    Mover& m = r.rig.m;
+    CHECK(!m.fully_backed());
+    CHECK_EQ(m.set_no_deposit_control(true), RAD_E_STATE);
+    CHECK(!m.no_deposit_control());
+    CHECK(!m.copy_protection());
+    m2_replay(r);
+    const MoverStats st = m.stats();
+    CHECK_EQ(st.pool_evictions, ref.pool_evictions);
+    CHECK_EQ(st.ssd_deposits, ref.ssd_deposits);
+    CHECK_EQ(st.ssd_reads, ref.ssd_reads);
+    CHECK_EQ(st.ssd_bytes, ref.ssd_bytes);
+    CHECK_EQ(st.ram_weights, ref.ram_weights);
+    CHECK(m2_no_refusals(m.protect_counters()));
+    CHECK_EQ(m.protect_counters().deposits_withheld, (uint64_t)0);
+}
+
+/* The full-pool replay of the M2 cases under the control: layer 1's expert 2 and layer 2's expert 0
+ * each reach the deposit path and are withheld (counted), so no victim is even sought: nothing is
+ * refused, nothing relabelled, layer 0's expert 0 never leaves its pool slot, and both reads come
+ * from the RAM store through the layer buffer. No model-file read happens and the trace reconciles. */
+TEST(no_deposit_control_keeps_the_last_copy_and_reads_no_file_in_the_full_pool_replay) {
+    FileCacheRig r;
+    M2_RIG(r, "place_test_m2n_backed.rad", kM2BackedRamMib);
+    Mover& m = r.rig.m;
+    REQUIRE(m.fully_backed());
+    REQUIRE(!m.no_deposit_control());                    /* off until asked */
+    REQUIRE_EQ(m.set_no_deposit_control(true), RAD_OK);
+    REQUIRE(m.no_deposit_control());
+    REQUIRE(m.copy_protection());
+    REQUIRE_EQ(m.enable_residency_trace(4096, r.p.rank), RAD_OK);
+    ResidencyTrace* t = m.residency_trace();
+    REQUIRE(t != nullptr);
+    const XCounters base = m.xtrace_counters();
+    const MoverStats s0 = m.stats();
+    void* const home00 = r.addr(0, 0);
+
+    m2_replay(r);
+
+    const MoverStats st = m.stats();
+    const Mover::ProtectCounters pc = m.protect_counters();
+    CHECK_EQ(pc.deposits_withheld, (uint64_t)2);
+    CHECK_EQ(pc.victims_refused, (uint64_t)0);           /* no victim sought for a withheld read */
+    CHECK_EQ(pc.deposits_to_buffer, (uint64_t)0);
+    CHECK_EQ(pc.evictions_backed, (uint64_t)0);
+    CHECK_EQ(st.ssd_deposits, s0.ssd_deposits);
+    CHECK_EQ(st.pool_evictions, s0.pool_evictions);
+    CHECK(r.addr(0, 0) == home00);
+    CHECK(r.pub(0, 0) == Pub::Bytes);
+    CHECK(m.fully_backed());
+    CHECK_EQ(st.ssd_reads, s0.ssd_reads);                /* zero post-load model-file reads */
+    CHECK_EQ(st.ssd_bytes, s0.ssd_bytes);
+    CHECK(st.ram_weights > s0.ram_weights);
+    const XTotals x = t->totals();
+    CHECK_EQ(x.file_reads, (uint64_t)0);
+    CHECK_EQ(x.ram_copies, st.ram_weights - base.ram_weights);
+    CHECK_EQ(x.transitions[(size_t)XKind::Deposit], (uint64_t)0);
+    CHECK_EQ(x.transitions[(size_t)XKind::PoolEvict], (uint64_t)0);
+    CHECK(t->reconcile(m.xtrace_counters(), base).ok());
+}
+
+/* Heat moves run under the control with the container's bytes. A pooled unit is promoted into a
+ * shadow slab slot filled with 0xA5 beforehand; a cold file-tier read is withheld from the pool
+ * slot the promotion gave back; the unit is demoted by a D2H into exactly that slot (no deposit took
+ * it), refilled with the pattern first; a file-tier unit heated past the bar is admitted into a
+ * slab slot from the RAM store and dropped onto its RAM copy; and a park keeps every resident, whose
+ * slot is its only copy. Every move lands real weight bytes and no model file is read. */
+TEST(no_deposit_control_keeps_heat_moves_with_the_container_bytes_and_reads_no_file) {
+    M2PathRig r;
+    M2_PATH_RIG(r, "place_test_m2n_heat.rad");
+    Mover& m = r.rig.m;
+    REQUIRE(m.fully_backed());
+    REQUIRE_EQ(m.set_no_deposit_control(true), RAD_OK);
+    REQUIRE(m.copy_protection());
+    REQUIRE_EQ(m.enable_residency_trace(4096, r.p.rank), RAD_OK);
+    ResidencyTrace* t = m.residency_trace();
+    REQUIRE(t != nullptr);
+    const XCounters base = m.xtrace_counters();
+    const MoverStats s0 = m.stats();
+    const int32_t u = r.pooled.front();
+    const int32_t f = r.file.front();
+    void* const pool_home = r.addr(u);
+    REQUIRE(pool_home != nullptr);
+    REQUIRE(r.pub(u) == Pub::Bytes);
+    REQUIRE(r.poison_shadow_slots() || !"the residents do not place one slab base");
+    std::vector<void*> home;
+    for (int32_t v : r.resident) {
+        REQUIRE(r.pub(v) == Pub::Bytes);
+        home.push_back(r.addr(v));
+    }
+
+    r.dispatch();
+    REQUIRE_EQ(m.issue(Swap{u, -1}, &r.h), RAD_OK);      /* promotion: unchanged by the control */
+    for (Deadline dl; m.stats().promotions == s0.promotions && !dl.passed();) r.dispatch();
+    r.settle();
+    REQUIRE_EQ(m.stats().promotions, s0.promotions + 1);
+    CHECK(r.in_shadow(r.addr(u)));
+    CHECK(r.pub(u) == Pub::Bytes);
+    REQUIRE(r.poison_pool_slot(u, pool_home));           /* the slot it left, now free */
+
+    r.dispatch();
+    r.route_only(f);                                     /* its bytes from RAM, at its trigger */
+    r.settle();
+    CHECK_EQ(m.stats().ssd_deposits, s0.ssd_deposits);   /* the free slot was not taken */
+    CHECK(m.on_file_tier({f}));
+    CHECK_EQ(m.protect_counters().deposits_withheld, (uint64_t)1);
+
+    r.dispatch();
+    REQUIRE_EQ(m.issue(Swap{-1, u}, &r.h), RAD_OK);      /* demotion: a D2H, unchanged */
+    for (Deadline dl; m.stats().demotions == s0.demotions && !dl.passed();) r.dispatch();
+    r.settle();
+    REQUIRE_EQ(m.stats().demotions, s0.demotions + 1);
+    CHECK_EQ(m.stats().dropped, s0.dropped);
+    CHECK(r.addr(u) == pool_home);                       /* the slot no deposit took */
+    CHECK(r.pub(u) == Pub::Bytes);                       /* copied from its slab bytes */
+
+    r.heat(f, 20);                                       /* past HeatParams::admit_heat (8) */
+    r.dispatch();
+    r.route_only(f);                                     /* hot admission, from the RAM store */
+    r.settle();
+    REQUIRE_EQ(m.stats().ssd_promotions, s0.ssd_promotions + 1);
+    REQUIRE(!m.on_file_tier({f}));
+    CHECK(r.pub(f) == Pub::Bytes);
+    r.dispatch();
+    CHECK_OK(m.issue(Swap{-1, f}, &r.h));                /* a hot drop onto its RAM copy */
+    CHECK(m.on_file_tier({f}));
+    r.settle();
+
+    std::vector<std::pair<const void*, int64_t>> ranges;
+    CHECK_OK(m.drop_slab(&r.h, &ranges));
+    const Mover::ProtectCounters pc = m.protect_counters();
+    CHECK_EQ(pc.hot_drops_backed, (uint64_t)1);
+    CHECK_EQ(pc.slab_drops_kept, (uint64_t)r.resident.size());
+    for (size_t k = 0; k < r.resident.size(); ++k) {
+        CHECK(r.addr(r.resident[k]) == home[k]);
+        CHECK(!M2PathRig::freed(ranges, home[k]));
+        CHECK(r.pub(r.resident[k]) == Pub::Bytes);
+    }
+    for (int32_t v : r.pooled) CHECK(r.pub(v) == Pub::Bytes);
+    CHECK_EQ(pc.deposits_withheld, (uint64_t)1);         /* the admitted read never reached it */
+    CHECK_EQ(pc.victims_refused + pc.deposits_to_buffer + pc.evictions_backed, (uint64_t)0);
+    CHECK_EQ(pc.hot_drops_refused + pc.stage_file_units, (uint64_t)0);
+    const MoverStats st = m.stats();
+    CHECK_EQ(st.ssd_deposits, s0.ssd_deposits);
+    CHECK_EQ(st.pool_evictions, s0.pool_evictions);
+    CHECK_EQ(st.ssd_reads, s0.ssd_reads);                /* zero model-file reads */
+    CHECK_EQ(st.ssd_bytes, s0.ssd_bytes);
+    CHECK(st.ram_weights > s0.ram_weights);
+    const XTotals x = t->totals();
+    CHECK_EQ(x.file_reads, (uint64_t)0);
+    CHECK_EQ(x.transitions[(size_t)XKind::Deposit], (uint64_t)0);
+    CHECK_EQ(x.transitions[(size_t)XKind::PoolEvict], (uint64_t)0);
+    CHECK_EQ(x.transitions[(size_t)XKind::Admit], (uint64_t)1);
+    CHECK_EQ(x.transitions[(size_t)XKind::HotDrop], (uint64_t)1);
+    CHECK_EQ(x.ram_copies, st.ram_weights - base.ram_weights);
+    CHECK(t->reconcile(m.xtrace_counters(), base).ok());
+    CHECK(m.fully_backed());
+}
+
+/* The matched comparison. The candidate (deposits on) and the control run the same layout and
+ * sequence as the M2 relabel case: a pooled unit's promotion frees a pool slot, a cold file-tier
+ * unit F1 is routed, then a warmer F2 of an earlier layer, then F1 again. The candidate deposits F1
+ * into the freed slot and relabels it for F2 (a RAM-backed victim); the control does neither, and
+ * counts each of the three reads withheld. Both promote the same unit, serve every read with the
+ * container's bytes from the RAM store, keep every pooled unit's bytes and read no model file. */
+TEST(no_deposit_control_withholds_only_the_deposit_and_relabel_the_candidate_makes) {
+    MoverStats delta[2] = {};
+    Mover::ProtectCounters pcs[2] = {};
+    for (int arm = 0; arm < 2; ++arm) {
+        const bool control = arm == 1;
+        M2PathRig r;
+        M2_PATH_RIG(r, control ? "place_test_m2n_match_ctl.rad" : "place_test_m2n_match_cand.rad");
+        Mover& m = r.rig.m;
+        REQUIRE(m.fully_backed());
+        REQUIRE_EQ(control ? m.set_no_deposit_control(true) : m.set_copy_protection(true), RAD_OK);
+        REQUIRE(m.copy_protection());
+        REQUIRE(m.no_deposit_control() == control);
+        REQUIRE_EQ(m.enable_residency_trace(4096, r.p.rank), RAD_OK);
+        ResidencyTrace* t = m.residency_trace();
+        REQUIRE(t != nullptr);
+        const XCounters base = m.xtrace_counters();
+        const MoverStats s0 = m.stats();
+        int32_t lo = INT32_MAX;
+        for (int32_t u : r.file) lo = std::min(lo, r.layer(u));
+        int32_t f1 = -1, f2 = -1;
+        for (int32_t u : r.file) {
+            if (f2 < 0 && r.layer(u) == lo) f2 = u;
+            if (f1 < 0 && r.layer(u) > lo) f1 = u;
+        }
+        REQUIRE(f1 >= 0 && f2 >= 0);
+        const int32_t pu = r.pooled.front();
+
+        r.dispatch();
+        REQUIRE_EQ(m.issue(Swap{pu, -1}, &r.h), RAD_OK);
+        for (Deadline dl; m.stats().promotions == s0.promotions && !dl.passed();) r.dispatch();
+        r.settle();
+        REQUIRE_EQ(m.stats().promotions, s0.promotions + 1);
+        CHECK(r.pub(pu) == Pub::Bytes);
+
+        r.dispatch();
+        r.route_only(f1);
+        r.settle();
+        CHECK_EQ(m.stats().ssd_deposits, s0.ssd_deposits + (control ? 0 : 1));
+        CHECK(m.on_file_tier({f1}) == control);
+
+        r.heat(f2, 3);
+        r.dispatch();
+        {
+            int32_t rt[M2PathRig::L][4] = {};
+            rt[r.layer(f2)][r.expert(f2)] = 3;
+            r.pass(rt, [&](int l) {
+                if (l == r.layer(f2)) CHECK(r.pub(f2) == Pub::Bytes);
+            });
+        }
+        CHECK_EQ(m.stats().pool_evictions, s0.pool_evictions + (control ? 0 : 1));
+        CHECK(m.on_file_tier({f1}));                     /* relabelled, or never deposited */
+
+        r.settle();
+        r.dispatch();
+        r.route_only(f1);
+        r.settle();
+
+        CHECK(r.pub(pu) == Pub::Bytes);
+        for (int32_t u : r.pooled)
+            if (u != pu) {
+                CHECK(!m.on_file_tier({u}));             /* no unbacked unit lost its slot */
+                CHECK(r.pub(u) == Pub::Bytes);
+            }
+        for (int32_t u : r.resident) CHECK(r.pub(u) == Pub::Bytes);
+        const MoverStats st = m.stats();
+        delta[arm].promotions = st.promotions - s0.promotions;
+        delta[arm].ssd_deposits = st.ssd_deposits - s0.ssd_deposits;
+        delta[arm].pool_evictions = st.pool_evictions - s0.pool_evictions;
+        delta[arm].ssd_reads = st.ssd_reads - s0.ssd_reads;
+        delta[arm].ssd_bytes = st.ssd_bytes - s0.ssd_bytes;
+        delta[arm].ram_weights = st.ram_weights - s0.ram_weights;
+        pcs[arm] = m.protect_counters();
+        const XTotals x = t->totals();
+        CHECK_EQ(x.file_reads, (uint64_t)0);
+        CHECK_EQ(x.transitions[(size_t)XKind::Deposit], delta[arm].ssd_deposits);
+        CHECK_EQ(x.transitions[(size_t)XKind::PoolEvict], delta[arm].pool_evictions);
+        CHECK_EQ(x.ram_copies, st.ram_weights - base.ram_weights);
+        CHECK(t->reconcile(m.xtrace_counters(), base).ok());
+        CHECK(m.fully_backed());
+    }
+    const MoverStats& cand = delta[0];
+    const MoverStats& ctl = delta[1];
+    CHECK(cand.ssd_deposits >= 1);                       /* the candidate's deposit path ran */
+    CHECK_EQ(cand.pool_evictions, (uint64_t)1);
+    CHECK_EQ(pcs[0].evictions_backed, (uint64_t)1);
+    CHECK_EQ(pcs[0].deposits_withheld, (uint64_t)0);
+    CHECK_EQ(ctl.ssd_deposits, (uint64_t)0);             /* the control's did not */
+    CHECK_EQ(ctl.pool_evictions, (uint64_t)0);
+    CHECK_EQ(pcs[1].evictions_backed, (uint64_t)0);
+    CHECK_EQ(pcs[1].victims_refused + pcs[1].deposits_to_buffer, (uint64_t)0);
+    CHECK_EQ(pcs[1].deposits_withheld, (uint64_t)3);     /* F1, F2, F1 */
+    for (const Mover::ProtectCounters& pc : pcs)
+        CHECK_EQ(pc.hot_drops_refused + pc.slab_drops_kept + pc.stage_file_units, (uint64_t)0);
+    CHECK_EQ(cand.promotions, (uint64_t)1);              /* the same heat move in both */
+    CHECK_EQ(ctl.promotions, (uint64_t)1);
+    CHECK_EQ(cand.ssd_reads + ctl.ssd_reads, (uint64_t)0);   /* neither reads the model file */
+    CHECK_EQ(cand.ssd_bytes + ctl.ssd_bytes, (uint64_t)0);
+    CHECK_EQ(ctl.ram_weights, cand.ram_weights);         /* the same RAM traffic, other homes */
 }
 
 RAD_TEST_MAIN()

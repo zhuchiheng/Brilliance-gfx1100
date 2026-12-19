@@ -144,6 +144,61 @@ try {
   Check ((Has $r.Out 'HIP_VISIBLE_DEVICES=3') -and -not (Has $r.Out 'cards 3 for 1 card')) "HIP_VISIBLE_DEVICES wins over settings.json's cards:`n$($r.Out)"
   $env:HIP_VISIBLE_DEVICES = $null
 
+  # Plain checks stay independent of inventory. Desktop Switch needs the cards a real launch would use.
+  $switchArgs = @('alpha', '-Check', '-SwitchCheck', '-Exe', $exe, '-NoPrompt', '-ApiKey', 'off')
+  $inventory = $env:BRILLIANCE_SERVE_TEST_DEVICES
+  try {
+    $env:BRILLIANCE_SERVE_TEST_DEVICES = '0:33:1,1:6:0'
+    $r = Run @('alpha', '-Check', '-Exe', $exe, '-ApiKey', 'off')
+    Check ($r.Rc -eq 0) "plain check ignores stale saved cards $($r.Out)"
+    $r = Run $switchArgs
+    Check ($r.Rc -ne 0 -and (Has $r.Out 'no HIP device on PCI bus 3')) "stale saved bus refused $($r.Out)"
+    $r = Run ($switchArgs + @('-Bus', '6'))
+    Check ($r.Rc -eq 0) "explicit bus overrides stale saved bus $($r.Out)"
+    $env:HIP_VISIBLE_DEVICES = '1'
+    $r = Run $switchArgs
+    Check ($r.Rc -eq 0) "caller mask wins over saved cards $($r.Out)"
+    $r = Run @('duo', '-Check', '-SwitchCheck', '-Exe', $exe, '-ApiKey', 'off')
+    Check ($r.Rc -ne 0 -and (Has $r.Out 'Switch needs 2')) "mask too small for duo $($r.Out)"
+    $env:HIP_VISIBLE_DEVICES = $null
+    foreach ($bus in '255', '33', '6,6') {
+      $r = Run ($switchArgs + @('-Bus', $bus))
+      Check ($r.Rc -ne 0) "invalid explicit switch bus $bus refused $($r.Out)"
+    }
+    $env:BRILLIANCE_SERVE_TEST_DEVICES = '0:3:0,1:3:0'
+    $r = Run $switchArgs
+    Check ($r.Rc -ne 0 -and (Has $r.Out 'unique discrete')) "ambiguous saved bus refused $($r.Out)"
+    $env:BRILLIANCE_SERVE_TEST_DEVICES = 'none'
+    $r = Run $switchArgs
+    Check ($r.Rc -ne 0) "unavailable HIP inventory refused $($r.Out)"
+    $env:BRILLIANCE_SERVE_TEST_DEVICES = '0:3:-1'
+    $r = Run $switchArgs
+    Check ($r.Rc -ne 0) "unknown device type refused $($r.Out)"
+    $env:BRILLIANCE_SERVE_TEST_DEVICES = $inventory
+    $savedSettings = [IO.File]::ReadAllText($sf)
+    try {
+      WriteText $sf '{"cards":{"1":[0]}}'
+      $r = Run $switchArgs
+      Check ($r.Rc -ne 0 -and (Has $r.Out 'no HIP device on PCI bus 0')) "saved bus zero checked $($r.Out)"
+    } finally { WriteText $sf $savedSettings }
+  } finally {
+    $env:BRILLIANCE_SERVE_TEST_DEVICES = $inventory
+    $env:HIP_VISIBLE_DEVICES = $null
+  }
+
+  # The helper emits a PID without starting a process. This fixture has no patch resolver, so
+  # the file is known but no patch may be inferred from the preset or command line.
+  WriteText "$P\tools\serve-bg.ps1" 'Write-Output 4242; exit 0'
+  $localFile = Join-Path $tmp 'local choice.rad'
+  $launchLog = Join-Path $tmp 'server.log'
+  WriteText $localFile 'fixture'
+  $r = Run @('alpha', '-Model', $localFile, '-Exe', $exe, '-Background', '-Log', $launchLog,
+             '-NoPrompt', '-ApiKey', 'off', '-DesktopGeneration', '7')
+  $identity = $null
+  if (Test-Path -LiteralPath "$launchLog.identity.json") { $identity = ReadJson "$launchLog.identity.json" }
+  Check ($r.Rc -eq 0 -and $r.Out -match '(?m)^4242\s*$' -and $identity.pid -eq 4242 -and
+         $identity.generation -eq 7 -and $identity.model_path -eq $localFile -and $identity.plugin -eq '') "Desktop PID and identity $($r.Out)"
+
   # ============================================================== -Install takes them
   $env:MY_TEST_KEY = 'test-key-value'   # -Install copies env:NAME's value into the service's key file
   $r = Run @('alpha', '-Exe', $exe, '-Install', '-WhatIf', '-Name', 'Brilliance-settings-test-none')
@@ -191,7 +246,9 @@ try {
   Check ($r.Rc -ne 0 -and (Has $r.Out 'never the key itself')) "a key written into settings.json is refused:`n$($r.Out)"
   WriteText $sf '{"cards": {"2": [3]}}'
   $r = Start-WhatIf @('alpha')
-  Check ($r.Rc -ne 0 -and (Has $r.Out 'cards.2 names 1 bus(es); it takes 2')) "a wrong card count is refused:`n$($r.Out)"
+  # Windows PowerShell 5.1 can wrap the error at a space when the package is on a mapped drive.
+  $message = $r.Out -replace '[ \t]*\r?\n[ \t]*', ' '
+  Check ($r.Rc -ne 0 -and (Has $message 'cards.2 names 1 bus(es); it takes 2')) "a wrong card count is refused:`n$($r.Out)"
 
   # ============================================================== -Setup in a console
   Remove-Item $sf

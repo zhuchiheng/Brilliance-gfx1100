@@ -36,13 +36,19 @@
 #include "heat.h"
 #include "planner.h"
 #include "residency_iface.h"
+#include "xtrace.h"
 
 #include <algorithm>
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
+
+#if defined(_WIN32)
+namespace brl::brt { class RankBacking; class RankMoverFile; }
+#endif
 
 namespace rad {
 
@@ -232,7 +238,12 @@ public:
      * whose latency cannot be budgeted. */
     int  open(const std::string& path);
     bool ok() const { return f_.is_open(); }
+#if defined(_WIN32)
+    ~FileTier();
+    void close() noexcept;
+#else
     void close() { f_.close(); }
+#endif
 
     /* One expert-sized read into a pinned buffer. Blocking and counted: a dispatch that meets a
      * file-tier unit stalls until the read returns. This is the cost the plan accepted by putting
@@ -249,6 +260,13 @@ public:
     static int64_t direct_align(int64_t v) { return align_up(v, DirectFile::alignment()); }
 
 private:
+#if defined(_WIN32)
+    friend class Mover;
+    brl::brt::RankMoverFile* owner_ = nullptr;
+    bool direct_reader() const noexcept;
+    bool check_reader(bool handoff = false) noexcept;
+#endif
+    int read_impl(uint64_t offset, int64_t bytes, void* dst, int64_t dst_cap);
     DirectFile f_;
     int64_t    size_ = -1;      /* container size, cached at open */
 };
@@ -370,8 +388,8 @@ struct MoverStats {
      * starved mover from a satisfied one. */
     uint64_t no_record = 0, starved_slab = 0, starved_pool = 0;
     uint64_t quarantined = 0;
-    /* Demotions out of a lent slot that copied nothing (the unit kept its host copy). Also
-     * counted in `demotions`. */
+    /* Demotions that copied nothing, including recall onto an existing host or file-tier
+     * copy. Also counted in `demotions`. */
     uint64_t dropped = 0;
     /* Host copies given to budgeted victims (Mover::donor_slot); donors moved rather than
      * dropped by a recall or shrink; recalls that found no free slot for a donor. */
@@ -497,6 +515,13 @@ class Mover {
 public:
     ~Mover();
     Mover() = default;
+#if defined(_WIN32)
+    // Private TP2 only. Bind once before init. Owner and guard outlive this
+    // Mover, including all worker joins and partial-start destruction.
+    [[nodiscard]] bool bind_threaded_file(brl::brt::RankMoverFile& owner) noexcept;
+    [[nodiscard]] bool bind_threaded_backing(brl::brt::RankBacking& backing) noexcept;
+    [[nodiscard]] bool check_threaded_file() noexcept;
+#endif
     Mover(const Mover&) = delete;
     Mover& operator=(const Mover&) = delete;
 
@@ -646,8 +671,9 @@ public:
     int64_t loan_held(int lender) const;
     int64_t loan(int lender) const { return loan_[lender]; }
 
-    /* set_loan(), completed before returning: units past `amount` are dropped to their host
-     * copies and both streams drained. A host wait, for when the lender needs more than it kept
+    /* set_loan(), completed before returning: drain readers and return or relocate the units
+     * past `amount`. RAD_E_FULL leaves any donor without a safe home charged to the loan.
+     * A host wait, for when the lender needs more than it kept
      * in hand (a request larger than the cache's buffer, a step larger than the arena allows). */
     int     reclaim(int lender, int64_t amount, HeatEngine* heat);
 
@@ -799,6 +825,19 @@ public:
         return (file_vram_ && (i == 0 || i == 1)) ? file_vram_ + i * file_buf_bytes_ : nullptr;
     }
     int64_t file_buffer_bytes() const { return file_vram_ ? file_buf_bytes_ : 0; }
+#if defined(_WIN32)
+    struct FileStaging {
+        const void* slots;
+        int count;
+        int64_t stride;
+        const void* windows;
+        int window_count;
+        const void* zero;
+    };
+    FileStaging file_staging() const noexcept {
+        return {stage_, cfg_.stage_slots, stage_stride_, windows_, n_windows_, zero_region_};
+    }
+#endif
     /* Whether any of `units` is on the file tier now (no slab slot, no pool slot): a layer with
      * none has nothing to read, and its trigger skips the read and the drain it would cost. */
     bool  on_file_tier(const std::vector<int32_t>& units) const;
@@ -856,7 +895,76 @@ public:
     MoverStats stats() const { return stats_.snapshot(); }
     std::string report() const;
 
+    /* ---- BRT M1: residency trace (core/place/xtrace.h) ---------------------------------------
+     * Off unless set: a null trace makes every hook one branch. set_residency_trace takes a trace
+     * the caller owns and has bound (xtrace_units() describes this mover's units for bind());
+     * enable_residency_trace binds one the mover owns (nothrow, capped at
+     * ResidencyTrace::kMaxBytes). BRILLIANCE_XTRACE_EVENTS=N (decimal digits only) at init does the
+     * latter for the plan's rank, and BRILLIANCE_XTRACE_FILE=PATH writes
+     * PATH.p<pid>.s<session>.m<instance>.r<rank>.d<device>.tsv, reconciled against MoverStats,
+     * when the mover is destroyed; an existing file is never overwritten. Changes nothing the
+     * mover places, reads or publishes. */
+    void set_residency_trace(ResidencyTrace* t) { xtrace_ = t; }
+    ResidencyTrace* residency_trace() const { return xtrace_; }
+    std::vector<XUnitDesc> xtrace_units() const;
+    int  enable_residency_trace(size_t capacity, int rank);
+    XCounters xtrace_counters() const;
+
+    /* ---- BRT M2: last in-memory copy protection (private control, off by default) -------------
+     * The engine's private test adapter or a host fixture calls set_copy_protection after
+     * init and, when applicable, build_ram_store. The mover reads no settings itself.
+     * Protection requires a fully backed dynamic plan. Every routed unit must have
+     * an in-memory home (a slab slot, the pinned pool, the static or pageable region, or every
+     * stored weight in the RAM store). Otherwise it refuses with RAD_E_STATE and the reference
+     * policy runs unchanged, so partial coverage, static plans and process-per-card layouts the
+     * caller does not opt in keep today's behaviour. While on, no move gives up a unit's last
+     * in-memory copy: a full pool's relabel victim, a hot-cache drop and a park's slab drop must
+     * each leave every stored weight in a valid home (copy_survives); a deposit that finds no such
+     * victim stages its unit through the layer buffer as before and skips the deposit; a
+     * swap-stage of a RAM-backed unit copies the RAM store instead of reading the container.
+     * Heat moves that keep a copy (VRAM<->pool promotion and demotion, drops onto a kept pool
+     * copy, hot admission and donation) are unchanged. Recall can also return a donor or a
+     * displaced expert to the file tier, under protection only onto a complete RAM copy.
+     * Fixed counters track these moves. Turning it off restores the reference policy for later
+     * moves. */
+    struct ProtectCounters {
+        uint64_t evictions_backed = 0;     /* pool relabels whose victim the RAM store backs */
+        uint64_t victims_refused = 0;      /* pool victims passed over: no other copy */
+        uint64_t deposits_to_buffer = 0;   /* deposits skipped for want of a safe victim */
+        uint64_t hot_drops_backed = 0;     /* hot-cache drops onto a RAM-store copy */
+        uint64_t hot_drops_refused = 0;    /* hot-cache drops refused: the slot is the last copy */
+        uint64_t slab_drops_backed = 0;    /* park or recall slab drops onto a RAM-store copy */
+        uint64_t slab_drops_kept = 0;      /* park slab drops refused: the slot stays */
+        uint64_t stage_ram_units = 0;      /* swap-stages served from the RAM store */
+        uint64_t stage_file_units = 0;     /* swap-stages that still read the container */
+        uint64_t deposits_withheld = 0;    /* control only: reads sent to the buffer, no deposit */
+    };
+    int  set_copy_protection(bool on);
+    bool copy_protection() const { return protect_; }
+    /* The separate no-deposits control (private, off by default, never a candidate): the same
+     * protection with the same eligibility and refusals as set_copy_protection(true), plus no pool
+     * deposit of a file-tier read and so no pool relabel for one; each such read takes the layer
+     * buffer and counts in deposits_withheld. Hot admission, VRAM<->pool promotion and demotion,
+     * drops and parks run as under protection. false turns both off (the reference policy), as
+     * set_copy_protection(false) does; set_copy_protection(true) is the candidate, deposits on. */
+    int  set_no_deposit_control(bool on);
+    bool no_deposit_control() const { return no_deposits_; }
+    ProtectCounters protect_counters() const { return prot_; }
+    /* Whether every routed unit of a dynamic plan holds an in-memory home now (see above). */
+    bool fully_backed() const;
+    /* Whether seed_host_copies() has filled every funded host copy since init. Under
+     * copyless_residents a resident's pool slot holds nothing until then, while a drop or a park
+     * trusts it as the unit's copy, so set_copy_protection refuses (RAD_E_STATE) a copyless mover
+     * until this is true. The classic model has no funded copy and never needs it. */
+    bool host_copies_seeded() const { return seeded_; }
+
 private:
+    bool reclaim_backing(int32_t unit, bool ram) const;
+    /* Allow the placement fixture to reject a single recall submission without changing
+     * the backend, device state or any other mover. */
+    friend struct MoverReclaimTestAccess;
+    int reclaim_impl(int lender, int64_t amount, HeatEngine* heat, decltype(&rad_memcpy_async) copy);
+
     /* One in-flight relocation: Free -> Copying -> Published -> Quarantine -> Free. Transfers
      * are asynchronous; every transition is made by the dispatch thread at a layer boundary. No
      * mutex on the read side (it is on every layer's critical path) and no background thread,
@@ -944,6 +1052,7 @@ private:
         bool is_flex(int64_t slot) const { return slot >= n_fixed; }
     };
 
+    int init_impl(const Program& prog, const Plan& plan, const MoverConfig& cfg, Pools* budget);
     const Program* prog_ = nullptr;
     const Plan*    plan_ = nullptr;
     MoverConfig    cfg_;
@@ -1036,6 +1145,9 @@ private:
     int64_t pageable_bytes_ = 0;
 
     FileTier file_;
+#if defined(_WIN32)
+    brl::brt::RankBacking* backing_ = nullptr;
+#endif
     void*    stage_ = nullptr;          /* pinned staging ring for file-tier reads */
     int64_t  stage_stride_ = 0;
     int      stage_next_ = 0;
@@ -1063,6 +1175,9 @@ private:
          * from its planes -- which goes through the relay windows (stage_relay), not a pread. */
         const WeightInfo* w = nullptr;
         rad_weight        h = 0;
+        /* BRT M1: the unit, and the trace's join taken when the read was decided. */
+        int32_t               xunit = -1;
+        ResidencyTrace::Join  xj{};
     };
     std::vector<FileExt>    fext_;
     std::vector<FileExt>    frel_;         /* Brilliance: the relay windows' weights */
@@ -1123,6 +1238,24 @@ private:
     mutable size_t       rec_cursor_ = 0;
 
     int  retire(HeatEngine* heat, bool with_held = true);
+    /* BRT M1: the residency trace, or null (off). */
+    ResidencyTrace*                 xtrace_ = nullptr;
+    std::unique_ptr<ResidencyTrace> xtrace_own_;
+    XCounters                       xtrace_base_;   /* the counters when the trace was bound */
+    std::string                     xtrace_path_;   /* the dump's path, built at enable */
+    XDumpInfo                       xtrace_info_;
+    /* Whether every weight of `unit` has a RAM-store copy. */
+    bool xbacked(int32_t unit) const;
+    /* BRT M2: the policy switch, its counters, and the single eligibility check every protected
+     * site asks: whether `unit` keeps a valid in-memory copy of every stored weight once the home
+     * `losing` names is given up. */
+    enum class Home : uint8_t { Pool, Slab };
+    bool            protect_ = false;
+    bool            seeded_ = false;   /* seed_host_copies() completed since init */
+    bool            no_deposits_ = false;   /* the no-deposits control (implies protect_) */
+    ProtectCounters prot_;
+    int  set_protect_mode(bool on, bool no_deposits);
+    bool copy_survives(int32_t unit, Home losing) const;
     std::string move_args(const Move& m, const char* state) const;   /* Brilliance, 0.4.0 */
     /* Brilliance (0.4.0): set while idle_tick runs, so a failed device call names the idle
      * lent-slot fill and RADIANCE_LOG=debug lists the fill's copies (mover.cpp, mover_dev_fail). */

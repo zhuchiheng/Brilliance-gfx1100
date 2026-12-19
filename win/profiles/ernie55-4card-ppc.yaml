@@ -65,8 +65,8 @@
 #                                 decoded about 9% slower (ernie55-4card-iq3rs-ppc-dspark).
 #   num-speculative-tokens: 7     the bundled DSpark drafter (process-per-card carries a drafter since
 #   draft-window: adaptive        0.4.1), up to 7 drafts a step, each request's window following its
-#                                 acceptance and the measured step cost. Checked by ppcdraft-041
-#                                 (2026-12-06, buses 3, 6, 9 and 32, these settings with
+#                                 acceptance and the measured step cost. Checked on the test machine
+#                                 (2026-12-06, four cards, these settings with
 #                                 gpu-headroom-mib: 1120, as ernie55-4card-ppc-b32): greedy text and
 #                                 log-probabilities identical to one process on the golden prompts
 #                                 (10 of 10); SUPPORT.md has the speeds. On since 0.4.2.

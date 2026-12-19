@@ -1,0 +1,30 @@
+# Brilliance profile: Ling Sante EXL3 M300 on two cards, two MTP draft tokens.
+# Throughput option for ling-sante-exl3-m300-2card. Changing draft verification can change generated text.
+# brilliance-fetch: keptn/ling-3.0-flash-sante-exl3 c9dea325a01067f48c0dfb976fccee93a09f2fb2 ling-3.0-flash-sante-exl3-v3-m300.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,libavx,ktqi
+memory:
+  gpu-headroom-mib: 1536
+scheduler:
+  load-timeout: 1200s
+models:
+  ling-3.0-flash-sante:
+    model: D:/models/hf/keptn/ling-3.0-flash-sante-exl3/ling-3.0-flash-sante-exl3-v3-m300.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: all_vram
+    host-pool-mib: 0
+    max-model-len: 98304
+    max-num-seqs: 4
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 2
+    draft-window: fixed
+    mm-max-patches: 0
+    temp: 1.0
+    top-p: 0.95
+    chat-template-kwargs: {"enable_thinking":false}
+    deterministic: true

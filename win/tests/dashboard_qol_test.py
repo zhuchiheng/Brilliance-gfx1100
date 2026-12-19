@@ -113,6 +113,20 @@ class FailureCauseTests(unittest.TestCase):
                 self.assertTrue(found["summary"] and found["next"])
                 self.assertEqual(found["line"], line)
 
+    def test_host_and_placement_failures_precede_generic_vram_advice(self):
+        hint = "\nE out of VRAM with other processes holding some of it: try a smaller cache"
+        for error in ("E host admission refused: host memory check [host-floor]: not enough evidence of fit",
+                      "E The smaller GPU layout still needs more system memory: 17.44 GiB available"):
+            self.assertEqual(explain(error + hint)["cause"], "host-ram")
+        row = "    1304 x expert (4.86 GiB): the host pool is full and no --weights-disk-tier was given"
+        result = explain("  DID NOT FIT\n" + row + hint)
+        self.assertEqual(result["cause"], "host-pool")
+        self.assertIn("1304 weight units (4.86 GiB)", result["summary"])
+        result = explain("E host admission refused: host memory check [host-floor]: room for pins: 5.95 GiB." + hint)
+        self.assertEqual(result["cause"], "host-ram")
+        self.assertIn("5.95 GiB", result["summary"])
+        self.assertIsNone(explain("I example\n" + row))
+
     def test_a_missing_plugin_is_named(self):
         """plugload-2612: serve.ps1's plugin checks and the engine's plugin refusals name the plugin."""
         cases = [
@@ -249,7 +263,11 @@ class QolBrowserTests(unittest.TestCase):
     """The new-user help at desktop width and 390 px, over a three-profile package on a one-card PC."""
 
     def test_new_user_help_in_browser(self):
-        sys.modules.pop("dashboard", None)
+        previous = sys.modules.pop("dashboard", None)
+        if previous is not None:
+            self.addCleanup(sys.modules.__setitem__, "dashboard", previous)
+        else:
+            self.addCleanup(sys.modules.pop, "dashboard", None)
         from dashboard import Dashboard as Fresh, Server
         scratch = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(scratch.cleanup)
@@ -257,6 +275,8 @@ class QolBrowserTests(unittest.TestCase):
         package = root / "package"
         (package / "profiles").mkdir(parents=True)
         (package / "docs").mkdir()
+        (package / "docs/SERVER.md").write_text("# Fixture server guide", encoding="utf-8")
+        (package / "README.txt").write_text("# Fixture README", encoding="utf-8")
         (package / "libexec/brilliance").mkdir(parents=True)
         shutil.copyfile(Path(__file__).resolve().parents[1] / "DASHBOARD.md", package / "docs/DASHBOARD.md")
         profiles = {
@@ -304,7 +324,8 @@ class QolBrowserTests(unittest.TestCase):
         print(call.stderr, file=sys.stderr)
         self.assertEqual(call.returncode, 0, call.stdout + call.stderr)
         report = json.loads(call.stdout.strip().splitlines()[-1])
-        self.assertEqual(len(report["results"]), 16, report)
+        self.assertIn("welcome-and-folders", report["results"])
+        self.assertEqual(len(report["results"]), 17, report)
         self.assertEqual(report["launch_calls"], 0)
         self.assertTrue(all(report[f"screenshot_{where}_{width}"] for where in ("chat", "models") for width in (1280, 390)))
         # Nothing was downloaded or started.

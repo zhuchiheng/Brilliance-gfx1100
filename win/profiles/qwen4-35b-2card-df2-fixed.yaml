@@ -1,0 +1,31 @@
+# Brilliance profile: Qwen4-35B-A3B IQ4R-V4 DFlash2 on two cards.
+# Up to eight requests, 200,000 tokens per request, int8 KV and 32 checkpoint slots.
+# Fixed seven-token window for comparison. Greedy text matched on all three single-stream prompts
+# across starts with this setting, while adaptive verification was faster.
+# The model file: davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2 on Hugging Face (revision 7cec5d62),
+# qwen4-35b-a3b-iq4r-v4-df2.rad, 39.85 GiB (42,790,420,480 bytes), SHA-256
+# 4c352ed3c09b60c9f5846059f29b21cf05da381ecc34822845ef3a1cf98924d1.
+# brilliance-fetch: davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2 7cec5d629cdc6d933266bef30302212e95e1ba53 qwen4-35b-a3b-iq4r-v4-df2.rad
+server:
+  # Keep the standard kernels for this preset. Use -Plugin auto to detect a patch.
+  kernels: libr4d,libavx,libgeneric,libref,spechub
+  host: 127.0.0.1
+  port: 8000
+memory:
+  gpu-headroom-mib: 768
+scheduler:
+  load-timeout: 600s
+models:
+  qwen4-35b-a3b:
+    model: D:/models/hf/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2/qwen4-35b-a3b-iq4r-v4-df2.rad
+    tp: 2
+    max-num-seqs: 8
+    max-model-len: 200000
+    kv-cache-dtype: i8
+    checkpoint-slots: 32
+    num-speculative-tokens: 7
+    draft-window: fixed
+    draft-hybrid: on
+    checkpoint-draft-window: true
+    weight-prefetch: off
+    ngram-placement: disk

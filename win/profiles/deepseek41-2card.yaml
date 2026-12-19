@@ -1,194 +1,35 @@
-# Brilliance profile: DeepSeek-V4.1-Flash-1017 (the stock UD-IQ1_S RAD2 file: IQ1_S and IQ2_XXS
-# routed experts) on two Radeon AI PRO R9700s, tensor parallel (TP2), ONE PROCESS A CARD
-# (process-per-card), every off-card expert pinned, staged to the card for prefill. 32,768 tokens of
-# context, three requests at once (sharing one full-length session of KV cache), a bf16 KV cache, plain
-# decoding.
-# max-model-len 4096 -> 32768 (v2026.12.13): the desktop app's Sandbox chat sends 8,359-8,573 prompt tokens
-# on its first turn (its system prompt and 10 tools), so at 4,096 every Sandbox turn was refused with HTTP
-# 400. Measured on the test machine (2026-12-13, buses 3 and 9): the KV cache is 199 MiB a card and holds
-# 32,818 tokens (112 MiB and 4,310 tokens at 4,096), the activation arena 1.21 GiB (1.00 at 4,096); about
-# 49 expert units a rank moved from the card to the pinned pool (rank 0: 23.61 GiB on the card, 30.05 GiB
-# of the 32 GiB pool); the job still pins 70.51 GiB of its 72 GiB limit. Each card peaked at 31.02 GiB of
-# VRAM (the same as at 4,096) and Available host memory fell to 32.5 GiB at its lowest. A Sandbox-shaped
-# request (9,138 prompt tokens with 10 tools), its second turn (11,593) and a 25,795-token prompt were
-# answered; a 34,009-token prompt is refused, naming the 32,768-token limit.
-# max-num-seqs 1 -> 3 (the 0.4.1 speed card, 2026-12-06, buses 3 and 9): two and four requests at once
-# raised the total 38% and 26% (55 and 70 tok/s against 40.0 for one), and the KV cache at max-num-seqs 4
-# held 3.0 full-length (4,096-token) sessions, so three is the most that fits (at 4,096 tokens; at 32,768
-# the cache holds one full-length session, which the three requests share).
-#
-# Two cards cannot hold the routed experts. Under one process Windows charges every pin to both
-# cards, so one process at two cards may pin only about 47.8 GiB, and deepseek41-2card-oneproc
-# keeps about 9 GiB of experts a rank in ordinary RAM, copied to the card when a step routes to
-# them. Here a supervisor starts one process a card; each sees only its own card and may pin about
-# 97.7 GiB, so every off-card expert (about 30 GiB a rank) sits in a 32 GiB pinned pool, with no RAM
-# store and nothing read from the drive. A decode step reads the few experts it routes to in place,
-# across the link. A prompt step touches nearly every expert, so the prefill stager copies each
-# routed layer's pinned experts into a 1.72 GiB VRAM ring up to three layers ahead of the layer
-# (prefill-stage: on), and the card no longer waits on the link inside the GEMMs.
-#
-# Runs, not yet qualified. Checked on the test machine (2026-12-01): it loads, serves chat with
-# thinking on and off, repeats itself token for token (8 greedy chat prompts in two passes, and a
-# 2,455-token prompt twice), and stops on Ctrl-Break (idle: every process gone in about 5 s).
-# Not bit-identical to the one-process profile on prompts longer than one prefill pass: this
-# profile prefills up to 2,048 tokens a pass where deepseek41-2card-oneproc takes 512, so a longer
-# prompt is summed in a different order. Greedy text and log-probabilities matched
-# deepseek41-2card-oneproc exactly on the 7 golden prompts of up to 512 tokens and on a 2,455-token
-# prompt; a 1,547-token prompt diverged at its 42nd generated token, a near-tie (" ranks" at
-# p 0.57 against " surplus" at p 0.47; median |dlogprob| 0.002 before it), with both answers fluent
-# and on topic. With 512-token passes, one process a card matched one process on all of them. No
-# soak, stop-under-load or concurrency checks have run on it.
-#
-# What the settings do (only those that differ from deepseek41-2card-oneproc are explained at
-# length):
-#   process-per-card: true        a supervisor that never loads the GPU runtime, and two rank
-#                                 processes (one a card; rank 0 serves HTTP and logs to -Log, rank 1
-#                                 to <log without .log>.rank1.log). Stop it as any server:
-#                                 tools\stop-server.ps1 with the supervisor's process id.
-#   ppc-pin-limit-gib: 72         the most the job pins over its two processes. It only lowers: on a
-#                                 machine whose default (the ranks' caps, and Available RAM less the
-#                                 floor) is lower, that holds, with a warning. The job pins 64 GiB.
-#   placement: expert_tiered      each rank's 192 routed experts a layer go to its card first (about
-#                                 23.7 GiB a card), then to its share of the host pool.
-#   host-pool-mib: 65536          the pinned host pool, 32 GiB a rank. On the test machine each rank
-#                                 holds about 29.9 GiB of experts in it, with nothing in RAM or on the
-#                                 drive. A smaller pool puts experts on the drive: the startup
-#                                 report's tiers line names them, and win\serve.ps1 deepseek41-2card
-#                                 -Advise says what to set.
-#   weights-disk-tier: true       the file tier stays as the fallback for an expert that fits
-#                                 neither the card nor the pool (128 MiB of pinned read windows a
-#                                 rank); on the test machine it read nothing while serving.
-#   expert-ram-mib: 0             no RAM store: nothing is copied from ordinary RAM at a step.
-#   max-model-len: 32768          one sequence of up to 32,768 tokens: 3.12 KiB of cache a token a card.
-#   max-num-batched-tokens: 2048  prefill steps of up to 2,048 tokens: fewer, larger passes, each
-#                                 staging the pooled experts once.
-#   tp-wire: exact                the collectives carry exact bf16 through pinned host memory
-#   p2p: off                      (the only wire process-per-card carries; no peer-to-peer on Windows).
-#   num-speculative-tokens: 0     the file's built-in drafter (DSpark) is not loaded in this profile
-#                                 (its drafter under process-per-card is unchecked); no prompt lookup.
-#   ngram-placement: disk         the 103 GiB Engram table stays in the container's file mapping;
-#                                 each step reads the rows it needs from it on the host
-#                                 (process-per-card requires it).
-#   deterministic: true           placement is fixed at load (process-per-card requires it).
-#   prefill-stage: on             runs the prefill stager on this fixed placement: a 1.72 GiB ring at
-#                                 the top of each card's arena, out of the experts' VRAM, that a step
-#                                 of more than 255 tokens copies each routed layer's pooled experts
-#                                 into ahead of it. Decode reads in place as before. Output is
-#                                 bit-identical to reading them in place.
-#   override-add-bos: true        raw prompts (/completion, /v1/completions) get the BOS token in
-#                                 front. The model expects it, but its reference tokenizer adds
-#                                 none (tokenizer_config.json: add_bos_token false), so neither does
-#                                 the container; without it a raw prompt degenerates into repeated
-#                                 filler. Chat is unaffected: its template writes the BOS. A prompt
-#                                 that already opens with <｜begin▁of▁sentence｜> gets no second
-#                                 one. Served without this profile, send that token yourself.
-#   kernels: libr4d,libref        the card kernels, and the reference library for the host-side
-#                                 rows (libavx has no rows for this model's new ops yet).
-#
-# Two decode switches from Radiance 2.6 (upstream PR #836), set by the brilliance-env line below
-# (the launcher applies it; radiance --config started by hand runs without them):
-#   RADIANCE_DS41_STEP_TRIM=7     three trims of the step's program (the shared expert's gate_up
-#                                 under the router's projection, each layer's router writing its own
-#                                 row of the routing table, the shared arm's ones plane filled once
-#                                 a step); no output byte changes.
-#   RADIANCE_R4D_MOE_LIVE=1       the IQ2_XXS routed-expert kernel walks only the experts that have
-#                                 rows at a decode step; the same tiles, the same bits.
-# Measured on the test machine (2026-12-06, Brilliance 0.4.1, the settings below): decode 34.1
-# tok/s against 33.5 without them (+1.6%; STEP_TRIM=7 alone +0.9%, MOE_LIVE=1 alone +0.7%), greedy
-# output identical (8 golden prompts, token ids and log-probabilities); prefill unchanged. PR #836's
-# other two switches do nothing here: RADIANCE_DS41_CHAIN needs chained launches, which Windows'
-# backend does not have, and RADIANCE_DS41_AR_PCN3 acts at three ranks only. To run without them
-# for a start: -Env RADIANCE_DS41_STEP_TRIM=0,RADIANCE_R4D_MOE_LIVE=0.
-# brilliance-env: RADIANCE_DS41_STEP_TRIM=7,RADIANCE_R4D_MOE_LIVE=1
-#
-# On the test machine (2026-12-06, Brilliance 0.4.1, buses 3 and 9, each R9700 at -20% power / -50
-# mV / VRAM 2518 MHz; one client, the 8 greedy chat prompts): decode about 34.1 tok/s with the
-# switches above (33.5 without), prefill about 1,290 tok/s at 2K. Each card peaked at 30.99 GiB of
-# VRAM; Available host memory fell to about 37 GiB at its lowest.
-# Earlier (2026-12-01, Brilliance 0.3.4, ROCm 10.2, buses 3 and 9, each R9700 at -20% power / -50 mV /
-# VRAM 2518 MHz, a fresh boot; one client's timings, two passes each, a spread under 0.3%; the same
-# session measured deepseek41-2card-oneproc): decode 27.3 tok/s on 8 greedy chat prompts (one
-# process: 23.8), prefill about 1,512 tok/s at 2K and 1,327 at 3.5K (one process: about 148 and
-# 143). The cards drew about 207-210 W on average while busy (up to about 240 W). Listening about
-# 30 s after the start from a warm file cache; the load took about 27 s.
-# Windows still reads pinned host memory in place more slowly than Linux (SUPPORT.md, known
-# issues): Linux serves the same layout at about 38.7 decode and 420 prefill without a stager.
-#
-# Host memory (measured on the test machine): the job pins 64 GiB (two 32 GiB pools, plus each
-# rank's mailboxes and checkpoint slots) and its admission plans for 74 GiB at its peak (the pools, 8
-# GiB for the leader and 2 GiB for the follower); the job is refused before anything is pinned if
-# its peak would leave less than 6 GiB available, so it needs about 80 GiB of memory available when
-# it starts (128 GB of RAM in practice). Available host memory fell from about 110 GiB idle to about
-# 40 GiB at its lowest while it served (the Engram table's pages are file cache). Each card held
-# about 30.5 GiB of VRAM. Close other large programs first. A machine that cannot admit it (the
-# -Advise plan below refuses it) can serve deepseek41-2card-oneproc, which pins 40 GiB and needs
-# about 61-63 GiB available.
-#
-# The checkpoint states no sampling of its own: a request that sends no sampler fields is sampled at
-# temperature 1 over the whole vocabulary. Send temperature (and top_p) with each request.
-#
-#   .\serve.ps1 deepseek41-2card -Bus 3,9
-#   .\serve.ps1 deepseek41-2card -Advise -Bus 3,9   plan it on this machine (no weights loaded) and
-#                                                   print one process against one process a card
-#
-# How it is admitted: before loading weights, plan it with -Advise (above), or copy this profile to
-# deepseek41-plan.yaml and add `plan-only: true` under deepseek-v4.1-flash, at the same indentation
-# as `tp: 2`, then run .\serve.ps1 .\deepseek41-plan.yaml -Bus 3,9. Each rank plans on its own card
-# and stops before allocating the pools or loading weights. An admitted plan ends "plan-only: every
-# rank planned and stopped before loading", exit code 0; a refused one exits 1 with the reason and
-# the largest host-pool-mib that fits. On the test machine (2026-12-01): admitted, one process a
-# card; each rank pins every off-card expert (rank 0: 23.69 GiB on the card, 29.96 GiB of a 32 GiB
-# pool; rank 1: 23.83 and 29.83 GiB), nothing in RAM or on the drive; the job pins 64 GiB of its
-# 72 GiB limit, and the 74 GiB peak left 31.4 GiB above the 6 GiB floor. See PREVIEW.md.
-#
-# The model file: dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad on Hugging Face (revision 4d02fa49),
-# deepseek-v4.1-flash-1017-ud-iq1_s-dspark-q8_0.rad, 276,864,962,560 bytes (257.85 GiB), SHA-256
-# ca919496c90b2011bf867130225c578ca78fdad85a1f50875a6ee2759f6ba5ee, reassembled from the
-# repository's 26 parts (its README and SHA256SUMS). Stock DeepSeek-V4.1-Flash-1017 at Unsloth's
-# UD-IQ1_S mix, not edited; MIT. Point `model:` at where it is, or `.\serve.ps1 deepseek41-2card -Fetch`
-# downloads the 26 parts (the line below), checks each against SHA256SUMS, joins them, checks the
-# joined file's SHA-256 and serves it. The paired sidecar beside it (q8_0 copies of the drafter's
-# dense weights) is not used: this profile loads no drafter.
-# brilliance-fetch: dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad 4d02fa4974555d9beb106fa2f749785de110415b deepseek-v4.1-flash-1017-ud-iq1_s-dspark-q8_0.rad
-# bakon3's uncensored container (bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad,
-# deepseek-v4.1-flash-1017-uncensored.rad) has the same trunk and routed experts, at the same
-# encodings and sizes (rad-info, 2026-12-05), and serves with this profile too; only its drafter
-# differs (MXFP4 experts, not loaded here). The memory and speed figures in this file were measured
-# with bakon3's container; the stock file loads and answers on Radiance 2.6,
-# greedy text identical with host-pool-noncoherent on and off (2026-12-05).
-#
-# The cards: name the two with -Bus (the pair on the widest links); their order is the ranks' order.
-# The engine's startup report shows each serving rank and its PCI address. The Sandbox does not
-# include process-per-card profiles; its DeepSeek two-card entry is deepseek41-2card-oneproc.
-#
-# Loopback only and no key. To serve the local network: .\serve.ps1 deepseek41-2card -Listen 0.0.0.0
-# -ApiKey env:NAME (or -ApiKey off), and allow the port for the private network only.
+# Brilliance profile for DeepSeek-V4.1-Flash-1214 YOCO RCO IQR-V4 u2fast, TP2.
+# Use the matching 1214 template. Earlier 1017 weights are incompatible with this profile.
+# The file tier serves experts that do not fit in the host pool. N-grams stay on disk.
+# brilliance-fetch: Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD cd73f9f5c06d1c2306aa2d1e39595fd897af76db
 server:
   host: 127.0.0.1
   port: 8000
   kernels: libr4d,libref
   process-per-card: true
-  ppc-pin-limit-gib: 72
 scheduler:
   load-timeout: 1200s
 models:
   deepseek-v4.1-flash:
-    model: D:/models/hf/dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad/deepseek-v4.1-flash-1017-ud-iq1_s-dspark-q8_0.rad
+    model: D:/models/hf/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD/deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad
+    # brilliance-fetch-template: Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD cd73f9f5c06d1c2306aa2d1e39595fd897af76db deepseek41-1214-minja.jinja
+    override-chat-template: D:/models/hf/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD/deepseek41-1214-minja.jinja
     tp: 2
     tp-wire: exact
     p2p: off
     placement: expert_tiered
-    host-pool-mib: 65536
+    host-pool-mib: 40960
     weights-disk-tier: true
-    expert-ram-mib: 0
+    expert-ram-mib: 24576
     max-model-len: 32768
-    max-num-seqs: 3
-    max-num-batched-tokens: 2048
+    max-num-seqs: 1
+    max-num-batched-tokens: 512
     kv-cache-dtype: bf16
     num-speculative-tokens: 0
     ngram-placement: disk
     deterministic: true
     override-add-bos: true
-    prefill-stage: on
-    # weight-prefetch off: the setting deepseek41-2card-oneproc was checked with; not measured under process-per-card.
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
     weight-prefetch: off

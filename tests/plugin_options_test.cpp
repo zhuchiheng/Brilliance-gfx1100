@@ -488,7 +488,7 @@ TEST(scratch_and_init_share_plugin_defaults_server_settings_and_model_overrides)
         CHECK_EQ(resolved.scratch_bytes, bytes);
         CHECK_EQ(program.scratch_bytes, bytes);
         CHECK_EQ(arena_plan_bytes(program, nullptr, nullptr), align_up(bytes, RAD_ALIGN_UNIT));
-        int64_t unused = 0;
+        long long unused = 0;  /* get_i takes long long*; int64_t is long on Linux */
         CHECK(!resolved.geom.get_i("option.block-rows", &unused));
         if (dry) {
             CHECK(resolved.instance == nullptr);

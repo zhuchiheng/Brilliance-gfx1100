@@ -18,6 +18,14 @@ Qwen4-35B geometry (that model takes HC-Cascade), so they are compared on the Fl
 alone (`--fingerprint flash-next`) with stock-ref's Flash Next fingerprint.
 
 Exit 0 when every variant equals stock-ref, 1 otherwise.
+
+loop_fingerprint.py --skip REASON prints the reason and exits 77, ctest's SKIP_RETURN_CODE: what
+loop_tests.cmake registers when this tree has no stock-ref to build (a public source snapshot,
+whose history does not contain LOOP_TEST_STOCK_REF), so the test is listed as skipped with the reason
+instead of being absent.
+
+loop_fingerprint.py --fail REASON prints the reason and exits 1: what loop_tests.cmake registers
+instead in a private checkout without that commit, which must have it.
 """
 import difflib
 import os
@@ -42,6 +50,12 @@ def run(binary, out_path, extra=None, only=None):
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--skip":
+        print(f"skipped: {sys.argv[2]}")
+        return 77
+    if len(sys.argv) == 3 and sys.argv[1] == "--fail":
+        print(f"FAIL: {sys.argv[2]}")
+        return 1
     if len(sys.argv) != 5:
         print(__doc__)
         return 2

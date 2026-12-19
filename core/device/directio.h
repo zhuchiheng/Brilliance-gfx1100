@@ -15,6 +15,7 @@
 #include <cstdint>
 #if defined(_WIN32)
 #include "os/os.h"   /* Brilliance: os::File, FILE_FLAG_NO_BUFFERING (win/os) */
+namespace brl::brt { class RankBacking; }
 #endif
 
 namespace rad {
@@ -70,6 +71,8 @@ public:
 #if defined(_WIN32)
     /* Brilliance: the handle positional reads go through, where fd() names no CRT descriptor. */
     const rad::os::File& file() const { return f_; }
+    /* Only for independent sweep handles. Bound readers still owe their Mover a receipt. */
+    [[nodiscard]] bool close_sweep() noexcept { return !backing_ && close_mover(); }
 #endif
     int64_t size() const;
 
@@ -98,6 +101,10 @@ private:
 #if defined(_WIN32)
     /* Brilliance: the handle, opened with FILE_FLAG_NO_BUFFERING where direct_. fd_ is 0 while it
      * is open, so is_open() reads the same on both platforms; fd() is not a CRT descriptor here. */
+    friend class FileTier;
+    friend class Mover;
+    [[nodiscard]] bool close_mover() noexcept;
+    brl::brt::RankBacking* backing_ = nullptr;
     rad::os::File f_;
     const rad::os::File& io() const { return f_; }
 #else

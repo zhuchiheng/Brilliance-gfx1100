@@ -24,6 +24,10 @@ struct GlmRouter {
          * rows whose mask (RadBatch::vl_mask) is 1 and `correction` on the rest
          * (router_scored_topk_vl). Selection only, weights as on the text rows. */
         int vl = 0;
+        /* Global label -> checkpoint row, shared by projection and both corrections. */
+        const int32_t* row_order = nullptr;
+        /* Flash ranks raw logits plus correction, but weights the unbiased sigmoid. */
+        int bias_on_logits = 0;
     };
     struct Src {
         const char *weight = nullptr, *correction = nullptr;
@@ -47,6 +51,7 @@ struct GlmRouter {
         if (!b || !name || !src.weight || !src.correction || g.n_embd < 1 || c.experts < 1 ||
             c.experts > 512 || c.top_k < 1 || c.top_k > c.experts || c.rows < 1 ||
             c.rows > g.max_tok || !std::isfinite(c.route_scale) || c.route_scale <= 0 ||
+            (c.bias_on_logits && (c.groups != 1 || c.score || c.vl)) ||
             c.groups < 1 || c.experts % c.groups || c.topk_groups < 1 || c.topk_groups > c.groups ||
             !w.input || !w.logits || !w.ids || !w.weights || w.logits == w.weights)
             return RAD_E_INVAL;
@@ -59,6 +64,17 @@ struct GlmRouter {
         correction = decl_w(b, cn, RAD_F32, { c.experts }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                             grp_layer(layer));
         if (!projection || !correction) return RAD_E_INVAL;
+        if (c.row_order) {
+            if (c.groups != 1) return RAD_E_UNSUPPORTED;
+            bool seen[512] = {};
+            for (int64_t j = 0; j < c.experts; ++j) {
+                const int32_t id = c.row_order[j];
+                if (id < 0 || id >= c.experts || seen[id]) return RAD_E_INVAL;
+                seen[id] = true;
+            }
+            RAD_ARCH_TRY(rad_weight_row_order(b, projection, c.row_order, c.experts));
+            RAD_ARCH_TRY(rad_weight_row_order(b, correction, c.row_order, c.experts));
+        }
         op_project = declare_glm_projection(b, c.rows, c.experts, g.n_embd, projection, packed,
                                             w.input, w.logits);
         RAD_ARCH_TRY(split.declare(b, nm, g, name, c.rows, c.experts, g.n_embd, projection, w.input,
@@ -83,7 +99,18 @@ struct GlmRouter {
                                      RAD_F64("route_scale", c.route_scale), RAD_STR("dtype", "f32")),
                           RAD_WEIGHTS(correction)),
                    { w.logits }, { w.ids, w.weights });
-        else
+        else if (c.bias_on_logits) {
+            const RadParam ps[] = {
+                RAD_RANGE("M", 1, c.rows), RAD_INT("n_expert", c.experts),
+                RAD_INT("top_k", c.top_k), RAD_INT("norm", c.norm),
+                RAD_F64("route_scale", c.route_scale), RAD_STR("dtype", "f32"),
+                RAD_STR("bias_space", "logit"),
+            };
+            op_select = rw(b,
+                           rad_decl_op(b, "router_sigmoid_topk", ps,
+                                       (int)(sizeof ps / sizeof ps[0]), &correction, 1),
+                           { w.logits }, { w.ids, w.weights });
+        } else
             op_select =
                 rw(b,
                    RAD_OP(b, "router_sigmoid_topk",
@@ -99,6 +126,8 @@ struct GlmRouter {
             correction_vl_w = decl_w(b, vn, RAD_F32, { c.experts }, RAD_ACCESS_PER_TOKEN,
                                      RAD_SHARD_NONE, grp_layer(layer));
             if (!correction_vl_w) return RAD_E_INVAL;
+            if (c.row_order)
+                RAD_ARCH_TRY(rad_weight_row_order(b, correction_vl_w, c.row_order, c.experts));
             op_select_vl =
                 rw(b,
                    RAD_OP(b, "router_scored_topk_vl",

@@ -219,6 +219,7 @@ class Schedules:
         self.lock = threading.RLock()
         self.reviews = {}
         self.workers = {}
+        self.cancelling = {}
         self.manual = None
         self.records = None
 
@@ -513,7 +514,20 @@ class Schedules:
 
     def require_idle(self, job):
         if job["currentlyRunning"] or job["id"] in self.workers:
-            raise SchedulerError("Wait for the active run to finish or cancel it first.")
+            raise SchedulerError("Wait for the active run to finish.")
+
+    def active_run(self, runtime, ident):
+        info = runtime.request("schedules/running-job/inspect", {"jobId": ident})
+        running = info.get("running") is True
+        session = info.get("sessionId") if running else None
+        if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
+            session = None
+        if info.get("running") is False or (session and self.cancelling.get(ident) != session):
+            self.cancelling.pop(ident, None)
+        return {"running": running, "session_id": session, "started": info.get("jobStartTime"),
+                "seconds": info.get("runningDurationSeconds"),
+                "cancelling": bool(session and self.cancelling.get(ident) == session),
+                "can_cancel": bool(session and callable(getattr(runtime, "cancel_run_if_current", None)))}
 
     def change(self, action, body):
         with self.lock:
@@ -532,6 +546,7 @@ class Schedules:
                 if any(item["id"] == ident for item in self.jobs()):
                     raise SchedulerError("Goose did not confirm deletion.")
                 self.manual.pop(ident, None)
+                self.cancelling.pop(ident, None)
                 self.save_state(runtime)
                 return {"deleted": ident}
             if action == "cron":
@@ -543,16 +558,18 @@ class Schedules:
                         raise SchedulerError("Goose rejected this cron expression. The schedule timing was retained.") from None
                     raise
             elif action == "cancel-run":
-                active = runtime.request("schedules/running-job/inspect", {"jobId": ident})
-                if not active.get("running"):
-                    return {"job": self.show_job(self.job(ident)), "cancellation_requested": False}
-                runtime.request("schedules/running-job/kill", {"jobId": ident})
-                session = active.get("sessionId")
-                if isinstance(session, str) and SESSION_ID.fullmatch(session):
-                    self.remember(self.records, session, {"state": "interrupted", "schedule_id": ident})
-                    if ident in self.workers:
-                        self.manual[ident]["session_id"] = session
-                    self.save_state(runtime)
+                expected = valid_id(body.get("session_id"), SESSION_ID, "run")
+                active = self.active_run(runtime, ident)
+                if expected != active["session_id"]:
+                    raise SchedulerError("The displayed run ended or changed. Refresh the schedule.")
+                # Native cron can start another run even under our lock. Only an atomic
+                # compare-and-cancel operation is safe. Never fall back to job-wide kill.
+                if not active["can_cancel"]:
+                    raise SchedulerError("This Goose version cannot safely cancel an individual run.")
+                if not active["cancelling"]:
+                    if runtime.cancel_run_if_current(ident, expected) is not True:
+                        raise SchedulerError("Cancellation was not confirmed. Refresh the schedule.")
+                    self.cancelling[ident] = expected
             else:
                 runtime.request("schedules/" + action, params)
             current = self.job(ident)
@@ -598,8 +615,6 @@ class Schedules:
             row = {**record, "state": state}
             if message:
                 row["message"] = message
-            if not session and state == "cancelled":
-                session = record.get("session_id")
             if isinstance(session, str) and SESSION_ID.fullmatch(session):
                 row["session_id"] = session
                 self.remember(self.records, session, {"state": state, "schedule_id": ident})
@@ -622,7 +637,7 @@ class Schedules:
             runtime = self.runtime
             self.read_state()
             job = self.job(ident)
-            running = runtime.request("schedules/running-job/inspect", {"jobId": ident})
+            active = self.active_run(runtime, ident)
             sessions = runtime.request("schedules/sessions/list", {"scheduleId": ident, "limit": HISTORY_LIMIT})
             relay = self.app.scheduler_relay
             skips = {row["session_id"]: row for row in relay.skipped_runs(ident)} if relay else {}
@@ -638,7 +653,7 @@ class Schedules:
                 if skip:
                     state = "skipped"
                     message = SKIP_REASONS.get(skip.get("reason"), "The scheduler skipped this run.")
-                elif running.get("sessionId") == session and running.get("running"):
+                elif active["session_id"] == session:
                     state = "running"
                 elif record.get("schedule_id") == ident:
                     state = record["state"]
@@ -650,8 +665,7 @@ class Schedules:
                 key_available = None
             return {"job": self.show_job(job), "runs": rows,
                     "provider_message": MISSING_KEY if key_available is False else None,
-                    "active": {"running": running.get("running") is True, "started": running.get("jobStartTime"),
-                               "seconds": running.get("runningDurationSeconds")}}
+                    "active": active}
 
     def preview(self, query):
         with self.lock:

@@ -14,7 +14,7 @@ system, the GPUs, memory, processes, plugins, client behaviour, and how a model 
 | Component | Owns | Where |
 | --- | --- | --- |
 | Platform layer | Files, processes, services, job objects, console stop and reload events, GPU and system queries, POSIX compatibility shims, link probes and the stop journal | `win/os/`, `win/compat/`, `win/diag/`, `core/diag/linkprobe.*`, `core/engine_linkprobe.cpp`, `core/util/stoplog.*` |
-| Device backend | The HIP backend `hipnative`: streams, events, copies and fills, the ranged-copy kernel, elastic and pinned memory, Windows GPU-memory accounting (DXGI and D3DKMT), the stall watch, the collective trace, and the typed binding of the collective library's optional exports | `win/device/` (`hipnative.cpp`, `hip_copy.hip`, `transport.{h,cpp}`, `stall_watch.h`, `coll_trace.*`, `list_cards.*`); seams in `core/device/hip.cpp` and `core/device/dispatch.cpp` |
+| Device backend | Brilliance Runtime (`brt-hip`): streams, events, copies and fills, the ranged-copy kernel, elastic and pinned memory, Windows GPU-memory accounting (DXGI and D3DKMT), the stall watch, the collective trace, and the typed binding of the collective library's optional exports | `win/brt/device_binding.cpp`, `win/brt/hip_device.cpp`, `win/device/` (`hip_copy.hip`, `transport.{h,cpp}`, `stall_watch.h`, `coll_trace.*`, `list_cards.*`); seams in `core/device/hip.cpp` and `core/device/dispatch.cpp` |
 | Collective transport | The multi-card all-reduce's host-mailbox and resend family, its bounded give-up and sequencing, the section mailboxes that join separate processes, and the setup and binding of the collective (see "libr4d's line" below) | `libr4d/r4d_ar_wide_*`, `libr4d/r4d_ar4_weights.h`, `libr4d/r4d_mbsec.h`, seams in `libr4d/r4d_ar_seq.h` and `libr4d/r4d_ar_entry.hip` |
 | Memory budget | Host RAM and pinned-memory policy: limits, reservations, the host-RAM floor, Fleet's host room, PPC job admission, refusal reasons, VRAM other programs hold, the machine report | values in `core/device/host_budget.h`, `host_policy.h`, `pin_cap.h`; policy in `win/os/host_budget.{h,cpp}`; probes in `win/os/host_probe.h`, `host_budget_win32.cpp`; the pin account in `win/device/pin_ledger.h`, `pin_snapshot.h`; callers' inputs in `core/place/host_admit.h`, `core/mem/vram_others.*`, `core/mem/vram_fit.h` |
 | Process per card | Rank layout, the job's control section and rings, step and sampler records, supervision, recovery, `-Advise` | `core/ppc/`, `core/engine_ppc.cpp` |
@@ -44,7 +44,7 @@ only the tooling that checks a manifest against the inventory's reviewed pairs a
   epilogues (`ln_had_quant_i8`, `ihc_junction`, `mhc_pcn`), with every other kernel in the library.
 
 **The cards exchange through host memory.** The Windows backend has no AQL queues, so no chained launches
-(it is named `hipnative`, and chaining is turned on only for a backend named `aql`) and no direct dispatch
+(it is named `brt-hip`, and chaining is turned on only for a backend named `aql`) and no direct dispatch
 (`AMD_DIRECT_DISPATCH` is deliberately left unset). Peer access is probed, not assumed: `n_peer_access`
 counts any refusal of `hipDeviceEnablePeerAccess` as no peer, and Windows gives these cards none, so the
 engine selects the collective rows that require `device.p2p == 0`. Their scratch and flags live in pinned
@@ -73,7 +73,7 @@ binding generation changes. `transport_binding_test` exercises these boundaries 
   `win/tests/host_budget_isolation.cmake` holds that include boundary. Windows code changes Radiance
   files only at recorded seams, each with a reason, an owner and a regression test, which the upstream
   inventory (`win/upstream/upstream-rules.tsv` and `upstream-paths.tsv`, checked by
-  `win/tools/upstream_inventory.py`) names file by file. Examples: `hipnative` completes the device table
+  `win/tools/upstream_inventory.py`) names file by file. Examples: `brt-hip` completes the device table
   in `core/device/hip.cpp` and is chosen in `select_backend` in `core/device/dispatch.cpp`.
 - **Plugins.** Windows Core loads, checks and activates plugins, and the plugin gate decides compatibility.
   It contains no plugin code, and plugins don't patch Windows Core. A private overlay replaces internal
@@ -120,15 +120,15 @@ is for a chat request (`/v1/chat/completions` or `/v1/messages`) to a model that
 4. *RC:* `rad::fleet::run` in `core/fleet/fleet.cpp` reads the terms page (`load_terms_page`, Windows-owned,
    `core/server/terms.cpp`) and constructs the `Fleet`.
 5. **[WC] Host budget.** In the `Fleet` constructor's `_WIN32` seam, `set_host_budget(fleet_host_snapshot())`
-   calls `device_pin_snapshot` (`core/device/dispatch.cpp`), then `hipnative_pin_snapshot` and
-   `pin_limit_locked` (`win/device/hipnative.cpp`), then `hb::probe` (`win/os/host_budget_win32.cpp`, DXGI
+   calls `device_pin_snapshot` (`core/device/dispatch.cpp`), then `brt_pin_snapshot` and
+   `pin_limit_locked` (`win/brt/hip_device.cpp`), then `hb::probe` (`win/os/host_budget_win32.cpp`, DXGI
    and RAM readings), then `hb::budget` and `hb::fleet_budget` (`win/os/host_budget.cpp`).
    - *RC:* `Fleet::run` lists the usable cards, registers `os::on_terminate` and `os::on_reload` in its
      `_WIN32` seam, and starts the preload through `Fleet::load_op`. That waits for host room
      (`Fleet::host_room`, a call to `hb::fleet_room` on Windows) and starts a new `Engine` with
      `Engine::start` (`core/engine_bringup.cpp`).
 6. **[WC] Device bring-up.** The first device call runs `select_backend` (`core/device/dispatch.cpp`, the
-   `_WIN32` branch), which takes `hipnative_backend_if_present` (`win/device/hipnative.cpp`).
+   `_WIN32` branch), which takes `brt_bind_hip` (`win/brt/hip_device.cpp`).
    `runtime_defaults` sets the HIP environment before the first HIP call.
    - **PPC only [WC]:** `Engine::ppc_link_start` (`core/engine_ppc.cpp`) attaches to the job and sets
      `BRILLIANCE_MAILBOX_SECTIONS=1`, so the collectives' mailboxes live in named sections.
@@ -139,7 +139,7 @@ is for a chat request (`/v1/chat/completions` or `/v1/messages`) to a model that
    code calls `transport::bind` (`win/device/transport.cpp`). `Engine::load_plugins` then hands the bound
    traffic hook to the context.
 8. **[WC] Peer probe and link probe.** `Engine::start` asks `dev_peer_access` for every pair of the ranks'
-   cards. On Windows that is `n_peer_access` (`win/device/hipnative.cpp`), and no peer access results
+   cards. On Windows that is `n_peer_access` (`win/brt/hip_device.cpp`), and no peer access results
    (see "libr4d's line"). PPC sets it off. `link_probe_run` (`core/engine_linkprobe.cpp`) measures each
    card's host link.
    - **PPC only [WC]:** `Engine::ppc_agree_program` checks that every rank declared the same program.
@@ -148,7 +148,7 @@ is for a chat request (`/v1/chat/completions` or `/v1/messages`) to a model that
    `hb::planning_cap`. Under PPC it also calls `Engine::ppc_admit`, so every rank reaches the same
    `hb::admit_job` verdict. Weights, KV and contexts follow (*RC:* `load_weights`, `configure_kv`,
    `Ctx::init`). Every pinned allocation goes through `rad_dev_alloc` (`core/device/dispatch.cpp`) to
-   `n_alloc_as` (`win/device/hipnative.cpp`), whose `pin_reserve` charges `pin_ledger.h` before it calls
+   `n_alloc_as` (`win/brt/hip_device.cpp`), whose `pin_reserve` charges `pin_ledger.h` before it calls
    `hipHostMalloc`.
 10. *RC:* `Engine::serve` (`core/engine.cpp`) starts one rank thread per local card (`rank_loop`), the step
     loop (`step_loop`), and `Engine::run_server` (`core/engine_server.cpp`), which builds the `Server` and
@@ -176,19 +176,19 @@ is for a chat request (`/v1/chat/completions` or `/v1/messages`) to a model that
 
 14. *RC:* `Engine::step_loop` asks `Scheduler::step` for the next batch. Its `BatchBuilder::build`
     (`core/sched/batch.cpp`) uploads the step's tables with `rad_memcpy_ranges_async`.
-15. **[WC]** On Windows that copy is `n_memcpy_ranges_async` (`win/device/hipnative.cpp`), which launches
+15. **[WC]** On Windows that copy is `n_memcpy_ranges_async` (`win/brt/hip_device.cpp`), which launches
     `brl_hip_copy_ranges` (`win/device/hip_copy.hip`) as a kernel on the rank's stream.
     - **PPC only [WC]:** the leader encodes the step's decisions into each follower's ring
       (`Engine::seam_write`, `Ctl::ring_reserve`, `core/ppc/wire.cpp`) and calls `ppc_leader_check` each
       pass. Each follower's `Engine::follow` takes the record (`Ctl::ring_next`, `decode_cmd`) and runs
       the step on its own card.
 16. *RC:* the step loop releases the rank threads (`RankBarrier`). Each `rank_loop` calls `Ctx::run_step`
-    (`core/runtime/ctx.cpp`). `hipnative` has no recorded passes, so every op is issued live through
+    (`core/runtime/ctx.cpp`). `brt-hip` has no recorded passes, so every op is issued live through
     `Ctx::issue_body` (`core/runtime/issue.cpp`). A plugin's kernel launches straight onto the rank's HIP
     stream.
 17. **[WC] Issue hooks** (the `_WIN32` block in `Ctx::issue_body`). After a collective op,
-    `rad_dev_submit` (`core/device/dispatch.cpp`) calls `hipnative_submit`, so the work reaches the card
-    now. After every launch, `rad_dev_note_launch` calls `hipnative_note_launch`, which updates the stall
+    `rad_dev_submit` (`core/device/dispatch.cpp`) calls `brt_submit`, so the work reaches the card
+    now. After every launch, `rad_dev_note_launch` calls `brt_note_launch`, which updates the stall
     watch's beacon.
 18. **[WC] Collectives** (TP and PPC only). The all-reduce or all-gather rows bound to `libr4d.dll` run
     through `r4d_ar_entry.hip`. On the host-mailbox instance set up by `r4d_rad_ar_host_init`, two ranks

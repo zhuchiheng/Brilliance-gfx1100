@@ -7,8 +7,8 @@
  * the text carries no level tag and no final newline ("r4d: ..."), and may be of any length.
  *
  * r4d_ar_env_read (r4d_ar_entry.hip) reads the collectives' environment switches --
- * BRILLIANCE_MAILBOX_MEM, BRILLIANCE_AR_RESEND, BRILLIANCE_AR_INJECT -- once, as rad_plugin_open
- * reads BRILLIANCE_EXACT_VERIFY, so a bad or unusual value is logged at start, before the startup
+ * BRILLIANCE_MAILBOX_MEM, BRILLIANCE_AR_RESEND, BRILLIANCE_AR_INJECT and BRILLIANCE_AR_INIT_INJECT --
+ * once, as rad_plugin_open reads BRILLIANCE_EXACT_VERIFY. A bad or unusual value is logged before the startup
  * report counts the W lines, rather than at the first collective that asks. */
 #pragma once
 

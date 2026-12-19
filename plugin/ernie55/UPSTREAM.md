@@ -1,7 +1,7 @@
 # plugin/ernie55: RadianceErnie55
 
 The source pin below describes upstream, not DLL compatibility. Rebuild Windows plugins with
-the matching [Brilliance SDK ABI 1](../../win/PLUGINS.md) on Radiance ABI 50.
+the matching [Brilliance SDK ABI 2](../../win/PLUGINS.md) on Radiance ABI 51.
 
 Brilliance's port of Code000-211's ERNIE-5.5-Flash work, kept as the fork keeps it so the next release of
 the fork can be taken as a near drop-in (`win/PLUGINS.md`, section 5, "Rules for a new port").
@@ -16,6 +16,12 @@ the fork can be taken as a near drop-in (`win/PLUGINS.md`, section 5, "Rules for
   order. To recreate it in a fresh clone: fetch `pull/<n>/head` for each, check out `872fcbaf` and
   `git merge` the four heads in order. (PRs #7, #9 and #12 were fetched and are not taken; see "Not
   ported".)
+- **Taken on top of the base, in part** (2026-12-14, against `872fcbaf`, not the base, because both pull requests
+  branch from `872fcbaf`; see "PRs #15 and #16" below):
+  - PR #15 (`9b2fb4b5f10f`, the same change as Radiance PR #1221, `2ba9f408a46a`): the second lane's stream at
+    high priority, here an opt-in (`BRILLIANCE_LANE1_PRIORITY`).
+  - PR #16 (`1930fe4e5150`): the 8-byte activation loads in `quant_act_fp8`, shared with
+    Radiance PR #1225 in libr4d. Its chained-launch parts are not taken.
 - **Radiance version and ABI:** the fork branches from Radiance 2.9.0's tree (`ec513b3`, the tree of
   upstream `acd90986`), `RAD_ABI_VERSION` 50, the same as Brilliance.
 - **The plugin's own files** last changed upstream in `7bb10b8` (`libr4d_ernie55/CMakeLists.txt`,
@@ -109,6 +115,11 @@ of the fork's change into Brilliance's file:
     in `r4d_fused_quant.hip` and `r4d_rmsnorm_quant_i8.hip` read it; no row reaches them.
 - **`r4d_gemm_i8a8.hip`:** Brilliance's chained form issues the weight's first unit before its acquire and
   empties the scalar cache behind it, a fuller form of upstream's #1104 than the fork's; kept.
+- **`r4d_quant_act_fp8.hip`** (PR #16): Brilliance's `libr4d/r4d_quant_act_fp8.hip` (LLP64 sweep, the
+  full-card cliff rows, `r4d_chain_wait_vec`) with only PR #16's load: a lane reads its four bf16
+  columns with one 8-byte load when the row starts on an 8-byte boundary and all four are inside K, and
+  with four element loads otherwise. The values are the same, so the codes and scales are the same bits
+  (`ernie55_emu_qaf8` holds the two loads to each other). The plugin stages the shared file.
 - **`r4d_mla.hip`:** the fork's WMMA prefill form of `mla_project` is an opt-in,
   `RADIANCE_MLA_PROJECT_WMMA=1`. It sums in another order, so it changes bits and is not batch-invariant.
 - **`arch/ernie55/ernie55.cpp`:**
@@ -139,7 +150,8 @@ of the fork's change into Brilliance's file:
   - why: they write peers directly and bypass the acknowledged resend exchange over the host mailbox.
 - **Shared libr4d kernels changed for speed:** the fork's edits to `r4d_moe.hip`, `r4d_moe_iqr.hip` (PR #9's
   zero-flat and zero-spill forms), `r4d_moe_gather.h` (PR #13's `moe_gather10`), `r4d_fused_quant.hip`,
-  `r4d_hc_bf16.hip`, `r4d_quant_act_fp8.hip`, `r4d_iqr_dec.h`, `r4d_gemm_8a8_prefill.h`, and the common
+  `r4d_hc_bf16.hip`, `r4d_quant_act_fp8.hip` (beyond PR #16's loads, above), `r4d_iqr_dec.h`,
+  `r4d_gemm_8a8_prefill.h`, and the common
   headers (`r4d.h`, `r4d_args.h`, `r4d_common.h`, `r4d_launch.h`, `r4d_plugin.h`, `r4d_quant_args.h`,
   `r4d_gemm_args.h`, `r4d_chain.h`, `r4d_shapes.cpp`). The plugin compiles Brilliance's versions.
   - Now that ERNIE has a library of its own, any of these could come in as overrides here without
@@ -155,6 +167,30 @@ of the fork's change into Brilliance's file:
   the scheduler and fleet changes, the CI workflows and scripts, and the `r4d_emu` test bench.
 - **The fork's configs** (`configs/ernie55_*.yaml`) are replaced by Brilliance's profiles, which name
   `kernels: libr4d_ernie55,libr4d[,spechub]`.
+
+## PRs #15 and #16
+
+Both are against the fork's `main` at `872fcbaf`, so they were compared with that commit, not with the base: at
+the base, PR #8's `r4d_chain_wait_vec` is already in `r4d_quant_act_fp8.hip`, and PR #16's file carries `main`'s
+plain `r4d_chain_wait` there, an apparent reversal that is only the older starting point. Their CI workflow
+and script changes (`.github/workflows/radmath-*`, `scripts/ci/*`) are not taken.
+
+- **PR #15 / Radiance PR #1221** (`core/runtime/ctx.cpp`, `Ctx::lane_init`): the fork creates the second lane
+  with `rad_stream_create(&lane1_, 1)`. Brilliance asks for high priority only with
+  `BRILLIANCE_LANE1_PRIORITY=high` (REFERENCE.md), and keeps normal priority otherwise, because:
+  - HIP on Windows has so far accepted stream priorities and ignored them (`win/device/hipnative.cpp`,
+    `n_stream_create`), so any gain has to be measured on the cards first;
+  - the second lane is core's, not the plugin's: Gemma 4, the GDN block and `rad_arch.h` put their overlap
+    work there too, so a default change would reach every model.
+  `core/runtime/ctx.cpp` is not in `merge_upstream.py`'s map: a later fork change to it is listed as
+  unmapped, to classify by hand.
+- **PR #16** (`libr4d/r4d_gemm_iqr.hip`, `libr4d/r4d_quant_act_fp8.hip`):
+  - Taken: the 8-byte loads in `quant_act_fp8_body`, from the shared kernel above.
+  - Not taken: the IQR GEMMs' first weight fetch before `r4d_chain_wait` (`r4d_gemm_iqr.hip`, which
+    libr4d_ernie55 does not build either) and the chained `quant_act_fp8` up to 512 rows instead of 64.
+    Both act only on a chained launch, and Windows makes none (`win/device/hipnative.cpp`, `chains`).
+  - A three-way merge of `872fcbaf` to PR #16 into Brilliance's file gives the shared file exactly, with one
+    conflict: the 512-row line, settled as Brilliance's.
 
 ## Taking a newer fork commit
 
@@ -177,6 +213,9 @@ Afterwards:
    Update the [reviewed pairs](../../win/upstream/upstream-pairs.tsv) and this file's base and map.
 3. Build, check Ninja's dependencies against the map, run the ERNIE tests and the lint sweep, and run
    the ERNIE proofs on the cards.
+
+When reviewing later fork changes, keep the shared quantiser's `r4d_chain_wait_vec` and its 64-row
+chained limit. Radiance PR #1225 already supplies the same 8-byte loads.
 
 ## Licence
 

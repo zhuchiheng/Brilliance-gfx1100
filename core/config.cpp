@@ -15,6 +15,7 @@
 #include "fleet/config.h"
 #include "util/kernel_list.h"
 #include "place/planner.h"
+#include "kvstream/plan.h"
 #include "util/json.h"
 
 #include <algorithm>
@@ -825,6 +826,10 @@ const std::vector<ConfigOpt>& config_opts() {
                 },
                 [](const Config& c) { return or_none(c.rope_scaling, "the checkpoint's own"); }),
 
+        opt_int("--adaptive-vram-mib", "N",
+                "Keep up to N MiB of expert VRAM reclaimable under Windows desktop pressure "
+                "(0-4096, one discrete card, expert_tiered, HIP virtual memory)",
+                &Config::adaptive_vram_mib, 0, 4096),
         opt_int_z("--gpu-memory-mib", "N",
                 "VRAM claimed on every card; the rest is left unclaimed.\n"
                 "Not with --gpu-headroom-mib", &Config::gpu_memory_mib, 1, INT64_MAX / ((int64_t)1 << 20), "0 (use --gpu-headroom-mib)"),
@@ -845,13 +850,31 @@ const std::vector<ConfigOpt>& config_opts() {
                 "f16 halves the state pool, its checkpoints and its traffic,\n"
                 "and is lossy; the qwen35 plugins serve it",
                 &Config::state_cache_dtype, { "f32", "f16" }, "f32 or f16"),
-        opt_int_z("--kv-resident", "N",
-                "stream the sparse attention group's KV from host memory,\n"
-                "                                    keeping N tokens of it in a VRAM ring (0, the default, is\n"
-                "                                    off). Raised to 32768 and to what one decode step selects;\n"
-                "                                    a ring that covers the context (sequences x\n"
-                "                                    --max-model-len) streams nothing",
-                &Config::kv_resident, 0, INT64_MAX, "0 (off)"),
+        ConfigOpt{ "--kv-streaming", "V",
+                "off (default) | on | N -- stream the sparse attention group's KV from\n"
+                "                                    host memory (alias --kv-resident). When on (or given N),\n"
+                "                                    sizes the VRAM ring automatically to the largest of 48K\n"
+                "                                    (49152), the free one-layer prefill stage ceiling, one\n"
+                "                                    decode step's selection, and N. A ring that covers the\n"
+                "                                    context (sequences x --max-model-len) streams nothing",
+                [](const char* f, const char* v, Config* c, ParseCtx*) {
+                    if (!std::strcmp(v, "off") || !std::strcmp(v, "false")) {
+                        c->kv_resident = 0;
+                        return true;
+                    }
+                    if (!std::strcmp(v, "on") || !std::strcmp(v, "true")) {
+                        c->kv_resident = kStreamFloorTokens;
+                        return true;
+                    }
+                    int64_t x = 0;
+                    if (!parse_int(f, v, 0, INT64_MAX, &x)) return false;
+                    c->kv_resident = x;
+                    return true;
+                },
+                [](const Config& c) {
+                    return c.kv_resident <= 0 ? std::string("off") : num_s(c.kv_resident);
+                },
+                "--kv-resident" },
         opt_int_z("--kv-host-tokens", "N",
                 "with --kv-resident: the tokens all sequences together keep in\n"
                 "                                    the streamed group's host mirror (0, the default, is\n"
@@ -879,14 +902,17 @@ const std::vector<ConfigOpt>& config_opts() {
                 parse_embedding_placement,
                 [](const Config& c) { return std::string(table_placement_name(c.embedding_placement)); }),
         opt_custom("--vision-tower-placement", "WHERE",
-                "vram (default) | ram: where the encoder towers live (the\n"
+                "vram (default) | ram | disk: where the encoder towers live (the\n"
                 "                                    vision tower; the audio encoder too). ram pins them in host\n"
-                "                                    memory beside --host-pool-mib, read over the link once an\n"
-                "                                    image, and gives their VRAM to the KV cache",
+                "                                    memory outside --host-pool-mib, read over the link once an\n"
+                "                                    image, and gives their VRAM to the KV cache. Ranks and\n"
+                "                                    models of one process whose towers hold the same bytes\n"
+                "                                    share one copy. disk reads a local .rad into temporary host\n"
+                "                                    pins per vision pass (Windows Qwen4 TP1, expert_tiered)",
                 [](const char*, const char* v, Config* c, ParseCtx*) {
                     TablePlacement p;
-                    if (!parse_table_placement(v, &p) || (p != TablePlacement::Ram && p != TablePlacement::Vram)) {
-                        RAD_ERR("--vision-tower-placement takes vram or ram, not '%s'", v); return false;
+                    if (!parse_table_placement(v, &p) || p == TablePlacement::Auto) {
+                        RAD_ERR("--vision-tower-placement takes vram, ram or disk, not '%s'", v); return false;
                     }
                     c->tower_placement = p;
                     c->tower_placement_given = true;
@@ -1043,6 +1069,24 @@ const std::vector<ConfigOpt>& config_opts() {
                 },
                 [](const Config& c) {
                     return c.lora.max_rank > 0 ? num_s(c.lora.max_rank) : std::string("auto (16 text, 64 generator)");
+                }),
+        opt_custom("--lora-merge", "MODE",
+                "image and video generators: off | on | auto. on adds each\n"
+                "                                    request's combination into the bf16 base weights before\n"
+                "                                    its passes (exact at any rank, no per-step cost; requests\n"
+                "                                    with another combination wait for the swap); auto merges\n"
+                "                                    only what the slots would truncate (default off)",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    const std::string m = v;
+                    if (m == "off") c->lora.merge = LoraConfig::kMergeOff;
+                    else if (m == "on") c->lora.merge = LoraConfig::kMergeOn;
+                    else if (m == "auto") c->lora.merge = LoraConfig::kMergeAuto;
+                    else { RAD_ERR("--lora-merge wants off, on or auto, got '%s'", v); return false; }
+                    return true;
+                },
+                [](const Config& c) {
+                    return std::string(c.lora.merge == LoraConfig::kMergeOn ? "on" :
+                                       c.lora.merge == LoraConfig::kMergeAuto ? "auto" : "off");
                 }),
         opt_custom("--lora-target-modules", "LIST",
                 "comma-separated HF module leaf names adapters may\n"
@@ -1539,8 +1583,16 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    of <name>|<transcript> lines. A request's `voice` naming one\n"
                 "                                    clones it; GET /v1/audio/voices lists them",
                 &Config::voice_dir, "none"),
+        opt_str("--aligner", "NAME",
+                "a speech model's aligner: the fleet model NAME (one that serves\n"
+                "                                    /v1/audio/align) gives a request that sets\n"
+                "                                    timestamp_granularities each word's time in the audio",
+                &Config::aligner, "(none)"),
         opt_samp_f("--temp", "F", "default temperature for requests that do not set one",
                 "temperature", &Config::sample_temp),
+        opt_samp_of("--thinking-temperature", "F",
+                "temperature inside reasoning only (default: use the request temperature)",
+                "thinking_temperature", &Config::sample_thinking_temp),
         opt_custom("--top-k", "N",
                 "default top_k for requests that do not set one; 0 is the 1024 most\n"
                 "                                    likely tokens, the sampler's candidate width",
@@ -1665,6 +1717,14 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    reasoning_effort here",
                 [](const char*, const char* v, Config* c, ParseCtx*) { return parse_template_kwargs(v, &c->chat_template_kwargs); },
                 [](const Config& c) { return joined(c.chat_template_kwargs, "="); }),
+        opt_custom("--keep-token", "TOKEN",
+                "a control token chat replies keep as text instead of dropping (as\n"
+                "                                    skip_special_tokens=False would, for this token only); repeatable",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    if (!*v) { RAD_ERR("--keep-token takes a non-empty token"); return false; }
+                    c->keep_tokens.emplace_back(v); return true;
+                },
+                [](const Config& c) { return joined_vec(c.keep_tokens, "none"); }),
         opt_str_enum("--reasoning-format", "MODE",
                 "auto (default): a reasoning block comes back as reasoning_content.\n"
                 "                                    none: it stays inline in content",
@@ -1895,7 +1955,8 @@ const std::vector<ConfigOpt>& config_opts() {
                 "the routed experts a layer each rank holds, comma-separated in\n"
                 "rank order, even counts summing to the model's (deepseek41,\n"
                 "glm5next). A rank given few enough to hold them all in VRAM\n"
-                "streams none over its link. Empty (default): the even split", &Config::expert_split, "even"),
+                "streams none over its link. The ranks with the most take the\n"
+                "cards with the widest links. Empty (default): the even split", &Config::expert_split, "even"),
         opt_str("--weight-sidecar", "FILE",
                 "a second container whose entries replace the model container's\n"
                 "of the same name and logical shape, in another encoding\n"
@@ -1971,7 +2032,7 @@ const ConfigFlag* config_flags(size_t* n) {
         const auto& opts = config_opts();
         std::vector<ConfigFlag> out;
         out.reserve(opts.size());
-        for (const ConfigOpt& o : opts) out.push_back({ o.name, o.arg, o.help });
+        for (const ConfigOpt& o : opts) out.push_back({ o.name, o.arg, o.help, o.alias });
         return out;
     }();
     *n = kFlags.size();
@@ -2302,6 +2363,19 @@ int config_parse(int argc, char** argv, Config* c) {
         RAD_ERR("--draft-verify traversal requires --draft-coupling on: the walk needs the draft's "
                 "law Q, which only a coupled draft carries");
         return RAD_E_INVAL;
+    }
+    if (c->tower_placement == TablePlacement::Disk) {
+#if defined(_WIN32)
+        if (c->tp != 1 || c->process_per_card || c->mm_max_patches == 0 ||
+            c->placement != "expert_tiered" || !c->weight_sidecar.empty() || !c->draft_model.empty()) {
+            RAD_ERR("--vision-tower-placement disk needs TP1, expert_tiered and media enabled "
+                    "with the weights in one local .rad");
+            return RAD_E_INVAL;
+        }
+#else
+        RAD_ERR("--vision-tower-placement disk requires Windows");
+        return RAD_E_UNSUPPORTED;
+#endif
     }
     /* --host-pool-mib is what the model pins for its weights in all; Config::host_pool_mib is a
      * rank's share of it, whichever of the two options came first. */

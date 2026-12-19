@@ -26,6 +26,32 @@ double settle_weight(double h, int64_t n) {
 
 }  /* namespace */
 
+void DraftController::reset_adaptation() {
+    step_d_ = 0;
+    step_w_ = 0;
+    step_held_ = 0;
+    prior_n_ = 0;
+    for (int j = 0; j < RAD_SCHED_MAX_SPEC; ++j) prior_[j] = 0.0f;
+    cost_.reset(kRowCost);
+    timed_ = 0;
+    /* Depth 0 (draft.h): reset whether or not it is on, so off it never leaves these values. */
+    zero_ = false;
+    zero_held_ = kHold;
+    probe_left_ = 0;
+    probe_d_ = 0;
+    since_probe_ = 0;
+    zero_run_ = 0;
+    backoff_k_ = 0;
+    cycles_ = 0;
+    plain_.reset(kRowCost);
+    for (int c = 0; c < kCostClasses; ++c) {
+        plain_n_[c] = plain_at_[c] = 0;
+        dn_[c] = dtn_[c] = 0;
+        dtok_[c] = dms_[c] = 0.0;
+    }
+    plain_probe_at_ = -(int64_t)RAD_SCHED_MAX_SPEC * 4096;
+}
+
 int DraftController::configure(const Params& p) {
     if (p.max_depth < 0 || p.max_depth > RAD_SCHED_MAX_SPEC) {
         RAD_ERR("draft depth %d is outside 0..%d -- the verify kernel band is %d query rows",
@@ -39,33 +65,12 @@ int DraftController::configure(const Params& p) {
 
     adapt_ = p.adapt && p.max_depth > 0;
     alpha_ = 1.0 - std::exp2(-1.0 / kHalfLife);
-    step_d_ = 0;
-    step_w_ = 0;
-    step_held_ = 0;
-    prior_n_ = 0;
-    for (int j = 0; j < RAD_SCHED_MAX_SPEC; ++j) prior_[j] = 0.0f;
     for (int d = 0; d <= RAD_SCHED_MAX_SPEC; ++d) by_depth_[d] = 0;
-    cost_.reset(kRowCost);
-    timed_ = 0;
-    /* Depth 0 (draft.h): reset whether or not it is on, so off it never leaves these values. */
     depth0_ = p.depth0;
     probe_every_ = p.probe_every > 0 ? p.probe_every : kProbeEvery;
-    zero_ = false;
-    zero_held_ = kHold;
-    probe_left_ = 0;
-    probe_d_ = 0;
-    since_probe_ = 0;
-    zero_run_ = 0;
-    cycles_ = 0;
-    plain_.reset(kRowCost);
-    for (int c = 0; c < kCostClasses; ++c) {
-        plain_n_[c] = plain_at_[c] = 0;
-        dn_[c] = dtn_[c] = 0;
-        dtok_[c] = dms_[c] = 0.0;
-    }
-    plain_probe_at_ = -(int64_t)RAD_SCHED_MAX_SPEC * 4096;
     n_zero_ = n_probe_ = n_zero_moves_ = 0;
     set_backoff(p.backoff);
+    reset_adaptation();
     if (adapt_)
         RAD_INFO("draft depth: adaptive, %d..%d; a sequence stops at the first draft emitted less "
                  "than %.0f%% of the time, and the depth moves at +%.0f%% at most every %d steps",

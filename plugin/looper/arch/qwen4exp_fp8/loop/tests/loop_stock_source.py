@@ -18,8 +18,8 @@ command (from compile_commands.json, -E -P) this checks, all on this tree:
 its site.
 
 Brilliance (2026-12-12, the ERNIE-5.5 port): this replaces the port-time proof that compared the
-stock TU with the one at the commit before the port (LOOP_TEST_STOCK_REF). That proof held once and
-its evidence is in artifacts/pm/looper-port/; kept as a standing test, any later change to a shared
+stock TU with the one at the commit before the port (LOOP_TEST_STOCK_REF). That proof held once, at
+the port; kept as a standing test, any later change to a shared
 header qwen4exp includes (the ERNIE port's rad_linear.h, rad_block_moe_q.h, rad_glm_tp.h) failed it
 although the hooks were still empty. What must stay true is that the hooks add nothing, which this
 checks against the tree as it is. loop_graph_fingerprint still compares the declared graph with the

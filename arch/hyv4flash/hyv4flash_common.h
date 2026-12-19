@@ -63,7 +63,7 @@ struct Shape {
     int64_t v_layers = 0, v_embd = 0, v_ff = 0, v_patch = 0, v_chan = 0, v_merge = 0, v_pos = 0;
     int64_t v_heads = 0, v_side = 0;   /* v_side: the position grid's side, max_image_size / patch */
     double v_eps = 1e-5;
-    /* M-RoPE (PLAN D6): the layer kinds' `mrope_section` ("12 10 10"), and whether this program
+    /* M-RoPE: the layer kinds' `mrope_section` ("12 10 10"), and whether this program
      * rotates at the three-component positions (`mrope`: set when the tower is served, so every
      * rope reads RadBatch::rope_pos; a text-only program keeps gptj, the same rotation at equal
      * components). */
@@ -73,7 +73,7 @@ struct Shape {
      * (r4d_row_i8.h, 656 B at L 512 / R 64); the sliding, indexer, tail and Engram groups stay bf16. */
     bool kv_i8 = false;
 
-    /* This rank's share (PLAN §1.5, set by split_ranks; at one rank the whole). The attention's
+    /* This rank's share (set by split_ranks; at one rank the whole). The attention's
      * heads are whole and contiguous a rank (q_nope, q_rope, kv_b, attn_gate and the sinks by
      * rows, attn_output by columns); the dense MLP and the shared expert split their width evenly;
      * the routed experts are either whole a rank (`experts_whole`: experts [expert_base,
@@ -135,7 +135,7 @@ inline rad_weight decl_f32(RadBuilder* b, const char* name, const char* src,
 /* The all-reduce of a rank's partial [rows, n] in place, before a norm that needs the full sum:
  * exact bf16 (summed in f32 in rank order, rounded once), whatever wire the deployment allows,
  * because the norm behind it and the calibration read the sum. 0 at one rank. At more ranks a
- * library that serves no exact reduction is a refusal (PLAN §1.5), returned in `*rc`. */
+ * library that serves no exact reduction is a refusal, returned in `*rc`. */
 inline rad_op decl_all_reduce(RadBuilder* b, const Geom& g, int64_t n, rad_buf x, int* rc,
                               int overlap = 0) {
     *rc = RAD_OK;

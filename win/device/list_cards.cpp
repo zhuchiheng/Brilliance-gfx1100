@@ -5,6 +5,7 @@
 
 #include "list_cards.h"
 #include "os/os.h"
+#include "brt/brt.h"   /* Brilliance (BRT W1): the device gate, before the first HIP call */
 
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
 #include <hip/hip_runtime.h>
@@ -22,6 +23,11 @@ namespace {
 
 std::string cards_text() {
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+    /* The first HIP call is next. radiance's main started the host and decided the selection
+     * (core/main.cpp, list_cards_hosted), so this passes through and records the device as
+     * reached; a caller with no host has the selection decided here, and anything but the
+     * reference ends the process with exit 2 before HIP is asked (win/brt/brt.h). */
+    brl::brt::device_gate();
     int n = 0;
     const hipError_t rc = hipGetDeviceCount(&n);
     if (rc == hipErrorNoDevice) return "count 0\n";

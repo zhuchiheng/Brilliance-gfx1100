@@ -27,9 +27,14 @@
 #include "r4d_ar4_weights.h"  /* tp4-link-weight: the four-rank two-shot's shard weights */
 #include "r4d_ar_seq.h"     /* the two-rank flags layout (R4D_AR2_*) and the fault record */
 #include "r4d_ar_wide_x.h"  /* the wide host flags layout (R4D_ARW_*), W1 */
+#if defined(_WIN32)
+#include "r4d_ar_wide_host.h"
+#endif
 #include "r4d_ihc.h"         // ar_rmsnorm_ihc_junction's operands
 #include "r4d_chain.h"
 #include "r4d_mbsec.h"     /* Brilliance, ppc3-mailbox: host mailboxes in named sections */
+#include "r4d_ar_init_inject.h"
+#include "r4d_ar_rv.h"      /* Brilliance: the rendezvous's barrier count, with failed arrivals */
 
 #include <atomic>
 #include <condition_variable>
@@ -43,6 +48,7 @@
 #include <stdexcept>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <vector>
 #include <chrono>
@@ -66,19 +72,25 @@ static_assert(R4D_MAX_RANKS == 8, "the 8-rank entry point names exactly seven pe
  *
  * The all-reduce entry points throw; the ABI returns error codes, so every call is wrapped. The
  * shim pre-checks everything the entry points throw about, so an escaping throw is a library or
- * device fault: it becomes RAD_E_DEVICE and is printed once. */
-static int r4d_caught(const char* who, const char* what) {
+ * device fault: it becomes RAD_E_DEVICE and is printed once. An allocation the card or host could
+ * not make (std::bad_alloc, HIPOK's out of memory) is RAD_E_NOMEM instead: a load beside another
+ * may find the room once that one is in. Brilliance: the conversion kernelcommon/rad_ar_entry.h
+ * keeps for libhalo, here for libr4d's own copy (upstream issue #1239, PR #1242). */
+static int r4d_caught(const char* who, const char* what, int code = RAD_E_DEVICE) {
     static bool said = false;
     if (!said) {
         said = true;
         std::fprintf(stderr, "[r4d] %s threw: %s\n", who, what ? what : "(null)");
     }
-    return RAD_E_DEVICE;
+    return code;
 }
 
 #define R4D_TRY(who, ...)                                                       \
     do {                                                                        \
         try { __VA_ARGS__; }                                                    \
+        catch (const std::bad_alloc&) {                                         \
+            return r4d_caught(who, "out of memory", RAD_E_NOMEM);               \
+        }                                                                       \
         catch (const std::exception& e_) { return r4d_caught(who, e_.what()); } \
         catch (...) { return r4d_caught(who, "unknown exception"); }            \
     } while (0)
@@ -181,7 +193,10 @@ struct Rendezvous {
      * and its card's PCI bus (-1 unknown), which the shard weights are derived from (ar4_settle). */
     double ar4_gbs[R4D_MAX_RANKS] = { 0 };
     int  ar4_bus[R4D_MAX_RANKS] = { 0 };
+    /* Brilliance: failed arrivals in the open generation, and the last generation that ended with
+     * one (r4d_ar_rv.h). */
     int  failed = 0;
+    int  failed_epoch = -1;
 };
 
 /* One rendezvous per tensor-parallel group. Several engines may run in one process
@@ -200,23 +215,13 @@ Rendezvous& rv_for(long long group) {
 
 /* Sense-reversing barrier on a monotone epoch, so a rank that wakes and re-enters for the next
  * instance cannot be counted twice. The timeout is not recovery; it turns a startup deadlock into
- * a named error instead of a silent hang. */
-int rv_barrier(Rendezvous& rv, int world) {
+ * a named error instead of a silent hang. Brilliance: the count is r4d_ar_rv.h's, with `failed`
+ * for a rank whose build failed (rv_fail_arrival below); a generation with a failed arrival
+ * returns RAD_E_STATE to every rank at once. */
+int rv_barrier(Rendezvous& rv, int world, bool failed = false) {
     std::unique_lock<std::mutex> lk(rv.m);
-    const int e = rv.epoch;
-    if (++rv.arrived == world) {
-        rv.arrived = 0;
-        rv.epoch++;
-        rv.cv.notify_all();
-        return RAD_OK;
-    }
-    const bool ok = rv.cv.wait_for(lk, std::chrono::seconds(60),
-                                   [&] { return rv.epoch != e; });
-    /* A rank that gave up takes its arrival back: a peer that failed before arriving would
-     * otherwise leave it counted, and the group's next engine (its id is reused) would be released
-     * one rank early. */
-    if (!ok) --rv.arrived;
-    return ok ? RAD_OK : RAD_E_STATE;
+    return r4d_rv_meet(rv, lk, world, failed, std::chrono::seconds(60)) == R4D_RV_MET
+               ? RAD_OK : RAD_E_STATE;
 }
 
 /* One resolved instance's view of the world: its own buffers and its peers', the latter in
@@ -241,9 +246,11 @@ struct ArInst {
      * four-rank one on Windows (`wide_x`); 0 otherwise. */
     long long my_stage = 0;
     /* Brilliance, W1: a four-rank host instance on Windows with the wide control words (R4D_ARW_*,
-     * r4d_ar_wide_x.h) and the mirror, whose five reached collectives run the kernels with the loud
-     * stop (r4d_ar_wide_host.hip). */
+     * r4d_ar_wide_x.h) and the mirror for checked collectives, including the fused PCN one-shot. */
     int  wide_x = 0;
+#if defined(_WIN32)
+    volatile unsigned* diagnostics = nullptr;  // CPU view of the optional private flags tail
+#endif
     long long peer_scratch[R4D_MAX_PEERS] = { 0 };
     long long peer_flags  [R4D_MAX_PEERS] = { 0 };
     long long slot_bytes = 0;      /* per-slot capacity, 16-byte aligned                  */
@@ -276,6 +283,10 @@ struct ArInst {
     /* Messages under these sizes (elements) run even and in one piece, whatever is configured. */
     long long weights_min = R4D_AR8_MIN_ELEMS_DEFAULT;
     long long pieces_min  = R4D_AR8_MIN_ELEMS_DEFAULT;
+    /* Brilliance: set while a build that stops owes its peers an arrival at the in-process
+     * rendezvous (rv_fail_arrival): from its first allocation until it enters its last barrier,
+     * except while it is in a barrier. */
+    int  rv_owed = 0;
 };
 
 /* A parameter that may be declared as a range: init gets one band's frozen geometry, and buffers
@@ -884,6 +895,9 @@ static void mbsec_unmap(ArInst* in) {
     in->sec_view = nullptr;
     in->sec_handle = nullptr;
     in->sec_dctl = in->sec_dslots = 0;
+    /* This rank's slot and flag addresses were in the view: after mbsec_fail (sec 0) free_allocs
+     * must not take them for hipHostMalloc's. */
+    in->my_scratch = in->my_flags = in->my_scratch_h = in->my_flags_h = 0;
 }
 
 /* Refuse: name the section and why, tell the peers (the abort word) and let go of the view. */
@@ -891,6 +905,7 @@ static int mbsec_fail(ArInst* in, int rank, const std::string& nm, const std::st
     r4d_log(0, "r4d: section mailbox %s, rank %d of %d: %s", nm.c_str(), rank, in->world, why.c_str());
     if (in->sec_view) {
         r4d_mbsec::Hdr* h = (r4d_mbsec::Hdr*)in->sec_view;
+        if (rc == RAD_E_NOMEM) h->nomem[rank].store(1u);
         uint32_t z = 0;
         (void)h->abort.compare_exchange_strong(z, (uint32_t)rank + 1u);
     }
@@ -899,12 +914,19 @@ static int mbsec_fail(ArInst* in, int rank, const std::string& nm, const std::st
     return rc;
 }
 
+/* Build-local only. Keep the actual open_view argument and the AR counter that produced it. */
+struct MbsecIdentity {
+    long long ordinal = -1;
+    std::string name;
+};
+
 /* Map this rank's view of the instance's section, check the layout, touch and register it for the
  * current card, run the coherence check, and set this rank's card and CPU addresses (*sc, *fl). The
  * barrier and the peers' addresses come after the caller has written this rank's start words
  * (mbsec_join). */
 static int mbsec_map(ArInst* in, long long group, int rank, int world, int nslots, long long fl_bytes,
-                     int maxb, bool wide_x, bool slots_nc, int dev, long long* sc, long long* fl) {
+                     int maxb, bool wide_x, bool slots_nc, int dev, long long* sc, long long* fl,
+                     MbsecIdentity& id) {
     r4d_mbsec::Layout L;
     if (!r4d_mbsec::make_layout(&L, world, nslots, in->slot_bytes, fl_bytes, maxb, wide_x ? 1 : 0,
                                 slots_nc ? r4d_mbsec::kSlotsNonCoherent : r4d_mbsec::kSlotsCoherent)) {
@@ -912,12 +934,12 @@ static int mbsec_map(ArInst* in, long long group, int rank, int world, int nslot
                 "bytes", world, nslots, in->slot_bytes, fl_bytes);
         return RAD_E_SHAPE;
     }
-    long long k = 0;
     {
         std::lock_guard<std::mutex> lk(g_mbsec_mu);
-        k = g_mbsec_ord[std::to_string(group) + "/" + std::to_string(world) + "/" + std::to_string(rank)]++;
+        id.ordinal = g_mbsec_ord[std::to_string(group) + "/" + std::to_string(world) + "/" + std::to_string(rank)]++;
     }
-    const std::string nm = r4d_mbsec::name(mbsec_job(), group, world, k);
+    id.name = r4d_mbsec::name(mbsec_job(), group, world, id.ordinal);
+    const std::string& nm = id.name;
     in->sec = 1;
     in->sec_L = L;
     r4d_mbsec::View v;
@@ -1052,6 +1074,39 @@ static int mbsec_join(ArInst* in, int rank, int world) {
         in->peer_flags[j]   = in->sec_dctl + L.fl_off(r);
         ++j;
     }
+    return RAD_OK;
+}
+
+/* Only the bound rank executable knows the agreed launch. Refuse before cache publication.
+ * acquire() routes a failed build through mbsec_fail (peer abort and unmap) and free_allocs. */
+static int mbsec_check_bound(const ArInst* in, const MbsecIdentity& id) {
+    const auto& h = *reinterpret_cast<const r4d_mbsec::Hdr*>(in->sec_view);
+    BrlBrtMailboxV1 evidence;
+    if (!r4d_mbsec::joined_evidence(evidence, in->rank, id.ordinal, id.name, in->sec_L, h)) {
+        r4d_log(0, "r4d: invalid bound mailbox identity on rank %d", in->rank);
+        return RAD_E_STATE;
+    }
+    const HMODULE exe = GetModuleHandleW(nullptr);
+    const auto check = exe ? reinterpret_cast<BrlBrtCheckMailboxV1>(
+        GetProcAddress(exe, BRL_BRT_MAILBOX_V1_EXPORT)) : nullptr;
+    if (!check) {
+        r4d_log(0, "r4d: bound mailbox %s requires executable export %s",
+                id.name.c_str(), BRL_BRT_MAILBOX_V1_EXPORT);
+        return RAD_E_STATE;
+    }
+    try {
+        const int32_t rc = check(&evidence);
+        if (rc != 0) {
+            r4d_log(0, "r4d: bound mailbox %s rejected by rank %d (code %d)",
+                    id.name.c_str(), in->rank, (int)rc);
+            return RAD_E_STATE;
+        }
+    } catch (...) {
+        r4d_log(0, "r4d: bound mailbox callback threw for %s", id.name.c_str());
+        return RAD_E_STATE;
+    }
+    /* The registration barrier can finish concurrently with an abort. */
+    if (h.abort.load() || r4d_mbsec::g_job_abort.load()) return RAD_E_STATE;
     return RAD_OK;
 }
 #endif
@@ -1295,6 +1350,21 @@ long long kSeqWords(long long nbw) { return 2LL * nbw + 32; }
  * diagnostic words too, so it is added to the P2P flags only; a host instance never stores it. */
 constexpr long long kWakeBytes = 64;
 
+/* BRILLIANCE_AR_INIT_INJECT=<rank>:seq|ready|published. Unlike BRILLIANCE_AR_INJECT
+ * (step faults below), this only runs while building an uncached collective. Read once. */
+static const R4dInitInject& ar_init_inject() {
+    static const R4dInitInject inj = [] {
+        const char* s = std::getenv("BRILLIANCE_AR_INIT_INJECT");
+        const auto cfg = R4dInitInject::parse(s);
+        if (cfg.point != R4dInitInject::Off)
+            r4d_log(1, "r4d: collective init test enabled (BRILLIANCE_AR_INIT_INJECT=%s)", s);
+        else if (s && *s && std::strcmp(s, "0") && std::strcmp(s, "off"))
+            r4d_log(1, "r4d: ignoring BRILLIANCE_AR_INIT_INJECT: use rank 0-7 followed by :seq, :ready or :published");
+        return cfg;
+    }();
+    return inj;
+}
+
 /* Build the world. `max_numel` is the largest message any launch on this instance carries.
  *
  * One sizing rule for the whole family: a slot holds a full message. The one-shots need exactly
@@ -1311,6 +1381,16 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
     if (world < 2 || world > R4D_MAX_RANKS) return RAD_E_SHAPE;
     if (rank < 0 || rank >= world) return RAD_E_INVAL;
     if (max_numel <= 0) return RAD_E_INVAL;
+
+#if defined(_WIN32)
+    wchar_t marker[2] = {};
+    const bool bound = GetEnvironmentVariableW(L"BRL_BRT_PPC_BOUND", marker, 2) == 1 &&
+                       marker[0] == L'1';
+    if (bound && (!host || !mbsec_on())) {
+        r4d_log(0, "r4d: bound PPC rank %d requires host mailbox sections", rank);
+        return RAD_E_STATE;
+    }
+#endif
 
     in->group = group;
     in->rank = rank;
@@ -1422,7 +1502,7 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
      * agent-scope atomics, which then complete in L2 rather than past it -- the first returning
      * atomic of every launch (r4d_ar_seq_take) is on the push's path. */
     /* The host flags' size (see the note on fl below). */
-    const long long host_fl_bytes = world == 2
+    long long host_fl_bytes = world == 2
         ? (long long)R4D_AR2_FLAG_WORDS(maxb) * 4
         : wide_x ? (long long)R4D_ARW_FLAG_WORDS(world, (unsigned)maxb) * 4
                  : (flag_words + 4LL * maxb) * 4;
@@ -1430,6 +1510,11 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
      * a named section (mbsec_map), with the memory types the hipHostMalloc path below would give. */
     bool use_sec = false;
 #if defined(_WIN32)
+    const char* diag_env = std::getenv("BRILLIANCE_AR_DIAGNOSTICS");
+    const bool diag = host && (world == 2 || wide_x) && diag_env && std::strcmp(diag_env, "1") == 0;
+    const long long diag_offset = host_fl_bytes / 4;
+    if (diag) host_fl_bytes += 4LL * r4d_diag::words(world, maxb);
+    MbsecIdentity section;
     if (host && mbsec_on()) {
         if (hipGetDevice(&dev) != hipSuccess) return RAD_E_DEVICE;
         bool nc = false;
@@ -1446,11 +1531,17 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
             nc = mailbox4_nc_slots();
         }
         const int ms = mbsec_map(in, group, rank, world, nslots, host_fl_bytes, maxb, wide_x, nc, dev,
-                                 &sc, &fl);
+                                 &sc, &fl, section);
         if (ms != RAD_OK) return ms;
         use_sec = true;
     }
 #endif
+    /* Each allocation is the instance's as soon as it is made, so a build that stops part way
+     * frees what it made (free_allocs, upstream 2.8.0). Brilliance: from here a build that stops
+     * owes its peers an arrival at the in-process rendezvous (rv_fail_arrival); a section has its
+     * own abort word (mbsec_fail). */
+    in->rv_owed = use_sec ? 0 : 1;
+    const auto& inject = ar_init_inject();
     R4D_TRY("ar_ipc_alloc",
         if (hipGetDevice(&dev) != hipSuccess) return RAD_E_DEVICE;
         if (use_sec) {
@@ -1463,6 +1554,7 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
                : (world == 4 && mailbox4_nc_slots())
                      ? mailbox2_alloc((long long)nslots * in->slot_bytes, "slots", true, group, 4)
                      : r4d_ar_host_alloc((long long)nslots * in->slot_bytes);
+            in->my_scratch = sc;
             /* + 2 maxb: the push check's diagnostic words (r4d_archk_wait, r4d_ar_seq.h).
              * At two ranks, the control words after them (R4D_AR2_FLAG_WORDS, r4d_ar_seq.h): the
              * stage 2 words, the fault record, the park, stages 3's and 4's counters and the rotated
@@ -1473,11 +1565,16 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
              * engine's CPU reads the fault record from them after every step. */
             const long long fl_bytes = host_fl_bytes;
             fl = (world == 2) ? mailbox2_alloc(fl_bytes, "flags", false, group) : r4d_ar_host_alloc(fl_bytes);
+            in->my_flags = fl;
         } else {
             sc = r4d_ar_ipc_alloc((long long)nslots * in->slot_bytes, 1, handle, &hlen);
+            in->my_scratch = sc;
             fl = r4d_ar_ipc_alloc((flag_words + 4LL * maxb) * 4 + kWakeBytes, 1, handle, &hlen);
+            in->my_flags = fl;
         }
-        sq = r4d_ar_ipc_alloc(kSeqWords(maxb) * 4, 0, handle, &hlen));
+        inject.check(rank, R4dInitInject::Seq);   /* mailbox only */
+        sq = r4d_ar_ipc_alloc(kSeqWords(maxb) * 4, 0, handle, &hlen);
+        in->my_seq = sq);
 
     /* A host mailbox is read over the link past every cache, so the 2-rank kernels' push check
      * copies what it reads into this VRAM mirror for the reduce, crossing the link once
@@ -1489,7 +1586,8 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
     long long stg = 0;
     if (wide_x) {
         R4D_TRY("ar_ipc_alloc(stage, four-rank)",
-            stg = r4d_ar_ipc_alloc((long long)nslots * in->slot_bytes, 0, handle, &hlen));
+            stg = r4d_ar_ipc_alloc((long long)nslots * in->slot_bytes, 0, handle, &hlen);
+            in->my_stage = stg);
         static std::once_flag said;
         std::call_once(said, [&] {
             std::fprintf(stderr, "I r4d: four-rank host mailbox: the loud stop is armed (W1: bounded "
@@ -1508,7 +1606,8 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
         const long long extra = 0;
 #endif
         R4D_TRY("ar_ipc_alloc(stage)",
-            stg = r4d_ar_ipc_alloc((long long)(nslots + extra) * in->slot_bytes, 0, handle, &hlen));
+            stg = r4d_ar_ipc_alloc((long long)(nslots + extra) * in->slot_bytes, 0, handle, &hlen);
+            in->my_stage = stg);
     }
 
     /* K-13: the split junction's scratch, one JuncSplit a rank, zeroed by the allocation: its words
@@ -1516,7 +1615,8 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
     long long jsp = 0;
     if (world == 2) {
         R4D_TRY("ar_ipc_alloc(jparts)",
-            jsp = r4d_ar_ipc_alloc((long long)sizeof(r4d_ihc::JuncSplit), 0, handle, &hlen));
+            jsp = r4d_ar_ipc_alloc((long long)sizeof(r4d_ihc::JuncSplit), 0, handle, &hlen);
+            in->jparts = jsp);
     }
 
     /* This rank's own packed copy, for the rotated 6-bit wire only: the reduce must fold exactly
@@ -1527,7 +1627,8 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
     if (in->dtype != 2) {
         R4D_TRY("ar_ipc_alloc(locpack)",
             lp = r4d_ar_ipc_alloc(in->slot_bytes / 2 + in->slot_bytes / 16 + 4096, 0,
-                                  handle, &hlen));
+                                  handle, &hlen);
+            in->locpack = lp);
     }
 
     in->my_scratch = sc;
@@ -1540,6 +1641,13 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
     in->my_seq     = sq;
     in->flag_nbw   = maxb;
 #if defined(_WIN32)
+    if (diag) {
+        auto* flags = (volatile unsigned*)flh;
+        in->diagnostics = flags + diag_offset;
+        r4d_diag::clear(in->diagnostics, world, maxb);
+        const unsigned ctl = world == 2 ? R4D_AR2_CTL_OFF(maxb) : R4D_ARW_CTL_OFF(world, maxb);
+        flags[ctl + r4d_diag::enable_word] = r4d_diag::enabled;
+    }
     /* The park (r4d_ar_fault_park, r4d_ar_seq.h): with the stall capture on, a block that gives up
      * waits for the capture before its reduce. The words are zero from the allocation. */
     if (host && world == 2 && cap_on())
@@ -1567,11 +1675,16 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
     in->my_stage   = stg;
     in->jparts     = jsp;
     in->gate_ctr   = sq + 2LL * maxb * 4;   /* the word after the sequence counters (r4d_ar_seq.h) */
+    R4D_TRY("ar_ipc_alloc", inject.check(rank, R4dInitInject::Ready));   /* all allocations owned */
 
 #if defined(_WIN32)
     /* A section: every rank's addresses are offsets, so nothing is published; the barrier is the
      * section's own, which works across processes as within one. */
-    if (use_sec) return mbsec_join(in, rank, world);
+    if (use_sec) {
+        const int rc = mbsec_join(in, rank, world);
+        if (rc != RAD_OK || !bound) return rc;
+        return mbsec_check_bound(in, section);
+    }
 #endif
     Rendezvous& rv = rv_for(group);
     {
@@ -1581,8 +1694,11 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
         rv.seq[rank]     = sq;
         rv.dev[rank]     = dev;
     }
+    in->rv_owed = 0;
     int rc = rv_barrier(rv, world);
     if (rc != RAD_OK) return rc;
+    in->rv_owed = 1;
+    R4D_TRY("ar_ipc_alloc", inject.check(rank, R4dInitInject::Published));   /* in-process only */
 
     /* Peer access is per context, so each rank enables its own, after the publish barrier where
      * peer device ordinals are known. A host can expose more HIP devices than ranks (e.g. an
@@ -1602,6 +1718,7 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
 
     /* Second barrier: no rank may launch until every rank has enabled peer access, or the first
      * message would be pushed into a mapping the receiver has not opened. */
+    in->rv_owed = 0;
     return rv_barrier(rv, world);
 }
 
@@ -1641,6 +1758,37 @@ struct CacheSlot {
 std::mutex             g_cache_mu;
 std::vector<CacheSlot> g_cache;
 
+/* Brilliance: a build that stopped while its peers were building the same instance in this
+ * process arrives at the next barrier they meet, marked failed (r4d_ar_rv.h). They leave it at once
+ * with RAD_E_STATE instead of waiting out the timeout, and every rank leaves the instance
+ * together, so the next instance is not paired with this one. The rank waits for its peers to
+ * arrive, as any arrival does. */
+void rv_fail_arrival(ArInst* in) {
+    if (!in->rv_owed) return;
+    in->rv_owed = 0;
+    (void)rv_barrier(rv_for(in->group), in->world, true);
+}
+
+void free_allocs(ArInst* in) {
+    /* Free only this rank's own allocations; peer pointers belong to the peer. A section: this
+     * rank's view and registrations (the section itself goes with its last handle). */
+    if (in->sec) {
+#if defined(_WIN32)
+        mbsec_unmap(in);
+#endif
+    } else if (in->host) {
+        if (in->my_scratch) r4d_ar_host_free(in->my_scratch);
+        if (in->my_flags)   r4d_ar_host_free(in->my_flags);
+    } else {
+        if (in->my_scratch) r4d_ar_ipc_free(in->my_scratch);
+        if (in->my_flags)   r4d_ar_ipc_free(in->my_flags);
+    }
+    if (in->my_seq)   r4d_ar_ipc_free(in->my_seq);
+    if (in->locpack)  r4d_ar_ipc_free(in->locpack);
+    if (in->my_stage) r4d_ar_ipc_free(in->my_stage);
+    if (in->jparts)   r4d_ar_ipc_free(in->jparts);
+}
+
 int acquire(const CacheKey& k, ArInst** out) {
     {
         std::lock_guard<std::mutex> lk(g_cache_mu);
@@ -1659,6 +1807,10 @@ int acquire(const CacheKey& k, ArInst** out) {
         if (in->sec) (void)mbsec_fail(in, k.rank, "(this instance)", "its build failed after the "
                                       "section was registered", rc);
 #endif
+        /* What the build allocated before it stopped (upstream 2.8.0): a retried load would
+         * otherwise leave its pinned mailbox and VRAM behind each time. */
+        free_allocs(in);
+        rv_fail_arrival(in);
         delete in;
         return rc;
     }
@@ -1684,6 +1836,31 @@ int acquire_at_least(const CacheKey& k, ArInst** out) {
     return acquire(k, out);
 }
 
+#if defined(_WIN32)
+static void report_exchanges(const ArInst& in) {
+    using namespace r4d_diag;
+    if (!in.diagnostics) return;
+    const char* const two[] = {"exact", "hc", "gather_hc", "gather", "wht6", "hc_wht6", "gather_hc_wht6"};
+    const char* const four[] = {"oneshot", "twoshot", "coded", "ti8", "hc", "gather_hc", "gather", "norm", "pcn"};
+    static_assert(sizeof(two) / sizeof(*two) == operations(2) && R4D_AR_OP_LAST == operations(2));
+    static_assert(sizeof(four) / sizeof(*four) == operations(4) &&
+                  R4D_AR_OP_W_PCN == first(4) + operations(4) - 1);
+    const unsigned blocks = in.flag_nbw;
+    for (unsigned i = 0; i < operations(in.world); ++i) {
+        Totals t;
+        for (unsigned b = 0; b < blocks; ++b)
+            t.add(in.diagnostics + offset(in.world, blocks, first(in.world) + i, b));
+        if (!t.n[exchanges] && !t.flag_wait() && !t.ack_wait()) continue;
+        std::fprintf(stderr, "I r4d: ar-exchange world=%d rank=%d group=%lld op=%s peer_blocks=%llu "
+                     "rewrites_per_million=%.3f flag_wait=%llu flag_missing=%llu ack_wait=%llu "
+                     "ack_both_present=%llu ack_flag_only_missing=%llu ack_only_missing=%llu "
+                     "ack_both_missing=%llu\n", in.world, in.rank, in.group, in.world == 2 ? two[i] : four[i],
+                     t.n[exchanges], t.per_million(), t.flag_wait(), t.n[flag_absent], t.ack_wait(),
+                     t.n[ack_both_present], t.n[ack_flag_absent], t.n[ack_value_absent], t.n[ack_both_absent]);
+    }
+}
+#endif
+
 void release(ArInst* in) {
     if (!in) return;
     {
@@ -1695,23 +1872,10 @@ void release(ArInst* in) {
             break;
         }
     }
-    /* Free only this rank's own allocations; peer pointers belong to the peer. A section: this
-     * rank's view and registrations (the section itself goes with its last handle). */
-    if (in->sec) {
 #if defined(_WIN32)
-        mbsec_unmap(in);
+    report_exchanges(*in);
 #endif
-    } else if (in->host) {
-        r4d_ar_host_free(in->my_scratch);
-        r4d_ar_host_free(in->my_flags);
-    } else {
-        r4d_ar_ipc_free(in->my_scratch);
-        r4d_ar_ipc_free(in->my_flags);
-    }
-    r4d_ar_ipc_free(in->my_seq);
-    r4d_ar_ipc_free(in->locpack);
-    r4d_ar_ipc_free(in->my_stage);
-    r4d_ar_ipc_free(in->jparts);
+    free_allocs(in);
     delete in;
 }
 
@@ -3321,6 +3485,7 @@ static const char* arf_op_name(unsigned int op) {
     case R4D_AR_OP_HC_WHT6:   return "ar_hc_write (wht6)";
     case R4D_AR_OP_GHC_WHT6:  return "ar_gather_hc_write (wht6)";
     case R4D_AR_OP_W_ONESHOT: return "ar_oneshot_4rank_exact";
+    case R4D_AR_OP_W_PCN:     return "ar_mhc_post_collapse_rmsnorm_4rank_host";
     case R4D_AR_OP_W_TWOSHOT: return "ar_twoshot_4rank_exact";
     case R4D_AR_OP_W_CODED:   return "ar_twoshot_4rank_exact (coded)";
     case R4D_AR_OP_W_HC:      return "ar_hc_write_4rank";
@@ -4027,7 +4192,8 @@ static int ar_gather_wide_setup(const RadArgs* a, int ws, const ArInst** out_in,
  * noflag (ctl-flag), and from W2/W3 the exchange's pair, late, ctl-ack and ctl-rq and the two of
  * width, multi and cross (r4d_ar_wide_x.h; ar_inj_parse below); <rank> the writer, 0-3 (1 by
  * default); <peer> the rank whose push from it is damaged (the next rank by default). Launches are
- * counted per instance.
+ * counted per instance. The fused PCN host row takes pcn4:lose|dup|stuck|noflag with
+ * the same cadence, writer and peer fields, rotating through whole-row blocks.
  * r4d_ar_inject_pin sets the same from a test. Unset, each launch site pays one relaxed load. */
 static std::atomic<int> g_inj_state{ -1 };   /* -1 not read yet, 0 off, 1 on */
 static std::mutex g_inj_cfg_mu;
@@ -4055,6 +4221,7 @@ static bool ar_inj_parse(const char* v, ArInjCfg* c) {
     else if (!std::strcmp(op, "ghc6")) r.op = R4D_AR_OP_GHC_WHT6;
     else if (!std::strcmp(op, "hc4")) { r.op = R4D_AR_OP_W_HC; r.wide = true; }
     else if (!std::strcmp(op, "ghc4")) { r.op = R4D_AR_OP_W_GHC; r.wide = true; }
+    else if (!std::strcmp(op, "pcn4")) { r.op = R4D_AR_OP_W_PCN; r.wide = true; }
     else if (!std::strcmp(op, "exact4")) { r.op = R4D_AR_OP_W_ONESHOT; r.wide = true; }
     else if (!std::strcmp(op, "gather4")) { r.op = R4D_AR_OP_W_GATHER; r.wide = true; }
     else if (!std::strcmp(op, "ts4a")) { r.op = R4D_AR_OP_W_TWOSHOT; r.wide = true; r.phase = 0; }
@@ -4079,6 +4246,9 @@ static bool ar_inj_parse(const char* v, ArInjCfg* c) {
     else if (r.wide && !std::strcmp(mode, "multi")) r.mode = R4D_AR_INJ_MULTI;
     else if (r.wide && !std::strcmp(mode, "cross")) r.mode = R4D_AR_INJ_CROSS;
     else return false;
+    // PCN targets one whole-row block with W1's data or flag injections only.
+    if (r.op == R4D_AR_OP_W_PCN && r.mode != R4D_AR_INJ_LOSE && r.mode != R4D_AR_INJ_DUP &&
+        r.mode != R4D_AR_INJ_STUCK && r.mode != R4D_AR_INJ_NOFLAG) return false;
     /* The exchange's own modes (pair, late, ctl-ack, ctl-rq) need the exchange, which every op's
      * host twin has from stage 4 on (ar_hc_write stage 2, ar_gather_hc_write stage 3, the exact
      * all-reduce and the all-gather stage 4). Under BRILLIANCE_AR_RESEND=0 they act on stage 1's
@@ -4119,7 +4289,8 @@ static int ar_inj_set(const char* spec, bool from_env) {
                     "pair|late|ctl-ack|ctl-rq, every >= 1, rank 0|1) or <op>:<mode>:<every>[:<rank>"
                     "[:<peer>]] (op hc4|ghc4|exact4|gather4|ts4a|ts4b|ts4ca|ts4cb, mode lose|dup|stuck|noflag|"
                     "ctl-flag|pair|late|ctl-ack|ctl-rq|multi|cross, rank 0-3, peer 0-3 not the "
-                    "rank); no injection", v);
+                    "rank) or pcn4 with lose|dup|stuck|noflag|ctl-flag and the same rank and peer; "
+                    "no injection", v);
         else if (c.wide && c.rank2 >= 0)
             r4d_log(1, "r4d: fault injection ON (BRILLIANCE_AR_INJECT=%s): ranks %d's and %d's "
                     "pushes to rank %d, in the same block, every %lld-th launch of the op on each "
@@ -4282,13 +4453,14 @@ extern "C" int r4d_ar_inject_pin(const char* spec) {
  * read once and kept, as at the first collective that asked before; a value already read (or pinned
  * by a test) stays. */
 extern "C" void r4d_ar_env_read(void) {
+    (void)ar_init_inject();
     (void)mailbox_mem_mode();
     (void)mbsec_on();
     (void)ar_resend_on();
     if (g_inj_state.load(std::memory_order_acquire) < 0) (void)ar_inj_set(nullptr, true);
 }
 
-/* Test hook (plugin_test): the three switches above read again at the next ask (the next
+/* Test hook (plugin_test): reread the three resettable switches (not the init test) at the next ask (the next
  * rad_plugin_open, or the first collective that asks), as in a fresh process. Only while no
  * collective is built. */
 extern "C" void r4d_ar_env_unread(void) {
@@ -4310,6 +4482,9 @@ extern "C" void r4d_ar_fault_clear() {
     std::lock_guard<std::mutex> lk(g_cache_mu);
     for (const CacheSlot& cs : g_cache) {
         const ArInst* in = cs.in;
+#if defined(_WIN32)
+        if (in && in->diagnostics) r4d_diag::clear(in->diagnostics, in->world, in->flag_nbw);
+#endif
         if (in && in->wide_x && in->my_flags && in->flag_nbw > 0) {
             /* W1: the record, the control line's count and injections, every counter. */
             volatile unsigned int* const f = (volatile unsigned int*)in->my_flags_h;
@@ -5486,6 +5661,12 @@ static int mhc_tail_nbt(const RadArgs* a, const R4dArCfg& cfgv, const ArInst* in
     return nbt < 1 ? 0 : nbt;
 }
 
+#if defined(_WIN32)
+// Private launcher in r4d_ar_mhc_pcn.hip. Only a validated W1 instance may enter it.
+int arw_mhc_pcn(const ArwArgs& A, bool resend, const RadArgs* a, RadStream stream,
+                int nb, int n, int hc, long long y_ld);
+#endif
+
 /* Four ranks, wire 0 exact or wire 6 tiered-int8: `all_reduce` of `x` fused with
  * `mhc_post_collapse_rmsnorm` (r4d_ar_mhc_pcn.hip) on an instance from r4d_rad_ar_mhc_wide_init. */
 extern "C" int r4d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream s) {
@@ -5511,7 +5692,7 @@ extern "C" int r4d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream 
     if (xi.dtype != RAD_BF16 || h.dtype != RAD_BF16 || po.dtype != RAD_F32 || cb.dtype != RAD_F32 ||
         o.dtype != RAD_BF16 || pre.dtype != RAD_F32 || xc.dtype != RAD_BF16 || y.dtype != RAD_BF16)
         return RAD_E_DTYPE;
-    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 32) return RAD_E_SHAPE;
+    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > (wire == 0 ? 96 : 32)) return RAD_E_SHAPE;
     const long long rows = xi.shape[0];
     if (rows * n > in->max_numel) return RAD_E_SHAPE;
 
@@ -5566,6 +5747,45 @@ extern "C" int r4d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream 
     if (nblocks > (int)rows) nblocks = (int)rows;
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
     if (nblocks < 1) nblocks = 1;
+#if defined(_WIN32)
+    if (in->host) {
+        // No fallback to the P2P handshake. W1's layout and mirror are fixed at init,
+        // including for section-backed mailboxes with distinct CPU and GPU addresses.
+        if (!in->wide_x || in->flag_nbw != R4D_AR_WIDE_MAX_BLOCKS || !in->my_stage ||
+            !in->my_flags || !in->my_flags_h || !in->my_scratch || !in->my_seq ||
+            in->my_stage == in->my_scratch || in->rank < 0 || in->rank >= ARW_WS ||
+            in->nb_cap < 1 || in->max_blocks < 1)
+            return RAD_E_STATE;
+        if (in->slot16 < rows * n / 8 || in->slot16 > 0x7fffffffLL ||
+            in->slot_bytes != 16LL * in->slot16) return RAD_E_SCRATCH;
+        if (xc.stride[0] > 0xffffffffLL || y_ld > 0xffffffffLL) return RAD_E_STRIDE;
+        if (nblocks > in->nb_cap) nblocks = in->nb_cap;
+        ArwArgs A{};
+        for (int p = 0; p < ARW_NP; ++p) {
+            if (!in->peer_scratch[p] || !in->peer_flags[p]) return RAD_E_STATE;
+            A.peers.scratch[p] = (int4*)in->peer_scratch[p];
+            A.peers.flags[p] = (unsigned int*)in->peer_flags[p];
+            A.peers.rank[p] = p < in->rank ? p : p + 1;
+        }
+        A.my_base = (const int4*)in->my_scratch;
+        A.my_flags = (unsigned int*)in->my_flags;
+        A.seq_ctrs = (unsigned int*)in->my_seq;
+        A.md = in->my_stage - in->my_scratch;
+        A.slot_stride16 = (int)in->slot16;
+        A.rank = in->rank;
+        A.drain = cfgv.drain;
+        A.acq = cfgv.acq == 2 ? 0 : cfgv.acq;  // as in arw_args, host needs system acquire
+        A.pub = cfgv.pub;
+        const long long inj = ar_inj_take_w(in, R4D_AR_OP_W_PCN, 0);
+        if (inj) {
+            const int peer = (int)((inj >> 4) & 7);
+            const unsigned int b = (unsigned int)(((unsigned long long)inj >> 8) % nblocks);
+            A.iw = r4d_arw_inj_word((unsigned int)inj & 15u, b, peer < A.rank ? peer : peer - 1, 0u, 0u);
+        }
+        // Plain host kernel. The engine releases the link at its barrier and polls W1.
+        return arw_mhc_pcn(A, ar_resend_on(), a, s, nblocks, (int)n, (int)hc, y_ld);
+    }
+#endif
     const int tail_nbt = mhc_tail_nbt(a, cfgv, in, rows, n);
     const int e = r4d_ar_mhc_pcn_4rank(
         in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2], in->peer_flags[0],

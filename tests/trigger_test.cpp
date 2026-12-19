@@ -194,13 +194,23 @@ TEST(scanner_work_is_linear_in_the_stream) {
     const WordScanner sc = built({ "<tool_call>\n", "<function=" });
     const size_t n = scan_text().size();
     uint64_t sink = 0;
-    const uint64_t half = radtest::work().of([&] { sink += scan_prefix(sc, n / 2); });
-    const uint64_t full = radtest::work().of([&] { sink += scan_prefix(sc, n); });
+    /* Brilliance: each the least of three runs, and wider bounds where the count is not
+     * instructions (Windows counts the thread's cycles, which a neighbour on the core moves): a
+     * quadratic scan (4x) and a constant one (1x) stay outside them. */
+    auto least = [&](size_t len) {
+        uint64_t m = UINT64_MAX;
+        for (int k = 0; k < 3; ++k)
+            m = std::min(m, radtest::work().of([&] { sink += scan_prefix(sc, len); }));
+        return m;
+    };
+    const uint64_t half = least(n / 2);
+    const uint64_t full = least(n);
     CHECK(sink != 1);
     std::printf("  scanner: full/half %.3f in %s\n", (double)full / (double)half,
                 radtest::work().unit());
-    CHECK((double)full / (double)half > 1.8);
-    CHECK((double)full / (double)half < 2.2);
+    const bool exact = radtest::work().exact();
+    CHECK((double)full / (double)half > (exact ? 1.8 : 1.6));
+    CHECK((double)full / (double)half < (exact ? 2.2 : 2.5));
 }
 
 /* The scan's throughput floor in wall time, best of three. 40 MB/s is 100 ns for a four-byte
@@ -432,7 +442,10 @@ TEST(lazy_grammar_waiting_work_does_not_grow_with_the_reply) {
     CHECK(g->awaiting_trigger());
     std::printf("  lazy wait: %llu then %llu %s per 20k windows\n", (unsigned long long)first,
                 (unsigned long long)last, radtest::work().unit());
-    CHECK((double)last < (double)first * 1.25);
+    /* Brilliance: 2.0 where the count is cycles, not instructions (1.44 seen at -j 24, 1.65 under
+     * the CPU-time fallback): a wait that grew with the reply would cost many times the first
+     * after 200,000 more windows. The serial tier's wall-time twin below holds the same 2.0. */
+    CHECK((double)last < (double)first * (radtest::work().exact() ? 1.25 : 2.0));
 }
 
 /* The wait's cost in wall time, for the serial performance tier: flat, and under 5 us a token. */

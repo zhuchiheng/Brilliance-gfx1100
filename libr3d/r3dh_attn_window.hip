@@ -1366,6 +1366,18 @@ static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
 /* ------------------------------------------------------------------ the exported entry points */
 extern "C" {
 
+int r3d_rad_attn_prefill_h128(const RadArgs*, RadStream);
+int r3dh_rad_attn_window_h128_gqa8_bf16(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 8) return RAD_E_INVAL;
+    const RadTensor* bt = r3dh_opt(a, AP_BT);
+    const RadTensor* su = r3dh_opt(a, AP_SEQ);
+    if (!su || r3dh_numel(su) != 1 || !bt || bt->rank != 2 || bt->stride[1] != 1 ||
+        bt->shape[1] <= 0 || r3dh_p(r3dh_opt(a, AP_KDS)) || r3dh_p(r3dh_opt(a, AP_VDS)) ||
+        !(r3dh_getf(a, "scale", 1.0) > 0.0))
+        return r3d_rad_attn_prefill_h128(a, s);
+    return r3dh_win::launch_attn<128, 8, 0>(a, s);
+}
+
 /* The bf16 cache (KV8 0) and the int8 one (KV8 2, kv_store_i8's row) at the two geometries. */
 #define R3DH_WIN_DEF(HD, G)                                                                        \
     int r3dh_rad_attn_window_h##HD##_gqa##G##_bf16(const RadArgs* a, RadStream s) {                \
@@ -1376,6 +1388,12 @@ extern "C" {
     }
 R3DH_WIN_DEF(256, 2) R3DH_WIN_DEF(512, 8)
 #undef R3DH_WIN_DEF
+
+/* Qwen4 DFlash2 stores int8 KV. Keep the dedicated BF16 prefill fallback above. */
+int r3dh_rad_attn_window_h128_gqa8_i8(const RadArgs* a, RadStream s) {
+    return r3dh_win::launch_attn<128, 8, 2>(a, s);
+}
+int64_t r3dh_rad_attn_window_h128_scratch(const RadArgs*) { return r3dh_win::scratch_need<128>(); }
 
 /* A tree verify: the same kernel with TREE, which reads the ninth operand (spec_parent) and masks
  * each row to itself and its ancestors. The scratch is the shared h256 one. */

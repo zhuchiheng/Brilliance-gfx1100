@@ -624,7 +624,13 @@ int main(int argc, char** argv) {
     /* The report prints compiles itself, so the engine's per-compile line is suppressed; stdout is
      * line-buffered so warnings cannot land mid-line. */
     rad::log_set_level(rad::Log::Warn);
+    /* Brilliance (Windows): the UCRT takes _IOLBF as full buffering and rejects a size below 2 as
+     * an invalid parameter, whose default handler ends the process with 0xC0000409 before a word
+     * is written. Windows keeps the CRT's own stdout buffering: a console gets each printf whole,
+     * and every printf here ends its line. */
+#ifndef _WIN32
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
+#endif
 
     /* The vocabulary, as the engine builds it. */
     VocabBuild vb;

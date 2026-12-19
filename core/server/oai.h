@@ -140,6 +140,14 @@ struct OaiRequest {
 
     std::vector<PromptInput> prompts;   /* /v1/completions accepts a batch; chat has exactly one */
     bool echo = false;
+    bool plain_completion_fields = false;  /* only the OpenAI completions parser can set this */
+
+    bool independent_completion() const {
+        return plain_completion_fields && endpoint == Endpoint::Completion && shape == ApiShape::OpenAI &&
+               n == 1 && prompts.size() == 1 && !echo && continued.empty() && session_label.empty() &&
+               !context_management && !tools_present && !prompts.front().history_end &&
+               !prompts.front().media && sp.greedy();
+    }
 
     int  n_logprobs = 0;          /* 0 = off */
     bool want_logprobs = false;

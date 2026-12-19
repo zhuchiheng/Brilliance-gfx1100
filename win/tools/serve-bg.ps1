@@ -52,7 +52,7 @@ if ($Ppc) { $env:BRILLIANCE_PPC = '1' }
 # cmd owns the new console and the redirection; radiance shares that console, so the Ctrl-Break
 # stop-server.ps1 sends to it reaches the engine. cmd appends radiance's exit status to the log
 # (delayed expansion, /v:on: %errorlevel% would be read before radiance ran). The console window is
-# hidden (the owner, 2026-11-18: no windows on the desktop); the console still exists, so the
+# hidden (since 2026-11-18: no windows on the desktop); the console still exists, so the
 # Ctrl-Break that stop-server.ps1 sends through AttachConsole still reaches the engine. Closing a
 # visible server console had ended a hung test server once (why-prod-hwq2-1).
 $redir = if ($Append) { '>>' } else { '>' }

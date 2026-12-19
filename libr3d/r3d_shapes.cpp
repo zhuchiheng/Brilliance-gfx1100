@@ -155,6 +155,7 @@ int r3d_shape_qsa_score(const RadParam* p, int n_p, int operand, RadOpdDesc* out
         opd_idx(s + 1, 1, M + 1, -1, RAD_OPD_F_IDX_CU),
         opd_idx(s, 1, nb + 1),         /* complete blocks per sequence, at most nb */
         opd((uint32_t)RAD_F32, M, nb),
+        opd_none(),                    /* optional causal positions */
     };
     R3D_PICK(list);
 }
@@ -1256,4 +1257,21 @@ int r3d_shape_sample_typical(const RadParam* p, int n_p, int o, RadOpdDesc* out)
 }
 int r3d_shape_sample_xtc(const RadParam* p, int n_p, int o, RadOpdDesc* out) {
     return r3d_shape_narrow(p, n_p, o, out);
+}
+
+/* Dense attention over separate K/V rows, with a window and a per-head sink. */
+int r3d_shape_attn_kv_sink(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0);
+    const int64_t h = gi(p, n_p, "heads", 0), d = gi(p, n_p, "head_dim", 0);
+    if (M <= 0 || N < M || h <= 0 || d <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = {
+        opd((uint32_t)RAD_BF16, M, h, d),
+        opd((uint32_t)RAD_BF16, N, h, d),
+        opd((uint32_t)RAD_BF16, N, h, d),
+        opd_idx(2, 0, M, -1, (uint32_t)RAD_OPD_F_IDX_CU),
+        opd_idx(2, 0, N, -1, (uint32_t)RAD_OPD_F_IDX_CU),
+        opd((uint32_t)RAD_F32, h),
+        opd((uint32_t)RAD_BF16, M, h, d),
+    };
+    R3D_PICK(list);
 }

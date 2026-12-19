@@ -116,6 +116,9 @@ try {
     ["auto", "Allow tools without asking"], ["approve", "Ask before using tools"],
     ["smart_approve", "Ask before sensitive tool use"],
   ]);
+  assert(await evalPage($("#goose-save-hints") + ".disabled && " + $("#goose-hints") + ".disabled"));
+  assert.match(await evalPage($("#goose-hints-error") + ".textContent"), /64,000/);
+  await evalPage($("#goose-save-hints") + ".click();" + $("#goose-hints-form") + ".requestSubmit()");
   assert.equal(await evalPage($("#goose-mode") + ".value"), "approve");
   assert.equal(await evalPage($("#goose-auto-naming") + ".checked"), false);
   assert.equal(await evalPage($("#goose-provider") + ".selectedOptions[0].label"), "Fixture");
@@ -243,7 +246,15 @@ try {
   await press("Escape");
   await wait(() => evalPage("!" + $(".context-xray") + ".open"), "closed Context X-Ray");
 
+  const attach = name => evalPage(`(() => {
+    const picker = document.querySelector("#attachment-picker");
+    const data = new DataTransfer();
+    data.items.add(new File(["fixture"], ${JSON.stringify(name)}, { type: "text/plain" }));
+    picker.files = data.files;
+    picker.dispatchEvent(new Event("change"));
+  })()`);
   await type("hold for cancellation");
+  await attach("original.txt");
   await press("Enter");
   await wait(() => evalPage("!" + $("#cancel-chat") + ".hidden && !" + $("#stop-context-note") + ".hidden"),
     "context warning before Stop");
@@ -255,9 +266,37 @@ try {
   assert(await evalPage($("#stop-context-note") + ".hidden && " +
     "Array.from(document.querySelectorAll('.message.display-only')).some(row => row.textContent.includes('queued follow-up'))"));
   assert.equal(await evalPage($(".edit-prompt") + ".textContent"), "Edit cancelled prompt");
+  await type("pending draft");
+  await attach("pending.txt");
+  await evalPage("window.confirm = message => { window.editQuestion = message; return false; }");
+  await evalPage($(".edit-prompt") + ".click()");
+  assert.match(await evalPage("window.editQuestion"), /Replace.*draft/);
+  assert.equal(await evalPage($("#prompt") + ".value"), "pending draft");
+  assert.equal(await evalPage($("#attachment-previews .filename") + ".textContent"), "pending.txt");
+  await evalPage("window.confirm = () => true");
   await evalPage($(".edit-prompt") + ".click()");
   assert.equal(await evalPage($("#prompt") + ".value"), "hold for cancellation");
   assert.equal(await evalPage("document.activeElement.id"), "prompt");
+  assert.equal(await evalPage($("#attachment-previews") + ".childElementCount"), 0);
+  assert.match(await evalPage($(".composer-notice") + ".textContent"), /Reattach.*original\.txt/);
+  await evalPage(`(() => {
+    delete window.confirm;
+    const fetch = window.fetch;
+    window.fetch = (path, init) => {
+      if (path === "/api/goose/composer") {
+        window.sentFiles = JSON.parse(init.body).attachments.map(file => file.name);
+        window.fetch = fetch;
+      }
+      return fetch(path, init);
+    };
+  })()`);
+  await attach("chosen.txt");
+  await type("edited cancellation");
+  await press("Enter");
+  await wait(() => evalPage("window.sentFiles && !" + $("#prompt") + ".value && !" +
+    $("#clear-chat") + ".disabled"), "edited send complete");
+  assert.deepEqual(await evalPage("window.sentFiles"), ["chosen.txt"]);
+  await type("hold for cancellation");
 
   const prior = (await get("/api/chat")).session;
   const newChat = $("#new-chat-dialog");
@@ -308,8 +347,15 @@ try {
     document.activeElement.id === 'open-history' && ${$("#history-list")}.childNodes.length === 0 &&
     ${historyDetailCleared}`), "closed History with cleared content and restored focus");
 
+  const activeSession = (await get("/api/chat")).session;
+  await attach("unsent.txt");
   await openHistoryList();
   await selectHistoryChat();
+  await evalPage("window.confirm = message => { window.switchQuestion = message; return false; }");
+  await evalPage(`${$("#resume-chat")}.click()`);
+  assert.match(await evalPage("window.switchQuestion"), /Discard.*unsent/);
+  assert.equal((await get("/api/chat")).session, activeSession);
+  assert.equal(await evalPage($("#attachment-previews .filename") + ".textContent"), "unsent.txt");
   await evalPage(`${$("#close-history")}.click()`);
   await waitForHistoryClose();
   await openHistoryList();
@@ -342,6 +388,92 @@ try {
   assert(await evalPage(`${historyDetailCleared} && ${historyRow}.getAttribute('aria-pressed') === 'false'`),
     "a detail response from the closed History must not select a chat in the reopened dialog");
   await selectHistoryChat();
+
+  // Re-enter with delayed provider defaults, then simulate a same-ID provider collision.
+  await page.send("Page.enable");
+  await page.send("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
+    const original = window.fetch;
+    const local = "brilliance-radiance";
+    const id = "c".repeat(32);
+    let chat = { revision: 100000, state: "idle", busy: false, messages: [], tools: [] };
+    const calls = window.policyCalls = { prompts: 0, changes: 0, binds: [] };
+    document.addEventListener("brilliance:status", event => { event.detail.models = ["fixture"]; });
+    window.fetch = async (path, options = {}) => {
+      if (path === "/api/goose/defaults") {
+        await new Promise(resolve => { window.releaseDefaults = resolve; });
+        return Response.json({ provider: local, model: "", local: true });
+      }
+      if (path === "/api/chat" || path.startsWith("/api/chat?")) return Response.json(chat);
+      if (path === "/api/chat/session") {
+        calls.binds.push(JSON.parse(options.body));
+        chat = { ...chat, revision: chat.revision + 1, session: id, state: "ready", provider: "fixture",
+          local: false, model: "fixture", mode: "chat", generation: 0, attachment_types: ["text"] };
+        return Response.json({ ok: true, session: id });
+      }
+      if (path === "/api/chat/prompt" || path === "/api/goose/composer") {
+        calls.prompts++;
+        return Response.json({ ok: true });
+      }
+      if (path === "/api/goose/chat-models" && !options.body) {
+        return Response.json({ providers: [{ id: "fixture", label: "Fixture", models: [] }] });
+      }
+      if (path === "/api/goose/chat-models" || path === "/api/chat/mode") {
+        const body = JSON.parse(options.body);
+        calls.changes++;
+        chat = { ...chat, operating: true, revision: chat.revision + 1 };
+        await new Promise(resolve => { window.finishChange = resolve; });
+        delete window.finishChange;
+        chat = { ...chat, operating: false, revision: chat.revision + 1,
+          ...(body.mode ? { mode: body.mode } : { model: body.model, effort: "high" }) };
+        options.signal?.throwIfAborted();
+        return Response.json(chat);
+      }
+      return original(path, options);
+    };
+  })()` });
+  await page.send("Page.reload");
+  await wait(() => evalPage("!!window.releaseDefaults && !!document.getElementById('send')")
+    .catch(() => false), "delayed defaults");
+  await evalPage("document.dispatchEvent(new CustomEvent('brilliance:status', {detail:{models:['fixture']}}))");
+  assert(await evalPage($("#send") + ".disabled"));
+  await evalPage("window.releaseDefaults()");
+  await wait(() => evalPage("!" + $("#send") + ".disabled"), "confirmed local default");
+  await type("private draft");
+  await evalPage(`(() => {
+    const data = new DataTransfer();
+    data.items.add(new File(["private"], "draft.txt", { type: "text/plain" }));
+    const picker = ${$("#attachment-picker")};
+    picker.files = data.files;
+    picker.dispatchEvent(new Event("change"));
+    ${$("#send")}.click();
+  })()`);
+  await wait(() => evalPage($("#chat-error") + ".textContent.includes('could not confirm')"), "rejected collision");
+  assert.equal(await evalPage($("#prompt") + ".value"), "private draft");
+  assert.match(await evalPage($("#attachment-previews") + ".textContent"), /draft\.txt/);
+  assert.equal(await evalPage("policyCalls.prompts"), 0);
+  assert.deepEqual(await evalPage("policyCalls.binds.map(({provider,model,local}) => [provider,model,local])"),
+    [["brilliance-radiance", "fixture", true]]);
+
+  await evalPage(`(() => { const mode = ${$("#chat-mode")}; mode.value = "agent";
+    mode.dispatchEvent(new Event("change")); })()`);
+  await wait(() => evalPage("!!window.finishChange"), "pending mode");
+  await delay(12_200);
+  assert(await evalPage($("#chat-mode") + ".disabled && " + $("#send") + ".disabled"));
+  await evalPage("window.finishChange()");
+  await wait(() => evalPage(`!${$("#chat-mode")}.disabled && ${$("#chat-mode")}.value === 'agent'`), "applied mode");
+  await evalPage($(".sandbox-model-button") + ".click()");
+  const apply = $(".sandbox-model-dialog button[type=submit]");
+  await wait(() => evalPage("!" + apply + ".disabled"), "loaded provider inventory");
+  await evalPage(`(() => { const m = ${$(".sandbox-model-dialog input[name=model]")};
+    m.value = "changed"; m.dispatchEvent(new Event("input")); ${apply}.click(); })()`);
+  await wait(() => evalPage("!!window.finishChange"), "pending model");
+  await delay(12_200);
+  assert(await evalPage(apply + ".disabled"));
+  await evalPage("window.finishChange()");
+  await wait(() => evalPage("!" + $(".sandbox-model-dialog") + ".open"), "reconciled model");
+  assert.equal(await evalPage($(".sandbox-model-button") + ".textContent"), "fixture · changed · high");
+  assert.equal(await evalPage("policyCalls.changes"), 2);
+  assert.equal(await evalPage("policyCalls.prompts"), 0);
 } finally {
   page?.close();
   if (control) await Promise.race([control.send("Browser.close").catch(() => {}), exited]);

@@ -16,6 +16,7 @@
 #include "r4d.h"
 #include "r4d_chain.h"
 #include "r4d_ar_seq.h"
+#include "r4d_emit.h"
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -42,7 +43,8 @@ __device__ __forceinline__ unsigned int r4d_g_load_acq(const unsigned int* p) {
 // and saves a transpose launch. `dp16` is the output's row pitch in words: 2 * row16 for a tight
 // [rows][2][row16], more when the gathered rows are the leading columns of a wider buffer.
 __device__ __forceinline__ int r4d_g_dst(int k, int row16, int n16, int who, int dp16) {
-  if (row16 <= 0 || row16 >= n16) return who * n16 + k;
+  if (row16 <= 0) return who * (dp16 > 0 ? dp16 : n16) + k;
+  if (row16 >= n16) return who * n16 + k;
   const int m = k / row16, c = k - m * row16;
   return m * dp16 + who * row16 + c;
 }
@@ -222,7 +224,7 @@ void r4d_ar_gather_2rank(long long peer_scratch, long long my_scratch, long long
                          long long nthreads, long long drain, long long acq, long long dpitch, long long spitch,
                          long long stage, long long chain) {
   hipStream_t st = (hipStream_t)stream_i;
-  const int esize = (dtype == 2) ? 4 : 2;
+  const int esize = (dtype == 2) ? 4 : (dtype == 3) ? 1 : 2;
   const long long nbytes = (long long)n_elem * esize;
   if (nbytes % 16 != 0) throw std::runtime_error("all_gather: n_elem*esize not 16B-aligned");
   if (rank != 0 && rank != 1) throw std::runtime_error("all_gather: rank must be 0 or 1");
@@ -237,10 +239,10 @@ void r4d_ar_gather_2rank(long long peer_scratch, long long my_scratch, long long
   // The output's row pitch in elements, 0 for a tight [rows][2][row]: whole words, at least the
   // two ranks' row.
   const long long dpb = (long long)dpitch * esize;
-  if (dpitch > 0 && (row16 <= 0 || dpb % 16 != 0 || dpitch < 2 * row_elems))
+  if (dpitch > 0 && (dpb % 16 != 0 || (row16 > 0 ? dpitch < 2 * row_elems : dpitch < n_elem)))
     throw std::runtime_error("all_gather: the output pitch is not a whole number of 16B words "
                              "at least two rows wide");
-  const int dp16 = dpitch > 0 ? (int)(dpb / 16) : 2 * row16;
+  const int dp16 = dpitch > 0 ? (int)(dpb / 16) : (row16 > 0 ? 2 * row16 : n16);
   // The input's row pitch in elements, 0 for tight rows: whole words, at least a row.
   const long long spb = (long long)spitch * esize;
   if (spitch > 0 && (row16 <= 0 || spb % 16 != 0 || spitch < row_elems))

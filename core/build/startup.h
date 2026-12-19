@@ -193,6 +193,11 @@ int rad_gate_reference_kernels(const Program& p, bool allow, const char* what);
 
 Registry& rad_tools_registry();
 
+#if defined(_WIN32) && defined(BRL_BRT_PPC_CONSUME)
+// A read-only inspection of the first available group, never a reservation.
+int ppc_inspection_group();
+#endif
+
 /* Engines in one process (docs/MULTIMODEL.md §3.3). Each holds, while it lives, a contiguous block
  * of `n_ranks` instance slots, whose first is its RadBuildCtx::slot_base, and a claim on its
  * architecture plugin. A plugin that does not export rad_arch_multi_instance backs one engine at a

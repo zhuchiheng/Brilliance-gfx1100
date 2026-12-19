@@ -902,13 +902,25 @@ planner maps:
 - a weight no device kernel can read, run on the host;
 - an n-gram table that `ngram-placement` keeps off the card: `disk` gathers rows on the host from
   the mapping; `ram` copies the table at load into locked or pinned memory that the host gather or
-  the card reads in place.
+  the card reads in place;
+- the encoder towers under `vision-tower-placement: ram`, read in place from pinned memory the load
+  fills in their kernels' layout.
 
-Only an identity-layout weight can be mapped, since the mapping holds the canonical planes (§4.2);
-the file tier has the same rule (§4.3).
+Only an identity-layout weight can be mapped from the container, since the mapping holds the
+canonical planes (§4.2); the file tier has the same rule (§4.3).
 
-`embedding-placement: ram` and `vision-tower-placement: ram` put the token embedding and the
-encoder towers in pinned host memory beside the host pool, read over the link in place.
+`embedding-placement: ram` puts the token embedding in pinned host memory beside the host pool,
+read over the link in place. `vision-tower-placement: ram` pins the encoder towers outside every
+pool, once a process for each distinct content (`core/mem/tower_share.h`): every rank and every
+model of the process whose towers hold the same bytes reads one allocation, which every card maps.
+A rank's towers make up to two allocations, the weights every rank holds whole and this rank's
+shares of the weights tensor parallelism cuts. Each is named by what it holds (the weights'
+entries, encodings, shapes, load form and shares, in sorted order), not by the container or the
+declaration order, and a digest of the container bytes it is made from (this rank's share of each plane) must
+match as well, so a model whose bytes differ pins its own copy. The first holder fills it through its load's sweep; a
+model loading meanwhile waits for that fill, and a load that fails before it completes withdraws
+it. Placement and the fleet charge each allocation once, to the model that pins it; unloading a
+model frees its towers only where no other model still holds them.
 
 ### 5.2 Access classes
 
@@ -1010,6 +1022,7 @@ utilisation fraction:
 | `memory.gpu-memory-mib` | VRAM claimed on every card; inverse of `gpu-headroom-mib` (headroom is the card less N). The two cannot be combined |
 | `host-pool-mib` | the pinned host tier for weights, all ranks' shares together |
 | `memory.host-headroom-mib` | host RAM left free for the system at startup (default 4096); a snapshot store's floor takes back the shortfall from it, down to 1 GiB |
+| `memory.host-floor-mib` | a fleet's, with more than one model: host RAM its loads and parks leave free beside what it pins (default 8192, 2048 or more); a model's bringup keeps the larger of its own `host-headroom-mib` and the floor plus what loads in flight will pin |
 | `weights-disk-tier` | the file tier for weights, read from the container; needs `O_DIRECT` |
 | `max-model-len`, `max-num-seqs` | the KV cache's bound |
 | `kv-resident` | stream the sparse attention group's KV from pinned host memory, keeping a ring of N tokens on the card; off by default. Raised to 32 768 and to one decode step's selection; a ring that covers the context streams nothing; ignored with a warning on an architecture that cannot stream (docs/KV-STREAMING.md) |
@@ -1179,8 +1192,8 @@ rule again each time the store fills keeps the same ladder instead of thinning i
 class (`core/mem/prefix.h`), so a new policy is a new class (§19.1).
 
 `checkpoint-slots` bounds the snapshots for the whole server, not per sequence: they come from
-one free list in pinned host memory (or a sparse file under `checkpoint-dir` using `checkpoint-io:
-direct | buffered`, with snapshot precision controlled by `checkpoint-dtype: f32 | bf16 | f16`).
+one free list in pinned host memory (with snapshot precision controlled by
+`checkpoint-dtype: f32 | bf16 | f16`).
 The default, `auto`, gives every sequence `max-num-seqs`
 admits what the policy keeps for one session at `max-model-len`, plus one for the checkpoint a
 running turn writes (geometric backoff keeps 9 for a 200K-token session at a 2048-token interval,
