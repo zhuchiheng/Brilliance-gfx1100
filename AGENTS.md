@@ -191,8 +191,9 @@ cmd /c "call `"$vcvars`" >nul 2>&1 && E:\software\ninja-win\ninja.exe -j 4 -C E:
 
 ## 验证三步（每次改动必过）
 
-1. `rad-kbench --op gemm_nt_q` → **362/362**，worst rel_l2 < 2e-2
-2. 引擎输出哈希 → **`E7E46DAD1DEA982B`**（1516 字符）
+1. `rad-kbench --op gemm_nt_q` → **417/417**，worst rel_l2 < 2e-2（2.12.18-r2 起；362 是旧行数）
+2. 引擎输出哈希 → **`E7E46DAD1DEA982B`**（1516 字符）——该门禁的 prompt 未入库，
+   脚本 `det-check.ps1` 用固定散文 prompt 问同一件事（见 §279 三）
 3. 速度 → **8K 上下文 + 800 token + 唯一 nonce + 3-5 次取中位**（方差 ±1%）
 
 **64K/150token 协议方差 ±30%，不可信。**
