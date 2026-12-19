@@ -15671,3 +15671,61 @@ Brilliance upstream / hipfire / radiance-wsl 零动静。**Niko1221/Strata +247 
 ### 四、状态
 
 生产引擎 PID 74064 照常 resident；本轮纯侦察，main 除本节外无新改动。
+## 二百七十八、12-19 全仓复扫：上游 Brilliance 连发 2.10.1 / r2 两个 release（RX 7900 转正 experimental、Desktop 大改），Strata-rdna3 五十二连发把 4bit 单卡推到 321 tok/s（2026-12-19 19:36）
+
+用户令「再去检查一遍各引擎的代码仓库，包括我 radiance 的上游，看看有没有最新科技」。全仓 fetch 完毕：Brilliance 上游 / hipfire / radiance-wsl 零新物；**Niko1221/Strata 与 Strata-rdna3 是本轮主菜**。生产引擎 PID 74064 未动。
+
+### 一、Brilliance 上游（adamczhang/Brilliance）：三个新提交，fork 落后 3、领先 422
+
+merge-base(main, upstream/main)=`61ef505`（2.12.14 基线）不变；上游新增：
+
+- `9d855a0` 12-17 09:03 **Brilliance 2.10.1**（998 files/182,785+）：Windows Native Runtime Preview 首发。
+- `f7844c1` 12-17 16:20 **2.12.18**（99 files/3,746+）。
+- `39bbdcf` 12-18 19:58 **2.12.18-r2**（310 files/34,538+，手动 ZIP，updater 跳过）。
+
+**与我们最相关的新配置项**（core/config.cpp +29）：
+
+| 旗标 | 内容 | 对本机意义 |
+|---|---|---|
+| `--adaptive-vram-mib` | expert VRAM 在 Windows 桌面压力下可回收；mem/vram_budget.cpp 新函数 desktop_expert_target（250ms DXGI 轮询、recall 后 5s 静默、128MiB/check 恢复、32MiB margin） | 桌面+引擎共存时防 OOM 的新机制；生产机是独占模式，暂无用 |
+| `--kv-streaming off\|on\|N` | 替代 `--kv-resident`；on 走 kStreamFloorTokens 自动定环 | 我们用 kv-resident: 409600 的短路路线不变 |
+| `--vision-tower-placement disk` | 新 core/mem/disk_tower.h：DiskTower 只收完整复制 BF16 plane，每 encoder pass 临时 pin（省 ~852MiB/35B IQ4R-V4 DF2）；需 TP1+expert_tiered+media+单容器 | Qwen4 VL 路线备用 |
+| `--thinking-temperature` | sampler 独立推理温度（[1e-6,2]，sampler.cpp +69，ThinkingBudget::advance 带 hermes tool-call 扫描） | 推理质量微调档 |
+| `--lora-merge off\|on\|auto`、`--aligner`、`--keep-token` | 杂项 | — |
+
+**RX 7900 转正 experimental**：README 重写，支持表把 RX 7900 (gfx1100) 列为 "Experimental single-card source build"（ZIP 仍只含 gfx1201/gfx1200）；source build = `.\win\setup.ps1 -GpuTarget gfx1100; .\win\build.ps1 -Flavor hip -GpuTargets gfx1100`，用 libr3d+libgeneric，CPU tail 走 AVX-512 VNNI（RADIANCE_CPU_TAIL=1 / _THREADS=24）；示例 win/rdna3/swift-iq8r-512k-c4096.yaml。PR#40（RDNA3 follow-up）新增 attention kernels、7900 XT 验证 pending。
+
+**PR#40 实货 = libr3d 六文件 +786/-46**（libhalo 系 kernel 正式进 libr3d，gfx11 entry）：新 `r3d_attn_decode_h256.hip`（libhalo split-KV decode 逐字移植 halo_→r3dh_，「libr4d's split-KV decode on the gfx11 wave matrix…no retune」，引用 rad_kv_i4r.h/r3d_kv_i4r.h rotated cache）；新 `r3d_attn_dense_rope_h64.hip`；新 `r3d_attn_kv_sink_shim.hip`（gfx12 WMMA 算法→gfx11 WMMA shim，"not a scalar fallback"）；新 `r3d_vsa_fp8.h` + `r3d_vsa_shim.hip`；libr3d/README 扩表。**这批就是我们 fork 里 gemm/moe kernel 的上游同族——若哪天上游 libr3d 的 attention 也换血，移植面在这里**。
+
+**r2 触碰生产引擎构建面**：core/engine*.cpp、core/format/checkpoint.cpp(+194)、core/mem/ckpt_store.cpp(+41)、core/place/planner.cpp、arch/common/rad_block_moe_q.h(+38)、rad_linear.h(+52)、rad_block_glm_router.h(+16 row_order+bias_on_logits)。**合并面 = §275 移植簇的近邻**，下次移植窗口优先评估。
+
+**新模型/插件**：NemoChonk Nano 95B-A7B（mistrallarge5，IQ8R trunk+MXFP4 experts，56.11GiB，2×32GB）、NemoChonk Flash 422B-A24B（229.75GiB，4 卡+SSD）、Nano KTQ H385（ktqi 压缩专家层）、ChatY2K relic-y2k-20b-iq8r-v4；DeepSeek 1214 新增 deepseek41-4card-wave4（5-token DSpark、FP8 KV、44GiB pinned、≥90GiB RAM——coding 51.8 vs BF16 34.4 tok/s）与 heat36（prose，BF16 KV、drafting off、98GiB——prose BF16 35.1 vs DSpark 18.9）；**DeepSeek Computer Use**（Desktop+DSH 看窗口点击，需 DeepSeek-V4.1-Flash-1214）。**Loop.md：Looper 成独立 preview 插件（Flash-Next+Qwen4）；ABI 50→51、SDK ABI 1→2（外部插件要重编）**；flashnext-4card-looper.yaml 加 fetch 行（StillDeadcode/qwen3.8-next-flash-iqr-v4）；qwen4-35b-1card-df2-hc-cascade.yaml 加 davetha IQ4R-V4-DF2 fetch（7cec5d6）+ HC-Cascade v4.0 adapter（looper-mode: hc-cascade，200K×4 seq）。Desktop：本地 .rad 直开、模型 patches、release alerts。
+
+### 二、Strata-rdna3（nicejunjie）：落后 52 提交（至 12-19），本轮信息密度最高
+
+与我们栈最像的引擎（qwen4+DFlash2+RDNA3）。HEAD `4e9c6a8a`（dflash2.cpp unistd 守卫）→ origin/main `d8df42f5`（12-19）。**无 Windows 可移植代码**（mlock2/NUMA 是 Linux），价值全在数字口径与方向印证：
+
+- **单卡 7900 XTX 口径（1 GPU，无 TP）**：UD-Q4_K_M decode code 321/256/245、English 234/197/187（4K/256K/1M），prefill 7,146/6,239/4,092，TTFT 0.64s/256s——**比我们 35B-IQ4R-V4+DF2 的 225 高约 40%**（他们无 DFlash2 draft、不同引擎口径，不可直比但确立档位）；UD-Q6_K_XL 30GB：decode code 261/206/218，KL vs BF16 0.032 wiki/0.022 code ≈Q8_0，小 18%；UD-Q8_K_XL：KL median 0.037 vs Q8_0 0.054，decode 慢 ~20%。
+- **CPU miss rows**：1 GPU 的 expert-cache miss 由 CPU 精确算（同求和序 Q8_1 rounding，bitwise=GPU；exp2 表 159MB、$XDG_CACHE_HOME/strata/exp2-<arch>.bin）→ decode +9-17%（Q6）/ +40-47%（Q8_0 86.7→~125）。**「miss 走 CPU 而非重读权重」与我们全驻留结论同方向**。
+- **TP 双卡**：K/V resident through 128K（借 expert-cache slots）→ 96K/128K prefill +11%、code decode +14-21%；Q6 TP 1M code 129→238；lost-expert ring 泛化到所有 TP pair。
+- **多流 --batch**：Q8 multi-stream +6.5-8%（mapped BF16 GEMV 4 rows/block）；dflash2 batched round 每 slot attention 单 launch pair（STRATA_DF2_ATTN_Z）；「Qwen4 serves one stream at a time…WIP」。
+- **12-19 最新五条**全是小 kernel 打磨：one-launch 9..16-row hc read 写 q8_1、router GEMV exact-count 9..16-row、odd rows 单 rdna_gr_fused2h、q80w 非对齐 16B load、batch async context pass default on。
+- 12-16 起有 release（claude-20261216b 起 reproducible Q8）。
+
+### 三、Strata 主仓（Niko1221）：落后 1253 提交，全是 app 层
+
+delta 1578 files/405,199+：KQP 默认值（B70_SLOT_CAP=16、R9700 default off）、PP890 890M（gfx1150）、NVIDIA per-card class、parallel_plan、mixed AMD start——延续 §277 判定，与本机引擎无关。唯一值得记：**flash-next IQ3_XXS 社区 bench（rx-9070-xt-linux-hip，12-06）**：Strata 0.1.73、131K ctx、DFlash2 --spec 6、IQ3_XXS GGUF、7800X3D+91.1GiB RAM——decode 72.2-82.4 tok/s（128-512 token 档），与我们「FN 3bit 流式 25-50」估计同量级偏上。
+
+### 四、llama.cpp / hipfire / rocm-systems
+
+- **llama.cpp fork**（llamacpp-main，分支 qwen4-dflash2 `d40dbc40a`）：落后 origin/master 158 提交。qwen4exp 相关新货：`858a5fe92` PLE 重叠校验(#34916)（§276 已移植进 rad-convert，上游本体仍缺）、`6d44fea7e` Dflash2 支持修复(#33695)、`e24105dc9` DFlash draft vocab export 修复(#34791)、`77ea610b2` NextN hidden width 分离(#34462)、`b8cf501a3` create_memory 进 model classes(#35070)。新模型：NemoChonk Nano/Flash、Glimmer 1.5 vision/video、Muse Glimmer BF16 累加。AMD：vulkan scalar flash_attn RDNA 优化(#34153)、CUDA/HIP sparse tile fattn masking RDNA3/4+CDNA1(#32741)、vulkan IQ1/IQ2 走 integer-dot(#34096)。
+- **hipfire**：master=c1061ff（v0.4.8，11-25），落后 0；origin 只有 agent/* 分支与 archive tags，无新主线。
+- **rocm-systems**：本地停在 pr12132 实验分支（e4eee2a1cf，09-23），origin/develop 到 12-19（e2b8c1d7cb）。clr 侧 12-18：typed HIP 2D fills 修复(#14851)、hsakmt scratch buffer defer free(#18037)、rccl gfx1250 tune。无引擎直接依赖。
+- **radiance-wsl**：零新物（延续 §277）。
+
+### 五、判定与跟进
+
+1. **本轮唯一「可能改变生产」的项**：上游 r2 触碰 ckpt_store/checkpoint/planner——是 §275 移植簇近邻；但 r2 同时带来 ABI 50→51 与 SDK 1→2（外部插件重编），合并面变大，**下次移植窗口**再评估，不急。
+2. **Strata-rdna3 的 321 tok/s（UD-Q4_K_M 1 GPU）是 35B 档位的社区天花板参照**——我们 225（+DFlash2 draft）在正常区间；若哪天想再提速，方向是他们验证过的「miss 走 CPU」与 batched attention，而非换量化档。
+3. **RX 7900 转正 experimental + PR#40 attention kernels**：上游开始把 gfx1100 当一等公民维护， libr3d 的 h256 split-KV decode 与 kv_sink shim 是 libr3d 系的新面孔——记录备查，等上游合入更多 RDNA3 修复再评估移植。
+4. 生产引擎 PID 74064 照常 resident；本轮纯侦察，main 除本节外无新改动；fork 工作区干净。
