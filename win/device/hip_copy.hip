@@ -277,3 +277,31 @@ extern "C" int brl_hip_cvt2d(void* dst, uint64_t dpitch, int dst_dtype, const vo
     else                     launch_cvt2d<false, false>(dst, dpitch, src, spitch, n, height, s);
     return on.finish();
 }
+
+/* The gate hold (rad_stream_gate, core/device/device.h): one thread of one workgroup polls a
+ * pinned host word until the host opens the gate, so everything the caller enqueues behind this
+ * dispatch is ready at once when it does. The AQL backend serves the same contract with a
+ * system-scope barrier packet on a host signal (aql.cpp "gates"); a kernel on the stream is what
+ * HIP can offer, and a kernel's queue order is the stream's own. The poll is bounded so a lost
+ * open retires the hold instead of wedging the stream forever -- the waiting caller then sees the
+ * timed batch run early, which its own gate-wait check reports rather than hangs on. */
+namespace {
+
+__global__ __launch_bounds__(1) void brl_gate_hold(volatile unsigned* __restrict__ word,
+                                                   unsigned long long cap_polls) {
+    unsigned long long polls = 0;
+    while (*word == 0 && polls < cap_polls) ++polls;
+    __threadfence_system();   /* the gate acquires at system scope, as the AQL barrier does */
+}
+
+}  // namespace
+
+/* One dispatch onto `stream` holding it until *word turns nonzero or cap_polls polls pass.
+ * 0, or the negated HIP status. */
+extern "C" int brl_hip_gate_hold(void* word, uint64_t cap_polls, void* stream) {
+    rad::OnStreamCard on(stream);
+    if (on.status()) return on.status();
+    hipLaunchKernelGGL(brl_gate_hold, dim3(1), dim3(1), 0, (hipStream_t)stream,
+                       (volatile unsigned*)word, (unsigned long long)cap_polls);
+    return on.finish();
+}

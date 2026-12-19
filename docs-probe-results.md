@@ -16257,3 +16257,70 @@ KFD 停用，空闲 98+91W→5+13W，性能全等；② `vm.compaction_proactive
 C1+C2 若同时落地且推导兑现（1.5-2.4 ms + 1.3-1.75 ms），16.45 ms → ~12.5-13.5 ms，
 即 **225 → 275-290 tok/s** 量级——超过当初 400K>200tps 目标的 40%。三者互不正交冲突：
 C1 是提交层、C2/C3 是计算层，可分别独立 A/B。
+## 二百八十六、C1 graph 重放：负结果——提交层在本机没有可回收的成本（2026-12-20 07:50，exp/graph-20261220）
+
+§285 候选①（graph-per-round，估 10-15%）按探针先行流程关闭。
+
+**探针**：`libr4d/isa/graphrate.hip`（现成 11 臂 host 提交成本探针，原为 gfx1201 写，
+纯 HIP 无依赖，gfx1100 直接重编）实测本机（WDDM + AQL 直提交）：
+
+```
+per-op host dispatch        0.53 µs
+45-dispatch pass (host)    23.8 µs
+graph replay vs 45 dispatch 只省 4.2 µs（≈0.09 µs/dispatch）
+graph 重放 floor（graph_floor probe） 1.23 µs —— 与 gate 修复后的普通 launch b2b floor 1.30 µs 相同
+```
+
+**判定**：graph 提交在本机的收益上限 = 每 pass 4.2 µs，而 decode 每步 GPU 侧 16.5 ms、
+kernel 间隙池 §279 测得 ~2.4 ms/step 的大头不在提交队列而在依赖等待
+（exp26 AQL 链式实验 §280-284 同根因：强开 host chain 反而 -1~2%）。
+且 `ctx.cpp:1664-1760` 的 BRILLIANCE_GRAPH_* 门控套件注释里留着历史结论
+「decode 过 graph 时下一个 op 的参数会被破坏」——decode 每步参数变
+（block table、advance positions、KV 页游标），逐节点 hipGraphExecKernelNodeSetParams
+的更新成本会把 4.2 µs 吃穿。**C1 关闭，不做引擎级验证。**
+
+Nibbler 10-15% 估算的适用前提（高提交成本的 Linux+HIP 栈）在本机不成立：
+本机 AQL 直提交已经在 floor。
+
+## 二百八十七、kbench 计时系统修复：brt-hip 补上 stream gate（2026-12-20 07:50，exp/kbench-gate-20261220）
+
+**症状**：本分支上所有 device 计时 either withheld（「the 4.00 MiB read probe measured no rate」）
+或方差 ±20-30%。此前 gemm 探针 60 步 batch 数据被驱动降频稀释，不可用于 A/B。
+
+**根因链**：
+1. kbench 的抗节流设计（sweep 预热 + stream gate 分批）依赖 `rad_stream_gate/gate_open/gate_room`，
+   而 **brt-hip 后端从未实现这三个 op**（ops 表留空）→ gate 全链路静默失效。
+2. read probe 的 range list 用 `RAD_MEM_DEVICE` 分配，而 brt 契约（hip_device.cpp:2918
+   `rk == RAD_MEM_DEVICE → RAD_E_UNSUPPORTED`）**要求 host 可读**——校验循环本身要读列表
+   （「the range list one the host reads too」）→ probe setup 静默短路。
+3. pinned 列表用 `rad_dev_free(…, RAD_MEM_DEVICE)` 释放（kind 不匹配，stderr 连打
+   `freed as kind 0, allocated as kind 1`）。
+4. HIP event 对出现**负时间戳**（实测 -13.86 µs，n=2 小 batch 偶发），read_rate 在 r=0
+   直接 `return -1`，把可重试的偶发当硬失败。
+
+**修复**（全部在本分支）：
+- `win/brt/hip_device.cpp`：n_stream_gate/n_gate_open/n_gate_room——16 槽 hipEventQuery
+  回收环（kRoom=256 launch 上限，cap 2×10⁶ poll ≈2 s），gate kernel
+  `brl_gate_hold`（`win/device/hip_copy.hip` 尾部）1 block 1 thread 有界忙等 host word，
+  `__atomic_store_n(RELEASE)` 开门。
+- `tools/kbench_timer.cpp`：range list 改 `RAD_MEM_HOST_PINNED`（分配/释放 kind 对齐，
+  copy kernel 读 mapped pin 原位，计时等价）；`ms<=0` 改为重试（≤12 轮），仅 sync/rc
+  失败才判死；probe setup 失败加 stderr dbg。
+
+**验证（两连跑全绿）**：
+```
+launch floor: 1.30 µs b2b / 2.26 µs bracketed
+read bw warm/cold: 4MiB 696/386, 16MiB 640/387, 64MiB 506/378, 256MiB 392/391 GB/s
+gemm_nt_q (data/kernels_moe.rkb 匹配行) 84 行全出数，方差 0.7-1.4%，n=14-20
+  例: N=12288 K=2048 i8a8h M=512 = 269.34 µs (min 232.42)
+moe_gemm_q i8a8 20 行全出数（方差 ±20% 为 fixture 合成路由散布，非计时噪声）
+  N=1024 K=2048 token-ord: M=1 185.4 / M=8 346.7 / M=512 1261.0 µs
+  N=2048 K=512 sorted-ord: M=1 106.3 / M=8 210.3 / M=512 787.3 µs
+```
+
+**遗留边界（C2′ 卡点，登记）**：fixture（621 cases，2026-11-19 从
+qwen3.6-35b-a3b-iq8r 容器录）只含 i8a8h 行 case；moe_gemm_w4nl / moe_gemm_iqr /
+mxfp4a8 等 16 行 record-rows 全报「no recorded case of its op」——
+**w4nl 码域对比需要合成 case（新 probe 或从容器重录 fixture），不是 kbench 配置问题**。
+
+**意义**：从这一起，本分支的 kernel 级 A/B 数字可信；此前所有 Windows kbench 计时作废。
