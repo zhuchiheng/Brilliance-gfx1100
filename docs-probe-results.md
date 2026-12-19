@@ -15991,7 +15991,7 @@ kbench 每 case 单 kernel + 设备同步，测不出**链式**乱序。引擎�
 
 **结论（路线关闭）**：gate 保留、默认 OFF（无副作用）。选择性开启在这里永无可能——引擎的层间数据依赖全靠 stream 顺序隐含保证，不是个别 kernel 可豁免；真想吃到 overlap 收益要换 PDL/事件驱动细粒度依赖，那是重写发射层，不划算。**不需要换驱动、不需要 7.2、不需要任何运行时改动。** 三门禁全绿（417/417、hash 782BD37FD282D7C7、8K spec 523-524 tok/s，PID 26620）。
 
-## 280. RADIANCE_AQL_HOST_CHAIN=1 强开链实验：负结果，且是结构性的（2026-12-20，exp46）
+## 二百八十四、RADIANCE_AQL_HOST_CHAIN=1 强开链实验：负结果，且是结构性的（2026-12-20，exp46）
 
 **问题**（用户批准）：链式发射在 2×R9700 上值 10-30% 的步时（engine_bringup.cpp:2918-2926 注释里的
 实测表），本机日志却是 `chained launches: off -- the device backend does not chain`。
@@ -16052,16 +16052,23 @@ Windows 上「A RadStream HERE IS A REAL hipStream_t」（hip_device.cpp:8-9 注
   Flash-Next 开 drafter +10%；4×R9700 26B-A4B +1%；**routed Qwen3.6-35B-A3B（grouped GEMM
   无链式形态）反而 -1~2%**。
 
-**等价方向（未做，登记 idea）**：
+**等价方向（登记 idea；两条此后都已实测，见括注）**：
 
 1. **HIP graph**（最像的可行物）：hip_device.cpp:19-21 明写 "recorded passes (HIP graph
    replay is deferred)" 是有意留空。ROCm 6.4 Windows 有 hipGraphCreate/Instantiate/Launch。
    收益 = host 侧免每次 launch 建 command buffer + 驱动侧压缩 kernel 间空隙。
    难点 = decode 每步 kernel 参数变（block table、advance 的 positions、KV 页游标）→
    需要 hipGraphExecKernelNodeSetParams 逐节点更新（有成本）或指针双缓冲固定。工程按周计。
+   （**后续 §263/§279**：机制已存在且零重编——`BRILLIANCE_GRAPH_REPLAY` 全家桶
+   （core/runtime/ctx.cpp:1647-1800）。prefill 过 graph 干净（12 segments、golden 393 ✓），
+   decode 过 graph 污染下一 op 参数（attn_paged/spec 宽度形状/host embed_lookup 不跨 segment）。
+   「工程按周计」修正为「修 capture_flush 边界 + decode 参数存活」的代码工作。）
 2. **hipExtAnyOrderLaunchKernel**（`#define hipExtAnyOrderLaunch 0x01`，hip_ext.h）：
    去 dispatch 间依赖。decode 步内真串行依赖，收益只在独立支路（logits 支、专家组）；
    llama.cpp #35127 是 +3% tg128 量级，且 Windows HIP 对该 flag 的驱动支持未验证。
+   （**后续 §282/§283**：已实测——驱动 10.0.3686 完整实现该 flag（anyOrder_probe 3/3 重叠），
+   但引擎把所有 kernel 标无依赖后含跨 kernel 全局 barrier spin 核被合法重排 → TDR 141。
+   路线关闭：选择性开启永无可能，overlap 收益需 PDL/事件驱动细粒度依赖=重写发射层。）
 
 **处置**：实验引擎已停，生产引擎 01:22:29 经计划任务路径恢复（PID 6744，12.5 s load，
 /v1/models resident，冒烟推理正常）。`RADIANCE_AQL_HOST_CHAIN=1` **不要**加进生产 bat——
@@ -16072,3 +16079,181 @@ Windows 上「A RadStream HERE IS A REAL hipStream_t」（hip_device.cpp:8-9 注
 Linux-AQL 语境下的逃生门，fg-test.log 时代我们把它误当成了本机的拦截点——本机的拦截点在
 更上游的 dispatch.cpp:1162 名字门，且 aql.cpp 本身没链进 Windows 二进制。**判据先行：
 一个 env 开关能不能生效，先 grep 它在当前构建的翻译单元里有没有消费者，再上机测。**
+## 二百八十五、五代理深读 Nibbler 与生态：字节预算修正 + >10% 候选清单（2026-12-20）
+
+**目标**（goal-ef8e0f7b）：深读其他引擎的 kernel，找本机 >10% 的提速方案。五路代理分工：
+nib-model（字节预算模型）、llama-local（Nibbler kernel 仓库深读）、nib-prod（Nibbler 生产族深读）、
+web-eco（生态/ROCm 社区）、nib-draft（head/drafter/sampler 侧）。五份报告全部落盘：
+
+    E:\software\radiance-kernel-candidates.md            llama-local（7 候选+三纪律+三白捡）
+    E:\software\_brilliance_probe\docs\nibbler-kernel-survey.md   nib-prod（设计哲学+5 候选）
+    E:\software\eco-research\report-web-eco.md           web-eco（a-h 分节+6 候选）
+    E:\software\_brilliance_probe\docs\nibbler-draft-survey.md    nib-draft（6 候选）
+    E:\software\radiance-qwen4\candidates-285-scratch.md A-E 节（字节预算全文+容器几何+sampler 事实）
+
+对照对象：Nibbler = RTX Spark（sm_121a，48 SM，~280 GB/s，CUDA，PDL/TMA/cp.async 全有），
+跑**同款 Qwen4-35B-A3B DFlash2**，decode 1249 tok/s（copy 重负载）/ 峰值单卡。它是唯一
+逐 kernel 可对照的同款模型引擎——但它每 token 读 4.84 GiB、我们只读 ~3.6 GB，它的带宽屋顶
+只有我们 1/3：**它的纪律可移植，它的绝对数字不可移植。**
+
+### 一、字节预算模型（nib-model）——所有估算的地基
+
+Nibbler 的 T_round 公式（docs/design/00-architecture.md:55-66）：
+
+    T_round(W) = (B_dense + B_experts(W) + B_draft + B_state) / 280 GB/s + t_fixed
+    B_dense      = 全部非专家权重含 head，每轮只读一次（与 W 无关——投机把 B_dense 摊到 W 行）
+    B_experts(W) = 40 层 × E_union(W) × 1.769 MB，E_union(W) ≤ 256×(1−(1−8/256)^W)
+    tok/s = AL_eff / T_round
+
+验算：W=1+drafter 预测 24.9 ms vs 实测 26.1（+4.8%）；W=1 无 drafter 19.3 vs 20.4（+5.7%）；
+1249 tok/s 自洽 = copy 负载 suffix matcher 猜 ~31 token 全接受 → 31 tok / 24.9 ms。
+
+**本机几何**（容器元数据非猜测，rad-info --planes 实测）：40 trunk 层（blk.40 = DFlash2 头）；
+38 MoE 层/步（router_gemm_topk_scatter 760/20 步、moe_gemm_q 1520/20 = 38×2 ✓）；256 专家 top-8；
+**关键修正：M=8 行 × topk 不是 64 个专家/层**——8 个 draft 行路由高度重叠（草案链同源），
+去重后每层恰 8 个专家，专家字节与行数无关：
+
+| 分项 | 字节/步 | 推导 |
+|---|---|---|
+| routed experts | 0.52 GB | 38 层 × 8 专家 × ~1.72 MB（trellis u4 5 平面 ≈4.33 bit/权重） |
+| dense trunk GEMM | 1.54 GB | 实测流 1542 MiB；最大簇 ssm_inz 12288×2048 i8 25.2 MB×30 |
+| head logits | 1.12 GB | 248320×2048 bf16 = 1.017 GB/call × ~1.1 calls |
+| HC + router + 小 op | ~0.15 GB | router 38×0.52 MB；HC ~0.08 |
+| GDN 状态 | 0.14 GB | 140 MiB/步（lead 实测） |
+| QSA KV 页 + 激活 | ~0.15 GB | indexer_budget 2048 × 10 层 |
+| **合计** | **~3.6 GB/步** | |
+
+**地板与利用率**：@887 GB/s → 4.1 ms；@553（one-lane-row 实测）→ 6.5 ms。实测 16.45-16.56 ms/步
+→ **利用率 25%（@887）/ 40%（@553）**。逐 op 定性（op 窗口合计 13.73 ms vs 墙钟 16.5，
+间隙+sampler 2.8 ms）：
+
+| op | 实测 ms/步 | 离底倍率 | 定性 |
+|---|---|---|---|
+| gemm_nt_q | 6.56 | 3.8× | 214 launches × 8-9 µs ≈ 1.9 ms 固定（29%）；流式部分边际 550-750 GB/s 贴顶；trellis 子集 ~1.9 ms 指令受限 |
+| moe_gemm_q | 4.37（26%） | 7.4× | 76 calls × 130 µs；trellis u4 5 平面解码指令受限（~155 GB/s/call） |
+| hc_write_read | 1.60 | ~15-18× | 74 小 launch（21.6 µs/call），latency-bound |
+| logits_gemm | 1.27 | 1.0× | 893 GB/s = HBM 顶，**全量读口径下贴底** |
+| gdn_conv_recur | ~1.2 | ~6-7× | 递归 scan latency-bound + had quant（未消融） |
+| qsa 家族 | ~1.1-1.8 | ~7-12× | score/select/store 链 + 10 层小 launch |
+| router+小 op | ~0.9 | ~13× | latency-bound |
+
+**§281「8× 差距」的修正**：字节数低估 ~2×（1.5-2 GiB 只算 3B 激活×4bit，漏 head 1.017 GB/call
+与 dense trunk 1542 MiB）；「访问模式 435 vs 887」归因过时（合并后 827、边际 550-750=顶、
+warm/cold=1.0）。真实差距 **4.0×（@887）或 2.5×（@553）**。16.45 ms 的正确分解：
+~4.1 launch 固定（25%）+ 1.9 trellis 指令（12%）+ 2.8 间隙/sampler（17%）+ ~2.2-3.0 状态类
+latency op + ~5.3 贴顶流式。**这台机器的 decode 已基本是「指令/调度机器」不是「带宽机器」。**
+
+launch 计数口径：nib-model 按 op 窗口加总 **~460 launches/步**（gemm_nt_q 214 + moe 76 + hc 74 +
+gdn 28.5 + qsa ~30 + router 38）；web-eco 按全提交口径 ~800。固定成本池 = 3.9 ms（实测口径）
+～ 6.8 ms（上界）。空 kernel 地板实测 4.7 µs；Nibbler graph node 0.44-0.75 µs vs plain launch 18 µs。
+
+### 二、候选总表（跨源去重，按潜在收益排）
+
+| # | 候选 | 来源（交叉） | 潜在 | 攻击对象 | 最小验证 |
+|---|---|---|---|---|---|
+| C1 | **graph-per-round 重放 + 设备缓冲中继（FutureMap）** | nib-prod① + web-eco① + nib-draft④(gap) + llama-local(机制已在) | **10-15%** | launch 固定池 3.9-4.2 ms + 间隙 gap | 单 kernel graph micro-probe 测 node 地板 → 只捕获 gemm_nt_q 214-launch 段 → 整轮 |
+| C2 | **MoE 装载时转码：trellis u4→int8/int4 预展开 + packed-dot** | nib-prod② + web-eco② + nib-model(「杠杆在码格式」) | **8-13%** | moe_gemm_q 4.37 ms（26%，7.4× 离底） | probe 预展开 int8 变体 A/B（130→<100 µs/call）再引擎 A/B |
+| C3 | **head 小副本 screen + tau/collect/rank** | nib-draft① | **6.4-8.1%（+readback 消除 ~10%）** | logits_gemm 1.27 + row_topk 0.41 = 1.685 ms（10.2%） | rad-kbench screen vs full + recall 探针（11K rows）+ det-check 哈希 |
+| C4 | 小核融合族（hc persistent mix + qkv multi 投影 + norm/RoPE/cache-write 折叠） | nib-prod④ + web-eco④ + nib-draft③ + llama-local③ | 4-8% + 接受率 | hc 1.60（74 launch）+ gdn 1.2 池 | 先 fuse 最小对（norm+RoPE+cache-write 合一），量 74 calls 段 |
+| C5 | sampler device 侧一体化（gumbel + in-graph + 接受检查融合） | web-eco③ + nib-draft④ | 3-9% | 2.8 ms 间隙的 device 侧部分 | 先 profile 拆 2.8 ms 构成（sampler kernel vs gap vs sync） |
+| C6 | decode GEMV per-cell rows/waves 阶梯表 | llama-local① | 5-8% | gemm_nt_q 流式段（214 异形状 launch） | parity 表三纪律（见五）；同卡证据 wide band 5-8 tok 1.83× |
+| C7 | few-row WMMA int8（M≤8 verify 窗特化） | web-eco⑥ | 5-9% | gemm_nt_q M=8 verify 段 | 先量 M=8 launch 占比；与 C2 共享计算域迁移基建，二选一先做 |
+| C8 | drafter 每轮 cost model（E(D)/T(1+D) + copy-run survival） | nib-draft② | 3-6% | 接受率/tok/step + host 编排 | 纯 host C++ 无 kernel；A/B same-request 钉语料切片 |
+| C9 | split-KV attention decode | web-eco⑤ | 4-5%（边界） | qsa ~1.1 ms 及 400K 增长部分 | rocprof 看 QSA kernel WG 数 vs 96 CU，饥饿则立移 |
+| C10 | GDN NT-hint 阈值（96 MB Infinity Cache 带） | nib-draft⑤ | 2-4% | gdn ~1.2 ms（未消融） | 先消融 gdn，再 probe NT on/off |
+| C11 | 每层 persistent megakernel | llama-local② | 5-8%（有反例警示） | 与 C1 同池（launch 固定） | **排在 C1 后**：Muse-Glimmer 实测 multi-CTA mega −3.2%、graph replay 已捕获 launch 侧收益 |
+| C12 | NT 流式权重 load（L1 旁路） | nib-prod③ | 5-7%（风险高） | gemm_nt_q 流式段 | 流式段已贴顶+warm/cold=1.0；probe NT vs plain 才动 |
+
+**白捡（非 kernel，llama-local）**：① `GPU_MAX_HW_QUEUES` 空闲功耗——utility queue 2 s 无提交经
+KFD 停用，空闲 98+91W→5+13W，性能全等；② `vm.compaction_proactiveness=0`（宿主级，修
+「新 prompt size 首次请求间歇性变慢」）；③ AQL ring Windows 持久 launcher thread（decode window
+1,000-2,800 节点图——与 C1 部分重叠，C1 落地后重估）。
+
+### 三、三个收敛点（多源同向 = 最高置信）
+
+1. **graph 重放（C1）= 最大公约数**。nib-prod 与 web-eco 独立给出同量级（10-15%）同目标
+   （launch 固定池+间隙）；llama-local 证实机制已存在（hip_device.cpp:1790-1860「hipGraph --
+   verified」、BRILLIANCE_GRAPH_REPLAY prefill 12-segment golden 393 ✓）；web-eco 补上我们唯一
+   未解问题（**decode 参数污染**）的已知解法：sglang FutureMap（scheduler.py:2668/3187 双缓冲）
+   把每步可变量挪进固定地址 device buffer → graph 指针永不变；TRT-LLM 捕获缓冲跨 bucket 共享
+   （#19350）；接受长度变化 → 按 M 分桶捕获（Nibbler per bucket 1/2/4/8/16/32 rows）。
+   风险：WDDM 未测（Nibbler 的 0.44-0.75 µs node 是 CUDA）；anyOrder 踩 TDR 的前车之鉴
+   （先测默认序）；8-9 µs 若属 GPU 侧 dispatch/setup 只能部分回收。
+2. **MoE 码域迁移（C2）**。nib-prod 与 web-eco 同向（8-13% / 10-13%）；Nibbler 的核心纪律
+   「**解码成本装载时付一次**」（NVFP4→int8 pow2 仅 ~4 指令，moe_a8.cuh:99-103；内循环纯整数
+   dot）与我们「每读付一次」（trellis state 位运算+umul24，~208 指令/unit，§50 数清）是本质
+   区别。**历史核查（lead）**：§49-52（L2414-2565）判过「moe_gemm_q 成本=IQR 解码代价，唯一
+   杠杆换码宽，模型权重已是这格式改不了」；§138-139：sudot4 硬件路径只对 IQR-V1 table 生效、
+   我们是 V4 computed trellis。**装载时 int8 预展开是新杠杆、无先例实验**——§49 的「改不了」
+   指容器格式，候选是容器不动、VRAM 内换表示；u4 codes 在 int8 中精确表示 → bits 无损候选
+   （fwht128 平面需确认）。风险：专家字节 0.52→1.04 GB/步，但指令受限下带宽余量大
+   （1.04 GB/4.37 ms = 238 GB/s 有效，仍远低于 550-750 顶）。vLLM rdna3_int4_int8 先例
+   （int4 权重×per-32 int8 激活、gfx11、≤64 token、3 HIP launch）；#41394 在 7900 XTX 上
+   WMMA 192-VGPR/144 spill → 130/0（vgpr 纪律可行）。
+3. **融合族（C4）**。四源同向。§279 已证的机制：融合与分离非逐位等价，融合路径舍入更少 →
+   drafter 分布更贴 target → 接受率 +3.9pp。sglang `_hc_mix_persistent_kernel`（persistent+软件
+   grid barrier 替 5-kernel 链，graph-safe 自复位）与 hc write→mix→read 同形；flashinfer
+   qwen_3_5_block 把 KV write 折进 norm+RoPE（7→6 launch）；ROCmKernelWiki kernel-fusion
+   （bias→act→quant 链 ~11 bytes/elem vs 融合 ~1）+ wave-reduce（DPP/shuffle 替 LDS reduce）。
+   注意：**纯「合并 launch」已在关闭清单**——qkv multi 是 N 维拼接+省 weight re-read，不是纯合并。
+
+### 四、张力点裁定
+
+- **「logits_gemm 贴底别碰」（nib-model）vs「head screen」（nib-draft①）**：互补不矛盾——
+  op 在带宽上最优 ≠ 它读的字节必要。screen 把全量 1.017 GB 砍到 high-plane 508 MB（50%）
+  或 NVFP4/4-bit 小副本 ~270-286 MB（14%），配 bound |z-a|≤eps 筛选 + rescore exact bits。
+  Nibbler 实测锚点：3,664→1,927→1,058 µs（3.46×），recall 100% top-1/top-20（11,654 rows，
+  C=128）。我们已有三套现成件（int8 head r3d_logits_gemm_i8.hip:106/:241、WMMA 解码、
+  4-bit expert 解码）。**row_topk 口径分歧待钉**：414.8 µs（L15070 profile 表，nib-draft
+  同源）vs 0.14 ms（nib-model 间隙内口径）——C3 动手前先 profile。
+- **WMMA「不划算」（llama-local）vs few-row WMMA（web-eco⑥）**：按 M-band 调和——decode
+  M=1-2 走 native mmvq_il（llama-local 同结论：他们 decode 不用 WMMA）；**verify 窗恒 8 行**
+  与 llama.cpp #32224 ub8 verify（1.32×）同形；且我们 r3dh_gemm_i8a8.hip:268-322 gfx1151
+  实测 WMMA tile→i8v 全形状赢。C6（阶梯表）与 C7（WMMA verify）不互斥：C6 管流式段、C7 管
+  verify 段，共享「计算域迁移」基建。
+- **megakernel（llama-local②★）的排序**：Muse-Glimmer（H200）实测 graph replay 已捕获
+  launch 侧收益（27.6→21.4 ms）、multi-CTA megakernel 反 −3.2%、glue-node 折叠只回收
+  74-75% glue 成本 → **「没 graph 之前 mega-kernel 优先级低」**。C11 排 C1 后。
+- **launch 计数 460 vs 800**：以 nib-model 的 op 窗口加总（460）为实测池（3.9 ms），web-eco
+  的 ~800（6.8 ms）作上界；C1 收益推导用实测口径，验证时 rocprof 数真实提交数。
+
+### 五、关闭清单（本轮新增 + 历史）
+
+| 项 | 关闭理由 |
+|---|---|
+| presence_penalty 1.5→0（Strata +13.4%） | **现状即 0**：oai.cpp:735-746 未列 penalty 参数时 pres=0/rep=1/freq=0；rad_core.h:1021 默认 0；全部 30+ bench temp=0 不列 pp。他们的 +13.4% 是 1.5→0 的差 |
+| draft vocab 子集（60K） | nib-draft 裁定：draft-suffix 已占 drafter head 的 hot-vocab screen，别重复；候选 7 三条全关（(i) 吸收进 C3 注记、(ii) pp 现状、(iii) spec 深度 §262 已关） |
+| cp.async / TMA | gfx1100 无 + **Nibbler lab 自证无收益**（plain loads 已 98% 屋顶，stream/README.md:269-271）——重叠靠「wait 前发 load」规则不靠异步拷贝指令 |
+| FP4/FP8 tensor core | 无指令且 K3 证明 exact decode 与 FP4 TC 同速（差 1-2%） |
+| anyOrder launch | §283：驱动 10.0.3686 实现 flag 3/3 重叠但全 kernel 无依赖 → TDR 141，路线关闭 |
+| AQL chain | Windows 构建排除（aql.cpp 未链进；dispatch.cpp:1162 名字门；§280/284） |
+| WHILE node / flat 单发射 / K1 FP4 | Nibbler lab 实测：不省 / 不优于 PDL / +0.6% 误差换 0 速度 |
+| 纯合并 launch、deeper ring/K 方向 | 历史已关（§272-⑧ 层间串行挡死；ring 三点拟合） |
+| 4 KB 倍数行 stride | 被 warm/cold=1.0 封顶 ~1.9%（llama-local⑥ 同判） |
+| constant→shared 码本 | 我们 r3dh_moe_gemv.hip 已用 PRMT byte-permute = 更优形式（llama-local④ 降为 0-5% 观察项） |
+
+### 六、建议顺序与验证协议
+
+1. **C1 graph 重放**——最大公约数、设施已在、最小验证路径明确（单 kernel micro-probe →
+   gemm 段 → 整轮）。工程按周计 + 指针双缓冲避 node update；WDDM 是未知数，先 micro-probe。
+2. **C2 MoE 码域迁移**——第二大单 op（26%）、probe 验证便宜（130→<100 µs/call）、Nibbler
+   纪律直接对应、bits 无损候选。与 C1 正交可叠加。
+3. **C3 head screen**——10.2% 池、三套现成件、3.46× 实测锚点最确定。先钉 row_topk 口径。
+4. **C6 阶梯表**——唯一有同卡证据的候选（wide band 5-8 tok 1.83×）；三纪律：bitwise parity
+   是调参前置（表里只发射过 parity 的格）、--emit-table 可粘贴数组、拒绝留档
+   （AMD_HIP_PERFORMANCE.md「microkernel speedups alone were not sufficient」）。
+5. **C4/C5 融合+sampler**——C5 的 sampler 进 graph 依赖 C1 落地；C4 先 fuse 最小对。
+6. **C7-C12 机会主义**——C7 与 C2 二选一先做（共享基建）；C10 先消融 gdn；C11 等 C1。
+
+**验证协议（全体候选通用）**：profile→probe→改三步（铁律一）；400K 数字钉死语料切片（§264，
+接受率摆 20pp）；融合/换码宽改输出 → det-check 哈希 E7E46DAD1DEA982B；A/B 基线 235.8 tok/s
+（exp29 生产口径 5 发中位）；实验用 git branch 不 revert（铁律二）。
+
+### 七、结论
+
+>10% 候选有三个，全部是 kernel/调度级：**C1 graph-per-round（10-15%）、C2 MoE 码域迁移
+（8-13%）、C3 head screen（6.4-8.1%，含 readback 消除 ~10%）**。三者攻击的正是字节预算
+模型指出的三大池：launch 固定成本（25%）、trellis 解码指令（12%）、head 全量读（10.2% 池）。
+C1+C2 若同时落地且推导兑现（1.5-2.4 ms + 1.3-1.75 ms），16.45 ms → ~12.5-13.5 ms，
+即 **225 → 275-290 tok/s** 量级——超过当初 400K>200tps 目标的 40%。三者互不正交冲突：
+C1 是提交层、C2/C3 是计算层，可分别独立 A/B。
