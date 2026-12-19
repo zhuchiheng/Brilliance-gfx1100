@@ -15729,3 +15729,76 @@ delta 1578 files/405,199+：KQP 默认值（B70_SLOT_CAP=16、R9700 default off�
 2. **Strata-rdna3 的 321 tok/s（UD-Q4_K_M 1 GPU）是 35B 档位的社区天花板参照**——我们 225（+DFlash2 draft）在正常区间；若哪天想再提速，方向是他们验证过的「miss 走 CPU」与 batched attention，而非换量化档。
 3. **RX 7900 转正 experimental + PR#40 attention kernels**：上游开始把 gfx1100 当一等公民维护， libr3d 的 h256 split-KV decode 与 kv_sink shim 是 libr3d 系的新面孔——记录备查，等上游合入更多 RDNA3 修复再评估移植。
 4. 生产引擎 PID 74064 照常 resident；本轮纯侦察，main 除本节外无新改动；fork 工作区干净。
+
+## 二百七十九、上游 2.12.18-r2 合并：13 文件冲突手工解，速度无损（235.8 vs 225.0 tok/s）、确定性退化查实为 f16 快照舍入的既有行为（2026-12-19 22:36）
+
+### 一、合并范围
+
+fork 停在 2026.12.14（merge-base `61ef505`），上游此后发了三个提交：
+
+    9d855a0  2.10.1
+    f7844c1  2.12.18
+    39bbdcf  2.12.18-r2   ← 合到这个
+
+`git merge upstream/main` 产生 **13 个冲突文件**。每个 hunk 都读了原文再决定，不按「ours/theirs 一刀切」：
+
+| 文件 | hunk | 处置 |
+|---|---|---|
+| `core/engine.cpp` | 1 | 取 theirs 的 `selected >= 0` 守卫（超集） |
+| `core/format/checkpoint.cpp` | 1 | 取 theirs 的 None→SafeT 初始化，保留 fork 注释 |
+| `core/sched/scheduler.cpp` | 2 | theirs 的 `all_evicted` 守卫 + **fork 的 fix-A 语义**（block-context 条目不带 `n_spec`，所以循环用 `d.n_tokens - 1`） |
+| `libgeneric/gen_kv_resolve.hip` | 1 | theirs 的 `max_scan` 提取 + 保留 `#ifdef RAD_KV_PROBE` 计数器 |
+| `libr3d/r3d_plugin.h` | 1 | **保留 fork** 的 gqa8_bf16 两条声明 |
+| `libr3d/r3d_attn_decode_h256.hip` | 1 | **保留 fork** 的 DFlash2 gqa8 bf16 wrapper |
+| `libr3d/r3d_rows.cpp` | 3 | theirs 的 i8 行约束/描述 + **保留 fork 的 bf16kv 行** |
+| `core/kvstream/stage.cpp` | 6 | **最重**：保留 fork 双 stripe 机器，接上游 cov/covered 视图 |
+| `tests/CMakeLists.txt` | 2 | theirs（Windows 直接开模块、`foreach(libr3d libr4d libref)`） |
+| `tools/rad_convert.cpp` | 3 | theirs ×2 + **保留 fork 的 `max_seqs` 256 回退** |
+| `libr3d/CMakeLists.txt` | 1 | theirs 短注释 |
+| `win/setup.ps1` | 1 | **保留 fork** 的 GFX1100 wheel pin 注释 |
+| `win/brt/hip_device.cpp` | 3 | rename 冲突：上游把 `win/device/hipnative.cpp` 改名，3 个 hunk 全是命名冲突 |
+
+`win/brt/hip_device.cpp` 值得单说：git 自动合并保住了 fork 的全部特性（`g_capturing`、beacon 的 `on_launch` 守卫、capture helpers、xp shim 的 `n_xp_*`/`n_ride`/`n_event_dma`），只有三处命名要手工对齐——`hipnative_submit`→`brt_submit`（把 `g_capturing` 守卫搬进去）、`hipnative_backend_if_present()`→`brt_bind_hip(DeviceBackend&)`（把 xp 绑定搬进 `ops.*`）、以及 `g_nat.*` 大绑定块的收尾。合并后 `device.h:989-990` 与 `dispatch.cpp:1247` 已是上游接线，所以必须提供 `brt_bind_hip`/`brt_submit`，否则整个 HIP 后端不绑定。
+
+`stage.cpp` 的语义差是这次唯一有真实风险的冲突：**上游是单 pipe，fork 是 `StagePipe pipe[kMaxStageDepth]` 双 stripe（`BRILLIANCE_KVDEPTH=4`）**。上游 `kvstream_enter` 有 covered-reset 分支，fork 有 staged→ring handoff 分支，两者都动 `handoff_runs`。解法是保留 fork 的双 stripe 与 handoff，同时让 pre-stage 分支按**首层落地的那个条带**（`pipe[li0 % depth]`）选 pipe、条带 in-flight 时跳过——这是 `736280d`。
+
+### 二、验证
+
+**kbench**（`rad-kbench.exe --op gemm_nt_q`）：
+
+    417 checked, 417 passed, 0 failed, 0 diverged
+    worst rel_l2 = 3.442e-03
+
+行数从 AGENTS.md 记的 **362 涨到 417**——上游新增了行，门禁基线要更新。
+
+**400K decode**（`exp29-prod400k.ps1`，428 文件语料，gen=256，与合并前同一脚本同一语料）：
+
+| | tok/s | ms/step | tok/step | acc |
+|---|---|---|---|---|
+| 合并前（`exp45-postport400k.log`） | 225.0 | 16.49 | 3.71 | 42.5% |
+| 合并后 | **235.8** | **16.45** | **3.88** | **46.4%** |
+
+**ms/step 差 0.2%，tok/s 高 4.8%。** 每步成本没变，多出来的是接受率。`/metrics` 确认 `kv_resident_blocks 0`、`kv_stream_misses_total 0`，全驻留仍在生效。
+
+（注意：gen=128 时是 193.8 tok/s / acc 33.5%。**生成长度会挪接受率**，跨引擎比必须钉死 gen，这是第一百六十四节那条「冷启动假象」的同款陷阱。）
+
+### 三、冷热分歧查实：是 f16 快照舍入，不是 merge 回归
+
+测试中发现：**冷启动（`cache_n 0`）与命中前缀缓存（`cache_n 4096`）可能给出不同文本**，有时热的那次退化成重复 token。
+
+三个对照把它钉死了：
+
+1. **同一 prompt 冷/热**：`gate-fixed.ps1 -Mode foxflat` 冷热 3/3 同哈希；换一个 tag 后冷热不同。**与 prompt 有关，不是必然。**
+2. **`checkpoint-dtype: f32`**（`qwen4-unc.ckf32.yaml`）：冷热**完全一致**（`1412F91DC36C1545` 两次）。所以分歧来自快照把 f32 recurrent state 存成 f16 的那一次舍入。
+3. **既有性**：`checkpoint-dtype` 是 **Brilliance 0.4.3**（`82d2e44`）就有的，`72775d3:core/engine_kv.cpp:214` 的日志文本一字不差：*"the live state stays f32 and a resume rounds it once"*。**代码自己就写了这件事。** merge 没碰这条路径。
+
+结论：**不是 merge 引入的，也不是新 bug——是 f16 快照的既有精度行为，引擎日志里已经声明。** 要冷热逐字一致就把 `checkpoint-dtype` 设 f32（代价是 slot 翻倍，`checkpoint-slots` 要相应下调）。
+
+`det-check.ps1` 在散文 prompt 上 6/6 同哈希（冷 3 + 热 3），说明正常语料下这条路径是稳的；退化只在特定 prompt 上出现。
+
+### 四、状态
+
+- `main` = **`25d7141`**，已 push（`f1fef7f..25d7141`），工作区干净
+- 实验分支 `exp/up-merge-20261219` 保留（`git log` 里有每个冲突的取舍记录）
+- `win/device/hipnative.cpp` 已不在盘上（上游改名取代）
+- 引擎当前按生产 yaml 运行，PID 见 `gate-speed.err`
