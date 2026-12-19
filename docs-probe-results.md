@@ -15829,3 +15829,32 @@ i8（`w_gu[i].w8h`）落不进这个分支，`op_gug[i]` 保持 0，运行时走
 - 实验分支 `exp/up-merge-20261219` 保留（`git log` 里有每个冲突的取舍记录）
 - `win/device/hipnative.cpp` 已不在盘上（上游改名取代）
 - 引擎当前按生产 yaml 运行，PID 见 `gate-speed.err`
+
+## 二百八十、编号任务复刻 Glant Gao 的 tid=4005 口径：本机 DFlash2 编号任务 375-425 tok/s，比散文高 60-80%（2026-12-19 23:05）
+
+**目的**：用户在 lcz.me 看到 Glant Gao（RX 7900 XTX 24G + radiance 2.10.1 + davetha/Qwen4-35B-A3B-Uncensored-Radiance-IQ4R-V4-DFlash2，spec=7，320K，i8 KV，ngram=ram）的 tid=4005 帖——编号任务 400 token decode 短/64K/250K = 530.6/509.2/463.1 tok/s（DFlash2 spec=7，接受率 93.5/92.1/90.9%），是同卡同模型同框架的最强外部印证。要求在本机生产引擎上复刻同一口径，验证量级与接受率。
+
+**口径（照抄 4005 帖）**：随机数字串填充到目标 token 数（按 tokenizer 校准，0.02 容差），尾随随机 nonce 指令（每轮换 nonce 保 `cache_n=0`），`temperature=0`，`ignore_eos=true`，`reasoning_effort=none`，生 400 token，3 轮取中位。脚本 `E:\software\radiance-qwen4\number-task-bench.ps1`。
+
+**本机引擎状态**：PID 108756，`qwen4-unc.dflash2.yaml`，`qwen4-unc` = `E:/software/models/df2/df2-container.rad`（DFlash2 容器），max-model-len 409600，VRAM 22.24 GiB，**kv-cache-dtype i4r**，kv-host-tokens 411648，**num-speculative-tokens 7**，draft-depth adaptive，draft-suffix on，draft-window fixed，draft-hybrid on，ngram-placement disk。7 个 draft 位置 = DFlash2 块 8 确证。
+
+### 实测（gen=400，3 轮中位）
+
+| fill 长度 | tok/s | ms/step | tok/step | 接受率 | Glant 4005 对照 |
+|---|---|---|---|---|---|
+| ~4K | 425.2 | 15.42 | 6.56 | 89.4% | 530.6（93.5%） |
+| ~64K | 402.8 | 15.76 | 6.35 | 85.1% | 509.2（92.1%） |
+| ~250K | 375.3 | 16.15 | 6.06 | 86.0% | 463.1（90.9%） |
+
+### 结论
+
+1. **编号任务正是本机吃投机收益最大的场景**——375-425 tok/s，比本机散文语料 exp29 的 235.8 高 60-80%，比 4005 帖里 radiance MTP 的 216/206/196 高一倍。机制：随机数字串可预测性极高，DFlash2 块 8 的草稿每步 6-6.6 个 token 全收，接受率 85-90%。
+2. **比 Glant 低 20-25% 的原因**：接受率差 4-5 个百分点（本机 85-90% vs Glant 91-93.5%），且本机是 i4r KV + 流式（kv-host-tokens 411648），Glant 是 i8 KV + kv-resident 65536。ms/step 本机 15.4-16.2。差距在容器量化档和 KV 配置，不是引擎代差——同卡同容器同 spec=7，量级一致。
+3. **印证本机纪律**：编号任务（高可预测）与散文（低可预测）是两套画像。散文 235.8 的瓶颈是接受率（DFlash2 块 8 在散文上只有 ~25-45%），编号任务能到 85-90% 时 tok/step 翻到 6+，速度直接翻倍。**再往上要换的是语料可预测性，不是内核**。
+4. **4005 帖的内核印证**：Glant 的 2.10.x 补上 `r3d_rad_attn_decode_h128_gqa8_i8`（`cAttnDecodeH128G8I8` 约束：window≥1, head_dim=128, gqa=8, block_size=16, causal=1, q_len 1..8, q bf16, kv i8）——本机 fork 早在 §226（`e9766f3`）就补了同一行。两边独立走到同一行，他的 530 与本机的内核是同一套。
+
+### 状态
+
+- 脚本 `E:\software\radiance-qwen4\number-task-bench.ps1`，日志 `E:\software\radiance-qwen4\number-task-bench.log`。
+- 引擎在跑（PID 108756，生产 yaml），未动。
+- 4005 帖口径来源：`https://lcz.me/api/topic/4005?page=1`（Glant Gao，2026-12-19）。
