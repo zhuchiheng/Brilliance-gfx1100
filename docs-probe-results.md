@@ -15936,3 +15936,37 @@ Nibbler 最值得学的不是某个具体 kernel，而是**设计哲学**：
 - 设计文档：`docs/design/00-architecture.md`（67KB，18 节，含 F1-F5 固定决策 + A1-A20 决策索引）
 - 文章日期：2026-12-19，Nibbler 0.4.2，commit 37437a8
 - 本机引擎 PID 23000 在跑（BIOS iGPU 4→2 GiB 后），未受影响
+## 二百八十二、hipExtAnyOrderLaunch 实测：驱动 API 层接受、单 kernel 正确，第一步真实推理就触发 GPU TDR 141 —— 此路在本机不通（2026-12-20 00:42）
+
+### 假设与实现
+
+decode 每步 ~200 次 launch 全走同一 stream，串行发射；`win/brt/hip_device.cpp:1801` 注释里已写明 Windows 真 hipLaunchKernel ~1 µs/发、400K prefill 有 24.4 s GPU idle。ROCm 6.4 提供 `hipExtAnyOrderLaunch (0x01)`（`hip_runtime_api.h:829`），允许驱动乱序执行同 stream 的 kernel——若 kernel 间无依赖，可让独立 kernel 互相重叠，等效 PDL。hip_ext.h:67 的「not supported」警告只点名 GFX9xx，gfx1100 在允许列表。
+
+实现只动 `libr3d/r3dh_emit.h`（统一发射路径，58 个引用点；`hipLaunchKernelGGL` 直调点无 flags 参数、未改）：`RADIANCE_ANYORDER` 存在时改调 `hipExtLaunchKernel(func, grid, block, params, shared, stream, nullptr, nullptr, hipExtAnyOrderLaunch)`，否则走原路。env 门控，默认逐字节等价。分支 `exp/anyorder-20261220`（自 a3fb459），已 commit 在分支上，**不合 main**。
+
+### 验证阶梯（每一级都过了才升下一级）
+
+1. **链接**：`llvm-readobj --coff-imports` 确认 libr3d.dll 从 `amdhip64_7.dll` 导入 `hipExtLaunchKernel (255)` 与 `hipLaunchKernel (426)` 双路径。llvm-nm 对 stripped DLL 报 no symbols，别用。
+2. **kbench**（`rad-kbench --op gemm_nt_q`）：env OFF 与 env ON 均 **417/417, worst rel_l2 3.442e-03 逐位相同**——驱动 API 层接受该 flag，单 kernel 结果正确。
+3. **引擎 env OFF**（新 DLL）：det-check 6 发全同 `782BD37FD282D7C7`，decode 中位 517.5/523.3 tok/s（8K spec 口径）——改动无回归。
+4. **引擎 env ON**：`RADIANCE_ANYORDER=1` 经 wrapper bat 注入（PEB 读取确认在环境块里）。**第一次真实 completion 请求（det-check 首发）即挂**：进程无声消失、无用户态 crash dump、无 Application Error 事件；WER 留下 **LiveKernelEvent 141 = VIDEO_TDR_FAILURE**（`C:\WINDOWS\LiveKernelReports\WATCHDOG\WATCHDOG-20261220-0042.dmp`，P1=141 全 aaaaaaaa 签名）——GPU 挂死走驱动超时重置，引擎随设备复位而死。
+
+### 为什么 kbench 过了引擎还挂
+
+kbench 每 case 单 kernel + 设备同步，测不出**链式**乱序。引擎一步里几百 kernel 有真实数据依赖，且 step 跑在 graph capture（`hipStreamBeginCapture Relaxed`，hip_device.cpp:1801-1849）里——any-order 语义与 capture/依赖追踪在 6.4 Windows 驱动上的交互就是 TDR。ROCm on Windows 的 any-order 路径实质不可用，Linux AQL 路径（`core/device/aql.cpp:6131`）才有真正的低开销发射。
+
+### 顺带修好的工具与踩的坑
+
+- **PEB 环境读取**：x64 `RTL_USER_PROCESS_PARAMETERS` 的 `EnvironmentPointer` 在 **params+0x80**（qword），直接读 32 KiB 按双 NUL 截断即可；不要猜 size 字段（+0x48 读出来是垃圾小值，会只截到 `=C:`/`=ExitCode` 两条假变量）。代码在本会话 pwsh 里（PebEnv5）。
+- **schtasks /tr 内 `set X=1&&` 前缀会丢 env**（cmd /c 引号剥离），必须走 wrapper bat `set`+`call`。生产 bat 不动。
+- 误杀引擎链事故：链接被锁 → Stop-Process 杀掉了当时在役的 PID（宿主模型随即切远端 API）；恢复全程走计划任务铁律，符合规程但过程惊险——**动 DLL 前先停服务，别在请求间隙里杀**。
+
+### 决定
+
+实验关闭，不 merge。收益假设（launch 串行 ~1-2%/步）本来就不大，现在证明风险是整机 GPU 复位。剩余可做的同类方向只有 Linux 式多 stream + event 手动编排，或者干脆继续用 graph capture——都不在本队列。
+
+### 状态
+
+- main：a3fb459 干净；exp 分支留 `hipExtAnyOrderLaunch env-gated（TDR 死档）` commit。
+- 生产恢复：从 main 重编 libr3d.dll 后计划任务正常路径起服务（env OFF 分支 DLL 也验证过同哈希，但按铁律二跑 main 编译物）。
+- wrapper bat `start-anyorder.bat` 已删。
