@@ -81,7 +81,13 @@ typedef unsigned int kv_v16 __attribute__((ext_vector_type(4)));
  * claimed anything. */
 #ifdef RAD_KV_PROBE
 static __device__ __forceinline__ long long kv_probe_now() {
+#if defined(__HIP_DEVICE_COMPILE__)
     return wall_clock64();
+#else
+    /* GFX1100-FORK merge: the upstream r4d_emu targets run this source through the host pass too,
+     * where the device intrinsic is not declared. A probe reading of 0 on that pass is inert. */
+    return 0;
+#endif
 }
 #endif
 
