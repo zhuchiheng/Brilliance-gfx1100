@@ -406,7 +406,7 @@ double DeviceTimer::read_rate(const uint8_t* src, int64_t bytes, int64_t copies,
     for (int r = 0; r < 12; ++r) {
         void* gate = nullptr;
         sweep(sweep_bytes_);
-        if (rad_stream_gate(s_, &gate) < 0) return -1;
+        if (rad_stream_gate(s_, &gate) < 0) { std::fprintf(stderr, "[dbg] read_rate gate fail r=%d: %s\n", r, rad_dev_last_error()); return -1; }
         const int64_t room = rad_gate_room(s_) - kRoomMargin - kWarmUnits;
         int rc = RAD_OK;
         for (int w = 0; w < kWarmUnits && rc >= 0; ++w) rc = read();
@@ -414,9 +414,15 @@ double DeviceTimer::read_rate(const uint8_t* src, int64_t bytes, int64_t copies,
         for (int64_t j = 0; j < n && rc >= 0; ++j) rc = read();
         (void)rad_event_record(ev_[kE1], s_);
         (void)rad_gate_open(gate);
-        if (rad_stream_sync(s_) < 0 || rc < 0) return -1;
+        if (rad_stream_sync(s_) < 0 || rc < 0) { std::fprintf(stderr, "[dbg] read_rate sync/rc fail r=%d rc=%d (%s)\n", r, rc, rad_dev_last_error()); return -1; }
         const double ms = ms_between(ev_[kE0], ev_[kE1]);
-        if (ms <= 0) return -1;
+        /* A negative pair has been observed on the HIP backend when the driver's timestamps
+         * disagree for a sub-20 us batch; treat it like a too-fast batch and retry, bounded. */
+        if (ms <= 0) {
+            if (r < 11) { std::fprintf(stderr, "[dbg] read_rate ms<=0 r=%d n=%lld ms=%f, retrying\n", r, (long long)n, ms); continue; }
+            std::fprintf(stderr, "[dbg] read_rate ms<=0 exhausted retries\n");
+            return -1;
+        }
         if (r > 0) gbs.push_back((double)bytes * (double)n / (ms * 1e-3) / 1e9);
         n = batch_launches(ms * 1e3 / (double)n, target, room, 0);
         if (timing_done(gbs, kMinReps, 10, kCiPct)) break;
@@ -486,14 +492,20 @@ void DeviceTimer::calibrate() {
         const int64_t list = (int64_t)(pieces.size() * sizeof(RadCopyRange));
         const int64_t R = rotation_copies(bytes, scale_);
         uint8_t* src = (uint8_t*)rad_dev_alloc(R * bytes, RAD_MEM_DEVICE);
-        void* ranges = rad_dev_alloc(list, RAD_MEM_DEVICE);
+        /* Pinned host, not device: the HIP backend validates the list on the host and refuses a
+         * device one (hip_device.cpp n_memcpy_ranges_async, "the range list one the host reads
+         * too"); the copy kernel reads a mapped pin in place, so the timing is the same. */
+        void* ranges = rad_dev_alloc(list, RAD_MEM_HOST_PINNED);
         if (src && ranges && rad_memset_async(src, 1, R * bytes, s_) >= 0 &&
             rad_memcpy_async(ranges, pieces.data(), list, s_) >= 0 && rad_stream_sync(s_) >= 0) {
             p.warm_gbs = read_rate(src, bytes, 1, ranges, (int)pieces.size());
             p.cold_gbs = read_rate(src, bytes, R, ranges, (int)pieces.size());
+        } else {
+            std::fprintf(stderr, "[dbg] probe setup failed bytes=%lld R=%lld src=%p ranges=%p: %s\n",
+                         (long long)bytes, (long long)R, (void*)src, ranges, rad_dev_last_error());
         }
         if (src) rad_dev_free(src, RAD_MEM_DEVICE);
-        if (ranges) rad_dev_free(ranges, RAD_MEM_DEVICE);
+        if (ranges) rad_dev_free(ranges, RAD_MEM_HOST_PINNED);
         probes.push_back(p);
     }
     std::string bw = "read bandwidth (ranged copies into a 1 MiB ring, so the writes stay in the "
