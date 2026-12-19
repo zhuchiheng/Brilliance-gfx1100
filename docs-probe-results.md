@@ -15782,6 +15782,33 @@ fork 停在 2026.12.14（merge-base `61ef505`），上游此后发了三个提�
 
 （注意：gen=128 时是 193.8 tok/s / acc 33.5%。**生成长度会挪接受率**，跨引擎比必须钉死 gen，这是第一百六十四节那条「冷启动假象」的同款陷阱。）
 
+### 二之二、接受率为何涨 3.9 个百分点：DFlash2 的 i8 FFN 从不融合变融合
+
+把 merge 前后所有触碰 draft/couple/verify 路径的 diff 逐个对过，**唯一真正改变 draft 数值**的一处：
+
+`arch/common/rad_block_dflash2.h` 的 FFN 声明分支。合并前（`72775d3`）：
+
+    if (!w_gu[i].mx && !w_gu[i].w8h)        // 只有非 i8 才声明 gate·up→silu→quant 融合
+        op_gug[i] = decl_gated_fold(...);
+
+i8（`w_gu[i].w8h`）落不进这个分支，`op_gug[i]` 保持 0，运行时走三发射的**非融合**路径（`op_gu` → `op_act_q` → `op_qff`：gate_up、silu-quant、down 各发一次）。合并后新增了 elif 分支（`rad_block_dflash2.h:796-802`）：
+
+    else if (w_gu[i].w8h && w_gu[i].g8 == RAD_SCALE_GROUP && cfg.act_i8 && qgr == 128 &&
+             is_plain_i8h(nm.f("dflash.blk.%d.ffn_gate_up.weight", i)))
+        op_gug[i] = decl_gated_fold_i8(...);   // i8 专用融合 kernel
+
+容器里 dflash2 的 ffn 是 `codes=i8, group=128, transform=fwht128`（容器头 8 MB 实测），正好命中新分支——**i8 FFN 现在走 `decl_gated_fold_i8` 单融合 op**。
+
+**机理**：接受率 = verify 阶段 drafter 提议被 target 采纳的比例，取决于 drafter 提议分布与 target verify 分布的对齐（coupling 是 maximal coupling at the verify）。融合与分离**不是逐位等价**：`decl_gated_fold` 把 gate·up→silu→quant 揉进一个 kernel，中间激活的舍入路径与「先写 gate_up 中间张量、再单独 quant」不同；对 i8 权重（group 128、fwht128 变换）这条差异更大——分离路径的中间量化会累积额外舍入。融合后 drafter 提议分布更贴近 target，maximal coupling 能多匹配上一些 token → 42.5% → 46.4%。
+
+**排除嫌疑**（对过、确认不碰这条路径）：
+- `plugin/spechub/spechub.hip` 的 `eff_q`/`pack_temp`：只影响**采样**（`mode` bit0=1 即 x~Q）时的温度缩放。我们是 greedy（`pack_temp=false`，`mode=0`），`eff_q == q_temp`，逐位不变。
+- `abi/rad_spechub.h` 的 `d.mode & 0xFFu` 位掩码：greedy 下 mode 仍是 0，无影响。
+- `r3d_rows.cpp` 的 `cAttnDecodeH128G8I8` 约束收紧（`window≥1`、`causal=1`、`q_len≥1`）：约束**选择**逻辑，这档行合并前后都存在。
+- `engine_draft.cpp` 的 `coupled_advance`/`seam_follower`/`upload_couple_draws`：全是 **PPC/多卡**机制，我们 tp=1 单卡，`seam_links_` 只有一项、循环不执行，等价于原来的 `advance(sa)`。
+
+**为什么 kbench 全过、400K 却变快**：kbench 只测 trunk 的 `gemm_nt_q`，收益全在 draft 侧（drafter 的 FFN），不在主干 kernel——所以 ms/step 持平、接受率独涨。**drafter 变得更准，不是主干变得更快。**
+
 ### 三、冷热分歧查实：是 f16 快照舍入，不是 merge 回归
 
 测试中发现：**冷启动（`cache_n 0`）与命中前缀缓存（`cache_n 4096`）可能给出不同文本**，有时热的那次退化成重复 token。
