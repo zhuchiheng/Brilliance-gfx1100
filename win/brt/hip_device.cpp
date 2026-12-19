@@ -1803,7 +1803,7 @@ extern "C" int rad_stream_capture_begin(RadStream s) {
         device_set_error("rad_stream_capture_begin: the null stream");
         return RAD_E_INVAL;
     }
-    HIP_TRY(hipStreamBeginCapture((hipStream_t)s, hipStreamCaptureModeRelaxed));
+    HIP_TRY("capture_begin", hipStreamBeginCapture((hipStream_t)s, hipStreamCaptureModeRelaxed));
     g_capturing.fetch_add(1, std::memory_order_relaxed);
     /* BRILLIANCE_GRAPH_SELFTEST: put one memset of our own in the capture. If even that cannot be
      * ended, the capture path itself is unusable on this driver and no engine change would help; if
@@ -1838,7 +1838,7 @@ extern "C" int rad_graph_instantiate(void* graph, void** exec) {
     }
     *exec = nullptr;
     hipGraphExec_t e = nullptr;
-    HIP_TRY(hipGraphInstantiate(&e, (hipGraph_t)graph, nullptr, nullptr, 0));
+    HIP_TRY("graph_instantiate", hipGraphInstantiate(&e, (hipGraph_t)graph, nullptr, nullptr, 0));
     *exec = (void*)e;
     return RAD_OK;
 }
@@ -1848,7 +1848,7 @@ extern "C" int rad_graph_launch(void* exec, RadStream s) {
         device_set_error("rad_graph_launch: null exec or stream");
         return RAD_E_INVAL;
     }
-    HIP_TRY(hipGraphLaunch((hipGraphExec_t)exec, (hipStream_t)s));
+    HIP_TRY("graph_launch", hipGraphLaunch((hipGraphExec_t)exec, (hipStream_t)s));
     return RAD_OK;
 }
 
@@ -1905,7 +1905,7 @@ void dma_forget(NEv* e) {
         std::lock_guard<std::mutex> lk(g_dma_mu);
         g_dma_words.erase(e->dma_word);
     }
-    HIP_NOTE(hipHostFree(e->dma_word));
+    HIP_NOTE("host_free", hipHostFree(e->dma_word));
     e->dma_word = nullptr;
 }
 
@@ -3800,7 +3800,7 @@ int n_ride(RadStream s, void** token) {
 int n_ride_wait(RadStream s, void* token) {
     auto* r = (Ride*)token;
     if (!s || !r) { device_set_error("rad_ride_wait: null stream or token"); return RAD_E_INVAL; }
-    HIP_TRY(hipStreamWaitEvent((hipStream_t)s, r->ev, 0));
+    HIP_TRY("ride_wait", hipStreamWaitEvent((hipStream_t)s, r->ev, 0));
     return RAD_OK;
 }
 
@@ -3855,7 +3855,7 @@ int n_xp_list(int device, void* mark, int n, const uint64_t* src, const uint64_t
     if (!cs) return RAD_E_IO;
     if (mark) {
         auto* r = (Ride*)mark;
-        HIP_TRY(hipStreamWaitEvent(cs, r->ev, 0));   /* start behind the layer that made the ride */
+        HIP_TRY("xp_wait", hipStreamWaitEvent(cs, r->ev, 0));   /* start behind the layer that made the ride */
     }
     for (int i = 0; i < n; ++i) {
         const int rc = n_memcpy_async((void*)(uintptr_t)dst[i], (const void*)(uintptr_t)src[i],
@@ -3904,7 +3904,7 @@ void* n_alloc_uncached(int64_t bytes) {
     }
     return p;
 }
-void n_free_uncached(void* p) { if (p) HIP_NOTE(hipFree(p)); }
+void n_free_uncached(void* p) { if (p) HIP_NOTE("free", hipFree(p)); }
 
 /* ------------------------------------------------------------------ the AQL test hooks
  *
