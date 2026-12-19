@@ -15859,3 +15859,80 @@ i8（`w_gu[i].w8h`）落不进这个分支，`op_gug[i]` 保持 0，运行时走
 - 脚本 `E:\software\radiance-qwen4\number-task-bench.ps1`，日志 `E:\software\radiance-qwen4\number-task-bench.log`。
 - 引擎在跑（PID 108756，生产 yaml），未动。
 - 4005 帖口径来源：`https://lcz.me/api/topic/4005?page=1`（Glant Gao，2026-12-19）。
+## 二百八十一、Nibbler 0.4.2 调研：RTX Spark 上的 Qwen4-35B-A3B 推理引擎，三项可借鉴纪律（2026-12-20 00:19）
+
+**背景**：用户给了一篇快科技文章（[news.mydrivers.com/1/1174/1174575.htm](https://news.mydrivers.com/1/1174/1174575.htm)），讲独立开发者 Helge Keck 为 NVIDIA RTX Spark（N1X，Blackwell sm_121a，48 SM，128GB 统一内存，280 GB/s）写的轻量推理引擎 Nibbler 0.4.2，跑 Qwen4-35B-A3B NVFP4，峰值 1249 tok/s。用户问「HIP 不也是仿 CUDA 嘛，应该有可借鉴的地方」，于是读了仓库 [HelgeMagnusKeck/Nibbler](https://github.com/HelgeMagnusKeck/Nibbler)（server，~47K 行 C++23/CUDA）+ [Nibbler-App](https://github.com/HelgeMagnusKeck/Nibbler-App)（客户端）+ `docs/design/00-architecture.md`（67KB 决策文档）+ 关键 kernel 源码（moe.cu、tile_core.cuh）。
+
+### Nibbler 是什么
+
+- 仓库描述："Streaming 4-bit weights at memory speed"。
+- 单模型单芯片定制：只跑 Qwen4-35B-A3B NVFP4 + DFlash2 drafter，只在 RTX Spark N1X / DGX Spark GB10 上跑，无 portability layer、无 fallback。
+- 8MB 安装包，纯 C++/CUDA，无 Python/CUDA runtime。
+- Kernel 文件结构与本机 Radiance 几乎一一对应：`kern/moe/moe.cu`（81KB）、`kern/prod/prod.cu`+`tile_core.cuh`（gemm）、`kern/hc/`（hc_write_read）、`kern/qsa/qsa.cu`（191KB，最大）、`kern/gdn/gdn.cu`（75KB）、`kern/draft/draft.cu`（104KB，drafter）、`kern/head/`（MTP head）、`kern/ple/ple.cu`。
+
+### 六项核心技术
+
+| # | 技术 | Nibbler 做法 | 本机对应 |
+|---|---|---|---|
+| 1 | **Byte-budget 驱动设计** | 每 token 4.84 GiB 权重 ÷ 280 GB/s = 18 ms/round。所有决策判据 =「减少字节 or 隐藏非读时间」。`T_round(W) = (B_dense + B_experts(W) + B_draft + B_state) / 280 GB/s + t_fixed` | 本机 887 GB/s HBM，但 decode GEMM 访问模式只有 435 GB/s（合并后 827）——瓶颈不是 HBM 上限，是访问模式 |
+| 2 | **PDL（Programmatic Dependent Launch）** | 每个 kernel 在前一个未完成时就开始流权重，`griddepcontrol.wait` 同步。400-kernel pass 达 287 GB/s，launch 0.44-0.75 µs（普通 launch 18 µs）。One CUDA graph per round，host spin-wait mapped done word（round trip 7.7-9 µs median） | 本机是串行 launch——2129 个 op 在 libavx（CPU 实现），每步 host 串行时间跟 CPU 频率走（电源计划 2.47×） |
+| 3 | **Fragment-order 权重布局** | 加载时把权重 permute 成 fragment order（一个 16×64 tile = 512 连续字节），lane l 的 16 字节正好是 `{a0,a1,a2,a3}` 寄存器。FP4 在寄存器里 decode 成 f16（`cvt.rn.f16x2.e2m1x2`）喂 `mma.m16n8k16` | 本机是 GGUF→radiance 容器转换，trellis 码宽 u4-mad，布局不同但目标相同（让 mma 直读） |
+| 4 | **Exact arithmetic（F4）** | W=1 和 W=2..32 窗口 bit-identical。所有加速 trick 可 bit-for-bit 测试。`--fmad=false` + 显式 `__fmaf_rn`。每块（GDN/QSA/MoE/head）都有 canonical form | 本机有 `det-check.ps1` 哈希门禁，但没有窗口独立性证明 |
+| 5 | **Quality gate** | 每个 lossy shortcut 必须过 34,860 位置的 KL/top-1/NLL 门禁。被拒的：4-bit HC、4-bit expert activation、dynamic expert skipping、8-bit attention value/output | 本机有 `rad-convert` 的 PLE 重叠校验，但没有系统化的 precision gate |
+| 6 | **DFlash2 + prompt lookup 每轮选** | DFlash2 猜 7 token；prompt lookup 猜 31（copy 确认后到 127）。在线学的 cost model 选 draft source/length | 本机 DFlash2 是容器定死的 7 行 block head，深度打满 6.5/7，没有提升空间 |
+
+### 对本机最有借鉴价值的三点
+
+**① PDL / 权重流重叠（最大杠杆）**
+
+Nibbler 的核心洞察：decode 不是算术瓶颈，是读权重瓶颈。它的 kernel 在前一个未完成时就开始流权重，tensor cores 在字节到达时正好就绪。
+
+本机现状：
+- 2129 个 op 在 libavx（CPU），每步 host 串行
+- `moe_gemm_q` 24.0%、`gemm_nt_q` 21.3%、`hc_write_read` 12.3%——前三项占 57.6%，都不随上下文增长
+- 电源计划 2.47× 的教训正是「host 串行时间」
+
+如果 HIP kernel 能学 PDL（在前一个 kernel 未完成时开始流下一个 kernel 的权重），可能把 decode 从 16.5 ms/step 压下来。但 HIP 的 `griddepcontrol` 等价物需要查——gfx1100 是否支持 programmatic dependent launch。
+
+**② 字节预算模型（设计纪律）**
+
+Nibbler 的 `T_round(W)` 公式驱动了每一个决策。本机缺这个模型。我们知道 400K 真画像是 16.3-16.9 ms/step，但没有「每 token 多少字节、理论下限多少 ms」的预算。
+
+粗算：35B-A3B，3B 激活/step，IQ4R 约 4 bit/权重 → 每 token 约 1.5-2 GiB 权重读。887 GB/s HBM → 理论下限 ~2 ms/step。实际 16.5 ms → **8× 差距**。这个差距来自：
+- 访问模式（435 GB/s vs 887）
+- host-device 同步
+- kernel launch 开销
+- 非权重 op（KV、HC、GDN state）
+
+**③ Quality gate（工程纪律）**
+
+Nibbler 被拒的四个 shortcut：4-bit HC、4-bit expert activation、dynamic expert skipping、8-bit attention value/output。
+
+本机如果有类似的 gate（固定语料上测 KL/top-1/NLL），就能系统化判断「哪些精度损失可以接受」。
+
+### 不可比的地方
+
+| Nibbler | 本机 |
+|---|---|
+| RTX Spark N1X，48 SM，280 GB/s | 7900 XTX，96 CU，887 GB/s HBM |
+| 128GB 统一内存（GPU+CPU 共享） | 24GB VRAM + 28GB RAM（分离） |
+| NVFP4 原生权重（NVIDIA 官方量化） | IQ4R trellis 码宽（社区量化） |
+| sm_121a（Blackwell） | gfx1100（RDNA3） |
+| 8MB 纯 C++/CUDA | 通用 ROCm/HIP fork |
+| 单芯片定制，无 fallback | 多卡适配，有 RDNA4→RDNA3 兼容层 |
+
+### 结论
+
+Nibbler 最值得学的不是某个具体 kernel，而是**设计哲学**：
+1. **先建字节预算模型**，再判断优化空间
+2. **PDL 式权重流重叠**——如果 gfx1100 支持
+3. **Quality gate 系统化**——每个 precision loss 都要过门禁
+
+这三个都是工程纪律，不需要换硬件。
+
+### 状态
+
+- 仓库：[HelgeMagnusKeck/Nibbler](https://github.com/HelgeMagnusKeck/Nibbler)（server，C++，238MB，13 stars）+ [Nibbler-App](https://github.com/HelgeMagnusKeck/Nibbler-App)（客户端，8MB，22 stars）
+- 设计文档：`docs/design/00-architecture.md`（67KB，18 节，含 F1-F5 固定决策 + A1-A20 决策索引）
+- 文章日期：2026-12-19，Nibbler 0.4.2，commit 37437a8
+- 本机引擎 PID 23000 在跑（BIOS iGPU 4→2 GiB 后），未受影响
