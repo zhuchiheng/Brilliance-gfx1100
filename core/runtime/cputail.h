@@ -59,7 +59,10 @@ constexpr int kCtMaxLayers = 128;
 /* The largest layer the merge's on-card fallback serves (its LDS tile); ct_post engages only
  * layers within it, so a timeout always has the fallback. */
 constexpr int kCtFbEmbd = 2560;
-constexpr int kCtFbFf   = 384;
+constexpr int kCtFbFf   = 512;
+constexpr int kCtFbScaleCols = kCtFbFf / 128;
+static_assert(kCtFbFf % 128 == 0 && kCtFbFf * sizeof(float) <= kCtFbEmbd,
+              "fallback quantization must fit the reused input tile");
 
 struct CtJob {
     uint64_t gu, gus, dn, dns;      /* host addresses: codes [N, K] int8, scales [N, K/128] bf16 */

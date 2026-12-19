@@ -22,6 +22,7 @@ struct V3Weight {
     int m, cb, stacked;
     int64_t rows, cols;
     int r16 = 0;
+    int i8 = 0;
 };
 
 static const V3Weight* V3_WEIGHTS = nullptr;
@@ -42,6 +43,14 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
                 shape[1] = V3_WEIGHTS[i].cols;
             }
             if (rank) *rank = 2;
+            if (V3_WEIGHTS[i].i8) {
+                rad_enc_clear(out);
+                rad_enc_copy_str(out->scheme, "affine");
+                rad_enc_copy_str(out->transform, "fwht128");
+                rad_enc_add_plane(out, "codes", RAD_I8, 1, 1);
+                rad_enc_add_plane(out, "scale", RAD_BF16, 1, 128);
+                return RAD_OK;
+            }
             return V3_WEIGHTS[i].r16
                 ? ktqi_encoding_make_r16(V3_WEIGHTS[i].m, V3_WEIGHTS[i].cb,
                                           V3_WEIGHTS[i].stacked, V3_WEIGHTS[i].rows,
@@ -3645,6 +3654,99 @@ static void test_pp2xtp2_pipeline_stages() {
     printf("  -> OK (bailing_ktq PP2xTP2 0/2 + 1/2, vision on S0, MTP on S1, relay + guards)\n");
 }
 
+void test_int8_records() {
+    printf("[TEST] Per-tensor stock int8 (i8a8h) records across KDA/MLA/Dense/Shared/MTP (TP1/TP2 + refusals)...\n");
+    EXPERTS_PLAIN = 0;
+    HAS_VIT_WEIGHTS = 0;
+    HAS_LINEAR_PROJ_WEIGHTS = 0;
+    FORCE_BETA_KTQI = 0;
+    FORCE_TOK_KTQI = 0;
+    FORCE_TOK_TQ = 0;
+    reg_ling_ktqi(6, /*mtp=*/true, /*with_head=*/false);
+
+    /* Add shared experts for layer 5 (MoE MLA layer) into V3_ALL. */
+    const int64_t E = 2560, SH = 768;
+    auto push_i8 = [&](const char* name, int64_t rows, int64_t cols, int stacked) {
+        V3_ALL_NAMES.push_back(name);
+        V3_ALL.push_back({ V3_ALL_NAMES.back().c_str(), 64, KTQI_CB_MAD, stacked, rows, cols, 0, 1 });
+    };
+    push_i8("blk.5.ffn_gate_up_shexp.weight", 2 * SH, E, 1);
+    push_i8("blk.5.ffn_down_shexp.weight", E, SH, 0);
+    /* Mark KDA layer 0 + dense MLP 0, MLA layer 5, and MTP eh_proj as rotated int8. */
+    const char* i8_list[] = {
+        "blk.0.attn_qkv.weight", "blk.0.attn_forget.weight", "blk.0.attn_gate.weight",
+        "blk.0.attn_output.weight", "blk.0.ffn_gate_up.weight", "blk.0.ffn_down.weight",
+        "blk.5.attn_q.weight", "blk.5.attn_output.weight",
+        "mtp.eh_proj.weight",
+    };
+    for (auto& w : V3_ALL) {
+        for (const char* n : i8_list)
+            if (!std::strcmp(w.name, n)) w.i8 = 1;
+    }
+    V3_WEIGHTS = V3_ALL.data();
+    N_V3 = (int)V3_ALL.size();
+
+    MetaBuild mb;
+    RadModelMeta* meta = mb.finish(6, /*mtp=*/true, /*vl=*/false);
+
+    for (int world : { 1, 2 }) {
+        RadBuilder b{};
+        undeclare_decomp(b);
+        RadBuildCtx ctx = make_ctx(0, world, 128, 1);
+        assert(bailing_ktq::declare(&b, meta, &ctx) == RAD_OK);
+
+        int n_q = 0, n_gq = 0;
+        for (const auto& op : b.ops) {
+            if (op.op == "had_quant_act_i8g") ++n_q;
+            if (op.op == "gemm_nt_q") {
+                ++n_gq;
+                bool is_i8a8h = false;
+                for (const auto& p : op.p)
+                    if (p.key == "dtype" && p.sval == "i8a8h") is_i8a8h = true;
+                assert(is_i8a8h);
+            }
+        }
+        /* 9 quantiser groups: L0(kda_in, kda_out, gu, dn), L5(mla_in, mla_out, sh_gu, sh_dn), MTP(eh); 11 GEMMs. */
+        assert(n_q == 9 && n_gq == 11);
+
+        const auto k_dec = rad_fake::kit(b, { 1 }, {});
+        const auto k_pre = rad_fake::kit(b, {}, { 32 });
+        const auto v = rad_fake::run_passes(b, bailing_ktq::step,
+                                            { k_dec.get(), k_pre.get() }, 0, world);
+        assert(rad_fake::steps_ok(v) && report_lint(lint_step(b, rad_fake::view(v))) == 0);
+        /* Trunk step issues the 8 trunk quantisers and 10 trunk GEMMs (MTP runs in draft()). */
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[0]), "had_quant_act_i8g") == 8);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[0]), "gemm_nt_q") == 10);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[1]), "had_quant_act_i8g") == 8);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[1]), "gemm_nt_q") == 10);
+    }
+
+    /* Mixed int8 + ktqi inside KDA layer 0 shared-input group -> refused. */
+    for (auto& w : V3_ALL) if (!std::strcmp(w.name, "blk.0.attn_forget.weight")) w.i8 = 0;
+    {
+        RadBuilder b{};
+        undeclare_decomp(b);
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 1);
+        assert(bailing_ktq::declare(&b, meta, &ctx) == RAD_E_FORMAT);
+    }
+    for (auto& w : V3_ALL) if (!std::strcmp(w.name, "blk.0.attn_forget.weight")) w.i8 = 1;
+
+    /* Rotated int8 LM head -> refused. */
+    V3_ALL_NAMES.push_back("output.weight");
+    V3_ALL.push_back({ V3_ALL_NAMES.back().c_str(), 96, KTQI_CB_MAD, 0, 157184, E, 0, 1 });
+    V3_WEIGHTS = V3_ALL.data();
+    N_V3 = (int)V3_ALL.size();
+    {
+        RadBuilder b{};
+        undeclare_decomp(b);
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 1);
+        assert(bailing_ktq::declare(&b, meta, &ctx) == RAD_E_FORMAT);
+    }
+    V3_WEIGHTS = nullptr;
+    N_V3 = 0;
+    printf("  -> OK (bailing_ktq KDA/MLA/Dense/Shared/MTP i8a8h + TP1/TP2 + refusals)\n");
+}
+
 }  /* namespace */
 
 int main() {
@@ -3663,6 +3765,7 @@ int main() {
     test_prefill_hardening();
     test_issue_255_router_f16_adaptive_mla();
     test_pp2xtp2_pipeline_stages();
+    test_int8_records();
     assert(radtest::failures().load() == 0);
     printf("bailing_ktq_test: all checks passed\n");
     return 0;

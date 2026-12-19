@@ -13,7 +13,7 @@
 # and it renders the same text as Baidu's encoder on ten conversations (system, thinking on, off and low,
 # tools, tool calls and results, history with reasoning, Chinese), with the tool JSON in the caller's key
 # order (Baidu's encoder sorts the keys by default; that is the only difference).
-# brilliance-fetch: Changlang1/ernie55-u21 458a41567d
+# brilliance-fetch: Changlang1/ernie55-u21 458a41567d506a18b56c614bc4849909e3f85ccf
 #
 # The settings follow RadianceErnie55's 2-card configuration (configs/ernie55_2x_r9700_c1_200k.yaml, by
 # Code000-211), fitted to Windows:
@@ -32,7 +32,7 @@
 #                                 shape served).
 #   embedding-placement: ram      the 1.57 GiB embedding table in host RAM, so the card keeps experts.
 #   kv-cache-dtype: bf16          the fork's default: keeps DSpark's acceptance on long decode.
-#   max-model-len 200000 x 1      the fork's context and one sequence.
+#   max-model-len 199936 x 1      whole HCA cache blocks for one sequence.
 #   max-num-batched-tokens 8192,  the fork's prefill shape (spans of two chunks, a checkpoint every 4096
 #   checkpoint-interval 4096,     tokens).
 #   prefill-span: 2
@@ -75,7 +75,7 @@ models:
     embedding-placement: ram
     kv-cache-dtype: bf16
     max-num-seqs: 1
-    max-model-len: 200000
+    max-model-len: 199936
     max-num-batched-tokens: 8192
     checkpoint-interval: 4096
     prefill-span: 2

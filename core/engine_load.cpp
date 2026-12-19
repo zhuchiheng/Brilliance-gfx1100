@@ -4,8 +4,13 @@
  * RAD_LOADER_INTERNALS_TEST to test the private transfer/fill helpers.
  */
 #include "engine_priv.h"
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+#include "brt/rank_engine.h"
+#include <array>
+#endif
 #include "rad_internal.h"
 #include "engine_hostmem.h"
+#include "mem/vram_fit.h"
 #include "build/rad_build.h"
 #include "device/device.h"
 #include "device/aql.h"
@@ -16,6 +21,16 @@
 #include "format/table_share.h"
 #include "format/table_warm.h"
 #include "rad_plugin.h"
+#if defined(_WIN32)
+#include "brt/card_loader_scratch.h"
+#include "brt/card_scratch_slots.h"
+#ifndef RAD_LOADER_INTERNALS_TEST
+#include "brt/card_loader_walk.h"
+#include "brt/ppc_rank_win32.h"
+#include "brt/card_request.h"
+#endif
+#include <new>
+#endif
 
 #include <sys/mman.h>
 #include <unistd.h>
@@ -483,6 +498,15 @@ private:
 };
 static_assert(PinRing::kBytes == (1ll << 30), "kLoaderPinBound (the job's admission) counts PinRing's ring");
 
+#if defined(_WIN32)
+namespace cold = brl::brt::card_loader;
+static constexpr cold::Storage cold_storage{
+    nullptr,
+    [](void*, size_t n) noexcept { return host_aligned_alloc((size_t)cold::block, n); },
+    [](void*, void* p) noexcept { host_aligned_free(p); }
+};
+#endif
+
 class RelayoutPool {
 public:
     explicit RelayoutPool(std::vector<StagedWeight>& items)
@@ -492,17 +516,98 @@ public:
     }
     ~RelayoutPool() {
         finish();
-        for (StagedWeight& s : items_) if (s.own) {
-            if (bounded_host_inputs_) host_aligned_free(s.in);
-            else delete[] s.in;
-        }
+#if defined(_WIN32)
+        if (cold_attempted_ && !cold_) return;  // rejected before taking any ownership
+#endif
+        for (StagedWeight& s : items_) if (s.own) free_input(s);
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+        if (thread_owner && region_) {
+            if (::munmap(region_, (size_t)budget_) != 0)
+                brl::brt::attempt_monitor::report("rank_region_release", RAD_E_STATE, true);
+        } else
+#endif
         if (region_) ::munmap(region_, (size_t)budget_);
     }
+
+#if defined(_WIN32)
+#if defined(BRL_BRT_THREADED)
+    brl::brt::RankEngine* thread_owner = nullptr;
+    const std::atomic<bool>* thread_stop = nullptr;
+
+    // Use the existing checked spill/output/gather allocators. A strided
+    // piece wider than the admitted window cannot enlarge it here.
+    int bind_threaded(brl::brt::RankEngine& t, const std::atomic<bool>& stop,
+                      const std::vector<LoadRun>& runs, int64_t size, int workers) {
+        cold_attempted_ = true;
+        status_ = RAD_E_STATE;
+        if (!t.running() || stop.load() || workers < 2 || workers > cold::worker_limit ||
+            size <= 0 || size > INT64_MAX - cold::min_payload - 2 * cold::block ||
+            runs.empty() || runs.size() > INT32_MAX / 16 || items_.size() > runs.size() ||
+            items_.size() > static_cast<size_t>(t.loader.tracking) / sizeof(cold::Buffer)) return status_;
+        {
+            std::lock_guard lock(g_sweep_mu);
+            if (g_sweep_keep || !g_sweep_kept.empty()) return status_;
+        }
+        int64_t all = 0;
+        for (const auto& q : runs) {
+            if (q.rank < 0 || static_cast<size_t>(q.rank) >= t.bdfs.size() ||
+                q.foff < 0 || q.wb <= 0 || q.ny <= 0 || q.sp < q.wb || q.span < q.wb ||
+                q.foff > size - q.span || (q.ny > 1 && q.wb > cold::min_payload) ||
+                q.ny - 1 > (INT64_MAX - q.wb) / q.sp || (q.ny - 1) * q.sp + q.wb != q.span ||
+                q.stage < -1 || (q.stage < 0 ? !q.dst : (q.dev || size_t(q.stage) >= items_.size())))
+                return status_;
+            if (q.stage >= 0) {
+                const auto& s = items_[size_t(q.stage)];
+                const auto offset = reinterpret_cast<intptr_t>(q.dst);
+                if (s.device != t.devices[q.rank] || s.in_bytes <= 0 || offset < 0 ||
+                    offset > s.in_bytes - q.ny * q.wb) return status_;
+            }
+        }
+        for (const auto& s : items_) {
+            if (!s.prog || !s.dst || s.clip || s.fill || !s.wi || s.wi >= s.prog->weights.size() ||
+                s.in_bytes <= 0 || s.remaining <= 0 || s.remaining > s.in_bytes ||
+                !brl::brt::thread_budget::add(all, s.in_bytes)) return status_;
+        }
+        if (!items_.empty()) {
+            spills_.reset(new (std::nothrow) cold::Buffer[items_.size()]);
+            if (!spills_) return status_ = RAD_E_NOMEM;
+        }
+        cold_.emplace(t.loader.scratch);
+        thread_owner = &t;
+        thread_stop = &stop;
+        status_ = RAD_OK;
+        return status_;
+    }
+    template<class Work, class Abort>
+    void thread_file(DirectFile& f, const char* path, Work work, Abort abort) const {
+        int orc = RAD_OK;
+        brl::brt::card_file::sweep_reader(thread_owner->file, f, [&] {
+            orc = f.open(path, RAD_DIO_READ | RAD_DIO_ALLOW_BUFFERED);
+            return orc == RAD_OK && thread_owner->running() && !thread_stop->load();
+        }, work, [&] { abort(orc < 0 ? orc : RAD_E_IO); });
+    }
+#endif
+    // Private alternative to start + sweep_container + finish. No engine entry
+    // selects this. The owner must hold the entire saved plan through destruction.
+    // A non-null, fresh slot owner opts in and must outlive this pool.
+    [[nodiscard]] int sweep_cold(const cold::ColdPlan& held, cold::ColdPath actual,
+                                 RadFile& file, std::vector<LoadRun>& runs,
+                                 const std::vector<int>& devices, int64_t& read_bytes,
+                                 LoadProgress* progress, uint64_t begin_ns,
+                                 cold::WorkerSlots* slots = nullptr);
+#endif
 
     /* Inputs share one budget-sized region, reused as weights finish: fresh memory per input
      * would page-fault every 4 KiB, which dominates load CPU time. An input with no hole its size
      * (larger than the budget, or fragmentation) gets its own allocation. */
     void start(int threads, int64_t budget, bool bounded_host_inputs = false) {
+#if defined(_WIN32)
+        if (cold_attempted_ && (!cold_ || budget_ || done_ || bounded_host_inputs || budget != cold::region)) {
+            failed_ = true;
+            status_ = RAD_E_STATE;
+            return;
+        }
+#endif
         budget_ = budget;
         bounded_host_inputs_ = bounded_host_inputs;
         void* p = bounded_host_inputs_ ? MAP_FAILED : ::mmap(nullptr, (size_t)budget_, PROT_READ | PROT_WRITE,
@@ -681,6 +786,12 @@ public:
         threads_.clear();
         /* The copies still in flight out of the ring. */
         if (const int rs = ring_.drain(); rs < 0 && status_ == RAD_OK) status_ = rs;
+#if defined(_WIN32)
+        // Worker leases end before join. Chunked uploads read from ring copies.
+        // A failed release remains charged in the caller's owner and provider.
+        if (worker_slots_ && !worker_slots_->close() && status_ == RAD_OK) status_ = RAD_E_STATE;
+        worker_slots_ = nullptr;
+#endif
         /* Every staged weight must have been delivered; otherwise its slot holds whatever memory
          * held before (often zeros, so the bug can go unnoticed). */
         if (status_ == RAD_OK && !audited_) {
@@ -734,6 +845,25 @@ public:
 
 private:
     friend struct LoaderTransferTestAccess;
+#if defined(_WIN32)
+    bool cold_attempted_ = false;
+    std::optional<cold::Budget> cold_;  // outlives every spill and worker
+    std::unique_ptr<cold::Buffer[]> spills_;
+    cold::WorkerSlots* worker_slots_ = nullptr;
+#endif
+    void free_input(StagedWeight& s) {
+#if defined(_WIN32)
+        if (cold_) {
+            spills_[(size_t)(&s - items_.data())].reset();
+            s.in = nullptr;
+            s.own = false;
+            return;
+        }
+#endif
+        if (bounded_host_inputs_) host_aligned_free(s.in);
+        else delete[] s.in;
+    }
+
     void worker() {
         for (;;) {
             int i = -1;
@@ -770,8 +900,7 @@ private:
                 for (int k = 0; k < s.prog->weights[s.wi].n_sel; ++k) src[k] = s.in + s.plane_off[k];
             const int st = failed_ ? RAD_E_STATE : run(s, src);
             if (s.own) {
-                if (bounded_host_inputs_) host_aligned_free(s.in);
-                else delete[] s.in;
+                free_input(s);
                 s.in = nullptr; s.own = false;
             }
             std::lock_guard<std::mutex> lk(mu_);
@@ -800,8 +929,15 @@ private:
                     return;
                 }
             }
-            s.in = bounded_host_inputs_ ? (uint8_t*)host_aligned_alloc((size_t)kHole, (size_t)std::max(n, kHole))
-                                       : new uint8_t[(size_t)s.in_bytes];
+#if defined(_WIN32)
+            if (cold_) {
+                s.in = spills_[(size_t)i].get(*cold_, cold::Kind::Spill, s.in_bytes, cold_storage);
+            } else
+#endif
+            {
+                s.in = bounded_host_inputs_ ? (uint8_t*)host_aligned_alloc((size_t)kHole, (size_t)std::max(n, kHole))
+                                           : new uint8_t[(size_t)s.in_bytes];
+            }
             s.own = s.in != nullptr;
             if (!s.in) {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -852,13 +988,29 @@ private:
         StagedWeight& s = items_[(size_t)c.q.stage];
         const uint8_t* src[RAD_ENC_MAX_PLANES] = {};
         const int np = s.prog->weights[s.wi].n_sel;
+#if defined(_WIN32)
+        cold::WorkerSlots::Lease gathered;  // until run() finishes reading the planes
+#endif
         if (s.gather.empty()) {
             for (int k = 0; k < np; ++k) src[k] = c.win + (s.plane_foff[k] - c.w0);
         } else {
+#if defined(_WIN32)
+            uint8_t* in;
+            if (worker_slots_) {
+                gathered = worker_slots_->take(cold::Kind::Gather, s.in_bytes);
+                in = gathered.data();
+            } else {
+                in = cold_ ? cold_gather(s.in_bytes) : scratch(s.in_bytes);
+            }
+#else
             uint8_t* in = scratch(s.in_bytes);
+#endif
             if (!in) {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (!failed_) { failed_ = true; status_ = RAD_E_NOMEM; }
+#if defined(_WIN32)
+                if (cold_) room_.notify_all();
+#endif
                 return;
             }
             for (const LoadRun& q : s.gather) {
@@ -875,8 +1027,19 @@ private:
         if (st < 0) {
             std::lock_guard<std::mutex> lk(mu_);
             if (!failed_) { failed_ = true; status_ = st; }
+#if defined(_WIN32)
+            if (cold_) room_.notify_all();
+#endif
         }
     }
+
+#if defined(_WIN32)
+    uint8_t* cold_gather(int64_t n) {
+        // Dedicated threads. TLS destruction precedes finish()'s join.
+        thread_local cold::Buffer retained;
+        return retained.get(*cold_, cold::Kind::Gather, n, cold_storage);
+    }
+#endif
 
     /* The calling worker's gather scratch, at least `n` bytes and page-aligned as an input is;
      * it lives as long as the worker. */
@@ -951,6 +1114,10 @@ private:
         for (int k = 0; k < w.n_sel; ++k) pt[k].data = const_cast<uint8_t*>(src[k]);
         /* Laid out in a ring piece the copies read directly; one larger than a piece can be laid
          * out in host memory and goes up a chunk at a time. */
+#if defined(_WIN32)
+        cold::WorkerSlots::Lease output;  // through relayout and the last chunk copy
+        cold::Buffer fallback;
+#endif
         std::unique_ptr<uint8_t[]> tmp;
         PinRing::Piece pc;
         uint8_t* out = s.dst;
@@ -962,6 +1129,9 @@ private:
             /* A layout hook writes a whole weight; neighbouring chunks may be unmapped. Keep
              * one bounded output scratch, within kRefillHost's allowance, then clip CPU writes.
              * Oversized background batches stay available for an ordinary demand restore. */
+#if defined(_WIN32)
+            if (cold_) return RAD_E_STATE;  // clipped host refill is a different mode
+#endif
             if (n > kHostOutputBytes) return RAD_E_FULL;
             host_output.lock();
             host_tmp.reset((uint8_t*)host_aligned_alloc((size_t)kHole, (size_t)align_up(n, kHole)));
@@ -972,6 +1142,15 @@ private:
             if (n <= ring_.largest()) pc = ring_.take(n);
             if (pc) {
                 out = pc.p;
+#if defined(_WIN32)
+            } else if (worker_slots_) {
+                output = worker_slots_->take(cold::Kind::Output, n);
+                out = output.data();
+                if (!out) return RAD_E_NOMEM;
+            } else if (cold_) {
+                out = fallback.get(*cold_, cold::Kind::Output, n, cold_storage);
+                if (!out) return RAD_E_NOMEM;
+#endif
             } else {
                 tmp.reset(new uint8_t[(size_t)n]);
                 out = tmp.get();
@@ -1142,7 +1321,8 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
     g_sweep_gate.enter(want_bytes);
     struct Leave { int64_t n; ~Leave() { g_sweep_gate.leave(n); } } leave{ want_bytes };
 
-    int64_t window = 64 << 20;
+    constexpr int64_t initial_window = 64 << 20;
+    int64_t window = initial_window;
     /* Widen the window to hold the widest strided piece. Slicing is correct at any width (a cut
      * piece is copied in two halves), but a narrower window doubles the copies. In practice no
      * piece approaches 64 MiB. */
@@ -1168,6 +1348,10 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
     constexpr size_t  kLag   = 3;
     constexpr int64_t kPiece = 8 << 20;
     constexpr int64_t kBlk   = DirectFile::alignment();
+#if defined(_WIN32)
+    static_assert(initial_window == cold::min_payload && kPiece == (8 << 20) && kBlk == cold::block &&
+                  kReaders == cold::readers && kWin == cold::max_windows);
+#endif
     auto take_window = [&]() -> void* {
         return host_only ? host_aligned_alloc((size_t)kBlk, (size_t)(window + 2 * kBlk))
                          : sweep_take(window + 2 * kBlk);
@@ -1186,7 +1370,8 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
     std::atomic<int64_t> read_bytes{0};
     double   read_s = 0;     /* the part of the sweep's wall time some read was in flight */
 
-    const int rc = [&]() -> int {
+    int rerr = RAD_OK;  // under rmu while readers run, then collected after Join
+    int rc = [&]() -> int {
         for (size_t k = 0; k < nr; ++k) {
             if (host_only) continue;
             /* Streams and events belong to the device current at creation, so bind it here; the
@@ -1200,7 +1385,16 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
          * blocks wider). A filesystem that refuses O_DIRECT is read buffered. Opened here once so
          * a file that cannot be read fails before any window is pinned; the readers open their
          * own. */
-        RAD_TRY(dio.open(file->path(), RAD_DIO_READ | RAD_DIO_ALLOW_BUFFERED));
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+        if (pool->thread_owner) {
+            // The probe has no work after validation. Check its close before pinning.
+            pool->thread_file(dio, file->path(), [] {}, [&](int error) { rerr = error; });
+            if (rerr < 0) return rerr;
+        } else
+#endif
+        {
+            RAD_TRY(dio.open(file->path(), RAD_DIO_READ | RAD_DIO_ALLOW_BUFFERED));
+        }
         /* The first window is pinned here and the others by a helper while the first reads run
          * (below, `pinner`): a window takes ~7 ms to pin (its pages faulted and zeroed, then
          * locked for every card), and all eight ahead of the first read cost every sweep ~60 ms
@@ -1408,12 +1602,10 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
         int pinned = 1;
         size_t posted = std::min(reads.size(), (size_t)kWin), taken = 0;
         std::vector<char> filled(reads.size(), 0);
-        int rerr = RAD_OK, inflight = 0;
+        int inflight = 0;
         bool rstop = false;
         auto busy0 = std::chrono::steady_clock::now();
-        auto reader = [&] {
-            DirectFile f;
-            const int orc = f.open(file->path(), RAD_DIO_READ | RAD_DIO_ALLOW_BUFFERED);
+        auto read_segments = [&](DirectFile& f, int orc) {
             for (;;) {
                 size_t k;
                 {
@@ -1442,6 +1634,22 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
                 rcv.notify_all();
             }
         };
+        auto reader = [&] {
+            DirectFile f;
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+            if (pool->thread_owner) {
+                pool->thread_file(f, file->path(), [&] { read_segments(f, RAD_OK); }, [&](int error) {
+                    {
+                        std::lock_guard<std::mutex> lk(rmu);
+                        if (rerr == RAD_OK) rerr = error;
+                    }
+                    rcv.notify_all();
+                });
+                return;
+            }
+#endif
+            read_segments(f, f.open(file->path(), RAD_DIO_READ | RAD_DIO_ALLOW_BUFFERED));
+        };
         std::vector<std::thread> rth;
         /* Whatever way the issue loop ends, the readers stop before the windows are freed. */
         struct Join {
@@ -1463,7 +1671,19 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
          * the windows are freed. */
         const int want = (int)std::min<size_t>((size_t)kWin, reads.size());
         std::thread pinner([&, want, dev = devices.back()] {
-            (void)rad_dev_set(dev);
+            if (!host_only && want > 1) {
+                const int selected = rad_dev_set(dev);
+                if (selected < 0) {
+                    RAD_ERR("load: staging worker could not select device %d: %s (%s)",
+                            dev, rad_strerror(selected), rad_dev_last_error());
+                    {
+                        std::lock_guard<std::mutex> lk(rmu);
+                        if (rerr == RAD_OK) rerr = selected;
+                    }
+                    rcv.notify_all();
+                    return;
+                }
+            }
             for (int b = 1; b < want; ++b) {
                 {
                     std::lock_guard<std::mutex> lk(rmu);
@@ -1492,6 +1712,10 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
          * one that ends before the segment is done for good and the scan never goes back. */
         size_t lo = 0, group = SIZE_MAX;
         for (size_t k = 0; k < reads.size(); ++k) {
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+            if (pool->thread_owner && (pool->thread_stop->load() || !pool->thread_owner->running()))
+                return RAD_E_CANCELLED;  // existing joins and failed-sweep fence
+#endif
             {
                 std::unique_lock<std::mutex> lk(rmu);
                 rcv.wait(lk, [&] { return filled[k] || rerr < 0; });
@@ -1557,6 +1781,12 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
         return RAD_OK;
     }();
 
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+    // The last filled window can precede an idle open or any reader's close.
+    // Join has now drained them all, including on early issue-loop exits.
+    if (pool->thread_owner && rc == RAD_OK && rerr < 0) rc = rerr;
+#endif
+
     /* Release the page cache of weights never read from the file again. The mapped tier's pages
      * stay (RadFile::keep_cached, named where load_weights publishes a mapped weight): an n-gram
      * table is gathered from its mapping on every step, and with its pages dropped the first long
@@ -1582,6 +1812,49 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
     *read_out = read_bytes;
     return rc;
 }
+
+#if defined(_WIN32)
+int RelayoutPool::sweep_cold(const cold::ColdPlan& held, cold::ColdPath actual,
+                             RadFile& file, std::vector<LoadRun>& runs,
+                             const std::vector<int>& devices, int64_t& read_bytes,
+                             LoadProgress* progress, uint64_t begin_ns,
+                             cold::WorkerSlots* slots) {
+    static_assert(kHole == cold::block && kGatherMax == cold::gather_limit &&
+                  PinRing::kBytes == cold::ring);
+    if (cold_attempted_ || done_ || budget_ || !threads_.empty()) return RAD_E_STATE;
+    cold_attempted_ = true;
+    read_bytes = 0;
+    // Reject before mmap, ring startup or any worker. Suppress the destructor's
+    // delivery audit on a rejected walk (even prog/wi may be invalid).
+    status_ = RAD_E_INVAL;
+    if (devices.size() != 1 || devices.front() != actual.device || file.size() != actual.file_bytes)
+        return status_;
+    {
+        std::lock_guard<std::mutex> lk(g_sweep_mu);
+        if (g_sweep_keep || !g_sweep_kept.empty()) return status_;
+    }
+    const auto plan = cold::cold_plan(actual, runs, items_);
+    if (!plan || *plan != held) return status_;
+    if (!items_.empty()) {
+        spills_.reset(new (std::nothrow) cold::Buffer[items_.size()]);
+        if (!spills_) return status_ = RAD_E_NOMEM;
+    }
+    if (slots) {
+        if (!slots->prepare(*plan)) return status_ = RAD_E_STATE;
+        worker_slots_ = slots;
+        // The dedicated slots own both worker debits. Never offer that room
+        // to the aligned allocator as well.
+        cold_.emplace(cold::Scratch{plan->limits.spill, 0, 0});
+    } else {
+        cold_.emplace(plan->limits);
+    }
+    status_ = RAD_OK;
+    start(actual.workers, cold::region);
+    const int sw = sweep_container(&file, runs, devices, this, &read_bytes, {}, progress, begin_ns);
+    const int joined = finish();  // incomplete spills remain owned until ~RelayoutPool
+    return sw < 0 ? sw : joined;
+}
+#endif
 
 /* Read one rank's share of a checkpoint weight's selected planes from the mapped tensors into
  * `in` at the pool's offsets: whole rows in one read, a column share a block of rows at a time.
@@ -1678,8 +1951,16 @@ static int fill_from_sidecar(const RadFile& side, const RadFileEntry& se, const 
 int Engine::expert_profile_load() {
     if (cfg_.expert_profile.empty() || !expert_profile_.empty()) return RAD_OK;
     int32_t trunk = -1;
+#if defined(_WIN32) && !defined(RAD_LOADER_INTERNALS_TEST)
+    const int pr = brl::brt::ppc_rank::load_expert(cfg_, &expert_profile_, &trunk);
+#else
     const int pr = xs_profile_load(cfg_.expert_profile, &expert_profile_, &trunk);
+#endif
     if (pr < 0) return pr;
+    return validate_expert_profile(trunk);
+}
+
+int Engine::validate_expert_profile(int32_t trunk) {
     /* A profile from another model would rank its layers onto this one's. */
     if (trunk >= 0 && trunk != (int32_t)meta_.n_layers) {
         RAD_ERR("--expert-profile: %s counts %d trunk layers and this model has %d: it was "
@@ -1768,7 +2049,37 @@ static int plan_container_weight(RadFile& file, const RadFileEntry& ent, const P
     return RAD_OK;
 }
 
-int Engine::load_weights() {
+StartupStatus Engine::load_weights() {
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+    const auto* planned_pages = threaded_ ? threaded_->hold.page_plan() : nullptr;
+    std::array<brl::brt::RankHold::PageBacking, 2> page_proof{};
+    // Capture once before binding either reader. Never refresh a callback's token.
+    const auto page_rank_matches = [&](size_t i) {
+        if (!planned_pages || i >= page_proof.size() || ranks_.size() != 2 ||
+            rank_cfg_.size() != 2 || threaded_->bdfs.size() != 2 ||
+            i >= threaded_->mover_files.size() || i >= threaded_->mover_backing.size()) return false;
+        const auto& owner = page_proof[i].owner;
+        const auto* binding = owner.binding();
+        if (!binding || owner.index() != static_cast<int>(i) || owner != threaded_->hold.token(i) ||
+            binding->bdf != threaded_->bdfs[i] || !ranks_[i]) return false;
+        const auto& r = *ranks_[i];
+        return r.index == owner.index() && r.device == threaded_->devices[i] &&
+               threaded_->hold.matches(i, r.index, r.device);
+    };
+    if (planned_pages) {
+        auto& t = *threaded_;
+        if (stop_requested_.load() || !t.running()) return RAD_E_CANCELLED;
+        if (cfg_.tp != 2 || !file_ || !t.reader.ready() ||
+            !file_->check_main(&t, brl::brt::RankEngine::main_file)) return RAD_E_STATE;
+        for (size_t i = 0; i < page_proof.size(); ++i) {
+            page_proof[i].owner = t.hold.token(i);
+            if (!page_rank_matches(i) || t.mover_files[i] || t.mover_backing[i]) return RAD_E_STATE;
+        }
+        if (planned_pages->has_mapped_table() &&
+            !t.check_mapping(brl::brt::RankEngine::MapStep::BeforeMovers, ranks_, rank_cfg_, *file_, plugins_))
+            return RAD_E_STATE;
+    }
+#endif
     int64_t total = 0, n_loaded = 0, n_missing = 0;
     /* Counted apart from `n_loaded`: mapped weights are published in place, not loaded. */
     int64_t n_mapped = 0, mapped_bytes = 0;
@@ -1797,8 +2108,20 @@ int Engine::load_weights() {
     std::vector<StagedWeight> staged;
     int64_t n_out = 0;      /* destination overruns reported, capped */
 
+    /* --vision-tower-placement ram: each rank's tower weights' addresses in the allocations this
+     * process pins once for every rank and model that holds them, and whether this load fills
+     * them. One it fills is ready once the sweep is done; a load that fails first withdraws it, so
+     * an engine waiting for it starts over rather than wait for this one's teardown. */
+    std::vector<std::map<rad_weight, std::pair<uint8_t*, bool>>> tower_at(ranks_.size());
+    struct Withdraw {
+        Engine& e;
+        ~Withdraw() { e.withdraw_tower_fills(); }
+    } withdraw{ *this };
+    if (cfg_.tower_resolved == TablePlacement::Ram) RAD_TRY(hold_towers(&tower_at));
+
     /* ============================================================== the walk */
-    for (auto& r : ranks_) {
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        auto& r = ranks_[ri];
         LogRank lr(r->index);
         /* Bind before allocating for this rank (as in plan()). */
         RAD_TRY(rad_dev_set(r->device));
@@ -1822,7 +2145,35 @@ int Engine::load_weights() {
         /* Copyless-resident experts: keep a host copy of every movable expert for life, so a
          * demotion is a copyless drop (no D2H). --copyless-residents. */
         mc.copyless_residents = cfg_.copyless_residents;
-        RAD_TRY(r->mover.init(r->program, r->plan, mc, &r->pools));
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+        if (threaded_ && (stop_requested_.load() || !threaded_->running() ||
+                          !threaded_->hold.matches(ri, r->index, r->device))) return RAD_E_CANCELLED;
+        const auto pins_before = threaded_ ? threaded_->pins() : 0;
+        if (planned_pages) {
+            auto& t = *threaded_;
+            if (!page_rank_matches(ri) || t.mover_files[ri] || t.mover_backing[ri] || !file_ ||
+                !t.reader.ready() || !file_->check_main(&t, brl::brt::RankEngine::main_file))
+                return RAD_E_STATE;
+            auto& receipt = t.mover_files[ri].emplace(t.file, r->index);
+            auto& backing = t.mover_backing[ri].emplace(r->index, (*planned_pages)[ri]);
+            if (!r->mover.bind_threaded_file(receipt) || !r->mover.bind_threaded_backing(backing))
+                return RAD_E_STATE;
+        }
+#endif
+        if (const int st = r->mover.init(r->program, r->plan, mc, &r->pools); st < 0)
+            return {st, !r->pools.weights().ok()};
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+        if (planned_pages && (!r->mover.check_threaded_file() || r->pools.host_readonly().bytes() ||
+                              !brl::brt::rank_tiers::pools_match((*planned_pages)[ri], r->pools.host_pinned(),
+                                                                r->pools.weights(), r->mover)))
+            return RAD_E_STATE;
+        if (threaded_ && rank_cfg_[ri].host_pool_noncoherent && rank_cfg_[ri].deterministic) {
+            const auto actual = threaded_->pins();
+            const auto bytes = rank_cfg_[ri].host_pool_total_mib() * kMiB;
+            if (pins_before < 0 || actual < pins_before || actual - pins_before != bytes ||
+                (bytes && !threaded_->hold.deferred_pool(ri, bytes))) return RAD_E_STATE;
+        }
+#endif
         /* Brilliance: a file-tier weight the kernel relays is relaid on every read by the kernel's
          * own relayout, as the relayout pool does once for a resident one. */
         {
@@ -1888,6 +2239,9 @@ int Engine::load_weights() {
             return false;
         };
 
+        size_t disk_slots = 0;
+        const DiskTower& disk = r->disk_tower;
+        if (disk.payload != r->plan.tower_disk_bytes) return RAD_E_STATE;
         for (size_t i = 1; i < r->program.weights.size(); ++i) {
             WeightInfo& w = r->program.weights[i];
             if (w.alias_of > 0) continue;
@@ -1946,7 +2300,35 @@ int Engine::load_weights() {
                     w.file_plane_bytes[k] = (int64_t)pk.bytes;
                 }
             const bool direct = weight_file_direct(w, cfg_.tp);
-            if (se && (w.tier == Tier::Mapped || w.tier == Tier::SSD)) {
+            /* An encoder tower's weight (Planner::pin_towers; besides it, pin_mapped puts only the
+             * n-gram copy at the device zero-copy site of the mapped tier): published at its place
+             * in the towers' memory, and loaded there like a pool slot where this load fills it. */
+            uint8_t* tower_dst = nullptr;
+            if (w.tier == Tier::Mapped && w.site == Site::DeviceZeroCopy &&
+                !is_ngram_table(r->program, (rad_weight)i)) {
+                if (cfg_.tower_resolved == TablePlacement::Disk) {
+                    /* No address in the startup sweep or the context's static templates.
+                     * run_encodes publishes to the mover only after every read succeeds. */
+                    if (!e || !direct || disk_slots >= disk.slots.size()) return RAD_E_STATE;
+                    const auto& slot = disk.slots[disk_slots++];
+                    if (slot.weight != i || slot.file_offset != w.file_offset ||
+                        slot.bytes != w.stored_bytes || w.ptr || w.host_ptr) return RAD_E_STATE;
+                    continue;
+                }
+                const auto t = tower_at[ri].find((rad_weight)i);
+                if (t == tower_at[ri].end()) {
+                    RAD_ERR("rank %d: '%s' was mapped as an encoder tower's weight and has no "
+                            "place in the towers' memory", r->index, w.name.c_str());
+                    return RAD_E_STATE;
+                }
+                void* on_card = rad_dev_device_ptr(t->second.first);
+                w.ptr = on_card ? on_card : t->second.first;
+                w.host_ptr = t->second.first;
+                r->mover.publish_mapped((rad_weight)i, w.ptr);
+                if (!t->second.second) continue;
+                tower_dst = t->second.first;
+            }
+            if (!tower_dst && se && (w.tier == Tier::Mapped || w.tier == Tier::SSD)) {
                 RAD_ERR("rank %d: '%s' comes from the weight sidecar %s (--weight-sidecar) and was "
                         "placed on the %s tier, which reads the container where it lies; a sidecar's "
                         "weight is loaded into a pool", r->index, w.name.c_str(), sf_of->path(),
@@ -1973,7 +2355,8 @@ int Engine::load_weights() {
                 }
                 continue;      /* no address until the file stager reads it, as a direct one */
             }
-            if ((w.tier == Tier::Mapped || w.tier == Tier::SSD) && (!direct || !e)) {
+            if (((w.tier == Tier::Mapped && !tower_dst) || w.tier == Tier::SSD) &&
+                (!direct || !e)) {
                 RAD_ERR("rank %d: '%s' was placed on the %s tier, which reads the container where "
                         "it lies, and its stored form is not the container's (%s)", r->index,
                         w.name.c_str(), tier_name(w.tier),
@@ -2002,7 +2385,7 @@ int Engine::load_weights() {
              * engine's life (core/format/radfile.cpp), and the sweep never reads these bytes.
              * Publish through the residency table too, not only WeightInfo::ptr, because
              * Ctx::resolve_weight reads the table whenever a mover exists. */
-            if (w.tier == Tier::Mapped) {
+            if (w.tier == Tier::Mapped && !tower_dst) {
                 const RadFilePlane& p0 = file_->plane(*e, w.sel[0]);
                 const int64_t n = (int64_t)p0.bytes;
                 if (n != w.stored_bytes) {
@@ -2094,25 +2477,29 @@ int Engine::load_weights() {
                 continue;
             }
 
-            const WeightSlot* slot = r->mover.residency()->lookup((rad_weight)i);
-            if (!slot || !slot->ptr) {
-                /* A file-tier unit has no address until the mover stages it (spec §5.4). */
-                if (w.tier == Tier::SSD) continue;
-                RAD_ERR("rank %d: '%s' has no address after mover init", r->index, w.name.c_str());
-                return RAD_E_STATE;
+            uint8_t* dst = tower_dst;
+            if (!dst) {
+                const WeightSlot* slot = r->mover.residency()->lookup((rad_weight)i);
+                if (!slot || !slot->ptr) {
+                    /* A file-tier unit has no address until the mover stages it (spec §5.4). */
+                    if (w.tier == Tier::SSD) continue;
+                    RAD_ERR("rank %d: '%s' has no address after mover init", r->index,
+                            w.name.c_str());
+                    return RAD_E_STATE;
+                }
+                /* The address must also land on WeightInfo: with everything in VRAM, Ctx has no
+                 * residency table and Ctx::resolve_weight reads WeightInfo::ptr
+                 * (core/runtime/issue.cpp). `generation` is not bumped, since bind_weights first
+                 * runs after this, in Ctx::init. */
+                w.ptr = slot->ptr;
+                dst = (uint8_t*)slot->ptr;
             }
-
-            /* The address must also land on WeightInfo: with everything in VRAM, Ctx has no
-             * residency table and Ctx::resolve_weight reads WeightInfo::ptr
-             * (core/runtime/issue.cpp). `generation` is not bumped, since bind_weights first runs
-             * after this, in Ctx::init. */
-            w.ptr = slot->ptr;
 
             /* Host-pool destinations stay a memcpy. The pool is pinned and device-mapped
              * (core/mem/pools.cpp), but an async host-to-host copy on this stack is the same memcpy
              * behind a stream, not a DMA, so streaming it would not overlap it with reads. */
             const bool dev = w.tier == Tier::VRAM;
-            if (dev && !dst_fits(slot->ptr, w.stored_bytes, w.name.c_str())) return RAD_E_STATE;
+            if (dev && !dst_fits(dst, w.stored_bytes, w.name.c_str())) return RAD_E_STATE;
 
             /* This rank's share of the selected planes (format/share.h). */
             PlaneShare sh[RAD_ENC_MAX_PLANES];
@@ -2124,6 +2511,43 @@ int Engine::load_weights() {
                 return RAD_E_SHAPE;
             }
 
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+            if (threaded_) {
+                if (!e || !dst || w.stored_bytes <= 0 || (w.tier != Tier::VRAM && w.tier != Tier::HostPinned))
+                    return RAD_E_STATE;
+                const auto fits = [&](const Pool& pool) {
+                    const auto base = reinterpret_cast<uintptr_t>(pool.base());
+                    const auto addr = reinterpret_cast<uintptr_t>(dst);
+                    return base && addr >= base && pool.bytes() >= w.stored_bytes &&
+                           addr - base <= static_cast<uintptr_t>(pool.bytes() - w.stored_bytes);
+                };
+                if (dev ? !fits(r->pools.weights()) :
+                    (!fits(r->pools.host_pinned()) && !fits(r->pools.host_readonly()))) return RAD_E_STATE;
+                // Bound the real TP rectangles before plan_container_weight
+                // multiplies their offsets or computes aligned stage lengths.
+                int64_t packed = 0, next = total;
+                for (int k = 0; k < w.n_sel; ++k) {
+                    const auto& plane = file_->plane(*e, w.sel[k]);
+                    const auto& part = sh[k];
+                    const auto rb = rad_enc_row_bytes(part.dtype, part.cols);
+                    if (rb <= 0 || part.rows <= 0 || part.rows > (INT64_MAX - 64) / rb ||
+                        file_->size() <= 0 || plane.offset > static_cast<uint64_t>(file_->size()) ||
+                        plane.bytes > static_cast<uint64_t>(file_->size()) - plane.offset) return RAD_E_FORMAT;
+                    const auto bytes = part.rows * rb;
+                    if (!brl::brt::thread_budget::add(next, bytes) ||
+                        !brl::brt::thread_budget::add(packed, align_up(bytes, 64))) return RAD_E_INVAL;
+                    int64_t left = bytes;
+                    for (const auto& rect : part.rects) {
+                        if (!brl::brt::thread_budget::rectangle(part.row_bytes, rect.row0, rect.rows,
+                                rect.byte0, rect.bytes, static_cast<int64_t>(plane.bytes), left))
+                            return RAD_E_FORMAT;
+                    }
+                    if (left) return RAD_E_FORMAT;
+                }
+                if (w.identity && !w.widen && !w.narrow && !w.pad_cols &&
+                    (w.n_sel != 1 || next - total != w.stored_bytes)) return RAD_E_FORMAT;
+            }
+#endif
             /* From a checkpoint every weight is staged and read by its worker (no sweep); the pool
              * stores it as is, widened, or relaid. So is a weight a sidecar's entry stands in for
              * (--weight-sidecar): its worker copies this rank's share out of the sidecar's mapping, and
@@ -2133,7 +2557,7 @@ int Engine::load_weights() {
                 sw.prog = &r->program;
                 sw.wi = i;
                 sw.device = r->device;
-                sw.dst = (uint8_t*)slot->ptr;
+                sw.dst = dst;
                 sw.dev = dev;
                 total += sw.lay_out_planes(sh, w.n_sel);
                 if (w.identity && !w.widen && !w.narrow && !w.pad_cols &&
@@ -2165,9 +2589,10 @@ int Engine::load_weights() {
             }
 
             RAD_TRY(plan_container_weight(*file_, *e, r->program, i, sh, (int)pos_of(*r), r->device,
-                                          (uint8_t*)slot->ptr, dev, runs, staged, &total));
+                                          dst, dev, runs, staged, &total));
             ++n_loaded;
         }
+        if (disk_slots != disk.slots.size()) return RAD_E_STATE;
         for (size_t i = 1; i < r->program.weights.size(); ++i) {
             WeightInfo& w = r->program.weights[i];
             if (w.alias_of == 0 || w.alias_of >= r->program.weights.size()) continue;
@@ -2187,17 +2612,48 @@ int Engine::load_weights() {
         return RAD_E_NOTFOUND;
     }
 
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+    if (planned_pages) {
+        // Both walks must have settled their exact file extents before
+        // starting any sweep or expert-store work.
+        auto& t = *threaded_;
+        if (stop_requested_.load() || !t.running()) return RAD_E_CANCELLED;
+        if (!page_rank_matches(0) || !page_rank_matches(1) || !file_ || !t.reader.ready() ||
+            !file_->check_main(&t, brl::brt::RankEngine::main_file)) return RAD_E_STATE;
+        auto& first = *ranks_[0];
+        auto& second = *ranks_[1];
+        if (!first.mover.check_threaded_file() || !second.mover.check_threaded_file()) return RAD_E_STATE;
+        if (planned_pages->has_mapped_table()) {
+            if (ngram_own_file || ngram_warm.size() != 6 ||
+                !t.check_mapping(brl::brt::RankEngine::MapStep::AfterMovers, ranks_, rank_cfg_, *file_, plugins_))
+                return RAD_E_STATE;
+        } else if (!t.hold.publish_pages({first.program, first.plan, rank_cfg_[0]},
+                                         {second.program, second.plan, rank_cfg_[1]},
+                                         *file_, first.mover, second.mover)) return RAD_E_STATE;
+    }
+#endif
+
     /* ============================================================== the sweep */
     std::vector<int> devices;
     devices.reserve(ranks_.size());
     for (auto& r : ranks_) devices.push_back(r->device);
     int64_t read_bytes = 0;
     int64_t staged_bytes = 0;
-    for (const StagedWeight& sw : staged) staged_bytes += sw.in_bytes;
+    for (const StagedWeight& sw : staged) {
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+        if (threaded_ && (sw.in_bytes <= 0 || sw.in_bytes > INT64_MAX - staged_bytes)) return RAD_E_INVAL;
+#endif
+        staged_bytes += sw.in_bytes;
+    }
     RelayoutPool pool(staged);
     const unsigned hw = std::thread::hardware_concurrency();
     /* Started even with nothing staged: the same workers fill host pool slots. */
     const int workers = (int)std::max(2u, std::min(16u, hw > 2 ? hw - 2 : 2u));
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+    if (threaded_) {
+        RAD_TRY(pool.bind_threaded(*threaded_, stop_requested_, runs, file_->size(), workers));
+    }
+#endif
     pool.start(workers, 4ll << 30);
     const auto rt0 = std::chrono::steady_clock::now();
     int sw_st = RAD_OK;
@@ -2235,6 +2691,10 @@ int Engine::load_weights() {
     RAD_TRY(sw_st);
     RAD_TRY(pool_st);
     RAD_TRY(fills_st);
+    {
+        std::lock_guard<std::mutex> lk(towers_mu_);
+        for (TowerHold& h : towers_) tower_share_ready(&h);
+    }
     load_progress_.phase = LoadProgress::kStarting;
     if (!staged.empty() && file_)
         RAD_INFO("load: %zu weight(s), %s of planes, rearranged for their kernels by %d worker(s) "
@@ -2256,6 +2716,15 @@ int Engine::load_weights() {
                  "(--weight-sidecar; summed over ranks)", (long long)n_side, humanb(side_bytes).c_str(),
                  side_ ? side_->path() : ext_->path(), side_ && ext_ ? " and " : "",
                  side_ && ext_ ? ext_->path() : "");
+#if defined(_WIN32)
+    // Mapping a view does not establish residency or cross-process sharing.
+    // keep_cached sums recorded ranges, which can overlap.
+    if (n_mapped)
+        RAD_INFO("load: %lld mapped weight(s), %s logical across %zu local rank(s), "
+                 "%s in file ranges marked for cache retention. Physical residency and sharing unmeasured.",
+                 (long long)n_mapped, humanb(mapped_bytes).c_str(), ranks_.size(),
+                 humanb(mapped_kept).c_str());
+#else
     if (n_mapped)
         /* Summed over ranks, which map the same file, so under TP the resident bytes are this
          * divided by --tp; the message says so. */
@@ -2265,6 +2734,7 @@ int Engine::load_weights() {
                  cfg_.tp > 1 ? " (summed over ranks, which map the same file: the resident bytes "
                                "are that divided by --tp)" : "",
                  humanb(mapped_kept).c_str());
+#endif
     /* Brilliance: the RAM store, after the sweep so the loader's transients are gone. The
      * admission runs again from the plans' exact bytes, with the pools now pinned (so no pins are
      * still to come), before any of the store is allocated. */
@@ -2272,18 +2742,92 @@ int Engine::load_weights() {
         int64_t ram = 0;
         for (const auto& r : ranks_) ram += r->plan.ram_bytes;
         if (ram > 0) {
-            RAD_TRY(expert_tier_admission(cfg_, late_step_host_bytes_, ram, relay_scratch_bound(cfg_.tp),
-                                          "before the RAM store"));
+            const int rc = expert_tier_admission(cfg_, late_step_host_bytes_, ram,
+                                                  relay_scratch_bound(cfg_.tp), "before the RAM store");
+            if (rc < 0) {
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+                if (planned_pages) return rc;  // Never alter an admitted pair.
+#endif
+                auto& plan = ranks_.front()->plan;
+                if (!drop_fit_expert_ram(cfg_, rank_cfg_.front(), plan, vram_fit_notice_)) return rc;
+                RAD_WARN("%s", vram_fit_notice_.c_str());
+                RAD_INFO("%s", plan.tier_line().c_str());
+                decide("weights by tier", plan.weights_by_tier() + " (rank 0)", "RAM store declined after load");
+                ram = 0;
+            }
+        }
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+        if (planned_pages) {
+            auto& t = *threaded_;
+            if (sw_st != RAD_OK || pool_st != RAD_OK || fills_st != RAD_OK) return RAD_E_STATE;
+            const auto ready = [&](size_t i) {
+                if (!page_rank_matches(i) || !t.mover_files[i] || !t.mover_backing[i]) return false;
+                auto& r = *ranks_[i];
+                const auto& cost = (*planned_pages)[i];
+                const auto& pins = r.pools.host_pinned();
+                const auto& proof = page_proof[i];
+                if (proof.complete && (proof.live.pool.base != reinterpret_cast<uintptr_t>(pins.base()) ||
+                                       proof.live.pool.bytes != pins.bytes())) return false;
+                return r.plan.ram_bytes == cost.ram && r.mover.check_threaded_file() &&
+                       !r.pools.host_readonly().bytes() &&
+                       brl::brt::rank_tiers::pools_match(cost, pins, r.pools.weights(), r.mover);
+            };
+            const auto check_pair = [&]() -> int {
+                if (stop_requested_.load() || !t.running()) return RAD_E_CANCELLED;
+                if (!file_ || !t.reader.ready() || !file_->check_main(&t, brl::brt::RankEngine::main_file) ||
+                    !ready(0) || !ready(1)) return RAD_E_STATE;
+                return RAD_OK;
+            };
+            RAD_TRY(check_pair());
+            auto& first = *t.mover_backing[0];
+            auto& second = *t.mover_backing[1];
+            const auto fill = [&](size_t i, brl::brt::rank_tiers::Backing& snapshot) -> int {
+                if (stop_requested_.load() || !t.running()) return RAD_E_CANCELLED;
+                if (!ready(i)) return RAD_E_STATE;
+                auto& r = *ranks_[i];
+                LogRank lr(r.index);
+                // Even a disk-only rank must return a verified zero. Record each
+                // completed fill before polling cancellation again, so teardown
+                // still owes its exact ranges if the next rank never starts.
+                int64_t held = -1;
+                const int rc = r.mover.build_ram_store(&held);
+                if (rc != RAD_OK) return rc;
+                const auto snap = t.mover_backing[i]->publish(r.mover, held);
+                if (!snap || !snap->complete || snap->held != held) return RAD_E_STATE;
+                const auto& pins = r.pools.host_pinned();
+                snapshot = snap->backing({reinterpret_cast<uintptr_t>(pins.base()), pins.bytes()});
+                auto& proof = page_proof[i];
+                proof.live = snapshot;
+                proof.held = held;
+                proof.complete = snap->complete;
+                return RAD_OK;
+            };
+            const int result = t.hold.fill_held_pages(first, second, fill);
+            if (result != RAD_OK) return result;
+            RAD_TRY(check_pair());
+            // Both movers are quiescent. Reconcile the current trackers without
+            // claiming visibility or releasing any part of the loader sweep.
+            if (!t.hold.pages_held(page_proof, ranks_[0]->mover, ranks_[1]->mover, first, second))
+                return RAD_E_STATE;
+            if (stop_requested_.load() || !t.running()) return RAD_E_CANCELLED;
+        } else
+#endif
+        if (ram > 0) {
             for (auto& r : ranks_) {
                 LogRank lr(r->index);
                 int64_t held = 0;
                 RAD_TRY(r->mover.build_ram_store(&held));
             }
+        }
+        if (ram > 0) {
 #if defined(_WIN32)
             const int64_t rss = os::process_rss();
 #else
             const int64_t rss = -1;
 #endif
+            if (fit_ram_store(cfg_))
+                vram_fit_notice_ += fmt(" Keeping %s of overflow experts in system RAM. Evicted experts "
+                                        "may still be read from disk.", humanb(ram).c_str());
             RAD_INFO("expert ram: %s held in ordinary RAM across %d rank(s); process working set "
                      "%s", humanb(ram).c_str(), cfg_.tp, rss >= 0 ? humanb(rss).c_str() : "unknown");
         }
@@ -2561,3 +3105,114 @@ int64_t Engine::fill_host(int64_t max_bytes) {
 
 #endif /* !RAD_LOADER_INTERNALS_TEST */
 }  /* namespace rad */
+
+#if defined(_WIN32) && !defined(RAD_LOADER_INTERNALS_TEST)
+namespace brl::brt::card_loader {
+
+// Private, synchronous observation only. The owner supplies the actual main
+// file and cold/exclusive policy evidence, and independently bounds all
+// remaining scratch. This cache snapshot cannot guarantee future exclusion.
+WalkResult observe_walk(const CardPlacement& placed, const rad::RadFile& file,
+                        bool cold_main_only, std::optional<Size> other, bool exclusive_tower_fill,
+                        unsigned* gate, bool recommended) {
+    // Diagnostics only. The private caller cannot use a failed prerequisite
+    // as evidence of an empty load. Leave zero for a completed preflight.
+    const auto refuse = [gate](unsigned reason) {
+        if (gate) *gate = reason;
+        return WalkResult{};
+    };
+    const auto& p = placed.pass;
+    const auto& cfg = p.effective;
+    const auto& rc = placed.rank_cfg;
+    const bool ram = cfg.tower_resolved == rad::TablePlacement::Ram;
+    if (cfg.tower_resolved != rc.tower_resolved || cfg.embedding_resolved != rc.embedding_resolved ||
+        cfg.ngram_resolved != rc.ngram_resolved ||
+        (ram ? !exclusive_tower_fill || placed.tower_pins <= 0 :
+               cfg.tower_resolved != rad::TablePlacement::Vram || placed.tower_pins != 0)) return refuse(1);
+    if (!cold_main_only || !placed.planned || !p.path || p.path->host_device || p.path->ppc ||
+        p.path->pipeline || p.path->broker || p.ranks != 1 || p.rank != 0 ||
+        p.device != p.identified_device || cfg.tp != 1 || rc.tp != 1 ||
+        cfg.process_per_card || cfg.copyless_residents || !cfg.weight_sidecar.empty() ||
+        !cfg.draft_model.empty() || rc.process_per_card || rc.copyless_residents ||
+        !rc.weight_sidecar.empty() || !rc.draft_model.empty() ||
+        cfg.ngram_resolved == rad::TablePlacement::Ram || !cfg.ngram_disk_dir.empty() ||
+        rc.vram_weights_mib <= 0 || rc.vram_weights_mib > INT64_MAX / rad::kMiB ||
+        rc.host_pool_mib < 0 || rc.embedding_host_mib < 0 ||
+        rc.host_pool_mib > INT64_MAX / rad::kMiB - rc.embedding_host_mib) return refuse(2);
+    {
+        std::lock_guard<std::mutex> lock(rad::g_sweep_mu);
+        if (rad::g_sweep_keep || !rad::g_sweep_kept.empty()) return refuse(3);
+    }
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int workers = int(std::max(2u, std::min(16u, hw > 2 ? hw - 2 : 2u)));
+    WalkInputs in{p.device, workers, rc.vram_weights_mib * rad::kMiB,
+                  rc.host_pool_total_mib() * rad::kMiB, cold_main_only, other};
+    if (cfg.weights_disk_tier != rc.weights_disk_tier ||
+        cfg.weights_file_relayout != rc.weights_file_relayout ||
+        cfg.expert_ram_mib != rc.expert_ram_mib || cfg.deterministic != rc.deterministic ||
+        cfg.deterministic == p.plan.dynamic || cfg.host_pool_mib != rc.host_pool_mib ||
+        cfg.embedding_host_mib != rc.embedding_host_mib || cfg.vram_weights_mib != rc.vram_weights_mib ||
+        !cfg.ngram_share_dir.empty() || !rc.ngram_share_dir.empty() || !rc.ngram_disk_dir.empty() ||
+        (cfg.ngram_resolved != rad::TablePlacement::Disk &&
+         cfg.ngram_resolved != rad::TablePlacement::Vram)) return refuse(4);
+    if (recommended) {
+        // The caller identifies the profile and file. Bind the two resident
+        // policies to this pass, including the pre-fit request. A disk PLE
+        // lookup does not authorize file staging or a fit-derived store.
+        const auto& a = p.requested;
+        const auto& fit = placed.fit;
+        if (other || !fit.ran || fit.disk_before || fit.disk_after || fit.store_set ||
+            fit.store_dropped || fit.store_mib || placed.relay_scratch ||
+            a.model != cfg.model || a.host_pool_mib != cfg.host_pool_mib ||
+            a.placement != cfg.placement || cfg.placement != rc.placement ||
+            cfg.ngram_placement != rad::TablePlacement::Disk || cfg.ngram_warm ||
+            (ram ? cfg.placement != "expert_tiered" || cfg.host_pool_mib != 8960 :
+                   cfg.placement != "auto" || cfg.host_pool_mib != 0)) return refuse(8);
+        for (const auto* c : {&a, &cfg, &rc})
+            if (c->weights_disk_tier || c->weights_file_relayout || c->expert_ram_mib ||
+                rad::fit_ram_store(*c) || c->draft_expert_placement != "auto") return refuse(8);
+        in.recommended = ResidentProof{rc.host_pool_mib * rad::kMiB, rc.embedding_resolved};
+    }
+    if (cfg.weights_disk_tier || cfg.weights_file_relayout || cfg.expert_ram_mib) {
+        // Only an explicit store. A later automatic drop changes ownership.
+        // Path equality is necessary, never proof of file identity on reopen.
+        if (!cfg.weights_disk_tier || !cfg.weights_file_relayout || rad::fit_ram_store(cfg) ||
+            placed.fit.store_set || placed.fit.store_dropped || cfg.expert_ram_mib <= 0 ||
+            cfg.expert_ram_mib > INT64_MAX / rad::kMiB || cfg.model.empty() ||
+            cfg.model != rc.model || cfg.model != file.path() ||
+            rad::prefill_stage_static_on(cfg) != rad::prefill_stage_static_on(rc)) return refuse(5);
+        static_assert(rad::DirectFile::alignment() == block);
+        const int threads = int(std::max(1u, std::min(8u, hw / 2)));
+        in.store = StoreProof{cfg.expert_ram_mib * rad::kMiB, placed.relay_scratch,
+                              threads, rad::prefill_stage_static_on(rc)};
+    }
+    if (std::any_of(p.program.ops.begin(), p.program.ops.end(), walk_detail::ngram_reader)) {
+        // Disk is also the resolver's no-table default. Only declarations
+        // can establish presence. A redirected file has a different lifetime.
+        if (cfg.ngram_resolved != rad::TablePlacement::Disk ||
+            (cfg.ngram_placement != rad::TablePlacement::Disk &&
+             cfg.ngram_placement != rad::TablePlacement::Auto) ||
+            cfg.ngram_placement != rc.ngram_placement || cfg.ngram_warm != rc.ngram_warm ||
+            cfg.ngram_placement != p.requested.ngram_placement || cfg.ngram_warm != p.requested.ngram_warm ||
+            !p.requested.ngram_disk_dir.empty() || !p.requested.ngram_share_dir.empty() ||
+            cfg.host_headroom_mib != rc.host_headroom_mib ||
+            cfg.host_headroom_mib < 0 || cfg.host_headroom_mib > INT64_MAX / rad::kMiB ||
+            cfg.model.empty() || cfg.model != rc.model || cfg.model != file.path()) return refuse(6);
+        if (cfg.ngram_warm) {
+            const char* override_io = std::getenv("BRILLIANCE_NGRAM_WARM_IO");
+            if (override_io && *override_io) return refuse(7);
+        }
+        in.disk = DiskProof{cfg.ngram_warm, hw, cfg.host_headroom_mib * rad::kMiB};
+    }
+    if (recommended && !in.disk) return refuse(8);
+    // Bring-up already refuses a planning discount before the observer runs.
+    // Check again by layout id, without hashing bytes or acquiring a hold.
+    if (ram) in.tower = TowerProof{placed.tower_pins, cfg.embedding_resolved, exclusive_tower_fill,
+                                   [](const std::string& id) { return !rad::tower_share_held(id); }};
+    in.combined_sweep = true;
+    if (gate) *gate = 0;
+    return walk(p.program, p.plan, file, in);
+}
+
+}  // namespace brl::brt::card_loader
+#endif

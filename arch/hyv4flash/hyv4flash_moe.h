@@ -225,7 +225,7 @@ struct Ffn {
         return RAD_OK;
     }
 
-    /* The routed experts' placement over the ranks (PLAN §1.5), after the probe: whole experts a
+    /* The routed experts' placement over the ranks, after the probe: whole experts a
      * rank for bf16 experts (MoeQ serves a plain expert whole) and for a calibration run (a
      * Hessian spans an expert's whole K: the friend's TP4 run, 128 of 512 a rank), else a slice
      * of every expert's width in whole 128-column groups (the quantised serving form, 768 / 384 at

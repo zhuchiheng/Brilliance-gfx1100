@@ -131,6 +131,8 @@ def serve(root, db):
         elif method == "session/set_config_option":
             selected[params["configId"]] = params["value"]
             reply(wire, configOptions=options(selected))
+        elif method == PREFIX + "session/extensions/list":
+            reply(wire, extensions=[])
         elif method == PREFIX + "config/read":
             reply(wire, value=None)
         elif method == PREFIX + "defaults/read":

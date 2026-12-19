@@ -64,4 +64,4 @@ The host suite runs `bailing_ktq_test` and `bailing_ktq_claim_test`.
 
 ## See Also
 
-- [`libr4d_bailing`](../libr4d_bailing/README.md) | [Serving Example](../../examples/ling-air-vl-tp2.yaml) | [Recipes](../ktqquant/recipes/README.md) | [Glossary](../../docs/GLOSSARY.md) | [Environment](../../docs/ENVIRONMENT.md) | [Build Guide](../../docs/BUILD.md)
+- [`libr4d_bailing`](../libr4d_bailing/README.md) | [Serving Example](../../examples/ling-air-vl-tp2.yaml) | [Recipes](../ktquant/recipes/README.md) | [Glossary](../../docs/GLOSSARY.md) | [Environment](../../docs/ENVIRONMENT.md) | [Build Guide](../../docs/BUILD.md)

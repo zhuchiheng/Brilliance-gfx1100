@@ -358,6 +358,7 @@ struct LingKdaKtq {
     rad_weight w_norm = 0, w_beta = 0;
     KtqDenseWeight wt_qkvfg{}, wt_qkv{}, wt_fg{}, wt_forget{}, wt_gate{}, wt_output{};
     KtqAq aq_in{};
+    KtqI8In i8_in{}, i8_out{};
     rad_op op_norm = 0, op_addnorm = 0, op_arn = 0, op_arn_embed = 0, op_add = 0, op_ar = 0,
            op_pf = 0, op_pf_out = 0;
     rad_weight pf_w = 0;
@@ -525,15 +526,21 @@ struct LingKdaKtq {
         if (want_arn_embed) op_arn_embed = decl_ar_rmsnorm(b, g, w_norm, w.x, 0, w.h);
 
         if (mode == Mode::QkvFg) {
+            RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.kda_in", l), g.max_tok, g.n_embd, w.h,
+                                       { &wt_qkvfg }));
             op_qkvfg = decl_ktq_proj(b, g.max_tok, 5 * width, g.n_embd, g.dtype, wt_qkvfg, w.h,
                                       w.qkvfg, &aq_in, 0);
         } else if (mode == Mode::Fg) {
+            RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.kda_in", l), g.max_tok, g.n_embd, w.h,
+                                       { &wt_qkv, &wt_fg }));
             op_qkv = decl_ktq_proj(b, g.max_tok, 3 * width, g.n_embd, g.dtype, wt_qkv, w.h,
                                     w.core.qkv, &aq_in,
                                     KtqAq::plane_of({ &wt_qkv, &wt_fg }, &wt_qkv));
             op_fg = decl_ktq_proj(b, g.max_tok, 2 * width, g.n_embd, g.dtype, wt_fg, w.h, w.fg,
                                    &aq_in, KtqAq::plane_of({ &wt_qkv, &wt_fg }, &wt_fg));
         } else {
+            RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.kda_in", l), g.max_tok, g.n_embd, w.h,
+                                       { &wt_qkv, &wt_forget, &wt_gate }));
             op_qkv = decl_ktq_proj(b, g.max_tok, 3 * width, g.n_embd, g.dtype, wt_qkv, w.h,
                                     w.core.qkv, &aq_in,
                                     KtqAq::plane_of({ &wt_qkv, &wt_forget, &wt_gate }, &wt_qkv));
@@ -566,6 +573,8 @@ struct LingKdaKtq {
                               nm.ckpt("%s.o_norm.weight", attn_pre) };
         RAD_ARCH_TRY(core.declare(b, nm, g, l, state, history, kc, w.core, ks));
 
+        RAD_ARCH_TRY(i8_out.declare(b, nm.f("blk.%d.kda_out_in", l), g.max_tok, width, w.core.out,
+                                    { &wt_output }));
         op_output = decl_ktq_proj(b, g.max_tok, g.n_embd, width, g.dtype, wt_output, w.core.out,
                                    w.h);
         if (g.world > 1) op_ar = decl_all_reduce(b, g, w.h);
@@ -597,6 +606,7 @@ struct LingKdaKtq {
         } else {
             aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
         }
+        i8_in.issue(c, T);
         if (mode == Mode::QkvFg) {
             issue_ktq_proj(c, op_qkvfg, T, wt_qkvfg, w.h, w.qkvfg, aqi);
         } else if (mode == Mode::Fg) {
@@ -616,6 +626,7 @@ struct LingKdaKtq {
                 prefetch_beside(c, op_pf_out, wt_output.pf_weight(), 1);
         }
         core.step(c, batch);
+        i8_out.issue(c, T);
         issue_ktq_proj(c, op_output, T, wt_output, w.core.out, w.h);
         const bool ar_folded = skip_ar || (ar_out && ar_wire_is_exact(g, T));
         if (!ar_folded) {
@@ -670,6 +681,7 @@ struct LingMlaKtq {
     rad_weight w_norm = 0, qa_gain = 0, kv_gain = 0, w_kv_a = 0, kv_b = 0, w_g_proj = 0;
     KtqDenseWeight wt_q_a{}, wt_q{}, wt_output{};
     KtqAq aq_in{}, aq_qb{};
+    KtqI8In i8_in{}, i8_qb{}, i8_out{};
     rad_op op_norm = 0, op_addnorm = 0, op_arn = 0, op_add = 0, op_ar = 0, op_pf = 0;
     rad_weight pf_w = 0;
     rad_op op_q_a = 0, op_qa_norm = 0, op_q = 0, op_q_rope_copy = 0, op_q_nope_copy = 0;
@@ -780,6 +792,8 @@ struct LingMlaKtq {
         if (want_arn) op_arn = decl_ar_rmsnorm(b, g, w_norm, w.h, w.x, w.h);
 
         if (s.q_lora) {
+            RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.mla_in", l), g.max_tok, g.n_embd, w.h,
+                                       { &wt_q_a }));
             op_q_a = decl_ktq_proj(b, g.max_tok, s.q_lora, g.n_embd, g.dtype, wt_q_a, w.h, w.qa,
                                     &aq_in, 0);
             op_qa_norm = rw(b,
@@ -791,10 +805,14 @@ struct LingMlaKtq {
                             { w.qa }, { w.qa });
             RAD_ARCH_TRY(aq_qb.declare(b, g.max_tok, s.q_lora, "rmsnorm", g.eps, g.wadd, g.act_dtype,
                                        { &wt_q }, w.aq, w.qa, 0, qa_gain, 0));
+            RAD_ARCH_TRY(i8_qb.declare(b, nm.f("blk.%d.mla_qb_in", l), g.max_tok, s.q_lora, w.qa,
+                                       { &wt_q }));
             op_q = decl_ktq_proj(b, g.max_tok, heads * qw, s.q_lora, g.dtype, wt_q, w.qa,
                                   w.q_full, &aq_qb, 0);
             if (!op_q_a || !op_qa_norm) return RAD_E_INVAL;
         } else {
+            RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.mla_in", l), g.max_tok, g.n_embd, w.h,
+                                       { &wt_q }));
             op_q = decl_ktq_proj(b, g.max_tok, heads * qw, g.n_embd, g.dtype, wt_q, w.h,
                                   w.q_full, &aq_in, 0);
         }
@@ -1115,6 +1133,8 @@ struct LingMlaKtq {
             }
         }
 
+        RAD_ARCH_TRY(i8_out.declare(b, nm.f("blk.%d.mla_out_in", l), g.max_tok, heads * s.v_dim,
+                                    w.value, { &wt_output }));
         op_output = decl_ktq_proj(b, g.max_tok, g.n_embd, heads * s.v_dim, g.dtype, wt_output,
                                    w.value, w.h);
         if (g.world > 1) op_ar = decl_all_reduce(b, g, w.h);
@@ -1160,10 +1180,12 @@ struct LingMlaKtq {
         } else {
             aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
         }
+        i8_in.issue(c, T);
         if (s.q_lora) {
             issue_ktq_proj(c, op_q_a, T, wt_q_a, w.h, w.qa, aqi);
             const KtqAq* aqb = aq_qb.issue(c, T);
             if (!aqb) RAD_ISSUE_N(c, op_qa_norm, T, brows(w.qa, T), RAD_W(qa_gain), brows(w.qa, T));
+            i8_qb.issue(c, T);
             issue_ktq_proj(c, op_q, T, wt_q, w.qa, w.q_full, aqb);
         } else {
             issue_ktq_proj(c, op_q, T, wt_q, w.h, w.q_full, aqi);
@@ -1235,6 +1257,7 @@ struct LingMlaKtq {
                         brows(w.gate, T), brows(w.attn, T));
             RAD_ISSUE_N(c, op_expand, T, brows(w.attn, T), RAD_W(kv_b), brows(w.value, T));
         }
+        i8_out.issue(c, T);
         issue_ktq_proj(c, op_output, T, wt_output, w.value, w.h);
         const bool ar_folded = skip_ar || (ar_out && ar_wire_is_exact(g, T));
         if (!ar_folded) {
@@ -1353,7 +1376,7 @@ struct Model {
 static Model g_model[MAX_SLOTS];
 
 static int declare_moe_shared_aq(RadBuilder* b, Model& m, Layer& lay, rad_buf x_buf) {
-    if (!lay.moe.sh_gu_ktq) return RAD_OK;
+    if (!lay.moe.wt_sh_gu.is_ktq) return RAD_OK;
     const auto& g = m.g;
     RAD_ARCH_TRY(lay.moe_norm.aq_in.declare(
         b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype,
@@ -1390,6 +1413,7 @@ struct BailingSharedSide {
             if (!aqd) moe.gq_sh.step(c, m->b_sgu, rows, 0, rows);
         } else if (k == 2) {
             if (moe.sh_dn_ktq) {
+                moe.i8_sh_dn.issue_rows(c, 0, rows);
                 issue_ktq_proj_rows(c, moe.op_sh_dn, rows, 0, moe.wt_sh_dn, m->b_sff,
                                     moe.c.n_ff_shared, m->b_sout, m->g.n_embd, aqd);
             } else {
@@ -1418,6 +1442,7 @@ static void run_shared_multi_pass(RadCtx* c, const Model& m, const Layer& l, int
             aqd = (r0 == 0) ? moe.aq_sh_dn.issue(c, n) : moe.aq_sh_dn.issue_rows(c, r0, n);
         if (!aqd) moe.gq_sh.step(c, m.b_sgu, T, r0, n);
         if (moe.sh_dn_ktq) {
+            moe.i8_sh_dn.issue_rows(c, r0, n);
             issue_ktq_proj_rows(c, moe.op_sh_dn, n, r0, moe.wt_sh_dn, m.b_sff,
                                 moe.c.n_ff_shared, m.b_sout, m.g.n_embd, aqd);
         } else {
@@ -1704,7 +1729,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                   nm.ckpt("%s.g_proj.weight", ap) }));
         lay.kda.qkvfg_mapped = true;
         RadEncoding enc{};
-        if (weight_enc(b, qkvfg_n, &enc) && ktqi_encoding_is(&enc)) {
+        if (weight_enc(b, qkvfg_n, &enc) && (ktqi_encoding_is(&enc) || ktq_i8_encoding(enc))) {
             lay.kda.mode = LingKdaKtq::Mode::QkvFg;
             need_qkvfg = true;
             continue;
@@ -1714,7 +1739,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                 { nm.ckpt("%s.f_proj.weight", ap),
                                   nm.ckpt("%s.g_proj.weight", ap) }));
         lay.kda.fg_mapped = true;
-        if (weight_enc(b, fg_n, &enc) && ktqi_encoding_is(&enc)) {
+        if (weight_enc(b, fg_n, &enc) && (ktqi_encoding_is(&enc) || ktq_i8_encoding(enc))) {
             lay.kda.mode = LingKdaKtq::Mode::Fg;
             need_qkv = true;
             need_fg = true;
@@ -1900,6 +1925,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (!m.w_out_norm) return RAD_E_INVAL;
         RAD_ARCH_TRY(decl_ktq_weight(b, nm.f("output.weight"), g.n_vocab, E, RAD_SHARD_ROW,
                                       grp_model(), 0, nullptr, &m.wt_head, world));
+        if (m.wt_head.is_i8) {
+            fprintf(stderr, "radiance: bailing_ktq: output.weight is an int8 weight; only trunk "
+                            "linears take int8 records (the head writes f32 logits)\n");
+            return RAD_E_FORMAT;
+        }
         head_vocab = m.wt_head.replicated ? g.n_vocab_all : g.n_vocab;
     }
     m.b_logits = decl_b(b, nm.f("logits"), RAD_F32, { g.max_logit_rows, head_vocab });

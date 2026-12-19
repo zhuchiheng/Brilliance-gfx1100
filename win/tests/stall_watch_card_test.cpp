@@ -38,7 +38,7 @@ int64_t ms_since(Clock::time_point t) {
 bool need_native_card() {
 #if defined(STALL_CARD_TEST)
     const char* name = rad::device_backend_name();
-    if (!rad::device_is_host() && name && std::strcmp(name, "hipnative") == 0) return true;
+    if (!rad::device_is_host() && name && std::strcmp(name, "brt-hip") == 0) return true;
 #endif
     radtest::skip("needs the native HIP backend on a card");
     return false;

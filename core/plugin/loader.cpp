@@ -16,6 +16,14 @@
 #include <cstdarg>
 #include <cstring>
 #if defined(_WIN32)
+#include "brt/ppc_rank_win32.h"
+#if defined(BRL_BRT_THREADED)
+#include "brt/rank_images.h"
+#endif
+#if defined(BRL_BRT_PPC_TRACE)
+#include "brt/ppc_trace_win32.h"
+namespace w6_trace = brl::brt::ppc_trace::detail;
+#endif
 #include "device/transport.h"
 #include <windows.h>   /* Brilliance: the PE delay-import table (missing_host_imports) */
 #endif
@@ -180,13 +188,48 @@ int Registry::stage_(const std::string& path, Staged* out) {
     /* A scan (scan_options) reads declarations only and leaves the device layer alone, which the
      * code mark would bring up. */
     out->code_from = scan_ ? 0 : rad::dev_code_mark();
+#if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
+    auto* refs = w6_trace::references(set_->plugins);
+    if (auto* trace = w6_trace::current(set_->plugins); trace &&
+        (!refs || !refs->room() || !trace->before_open(path))) return RAD_E_STATE;
+#endif
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+    auto* guarded = brl::brt::rank_images::active.load();
+    if (guarded && !guarded->before(path)) return RAD_E_STATE;
+#endif
     out->handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+#if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
+    if (refs && out->handle && !refs->acquire(out->handle)) {
+        dlclose(std::exchange(out->handle, nullptr)); // invalid accounting is already terminal
+        return RAD_E_STATE;
+    }
+#endif
     out->code_to = scan_ ? 0 : rad::dev_code_mark();
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+    if (guarded && !guarded->opened(out->handle)) {
+        unstage_(*out);
+        return RAD_E_ABI;
+    }
+#endif
     if (!out->handle) {
         err_("plugin '%s' failed to load: %s", path.c_str(), or_empty(dlerror()));
         return RAD_E_IO;
     }
 #if defined(_WIN32)
+    if (!brl::brt::ppc_rank::stage(static_cast<HMODULE>(out->handle))) {
+        err_("bound PPC refused staged plugin '%s'", path.c_str());
+        unstage_(*out);
+        return RAD_E_ABI;
+    }
+#if defined(BRL_BRT_PPC_TRACE)
+    if (auto* trace = w6_trace::current(set_->plugins); trace &&
+        (out->handle == GetModuleHandleW(nullptr) || !trace->verify([&] { return refs->observe(); }) ||
+         !trace->opened(path, out->handle))) {
+        trace->reject();
+        unstage_(*out);
+        return RAD_E_ABI;
+    }
+#endif
     if (const std::string missing = missing_host_imports(out->handle); !missing.empty()) {
         err_("plugin '%s' calls host functions this executable does not export (%s) -- refused; "
              "an executable that loads plugins exports the host ABI (brl_win_host_exports)",
@@ -258,11 +301,33 @@ int Registry::stage_(const std::string& path, Staged* out) {
         out->generic = out->info->kind == RAD_PLUGIN_KERNEL && gen() != 0;
     if (auto ug = dl_fn<RadPluginUsesGenericFn>(out->handle, "rad_plugin_uses_generic"))
         out->uses_generic = out->info->kind == RAD_PLUGIN_KERNEL && ug() != 0;
+#if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
+    if (auto* trace = w6_trace::current(set_->plugins)) {
+        if (!out->info->name || out->name != out->info->name) trace->reject();
+        trace->staged(out->handle, out->path, out->name, out->info->kind,
+                      out->reference, out->generic, out->uses_generic);
+        if (trace->failed) {
+            unstage_(*out);
+            return RAD_E_ABI;
+        }
+    }
+#endif
     return RAD_OK;
 }
 
 void Registry::unstage_(Staged& s) {
-    if (s.handle) dlclose(s.handle);
+#if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
+    if (auto* refs = w6_trace::references(set_->plugins); refs && s.handle) {
+        refs->release(s.handle, w6_trace::Phase::Rejected, dlclose);
+        s.handle = nullptr;
+    }
+#endif
+    if (s.handle) {
+        [[maybe_unused]] const int rc = dlclose(s.handle);
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+        if (auto* g = brl::brt::rank_images::active.load()) g->closed(s.handle, rc);
+#endif
+    }
     s.handle = nullptr;
     s.info = nullptr;
 }
@@ -630,6 +695,10 @@ int Registry::commit_(Staged& s, int order) {
         }
     }
 
+#if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
+    auto* refs = w6_trace::references(set_->plugins);
+    if (refs) refs->prepared(s.handle, p.close);
+#endif
     /* What the plugin declares, including ops an earlier plugin already fixed; schema_owner()
      * answers which plugin fixed an op. */
     p.n_schemas = n_declared_schemas;
@@ -638,7 +707,14 @@ int Registry::commit_(Staged& s, int order) {
     for (const RadQuantizerInfo* q : staged_quants) {
         set_->quants.push_back(QuantRow{ q, p.name });
         /* Register its decoder so every weight reader can decode its schemes. */
-        if (q->decode) enc_add_decoder(q->decode);
+        if (q->decode) {
+#if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
+            try { enc_add_decoder(q->decode); }
+            catch (...) { set_->quants.pop_back(); throw; }
+#else
+            enc_add_decoder(q->decode);
+#endif
+        }
     }
     const auto concurrent = dl_fn<RadKernelConcurrentFn>(s.handle, "rad_kernel_concurrent");
     const auto collective = dl_fn<RadKernelCollectiveFn>(s.handle, "rad_kernel_collective");
@@ -684,10 +760,24 @@ int Registry::commit_(Staged& s, int order) {
     RAD_DEBUG("plugin %d: %s %s (%s) -- %d kernels, %d schemas, %zu fat binaries, %s", order,
               p.name.c_str(), p.version.c_str(), p.path.c_str(), p.n_kernels, p.n_schemas,
               s.code_to - s.code_from, p.build_target.empty() ? "portable" : p.build_target.c_str());
+#if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
+    // Until insertion there is no registry entry to remove a free hook.
+    const auto hook = refs ? std::exchange(p.freed, nullptr) : nullptr;
+#endif
     if (p.freed) rad_dev_on_free(p.freed);
     const size_t new_idx = set_->plugins.size();
     set_->plugin_idx[p.name] = new_idx;
     set_->plugins.push_back(std::move(p));
+#if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
+    if (refs) {
+        refs->transfer(s.handle);
+        s.handle = nullptr;
+        if (hook) {
+            rad_dev_on_free(hook);
+            set_->plugins.back().freed = hook;
+        }
+    }
+#endif
     index_rows_();
     if (code_device_ >= 0) {
         rebuild_device_filter_(false);
@@ -857,6 +947,19 @@ bool Registry::row_runs_on_device(const KernelRow& r) const {
 Registry::Registry() : set_(std::make_shared<Set>()) {}
 
 std::unique_ptr<Registry> Registry::share() const {
+#if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
+    if (auto* refs = w6_trace::references(set_->plugins); refs && refs->blocked()) {
+        if (refs->draining || refs->lend != this || shared()) {
+            refs->result.failed = true;
+            return {};
+        }
+        refs->lend = nullptr; // one share from the process registry only
+    }
+    if (w6_trace::active) {
+        w6_trace::active->reject();
+        if (w6_trace::active->owner == &set_->plugins) return {};
+    }
+#endif
     auto r = std::unique_ptr<Registry>(new Registry(set_));
     r->code_device_ = code_device_;
     r->code_devices_ = code_devices_;
@@ -869,6 +972,16 @@ std::unique_ptr<Registry> Registry::share() const {
 }
 
 int Registry::load_plugin(const std::string& path, int order) {
+#if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
+    if (auto* refs = w6_trace::references(set_->plugins); refs && refs->blocked()) {
+        refs->result.failed = true;
+        return RAD_E_STATE;
+    }
+    if (w6_trace::active) {
+        w6_trace::active->reject();
+        return RAD_E_STATE;
+    }
+#endif
     if (shared()) {
         err_("%s: the plugin set is shared by a running engine; it is loaded once, before the first", path.c_str());
         return RAD_E_STATE;
@@ -896,6 +1009,17 @@ int Registry::load_dir(const std::string& dir, const std::vector<std::string>& h
 
 int Registry::load_dirs(const std::vector<std::string>& dirs,
                         const std::vector<std::string>& hierarchy) {
+#if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
+    if (auto* refs = w6_trace::references(set_->plugins); refs && refs->blocked()) {
+        refs->result.failed = true;
+        return RAD_E_STATE;
+    }
+    auto* const trace = w6_trace::current(set_->plugins);
+    if (trace) {
+        trace->begin(set_->plugins, scan_ || shared() || brl::brt::ppc_rank::active);
+        if (trace->failed) return RAD_E_STATE;
+    }
+#endif
     if (shared()) {
         err_("the plugin set is shared by a running engine; it is loaded once, before the first");
         return RAD_E_STATE;
@@ -919,6 +1043,8 @@ int Registry::load_dirs(const std::vector<std::string>& dirs,
             const std::string n = e->d_name;
 #if defined(_WIN32)
             if (!is_plugin_file(n)) continue;   /* Brilliance: *.dll */
+            // Keep the optional prefill override out of automatic discovery.
+            if (hierarchy.empty() && _stricmp(n.c_str(), "pearce_r4d.dll") == 0) continue;
 #else
             if (n.size() < 4 || n.compare(n.size() - 3, 3, ".so") != 0) continue;
 #endif
@@ -933,6 +1059,9 @@ int Registry::load_dirs(const std::vector<std::string>& dirs,
             const std::string stem = stem_of(f);
             auto at = std::find(stems.begin(), stems.end(), stem);
             if (at != stems.end()) {
+#if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
+                if (trace) trace->reject();
+#endif
                 RAD_INFO("plugin %s is shadowed by %s, which comes first on the search path",
                          f.c_str(), files[(size_t)(at - stems.begin())].c_str());
                 continue;
@@ -942,10 +1071,19 @@ int Registry::load_dirs(const std::vector<std::string>& dirs,
         }
     }
 
+#if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
+    if (trace && !trace->discovered(files)) return RAD_E_STATE;
+#endif
     std::vector<Staged> staged;
     for (const std::string& f : files) {
+#if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
+        if (trace && trace->failed) break;
+#endif
         Staged s;
         int st = stage_(f, &s);
+#if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
+        if (trace && st != RAD_OK) trace->reject();
+#endif
         if (st < 0) {
             if (first_error == RAD_OK) first_error = st;
             continue;
@@ -994,6 +1132,16 @@ int Registry::load_dirs(const std::vector<std::string>& dirs,
                 continue;
             }
             left_out += (left_out.empty() ? "" : ", ") + s.name;
+#if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
+            if (trace && s.handle) {
+                trace->filtering(s.handle, s.path, s.name);
+                const int status = w6_trace::references(set_->plugins)->release(
+                    s.handle, w6_trace::Phase::Filter, dlclose);
+                if (w6_trace::references(set_->plugins)->result.mapping_failed) trace->reject();
+                trace->closed(s.handle, status);
+                s.handle = nullptr;  // one release attempt, even on error
+            }
+#endif
             unstage_(s);
         }
         staged.swap(kept);
@@ -1052,7 +1200,19 @@ int Registry::load_dirs(const std::vector<std::string>& dirs,
             unstage_(staged[i]);
             continue;
         }
+#if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
+        if (trace && !trace->ready(staged[i].handle, staged[i].path, staged[i].name)) {
+            unstage_(staged[i]);
+            continue;
+        }
+#endif
         int st = commit_(staged[i], order);
+#if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
+        if (trace) {
+            if (st == RAD_OK) trace->committed(set_->plugins);
+            else trace->reject();  // includes a positive device decline
+        }
+#endif
         if (st < 0) {
             if (first_error == RAD_OK) first_error = st;
             continue;   /* refused, and the next plugin still gets its chance */
@@ -1065,6 +1225,9 @@ int Registry::load_dirs(const std::vector<std::string>& dirs,
         int st = check_complete();
         if (st < 0 && first_error == RAD_OK) first_error = st;
     }
+#if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
+    if (trace && !trace->end(first_error) && first_error == RAD_OK) return RAD_E_STATE;
+#endif
     return first_error;
 }
 
@@ -1121,6 +1284,28 @@ const std::vector<const KernelRow*>* Registry::rows_for(std::string_view op) con
 }
 
 void Registry::close() {
+#if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
+    if (w6_trace::active) {
+        w6_trace::active->reject();
+        // Defer even startup's failure cleanup until all stage frames unwind.
+        if (w6_trace::active->owner == &set_->plugins) return;
+    }
+    auto* refs = w6_trace::references(set_->plugins);
+    if (refs && refs->held) {
+        // Engine::~Engine closes its own share first. Only this exact
+        // object may detach, once, while the process registry retains it.
+        if (refs->detach != this || !shared()) {
+            refs->result.failed = true;
+            return;
+        }
+        refs->detach = nullptr;
+        refs = nullptr;
+    }
+    if (refs && std::exchange(refs->draining, true)) {
+        refs->result.failed = true;
+        return;
+    }
+#endif
     fini_instances();
     clear_selections();
     device_facts_ = Geometry{};
@@ -1133,6 +1318,9 @@ void Registry::close() {
     own_tune_ = TuneCache{};
     tp_group_ = -1;
     ar_windowed_ = 0;
+#if defined(_WIN32)
+    attempt_wgps_ = 0;
+#endif
     {
         std::lock_guard<std::mutex> lk(mu_);
         options_.reset();
@@ -1148,11 +1336,28 @@ void Registry::close() {
 #endif
     for (const QuantRow& q : set_->quants)
         if (q.info && q.info->decode) enc_remove_decoder(q.info->decode);
+#if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
+    // An interrupted commit may already have installed decoder callbacks.
+    // Only now may its module and the unstaged tail be released.
+    if (refs) refs->unwind(dlclose);
+#endif
     /* Reverse load order: a later plugin may depend on state an earlier one established. */
     for (auto it = set_->plugins.rbegin(); it != set_->plugins.rend(); ++it) {
         if (it->freed) rad_dev_off_free(it->freed);
+#if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
+        if (refs) {
+            try { if (it->close) it->close(); } catch (...) { refs->result.failed = true; }
+            refs->release(it->handle, w6_trace::Phase::Registered, dlclose);
+            continue;
+        }
+#endif
         if (it->close) it->close();
-        if (it->handle) dlclose(it->handle);
+        if (it->handle) {
+            [[maybe_unused]] const int rc = dlclose(it->handle);
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+            if (auto* g = brl::brt::rank_images::active.load()) g->closed(it->handle, rc);
+#endif
+        }
     }
     set_->plugins.clear();
     set_->plugin_idx.clear();

@@ -1,4 +1,4 @@
-/* hyv4flash_calib.h -- Hy4-flash's calibration taps (PLAN §4.1).
+/* hyv4flash_calib.h -- Hy4-flash's calibration taps.
  *
  * Two taps record a run (`radiance --calib-corpus FILE --calib-dir DIR`, docs/ARCHITECTURES.md):
  *

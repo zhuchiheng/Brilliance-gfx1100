@@ -49,13 +49,15 @@ struct VramHolders {
     /* This process's own use of the card, from the same counters at the same moment (0 where it
      * holds nothing there, or where `known` is false). Only vram_held_call reads it. */
     int64_t                 self = 0;
+    int64_t                 adapter = -1;  /* same-sample physical use, unknown if unavailable */
 };
 
 /* The cards' readings: Windows' counters (os::gpu_vram_holders), one per PCI address in `bdfs` (the
  * engine's spelling, dev_pci_address); every entry unknown elsewhere or for an empty address. */
 std::vector<VramHolders> read_vram_holders(const std::vector<std::string>& bdfs);
 
-int64_t vram_holders_total(const VramHolders& h);
+/* With a card capacity return the placement charge. Without it report raw attribution. */
+int64_t vram_holders_total(const VramHolders& h, int64_t capacity = 0);
 
 /* "T3 Code (Nightly).exe (pid 19340) 704.00 MiB, red-linkhold.exe (pid 4242) 16.00 MiB": largest
  * first, at most `most` named, the rest as "and N more (X)". "none" for an empty known reading,
@@ -74,7 +76,8 @@ std::string vram_holders_text(const VramHolders& h, size_t most = 6);
  *
  *   measured  capacity - free: what the free reading accounts for.
  *   own       this process's use, from the counters (VramHolders::self).
- *   others    every other process's use, from the counters.
+ *   others    process charges, bounded by adapter use less self plus counter slack where
+ *             available. Shared surfaces can be charged to many processes (#30).
  *
  * measured also holds a driver reserve no counter attributes to any process: on an idle R9700 the
  * free reading accounted for 1.04 GiB while the counters had this process at 183 MiB and the whole
@@ -103,10 +106,20 @@ struct VramHeldCall {
 };
 VramHeldCall vram_held_call(int64_t capacity, int64_t free, const VramHolders& h);
 
+/* Brilliance #29: RAD_E_NOMEM also covers host admission, pins and staging.
+ * Ordinary status returns (including RAD_TRY) carry no evidence of a VRAM shortage.
+ * Only the operation which ran out of card memory can supply that evidence. */
+struct StartupStatus {
+    int code;
+    bool vram_shortfall;
+    StartupStatus(int status, bool shortfall = false) : code(status), vram_shortfall(shortfall) {}
+};
+
 /* A start that ran out of VRAM on cards other processes hold memory on: one line naming them per
  * card and what to do (close them, move their graphics preference, or ask for a smaller cache with
  * --max-num-seqs or --max-model-len). "" when no serving card is known to hold any. */
-std::string vram_others_nomem_hint(const std::vector<int>& cards, const std::vector<std::string>& bdfs,
+std::string vram_others_nomem_hint(StartupStatus status, const std::vector<int>& cards,
+                                   const std::vector<std::string>& bdfs,
                                    const std::vector<VramHolders>& h);
 
 /* One process's growth between two readings of a card: its use now, and how much more than at the

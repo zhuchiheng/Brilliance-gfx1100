@@ -23,6 +23,51 @@
 #include "device/device.h"   /* Brilliance: dev_host_only, for BRILLIANCE_DEVICE=host */
 #include "device/list_cards.h"   /* Brilliance (issue #7): radiance --list-cards */
 #include "os/os.h"
+#include "brt/brt.h"   /* Brilliance (BRT W1): the process's runtime host */
+
+#if !defined(BRL_BRT_CARD_CLI)
+#include "brt/ppc_rank_win32.h"
+namespace bound_rank = brl::brt::ppc_rank;
+#include "brt/ppc_mailbox_win32.h"
+
+// The private rank owns the immutable packet through process teardown. The
+// release of Phase::Agreed publishes it to the declaration workers.
+extern "C" __declspec(dllexport) int32_t __cdecl
+brl_brt_ppc_check_mailbox_v1(const BrlBrtMailboxV1* e) noexcept {
+    auto* a = bound_rank::active.get();
+    if (!a) return -1;
+    try {
+        auto* ctl = rad::ppc::link_ctl();
+        const auto live = [&] {
+            return a->phase.load(std::memory_order_acquire) == bound_rank::Launch::Phase::Agreed &&
+                   !a->rejected.load() && ctl && ctl->on() && ctl->header() &&
+                   !ctl->aborted() && !ctl->stopped() && !rad::ppc::link_stop_requested() &&
+                   !rad::ppc::link_abort_requested() &&
+                   WaitForSingleObject(a->supervisor.get(), 0) == WAIT_TIMEOUT;
+        };
+        brl::brt::ppc_launch::Descriptor now{};
+        if (live() && bound_rank::requested() &&
+            brl::brt::ppc_launch::snapshot(*ctl, now) == bound_rank::Error::Ok &&
+            !std::memcmp(&now, &a->packet, sizeof now) &&
+            bound_rank::valid_join(a->packet, ctl->rank(), ctl->world(), GetCurrentProcessId(), e) &&
+            live()) {
+            char message[64];
+            std::snprintf(message, sizeof message, "mailbox=%lld accepted",
+                          static_cast<long long>(e->ordinal));
+            a->receipt(message);
+            return 0;
+        }
+    } catch (...) {}
+    a->rejected.store(true);
+    return -1;
+}
+#endif
+
+#if defined(BRL_BRT_CARD_CLI)
+// Linked only into win/tests' explicit HIP qualification executable.
+bool brt_card_cli_init();
+int brt_card_cli_run(const std::string& path);
+#endif
 
 #include <cstdlib>
 #endif
@@ -40,15 +85,14 @@ int refuse_flags(int argc, char** argv) {
 
 }  // namespace
 
-#if defined(_WIN32)
-/* Brilliance: radiance's main, entered through the main() at the end of this file, which runs it
- * as a Windows service when the command line says --service (win/os/service.h). */
+#if defined(BRL_BRT_CARD_CLI)
 static int radiance_main(int argc, char** argv) {
 #else
-int main(int argc, char** argv) {
+static int radiance_main(int argc, char** argv, rad::ppc::RankLink& rank_link) {
 #endif
     std::string path;
     int first_arg = 1;
+#if !defined(BRL_BRT_CARD_CLI)
 #if defined(_WIN32)
     int estimate_bus = -1;
     // This entry point accepts exactly one plan invocation. Never reparse it as a server command.
@@ -77,7 +121,9 @@ int main(int argc, char** argv) {
     bool machine_report = false, json = false;
     std::string advise_dir;   /* Brilliance, PPC-1 ppc6: --ppc-advise DIR (core/ppc/advise.h) */
     int ppc_rank = -1;   /* Brilliance, PPC-1: --ppc-rank r, a job's rank process (core/ppc/job.h) */
+#endif
     for (int i = first_arg; i < argc; ++i) {
+#if !defined(BRL_BRT_CARD_CLI)
         /* Brilliance, PPC-1 (core/ppc/supervise.h): the supervisor's probe child names the cards;
          * the advisor's machine report reads RAM and the cards' budgets with no GPU touched. */
         if (!std::strcmp(argv[i], "--ppc-probe")) return rad::ppc::probe_main();
@@ -100,9 +146,15 @@ int main(int argc, char** argv) {
         }
         if (!std::strcmp(argv[i], "--check")) { check = true; continue; }
         if (!std::strcmp(argv[i], "--plan-only")) { plan_only_flag = true; continue; }
+#endif
         if (!std::strcmp(argv[i], "--config") && i + 1 < argc && path.empty()) { path = argv[++i]; continue; }
         return refuse_flags(argc, argv);
     }
+#if defined(BRL_BRT_CARD_CLI)
+    // Use the parsed path once. The attempt owns Fleet validation inside
+    // the provisional session, before dispatch or plugin loading.
+    return brt_card_cli_run(path);
+#else
     if (machine_report && path.empty()) return rad::ppc::machine_report_main(json, stdout);
     if (!advise_dir.empty() && path.empty()) {
         RAD_ERR("--ppc-advise DIR needs --config FILE (the profile the figures in DIR were planned from)");
@@ -138,6 +190,14 @@ int main(int argc, char** argv) {
 #endif
 
     rad::fleet::FleetConfig fleet;
+#if defined(_WIN32)
+    if (bound_rank::active) {
+        if (!bound_rank::active->load(path, ppc_rank, fleet)) {
+            RAD_ERR("process-per-card: bound rank %d could not freeze its launch inputs", ppc_rank);
+            return 2;
+        }
+    } else
+#endif
     if (rad::fleet::load(path, &fleet) != RAD_OK) return 2;
     if (fleet.log_set) rad::log_set_level(fleet.log);
 
@@ -174,6 +234,8 @@ int main(int argc, char** argv) {
             return 2;
         }
         c.plan_only = true;
+        c.plan_profile_label = path.substr(path.find_last_of("/\\") + 1);
+        c.plan_estimate_bus = estimate_bus;   /* the plan report's command and card (rad_core.h) */
         return rad::fleet::run(fleet, estimate_bus);
     }
 #endif
@@ -196,6 +258,27 @@ int main(int argc, char** argv) {
         const bool ppc = rad::ppc::ppc_wanted(c0.process_per_card, std::getenv(rad::ppc::kEnvPpc), &said, &bad);
         if (!bad.empty()) RAD_WARN("%s", bad.c_str());
         const bool rank_process = std::getenv(rad::ppc::kEnvRank) != nullptr;
+#if defined(_WIN32)
+        if (ppc_rank >= 0 && ppc && !check && !rank_process) {
+            RAD_ERR("process-per-card: refusing supervisor dispatch for an incomplete rank invocation");
+            return 2;
+        }
+        if (bound_rank::active && (!ppc || !rank_process || !bad.empty() ||
+            !bound_rank::active->current() || ppc_rank != bound_rank::active->facts.rank)) {
+            RAD_ERR("process-per-card: bound rank settings changed before joining");
+            return 2;
+        }
+#endif
+#if defined(_WIN32) && !defined(BRL_BRT_CARD_CLI)
+        if (check && ppc && !rank_process && bad.empty() && fleet.models.size() == 1 &&
+            fleet.virtuals.empty()) {
+            auto effective = c0;
+            effective.process_per_card = true;
+            if (bound_rank::eligible(effective) &&
+                brl::brt::ppc_identity::detail::supports_binding(effective))
+                std::puts("brilliance-runtime: bound-ppc");
+        }
+#endif
         if (ppc && check)
             RAD_INFO("%s: process-per-card on (%s): a supervisor and %d rank processes; job pin limit %s",
                      path.c_str(), said.c_str(), c0.tp,
@@ -232,11 +315,25 @@ int main(int argc, char** argv) {
                         rad::ppc::kEnvJob);
                 return 2;
             }
-            if (const int ls = rad::ppc::link_start(job, ppc_rank, fleet.models[0].cfg.tp); ls < 0) {
+            if (const int ls = rank_link.start(job, ppc_rank, fleet.models[0].cfg.tp); ls < 0) {
                 RAD_ERR("process-per-card: rank %d could not join job %s: %s", ppc_rank, job,
                         rad_strerror(ls));
                 return 2;
             }
+#if defined(_WIN32)
+            auto* ctl = rad::ppc::link_ctl();
+            if (!ctl) return 2;
+            if (auto* launch = bound_rank::active.get()) {
+                const auto e = launch->join(*ctl, fleet);
+                if (e != bound_rank::Error::Ok) {
+                    bound_rank::fail(*ctl, "descriptor", e);
+                    return 2;
+                }
+            } else if (ctl->header()->launch_bytes.load(std::memory_order_acquire)) {
+                bound_rank::fail(*ctl, "unbound descriptor", bound_rank::Error::Implementation);
+                return 2;
+            }
+#endif
         }
         if (ppc_rank > 0 && !check) {
             rad::Config fc = fleet.models[0].cfg;
@@ -251,6 +348,10 @@ int main(int argc, char** argv) {
                 RAD_INFO("--plan-only: rank %d stopped before loading (admitted)", ppc_rank);
                 return 0;
             }
+            /* Record the start before leaving. The supervisor still posts the abort on exit.
+             * A cancelled peer is already leaving because of the job's stop or abort. */
+            if (fs < 0 && fs != RAD_E_CANCELLED)
+                if (auto* ctl = rad::ppc::link_ctl()) ctl->post_error(fs, rad::ppc::kStartStep);
             if (fs >= 0) fs = follower.follow();
             if (fs < 0 && fs != RAD_E_CANCELLED)
                 RAD_ERR("process-per-card: rank %d stopped: %s", ppc_rank, rad_strerror(fs));
@@ -386,32 +487,136 @@ int main(int argc, char** argv) {
     fflush(nullptr);
     std::_Exit(rc != 0 ? 1 : 0);
 #endif
+#endif  // BRL_BRT_CARD_CLI
 }
 
+#if !defined(BRL_BRT_CARD_CLI)
+static int radiance_entry(int argc, char** argv) {
 #if defined(_WIN32)
+    const bool bound = bound_rank::requested();
+#endif
+    return rad::ppc::run_rank_entry([&](rad::ppc::RankLink& link) {
+#if defined(_WIN32)
+        if (bound) {
+            if (bound_rank::command(argc, argv) && !bound_rank::active &&
+                !std::getenv("BRILLIANCE_DEVICE")) {
+                bound_rank::active = std::make_unique<bound_rank::Launch>();
+                const int rc = radiance_main(argc, argv, link);
+                const auto& launch = *bound_rank::active;
+                if (rc == 0 && (launch.phase != bound_rank::Launch::Phase::Agreed ||
+                                launch.rejected.load() || !launch.mapping.complete())) {
+                    RAD_ERR("process-per-card: incomplete bound agreement or container release");
+                    return 1;
+                }
+                if (rc == 0) launch.receipt("released");
+                return rc;
+            }
+            RAD_ERR("process-per-card: invalid bound rank invocation");
+            return 2;
+        }
+#endif
+        return radiance_main(argc, argv, link);
+    }, [&](rad::ppc::Ctl* ctl) {
+#if defined(_WIN32)
+        if (bound) {
+            RAD_ERR("process-per-card: bound rank startup exception");
+            if (ctl) bound_rank::fail(*ctl, "exception", bound_rank::Error::Incomplete);
+            return;
+        }
+#endif
+        if (!ctl && !std::getenv(rad::ppc::kEnvRank)) throw;
+        RAD_ERR("process-per-card: rank startup exception");
+    });
+}
+#endif
+
+#if !defined(_WIN32)
+int main(int argc, char** argv) {
+    return radiance_entry(argc, argv);
+}
+#else
+/* Brilliance (BRT W1, win/brt/brt.h): radiance_main inside the process's one runtime host. The
+ * host starts before anything can reach the device -- on the console, on a service's thread once
+ * its --env-from-file values are set, and in every process-per-card rank (the same entry) -- so
+ * a stale implementation override is refused here, exit 2, before any device or model work. The host stops at every return;
+ * a stop is safe to repeat. Nothing here runs per request or per token. */
+static int radiance_hosted(int argc, char** argv) {
+    std::string why;
+    if (!brl::brt::process_bootstrap("radiance", &why)) {
+        RAD_ERR("%s", why.c_str());
+        brl::brt::process_stop();
+        return 2;
+    }
+#if defined(BRL_BRT_CARD_CLI)
+    // No probe, rank, supervisor or other verb may run in this image.
+    // On dispatch the attempt owns stop, including its post-stop ledger check.
+    if (argc == 3 && !std::strcmp(argv[1], "--config") && *argv[2]) {
+        try { return radiance_main(argc, argv); }
+        catch (...) {}  // keep parser exceptions off the observation channel
+    }
+    brl::brt::process_stop();
+    return 2;
+#else
+    struct HostStop {
+        ~HostStop() { brl::brt::process_stop(); }
+    } host_stop;
+    return radiance_entry(argc, argv);
+#endif
+}
+
+#if !defined(BRL_BRT_CARD_CLI)
+/* Brilliance (BRT W1): `radiance --list-cards` is its own process entry and asks the HIP runtime
+ * directly (win/device/list_cards.cpp), not through dispatch's gate, so its host starts here,
+ * before the command line is read and before any HIP call. A stale override
+ * exits 2 before writing the card list to stdout or to a file. */
+static int list_cards_hosted(int argc, char** argv) {
+    std::string why;
+    if (!brl::brt::process_bootstrap("radiance --list-cards", &why)) {
+        std::fprintf(stderr, "%s\n", why.c_str());
+        std::fflush(stderr);
+        brl::brt::process_stop();
+        return 2;
+    }
+    const int rc = rad::list_cards_main(argc, argv);
+    brl::brt::process_stop();
+    return rc;
+}
+#endif
+
 /* Brilliance: `radiance --service NAME --config FILE ...` is what the Service Control Manager
  * starts; it runs radiance_main on the service's thread and turns a service stop into the drain
  * Ctrl-Break starts (win/SERVICE.md). Every other command line is radiance_main's, unchanged. */
 int main(int argc, char** argv) {
+#if defined(BRL_BRT_CARD_CLI)
+    // Isolate diagnostics and arm the native monitor even before bootstrap.
+    // The shared attempt applies process_init once after the lease checks.
+    if (!brt_card_cli_init()) return 2;
+#else
+    if (bound_rank::requested() && !bound_rank::command(argc, argv)) {
+        std::fputs("process-per-card: bound launch requires --config FILE --ppc-rank N\n", stderr);
+        return 2;
+    }
     /* Brilliance (issue #7): the native calls win\tools\stop-server.ps1, serve.ps1's card probe
      * and serve.ps1 -Install used to compile into PowerShell (Add-Type), which antivirus heuristics
      * flag in the package. Each is the whole command line's first word and runs before anything
-     * else here: no priority change, no service, no engine. */
+     * else here: no priority change, no service, no engine. --list-cards alone reaches the device,
+     * so it alone starts the runtime host first (list_cards_hosted); the other two touch no card. */
     if (argc >= 2) {
         const int i = 1;
         if (!std::strcmp(argv[i], "--send-ctrl-break")) return rad::os::send_ctrl_break_main(argc, argv);
-        if (!std::strcmp(argv[i], "--list-cards")) return rad::list_cards_main(argc, argv);
+        if (!std::strcmp(argv[i], "--list-cards")) return list_cards_hosted(argc, argv);
         if (!std::strcmp(argv[i], "--service-config")) return rad::os::service_config_main(argc, argv);
     }
     /* process_init's W lines through the logger, so the startup report's FINDINGS counts them. */
     rad::os::set_log_sink(&rad::log_line_at);
     /* A service runs process_init itself, once its --env-from-file values are set: its
      * BRILLIANCE_PRIORITY and BRILLIANCE_CPUS count, and what they did goes to its log. */
-    if (rad::os::service_wanted(argc, argv)) return rad::os::service_main(argc, argv, radiance_main);
+    if (rad::os::service_wanted(argc, argv)) return rad::os::service_main(argc, argv, radiance_hosted);
     /* Above Normal priority, power throttling off, a 1 ms timer (os.h), before anything starts:
      * the HIP runtime's own submit threads inherit the class, and a build or test run beside the
      * server at Normal then cannot starve them. */
     rad::os::process_init();
-    return radiance_main(argc, argv);
+#endif
+    return radiance_hosted(argc, argv);
 }
 #endif

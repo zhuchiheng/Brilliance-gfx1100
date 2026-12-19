@@ -79,6 +79,7 @@ struct AttnQsaKTQ {
     KtqDenseWeight wt_qg{}, wt_k{}, wt_v{}, wt_o{};
     LinearQ        qg_lin{}, k_lin{}, v_lin{}, o_lin{};
     KtqAq          aq_in{}, aq_o{}, aq_o_sig{};
+    KtqI8In        i8_in{}, i8_o{};
     QuantAct       q_gate{};
 
     rad_op  op_qg = 0, op_kp = 0, op_vp = 0, op_qkv_multi = 0;
@@ -221,6 +222,8 @@ inline int AttnQsaKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
 
         RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "none", 0.0, 0.0, g.act_dtype,
                                    {&wt_qg, &wt_k, &wt_v}, w.aq, w.h.x, 0, 0, 0));
+        RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.attn_in", l), g.max_tok, g.n_embd, w.h.x,
+                                   {&wt_qg, &wt_k, &wt_v}));
         op_qg = decl_ktq_proj(b, g.max_tok, qg_dim, g.n_embd, g.dtype, wt_qg, w.h.x, w.qg,
                               &aq_in, KtqAq::plane_of({&wt_qg, &wt_k, &wt_v}, &wt_qg));
         op_kp = decl_ktq_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, wt_k, w.h.x, w.k,
@@ -420,6 +423,8 @@ inline int AttnQsaKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                 }
             }
         }
+        RAD_ARCH_TRY(i8_o.declare(b, nm.f("blk.%d.attn_o", l), g.max_tok, q_dim, w.attn.x,
+                                  {&wt_o}));
         const KtqAq* aq_site = aq_o.op ? &aq_o : (aq_o_sig.op ? &aq_o_sig : nullptr);
         op_o = decl_ktq_proj(b, g.max_tok, g.n_embd, q_dim, g.dtype, wt_o, w.attn.x, w.h.x,
                              aq_site, 0);
@@ -481,6 +486,7 @@ inline void AttnQsaKTQ::store_kv(RadCtx* c, const RadBatch* batch) const {
         v_lin.step(c, w.h, w.v, T);
     } else {
         const KtqAq* aqi = aq_in.issue(c, T);
+        i8_in.issue(c, T);
         issue_ktq_proj(c, op_kp, T, wt_k, w.h.x, w.k, aqi);
         issue_ktq_proj(c, op_vp, T, wt_v, w.h.x, w.v, aqi);
     }
@@ -520,6 +526,7 @@ inline void AttnQsaKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         }
     } else {
         const KtqAq* aqi = aq_in.issue(c, T);
+        i8_in.issue(c, T);
         if (T <= kv_first_rows && batch->phase == RAD_PHASE_DECODE) {
             issue_ktq_proj(c, op_kp, T, wt_k,  w.h.x, w.k,  aqi);
             issue_ktq_proj(c, op_vp, T, wt_v,  w.h.x, w.v,  aqi);
@@ -668,6 +675,7 @@ inline void AttnQsaKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                                         brow_slice(w.gate, p0, pn, qw),
                                         brow_slice(w.attn.x, p0, pn, qw));
                     }
+                    i8_o.issue_rows(c, p0, pn);
                     issue_ktq_proj_rows(c, op_o, pn, p0, wt_o, w.attn.x, qw,
                                         w.h.x, g.n_embd, aqo);
                 }
@@ -784,6 +792,7 @@ inline void AttnQsaKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             if (!aqo)
                 RAD_ISSUE(c, op_gate, brows(w.attn.x, T), brows(w.gate, T), brows(w.attn.x, T));
         }
+        i8_o.issue(c, T);
         if (side) side->at(2);
         issue_ktq_proj(c, op_o, T, wt_o, w.attn.x, w.h.x, aqo);
     }

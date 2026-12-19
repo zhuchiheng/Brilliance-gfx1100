@@ -56,6 +56,14 @@
   Runs in this console by default, so Ctrl-C stops it the way the engine expects: it drains and
   exits. Nothing here kills a server.
 
+  THE FIRST START of an unpacked copy waits while Windows Security checks the new files (about two to
+  three minutes on a busy machine, once; later starts take seconds). When that start has shown nothing
+  new in this console for 20 s, one line says so; it is recorded in user\first-start.txt once the
+  server listens, and later starts never say it. Not in a log (-Background), a redirected output,
+  -Check, -WhatIf, -Advise or a service. If that start is still silent at 120 s, radiance's own
+  startup report says Windows Security is still checking the new files instead of asking for a
+  report. libexec\brilliance\settings.ps1 has the details.
+
   ON THE CPU (-Cpu): radiance serves with no GPU at all, at host speed, on the profile as it is
   with three settings over it: BRILLIANCE_DEVICE=host (the host backend, the HIP runtime never asked
   for a device, and HIP_VISIBLE_DEVICES=-1 besides), server.kernels libavx,libref (the CPU kernels;
@@ -171,8 +179,9 @@
   -Install, go into the service's environment beside the cards.
 
   AS A SERVICE (docs/SERVICE.md in the ZIP has the whole story and the qualification steps). -Install copies the
-  profile as it is to %ProgramData%\Brilliance\<Name>\<Name>.yaml (the file to edit before a
-  reload; the profile itself is not read again) and registers the service <Name>
+  profile to %ProgramData%\Brilliance\<Name>\<Name>.yaml (the experimental DeepSeek expert
+  profile path becomes absolute in this copy). Edit that YAML before a reload. The original is
+  not read again. -Install registers the service <Name>
   (default Brilliance-<profile>) to run, as LocalSystem,
       radiance.exe --service <Name> --config <that YAML> [--env-from-file VAR=<key file>]
   with a delayed automatic start (-Manual: on demand), and its log beside the YAML. -ApiKey env:NAME
@@ -221,8 +230,9 @@
 #>
 [CmdletBinding()]
 param(
-  # Required, except with -Update (UPDATING above).
+  # Omit the profile with -Model to use the local one-card defaults.
   [Parameter(Position = 0)][string]$Profile = '',
+  [ValidatePattern('^[a-z][a-z0-9_-]{0,47}$')][string]$Plugin = '',
   # Comma-separated PCI bus numbers (decimal, as Windows shows them) and HIP indices. Typed in a
   # PowerShell window, -Bus 3,9 arrives as an array; through powershell -File, as one string "3,9".
   # Both are taken, and joined below.
@@ -269,6 +279,9 @@ param(
   [string]$AdviseDir = '',
   # Desktop only: plan one local model on the explicit PCI bus, with no listener.
   [string]$EstimateDir = '',
+  # Desktop uses the launcher's actual card selection before stopping a running server.
+  [switch]$SwitchCheck,
+  [long]$DesktopGeneration = -1,
   # UPDATING (above): the newest release, or with -Rollback the previous version.
   [switch]$Update,
   [switch]$Rollback,
@@ -284,11 +297,17 @@ param(
 $Bus = $Bus -join ','
 $Device = $Device -join ','
 $ErrorActionPreference = 'Stop'
+if ($SwitchCheck -and (-not $Check -or $Cpu -or $Background -or $Fetch)) {
+  throw '-SwitchCheck requires a local GPU profile with -Check.'
+}
+if ($DesktopGeneration -ge 0 -and (-not $Background -or -not $Log)) {
+  throw '-DesktopGeneration requires -Background and a private launch log.'
+}
 $estimating = $PSBoundParameters.ContainsKey('EstimateDir')
 if ($estimating) {
-  $other = @($PSBoundParameters.Keys | Where-Object { $_ -notin 'EstimateDir', 'Profile', 'Model', 'Bus', 'Draft', 'Exe', 'NoPrompt' })
+  $other = @($PSBoundParameters.Keys | Where-Object { $_ -notin 'EstimateDir', 'Profile', 'Plugin', 'Model', 'Bus', 'Draft', 'Exe', 'NoPrompt' })
   $estimateBus = $Bus -join ','
-  if ($other.Count -or -not $EstimateDir -or -not $Profile -or -not $Model -or $estimateBus -notmatch '^[0-9]{1,3}$' -or
+  if ($other.Count -or -not $EstimateDir -or -not $Model -or $estimateBus -notmatch '^[0-9]{1,3}$' -or
       [int]$estimateBus -gt 255 -or ($Draft -and $Draft -ne 'off')) {
     throw 'GPU memory estimation takes a profile, a local model and one explicit decimal PCI bus.'
   }
@@ -331,6 +350,11 @@ $settingsLib = @((Join-Path $PSScriptRoot 'libexec\brilliance\settings.ps1'), (J
   Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 if (-not $settingsLib) { throw "no libexec\brilliance\settings.ps1 beside this script ($PSScriptRoot)" }
 . $settingsLib
+# THE RUNTIME SELECTOR (settings.ps1, Assert-BrlSelector): read here, once, before this command can start
+# any radiance process (the card probe, --check, the server, a service's check), and refused here, with
+# radiance's own reason, when radiance would refuse it. Each later start reads it again (Get-HipDevices,
+# Set-RunEnv). -Uninstall (sc.exe only) and -Show (prints the settings) start none and are not refused.
+if (-not ($Uninstall -or $Show)) { Assert-BrlSelector }
 function Get-UserDir {
   $leaf = Split-Path -Leaf $PSScriptRoot
   $parent = Split-Path -Parent $PSScriptRoot
@@ -359,6 +383,15 @@ $eff = Get-BrlEffective $settings @{ ModelDir = $ModelDir; Port = $(if ($Port -g
 $fromSettings = New-Object System.Collections.Generic.List[string]
 $settingsFrom = @{}
 $secretEnv = @{}
+if (-not $Profile -and $Model -and -not $Setup -and -not $Show) {
+  if ($Fetch -or $ModelName -or $Draft -and $Draft -ne 'off' -or $Sidecar -or $Install -or $Uninstall) {
+    throw 'For companion files, downloads or a service, choose a profile.'
+  }
+  if ([IO.Path]::GetExtension($Model) -ne '.rad' -or -not (Test-Path -LiteralPath $Model -PathType Leaf)) {
+    throw 'Without a profile, -Model requires an existing local .rad file.'
+  }
+  $Profile = Join-Path (Split-Path -Parent $settingsLib) 'native-local.yaml'
+}
 if (-not $Profile -and $eff.profile_default.Value) { $Profile = $eff.profile_default.Value; $fromSettings.Add("profile $Profile (settings.json)") }
 if ($Port -le 0 -and $eff.port.Source -eq 'settings.json') { $Port = [int]$eff.port.Value; $settingsFrom['BRILLIANCE_SERVER_PORT'] = 'settings.json'; $fromSettings.Add("port $Port (settings.json)") }
 if (-not $Listen -and $eff.listen.Source -eq 'settings.json') { $Listen = $eff.listen.Value; $settingsFrom['BRILLIANCE_SERVER_HOST'] = 'settings.json'; $fromSettings.Add("listen $Listen (settings.json)") }
@@ -380,7 +413,7 @@ if (-not $ModelDir) {
   if ($eff.model_dir.Source -eq 'settings.json') { $settingsHfCache = $eff.model_dir.Value; $fromSettings.Add("model folder $settingsHfCache (settings.json)") }
   elseif ($eff.model_dir.Source -eq 'BRILLIANCE_HF_CACHE') { $fromSettings.Add("model folder $($eff.model_dir.Value) (BRILLIANCE_HF_CACHE)") }
 }
-if (-not $Profile) { throw 'name a profile: .\serve.ps1 <profile> (the names are in profiles\), or -Update, or -Setup (which can save a default profile)' }
+if (-not $Profile) { throw 'give -Model <local.rad> or name a profile: .\serve.ps1 <profile> (the names are in profiles\), or -Update, or -Setup (which can save a default profile)' }
 
 $service = $Install -or $Uninstall
 if ($Install -and $Uninstall) { throw '-Install and -Uninstall: one at a time' }
@@ -627,6 +660,7 @@ if ($Uninstall) {
 
 # ===================================================================================== the profile
 # The package (bin\ beside this script) or the source tree (build-win\hip\bin above win\).
+$packageEngine = -not $Exe -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'MANIFEST.json') -PathType Leaf)
 if ($Exe) {
   if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw "-Exe ${Exe}: no such file" }
   $exePath = (Resolve-Path -LiteralPath $Exe).Path
@@ -649,6 +683,9 @@ $inklingInstead = "StillDeadcode/inkling-2-mini-iq4r-v4 (the file inkling-2-mini
 $q27Instead = "StillDeadcode/qwen3.8-27b-iqr-v4: qwen3.8-27b-iq4r-l-v4.rad (17.42 GiB) with the profile qwen27-preview (.\serve.ps1 qwen27-preview -Fetch -Bus <bus>), or qwen3.8-27b-iq8r-v4.rad (27.58 GiB) with qwen27-iq8r-1card or qwen27-iq8r-2card"
 $fnInstead = "StillDeadcode/qwen3.8-next-flash-iqr-v4 (qwen3.8-next-flash-iqr-v4.rad, 113.32 GiB) with the profile flashnext-2card or flashnext-4card"
 $deprecatedModels = @(
+  @{ Files = @('deepseek-v4.1-flash-1017-ud-iq1_s-dspark-q8_0.rad'); Repos = @('dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad'); Act = 'warn'
+     What = 'the deprecated DeepSeek-V4.1-Flash-1017 UD-IQ1_S container'
+     Instead = 'Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD (deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad) and deepseek41-1214-minja.jinja with deepseek41-2card or deepseek41-4card-wave4' }
   @{ Files = @('inkling-2-mini-iq8r.rad'); Repos = @('StillDeadcode/inkling-2-mini-iq8r'); Act = 'refuse'; Since = '0.3.2 (Radiance 2.3)'
      What = "Inkling 2 Mini IQ8R (StillDeadcode/inkling-2-mini-iq8r: int8 routed experts)"; Instead = $inklingInstead }
   @{ Files = @('inkling2-mini-i8-vl-dspark.rad'); Repos = @('gostar77/inkling2-mini-i8-dspark-radiance'); Act = 'refuse'; Since = '0.3.2 (Radiance 2.3)'
@@ -674,7 +711,7 @@ $deprecatedModels = @(
      What = 'a .rad container of an older format version (this build reads version 2 only)'; Instead = "the model's current container from its repository, or a fresh conversion with bin\rad-convert.exe" }
   @{ Files = @('deepseek-v4.1-flash-1017-exl3-2.25bpw.rad'); Repos = @('mikoskinen/DeepSeek-V4.1-Flash-1017-exl3-2.25bpw-rad'); Act = 'refuse'; Since = '0.3.3 (Radiance 2.4)'
      What = "mikoskinen's EXL3 DeepSeek-V4.1-Flash-1017 container (mikoskinen/DeepSeek-V4.1-Flash-1017-exl3-2.25bpw-rad: its routed experts use radiance-exl3's format-14 encoding, which Radiance 2.4 removed)"
-     Instead = 'dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad (deepseek-v4.1-flash-1017-ud-iq1_s-dspark-q8_0.rad, 257.85 GiB) with deepseek41-2card or deepseek41-4card' }
+     Instead = 'Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD (deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad, 251.94 GiB) with deepseek41-2card or deepseek41-4card-wave4' }
 )
 # The profiles this release no longer ships, by name, and what replaces each.
 $removedProfiles = @{
@@ -685,8 +722,11 @@ $old022 = "is a Brilliance 0.2.2 profile; 0.2.2's containers do not load in this
 foreach ($n in 'qwen3.8-27b-exl3', 'qwen3.8-27b-fp8', 'qwen3.8-27b-iq8r') { $removedProfiles[$n] = "it $old022 Use instead $q27Instead." }
 foreach ($n in 'flashnext', 'flashnext-standard', 'flashnext-uncensored') { $removedProfiles[$n] = "it $old022 Use instead StillDeadcode/qwen3.8-next-flash-iqr-v4 (113.32 GiB) with the profile flashnext-2card (two cards)." }
 foreach ($n in 'flashnext-tp4', 'flashnext-tp2x2') { $removedProfiles[$n] = "it $old022 Use instead StillDeadcode/qwen3.8-next-flash-iqr-v4 (113.32 GiB) with the profile flashnext-4card (four cards)." }
-$removedProfiles['deepseek41'] = "it $old022 Use instead the profile deepseek41-2card, with dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad (deepseek-v4.1-flash-1017-ud-iq1_s-dspark-q8_0.rad)."
-foreach ($n in 'deepseek41-tp4', 'deepseek41-tp2x2') { $removedProfiles[$n] = "it $old022 Use instead the profile deepseek41-4card, with dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad (deepseek-v4.1-flash-1017-ud-iq1_s-dspark-q8_0.rad)." }
+$removedProfiles['deepseek41'] = "it $old022 Use instead the profile deepseek41-2card, with Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD (deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad)."
+foreach ($n in 'deepseek41-4card', 'deepseek41-4card-heat', 'deepseek41-4card-b32') {
+  $removedProfiles[$n] = 'The 16 GiB DeepSeek pool was retired. Choose deepseek41-4card-wave4 (44 GiB, DSpark) or deepseek41-4card-heat36 (36 GiB, BF16).'
+}
+foreach ($n in 'deepseek41-tp4', 'deepseek41-tp2x2') { $removedProfiles[$n] = "it $old022 Use instead the profile deepseek41-4card-wave4, with Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD (deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad)." }
 $removedProfiles['glm53-flash-tp4'] = "it $old022 GLM-5.3-Flash is served from glm53-flash-iqr-v4.rad (animusnull/glm-5.3-flash-iqr-v4) with the profile glm53-flash-4card."
 $removedProfiles['gemma4-26b-a4b-fp8'] = "it $old022 There is no Gemma 4 26B-A4B profile; the profiled Gemma 4 models are gemma4-31b-1card and gemma4-12b-1card."
 # The profiles removed in 0.4.1, measurement variants and duplicates whose models still load: name =
@@ -817,6 +857,13 @@ function Find-BrlProfile([string]$Name) {
   if (Test-Path -LiteralPath $packaged -PathType Leaf) { return $packaged }
   $red = Join-Path $PSScriptRoot "profiles\red\$Name.yaml"
   if (Test-Path -LiteralPath $red -PathType Leaf) { return $red }
+  # Only these opt-in names also work without the experimental\ prefix.
+  if ($Name -in 'deepseek41-2card-wave4', 'deepseek41-4card-pool36', 'deepseek41-2card-pearcenator', 'deepseek41-4card-pearcenator',
+                'nemochonk-nano-ktq-2card', 'nemochonk-flash-4card',
+                'nemochonk-nano-ktq-2card-mtp', 'nemochonk-flash-4card-mtp') {
+    $experiment = Join-Path $PSScriptRoot "profiles\experimental\$Name.yaml"
+    if (Test-Path -LiteralPath $experiment -PathType Leaf) { return $experiment }
+  }
 }
 
 $yaml = if (Test-Path -LiteralPath $Profile -PathType Leaf) { $Profile } else { Find-BrlProfile $Profile }
@@ -844,6 +891,38 @@ if (-not $yaml) {
 $yaml = (Resolve-Path $yaml).Path
 
 $lines = [IO.File]::ReadAllLines($yaml)
+
+# Match the settings, since Desktop can copy the profile under another name.
+if (($lines -match '^\s+deepseek-v4\.1-flash:\s*$') -and ($lines -match '^\s+tp:\s*4\s*$') -and
+    ($lines -match '^\s+host-pool-mib:\s*(36864|45056)\s*$')) {
+  if ($lines -match '^\s+host-pool-mib:\s*45056\s*$') {
+    Write-Host 'DeepSeek TP4 44 GiB host pool. Allow 90 GiB available RAM.'
+  } else {
+    Write-Host 'DeepSeek TP4 36 GiB host pool. Allow 98 GiB available RAM.'
+  }
+}
+
+# This routing profile ships with the YAML. Check it before any model transfer.
+# Desktop writes the absolute path in a tuned copy. Fleet resolves the original beside its YAML.
+$dsExpertLine = $null
+foreach ($line in $lines) {
+  if ($line -match '^\s+expert-profile:\s*"?((?:\.\.?/|[A-Za-z]:/.*/)ds41-1214-live-expert-profile-43l\.json)"?\s*$') {
+    $expertPath = $Matches[1]
+    if (-not [IO.Path]::IsPathRooted($expertPath)) {
+      $dsExpertLine = $line
+      $expertPath = [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $yaml) $expertPath))
+    }
+    Write-Host "serve: using the DeepSeek 1214 expert recording"
+    if (-not (Test-Path -LiteralPath $expertPath -PathType Leaf)) {
+      throw "Missing expert-profile for $yaml at $expertPath. Restore the file from the matching package."
+    }
+    # A service starts bin/radiance.exe directly. Only the runtime supervisor
+    # can lock this recording for all ranks before they read the model.
+    if ($Install -and ($Ppc -or ($lines -match '^\s*process-per-card:\s*(true|on|1)\b'))) {
+      throw 'This DeepSeek profile needs the bound Brilliance Runtime supervisor. Use the packaged serve.ps1 without -Install.'
+    }
+  }
+}
 
 # ---- the listener and the key, as asked: for radiance's own YAML reader (core\fleet\config.cpp),
 # which applies them over the profile's server: block. The profile itself is what radiance reads,
@@ -894,11 +973,6 @@ if ($Model) {
   $serverEnv['BRILLIANCE_MODEL_PATH'] = $m
 }
 
-$activation = Resolve-BrlActivation $selection $bin $env:RADIANCE_HOME $Profile ($WhatIf -or $Check)
-if ($activation.Reason) {
-  $serverEnv['RADIANCE_HOME'] = $activation.Homes -join ';'
-  $serverFrom['RADIANCE_HOME'] = $activation.Reason
-}
 # A RADIANCE_HOME left in the environment (another Radiance, an older build) replaces this package's own
 # plugin home for every profile, and nothing else would say so.
 if ($env:RADIANCE_HOME) {
@@ -923,11 +997,14 @@ if ($env:RADIANCE_HOME) {
 # an error naming the probe's process, which is left running, never ended by force.
 $script:hipProbeFatal = $false
 function Get-HipDevices([switch]$Whole) {
+  # The runtime selector as first read, before even a test's table (THE RUNTIME SELECTOR above).
+  Assert-BrlSelector
   $fake = $env:BRILLIANCE_SERVE_TEST_DEVICES
   if ($fake) {
     if ($fake -eq 'none') { throw 'no HIP runtime (BRILLIANCE_SERVE_TEST_DEVICES=none)' }
     $all = @($fake -split ',' | ForEach-Object {
       $f = $_ -split ':'
+      if ($SwitchCheck -and $f[2] -notin '0','1') { throw 'Unknown HIP device type.' }
       [pscustomobject]@{ Index = [int]$f[0]; Bus = [int]$f[1]; Integrated = ($f[2] -eq '1') }
     })
     $m = $env:HIP_VISIBLE_DEVICES
@@ -984,6 +1061,8 @@ function Get-HipDevices([switch]$Whole) {
     try {
       $p = Start-Process -FilePath $probeExe -ArgumentList "--list-cards --out `"$outFile`" --for-pid $PID" -WindowStyle Hidden -PassThru
     } finally { [Environment]::SetEnvironmentVariable('SEE_MASK_NOZONECHECKS', $savedZone, 'Process') }
+    # Its handle now, so the exit code can still be read after the probe has gone.
+    try { $null = $p.Handle } catch { }
     if (-not $p.WaitForExit($limitS * 1000)) {
       # Never ended by force: it has the HIP runtime loaded, and ending a process inside the graphics
       # driver can leave the cards unusable until Windows restarts. It ends when the driver answers.
@@ -999,6 +1078,8 @@ function Get-HipDevices([switch]$Whole) {
              "The graphics driver may be busy: another program (a game, another GPU app) may be holding a card. " +
              "Close it or restart Windows, then try again. (BRILLIANCE_SERVE_HIP_TIMEOUT_S sets the limit.)")
     }
+    $probeRc = $null
+    try { $probeRc = $p.ExitCode } catch { }
     $o = @()
     if (Test-Path -LiteralPath $outFile) { $o = @([IO.File]::ReadAllLines($outFile) | Where-Object { $_ -ne '' }) }
   } finally {
@@ -1008,11 +1089,15 @@ function Get-HipDevices([switch]$Whole) {
       Remove-Item -LiteralPath $outFile, "$outFile.part" -Force -ErrorAction SilentlyContinue
     }
   }
+  # Exit 2 with no answer: radiance refused to start (settings.ps1, Get-BrlProbeRefusal). That stops the
+  # launch whatever was asked, as a stalled probe does: the server would be refused the same way.
+  if ($probeRc -eq 2 -and -not $o.Count) { throw (Get-BrlProbeRefusal $probeExe) }
   $devs = @(); $count = -1
   foreach ($l in $o) {
     if ($l -match '^error (.*)$') { throw "the HIP runtime answered $($Matches[1])" }
     if ($l -match '^count (\d+)$') { $count = [int]$Matches[1] }
     if ($l -match '^device (\d+) [0-9a-fA-F]+:([0-9a-fA-F]+):\S* (-?\d+)$') {
+      if ($SwitchCheck -and $Matches[3] -notin '0','1') { throw 'Unknown HIP device type.' }
       $devs += [pscustomobject]@{ Index = [int]$Matches[1]; Bus = [Convert]::ToInt32($Matches[2], 16); Integrated = ($Matches[3] -eq '1') }
     }
   }
@@ -1037,13 +1122,17 @@ $busList = @($Bus -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { Conve
 $devList = @($Device -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { [int]$_ })
 $callerMask = [Environment]::GetEnvironmentVariable('HIP_VISIBLE_DEVICES', 'Process')
 # No -Bus, -Device or HIP_VISIBLE_DEVICES: settings.json's cards for the profile's card count (its
-# largest tp), as -Bus would name them. Not for -Check, which asks no card unless -Bus is given.
+# largest tp), as -Bus would name them. Plain -Check skips these, Desktop switch checks do not.
 $busFromSettings = $false
-if (-not $Cpu -and -not $Check -and -not $busList.Count -and -not $devList.Count -and -not $callerMask) {
+$checkCards = -not $Cpu -and (-not $Check -or $SwitchCheck)
+$useSavedCards = $checkCards -and -not $busList.Count -and -not $devList.Count -and -not $callerMask
+if ($SwitchCheck -or $useSavedCards) {
   $needCards = 1
   foreach ($l in $lines) { if ($l -match '^\s+tp\s*:\s*(\d+)') { $needCards = [Math]::Max($needCards, [int]$Matches[1]) } }
+}
+if ($useSavedCards) {
   $sb = Get-BrlCardsFor $settings $needCards
-  if ($sb) {
+  if ($null -ne $sb) {  # A single saved bus 0 is a selection too.
     $busList = @($sb)
     $busFromSettings = $true
     $fromSettings.Add("cards $($busList -join ',') for $needCards card$(if ($needCards -gt 1) { 's' }) (settings.json)")
@@ -1051,14 +1140,14 @@ if (-not $Cpu -and -not $Check -and -not $busList.Count -and -not $devList.Count
 }
 if ($fromSettings.Count) { Write-Host "serve: settings: $($fromSettings -join '; ')" }
 # -Bus and -Device need HIP's whole numbering; with neither, the caller's mask (if any) stands and
-# only what it shows is asked about. -Check uses no card: the HIP runtime is asked only for -Bus.
+# only what it shows is asked about. Plain -Check asks HIP only for -Bus.
 $whole = ($busList.Count -gt 0) -or ($devList.Count -gt 0) -or -not $callerMask
 $devs = $null; $devsWhy = 'not asked (-Check)'
 # -Cpu: the HIP runtime is not asked anything, here or by radiance.
-if (-not $Cpu -and (-not $Check -or $busList.Count)) {
+if ($checkCards -or $busList.Count) {
   # A probe that stalled stops the launch whatever was asked (radiance would stall the same way), as
-  # does a time limit that cannot be read.
-  try { $devs = @(Get-HipDevices -Whole:$whole) } catch { if ($script:hipProbeFatal) { throw }; $devsWhy = $_.Exception.Message }
+  # do a time limit that cannot be read and a refused selector or radiance start.
+  try { $devs = @(Get-HipDevices -Whole:$whole) } catch { if ($script:hipProbeFatal -or $script:BrlStartRefused) { throw }; $devsWhy = $_.Exception.Message }
 }
 $mask = $callerMask; $how = ''
 if ($Cpu) {
@@ -1080,7 +1169,7 @@ if ($Cpu) {
   $how = "HIP_VISIBLE_DEVICES as this shell set it"
 } elseif ($null -ne $devs -and @($devs | Where-Object { $_.Integrated }).Count -and @($devs | Where-Object { -not $_.Integrated }).Count) {
   # The integrated GPU hidden from HIP, not only skipped by the engine: visible, it divides the
-  # pinned-memory limit and turns elastic memory off (win\device\hipnative.cpp, warn_visible_igpu).
+  # pinned-memory limit and turns elastic memory off (win\brt\hip_device.cpp, warn_visible_igpu).
   $mask = (@($devs | Where-Object { -not $_.Integrated } | ForEach-Object { $_.Index }) -join ',')
   $how = "no -Bus: every discrete card, the integrated GPU hidden"
 } else {
@@ -1102,6 +1191,20 @@ if ($null -ne $devs) {
       $seen += $d[0]
     }
   } else { $seen = $devs }
+}
+if ($SwitchCheck) {
+  if ($null -eq $seen -or $seen.Count -lt $needCards -or
+      ($busList.Count -and $seen.Count -ne $needCards)) {
+    throw "Switch needs $needCards discrete HIP device(s). Check the selected PCI buses and Brilliance settings."
+  }
+  $used = @{}
+  foreach ($card in $seen) {
+    $b = $card.Bus
+    if ($card.Integrated -or $used.ContainsKey($b) -or @($devs | Where-Object { $_.Bus -eq $b }).Count -ne 1) {
+      throw "Switch needs a unique discrete HIP device on PCI bus $b."
+    }
+    $used[$b] = $true
+  }
 }
 if ($estimating -and ($null -eq $seen -or @($seen).Count -ne 1 -or $seen[0].Integrated -or
     @($devs | Where-Object { $_.Bus -eq $estimateBus }).Count -ne 1)) {
@@ -1202,8 +1305,19 @@ if ($Cpu -or $null -ne $seen) {
       Write-Host "serve: radiance reads $derived, the profile less those"
       $yaml = $derived
       $lines = $out.ToArray()
+      # A removed model may have been the only one requesting the shadow.
+      if ($selection.Looper) { $selection = Select-BrlActivation $lines $catalog ([bool]$Cpu) }
     }
   }
+}
+
+# Check the separate home before fetching the model or its adapter. The
+# profile has already selected the architecture, even without a kernels list.
+if ($selection.Looper) {
+  $looperActivation = Resolve-BrlActivation $selection $bin $env:RADIANCE_HOME $Profile ($WhatIf -or $Check)
+} elseif ($Fetch -and -not ($WhatIf -or $Check) -and $selection.Kernels -contains 'nano_r4d') {
+  # Check the stock architecture and kernels before a large download.
+  $null = Resolve-BrlActivation $selection $bin $env:RADIANCE_HOME $Profile $false
 }
 
 # ---- the environment: the profile's `# brilliance-env:` lines, then -Env (ENVIRONMENT above).
@@ -1216,6 +1330,7 @@ function Add-EnvSpec([string]$spec, [string]$from) {
     if (-not $item) { continue }
     if ($item -notmatch '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { throw "${from}: '$item' is not NAME=VALUE" }
     $n = $Matches[1]; $v = $Matches[2].Trim()
+    if ($n -eq $BrlSelectorEnv) { throw "${from}: $n is not a setting: no profile line, -Env or settings.json carries it, and serve.ps1 never sets it for radiance or a service" }
     if ($n -notmatch '^(GPU|HIP|AMD|BRILLIANCE|RADIANCE)_[A-Za-z0-9_]+$') {
       throw "${from}: $n is not one serve.ps1 sets. It takes GPU_*, HIP_*, AMD_*, BRILLIANCE_* and RADIANCE_* only (the HIP runtime's and the engine's own); set anything else in the shell yourself"
     }
@@ -1269,9 +1384,43 @@ function Get-FetchDest($spec) {
   $manifest = Join-Path $dest $(if ($spec.File) { '.hfget-manifest-' + ($spec.File -replace '[\\/]', '_') } else { '.hfget-manifest' })
   return [pscustomobject]@{ Dest = $dest; Path = $path; Manifest = $manifest }
 }
+# Desktop supplies a per-process capability. No variable means the ordinary CLI,
+# including its interactive plans and downloads. Never pass it on to children.
+$desktopPlan = $null
+$desktopOffline = $env:BRILLIANCE_DESKTOP_FETCH_PLAN -ceq 'offline'
+$desktopCalls = New-Object System.Collections.Queue
+$changedPlan = 'The download details changed. Review the files before confirming.'
+function Assert-DesktopFiles {
+  foreach ($item in $desktopPlan.local.PSObject.Properties) {
+    $file = Get-Item -LiteralPath $item.Value.path -Force -ErrorAction SilentlyContinue
+    if (-not $file -or $file.PSIsContainer -or $file.Length -ne $item.Value.size -or
+        [string]$file.LastWriteTimeUtc.ToFileTimeUtc() -cne $item.Value.mtime) { throw $changedPlan }
+  }
+}
+if ($env:BRILLIANCE_DESKTOP_FETCH_PLAN) {
+  if ($desktopOffline) {
+    if ($Fetch) { throw $changedPlan }
+  } else {
+    $desktopPlan = ConvertFrom-Json -InputObject $env:BRILLIANCE_DESKTOP_FETCH_PLAN
+    if (-not $Fetch -or -not $NoPrompt -or -not $ModelDir -or -not $desktopPlan -or
+        $desktopPlan.files -isnot [array] -or -not $desktopPlan.local -or
+        (Get-FetchStore) -ine $desktopPlan.destination -or
+        [string]$serverEnv['BRILLIANCE_MODEL_PATH'] -ine [string]$desktopPlan.local.model.path) { throw $changedPlan }
+    Assert-DesktopFiles
+    foreach ($call in $desktopPlan.files) { $desktopCalls.Enqueue($call) }
+  }
+  $env:BRILLIANCE_DESKTOP_FETCH_PLAN = $null
+}
 # hfget.ps1 in this console (its plan and progress shown, each line indented); -Capture keeps its
 # lines too, for the plan's byte count. Returns the exit code and the lines.
-function Invoke-HfGet($spec, [switch]$Plan, [switch]$Capture) {
+function Invoke-HfGet($spec, [switch]$Plan, [switch]$Capture, [string]$Kind) {
+  if ($desktopOffline) { throw $changedPlan }
+  if ($desktopPlan) {
+    if ($Plan -or -not $desktopCalls.Count -or (Get-FetchStore) -ine $desktopPlan.destination) { throw $changedPlan }
+    $call = $desktopCalls.Dequeue()
+    if ($call.kind -cne $Kind -or $call.repo -cne $spec.Repo -or $call.revision -cne $spec.Rev -or
+        [string]$call.file -cne [string]$spec.File) { throw $changedPlan }
+  }
   $hfget = @((Join-Path $PSScriptRoot 'libexec\brilliance\hfget.ps1'), (Join-Path $PSScriptRoot 'libexec\hfget.ps1')) |
     Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
   if (-not $hfget) { throw "-Fetch: no libexec\brilliance\hfget.ps1 beside this script" }
@@ -1337,7 +1486,7 @@ function Invoke-Fetch {
   }
   $d = Get-FetchDest $spec
   Write-Host "serve: -Fetch: $($spec.Repo) at $($spec.Rev)$(if ($spec.File) { ", the file $($spec.File)" }) into $($d.Dest) (the profile's brilliance-fetch line)"
-  $r = Invoke-HfGet $spec -Plan:$WhatIf
+  $r = Invoke-HfGet $spec -Plan:$WhatIf -Kind 'model'
   $serverEnv['BRILLIANCE_MODEL_PATH'] = Complete-Fetch $spec $r.Rc '-Fetch'
 }
 
@@ -1413,7 +1562,8 @@ function Read-YesNo([string]$question, [bool]$default) {
 # chat template that is already here (the profile's path, a complete fetch in the store, or for a sidecar
 # the same file beside the model) is used as a start without -Fetch would use it, not fetched again.
 function Test-CompanionHere($source, [string]$want, [string]$name = '', [string]$file = '') {
-  if (-not ($Fetch -and $Model)) { return $false }
+  # Desktop also reviews the companions of a newly downloaded model.
+  if (-not ($Fetch -and ($Model -or $desktopPlan))) { return $false }
   if (Test-Path -LiteralPath $want -PathType Leaf) { return $true }
   if ($file -and (Find-BesideModel $name $file)) { return $true }
   if (-not $source.File) { return $false }
@@ -1447,7 +1597,7 @@ function Resolve-Companions {
     if ($Fetch -and $c.Source -and -not (Test-CompanionHere $c.Source $want)) {
       $d = Get-FetchDest $c.Source
       Write-Host "serve: -Fetch: $who, $($c.Source.Repo) at $($c.Source.Rev)$(if ($c.Source.File) { ", the file $($c.Source.File)" }) into $($d.Dest) (its brilliance-fetch-draft line)"
-      $r = Invoke-HfGet $c.Source -Plan:$WhatIf
+      $r = Invoke-HfGet $c.Source -Plan:$WhatIf -Kind 'draft'
       $got = Complete-Fetch $c.Source $r.Rc "-Fetch, $who"
       if ($got -ine $want) { $set[$c.Name] = $got }
       continue
@@ -1471,7 +1621,7 @@ function Resolve-Companions {
       continue
     }
     $plan = $null
-    if ($c.Source -and -not $estimating) {
+    if ($c.Source -and -not $estimating -and -not $desktopOffline) {
       $d = Get-FetchDest $c.Source
       Write-Host "serve:   It comes from $($c.Source.Repo) at $($c.Source.Rev)$(if ($c.Source.File) { ", the file $($c.Source.File)" }), into $($d.Dest). The fetcher's plan:"
       $plan = Invoke-HfGet $c.Source -Plan -Capture
@@ -1550,7 +1700,7 @@ function Resolve-Sidecars {
     if ($Fetch -and $c.Source -and -not (Test-CompanionHere $c.Source $want $c.Name $c.File)) {
       $d = Get-FetchDest $c.Source
       Write-Host "serve: -Fetch: $who, $($c.Source.Repo) at $($c.Source.Rev)$(if ($c.Source.File) { ", the file $($c.Source.File)" }) into $($d.Dest) (its brilliance-fetch-sidecar line)"
-      $r = Invoke-HfGet $c.Source -Plan:$WhatIf
+      $r = Invoke-HfGet $c.Source -Plan:$WhatIf -Kind 'sidecar'
       $got = Complete-Fetch $c.Source $r.Rc "-Fetch, $who"
       if ($got -ine $want) { $set[$c.Name] = $got }
       continue
@@ -1657,7 +1807,7 @@ function Resolve-Templates {
     if ($Fetch -and $c.Source -and -not (Test-CompanionHere $c.Source $want)) {
       $d = Get-FetchDest $c.Source
       Write-Host "serve: -Fetch: $who, $($c.Source.Repo) at $($c.Source.Rev), the file $($c.Source.File) into $($d.Dest) (its brilliance-fetch-template line)"
-      $r = Invoke-HfGet $c.Source -Plan:$WhatIf
+      $r = Invoke-HfGet $c.Source -Plan:$WhatIf -Kind 'template'
       $got = Complete-Fetch $c.Source $r.Rc "-Fetch, $who"
       Write-Host "serve: $who, $($c.File), is not there; using $got (its brilliance-fetch-template line)"
       $set[$c.Name] = $got
@@ -1709,7 +1859,7 @@ function Get-Adapters([string[]]$text) {
     if ($l -match '^\s{4,}looper-adapter\s*:\s*(.*?)\s*(\s#.*)?$') {
       $v = $Matches[1].Trim().Trim('"', "'")
       if ($v -and $v -notmatch '^(off|none)$') { $cur.File = $v }
-    } elseif ($l -match '^\s{4,}looper-mode\s*:\s*([\w-]+)') {
+    } elseif ($l -match '^\s{4,}looper-mode\s*:\s*["'']?([\w-]+)') {
       $cur.Mode = $Matches[1]
     } elseif ($l -match '^\s+#\s*brilliance-fetch-adapter\s*:') {
       if ($cur.Source) { throw "the profile $profileLeaf's model $($cur.Name) has two brilliance-fetch-adapter lines; it takes one" }
@@ -1752,9 +1902,9 @@ function Find-Adapter($c) {
 # The adapter and its .json, fetched into the store (each checked against its SHA-256).
 function Invoke-AdapterFetch($c, [string]$who, [switch]$Plan) {
   $json = [pscustomobject]@{ Repo = $c.Source.Repo; Rev = $c.Source.Rev; File = (Get-AdapterJson $c.Source.File) -replace '\\', '/' }
-  $r = Invoke-HfGet $c.Source -Plan:$Plan
+  $r = Invoke-HfGet $c.Source -Plan:$Plan -Kind 'adapter'
   $got = Complete-Fetch $c.Source $r.Rc $who
-  $r = Invoke-HfGet $json -Plan:$Plan
+  $r = Invoke-HfGet $json -Plan:$Plan -Kind 'adapter'
   [void](Complete-Fetch $json $r.Rc "$who (its .json)")
   return $got
 }
@@ -1774,7 +1924,8 @@ function Resolve-Adapters {
       if ($found -ine $want) { Write-Host "serve: $who, $($c.File), is not there; using $found"; $set[$c.Name] = $found }
       continue
     }
-    if (Test-Path -LiteralPath $want -PathType Leaf) {
+    if ((Test-Path -LiteralPath $want -PathType Leaf) -and
+        (-not $desktopOffline -or -not $c.Source -or (Test-Path -LiteralPath (Get-AdapterJson $want) -PathType Leaf))) {
       if (-not (Test-Path -LiteralPath (Get-AdapterJson $want) -PathType Leaf)) {
         Write-Host "serve: WARNING: $who, $want, has no $([IO.Path]::GetFileName((Get-AdapterJson $want))) beside it; the Looper reads both"
       }
@@ -1819,6 +1970,29 @@ if ($sidecars.Count -or $Sidecar) { Resolve-Sidecars }
 if ($templates.Count) { Resolve-Templates }
 # The Looper adapters (THE LOOPER ADAPTER above).
 if ($adapters.Count) { Resolve-Adapters }
+if ($desktopPlan) {
+  if ($desktopCalls.Count) { throw $changedPlan }
+  Assert-DesktopFiles
+  # A higher-priority local substitute could appear while the model transfers.
+  # Desktop always has one entry, so an override is a single name=path.
+  foreach ($kind in 'draft', 'sidecar', 'template', 'adapter') {
+    $local = $desktopPlan.local.$kind
+    if (-not $local) { continue }
+    $override = $serverEnv["BRILLIANCE_MODEL_$($kind.ToUpperInvariant())"]
+    if ($override) {
+      $actual = ($override -split '=', 2)[1]
+    } else {
+      $configured = switch ($kind) {
+        draft { $companions[0].Draft }
+        sidecar { $sidecars[0].File }
+        template { $templates[0].File }
+        adapter { $adapters[0].File }
+      }
+      $actual = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($configured)
+    }
+    if ($actual -ine $local.path) { throw $changedPlan }
+  }
+}
 # BRILLIANCE_SERVE_TEST_NO_START=1 (win\tests only): a start decides everything above (the cards, the
 # drafter answers, the variables), then prints it as -WhatIf does and starts nothing.
 if ($env:BRILLIANCE_SERVE_TEST_NO_START -eq '1' -and -not ($Check -or $Install -or $Advise)) { $WhatIf = $true }
@@ -1842,6 +2016,81 @@ foreach ($s in $served) {
   if ($hit.Entry.Act -eq 'refuse' -and ($served.Count -eq 1 -or $s.PSObject.Properties['From'])) { throw $msg }
   Write-Host "serve: note: $msg"
 }
+# Resolve after file and companion overrides so estimates and starts see the
+# same container. The normal engine still owns architecture claims and ABI checks.
+$directive = @($lines -match '^\s*#\s*brilliance-plugin:')
+$pluginHome = ''
+$effectivePlugin = if ($selection.Looper) { 'looper' } else { '' }
+if ($Plugin -or $directive.Count) {
+  if ($Cpu -or $served.Count -ne 1 -or $service) { throw 'Select a plugin for a single GPU-backed model outside service mode.' }
+}
+if (-not $service -and -not $Cpu -and $served.Count -eq 1 -and
+    ($Plugin -or $directive.Count -or (-not $selection.Looper -and
+     (-not $selection.Kernels.Count -or $selection.Kernels -contains 'nano_r4d' -or $DesktopGeneration -ge 0 -or $SwitchCheck)))) {
+  $inputModel = $served[0].Model
+  if (-not $serverEnv['BRILLIANCE_MODEL_PATH']) { $inputModel = $inputModel.Trim().Trim('"', "'") }
+  $resolver = Join-Path $PSScriptRoot 'dashboard\model_plugins.py'
+  if ($inputModel -and [IO.Path]::GetExtension($inputModel) -eq '.rad' -and
+      (Test-Path -LiteralPath $inputModel -PathType Leaf) -and (Test-Path -LiteralPath $resolver -PathType Leaf)) {
+    $python = Join-Path $PSScriptRoot 'runtime\python\python.exe'
+    if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source }
+    $requested = if ($Plugin) { $Plugin } else { '-' }
+    $stockSelection = Select-BrlActivation @() $catalog $false
+    $stockHomes = @((Resolve-BrlActivation $stockSelection $bin $env:RADIANCE_HOME $Profile $true).Homes)
+    $decision = & $python -I -B $resolver $inputModel $yaml $requested @stockHomes
+    if ($LASTEXITCODE) { throw 'Could not select a model plugin. Check the plugin choice above.' }
+    $decision = $decision | ConvertFrom-Json
+    if ($selection.Looper -and ($decision.selected -ne 'looper' -or $decision.kernels -or $decision.home)) {
+      throw 'The selected model patch would replace the Looper profile. Choose a stock profile to change patches.'
+    }
+    $effectivePlugin = $decision.selected
+    if ($decision.warning) { Write-Warning $decision.warning }
+    if ($decision.kernels) {
+      $order = $decision.kernels -join ','
+      $selection = Select-BrlActivation @("  kernels: $order") $catalog $false
+      $serverEnv['BRILLIANCE_SERVER_KERNELS'] = $order
+      $serverFrom['BRILLIANCE_SERVER_KERNELS'] = "model plugin $($decision.selected)"
+      $pluginHome = $decision.home
+      Write-Host "serve: model plugin $($decision.selected) for $($served[0].Name)"
+    }
+  } elseif ($Plugin -or $directive.Count) { throw 'Model patch selection requires a local .rad file and the packaged resolver.' }
+}
+if ($pluginHome) {
+  $pluginFolder = Join-Path $PSScriptRoot "share\radiance-$pluginHome"
+  # Use only the selected developer home for a private kernel with the same
+  # stem as a bundled override. Stock remains last for all other operators.
+  $selection.Prepend = @()
+  if ($pluginFolder.Contains(';')) { throw 'The plugin home path cannot contain a semicolon.' }
+  $customHomes = @($pluginFolder)
+  if ($env:RADIANCE_HOME) { $customHomes += $env:RADIANCE_HOME }
+  else {
+    $baseSelection = Select-BrlActivation @() $catalog $false
+    $customHomes += (Resolve-BrlActivation $baseSelection $bin '' $Profile $true).Homes
+  }
+  $activation = Resolve-BrlActivation $selection $bin ($customHomes -join ';') $Profile ($WhatIf -or $Check)
+  $activation.Reason = "model plugin $pluginHome"
+} elseif ($selection.Looper) {
+  $activation = $looperActivation
+} else {
+  $activation = Resolve-BrlActivation $selection $bin $env:RADIANCE_HOME $Profile ($WhatIf -or $Check)
+}
+if ($activation.Reason) {
+  $serverEnv['RADIANCE_HOME'] = $activation.Homes -join ';'
+  $serverFrom['RADIANCE_HOME'] = $activation.Reason
+}
+if ($selection.Looper) {
+  # A host build can check option schemas and adapter paths. Only the
+  # gfx12 build has device rows for loopk.
+  if (-not ($Check -or $WhatIf) -and ($Cpu -or -not ($activation.Homes | Where-Object {
+    Test-Path -LiteralPath (Join-Path $_ 'kernels\libr4d.dll') -PathType Leaf
+  }))) { throw 'Looper GPU profiles require RDNA4 (gfx12). Choose a stock profile.' }
+  # An explicit list filters out all unnamed kernels. Leave an implicit
+  # list alone so the engine discovers every library in both homes.
+  if ($selection.Kernels.Count -and -not ($selection.Kernels | Where-Object { (Get-BrlKernelStem $_) -eq 'loopk' })) {
+    $serverEnv['BRILLIANCE_SERVER_KERNELS'] = ($selection.Kernels + 'loopk') -join ','
+    $serverFrom['BRILLIANCE_SERVER_KERNELS'] = 'the profile''s Looper options'
+  }
+}
 # BRILLIANCE_MODEL_NAME names the model BRILLIANCE_MODEL_PATH replaces; with -ModelName given for -Draft
 # alone there is no path, and radiance's reader refuses the name without one.
 if (-not $serverEnv['BRILLIANCE_MODEL_PATH']) { $serverEnv['BRILLIANCE_MODEL_NAME'] = $null }
@@ -1852,6 +2101,8 @@ foreach ($n in $serverEnv.Keys) { if ($serverEnv[$n]) { Write-Host "serve: envir
 # cards and the server overrides too; an unset one ($null) is removed for radiance.
 $envSaved = @{}
 function Set-RunEnv([hashtable]$extra = @{}) {
+  # Every radiance start below comes through here: the runtime selector as first read, or nothing starts.
+  Assert-BrlSelector
   $all = [ordered]@{}
   foreach ($n in $envOrder) { $all[$n] = $envSet[$n] }
   foreach ($n in $serverEnv.Keys) { $all[$n] = $serverEnv[$n] }
@@ -1955,7 +2206,11 @@ if ($Install) {
     Add-ProtectDir $keyDir $false
   }
   $profileText = [IO.File]::ReadAllText($yaml, [Text.Encoding]::UTF8)
-  Add-Note "the YAML the service runs: a copy of the profile $yaml as it is. Edit this copy and reload (docs/SERVICE.md in the ZIP) to change a model"
+  if ($dsExpertLine) {
+    # The service YAML moves to ProgramData. Keep pointing at the packaged routing file.
+    $profileText = $profileText.Replace($dsExpertLine, ('    expert-profile: "' + $expertPath.Replace('\', '/') + '"'))
+  }
+  Add-Note "the YAML the service runs: a copy of the profile $yaml. Edit this copy and reload (docs/SERVICE.md in the ZIP) to change a model"
   Add-ReplaceFile $svcYaml $profileText '<the profile below>' $profileText
   if ($keyVar) {
     Add-Note "the key: this shell's `$env:$keyVar, never printed; the service sets $keyVar from this file"
@@ -2042,7 +2297,12 @@ if ($estimating) {
     PassThru = $true
   }
   Set-RunEnv @{ BRILLIANCE_PLAN_FIGURES = $base }
-  try { $child = Start-Process @start } finally { Restore-RunEnv }
+  try {
+    $child = Start-Process @start
+    # Windows PowerShell 5.1 can lose a redirected child's exit code unless its handle is
+    # retained before the wait. A missing exit code would turn a refusal into exit 0.
+    try { $null = $child.Handle } catch { }  # still wait for a child that exited immediately
+  } finally { Restore-RunEnv }
   if (-not $child.WaitForExit(90000)) {
     Write-Host "serve: GPU memory estimation timed out; requesting Ctrl-Break (PID $($child.Id))."
     try {
@@ -2053,7 +2313,10 @@ if ($estimating) {
     }
     exit 124
   }
-  exit $child.ExitCode
+  $child.WaitForExit()  # drain both redirected streams
+  $estimateExit = $child.ExitCode
+  if ($null -eq $estimateExit) { throw 'The GPU memory estimate exited without a readable exit code.' }
+  exit $estimateExit
 }
 if ($Advise) {
   # The advisor's profile half (core\ppc\advise.h): two --plan-only starts of the profile as it is
@@ -2105,6 +2368,30 @@ if ($Background) {
   $self = (Get-Process -Id $PID).Path
   $bgScript = Join-Path $tools 'serve-bg.ps1'
 }
+# Brilliance Runtime is built into every engine. For a supported PPC
+# layout, launch its HIP-free supervisor. The supervisor rechecks the
+# locked profile, plugin inventory and worker identity before loading.
+$runtimeView = $null
+if ($packageEngine -and -not $Cpu -and -not $activation.Reason -and
+    -not $env:RADIANCE_HOME -and -not $envSet.ContainsKey('RADIANCE_HOME') -and
+    ($Ppc -or ($lines -match 'process-per-card'))) {
+  $runtimeView = Get-ServerView
+  if (-not $runtimeView.Ok) { throw "Brilliance Runtime profile check failed. $($runtimeView.Out)" }
+  if (($runtimeView.Out -split "\r?\n") -ccontains 'brilliance-runtime: bound-ppc') {
+    if ($env:BRL_BRT_PPC_BOUND -or $env:BRL_BRT_PPC_GENERATION -or $env:BRL_BRT_RANK_RUNTIME) {
+      throw 'Cannot start a supervisor with inherited rank settings.'
+    }
+    $bin = Join-Path $PSScriptRoot 'runtime\brt'
+    $exe = Join-Path $bin 'radiance.exe'
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+      throw 'Brilliance Runtime supervisor missing. Re-extract the complete package.'
+    }
+    $serverEnv['BRL_BRT_PPC_BOUND'] = '1'
+    $serverEnv['RADIANCE_HOME'] = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'share\radiance')).Path
+    foreach ($n in 'RADIANCE_HOME','BRL_BRT_PPC_BOUND') { $serverFrom[$n] = 'Brilliance Runtime' }
+    $reloadHint = 'Brilliance Runtime checks each rank. Stop and restart to change this profile.'
+  }
+}
 if ($WhatIf) {
   Write-Host "serve: -WhatIf: nothing was started. A start would set, for radiance only:"
   if ($mask) { Write-Host "     HIP_VISIBLE_DEVICES=$mask" }
@@ -2115,7 +2402,7 @@ if ($WhatIf) {
   if ($Background) { Write-Host "     $(Quote-Arg $self) -NoProfile -ExecutionPolicy Bypass -File $(Quote-Arg $bgScript) -Bin $(Quote-Arg $bin) -Config $(Quote-Arg $yaml) -Log $(Quote-Arg $Log) -Append" }
   else { Write-Host "     $(Quote-Arg $exe) --config $(Quote-Arg $yaml)" }
   # What radiance's own reader makes of the profile with those values (radiance --check).
-  $view = Get-ServerView
+  $view = if ($runtimeView) { $runtimeView } else { Get-ServerView }
   if (-not $view.Ok) {
     Write-Host "  radiance refuses the profile as it would start:"
     $view.Out -split "`n" | ForEach-Object { Write-Host "       | $_" }
@@ -2153,25 +2440,69 @@ if ($Background) {
   New-Item -ItemType Directory -Force ([IO.Path]::GetDirectoryName($Log)) | Out-Null
   [IO.File]::WriteAllText($Log, (($head -join "`r`n") + "`r`n"))
   if ($env:BRILLIANCE_FETCH_GATE) { Enter-FetchLaunch }
-  Set-RunEnv
+  # THE FIRST START (libexec\brilliance\settings.ps1): a log gets no note; the Desktop app names a file
+  # in its load's own folder for this start's decision, and shows the note itself. On that start's first
+  # start radiance runs with BRILLIANCE_FIRST_START=1 (Get-BrlFirstStartEnv).
+  $firstEnv = Get-BrlFirstStartEnv $false $false
+  if ($env:BRILLIANCE_FIRST_START_STATE) {
+    try {
+      $firstStart = Get-BrlFirstStart $PSScriptRoot $userDir
+      $firstEnv = Get-BrlFirstStartEnv $firstStart.First (Write-BrlFirstStartState $env:BRILLIANCE_FIRST_START_STATE $firstStart)
+    } catch { }
+  }
+  Set-RunEnv $firstEnv
   try {
     $ErrorActionPreference = 'Continue'
-    & $self -NoProfile -ExecutionPolicy Bypass -File $bgScript -Bin $bin -Config $yaml -Log $Log -Append
+    if ($DesktopGeneration -ge 0) {
+      # Preserve the helper's PID output even when the optional identity cannot be written.
+      $serverPid = $null
+      & $self -NoProfile -ExecutionPolicy Bypass -File $bgScript -Bin $bin -Config $yaml -Log $Log -Append |
+        ForEach-Object {
+          if ("$_".Trim() -match '^[0-9]+$') { $serverPid = "$_".Trim() }
+          $_
+        }
+    } else {
+      & $self -NoProfile -ExecutionPolicy Bypass -File $bgScript -Bin $bin -Config $yaml -Log $Log -Append
+    }
     $rc = $LASTEXITCODE
   } finally { Restore-RunEnv; $ErrorActionPreference = 'Stop' }
+  if ($DesktopGeneration -ge 0 -and $rc -eq 0 -and $serverPid) {
+    try {
+      $identity = @{ generation = $DesktopGeneration; pid = [long]$serverPid
+                     model_path = $serverEnv['BRILLIANCE_MODEL_PATH']; plugin = $effectivePlugin }
+      [IO.File]::WriteAllText("$Log.identity.json", ($identity | ConvertTo-Json -Compress))
+    } catch { Write-Warning 'Could not record the running model identity.' }
+  }
   exit $rc
 }
 # The once-a-day release check, in a runspace of this process while the server runs (UPDATING).
 if ($updScript) { & $updScript -StartRefresh -PackageDir $PSScriptRoot }
-Write-Host "serve: $exe --config $yaml"
+$launchLine = "serve: $exe --config $yaml"
+Write-Host $launchLine
 # 'Continue' for the server's run: with a caller's 2>&1 (serve.ps1 ... 2>&1 | Tee-Object) its stderr
 # lines arrive as ErrorRecords, and 'Stop' would end this script at the first one while radiance
 # runs on. Without a redirect radiance writes to the console directly, as before.
 if ($env:BRILLIANCE_FETCH_GATE) { Enter-FetchLaunch }
-Set-RunEnv
+# THE FIRST START (libexec\brilliance\settings.ps1): on the first start of an unpacked copy, a watch
+# reads this console's last lines while radiance writes to it, says once that Windows Security is
+# checking the new files when nothing new has shown for a while, and records the copy when the server
+# listens. Only for a person's console: never with the output redirected. It changes no time limit.
+# While the watch runs, radiance runs with BRILLIANCE_FIRST_START=1 (Get-BrlFirstStartEnv).
+$firstWatch = $null
+$firstEnv = Get-BrlFirstStartEnv $false $false
+try {
+  $firstStart = Get-BrlFirstStart $PSScriptRoot $userDir
+  $redirected = $true
+  try { $redirected = [Console]::IsOutputRedirected -or [Console]::IsErrorRedirected } catch { }
+  if (Test-BrlFirstStartWatch $firstStart.First $true $Host.Name $redirected) {
+    $firstWatch = Start-BrlFirstStartWatch $firstStart $Host.UI.RawUI $launchLine
+  }
+  $firstEnv = Get-BrlFirstStartEnv $firstStart.First ($null -ne $firstWatch)
+} catch { $firstWatch = $null; $firstEnv = Get-BrlFirstStartEnv $false $false }
+Set-RunEnv $firstEnv
 try {
   $ErrorActionPreference = 'Continue'
   & $exe --config $yaml
   $rc = $LASTEXITCODE
-} finally { Restore-RunEnv; $ErrorActionPreference = 'Stop' }
+} finally { Stop-BrlFirstStartWatch $firstWatch; Restore-RunEnv; $ErrorActionPreference = 'Stop' }
 exit $rc

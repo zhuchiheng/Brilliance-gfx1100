@@ -110,6 +110,19 @@ struct RadCopySeg {
  * while a stream of that card holds the link (rad_link_hold). */
 #define RAD_COPY_YIELD 1u
 extern "C" int rad_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream s);
+/* rad_memcpy_list_async ordered by events alone: the list runs behind the `n_after` events of
+ * `after` (each as recorded at the call) and records the `n_done` >= 1 events of `done` behind the
+ * copies. Nothing else orders it: neither what is already on `s` nor what follows, so whatever reads
+ * the copies or frees either end waits on an event of `done`. A stream sync of `s` does not cover it.
+ * `s` names the card. Nothing writes the card's L2 back for the list: where kernels behind an event
+ * of `after` wrote memory the list touches, that event must release at system scope (not
+ * RAD_EVENT_LOCAL). A backend with a DMA engine has the engine do the waiting, so no queue holds an
+ * unmet wait while the link is busy, which on RDNA4 slows the kernels of a queue sharing its pipe of
+ * the compute processor (aql.cpp). Elsewhere it is the waits, the list and the records on `s`, which
+ * orders more, never less. */
+extern "C" int rad_memcpy_list_event(const RadCopySeg* segs, int n, unsigned flags,
+                                     const RadEvent* after, int n_after, const RadEvent* done,
+                                     int n_done, RadStream s);
 
 /* Holds the card's link for the work `s` issues between two calls. `on` = 1 where step-critical
  * link traffic (a collective) starts, 0 where it ends, or 2 where the work in between released the
@@ -211,6 +224,11 @@ extern "C" int     rad_xp_list(int device, void* mark, int n, const uint64_t* sr
                                const uint64_t* bytes, uint32_t* done, uint32_t done_val,
                                unsigned flags);
 extern "C" int64_t rad_xp_behind(int device);
+/* The card's prefetch DMA queue runs the lists put on it after this call behind `ev`, as recorded
+ * now: the engine polls the event, so no compute queue waits. RAD_E_UNSUPPORTED, with nothing
+ * submitted, where the card has no prefetch queue or a tape records; the caller then orders the
+ * lists another way. */
+extern "C" int     rad_xp_after(int device, RadEvent ev);
 extern "C" void*   rad_dev_alloc_uncached(int64_t bytes);
 extern "C" void    rad_dev_free_uncached(void* p);
 
@@ -222,7 +240,7 @@ extern "C" void    rad_dev_free_uncached(void* p);
  *
  * On the Windows native backend it is non-coherent: a kernel reading it in place does not snoop
  * the host's caches. In-place expert reads of coherent memory measured about 3x slower than
- * Linux's (C1, win/investigations/2026-12-05-issue5-plan.md). Every other backend, Linux's AQL
+ * Linux's (measured 2026-12-05). Every other backend, Linux's AQL
  * included, makes an ordinary RAD_MEM_HOST_MAPPED
  * allocation. Counted, pinned and freed as RAD_MEM_HOST_MAPPED (rad_dev_free). `*distinct`, when
  * given, is 1 when the backend made the cheaper kind and 0 when it made the ordinary one. Null with
@@ -487,6 +505,12 @@ struct DeviceBackend {
     int     (*memcpy_2d_cvt_async)(void* dst, int64_t dpitch, int dst_dtype, const void* src,
                                    int64_t spitch, int src_dtype, int64_t n, int64_t height,
                                    RadStream s);
+    /* ---- rad_memcpy_list_event. Null, or RAD_E_UNSUPPORTED with nothing submitted, where the
+     * stream has to do the waiting. */
+    int     (*memcpy_list_event)(const RadCopySeg* segs, int n, unsigned flags, const RadEvent* after,
+                                 int n_after, const RadEvent* done, int n_done, RadStream s);
+    /* ---- rad_xp_after. Null where xp_list is, or RAD_E_UNSUPPORTED with nothing submitted. */
+    int     (*xp_after)(int device, RadEvent ev);
     /* ---- rad_event_dma_complete; null wherever event_dma is. Last, so a backend that fills this
      * table by position leaves it null. */
     int     (*event_dma_complete)(RadEvent e, RadStream s);
@@ -525,6 +549,11 @@ int     dev_peer_access(int self, int peer);
 
 /* The current backend's DeviceBackend::vram_used. */
 int     dev_vram_used(int device, int64_t* out);
+
+#if defined(_WIN32) && defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+/* Read the cached adapter without entering HIP. Negative means no usable observation. */
+int64_t dev_desktop_room(int device, int64_t capacity);
+#endif
 
 /* The current backend's DeviceBackend::code_mark and code_runs. Without them the mark is 0 and
  * every plugin runs (1). */
@@ -939,19 +968,29 @@ void rad_dev_flush_stamps(void);
 /* Null when the build has HIP but the machine shows no device, so a machine with ROCm installed
  * but no card runs the host backend instead of failing at the first hipMalloc. Configure decides
  * which kernels are compiled; this decides whether there is a card to run them. */
+#if !defined(_WIN32)
 const DeviceBackend* hip_backend_if_present(void);
 /* The HIP backend with streams, events, copies and fills replaced by AQL packets the engine writes
  * itself (aql.cpp). Aborts with the reason on a machine it cannot run on. */
 const DeviceBackend* aql_backend_if_present(void);
-/* Brilliance: Windows' backend in place of AQL, on the HIP runtime's own streams (win/device/hipnative.cpp). */
-const DeviceBackend* hipnative_backend_if_present(void);
-/* Brilliance: rad_dev_submit's work on that backend: an event recorded on `s`, the cheapest call
- * that makes HIP submit. */
-void hipnative_submit(RadStream s);
-/* Brilliance: rad_dev_note_launch's work on that backend. */
-void hipnative_note_launch(RadStream s, const char* op, const char* kernel);
-/* Brilliance: rad_dev_pin_limit's answer on that backend. */
-int64_t hipnative_pin_limit();
+#else
+namespace brt_hip {
+int d_count(void);
+int d_set(int device);
+int d_integrated(int device);
+int d_props(int device, RadDeviceProps* out);
+int d_peer_access(int self, int peer);
+int d_pci_address(int device, char* out, int cap);
+int d_runtime_version(char* out, int cap);
+int d_enable_peer(int self, int peer);
+void* d_host_ptr(void* p);
+void* d_device_ptr(void* p);
+}
+bool brt_bind_hip(DeviceBackend& ops);
+void brt_submit(RadStream s);
+void brt_note_launch(RadStream s, const char* op, const char* kernel);
+int64_t brt_pin_limit();
+#endif
 /* For tests: every card keeps its kernel argument rings and recorded-pass argument blocks in pinned
  * host memory, the placement a card whose PCI BAR is smaller than its VRAM gets, so that path runs
  * on any card. Takes effect only before the backend starts; RAD_E_STATE after. */

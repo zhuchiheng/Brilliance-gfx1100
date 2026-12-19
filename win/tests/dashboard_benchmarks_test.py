@@ -8,12 +8,14 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dashboard"))
-from benchmark_runner import engine_port
+import benchmark_cli
+import model_plugins
+from benchmark_runner import engine_port, run
 from benchmarks import Benchmarks, scheduler_script
-from dashboard import Dashboard
+from dashboard import Dashboard, KEY_NAME
 from user_data import load_json, store_json
 
 JOB = "1208-191700-1234-dashboard-betterbench"
@@ -30,9 +32,18 @@ if operation == "submit":
     directory.joinpath("submitted.json").write_text(json.dumps(args), encoding="utf-8")
     directory.joinpath("job-state").write_text("held", encoding="utf-8")
     print("1208-191700-1234-dashboard-betterbench (held until the manager approves)")
-elif operation == "show":
-    print(json.dumps({"id": args[0], "state": directory.joinpath("job-state").read_text(encoding="utf-8")}))
-    print("--- log tail ---")
+elif operation in ("ls", "show"):
+    submitted = json.loads(directory.joinpath("submitted.json").read_bytes())
+    job = {key: submitted[submitted.index("--" + key) + 1] for key in ("owner", "kind", "cls", "title", "cwd")}
+    job.update(id="1208-191700-1234-dashboard-betterbench", state=directory.joinpath("job-state").read_text(encoding="utf-8"),
+               cmd=submitted[submitted.index("--") + 1:], buses=[int(b) for b in submitted[submitted.index("--buses") + 1].split(",")])
+    if operation == "ls":
+        assert args == ["--all"]
+        print(job["state"], job["id"], "M bus 6", job["title"])
+    else:
+        assert args == [job["id"]]
+        print(json.dumps(job))
+        print("--- log tail ---")
 elif operation == "cancel":
     directory.joinpath("job-state").write_text("cancelled", encoding="utf-8")
 else:
@@ -60,6 +71,63 @@ class BenchmarksTests(unittest.TestCase):
         self.body = {"profile": "minicpm5-2b-1card", "model_path": str(self.model), "buses": "6",
                      "quick": True, "phases": ["decode"], "ram": 8, "estimate": 4.5}
 
+    def install_patches(self, *names):
+        for name in names:
+            home = self.root / "share" / ("radiance-" + name)
+            (home / "kernels").mkdir(parents=True)
+            (home / "kernels/fixture.dll").touch()
+            (home / "brilliance-plugin.json").write_text(json.dumps(
+                dict(id=name, label=name, arch="fixture", quant="", kernel="fixture")), encoding="utf-8")
+        # Use real manifest discovery and native validation with synthetic model metadata.
+        installed = model_plugins.installed
+        patch.object(model_plugins, "installed", side_effect=lambda root: installed(self.root)).start()
+        patch.object(model_plugins, "identity", return_value={"arch": "fixture", "quant": ""}).start()
+
+    def test_unresolved_patch_and_pipeline_never_submit(self):
+        self.install_patches("fast", "other")
+        with patch("benchmarks.scheduler_command") as command:
+            for override in ({}, {"plugin": "auto"}, {"plugin": "missing"}, {"plugin": ""}, {"plugin": 1}):
+                with self.subTest(override=override), self.assertRaisesRegex(ValueError, "plugin"):
+                    self.app.queue_benchmark({**self.body, **override})
+            with self.assertRaisesRegex(ValueError, "pipeline"):
+                self.app.queue_benchmark({**self.body, "profile": "experimental/qwen4-35b-pp2tp2"})
+            command.assert_not_called()
+        self.assertFalse(self.app.benchmarks.runs())
+
+    def test_competing_patches_and_off_survive_queue(self):
+        self.install_patches("fast", "other")
+        for choice in ("off", "fast", "other"):
+            with self.subTest(choice=choice):
+                response = self.app.queue_benchmark({**self.body, "plugin": choice})
+                folder = self.app.benchmarks.directory(response["id"])
+                config = load_json(folder / "run.json", {})
+                self.assertEqual(config["launch"]["plugin"], choice)
+                self.assertEqual(config["selected_plugin"], choice)
+                self.app.benchmarks.cancel(response["id"])
+
+    def test_worker_rechecks_auto_resolution_before_start(self):
+        self.install_patches("fast")
+        self.body["plugin"] = "auto"
+        folder = self.direct_worker()
+        config = load_json(folder / "run.json", {})
+        self.assertEqual(config["launch"]["plugin"], "auto")
+        self.assertEqual(config["selected_plugin"], "fast")
+        (self.root / "share/radiance-fast/kernels/fixture.dll").unlink()
+        with patch("benchmark_runner.run_cli"):
+            self.assertEqual(run(folder), 1)
+        self.app.start.assert_not_called()
+        self.assertIn("patch selection changed", self.app.benchmarks.snapshot(folder)["message"])
+
+    def test_worker_rejects_disappeared_explicit_choice(self):
+        self.install_patches("fast", "other")
+        self.body["plugin"] = "other"
+        folder = self.direct_worker()
+        (self.root / "share/radiance-other/kernels/fixture.dll").unlink()
+        with patch("benchmark_runner.run_cli"):
+            self.assertEqual(run(folder), 1)
+        self.app.start.assert_not_called()
+        self.assertIn("No compatible installed model plugin named other", self.app.benchmarks.snapshot(folder)["message"])
+
     def test_submit_held_restore_and_cancel(self):
         response = self.app.queue_benchmark(self.body)
         self.assertEqual((response["job"], response["phase"]), (JOB, "held"))
@@ -80,6 +148,95 @@ class BenchmarksTests(unittest.TestCase):
         restored.cancel(response["id"])
         self.assertEqual(restored.listing()["runs"][0]["phase"], "cancelled")
         self.assertFalse(restored.active())
+
+    def test_interruption_before_dispatch_releases_guard(self):
+        def interrupt(path, value):
+            if value.get("dispatched") is True:
+                raise SystemExit
+            store_json(path, value)
+
+        with patch("benchmarks.store_json", side_effect=interrupt), patch("benchmarks.scheduler_command") as command:
+            with self.assertRaises(SystemExit):
+                self.app.queue_benchmark(self.body)
+            restored = Benchmarks(self.app, self.win)
+            self.assertFalse(restored.active())
+            self.assertIn("before scheduler submission", restored.runs()[0]["message"])
+            command.assert_not_called()
+
+    def interrupted_submission(self):
+        def interrupt(path, value):
+            if value.get("job") == JOB:
+                raise PermissionError("job publication interrupted")
+            store_json(path, value)
+
+        with patch("benchmarks.store_json", side_effect=interrupt), self.assertRaisesRegex(ValueError, "interrupted"):
+            self.app.queue_benchmark(self.body)
+        folder = next(self.app.benchmarks.root.glob("*/run.json")).parent
+        run = load_json(folder / "run.json", {})
+        self.assertEqual(run["submission"], folder.name)
+        self.assertIsNone(run["job"])
+        self.assertEqual(load_json(folder / "status.json", {})["phase"], "submitting")
+        return folder
+
+    def test_accepted_before_publication_reattaches_and_tracks_terminal_state(self):
+        folder = self.interrupted_submission()
+        restored = Benchmarks(self.app, self.win)
+        record = restored.snapshot(folder)
+        self.assertEqual((record["job"], record["phase"], record["can_cancel"]), (JOB, "held", True))
+        self.assertEqual(load_json(folder / "run.json", {})["job"], JOB)
+        (folder / "job-state").write_text("running", encoding="utf-8")
+        self.assertTrue(restored.active())
+        (folder / "job-state").write_text("cancelled", encoding="utf-8")
+        self.assertFalse(restored.active())
+
+    def test_unconfirmed_submit_timeout_keeps_guard_until_verified(self):
+        with patch("benchmarks.scheduler_command", side_effect=subprocess.TimeoutExpired("submit", 12)):
+            with self.assertRaisesRegex(ValueError, "timed out"):
+                self.app.queue_benchmark(self.body)
+            restored = Benchmarks(self.app, self.win)
+            self.assertTrue(restored.active())
+            with self.assertRaisesRegex(ValueError, "current BetterBench"):
+                self.app.queue_benchmark(self.body)
+
+    def test_explicit_scheduler_refusal_does_not_reserve_slot(self):
+        refusal = SimpleNamespace(returncode=2, stdout="REFUSED: invalid request", stderr="")
+        with patch("benchmarks.scheduler_command", return_value=refusal):
+            with self.assertRaisesRegex(ValueError, "REFUSED"):
+                self.app.queue_benchmark(self.body)
+            self.assertFalse(self.app.benchmarks.active())
+
+    def test_missing_ambiguous_or_unverified_submission_stays_active(self):
+        folder = self.interrupted_submission()
+        restored = Benchmarks(self.app, self.win)
+        row = f"held {JOB} M BetterBench fixture [{folder.name}]\n"
+        for output in ("", "malformed", row + row, row):
+            with self.subTest(output=output), patch("benchmarks.time.time", return_value=1e12), \
+                    patch("benchmarks.scheduler_command", return_value=SimpleNamespace(returncode=0, stdout=output)) as command, \
+                    patch("benchmarks.read_scheduler_job", return_value={"id": JOB, "state": "done"}) as show:
+                self.assertTrue(restored.active())
+                self.assertIsNone(load_json(folder / "run.json", {})["job"])
+                self.assertEqual(command.call_args.args[1], ["ls", "--all"])
+                self.assertEqual(show.call_count, int(output == row))
+        with patch("benchmarks.scheduler_command", side_effect=subprocess.TimeoutExpired("ls", 12)):
+            self.assertTrue(restored.active())
+            self.assertFalse(restored.snapshot(folder)["can_cancel"])
+        with patch("benchmarks.store_json", side_effect=PermissionError("still unavailable")):
+            self.assertTrue(restored.active())
+        self.assertIsNone(load_json(folder / "run.json", {})["job"])
+
+    def test_unreadable_or_legacy_idless_submission_keeps_guard(self):
+        folder = self.interrupted_submission()
+        restored = Benchmarks(self.app, self.win)
+        config = load_json(folder / "run.json", {})
+        for key in ("submission", "dispatched", "worker"):
+            del config[key]
+        store_json(folder / "run.json", config)
+        with patch("benchmarks.scheduler_command") as command:
+            self.assertTrue(restored.active())
+            command.assert_not_called()
+        (folder / "run.json").write_text("{", encoding="utf-8")
+        self.assertTrue(restored.active())
+        self.assertFalse(restored.runs()[0]["can_cancel"])
 
     def test_configured_scheduler_is_required_and_job_needs_its_assignment(self):
         os.environ["BRILLIANCE_DASHBOARD_SCHEDULER"] = str(self.root / "missing.py")
@@ -104,6 +261,153 @@ class BenchmarksTests(unittest.TestCase):
         os.environ["BRILLIANCE_DASHBOARD_RED_SCHEDULER"] = str(self.scheduler)
         self.assertIsNone(scheduler_script())
 
+    def test_scheduler_terminal_state_replaces_stale_progress(self):
+        folder = self.app.benchmarks.directory(self.app.queue_benchmark(self.body)["id"])
+        for state in ("failed", "done"):
+            (folder / "job-state").write_text(state, encoding="utf-8")
+            record = self.app.benchmarks.snapshot(folder)
+            self.assertEqual(record["phase"], "failed")
+            self.assertIn(JOB, record["message"])
+            self.assertNotIn("Waiting for manager approval", record["message"])
+        store_json(folder / "status.json", {"schema": 1, "phase": "failed", "message": "Specific worker error"})
+        self.assertEqual(self.app.benchmarks.snapshot(folder)["message"], "Specific worker error")
+
+    def test_missing_cli_is_caught_before_submission(self):
+        package = self.root / "incomplete"
+        (package / "dashboard").mkdir(parents=True)
+        (package / "dashboard/benchmark_runner.py").write_bytes(b"")
+        self.app.benchmarks.package = package
+        with patch("benchmarks.scheduler_command") as submit, self.assertRaisesRegex(ValueError, "benchmark_cli"):
+            self.app.queue_benchmark(self.body)
+        submit.assert_not_called()
+
+    def direct_worker(self):
+        os.environ.pop("BRILLIANCE_DASHBOARD_SCHEDULER")
+        with patch("benchmarks.subprocess.Popen", return_value=SimpleNamespace(pid=123)):
+            result = self.app.queue_benchmark(self.body)
+        folder = self.app.benchmarks.directory(result["id"])
+        patch("benchmark_runner.engine_port", return_value=8011).start()
+        patch("benchmark_runner.Dashboard", return_value=self.app).start()
+        patch("benchmark_runner.subprocess.CREATE_NO_WINDOW", 0, create=True).start()
+        self.app.start = Mock()
+        self.app.logs = (folder / "engine/fixture/launcher.log", folder / "engine/fixture/server.log")
+        self.app.shutdown = Mock(return_value=True)
+        self.app.key = "temporary-fixture-key"
+        self.app.child_environment = Mock(return_value={KEY_NAME: "inherited", "BETTERBENCH_API_KEY": "old"})
+        self.app.status = Mock(return_value={"ready": True, "models": ["fixture"]})
+        return folder
+
+    def test_early_worker_exit_names_log_without_reading_it(self):
+        folder = self.direct_worker()
+        (folder / "worker.log").write_text("private detail", encoding="utf-8")
+        with patch("benchmarks.process_alive", return_value=False), patch("benchmarks.time.time", return_value=1e12):
+            record = self.app.benchmarks.snapshot(folder)
+        self.assertEqual(record["phase"], "failed")
+        self.assertIn(f"{folder.name}/worker.log", record["message"])
+        self.assertNotIn("private detail", record["message"])
+
+    def test_worker_uses_the_queued_desktop_store(self):
+        self.app.desktop = True
+        name = self.body["profile"]
+        store = self.root / "reviewed store"
+        self.app.remember_store(name, str(store))
+        folder = self.direct_worker()
+        self.assertEqual(load_json(folder / "run.json", {})["download_store"], str(store))
+        self.app.catalog.download_root = str(self.root / "scheduler default")
+        with patch("benchmark_runner.subprocess.run", return_value=SimpleNamespace(returncode=1)):
+            self.assertEqual(run(folder), 1)
+        self.assertEqual(self.app.serve_environment(name)["BRILLIANCE_HF_CACHE"], str(store))
+
+    def test_runtime_failure_precedes_engine_and_has_no_api_key(self):
+        folder = self.direct_worker()
+        with patch("benchmark_runner.subprocess.run", return_value=SimpleNamespace(returncode=1)) as cli:
+            self.assertEqual(run(folder), 1)
+        self.app.start.assert_not_called()
+        cli.assert_called_once()
+        self.assertEqual(cli.call_args.args[0][-1], "--check")
+        self.assertIn("-I", cli.call_args.args[0])
+        self.assertFalse({KEY_NAME, "BETTERBENCH_API_KEY"}.intersection(cli.call_args.kwargs["env"]))
+        record = self.app.benchmarks.snapshot(folder)
+        self.assertEqual(record["phase"], "failed")
+        self.assertIn("runtime check failed", record["message"])
+        self.assertIn("betterbench.log", record["message"])
+
+    def test_model_failure_redacts_key_and_drain_survives_status_error(self):
+        folder = self.direct_worker()
+        self.app.status.return_value = {"stage": "failed", "ready": False, "message": "Server exited.",
+                                        "cause": {"summary": "Fixture failure " + self.app.key, "line": "private"}}
+        self.app.shutdown.side_effect = [False, True]
+
+        def store(path, record):
+            if record["phase"] == "draining":
+                raise PermissionError("fixture")
+            store_json(path, record)
+
+        with patch("benchmark_runner.store_json", side_effect=store), patch("benchmark_runner.time.sleep"), \
+                patch("benchmark_runner.subprocess.run", return_value=SimpleNamespace(returncode=0)) as cli:
+            self.assertEqual(run(folder), 1)
+        cli.assert_called_once()
+        self.assertEqual(self.app.shutdown.call_count, 2)
+        message = self.app.benchmarks.snapshot(folder)["message"]
+        self.assertIn("Model startup failed. Fixture failure [redacted]", message)
+        self.assertIn("engine/fixture/", message)
+        self.assertNotIn(self.app.key, message)
+        self.assertNotIn("private", message)
+
+    def test_host_refusal_keeps_the_correct_remedy_without_raw_logs(self):
+        folder = self.direct_worker()
+        self.app.status.return_value = {"stage": "failed", "ready": False, "message": "Server exited.",
+            "cause": {"cause": "host-ram", "summary": "Insufficient system RAM.",
+                      "next": "Close memory-heavy programs.", "line": "private log"}}
+        with patch("benchmark_runner.subprocess.run", return_value=SimpleNamespace(returncode=0)):
+            self.assertEqual(run(folder), 1)
+        message = self.app.benchmarks.snapshot(folder)["message"]
+        self.assertIn("Insufficient system RAM. Close memory-heavy programs.", message)
+        self.assertNotIn("private log", message)
+
+    def test_measurement_needs_summary_even_with_zero_exit(self):
+        folder = self.direct_worker()
+        with patch("benchmark_runner.subprocess.run", return_value=SimpleNamespace(returncode=0)) as cli:
+            self.assertEqual(run(folder), 1)
+        self.assertEqual(cli.call_count, 2)
+        self.assertEqual(cli.call_args.kwargs["env"]["BETTERBENCH_API_KEY"], self.app.key)
+        self.assertNotIn(self.app.key, cli.call_args.args[0])
+        self.app.shutdown.assert_called_once()
+        self.assertIn("without writing a summary", self.app.benchmarks.snapshot(folder)["message"])
+
+    def test_model_changed_during_import_check_cannot_start(self):
+        folder = self.direct_worker()
+
+        def replace_model(*args, **kwargs):
+            self.model.write_bytes(b"replacement with a different size")
+            return SimpleNamespace(returncode=0)
+
+        with patch("benchmark_runner.subprocess.run", side_effect=replace_model):
+            self.assertEqual(run(folder), 1)
+        self.app.start.assert_not_called()
+        self.assertIn("model file changed", self.app.benchmarks.snapshot(folder)["message"])
+
+    def test_successful_measurement_finishes_after_drain(self):
+        folder = self.direct_worker()
+        observed = []
+
+        def measure(args, **kwargs):
+            if args[-1] != "--check":
+                observed.append(self.app.benchmarks.snapshot(folder)["phase"])
+                store_json(folder / "summary.json", {"schema": 1, "decode": []})
+            return SimpleNamespace(returncode=0)
+
+        def stop():
+            observed.append(self.app.benchmarks.snapshot(folder)["phase"])
+            return True
+
+        self.app.shutdown.side_effect = stop
+        with patch("benchmark_runner.subprocess.run", side_effect=measure):
+            self.assertEqual(run(folder), 0)
+        self.app.shutdown.assert_called_once()
+        self.assertEqual(observed, ["running", "draining"])
+        self.assertTrue(self.app.benchmarks.snapshot(folder)["has_result"])
+
     def test_waiting_model_guard_and_completed_results(self):
         response = self.app.queue_benchmark(self.body)
         run_id = response["id"]
@@ -127,7 +431,8 @@ def main(argv):
                                                                        "memory_bytes": 2 ** 34}}), encoding="utf-8")
 """
 FAKE_REPORT = """def single_rows(results):
-    return [{"category": "fixture", "runs": 1, "decode_med": 23.0}]
+    return [{"category": "fixture", "runs": 1, "decode_med": 23.0, "batched": True,
+             "tok_per_update": 3, "update_p50": 12, "tail_ok": False, "itl_med": None}]
 
 def prefill_rows(results):
     return []
@@ -147,6 +452,19 @@ def hardware_summary(env):
 
 class BenchmarkSummaryTests(unittest.TestCase):
     """benchmark_cli.py's summary.json against the installed BetterBench's report API."""
+
+    def test_check_only_imports_and_nonzero_cli_result_stops_export(self):
+        main = Mock(return_value=7)
+        modules = {"betterbench": Mock(), "betterbench.cli": SimpleNamespace(main=main),
+                   "betterbench.report": Mock()}
+        with patch.dict(sys.modules, modules):
+            with patch.object(sys, "argv", ["benchmark_cli.py", "--check"]):
+                benchmark_cli.main()
+                main.assert_not_called()
+            with patch.object(sys, "argv", ["benchmark_cli.py", "unused.json", "run"]), \
+                    self.assertRaises(SystemExit) as caught:
+                benchmark_cli.main()
+            self.assertEqual(caught.exception.code, 7)
 
     def summary(self, report):
         with tempfile.TemporaryDirectory(prefix="betterbench summary é ") as scratch:
@@ -169,10 +487,15 @@ class BenchmarkSummaryTests(unittest.TestCase):
         self.assertEqual(summary["hardware"], {"CPU": "Fixture CPU", "GPU": "", "Memory": "16 GiB"})
         self.assertIsNone(summary["combined"]["ttft_p50"])
 
-    def test_older_betterbench_without_hardware_summary(self):
+    def test_stream_updates_without_hardware_summary(self):
         summary = self.summary(FAKE_REPORT)
         self.assertNotIn("hardware", summary)
         self.assertEqual(summary["decode"][0]["decode_med"], 23.0)
+        row = summary["decode"][0]
+        self.assertTrue(row["batched"])
+        self.assertEqual((row["tok_per_update"], row["update_p50"]), (3, 12))
+        self.assertFalse(row["tail_ok"])
+        self.assertIsNone(row["itl_med"])
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 import { json } from "./dashboard.js";
+import { beginChatSwitch } from "./goose.js";
 
 const API = "/api/goose/recipe-run/";
 const chat = document.getElementById("chat");
@@ -268,6 +269,7 @@ export function mountRecipeConsent(host, {
     if (!review || busy) return;
     const attempt = operation;
     const token = review;
+    let finishSwitch;
     setBusy(true);
     setNote("");
     try {
@@ -300,6 +302,10 @@ export function mountRecipeConsent(host, {
         title.focus();
         return;
       }
+      if (!scheduled) {
+        finishSwitch = beginChatSwitch();
+        if (!finishSwitch) return;
+      }
       committing = scheduled;
       decline.disabled = committing;
       let result = await approve(token, consentId, dependencyApproval?.checked === true);
@@ -317,6 +323,7 @@ export function mountRecipeConsent(host, {
     } catch (error) {
       if (operation === attempt) setNote(error.message, true);
     } finally {
+      if (finishSwitch) await finishSwitch();
       committing = decline.disabled = false;
       if (operation === attempt) setBusy(false);
     }
@@ -379,6 +386,8 @@ chat.addEventListener("sandboxrecipe", event => {
 const context = document.getElementById("recipe-run-context");
 const instructions = details(context, "Recipe instructions", "");
 instructions.open = true;
+const detached = element(context, "p");
+detached.setAttribute("role", "status");
 const returnButton = button(context, "Return to source chat");
 const status = element(context, "p");
 status.className = "hint";
@@ -388,17 +397,26 @@ chat.addEventListener("sandboxchange", event => {
   const current = event.detail;
   if (session !== current.session) status.textContent = "";
   session = current.session;
-  context.hidden = !current.recipe_instructions && !current.recipe_source;
+  context.hidden = !current.recipe_instructions && !current.recipe_source && !current.recipe_detached;
+  detached.hidden = !current.recipe_detached;
+  if (current.recipe_detached) {
+    const recovery = current.state === "failed" ? "Fresh chat unavailable." :
+      current.state === "ready" ? "Fresh chat without recipe instructions." : "Opening a fresh chat.";
+    detached.textContent = "Recipe ended. " + recovery + " Review and approve the recipe again to restart it.";
+  }
   instructions.hidden = !current.recipe_instructions;
   instructions.querySelector("pre").textContent = current.recipe_instructions || "";
   returnButton.hidden = !current.recipe_source;
-  returnButton.disabled = current.busy || current.operating || current.state !== "ready";
+  returnButton.disabled = current.busy || current.operating || !["ready", "failed"].includes(current.state);
 });
 returnButton.addEventListener("click", async () => {
+  const finishSwitch = beginChatSwitch();
+  if (!finishSwitch) return;
   try {
     await json(API + "return", { session });
-    chat.dispatchEvent(new Event("sandboxrefresh"));
   } catch (error) {
     status.textContent = error.message;
+  } finally {
+    await finishSwitch();
   }
 });

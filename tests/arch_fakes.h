@@ -79,7 +79,9 @@ struct RecMap {
     std::vector<int64_t>     src_rows;    /* RadNameMap::src_rows, one per source */
 };
 struct RecKV    { std::string name; RadKVGroupDecl d{}; bool zero = false; bool replicated = false;
-                  bool dense = false; size_t decl_op = 0; size_t at = 0; /* ops declared before it */ };
+                  bool dense = false; size_t decl_op = 0; size_t at = 0; /* ops declared before it */
+
+                  int64_t head_off = -1, n_head_all = 0; };   /* rad_kv_group_head_span */
 struct RecIssue {
     rad_op                  op = 0;
     std::vector<RadOperand> opd;
@@ -582,6 +584,17 @@ extern "C" int rad_kv_group_dense_read(RadBuilder* b, rad_kvgroup g) {
 /* Recorded like zero, and like the real builder refused on a zero or unpaged group. Not part of
  * graph_hash(): the flag changes what a host tier slot holds, not the graph, so the pinned
  * graphs stand. */
+extern "C" int rad_kv_group_head_span(RadBuilder* b, rad_kvgroup g, int64_t head_off,
+                                      int64_t n_head_all) {
+    if (!b || g == 0 || g > b->kv_groups.size()) return RAD_E_INVAL;
+    RecKV& k = b->kv_groups[g - 1];
+    if (head_off < 0 || n_head_all <= 0 || head_off + k.d.n_head_kv > n_head_all)
+        return RAD_E_INVAL;
+    k.head_off = head_off;
+    k.n_head_all = n_head_all;
+    return RAD_OK;
+}
+
 extern "C" int rad_kv_group_replicated(RadBuilder* b, rad_kvgroup g) {
     if (!b || g == 0 || g > b->kv_groups.size()) return RAD_E_INVAL;
     RecKV& k = b->kv_groups[g - 1];
@@ -1196,7 +1209,8 @@ std::vector<std::string> lint_step(const RadBuilder& b, const std::vector<const 
                     /* ... and its output is written as contiguous rows too: a column slice is
                      * refused once it holds more than one row (WP13.7, the DFly2 chain at two
                      * drafting sequences). */
-                    /* Brilliance: not gemm_nt_bias, whose rows store through the output's row
+                    /* The bias epilogues accept output pitch (gemm_nt_q_bias uses c_ld in
+                     * r4d_gemm_fp8a8.hip). gemm_nt_bias also stores through the output's row
                      * pitch (r4d_vit_bf16.hip, r4d_rows_pitch): upstream's Wan writes q, k and v
                      * into column slices of one qkv buffer that way. */
                     /* Brilliance (2.6.0 merge): nor plain gemm_nt over a bf16 weight, which libr4d
@@ -1212,7 +1226,7 @@ std::vector<std::string> lint_step(const RadBuilder& b, const std::vector<const 
                                 b.weights[wo.handle - 1].d.dtype == RAD_BF16)
                                 bf16_pitched = true;
                     if (k == is.opd.size() - 1 && w && !r && o->op.rfind("gemm_nt", 0) == 0 &&
-                        o->op != "gemm_nt_bias" && !bf16_pitched &&
+                        o->op != "gemm_nt_bias" && o->op != "gemm_nt_q_bias" && !bf16_pitched &&
                         od.cols > 0 && od.rows != 1 && (od.cols != width || od.offset % width))
                         bad.push_back(at + ": " + o->op + " writes " + std::to_string(od.cols) +
                                       " of " + std::to_string(width) + " columns of '" + name(h) +

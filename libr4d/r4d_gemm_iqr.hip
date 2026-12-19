@@ -1081,7 +1081,9 @@ int gemv_launch(const Operands& g, RadStream stream, const GatedOut* go = nullpt
     /* Four waves a tile where the tiles alone nearly fill the card, eight on narrow weights (M = 1,
      * 4 bits: gate_up 146.6 / 147.1 us, down 76.0 / 78.4, the 5120 x 6144 outputs 31.4 / 31.9,
      * attn_k 9.5 / 8.8). */
-    const uint32_t kw = N >= 4096u ? 4u : 8u;
+    /* Upstream #1225: four waves a tile also on N >= 2048 weights of at most eight 128-K units.
+     * dual_launch follows the same rule, so a part's rows keep this launch's fold order. */
+    const uint32_t kw = (N >= 4096u || (N >= 2048u && c.nkb <= 8u)) ? 4u : 8u;
     /* U5 row-f32's GEMV has the single-token fold order through MT=4. At MT>4 it uses a different
      * fold, so put independent single-row blocks on grid.y instead. Gated GEMMs keep their
      * existing dispatch and counter layout. Only under BRILLIANCE_EXACT_VERIFY; off, the default,
@@ -1167,7 +1169,7 @@ int m16_launch(const Operands& g, RadStream stream, const GatedOut* go = nullptr
          } else {                                                                                \
              R4D_IQR_M16_E(kw_, R4dUnchained);                                                   \
          } } while (0)
-    if (N >= 4096u) R4D_IQR_M16(4u);
+    if (N >= 4096u || (N >= 2048u && c.nkb <= 8u)) R4D_IQR_M16(4u);
     else R4D_IQR_M16(8u);
 #undef R4D_IQR_M16
 #undef R4D_IQR_M16_E
@@ -1197,12 +1199,14 @@ int dual_launch(const Operands& g, const Operands& g1, RadStream stream) {
     const uint32_t N = (uint32_t)g.N, N2 = (uint32_t)g1.N, M = (uint32_t)g.M;
     /* The GEMV's band, a decode step's; wider passes keep both Lins' own launches. */
     if (M > gemv_max<F>()) return R4D_NO(RAD_E_SHAPE);
-    const uint32_t kwa = N >= 4096u ? 4u : 8u, kwb = N2 >= 4096u ? 4u : 8u;
-    const uint32_t ta = kDualWaves / kwa, tb = kDualWaves / kwb;
-    if (N % (16u * ta) || N2 % (16u * tb)) return R4D_NO(RAD_E_SHAPE);
     const Ctx c = ctx_of(g);
     Dual d;
     d.c = ctx_of(g1);
+    /* gemv_launch's wave rule for each part (upstream #1225's N >= 2048, nkb <= 8 included). */
+    const uint32_t kwa = (N >= 4096u || (N >= 2048u && c.nkb <= 8u)) ? 4u : 8u;
+    const uint32_t kwb = (N2 >= 4096u || (N2 >= 2048u && d.c.nkb <= 8u)) ? 4u : 8u;
+    const uint32_t ta = kDualWaves / kwa, tb = kDualWaves / kwb;
+    if (N % (16u * ta) || N2 % (16u * tb)) return R4D_NO(RAD_E_SHAPE);
     d.Y = (uint16_t*)g1.y->data;
     d.n2 = N2;
     d.split = N / 16u / ta;

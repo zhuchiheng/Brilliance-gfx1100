@@ -45,6 +45,7 @@ struct MlpKTQ {
     rad_weight w_norm = 0;
     KtqDenseWeight wt_gate_up{}, wt_down{};
     KtqAq aq_in{}, aq_down{};   /* AQ: the norm for gate_up (its two planes), silu_mul for down */
+    KtqI8In i8_in{}, i8_down{};   /* int8 weights (ktq_dense_op.h): gate_up's pair from h, down's from ffn */
 
     rad_op op_norm = 0, op_gate_up = 0, op_act = 0, op_down = 0, op_ar = 0, op_add = 0;
     rad_op op_addnorm = 0;   /* ktq_fuse.h addnorm: the previous block's add and this norm, 0 if not served */
@@ -113,6 +114,7 @@ inline int MlpKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, co
                                0, w_norm, 0));
     if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);   /* the previous block's add (ktq_fuse.h) */
     if (want_arn) op_arn = decl_ar_rmsnorm(b, g, w_norm, w.h, w.x, w.h);
+    RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.ffn_in", l), g.max_tok, g.n_embd, w.h, {&wt_gate_up}));
     op_gate_up = decl_ktq_proj(b, g.max_tok, 2 * g.n_ff, g.n_embd, g.dtype, wt_gate_up, w.h, w.gate_up, &aq_in, 0);
 
     op_act = rw(b, RAD_OP(b, "silu_mul",
@@ -123,6 +125,7 @@ inline int MlpKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, co
 
     RAD_ARCH_TRY(aq_down.declare(b, g.max_tok, g.n_ff, "silu_mul", 0.0, 0.0, g.act_dtype, {&wt_down}, w.aq, w.gate_up,
                                  0, 0, 0));
+    RAD_ARCH_TRY(i8_down.declare(b, nm.f("blk.%d.ffn_down_in", l), g.max_tok, g.n_ff, w.ffn, {&wt_down}));
     op_down = decl_ktq_proj(b, g.max_tok, g.n_embd, g.n_ff, g.dtype, wt_down, w.ffn, w.h, &aq_down, 0);
 
     if (g.world > 1)
@@ -167,9 +170,11 @@ inline void MlpKTQ::step_rows(RadCtx* c, int64_t T, bool pend, bool defer,
         RAD_ISSUE_N(c, op_arn, T, brows(w.h, T), brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
     else
         aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
+    i8_in.issue(c, T);
     issue_ktq_proj(c, op_gate_up, T, wt_gate_up, w.h, w.gate_up, aqi);
     const KtqAq* aqd = aq_down.issue(c, T);
     if (!aqd) RAD_ISSUE_N(c, op_act, T, brows(w.gate_up, T), brows(w.ffn, T));
+    i8_down.issue(c, T);
     issue_ktq_proj(c, op_down, T, wt_down, w.ffn, w.h, aqd);
     if (op_ar) {
         if (beside && beside->op_pf && beside->w)

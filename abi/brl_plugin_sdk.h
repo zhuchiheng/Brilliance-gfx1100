@@ -5,7 +5,7 @@
 #include "rad_runtime.h"
 #include <stdint.h>
 
-#define BRL_PLUGIN_ABI_VERSION 1u
+#define BRL_PLUGIN_ABI_VERSION 2u
 #define BRL_PLUGIN_SDK_V1_BYTES 28u
 #define BRL_PLUGIN_SDK_V1_MAGIC 0x314c5242u
 

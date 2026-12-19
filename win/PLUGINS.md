@@ -9,17 +9,20 @@ layout, so a new upstream release can be taken in as a near drop-in. Shared libr
 libgeneric, libref, libavx, core, abi) change only where a plugin truly needs it, and each such change is
 listed with its reason in the project's `UPSTREAM.md`.
 
-**Brilliance has seven plugin projects:**
+**Brilliance lists these plugin projects:**
 
 | # | Project | Upstream | What Brilliance has | In the source |
 |---|---|---|---|---|
 | 1 | radiance-ktq (keptn42) | https://codeberg.org/keptn42/radiance-ktq | the `ktqi` kernels and the `qwen4_ktq` and `bailing_ktq` architecture plugins | `plugin/ktq` |
 | 2 | RadianceErnie55 (Code000) | https://github.com/Code000-211/RadianceErnie55 | ERNIE-5.5's kernel library, `libr4d_ernie55`, in a plugin home of its own | `plugin/ernie55` |
-| 3 | Radiance-Looper (adamczhang) | https://github.com/adamczhang/Radiance-Looper | the Looper's plugin home, `share\radiance-looper` | `plugin/looper` |
+| 3 | Radiance-Looper (adamczhang) | https://github.com/adamczhang/Radiance-Looper | Preview on RDNA4 | `plugin/looper` |
 | 4 | PP2xTP2 (hugypufy) | https://codeberg.org/hugypufy/radiance, branch `pp2xtp2` | the experimental two-stage pipeline, in the engine at upstream's paths | `plugin/pp2xtp2` (the record) |
 | 5 | GPU-RAID0 (adamczhang) | https://github.com/adamczhang/GPU-RAID0 | nothing shipped: a record of the project | `plugin/gpu-raid0` (the record) |
 | 6 | RadianceQwen4 (Code000) | https://github.com/Code000-211/RadianceQwen4 | its Qwen4-35B-A3B hyper-connection and int8 GEMM units as the kernel library `libr4d_qwen4`, in a plugin home of its own | `plugin/qwen4` |
-| 7 | RadianceOpenCast (Code000) | https://github.com/Code000-211/RadianceOpenCast | CAST v4 activation steering kernels in a separate home, with the `.ocast` tool | `plugin/opencast` |
+| 7 | RadianceOpenCast (Code000) | https://github.com/Code000-211/RadianceOpenCast | OpenCast 6.5.0 source only, disabled on Windows | `plugin/opencast` |
+| 8 | NemoChonk Nano (hazyumps) | https://codeberg.org/hazyumps/radiance/src/branch/mistrallarge5 | `mistrallarge5` architecture and `nano_r4d` device rows for [experimental text inference](../docs/NEMOCHONK.md) | `plugin/nemochonk` |
+| 9 | RadianceDeepSeek41 (Pearcenator) | https://github.com/Pearcenator/RadianceDeepSeek41 | Experimental RDNA4 prefill for DeepSeek 1214 DSpark | [Port map](../plugin/pearcenator/UPSTREAM.md) |
+| 10 | DeepSeek Computer Use | https://api-docs.deepseek.com/guides/computer_use/ | Optional Desktop Agent extension using the user's DSH installation | [MCP contract](../plugin/deepseek-computer-use/UPSTREAM.md) |
 
 Everything else Brilliance took from forks and pull requests (Hy4-Flash, DeepSeek-V4.1, GLM, SpecHub and
 upstream fixes) is part of the base engine and tracks upstream Radiance (section 3).
@@ -38,7 +41,7 @@ upstream fixes) is part of the base engine and tracks upstream Radiance (section
   libraries load in file-name order, and the first one with a row for an op serves it.
 - **Architecture choice.** An architecture plugin is chosen by its claim, `(arch_id, quant)`. A claim with
   `RAD_ARCH_CLAIM_NO_IMPORTS` serves only containers already written for it.
-- **ABI.** Radiance ABI 50 is the source baseline. Windows requires Brilliance SDK ABI 1 as well:
+- **ABI.** Radiance ABI 51 is the source baseline. Windows requires Brilliance SDK ABI 2 as well:
   `brl_plugin_sdk_v1` identifies the SDK and checks three extended record sizes before the full
   layout fingerprint and metadata. Even a change in padding can change the fingerprint without
   changing a record's size. `RAD_PLUGIN_ABI_LAYOUT_EXPORT` supplies both exports in C and C++.
@@ -51,12 +54,13 @@ upstream fixes) is part of the base engine and tracks upstream Radiance (section
   diagnostics come from the loaded `libr4d.dll`, the host abort from `libref.dll`. A plugin's all-reduce
   rows therefore stay out of its Windows build, and libr4d serves the collectives for every model.
 
-**A plugin home of its own.** A plugin whose file name matches a stock plugin (the Looper's
-`qwen4exp_fp8.dll`), or a kernel library that would otherwise load for every model, ships in its own home,
-`share\radiance-<project>`. `serve.ps1` puts that home first on the radiance-home path only for a profile
-that asks for it, so every other server loads exactly the stock plugins.
+**Separate plugin homes.** A patch can shadow a stock DLL or add a kernel library.
+`serve.ps1` puts the selected patch's `share\radiance-<id>` home first. Its selection
+applies to a single GPU-backed model and comes from an explicit choice, a profile
+directive, a profile kernel list or automatic matching, in that order. See
+[Local model loading](SUPPORT.md#plugins) for examples.
 
-## 2. The seven plugin projects
+## 2. The eight plugin projects
 
 ### 2.1 radiance-ktq (keptn42)
 
@@ -109,10 +113,9 @@ that asks for it, so every other server loads exactly the stock plugins.
 - **What ships:** the library builds into `<build>/radiance_home_ernie55` and ships as
   `share\radiance-ernie55\kernels\libr4d_ernie55.dll`, a plugin home of its own (the Looper's pattern,
   section 1). The ERNIE-5.5 profiles name it first (`kernels: libr4d_ernie55,libr4d`; the u21 profile adds
-  `spechub`), and `serve.ps1` puts that home first only for a profile whose `kernels:` line names
-  `libr4d_ernie55`. Stock `libr4d.dll` still serves ERNIE's collectives, because core finds them by that
-  DLL's name; no other model loads the ERNIE library. Because a plugin set is one a process, the ERNIE
-  profiles run as their own server, not in the Sandbox.
+  `spechub`). The launcher also selects this home for an ERNIE patch chosen by the user
+  or detected from a compatible container. Stock `libr4d.dll` serves the collectives.
+  Different plugin sets require separate server processes.
 - **Deviations from the fork, with reasons:**
   - the all-reduce units and rows are left out of `libr4d_ernie55` (section 1, collectives);
   - the fork's wire-changing all-reduce codecs are not ported: they write peers directly and bypass
@@ -127,27 +130,11 @@ that asks for it, so every other server loads exactly the stock plugins.
 
 ### 2.3 Radiance-Looper (adamczhang)
 
-- **What it is.** A Radiance 2.9 fork (ABI 51) with two looper modes: alesha-pro's recurrent two-pass
-  adapter on Qwen3.8-Flash-Next and 0xBakeer's HC-Cascade v4.0 on Qwen4-35B-A3B (`docs/LOOP.md`,
-  `docs/HC-CASCADE.md`).
-- **Upstream's layout:** `plugin/loopk/` (kernels), `arch/qwen4exp_fp8/loop/` (the loop code, included by
-  `qwen4exp_fp8.cpp`), `arch/common/rad_loop_hook.h`, and hook sites in the shared MoE, attention and
-  Gated DeltaNet blocks.
-- **Brilliance's layout:** a separate plugin home, built by `plugin/looper/CMakeLists.txt` into
-  `radiance_home_looper` and packaged as `share\radiance-looper`:
-  - `architectures\qwen4exp_fp8.dll`: the stock source built with `RAD_QWEN4EXP_LOOP=1 RAD_LOOP_HOOKS=1`.
-    Its file name shadows the stock `qwen4exp_fp8.dll`.
-  - `kernels\loopk.dll`: `plugin/looper/loopk` (upstream's `plugin/loopk`).
-  - `win/serve.ps1` puts the Looper home first for a profile with any `looper-*` option, and refuses such
-    a profile if the home is missing.
-- **Deviations from the fork, with reasons:**
-  - Radiance stays at 50, Windows SDK at 1. The fork's ABI 51 `RadBatch` field became two additive host functions,
-    `abi/rad_reasoning_rows.h`. Reason: the stock plugins and the ABI layout table stay unchanged.
-  - The hooks compile to nothing outside the Looper build (`RAD_LOOP(...)` macros, and two guarded
-    includes on lines that were blank). Reason: the stock plugin stays byte for byte the stock source;
-    the tests `loop_stock_source`, `loop_graph_fingerprint` and `loop_stock_home` hold it there.
-  - `plugin/looper/arch/qwen4exp_fp8/loop/` holds the private code and tests. Only two guarded
-    includes remain in `arch/qwen4exp_fp8/loop/`; shared blocks still use `arch/common/rad_loop_hook.h`.
+[Radiance Looper](../docs/LOOP.md) installs its own `qwen4exp_fp8.dll` and `loopk.dll` under
+`share/radiance-looper`. The launcher searches that folder first only for profiles with Looper
+options. Select a Flash-Next Looper preset for two or four cards, or the single-card
+[HC-Cascade preset](../docs/HC-CASCADE.md) for Qwen4. Each needs its own adapter. The standard
+profiles keep their usual plugin selection.
 
 ### 2.4 PP2xTP2 (hugypufy)
 
@@ -174,7 +161,7 @@ that asks for it, so every other server loads exactly the stock plugins.
 
 ### 2.6 RadianceQwen4 (Code000)
 
-- **What it is.** A fork of the whole engine at Radiance 2.9.0 (ABI 50) plus one commit, `bcb16740`, for
+- **What it is.** A fork of the whole engine at Radiance 2.9.0 (ABI 50) with updates through `7ccd5c4f` for
   Qwen4-35B-A3B on R9700s: the hyper-connection read's fused Forms G, S and B3 on bf16 mixers, KW=8 int8
   GEMM forms and a several-weight int8 GEMM up to M 64, chained launches for the DFlash2 drafter, a gfx12
   barrier fix and R9700 configs. The fork changes libr4d in place; it has no plugin of its own.
@@ -194,44 +181,37 @@ that asks for it, so every other server loads exactly the stock plugins.
   - `UPSTREAM.md` and `merge_upstream.py`.
   - Brilliance's own `libr4d/` is unchanged. The fork's one-line `r4d_selftest.cpp` change is taken in place
     (test only).
-- **What ships:** `share\radiance-qwen4\kernels\libr4d_qwen4.dll`, which `serve.ps1` puts first only for a
-  profile whose `kernels:` line names `libr4d_qwen4` (`kernels: libr4d_qwen4,libr4d,...`). Collectives stay
-  libr4d's. Such profiles run as their own server, not in the Sandbox. **No shipped profile names it:** its
-  greedy output differs from libr4d's on both IQ4R-V4-DFlash2 layouts (`UPSTREAM.md`, "Measured on
-  Windows"); the test-machine profiles in `win/profiles/red/` do.
+- **What ships:** `share\radiance-qwen4\kernels\libr4d_qwen4.dll`. Brilliance puts
+  this library first when the resolved patch is `qwen4`. Stock `libr4d` serves collectives.
+  The library can change greedy text on both IQ4R-V4-DFlash2 layouts. Compare the fixed
+  CTL and Q4P variants in separate processes.
 - **Not taken:** the fork's all-reduce changes (collectives stay in libr4d), its libgeneric chained forms,
   the AQL backend and its CI. The gfx12 barrier fix is taken only inside the plugin; the other places it
   touches are listed in `UPSTREAM.md` for a decision on shared code.
 
 ### 2.7 RadianceOpenCast (Code000)
 
-OpenCast replaces the CAST routing, steering and token-gate kernels, not the model architecture.
-It is opt-in. No packaged profile needs it. Use a separate GPU server and a trusted, matching
-`.ocast` bundle for a model whose architecture schedules CAST, such as Qwen4-35B-A3B. A bundle
-is not a `.rad` model or a substitute for one. Brilliance does not supply trained bundles.
+Disabled on Windows. The 6.5.0 source is retained in `plugin/opencast/`. The package excludes the OpenCast DLL, Python tools and gateway.
 
-1. From the unpacked package, set the bundle path, verify it and emit a shim (Python 3.10 or
-   newer, standard library only). The shim writer needs F32 for tensors copied to GGUF.
+### 2.8 NemoChonk Nano (hazyumps)
 
-   ```powershell
-   $env:OPENCAST_BUNDLE = 'C:\vectors\model.ocast'
-   $cli = '.\share\radiance-opencast\python\ocast_cli.py'
-   python $cli verify $env:OPENCAST_BUNDLE
-   python $cli emit-shim $env:OPENCAST_BUNDLE -o C:\vectors\model.shim.gguf
-   ```
+The `mistrallarge5` architecture and `nano_r4d` kernel DLLs share the normal plugin
+home. The architecture uses the shared RDNA4 library for standard rows. Its own
+kernels handle gated DeltaProduct, sparse attention, wide residuals and clamped
+squared ReLU. [Plugin provenance](../plugin/nemochonk/UPSTREAM.md) covers the
+shared converter, tokenizer, reference and AVX changes.
 
-2. In a copy of the model's profile, put `opencast` first in `server.kernels`, keeping the
-   other libraries (for example `kernels: opencast,libr4d,libavx,libgeneric,spechub`). Under
-   the model, set `control-vector: on` and `control-vector-file: C:/vectors/model.shim.gguf`.
-   Keep `model.shim.json` beside the GGUF. Recreate both from the same bundle after changes.
-3. Start that profile with `serve.ps1` from the same shell. It adds `share\radiance-opencast`
-   to the search path. The engine uses the shim to schedule the ops; the DLL reads the full
-   bundle. Check the log for `opencast: loaded bundle` and `opencast: uploaded .ocast to GPU`.
-   Loading the DLL alone does not prove the model selected its kernels.
+### 2.9 RadianceDeepSeek41 (Pearcenator)
 
-`OPENCAST_PROFILE` optionally names a profile in the bundle. Selection happens when the plugin
-opens, not per request. Restart to change profiles or bundles. Use one matching model per process;
-do not mix shims or hot-swap control vectors. See [port details](../plugin/opencast/UPSTREAM.md).
+The two experimental Pearcenator profiles put `pearce_r4d` before `libr4d`
+and keep the bound Windows DSpark supervisor. The [port map](../plugin/pearcenator/UPSTREAM.md)
+lists the optimized operations and the shared fallback code.
+
+### 2.10 DeepSeek Computer Use
+
+The [Desktop extension](../docs/DEEPSEEK-COMPUTER-USE.md) starts a user-installed
+DeepSeek Harness over stdio MCP for one interactive Agent chat. The model and
+kernel selection are independent. [Upstream contract](../plugin/deepseek-computer-use/UPSTREAM.md).
 
 ## 3. Base engine, not plugins
 
@@ -242,7 +222,7 @@ These came from forks or upstream pull requests and now track upstream Radiance:
   containers through the KTQ expert path (section 2.1).
 - **DeepSeek-V4.1.** Upstream's own `arch/deepseek41`.
 - **GLM and SpecHub** (`plugin/glm`, `plugin/spechub`) are upstream Radiance's own in-tree plugins and
-  stay at upstream's paths, beside the seven project folders.
+  stay at upstream's paths, beside the external plugin folders.
 - **Upstream pull requests** that later landed in upstream tags are upstream's own files now.
 - **Brilliance's own work in shared code:** libr4d's host-mailbox collectives (the acknowledged resend
   exchange, mailboxes for one process a card, fault records), process per card (`core/ppc/`,
@@ -280,7 +260,7 @@ plugin/
     UPSTREAM.md  merge_upstream.py  make_rows.py
     libr4d/          the five fork files that differ from libr4d (overrides)
     libr4d_qwen4/    CMakeLists.txt (the overlay build)  r4d_qwen4_rows.cpp (generated)
-  opencast/       RadianceOpenCast's CAST v4 kernel library and bundle tool
+  opencast/       RadianceOpenCast source and bundle tool (disabled)
     CMakeLists.txt  UPSTREAM.md  src/  python/  tests/
 ```
 
@@ -327,7 +307,7 @@ plugin/
 - **A plugin must match your Brilliance.** Use the DLLs shipped with your engine and device code for
   your card (gfx1201 or gfx1200). Do not mix packages: old engines with new DLLs are unsupported.
   A refusal names the DLL. `lacks brl_plugin_sdk_v1` means an older or non-Brilliance build, even
-  at Radiance 50. Wrong epoch, record size or layout means incompatible headers or build settings.
+  at Radiance ABI 51. Wrong epoch, record size or layout means incompatible headers or build settings.
   Remove the named DLL or rebuild it; a bad earlier home shadows later copies, with no fallback.
   Restart the process after correcting the first such home in the `;`-separated search path.
 - **Rebuilding.** Install your engine build with `cmake --install build-win/hip --prefix C:/brl-sdk`
@@ -336,21 +316,30 @@ plugin/
   and install it into the intended home. For an existing upstream build pass `-Dradiance_DIR=`
   with the directory containing that prefix's `radiance-config.cmake`. Never reuse old objects.
 - **One set of plugins per server.** Every model a server process loads uses the same plugins. Two models
-  that need different builds of the same plugin need two servers. Looper, ERNIE-5.5, RadianceQwen4
-  and OpenCast profiles run as separate servers and are left out of the Sandbox.
+  that need different builds of the same plugin need two servers. ERNIE-5.5 and RadianceQwen4 profiles run as separate servers and are left out of the Sandbox.
 - **Where Brilliance looks.** It searches the plugin homes in `RADIANCE_HOME`, separated by `;`, in order.
   The package's own home is `share\radiance`. When two homes have a plugin with the same file name, the
-  first one wins and the other is skipped (the log says which). The Looper's profiles put
-  `share\radiance-looper` first, so its `qwen4exp_fp8.dll` is used in place of the stock one, and the
-  ERNIE-5.5, RadianceQwen4 and OpenCast profiles select their respective extra homes;
+  first one wins and the other is skipped (the log says which). ERNIE-5.5 and RadianceQwen4 select their respective extra homes;
   `serve.ps1` does this for you.
 - **Which kernel libraries are used.** A profile's `server.kernels:` line lists them in order (for example
-  `kernels: libr4d,libref`). A library not on the list isn't loaded. With no line, all are loaded, in
-  file-name order.
+  `kernels: libr4d,libref`). The launcher can override that list for a selected patch.
+  Without an effective list the engine loads all available libraries in file-name order.
 - **Checking what loaded.** Set `server.log: debug` in the profile (or start `radiance.exe` with `-v`).
   The log then has one line per plugin: `plugin <n>: <name> <version> (<path>) -- <kernels> kernels,
   <schemas> schemas, ..., <target>`. At the normal level it also says which plugins were shadowed, which
   declined this machine and which the `kernels:` list left out.
+
+### Register a developer patch
+
+Install only trusted Windows DLLs built for the current Brilliance SDK and GPU target. A patch is native code with the same access as the server. The launcher looks for a descriptor inside each separately installed `share/radiance-<id>` home. It never imports code from a model folder. For example, place `brilliance-plugin.json` and `kernels/example_fast.dll` inside `share/radiance-example`.
+
+```json
+{"id":"example","label":"Example developer / Qwen4","arch":"qwen4exp","quant":"","model_type":"qwen4_moe","n_layers":40,"n_embd":2048,"kernel":"example_fast"}
+```
+
+Use lowercase IDs beginning with a letter and up to 48 letters, digits, underscores or hyphens. The home suffix must equal the ID. Match `arch` and `quant` exactly. Optional `model_type`, `n_layers` and `n_embd` narrow that match. Supply a `kernel` DLL stem, an `architecture` DLL stem, or both. An architecture replacement goes under `architectures` with the same DLL stem as the implementation it shadows. Two different stems claiming the same architecture and quantization are rejected by the engine. Keep each patch in its own home with only the DLLs it requires.
+
+The Windows launcher and Desktop resolve these descriptors. The underlying `radiance.exe` reads a configuration and the resolved plugin homes. A direct engine invocation must provide the configuration and plugin search order itself. CPU, service and multi-model launches retain their existing configuration paths.
 
 ## 7. Updating a plugin from upstream
 
@@ -359,7 +348,7 @@ Each plugin project is updated from its own upstream, alongside an upstream Radi
 1. **Survey.** Fetch the upstream read-only. Note the new tag or head, its Radiance version and ABI
    (`radiance-target.json` for radiance-ktq), and diff it against `UPSTREAM.md`'s base commit, limited to
    the paths in the file map. List new and removed plugins.
-2. **ABI check.** Even at ABI 50, check the source contracts and rebuild with the Windows SDK.
+2. **ABI check.** Even at ABI 51, check the source contracts and rebuild with the Windows SDK.
    On another ABI, plan the additive adaptation first
    (section 5, rule 6).
 3. **Take the files.** For each file taken unchanged, copy the upstream's new bytes over ours. For each

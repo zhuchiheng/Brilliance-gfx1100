@@ -1,0 +1,129 @@
+# Brilliance (BRT W1): how every Windows executable meets the runtime host's private selector
+# (BRL_BRT_PRIVATE_IMPL, win/brt/brt.h). Checked by win/tests/brt_entry_inventory_test.cmake, which
+# reads the build's executables and never starts one, and in part by brt_entry_cli_test.cmake (host
+# build only). One row per executable and entry; tab-separated; lines starting with # are comments.
+#
+# executable  target and file name, without .exe
+# entry       *: every command line of it; otherwise the first word or mode that selects the entry
+# class       host        process_bootstrap at process entry, before the command line is read; a
+#                         refused selection ends it with exit 2 before any device or model work
+#             gate        no bootstrap; the first device call goes through dispatch's call_once,
+#                         where device_gate decides the selection and ends the process with exit 2
+#                         and "E brt:" before any backend is asked
+#             none        never reaches dispatch; the selector is not read, so it changes nothing
+#             exempt-hip  calls HIP directly and has no backend table, so there is nothing for the
+#                         selector to choose; named here with its reason, never implied
+# install     package       in every Windows package's bin
+#             hip-package   only in the HIP package
+#             not-packaged  installed by cmake --install, then removed from the package
+#             build-tree    developer or test executable, never installed
+# owner       the project that owns the entry's source
+# source      the entry's source, from the repository root
+# anchor      text that must occur in source, so the row follows the entry it names (- for a test:
+#             its source file must exist)
+# reason      why the class holds
+#
+# An executable that imports the HIP runtime or carries the gate and is not here fails the
+# inventory, as does one whose binary contradicts its class.
+executable	entry	class	install	owner	source	anchor	reason
+radiance	console	host	package	radiance	core/main.cpp	return radiance_hosted(argc, argv);	Every command line after the three startup verbs (--config, --check, --machine-report, --ppc-probe, --ppc-advise, --estimate-gpu-memory): radiance_hosted runs process_bootstrap before radiance_main reads it.
+radiance	--service	host	package	radiance	core/main.cpp	rad::os::service_main(argc, argv, radiance_hosted)	The Windows service: the host starts on the service thread through radiance_hosted, after --env-from-file has set the service's variables.
+radiance	--ppc-rank	host	package	radiance	core/main.cpp	!std::strcmp(argv[i], "--ppc-rank")	A process-per-card rank or pipeline stage is the same main: radiance_hosted starts its host before radiance_main reads --ppc-rank.
+radiance	--list-cards	host	package	radiance	core/main.cpp	return list_cards_hosted(argc, argv);	The card probe asks HIP directly (win/device/list_cards.cpp), so list_cards_hosted starts its host before the command line and before any HIP call.
+radiance	--send-ctrl-break	none	package	radiance	core/main.cpp	return rad::os::send_ctrl_break_main(argc, argv);	Startup verb run before any host for win\tools\stop-server.ps1: console signals only, never the device.
+radiance	--service-config	none	package	radiance	core/main.cpp	return rad::os::service_config_main(argc, argv);	Startup verb run before any host for serve.ps1 -Install: service settings only, never the device.
+rad-convert	*	host	package	radiance	tools/rad_convert.cpp	brl::brt::process_bootstrap("rad-convert", &why)	Host-only conversion: its host refuses a selection at entry, then HIP_VISIBLE_DEVICES=-1 and dev_host_only keep HIP unasked; --gpus is refused.
+rad-info	--plugins	gate	package	radiance	tools/rad_info.cpp	if (plugins) return print_plugins(home);	The plugin load marks device code (dev_code_mark) before any dlopen, and that first device call passes the gate.
+rad-info	<container>	none	package	radiance	tools/rad_info.cpp	int s = f.open(path.c_str());	The container modes (the listing, --meta, --vocab, --recipe, --planes, --unreferenced) read the .rad file only.
+rad-kbench	*	gate	package	radiance	tools/rad_kbench.cpp	if (o_.skip_without_card && device_is_host())	Kernel replay: its first device question (device_is_host, or the plugin load) passes the gate before any backend.
+rad-tune	*	gate	not-packaged	radiance	tools/rad_tune.cpp	rad_dev_props(0, &dp0)	Kernel tuning: the plugin load and rad_dev_props pass the gate first. win\package.ps1 removes it from the package.
+rad-sidecar	--quant, --recipe	gate	package	radiance	tools/rad_sidecar.cpp	if (!recipe.rules().empty() && rad_load_quantizers(reg, home) < 0) return 1;	A recipe loads the quantizers, whose device-code mark passes the gate before the model is opened (whether it should be host-only like rad-convert is open: O1).
+rad-sidecar	--add, --mmproj	none	package	radiance	tools/rad_sidecar.cpp	return rad_sidecar_mmproj(in, mmproj, out, longest_edge, plan_only) < 0 ? 1 : 0;	--mmproj, and --add with no rule, quantise nothing and never reach dispatch.
+rad-drafter	*	gate	package	brilliance	tools/rad_drafter.cpp	if (rad_load_quantizers(reg, home) < 0) return 1;	The quantizer load, after its input is read, passes the gate before any backend (O1 as for rad-sidecar).
+rad-chatparse	serve	gate	build-tree	radiance	tools/chatparse_serve.cpp	if (rad_tools_load_plugins(home.empty() ? rad_home() : home, rad_hierarchy_from_env(),	Serve mode with a plugin (the default) loads the architecture plugin, which passes the gate.
+rad-chatparse	<other modes>	none	build-tree	radiance	tools/rad_chatparse.cpp	int serve_main(int argc, char** argv);	The parse and check modes read text only.
+rad-yaml	*	none	package	radiance	tools/rad_yaml.cpp	usage: rad-yaml FLAGS...	Prints the YAML its flags configure; dispatch is linked but never called. HIP builds still register kernels before main.
+rad-tokcheck	*	none	package	radiance	tools/rad_tokcheck.cpp	usage: rad-tokcheck [options] <tokenizer.json> <corpus-file>...	Tokenizer checks only; dispatch is linked but never called. HIP builds still register kernels before main.
+rad-warm-bench	*	none	build-tree	brilliance	tools/rad_warm_bench.cpp	usage: rad-warm-bench [options] <model.rad>	Container read timing (an M-class tool); dispatch is linked but never called. HIP builds still register kernels before main.
+rad-gbnf-check	*	none	build-tree	radiance	tools/rad_gbnf_check.cpp	usage: rad-gbnf-check --tokenizer PATH/tokenizer.json	Grammar checks only; dispatch is linked but never called. HIP builds still register kernels before main.
+rad-schemas	*	none	package	radiance	tools/rad_schemas.cpp	usage: rad-schemas <plugin.so> [more.so ...]	Opens plugins and reads three exports only; links no rad_core and never calls rad_plugin_open.
+rad-heat-replay	*	none	build-tree	brilliance	tools/heat_replay.cpp	usage: %s TRACE [--lat N]	Replays a recorded heat trace on the host; links no gate.
+brl-stacks	*	none	package	brilliance	win/tools/stacks/brl-stacks.cpp	usage: brl-stacks <pid>	Reads another process's stacks with plain Win32; links neither rad_core nor HIP.
+device_test	*	gate	hip-package	radiance	tests/device_test.cpp	-	Device unit test the RDNA4 kit runs from the HIP package (win\package.ps1 copies it); every device call goes through dispatch.
+brt_host_test	*	gate	build-tree	brilliance	win/tests/brt_host_test.cpp	-	The runtime host's own test: bootstrap and gate, one case a process.
+brt_ledger_test	*	gate	build-tree	brilliance	win/tests/brt_ledger_test.cpp	-	The session ledger test links the runtime host and gate only, without device dispatch.
+brt_threaded	*	host	build-tree	brilliance	win/brt/threaded_main.cpp	brl::brt::process_bootstrap(	Private HIP validation hosts one monitored threaded TP2 or TP4 launch.
+brt_card_attempt	*	host	build-tree	brilliance	win/tests/brt_card_attempt.cpp	brl::brt::process_bootstrap(	Private HIP TP1 attempt stops at the pre-pool sink.
+brt_card_cli	*	host	build-tree	brilliance	core/main.cpp	brl::brt::process_bootstrap(	Private HIP --config qualification hosts one monitored TP1 attempt in the CLI process.
+brt_card_observe	*	host	build-tree	brilliance	win/tests/brt_card_observe.cpp	brl::brt::process_bootstrap(	Private HIP card observation after process bootstrap and dispatch.
+brt_live_cards_test	*	gate	build-tree	brilliance	win/tests/brt_live_cards_test.cpp	-	This test uses a fake card probe and links the runtime host and gate without device dispatch.
+brt_live_job_room_test	*	gate	build-tree	brilliance	win/tests/brt_live_job_room_test.cpp	-	The read-only job room test links the runtime host and gate without device dispatch.
+brt_live_pins_test	*	gate	build-tree	brilliance	win/tests/brt_live_pins_test.cpp	-	BRT's live pin reading test; links rad_core with dispatch and reaches the device only through dev_host_only.
+brt_live_source_test	*	gate	build-tree	brilliance	win/tests/brt_live_source_test.cpp	-	This test uses four fake readers and links the runtime host and gate without device dispatch.
+brt_plan_test	*	gate	build-tree	brilliance	win/tests/brt_plan_test.cpp	-	The plan and admission tests link the dispatch gate through rad_core. They use host fixtures.
+transport_binding_test	*	gate	build-tree	brilliance	win/tests/transport_binding_test.cpp	-	Transport binding against fixture modules; links rad_core with dispatch.
+stall_watch_card_test	*	gate	build-tree	brilliance	win/tests/stall_watch_card_test.cpp	-	The stall watch on a card (HIP build, label gpu); its device calls go through dispatch.
+loop_module_test	*	gate	build-tree	radiance-looper	plugin/looper/arch/qwen4exp_fp8/loop/tests/loop_module_test.cpp	-	Radiance-Looper's module test on a card (HIP build); links rad_core with dispatch.
+loopk_v4_test	*	gate	build-tree	radiance-looper	plugin/looper/arch/qwen4exp_fp8/loop/tests/loopk_v4_test.cpp	-	Radiance-Looper's kernel rows (HIP build); links rad_core with dispatch.
+rad_suite_core	*	gate	build-tree	radiance	tests/CMakeLists.txt	rad_add_test_suite(rad_suite_core	Upstream test runner (rad_add_test_suite) linking rad_core with dispatch; its device cases pass the gate first.
+rad_suite_e2e	*	gate	build-tree	radiance	tests/CMakeLists.txt	rad_add_test_suite(rad_suite_e2e	Upstream test runner (rad_add_test_suite) linking rad_core with dispatch; its device cases pass the gate first.
+rad_suite_format	*	gate	build-tree	radiance	tests/CMakeLists.txt	rad_add_test_suite(rad_suite_format	Upstream test runner (rad_add_test_suite) linking rad_core with dispatch; its device cases pass the gate first.
+rad_suite_gbnf	*	gate	build-tree	radiance	tests/CMakeLists.txt	rad_add_test_suite(rad_suite_gbnf	Upstream test runner (rad_add_test_suite) linking rad_core with dispatch; its device cases pass the gate first.
+rad_suite_legacy	*	gate	build-tree	radiance	tests/CMakeLists.txt	rad_add_test_suite(rad_suite_legacy	Upstream test runner (rad_add_test_suite) linking rad_core with dispatch; its device cases pass the gate first.
+rad_suite_misc	*	gate	build-tree	radiance	tests/CMakeLists.txt	rad_add_test_suite(rad_suite_misc	Upstream test runner (rad_add_test_suite) linking rad_core with dispatch; its device cases pass the gate first.
+rad_suite_r4d_host	*	gate	build-tree	radiance	tests/CMakeLists.txt	rad_add_test_suite(rad_suite_r4d_host	Upstream test runner (rad_add_test_suite) linking rad_core with dispatch; its device cases pass the gate first.
+rad_suite_server	*	gate	build-tree	radiance	tests/CMakeLists.txt	rad_add_test_suite(rad_suite_server	Upstream test runner (rad_add_test_suite) linking rad_core with dispatch; its device cases pass the gate first.
+rad_suite_text	*	gate	build-tree	radiance	tests/CMakeLists.txt	rad_add_test_suite(rad_suite_text	Upstream test runner (rad_add_test_suite) linking rad_core with dispatch; its device cases pass the gate first.
+rad_suite_tools	*	gate	build-tree	radiance	tests/CMakeLists.txt	rad_add_test_suite(rad_suite_tools	Upstream test runner (rad_add_test_suite) linking rad_core with dispatch; its device cases pass the gate first.
+ar_bytes_test	*	gate	build-tree	brilliance	tests/ar_bytes_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+deepseek41_hip_test	*	gate	build-tree	brilliance	tests/deepseek41_hip_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+filter_edits_test	*	gate	build-tree	radiance	tests/filter_edits_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+fleet_guard_test	*	gate	build-tree	radiance	tests/fleet_guard_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+generator_lora_engine_test	*	gate	build-tree	radiance	tests/generator_lora_engine_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+glm_device_test	*	gate	build-tree	radiance	tests/glm_device_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+host_container_fill_test	*	gate	build-tree	radiance	tests/host_container_fill_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+kbench_mutant_test	*	gate	build-tree	radiance	tests/kbench_mutant_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+link_probe_test	*	gate	build-tree	brilliance	tests/link_probe_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+loader_transfer_test	*	gate	build-tree	radiance	tests/loader_transfer_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+mem_test	*	gate	build-tree	radiance	tests/mem_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+mistral3_rope_test	*	gate	build-tree	brilliance	tests/mistral3_rope_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+mistral3_vision_test	*	gate	build-tree	brilliance	tests/mistral3_vision_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+nemotron35_device_test	*	gate	build-tree	radiance	tests/nemotron35_device_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+ngram_warm_test	*	gate	build-tree	brilliance	tests/ngram_warm_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+paging_fence_test	*	gate	build-tree	radiance	tests/paging_fence_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+ppc_advise_test	*	gate	build-tree	brilliance	tests/ppc_advise_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+ppc_lifecycle_test	*	gate	build-tree	brilliance	tests/ppc_lifecycle_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+ppc_supervise_test	*	gate	build-tree	brilliance	tests/ppc_supervise_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+quant_ggml_gpu_test	*	gate	build-tree	radiance	tests/quant_ggml_gpu_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+quant_tcq_gpu_test	*	gate	build-tree	radiance	tests/quant_tcq_gpu_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+r3d_iqr_selection_test	*	gate	build-tree	radiance	tests/r3d_iqr_selection_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+r4d_bf16_capacity_test	*	gate	build-tree	radiance	tests/r4d_bf16_capacity_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+r4d_ggml_wmma_device_test	*	gate	build-tree	radiance	tests/r4d_ggml_wmma_device_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+r4d_swiglu_rows_device_test	*	gate	build-tree	radiance	tests/r4d_swiglu_rows_device_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+restoration_driver_test	*	gate	build-tree	radiance	tests/restoration_driver_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+restoration_edits_test	*	gate	build-tree	radiance	tests/restoration_edits_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+runtime_test	*	gate	build-tree	radiance	tests/runtime_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+shipped_plugins_test	*	gate	build-tree	radiance	tests/shipped_plugins_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+spechub_device_test	*	gate	build-tree	radiance	tests/spechub_device_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+table_fill_test	*	gate	build-tree	brilliance	tests/table_fill_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+terms_test	*	gate	build-tree	brilliance	tests/terms_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+vram_others_test	*	gate	build-tree	brilliance	tests/vram_others_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+r4d_selftest	*	exempt-hip	hip-package	radiance	libr4d/r4d_selftest.cpp	hipSetDevice	libr4d's row self test: HIP straight from main, no backend table. Shared upstream code with a reviewed Windows delta. Installed by libr4d's rule; the RDNA4 kit runs named cases only. Never run the default catalogue or -Full.
+attn_rel_device_test	*	exempt-hip	build-tree	radiance	tests/attn_rel_device_test.cpp	hipMalloc(	Upstream card driver, unchanged from Radiance: HIP straight from the test, no backend table (links rad_core without dispatch).
+dspark_device_test	*	exempt-hip	build-tree	radiance	tests/dspark_device_test.cpp	hipGetDeviceCount(	Upstream card driver, unchanged from Radiance: HIP straight from the test, no backend table (links rad_core without dispatch).
+gdp_device_test	*	exempt-hip	build-tree	radiance	tests/gdp_device_test.cpp	hipDeviceSynchronize(	Nano comparison loads kernel plugins and invokes HIP directly without dispatch.
+sdsa_device_test	*	exempt-hip	build-tree	radiance	tests/sdsa_device_test.cpp	hipMalloc(	Nano comparison loads kernel plugins and invokes HIP directly without dispatch.
+l2clip_device_test	*	exempt-hip	build-tree	radiance	tests/l2clip_device_test.cpp	hipDeviceSynchronize(	Upstream plugin card driver, unchanged from Radiance: HIP straight from the test, no backend table.
+posemb_device_test	*	exempt-hip	build-tree	radiance	tests/posemb_device_test.cpp	hipDeviceSynchronize(	Upstream plugin card driver, unchanged from Radiance: HIP straight from the test, no backend table.
+sconv_device_test	*	exempt-hip	build-tree	radiance	tests/sconv_device_test.cpp	hipDeviceSynchronize(	Upstream plugin card driver, unchanged from Radiance: HIP straight from the test, no backend table.
+ktqi_gpu_test	*	exempt-hip	build-tree	radiance-ktq	plugin/ktq/plugins/ktqi/tests/ktqi_gpu_test.hip	hipMalloc(	radiance-ktq's own HIP kernel test (KTQ_BUILD_TESTS): HIP straight from the test, no backend table. Kept as the plugin project ships it (keep plugins separate).
+test_twopass	*	exempt-hip	build-tree	radiance-ktq	plugin/ktq/plugins/ktqi/tests/test_twopass.hip	hipMalloc(	radiance-ktq's own HIP kernel test (KTQ_BUILD_TESTS): HIP straight from the test, no backend table. Kept as the plugin project ships it (keep plugins separate).
+test_ks	*	exempt-hip	build-tree	radiance-ktq	plugin/ktq/plugins/ktqi/tests/test_ks.hip	hipMalloc(	radiance-ktq's own HIP kernel test (KTQ_BUILD_TESTS): HIP straight from the test, no backend table. Kept as the plugin project ships it (keep plugins separate).
+test_r16	*	exempt-hip	build-tree	radiance-ktq	plugin/ktq/plugins/ktqi/tests/test_r16.hip	hipMalloc(	radiance-ktq's own HIP kernel test (KTQ_BUILD_TESTS): HIP straight from the test, no backend table. Kept as the plugin project ships it (keep plugins separate).
+test_aq	*	exempt-hip	build-tree	radiance-ktq	plugin/ktq/plugins/ktqi/tests/test_aq.hip	hipMalloc(	radiance-ktq's own HIP kernel test (KTQ_BUILD_TESTS): HIP straight from the test, no backend table. Kept as the plugin project ships it (keep plugins separate).
+test_rerank	*	exempt-hip	build-tree	radiance-ktq	plugin/ktq/plugins/ktqi/tests/test_rerank.hip	hipMalloc(	radiance-ktq's own HIP kernel test (KTQ_BUILD_TESTS): HIP straight from the test, no backend table. Kept as the plugin project ships it (keep plugins separate).
+test_moe	*	exempt-hip	build-tree	radiance-ktq	plugin/ktq/plugins/ktqi/tests/test_moe.hip	hipMemcpy(	radiance-ktq's own HIP kernel test (KTQ_BUILD_TESTS): HIP straight from the test, no backend table. Kept as the plugin project ships it (keep plugins separate).
+bench_twopass	*	exempt-hip	build-tree	radiance-ktq	plugin/ktq/plugins/ktqi/tests/bench_twopass.hip	hipMalloc(	radiance-ktq's own HIP kernel test (KTQ_BUILD_TESTS): HIP straight from the test, no backend table. Kept as the plugin project ships it (keep plugins separate).
+embed_ktqi_gpu_test	*	exempt-hip	build-tree	radiance-ktq	plugin/ktq/plugins/ktqi/tests/embed_ktqi_gpu_test.hip	hipMalloc(	radiance-ktq's own HIP kernel test (KTQ_BUILD_TESTS): HIP straight from the test, no backend table. Kept as the plugin project ships it (keep plugins separate).
+brt_ppc_host	*	host	hip-package	brilliance	win/brt/ppc_host.cpp	brl::brt::process_bootstrap(	Packaged CPU supervisor bootstraps before parsing and uses bin/radiance.exe for probes and ranks.
+brt_ppc_fixture	*	none	build-tree	brilliance	win/tests/brt_ppc_fixture.cpp	OpenFileMappingA(	Stand-in probe and ranks use Win32 and the CRT without linking the engine or HIP.

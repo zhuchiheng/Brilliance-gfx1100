@@ -234,7 +234,12 @@ struct Group {
     uint32_t     dt  [REF_MAX_RANKS] = {};
 };
 
-static Group& group() { static Group g; return g; }
+// In-process collectives use separate barriers for different fleet widths.
+// The process-per-card path still rendezvous in the job's shared section.
+static Group& group(int world) {
+    static Group groups[REF_MAX_RANKS + 1];
+    return groups[world];
+}
 
 /* How long a rank waits for its peers. A collective must block, but an unbounded wait would turn a
  * mismatched call sequence into a silent hang; the engine exits non-zero instead (spec §17). The
@@ -269,7 +274,7 @@ static bool barrier(Group& g) {
 static int join(int rank, int world, bool member) {
     if (world <= 0 || world > REF_MAX_RANKS) return RAD_E_UNSUPPORTED;
     if (rank < 0 || rank >= world) return RAD_E_INVAL;
-    Group& g = group();
+    Group& g = group(world);
     std::lock_guard<std::mutex> lk(g.m);
     if (g.world == 0 || (g.members == 0 && g.arrived == 0)) g.world = world;
     else if (g.world != world) return RAD_E_INVAL;
@@ -282,7 +287,7 @@ static int join(int rank, int world, bool member) {
 static int publish(int rank, int world, const RadTensor* x, int64_t nel) {
     if (!rad_tensor_is_contiguous(x)) return RAD_E_STRIDE;
     RAD_REF_TRY(join(rank, world, false));
-    Group& g = group();
+    Group& g = group(world);
     {
         std::lock_guard<std::mutex> lk(g.m);
         g.slot[rank] = x->data;
@@ -305,6 +310,33 @@ static float* staging(const RadArgs* a, int64_t nel) {
     return ws_get((size_t)nel);
 }
 
+/* Brilliance (upstream #1239): BRILLIANCE_TEST_COLL_INIT_NOMEM=<rank>, the host backend's stand-in
+ * for a collective whose init cannot allocate its scratch. libr4d and libhalo report one as
+ * RAD_E_NOMEM (kernelcommon/rad_ar_entry.h, libr4d/r4d_ar_entry.hip); here that rank's init of
+ * every collective wider than one rank returns it, so the engine's and the fleet's handling can be
+ * tested without a card. In one process the other ranks' inits return RAD_E_STATE, as libr4d's
+ * peers do when they leave the rendezvous of a rank whose build failed (rv_fail_arrival); a
+ * process-per-card rank's peers are other processes and are left as they are. Read only by a
+ * process started with BRILLIANCE_DEVICE=host, so a card's process never carries it. -1: off. */
+static int test_init_nomem_rank() {
+    static const int r = [] {
+        const char* v = std::getenv("BRILLIANCE_TEST_COLL_INIT_NOMEM");
+        if (!v || !*v) return -1;
+        const char* dev = std::getenv("BRILLIANCE_DEVICE");
+        char* end = nullptr;
+        const long long k = std::strtoll(v, &end, 10);
+        if (!dev || std::strcmp(dev, "host") != 0 || end == v || *end || k < 0 || k >= REF_MAX_RANKS) {
+            std::fprintf(stderr, "W libref: BRILLIANCE_TEST_COLL_INIT_NOMEM=%s ignored: it takes a "
+                         "rank, and only a BRILLIANCE_DEVICE=host process reads it\n", v);
+            return -1;
+        }
+        std::fprintf(stderr, "W libref: BRILLIANCE_TEST_COLL_INIT_NOMEM: rank %lld's collective "
+                     "inits report out of memory (a test stand-in)\n", k);
+        return (int)k;
+    }();
+    return r;
+}
+
 }  /* namespace */
 
 int ref_collective_init(const RadParam* p, int n_p, int rank, int world_size,
@@ -317,18 +349,21 @@ int ref_collective_init(const RadParam* p, int n_p, int rank, int world_size,
             ws = (int)p[i].ival;
     if (out) *out = nullptr;
     if (ws <= 1) return RAD_OK;
+    if (rank == test_init_nomem_rank()) return RAD_E_NOMEM;   /* Brilliance: the test stand-in */
     /* PPC-1: a job's ranks meet in the job's section instead (above). */
     RAD_REF_TRY(xopen(ws));
     if (xon()) return RAD_OK;
+    /* Brilliance: the test stand-in's other ranks, in one process (above). */
+    if (test_init_nomem_rank() >= 0 && test_init_nomem_rank() < ws) return RAD_E_STATE;
     RAD_REF_TRY(join(rank, ws, true));
-    if (out) *out = &group();
+    if (out) *out = &group(ws);
     return RAD_OK;
 }
 
 /* Pairs with an init that joined (its instance is the group); one that did not has none. */
 void ref_collective_fini(void* inst) {
     if (!inst) return;
-    Group& g = group();
+    Group& g = *static_cast<Group*>(inst);
     std::lock_guard<std::mutex> lk(g.m);
     if (g.members > 0) --g.members;
 }
@@ -392,7 +427,7 @@ int ref_all_reduce(const RadArgs* a, RadStream) {
         }
     }
     RAD_REF_TRY(publish(a->rank, world, x, nel));
-    Group& g = group();
+    Group& g = group(world);
     float* acc = staging(a, nel);
     for (int64_t i = 0; i < nel; ++i) {
         float s = 0.0f;
@@ -445,7 +480,7 @@ int ref_all_gather(const RadArgs* a, RadStream) {
     }
     if (!peers) {
         RAD_REF_TRY(publish(a->rank, world, x, nel));
-        peers = group().slot;
+        peers = group(world).slot;
     }
     /* Placement. `row` absent (or the whole message) is plain concatenation; present, it is
      * row-interleaved, x [rows][row] into y [rows][world][row], the form the vocab-parallel
@@ -464,6 +499,6 @@ int ref_all_gather(const RadArgs* a, RadStream) {
     /* y is separate from x, but ranks must not start the next collective while a peer still reads
      * this one's input; the barrier also keeps call sequences paired. */
     if (peers == xs) return xbarrier() ? RAD_OK : RAD_E_DEVICE;
-    if (!barrier(group())) return RAD_E_DEVICE;
+    if (!barrier(group(world))) return RAD_E_DEVICE;
     return RAD_OK;
 }

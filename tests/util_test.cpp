@@ -21,6 +21,7 @@
 #include <barrier>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mutex>
@@ -584,6 +585,52 @@ TEST(a_phase_that_marks_progress_is_never_reported) {
         }
     });
     CHECK(out.find("nothing has been logged") == std::string::npos);
+}
+
+/* Brilliance: the report of a watch over `phase` that goes quiet, with BRILLIANCE_FIRST_START set
+ * to `first` (unset for null) while it runs, and the variable put back afterwards. */
+static std::string quiet_report(const char* phase, const char* first) {
+    const char* was = std::getenv("BRILLIANCE_FIRST_START");
+    const std::string saved = was ? was : "";
+    if (first) ::setenv("BRILLIANCE_FIRST_START", first, 1);
+    else ::unsetenv("BRILLIANCE_FIRST_START");
+    const std::string out = stderr_of([phase] {
+        const uint64_t before = log_last_line_ns();
+        StallWatch w(phase, 40);
+        const uint64_t give_up = rad_mono_ns() + 10'000'000'000ull;
+        while (log_last_line_ns() == before && rad_mono_ns() < give_up)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    });
+    if (was) ::setenv("BRILLIANCE_FIRST_START", saved.c_str(), 1);
+    else ::unsetenv("BRILLIANCE_FIRST_START");
+    return out;
+}
+
+/* Brilliance: on the first start of an unpacked copy (serve.ps1 sets BRILLIANCE_FIRST_START=1),
+ * the startup report says that Windows Security is still checking the new files and asks for no
+ * report; it still names the thread. */
+TEST(a_first_start_startup_report_names_windows_security_and_asks_for_no_report) {
+    const std::string out = quiet_report("startup", "1");
+    CHECK(out.find("startup: nothing has been logged for") != std::string::npos);
+    CHECK(out.find("since the line above. Windows Security is still checking the new files: this "
+                   "is the first start after unpacking, and it can take a few more minutes.\n"
+                   "  The thread doing the startup is ") != std::string::npos);
+    CHECK(out.find("should include these lines") == std::string::npos);
+}
+
+/* Every later start, and every other phase, keeps the report as it was, word for word. */
+TEST(a_later_start_and_other_phases_keep_the_report_as_it_was) {
+    const char* const old = "A report of a startup that stops here should include these lines.";
+    for (const char* first : {(const char*)nullptr, "0", ""}) {
+        const std::string out = quiet_report("startup", first);
+        CHECK(out.find("startup: nothing has been logged for") != std::string::npos);
+        CHECK(out.find(old) != std::string::npos);
+        CHECK(out.find("Windows Security") == std::string::npos);
+    }
+    const std::string probe = quiet_report("probe", "1");
+    CHECK(probe.find("A report of a probe that stops here should include these lines.") !=
+          std::string::npos);
+    CHECK(probe.find("Windows Security") == std::string::npos);
 }
 
 /* ================================================================== the row pool */

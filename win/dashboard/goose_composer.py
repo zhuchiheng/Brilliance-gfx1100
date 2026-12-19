@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 
 from attachments import GooseError, acp_attachment, prompt_attachments
 from goose_acp import AcpRemoteError, PREFIX
+from goose_computer_use import KEY as COMPUTER_USE
 from goose_events import command_fields, message_id, native_key, obj
 from goose_file_refs import listing, prompt_text, references
 
@@ -76,6 +77,11 @@ class Draft:
     files: list
     refs: list
     recipe_name: str | None = None
+
+    def check_recipe_inputs(self):
+        if self.files or self.refs:
+            raise GooseError("Recipe shortcuts cannot use attachments or workspace references. "
+                             "Keep the draft or remove the files and use reviewed recipe parameters.")
 
     def public(self, clean):
         return {"id": self.id, "text": clean(self.text), "references": [clean(path) for path in self.refs],
@@ -246,6 +252,7 @@ class Composer:
             return None
         entry = self.list_commands(session).get(name, {})
         if entry.get("kind") == "recipe":
+            draft.check_recipe_inputs()
             return {"recipe_id": entry.get("recipe_id"), "name": entry["name"],
                     "source_path": entry.get("source_path"), "arguments": session.cleaned(args),
                     "session": session.id, "workspace": str(session.workspace), "draft_id": draft_id}
@@ -270,6 +277,8 @@ class Composer:
             with self.chat.lock:
                 if self.current(session.id) is not session or session.state != "ready" or session.busy:
                     raise GooseError("The chat changed while preparing the draft. Review it before sending.")
+                if automatic and state.pause:
+                    return None
                 if queued and (not state.queue or state.queue[0] is not draft):
                     raise GooseError("The queued draft changed. Review the queue and try again.")
                 if recipe:
@@ -301,6 +310,9 @@ class Composer:
     def auto_dispatch(self, session):
         state = self.state(session)
         if session.state == "ready" and state.queue and not state.pause:
+            if COMPUTER_USE in session.live_extensions:
+                self.pause(session, "Computer Use is connected. Review and send each queued draft yourself.")
+                return
             session.operating = True
             self.chat.touch()
             self.chat.worker(self.send_auto, session, state, state.queue[0])
@@ -323,6 +335,13 @@ class Composer:
             session = self.current(body.get("session"))
             if not session:
                 raise GooseError("Open a Sandbox chat first.")
+            if "expectedSelection" in body:
+                expected = obj(body["expectedSelection"])
+                if (expected.get("provider") != session.provider or expected.get("model") != session.model
+                        or expected.get("local") is not session.local or expected.get("mode") != session.mode):
+                    raise GooseError("The chat provider, model or mode changed. Review the draft before sending.")
+            if action in ("send", "resume", "steer") and session.policy_error:
+                raise GooseError(session.policy_error)
             state = self.state(session)
             draft_id = body.get("id")
             if action == "send" and draft_id is None:
@@ -397,9 +416,11 @@ class Composer:
             text = body.get("text")
             if not isinstance(text, str) or len(text) > 64_000 or not (text.strip() or draft.files or draft.refs):
                 raise GooseError("Enter a draft of up to 64,000 characters.")
-            draft.text = text.strip()
-            if draft.recipe_name and slash(draft.text)[0] != draft.recipe_name.lower():
-                draft.recipe_name = None
+            # A review holds the exact draft object. Editing invalidates that review.
+            name = draft.recipe_name
+            if name and slash(text.strip())[0] != name.lower():
+                name = None
+            state.queue[index] = Draft(draft.id, text.strip(), draft.files, draft.refs, name)
             if state.editing == draft.id:
                 state.editing = None
         elif action == "move":

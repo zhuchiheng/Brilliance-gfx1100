@@ -16,7 +16,7 @@
 #             accepts more drafts than DFlash2 does (about 0.68 against 0.46 on code), but each step is longer
 #             (14.6 ms against 12.3): the 6-bit experts are 24 GiB against 16.4.
 #   memory    the card peaked at 29.8 GiB (26.3 GiB of weights, 2.3 GiB of KV), under 30.5 GiB, so the
-#             profile also fits the fourth card (bus 32). Private host memory 7.9 GiB; Windows' Available fell
+#             profile also fits the test machine's fourth card, which allows 30.5 GiB. Private host memory 7.9 GiB; Windows' Available fell
 #             about 6 GiB at start, plus the n-gram table's rows in the file cache (standby memory).
 #   checks    loads in about 10 s; every greedy check answered correctly (tool call, arithmetic, Chinese,
 #             code); a repeated 3,900-token prompt took 2,048 tokens from the cache.

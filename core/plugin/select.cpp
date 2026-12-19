@@ -7,6 +7,9 @@
  */
 #include "../device/device.h"
 #include "registry.h"
+#if defined(_WIN32)
+#include "brt/card_attempt_monitor.h"
+#endif
 
 #include <algorithm>
 #include <cstdlib>
@@ -507,6 +510,12 @@ int64_t Registry::scratch_size(const Resolved& resolved, int rank, int world_siz
     args.n_p = geometry->n_params();
     args.rank = rank;
     args.world_size = world_size;
+#if defined(_WIN32)
+    if (attempt_wgps_ > 0) {
+        if (rank != 0 || world_size != 1) return RAD_E_DEVICE;
+        args.wgp_count = attempt_wgps_;
+    }
+#endif
     return scratch(&args);
 }
 
@@ -532,6 +541,13 @@ int Registry::init_instance(Resolved& r, int rank, int world_size) {
         Geometry& x = init_geoms_.back();
         if (tp_group_ >= 0) x.set_i("tp_group", tp_group_);
         if (ar_windowed_)   x.set_i("ar_windowed", 1);
+#if defined(_WIN32)
+        if (attempt_wgps_ > 0 && k->name && !std::strcmp(k->name, "router_gemm_topk_scatter_bf16")) {
+            if (rank != 0 || world_size != 1) return RAD_E_DEVICE;
+            x.set_i("brt_attempt_monitor", 1);
+            ++brl::brt::attempt_monitor::router_requests;
+        }
+#endif
         opts->add_to(r.row->plugin, &x);
         g = &x;
     }

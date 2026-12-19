@@ -1,0 +1,33 @@
+# Single RX 7900 XT source example from a935027590 (Brilliance PR #32).
+# Requires a gfx1100 build with libr3d. See README for the optional CPU tail.
+# At 512K context, a 4096-token chunk uses a 2 GiB QSA score plane.
+# Keep checkpoint-interval at 4096 so the scheduler can use the full chunk.
+# brilliance-fetch: davetha/Swift-Qwen4-35B-A3B-Radiance-IQ8R-V4-DFlash2 292e5e6cc7f5561f85ebaec0073bf150328f2164 swift-qwen4-35b-a3b-iq8r-v4-df2.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+memory:
+  gpu-headroom-mib: 2048
+  queue-reserve: 4
+scheduler:
+  load-timeout: 600s
+models:
+  swift-iq8r-df2:
+    model: D:/models/hf/davetha/Swift-Qwen4-35B-A3B-Radiance-IQ8R-V4-DFlash2/swift-qwen4-35b-a3b-iq8r-v4-df2.rad
+    tp: 1
+    kv-cache-dtype: i4r
+    max-num-seqs: 1
+    max-model-len: 524288
+    num-speculative-tokens: 7
+    draft-window: adaptive
+    draft-suffix: off
+    draft-suffix-max: 6
+    placement: expert_tiered
+    host-pool-mib: 30720
+    ngram-placement: disk
+    kv-streaming: 524288
+    checkpoint-slots: 32
+    vision-tower-placement: ram
+    max-num-batched-tokens: 4096
+    checkpoint-interval: 4096
+    prefix-cache-mib: 0

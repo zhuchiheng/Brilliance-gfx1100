@@ -369,7 +369,7 @@ export class SandboxComposer {
     const { queue = [], paused, steers = [], editing: held, run_id: run } = chat?.composer || {};
     const disabled = Boolean(chat?.operating || this.queuePending);
     const editing = this.editing?.id;
-    const ready = chat?.state === "ready" && !chat?.busy;
+    const ready = chat?.state === "ready" && !chat?.busy && !chat?.policy_error;
     const key = JSON.stringify([chat?.session, queue, paused, steers, disabled, editing, held, ready, run]);
     if (key === this.queueView) return;
     this.queueView = key;

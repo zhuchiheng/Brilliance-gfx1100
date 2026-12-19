@@ -60,8 +60,8 @@ std::vector<Row> cpp_rows() {
     };
 }
 
-/* The layout at RAD_ABI_VERSION 50 / RAD_FORMAT_VER 2 (see the file header). */
-constexpr uint32_t kTableAbi = 50, kTableFormat = 2;
+/* The layout at RAD_ABI_VERSION 51 / RAD_FORMAT_VER 2 (see the file header). */
+constexpr uint32_t kTableAbi = 51, kTableFormat = 2;
 const AbiRow kTable[] = {
 #include "abi_layout_table.h"
 };
@@ -82,8 +82,8 @@ void print_table(const std::vector<Row>& rows) {
 
 #if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
 TEST(the_windows_loader_requires_the_current_abi_fingerprint) {
-    CHECK_EQ(RAD_ABI_VERSION, 50u);
-    CHECK_EQ(rad_abi_layout(), 0x1d3608c1c82e614dull);
+    CHECK_EQ(RAD_ABI_VERSION, 51u);
+    CHECK_EQ(rad_abi_layout(), 0x9a22f6fcbbdfb824ull);
     CHECK_EQ(rad_plugin_abi_layout(), rad_abi_layout());
     CHECK(!rad::plugin_abi_layout_matches(0xf522516bd1b5d30bull));
     CHECK(!rad::plugin_abi_layout_matches(0x9590ed9d8b3fea05ull));
@@ -93,8 +93,8 @@ TEST(the_windows_loader_requires_the_current_abi_fingerprint) {
 }
 
 TEST(the_windows_sdk_descriptor_is_bounded_and_identical_in_c_and_cpp) {
-    const uint8_t expected[] = { 'B','R','L','1', 28,0,0,0, 1,0,0,0, 50,0,0,0,
-                                 200,0,0,0, 240,0,0,0, 56,2,0,0 };
+    const uint8_t expected[] = { 'B','R','L','1', 28,0,0,0, 2,0,0,0, 51,0,0,0,
+                                 208,0,0,0, 240,0,0,0, 56,2,0,0 };
     for (auto query : { brl_plugin_sdk_v1, brl_write_plugin_sdk_v1 }) {
         uint8_t bytes[30];
         std::memset(bytes, 0xab, sizeof bytes);
@@ -137,10 +137,10 @@ TEST(the_first_bad_export_stops_the_windows_abi_check) {
         CHECK_EQ(resolved, lookups);
         CHECK_EQ(calls, invocations);
     };
-    baseline = 51;
+    baseline = 49;
     check(AbiFailure::missing_version, 1, 0, "rad_plugin_abi_version");
     check(AbiFailure::version, 1, 1);
-    baseline = 50;
+    baseline = 51;
     check(AbiFailure::missing_sdk, 2, 1, "brl_plugin_sdk_v1");
     corrupt = 0;
     for (uint32_t bad : { 0u, 12u, 29u, UINT32_MAX }) {
@@ -324,6 +324,7 @@ TEST(the_draft_head_and_expert_split_fields_are_appended_past_the_old_end) {
 TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadArchProbe, ckpt_snap_ok), (size_t)124);
     CHECK_EQ(offsetof(RadArchProbe, gen_filter), (size_t)188);   /* ABI 49 */
+    CHECK_EQ(offsetof(RadArchProbe, step_rows), (size_t)192);   /* after ABI 50 */
     CHECK_EQ(offsetof(RadBatch, ckpt_cut), (size_t)480);
     CHECK_EQ(offsetof(RadBatch, ckpt_cu), (size_t)488);
 }
@@ -338,8 +339,8 @@ TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
 TEST(the_slice_layer_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadArchProbe, ar_slots_bounded), (size_t)184);
     CHECK_EQ(offsetof(RadArchProbe, gen_filter), (size_t)188);
-    CHECK_EQ(offsetof(RadArchProbe, slice_layers_ok), (size_t)192);
-    CHECK_EQ(sizeof(RadArchProbe), (size_t)200);
+    CHECK_EQ(offsetof(RadArchProbe, slice_layers_ok), (size_t)200);
+    CHECK_EQ(sizeof(RadArchProbe), (size_t)208);
     CHECK_EQ(offsetof(RadBuildCtx, dspark_walk), (size_t)216);
     CHECK_EQ(offsetof(RadBuildCtx, layer_slices), (size_t)220);
     CHECK_EQ(offsetof(RadBuildCtx, kv_host_tokens), (size_t)224);
@@ -355,6 +356,15 @@ TEST(the_slice_layer_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadBatch, layer_lo), (size_t)560);
     CHECK_EQ(offsetof(RadBatch, layer_hi), (size_t)564);
     CHECK_EQ(sizeof(RadBatch), (size_t)568);
+}
+
+/* Forced alignment: RadAudioFormat's three fields sit past its old end (n_languages), so an
+ * engine reads them only from a plugin whose struct_size covers them. */
+TEST(the_alignment_fields_are_appended_past_the_audio_formats_end) {
+    CHECK(offsetof(RadAudioFormat, align_prompt) >=
+          offsetof(RadAudioFormat, n_languages) + sizeof(uint32_t));
+    CHECK(offsetof(RadAudioFormat, align_marker) > offsetof(RadAudioFormat, align_prompt));
+    CHECK(offsetof(RadAudioFormat, align_unit_ms) > offsetof(RadAudioFormat, align_marker));
 }
 
 /* Krea 2 reference attention: the generator batch's bias and per-span timestep pointers sit past
@@ -383,7 +393,29 @@ TEST(the_logit_normal_schedule_and_qwen_positions_are_appended_past_the_declarat
     CHECK_EQ(offsetof(RadGeneratorDecl, rope_scheme), (size_t)448);
     CHECK_EQ(offsetof(RadGeneratorDecl, rope_img_offset), (size_t)452);
     CHECK_EQ(offsetof(RadGeneratorDecl, ref_latent_scale), (size_t)456);
-    CHECK_EQ(sizeof(RadGeneratorDecl), (size_t)464);
+}
+
+/* FLUX.2's reference axis, its schedule's mu, and its text encoder's padding positions
+ * and truncation, followed by the generation canvas and short-edge reference bounds,
+ * appended past the declaration's ABI 50 end. */
+TEST(the_flux2_fields_are_appended_past_the_generator_declarations_end) {
+    CHECK_EQ(offsetof(RadGeneratorDecl, rope_ref_t_stride), (size_t)464);
+    CHECK_EQ(offsetof(RadGeneratorDecl, shift_empirical_mu), (size_t)472);
+    CHECK_EQ(offsetof(RadGeneratorDecl, pad_positions), (size_t)476);
+    CHECK_EQ(offsetof(RadGeneratorDecl, max_text_tokens), (size_t)480);
+    CHECK_EQ(offsetof(RadGeneratorDecl, min_gen_area), (size_t)488);
+    CHECK_EQ(offsetof(RadGeneratorDecl, ref_short_min), (size_t)496);
+    CHECK_EQ(offsetof(RadGeneratorDecl, ref_short_max), (size_t)504);
+    CHECK_EQ(offsetof(RadGeneratorDecl, vit_short_min), (size_t)512);
+    CHECK_EQ(offsetof(RadGeneratorDecl, vit_short_max), (size_t)520);
+    CHECK_EQ(offsetof(RadGeneratorDecl, ref_crop_top_left), (size_t)528);
+    CHECK_EQ(sizeof(RadGeneratorDecl), (size_t)536);
+}
+
+/* Covered-mode flag on RadKVStream, appended past its ABI 50 72-byte end. */
+TEST(kv_stream_covered_is_appended_past_the_abi50_end) {
+    CHECK_EQ(offsetof(RadKVStream, covered), (size_t)72);
+    CHECK_EQ(sizeof(RadKVStream), (size_t)80);
 }
 
 /* What sharding a model's replicated trunk trades, and what it answers with: the plugin's shard

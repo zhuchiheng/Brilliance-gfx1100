@@ -10,9 +10,9 @@ defines a symbol containing an --allow string: by default the decode band's mult
 (libr4d/r4d_ds41_ggml_mr.hip, `gg_mr_kernel`), the one unit compiled with VOPD dual issue
 (libr4d/CMakeLists.txt, R4D_MR_VOPD), whose pairing pass is not deterministic on LLVM 24
 (cmake/RadAddPlugin.cmake, rad_hip_repeatable). Its arithmetic is checked on a card instead
-(r4d_selftest --mrcheck: every form byte for byte against the stock kernel; RELEASE-PROCESS.md).
+(r4d_selftest --mrcheck: every form byte for byte against the stock kernel, a release check).
 
-Host code is not compared: every linked binary differs by its timestamp and build path (PLAN.md, M7).
+Host code is not compared: every linked binary differs by its timestamp and build path.
 Exit 0: every other code object identical; 1: a code object outside the allowance differs, or the
 two sides do not hold the same bundles; 2: usage. Stdlib only; touches no GPU.
 """

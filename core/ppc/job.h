@@ -1,5 +1,5 @@
 /* job.h -- PPC-1's job contract: how a supervisor and its rank processes find each other, and the
- * job-wide memory rules both sides apply (artifacts/pm/r034/ppc1/PPC-AUDIT.md, sections 2, 5.1 and 7).
+ * job-wide memory rules both sides apply.
  *
  * Brilliance, stage ppc4-procs. A process-per-card job serves one model with one process a card:
  * rank 0 (the leader) serves HTTP and runs the scheduler, every other rank follows its step

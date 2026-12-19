@@ -75,12 +75,14 @@ int         avx_par_force(int threads);
     X(hc_cast_route)        X(hc_cast_add)          X(hc_token_gate_eval)   X(hc_token_gate_pid)  \
     X(hc_token_gate_add)    X(hc_cast_tgate_add)                                                  \
     X(raon_mhc_route)       X(raon_mhc_agg)         X(raon_mhc_mix)                               \
+    X(wres_read)            X(wres_write)                                                         \
     X(layernorm)            X(mhc_pre)              X(mhc_post)             X(mhc_contract)       \
     X(kda_update)           X(mhc_pre_partial)      X(mhc_pre_finish)       X(mhc_head)           \
     X(multimax)             X(router_ernie_topk)                                                  \
     X(vha_postmix)          X(vha_postmix_partial)  X(vha_postmix_finish)                        \
     X(hca_compress)         X(hca_attn)                                                           \
     X(dsa_index_store)      X(dsa_token_score)      X(dsa_token_select)     X(mla_attn_sparse)    \
+    X(dsa_quant)            X(kv_store_fp8ds)       X(mqa_attn_sparse)                            \
     X(swiglu_clamped)       X(ssd_update)                                                         \
     X(swiglu_step)          X(swiglu_oss)           X(moe_bias_add)                               \
     X(router_sigmoid_topk)                                                                        \
@@ -106,7 +108,7 @@ int         avx_par_force(int threads);
     X(sconv_res)                                                                                  \
     X(grid_embed_cpe)       X(grid_embed_pad)       X(window_order)       X(posemb_resample)      \
     X(lili_cand)            X(lili_attn)            X(lili_factor)          X(lili_walk)          \
-    X(attn_res_mix)         X(situ_mul)             X(grid_embed_hw)                              \
+    X(attn_res_mix)         X(situ_mul)             X(grid_embed_hw)        X(relu2_clamped)      \
     X(mul)                  X(silu_mul)             X(gelu_mul)             X(gelu)               \
     X(silu)                 X(sigmoid)              X(logit_softcap)        X(gather_rows)        \
     X(scatter_rows)         X(ngram_ids)            X(ple_conv_bias)                              \
@@ -146,7 +148,7 @@ int         avx_par_force(int threads);
     X(moe_gather)           X(moe_gather_inv)       X(moe_gather_inv_i8g)                         \
     X(row_topk)             X(row_topk_merge)       X(logit_rerank)                               \
     X(dspark_walk_topk)                                                                         \
-    X(moe_gemm_q_mod4)      X(pair_argmax)          \
+    X(moe_gemm_q_mod4)      X(moe_gemm_q_sparse6) X(pair_argmax)          \
     X(router_topk_scatter)  X(router_gemm_topk_scatter)                                          \
     /* ---- gated delta net */                                                                    \
     X(gdn_conv_prep)        X(gdn_conv_update)      X(gdn_kkt_solve)        X(gdn_chunk_scan)     \
@@ -154,6 +156,8 @@ int         avx_par_force(int threads);
     X(gdn_conv_update_tree) X(gdn_recurrent_update_tree) X(gdn_conv_recurrent_update_tree)        \
     /* ---- Raon Delta Attention (RDA): its recurrence is kda_update's; this is the erase/write V fold */ \
     X(rda_v_scale)                                                                                       \
+    /* ---- gated DeltaProduct (NemoChonk's linear attention) */                                 \
+    X(gdp_update)           X(gdp_chunk)                                                          \
     /* ---- collectives */                                                                        \
     X(all_reduce)           X(all_gather)                                                         \
     /* ---- image generation */                                                                   \
@@ -166,12 +170,14 @@ int         avx_par_force(int threads);
     /* ---- the upscalers */                                                                      \
     X(add_scaled)           X(pixel_unshuffle)      X(pixel_shuffle)        X(conv2d_dw)          \
     X(attn_swin)            X(attn_xca_map)         X(attn_xca_apply)       X(gate_mix)           \
+    X(wavelet_blur)                                                                               \
     /* ---- video generation */                                                                   \
     X(rms_mod)              X(rms_mod_had_quant_i8g) X(flow_x0_step)        X(patch_unfold)       \
     X(vtile_gather)         X(vtile_stitch)         X(grid_pos3)            X(vsa_select)         \
     X(attn_vsa)             X(conv3d_ndhwc)         X(group_norm)           X(tconv_dw)           \
     X(resize_bilinear)      X(patch_fold)           X(flow_renoise)         X(flow_res_multistep) \
     X(cond_aug)             X(vtile_plan)           X(vtile_crop)           X(vtile_join)         \
+    X(attn_block_select)    X(attn_block_sparse)                                                  \
     /* ---- Wan 2.2 TI2V */                                                                       \
     X(flow_unipc_step)      X(timestep_embed_f64)   X(wan_vae_frame_cu)     X(wan_vae_history)    \
     X(wan_vae_expand)       X(wan_unpatch)          X(wan_mod_norm)         X(wan_gated_add)      \

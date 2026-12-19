@@ -88,6 +88,10 @@ try {
   assert.match(await evaluate(query(mount + " > p") + ".textContent"), /Keep running.*Full Quit/);
   const addSchedule = mount + " > .panel-head .primary";
   const createRecipe = picker + " button[aria-haspopup=dialog]";
+  await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  await evaluate("if (document.querySelector('#welcome')?.open) document.querySelector('#welcome-close').click()");
+  await evaluate("location.hash = 'recipes'");
+  await wait(() => evaluate(query(addSchedule) + ".getClientRects().length"), "visible schedules");
   await click(addSchedule);
   await wait(() => evaluate("document.activeElement === " + query(createRecipe)), "create recipe focus");
   assert.equal(await text(createRecipe), "Create a recipe");
@@ -107,9 +111,10 @@ try {
   await click(createRecipe);
   assert.equal(await evaluate(query("#recipe-title") + ".value"), "");
   await input("#recipe-title", "External schedule fixture");
+  await click("#recipe-extras > summary");
   await input("#recipe-description", "Controlled scheduler fixture.");
   await input("#recipe-prompt", "Acknowledge {{ topic }}.");
-  await evaluate(query(editor + " details") + ".open = true");
+  await click("#recipe-parameter-settings > summary");
   await click("#recipe-add-parameter");
   await input('#recipe-parameters [data-field="key"]', "topic");
   await input('#recipe-parameters [data-field="description"]', "Subject");
@@ -208,7 +213,7 @@ try {
   await clickLabel('dialog[aria-label="Scheduled session preview"]', "Close");
 
   await evaluate("location.hash = '#benchmarks'");
-  await wait(async () => (await text("#bench-results")).includes("Combined decode:") && await ready("#bench-launch"),
+  await wait(async () => (await text("#bench-results")).includes("Combined decode:") && await evaluate("Boolean(document.querySelector('#bench-profile option'))"),
     "BetterBench fixture render");
   assert.match(await text('label[for="bench-profile"]'), /^Model/);
   assert.match(await text("#bench-results"), /Synthetic example/);

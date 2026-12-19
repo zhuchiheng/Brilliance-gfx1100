@@ -13,7 +13,12 @@
  * With --out FILE the lines go to FILE.part and, once written, the part becomes FILE, so a reader
  * never sees half an answer; with --for-pid PID too, a probe that answers after PID has gone (the
  * launch gave up waiting) deletes its answer instead of leaving it behind. A build without HIP
- * says so (`error no HIP runtime in this build`). Exit 2 for a command line it does not take. */
+ * says so (`error no HIP runtime in this build`). Exit 2 for a command line it does not take.
+ *
+ * radiance's main runs it inside the process's runtime host (BRT W1, win/brt/brt.h), started
+ * before the command line is read: a private implementation selection this build cannot run is
+ * refused there with exit 2 and the reason on stderr, before any HIP call, with nothing on stdout
+ * and no FILE or FILE.part written. The HIP calls pass brl::brt::device_gate() first. */
 #pragma once
 
 namespace rad {

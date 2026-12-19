@@ -210,7 +210,13 @@ std::vector<Case> build_cases() {
             add("mla_attn_sparse", { HI("M", 4), HI("heads", 4), HI("latent_dim", 32),
                                      HI("rope_dim", 16), HI("block_size", 4), HF("scale", 0.125),
                                      HS("dtype", "bf16") });
+            /* NemoChonk's sparse attention: the indexer's plain FP8 rows, the FP8 K|V row. */
+            add("dsa_quant", { HI("M", 7), HI("n", 128), HS("dtype", "bf16") });
+            add("kv_store_fp8ds", { HI("M", 5), HI("head_dim", 256), HI("block_size", 4) });
         }
+        /* Its sparse MQA in both dtypes, a head width with a vector tail (259 % 16 == 3). */
+        add("mqa_attn_sparse", { HI("M", 4), HI("heads", 3), HI("head_dim", 259),
+                                 HI("block_size", 4), HF("scale", 0.0625), HS("dtype", dt) });
         for (int norm : { 0, 1 })
             add("router_sigmoid_group_topk",
                 { HI("M", 5), HI("n_expert", 512), HI("top_k", 8), HI("n_group", 8),
@@ -325,6 +331,24 @@ std::vector<Case> build_cases() {
                                 HF("lower_bound", -5), HF("scale", 0.1767766952966369),
                                 HF("l2_eps", 1e-6), HS("mode", mode), HS("dtype", dt),
                                 HI("state_fp16", 1) });
+        /* NemoChonk's gated DeltaProduct: three Householder steps a token, head_v != head_k. The
+         * chunked form at 30 tokens is 90 steps, so a 64-step chunk edge falls inside a token. */
+        for (const char* mode : { "prefill", "verify" })
+            add("gdp_update", { HI("M", 3), HI("heads", 2), HI("head_k", 32), HI("head_v", 16),
+                                HI("householder", 3), HF("scale", 0.1767766952966369),
+                                HF("l2_eps", 1e-6), HS("mode", mode), HS("dtype", dt) });
+        /* The anchor form (state_form anchor), verify only: a committed state in column 0 and a
+         * window of three tokens' records in column 3's block (a head's block holds three of these
+         * head_k 32, head_v 16 records; the window is that many). */
+        add("gdp_update", { HI("M", 3), HI("heads", 2), HI("head_k", 32), HI("head_v", 16),
+                            HI("householder", 3), HF("scale", 0.1767766952966369),
+                            HF("l2_eps", 1e-6), HS("mode", "verify"), HS("state_form", "anchor"),
+                            HS("dtype", dt) });
+        for (int chunk : { 64, 7 })
+            add("gdp_chunk", { HI("M", 30), HI("heads", 2), HI("head_k", 32), HI("head_v", 16),
+                               HI("householder", 3), HI("chunk", chunk),
+                               HF("scale", 0.1767766952966369), HF("l2_eps", 1e-6),
+                               HS("dtype", dt) });
         /* Nemotron-H's per-rank shape at four ranks is 32 heads x 64 over 2 groups of 128. */
         for (const char* mode : { "prefill", "verify" })
             add("ssd_update", { HI("M", 3), HI("heads", 4), HI("head_dim", 16), HI("d_state", 32),
@@ -357,6 +381,16 @@ std::vector<Case> build_cases() {
                                 HF("eps", 1e-5), HF("post_factor", 2.0) });
         add("raon_mhc_agg",   { HI("M", 5), HI("n", 8), HI("streams", 4), HS("dtype", dt) });
         add("raon_mhc_mix",   { HI("M", 5), HI("n", 8), HI("streams", 4), HS("dtype", dt) });
+        /* NemoChonk's wide residual (ref_wres.cpp): three streams, a ragged row, and the model's
+         * own width. */
+        add("wres_read",  { HI("M", 5), HI("n", 645), HI("streams", 3), HS("dtype", dt) },
+            EB(5, 4 * 645, std::strcmp(dt, "f32") ? 2.0 : 4.0, 1));
+        add("wres_write", { HI("M", 5), HI("n", 645), HI("streams", 3), HF("max_forget", 0.1),
+                            HS("dtype", dt) }, EB(5, 8 * 645, std::strcmp(dt, "f32") ? 2.0 : 4.0, 1));
+        add("wres_read",  { HI("M", 4), HI("n", 3072), HI("streams", 3), HS("dtype", dt) },
+            EB(4, 4 * 3072, std::strcmp(dt, "f32") ? 2.0 : 4.0, 1));
+        add("wres_write", { HI("M", 4), HI("n", 3072), HI("streams", 3), HF("max_forget", 0.1),
+                            HS("dtype", dt) }, EB(4, 8 * 3072, std::strcmp(dt, "f32") ? 2.0 : 4.0, 1));
         /* The model's own geometry: n 2560, four streams, the packed row 10240 wide. */
         add("raon_mhc_route", { HI("M", 4), HI("n", 2560), HI("streams", 4), HS("dtype", "bf16"),
                                 HF("eps", 1e-5), HF("post_factor", 2.0) },
@@ -939,6 +973,15 @@ std::vector<Case> build_cases() {
                                HS("dtype", dt) });
     }
 
+    /* The tanh-clamped squared ReLU at NemoChonk's limit, both rounding forms, and a small limit
+     * that the drawn values saturate. */
+    for (const char* dt : { "f32", "bf16" }) {
+        add("relu2_clamped", { HI("M", 6), HI("n", 645), HF("limit", 16.0), HS("dtype", dt) });
+        add("relu2_clamped", { HI("M", 5), HI("n", 259), HF("limit", 16.0), HI("round", 1),
+                               HS("dtype", dt) });
+        add("relu2_clamped", { HI("M", 3), HI("n", 33), HF("limit", 0.5), HS("dtype", dt) });
+    }
+
     /* SiTU at the model's caps, uncapped on one side, and at a width past the vector body. */
     for (const char* dt : { "f32", "bf16" }) {
         add("situ_mul", { HI("M", 6), HI("n", 645), HS("dtype", dt), HF("gate_cap", 4.0),
@@ -1044,6 +1087,14 @@ std::vector<Case> build_cases() {
                                  HI("K_2", 256), HI("K_3", 128), HI("n_expert", 10),
                                  HI("top_k", 2), HI("group", 128), HS("a_order", "sorted"),
                                  HS("dtype", "fp8a8") });
+        add("moe_gemm_q_sparse6", { HI("M", 9), HI("N", 256), HI("K", 128), HI("parts", 2),
+                                    HI("n_expert", 12), HI("top_k", 2), HI("group", 128),
+                                    HI("skip_mod6", 2), HS("a_order", "token"),
+                                    HS("dtype", "fp8a8") });
+        add("moe_gemm_q_sparse6", { HI("M", 9), HI("N", 64), HI("K", 128), HI("parts", 1),
+                                    HI("n_expert", 12), HI("top_k", 2), HI("group", 128),
+                                    HI("skip_mod6", 0), HS("a_order", "sorted"),
+                                    HS("dtype", "fp8a8") });
     }
     add("moe_scatter", { HI("M", 9), HI("n_expert", 8), HI("top_k", 2), HI("expert_base", 0) });
     /* The draft head's rerank: f32 and bf16 activations over an f32 head, the whole vocabulary on
@@ -1221,6 +1272,7 @@ std::vector<Case> build_cases() {
         for (const char* act : { "none", "gelu" })
             add("conv2d_dw", { HI("M", 96), HI("n", 37), HI("width", 12), HI("k", 3), HS("act", act),
                                HS("dtype", dt) });
+        add("wavelet_blur", { HI("M", 125), HI("n", 3), HS("dtype", dt) });
         for (int shift : { 0, 1 })
             add("attn_swin", { HI("M", 128), HI("head_dim", 6), HI("n_head", 3), HI("width", 16),
                                HI("win_h", 2), HI("win_w", 4), HI("shift_h", shift),
@@ -1479,6 +1531,19 @@ std::vector<Case> build_cases() {
         add("attn_vsa", { HI("M", 500), HI("head_dim", 128), HI("tile_t", 4), HI("tile_h", 4),
                           HI("tile_w", 4), HI("patch", 2), HF("sparsity", 0.95), HI("n_head", 2),
                           HS("dtype", dt) });
+    }
+
+    /* FlashVSR's block-sparse attention: the selection over 36 pooled blocks on a 3 x 4 grid of
+     * windows, with a threshold and with every candidate kept, then the attention it masks over
+     * blocks of 64 rows and of 16 at a head the vector width does not divide. */
+    for (int topk : { 60, 1000 })
+        add("attn_block_select", { HI("M", 36), HI("heads", 2), HI("head_dim", 64), HI("grid_h", 3),
+                                   HI("grid_w", 4), HI("radius", 1), HI("topk", topk) });
+    for (const char* dt : { "f32", "bf16" }) {
+        add("attn_block_sparse", { HI("M", 256), HI("heads", 2), HI("head_dim", 128),
+                                   HI("block", 64), HS("dtype", dt) });
+        add("attn_block_sparse", { HI("M", 80), HI("heads", 3), HI("head_dim", 40),
+                                   HI("block", 16), HS("dtype", dt) });
     }
 
     /* ================================================================== audio generation

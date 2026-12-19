@@ -16,7 +16,7 @@
 #                                 Brilliance 0.4.1, the fixed window). Not rechecked since; the
 #                                 one-process-a-card profile parted from drafting off on 2026-12-13
 #                                 (SUPPORT.md, known issue 5).
-#                                 (Since pm/ernie-041 80e63233, deterministic: true makes the auto choice
+#                                 (Since 0.4.1, deterministic: true makes the auto choice
 #                                 ignore the drafter too.)
 #
 # The model file: gostar77/ernie-5.5-flash-iq8r-dspark-radiance on Hugging Face (revision c5ed006b),
@@ -39,10 +39,10 @@
 # log-probability gaps before the split (top-5 overlap 0.77-0.90); every checkable answer correct on both
 # (arithmetic, 6 word problems, the tool call's arguments identical).
 #
-# Measured on the test machine in the -b32 layout (2026-12-06, Brilliance pm/ernie-041
-# 80e63233, -20% / -50 mV / 2518 MHz, buses 6, 3, 9, 32; the golden 8 greedy, server timings): decode 76.6
+# Measured on the test machine in the -b32 layout (2026-12-06, a Brilliance 0.4.1 development build,
+# -20% / -50 mV / 2518 MHz, four cards; the golden 8 greedy, server timings): decode 76.6
 # tok/s (3.25 tokens a step at 42.5 ms, 32% of drafts accepted) against 63.3 with drafting off and 28.9 for
-# the MXFP4 container; prefill 1,276 / 1,245 tok/s at 2K / 8K; bus 32 peaked at 29.67 GiB; the lowest
+# the MXFP4 container; prefill 1,276 / 1,245 tok/s at 2K / 8K; the fourth card peaked at 29.67 GiB; the lowest
 # Available while serving was about 82 GiB.
 #
 #   .\serve.ps1 ernie55-4card-iq3rs-dspark

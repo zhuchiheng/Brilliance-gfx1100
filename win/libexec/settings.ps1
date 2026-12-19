@@ -184,6 +184,168 @@ function Write-BrlSettings([string]$path, $data) {
   }
 }
 
+# ============================================================================== the first start
+# The first start of an unpacked copy: Windows Security checks each new DLL the first time the engine
+# loads it (with cloud-delivered protection on, the default, it holds the load until the cloud check
+# answers), so that start can show nothing new for two or three minutes on a busy machine; later
+# starts take seconds. user\first-start.txt names the last copy whose start reached ready: MANIFEST.json's
+# brilliance version and source commit, and its variant. A copy it does not name is on its first start;
+# a checkout (no MANIFEST.json) never is, and neither is a copy whose marker cannot be read.
+#   - serve.ps1 in the foreground, its output on a console a person reads, says $BrlFirstStartNote once
+#     when that start has shown nothing new for $BrlFirstStartQuietS seconds, and writes the marker
+#     when the server listens (Step-BrlFirstStartWatch decides both from the console's last lines).
+#   - serve.ps1 -Background writes this decision to the file BRILLIANCE_FIRST_START_STATE names, for the
+#     Desktop app (dashboard.py: first_start_state), which shows the same note in "Starting the model"
+#     after the same silence of its engine log and writes the marker when its model is ready.
+# Neither a log, a redirected output, -Check, -WhatIf, -Advise nor a service ever gets the note. Nothing
+# here changes a time limit, the stall watch, or what Windows checks.
+#   - Those two starts (Get-BrlFirstStartEnv) also run radiance with BRILLIANCE_FIRST_START=1, so the
+#     engine's own report after 120 s of startup silence (core\util\stallwatch.cpp) says that Windows
+#     Security is still checking the new files instead of asking for a report. Every other start runs
+#     radiance without it and gets that report word for word as before.
+$BrlFirstStartQuietS = 20
+$BrlFirstStartNote = 'Windows Security is checking the new files. This happens once after unpacking and can take a few minutes.'
+function Get-BrlCopyId([string]$packageDir) {
+  $m = Join-Path $packageDir 'MANIFEST.json'
+  if (-not (Test-Path -LiteralPath $m -PathType Leaf)) { return '' }
+  try { $d = ConvertFrom-Json ([IO.File]::ReadAllText($m, [Text.Encoding]::UTF8)) } catch { return '' }
+  if ($d -isnot [Management.Automation.PSCustomObject]) { return '' }
+  $v = $d.brilliance
+  $c = $d.source_commit
+  if ($v -isnot [string] -or -not $v -or $c -isnot [string] -or -not $c) { return '' }
+  $id = "$v+$c"
+  if ($d.PSObject.Properties['variant'] -and $d.variant -is [string] -and $d.variant) { $id += " $($d.variant)" }
+  return $id
+}
+# First (a first start of this copy), Copy (its identity, '' for none) and Marker (user\first-start.txt).
+function Get-BrlFirstStart([string]$packageDir, [string]$userDir) {
+  $r = [pscustomobject]@{ First = $false; Copy = (Get-BrlCopyId $packageDir); Marker = (Join-Path $userDir 'first-start.txt') }
+  if (-not $r.Copy) { return $r }
+  $done = ''
+  try {
+    if (Test-Path -LiteralPath $r.Marker -PathType Leaf) { $done = ([IO.File]::ReadAllText($r.Marker, [Text.Encoding]::UTF8)).Trim() }
+  } catch { return $r }
+  $r.First = ($done -ne $r.Copy)
+  return $r
+}
+# After the first start reached ready: the marker names this copy. Never throws; $true when written.
+function Write-BrlFirstStartDone($fs) {
+  if (-not $fs -or -not $fs.First -or -not $fs.Copy) { return $false }
+  try {
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $fs.Marker))
+    [IO.File]::WriteAllText($fs.Marker, "$($fs.Copy)`n", (New-Object Text.UTF8Encoding($false)))
+    return $true
+  } catch { return $false }
+}
+# Whether a start watches its console for the note: a first start in the foreground whose output is on
+# a console a person reads, not a file, a pipe or another host.
+function Test-BrlFirstStartWatch([bool]$first, [bool]$foreground, [string]$hostName, [bool]$redirected) {
+  return ($first -and $foreground -and $hostName -eq 'ConsoleHost' -and -not $redirected)
+}
+# The watch over one start. $launch is the launcher's last line before radiance runs: only a listening
+# line after it (or, once it has scrolled away, anywhere) is this start's, so an earlier server's
+# "listening" still on the screen is never taken for this one. When the first look cannot find it, the
+# start is never taken for ready (and the marker is not written) but the note can still be said.
+function New-BrlFirstStartWatch([double]$quietS, [string]$launch) {
+  return [pscustomobject]@{ QuietS = $quietS; Launch = $launch; Anchored = $false; Last = $null; Since = 0.0; Said = $false; Done = $false }
+}
+# One look at the console's last lines ($screen) at $now seconds: 'say' (the note, once), 'ready' (the
+# server listens: write the marker; the watch is over), or ''.
+function Step-BrlFirstStartWatch($w, [string]$screen, [double]$now) {
+  if ($w.Done) { return '' }
+  if ($null -eq $w.Last) { $w.Anchored = [bool]($w.Launch -and $screen.Contains($w.Launch)) }
+  if ($w.Anchored) {
+    $i = $screen.LastIndexOf($w.Launch)
+    $mine = if ($i -ge 0) { $screen.Substring($i + $w.Launch.Length) } else { $screen }
+    if ($mine.Contains('server: listening on http')) { $w.Done = $true; return 'ready' }
+  }
+  if ($null -eq $w.Last -or $screen -cne $w.Last) { $w.Last = $screen; $w.Since = $now; return '' }
+  if (-not $w.Said -and $now - $w.Since -ge $w.QuietS) { $w.Said = $true; return 'say' }
+  return ''
+}
+# The console's lines from a window's height above the cursor down to it, each row as wide as the
+# buffer (a wrapped line stays one run of text), and the cursor. Throws where the host has no buffer.
+function Read-BrlConsoleTail($raw) {
+  $c = $raw.CursorPosition
+  $width = $raw.BufferSize.Width
+  $top = [Math]::Max(0, $c.Y - $raw.WindowSize.Height + 1)
+  $cells = $raw.GetBufferContents((New-Object Management.Automation.Host.Rectangle 0, $top, ($width - 1), $c.Y))
+  $sb = New-Object Text.StringBuilder
+  [void]$sb.Append("$($c.X),$($c.Y)|")
+  for ($r = 0; $r -le $cells.GetUpperBound(0); $r++) {
+    for ($k = 0; $k -le $cells.GetUpperBound(1); $k++) {
+      $cell = $cells[$r, $k]
+      [void]$sb.Append($cell.Character)
+    }
+  }
+  return $sb.ToString()
+}
+# The watch in a runspace of this process while radiance runs in the foreground: it looks once a
+# second and stops itself after 'ready'. Returns a handle for Stop-BrlFirstStartWatch, or $null when it
+# could not start (the start goes on without it).
+function Start-BrlFirstStartWatch($fs, $raw, [string]$launch) {
+  try {
+    $defs = foreach ($n in 'New-BrlFirstStartWatch', 'Step-BrlFirstStartWatch', 'Read-BrlConsoleTail', 'Write-BrlFirstStartDone') {
+      "function $n {`n$((Get-Item "function:$n").ScriptBlock)`n}"
+    }
+    $body = {
+      param($fs, $raw, $launch, $quietS, $note, $defs)
+      . ([scriptblock]::Create($defs))
+      $w = New-BrlFirstStartWatch $quietS $launch
+      $clock = [Diagnostics.Stopwatch]::StartNew()
+      while ($true) {
+        Start-Sleep -Milliseconds 1000
+        try { $screen = Read-BrlConsoleTail $raw } catch { return }
+        $a = Step-BrlFirstStartWatch $w $screen $clock.Elapsed.TotalSeconds
+        if ($a -eq 'say') {
+          $lead = ''
+          try { if ($raw.CursorPosition.X -ne 0) { $lead = "`n" } } catch { }
+          [Console]::Out.Write("${lead}serve: $note`n")
+          [Console]::Out.Flush()
+        } elseif ($a -eq 'ready') {
+          [void](Write-BrlFirstStartDone $fs)
+          return
+        }
+      }
+    }
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    [void]$ps.AddScript($body.ToString()).AddArgument($fs).AddArgument($raw).AddArgument($launch).AddArgument($BrlFirstStartQuietS).AddArgument($BrlFirstStartNote).AddArgument(($defs -join "`n"))
+    $h = $ps.BeginInvoke()
+    return [pscustomobject]@{ Ps = $ps; Rs = $rs; Handle = $h }
+  } catch { return $null }
+}
+function Stop-BrlFirstStartWatch($watch) {
+  if (-not $watch) { return }
+  try { $watch.Ps.Stop() } catch { }
+  try { $watch.Ps.Dispose() } catch { }
+  try { $watch.Rs.Dispose() } catch { }
+}
+# The variable radiance runs with: BRILLIANCE_FIRST_START=1 only on a first start whose ready is recorded
+# ($recorded: the console watch runs, or the Desktop app has its decision), so a start whose marker would
+# never be written (-Background from a console, a redirected output) does not soften every later report;
+# $null, which Set-RunEnv removes for radiance, on every other start, so a value left in the shell never
+# applies.
+function Get-BrlFirstStartEnv([bool]$first, [bool]$recorded) {
+  return @{ BRILLIANCE_FIRST_START = $(if ($first -and $recorded) { '1' } else { $null }) }
+}
+# For the Desktop app: this start's decision, in the file BRILLIANCE_FIRST_START_STATE names (a fresh
+# load's own folder; dashboard.py's first_start_state reads it). A file already there is replaced, never
+# read, so an earlier start's decision cannot reach this one. Only a file named first-start.json in a
+# folder that exists is written.
+function Write-BrlFirstStartState([string]$path, $fs) {
+  if (-not $path -or (Split-Path -Leaf $path) -ne 'first-start.json' -or -not (Test-Path -LiteralPath (Split-Path -Parent $path) -PathType Container)) { return $false }
+  $d = [ordered]@{ schema = 1; first_start = [bool]$fs.First; copy = "$($fs.Copy)"; marker = "$($fs.Marker)"
+                   quiet_s = $BrlFirstStartQuietS; note = $BrlFirstStartNote }
+  $tmp = "$path.tmp-$PID"
+  [IO.File]::WriteAllText($tmp, ((ConvertTo-Json $d -Compress) + "`n"), (New-Object Text.UTF8Encoding($false)))
+  if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+  [IO.File]::Move($tmp, $path)
+  return $true
+}
+
 # ============================================================================== asking
 # A console a person can answer in (serve.ps1's Test-CanAsk): not -NoPrompt, not a redirected input,
 # not powershell -NonInteractive. BRILLIANCE_SERVE_TEST_INTERACTIVE=1 (win\tests only) asks anyway
@@ -215,11 +377,57 @@ function Read-BrlValid([string]$question, [string]$default, [scriptblock]$test) 
   throw "no usable answer to '$question'; nothing was written"
 }
 
+# Refuse obsolete runtime overrides before a probe, service or server can start.
+$BrlSelectorEnv = 'BRL_BRT_PRIVATE_IMPL'
+$script:BrlSelectorFirst = $null   # the first reading, @{ Value }; $null until then
+$script:BrlStartRefused = $false   # a selector or a radiance start was refused: no caller goes on past it
+
+# The reason radiance would refuse this value, or '' when it runs it (win\brt\runtime.cpp,
+# parse_selector and implemented). The value itself is never repeated.
+function Get-BrlSelectorRefusal([string]$value) {
+  if ($value.Length -eq 0) { return '' }
+  return "$BrlSelectorEnv is retired. Unset it and restart. This build runs only Brilliance Runtime"
+}
+
+# Called before each radiance process the launcher starts. The first call reads the value and refuses
+# one radiance would refuse; each later call refuses a value that has changed since. It throws the
+# reason and what to do, and sets $script:BrlStartRefused for a caller that would otherwise go on past a
+# failed card list.
+function Assert-BrlSelector {
+  $v = "$([Environment]::GetEnvironmentVariable($BrlSelectorEnv, 'Process'))"
+  if ($null -ne $script:BrlSelectorFirst) {
+    if (-not [string]::Equals($v, $script:BrlSelectorFirst.Value, [StringComparison]::Ordinal)) {
+      $script:BrlStartRefused = $true
+      throw ("$BrlSelectorEnv changed in this process after the launcher first read it, so the radiance processes still to " +
+             "start would not run what was checked, or what those already started run. Nothing more was started. Set it, " +
+             "or leave it unset, in the shell before the launcher starts, then start again")
+    }
+    return
+  }
+  $why = Get-BrlSelectorRefusal $v
+  if ($why) {
+    $script:BrlStartRefused = $true
+    throw "$why. Nothing was started"
+  }
+  $script:BrlSelectorFirst = [pscustomobject]@{ Value = $v }
+}
+
+# A card probe (radiance --list-cards) that exited 2 and wrote nothing: radiance refused to start before
+# it asked any card (a runtime selector it does not take, for one). It says why on its own console,
+# which the hidden probe's is.
+function Get-BrlProbeRefusal([string]$exe) {
+  $script:BrlStartRefused = $true
+  return ("radiance refused to start the card probe (exit 2, nothing written; no card was asked). It says why on its own " +
+          "console: run & '$exe' --list-cards in a PowerShell window, correct what it names, then start again")
+}
+
 # ============================================================================== the cards
 # Each card HIP shows (radiance --list-cards, in a hidden process of its own with a time limit; never
 # ended by force), with its name and memory from the display adapter's registry entry, by PCI bus.
 # BRILLIANCE_SERVE_TEST_DEVICES (win\tests) stands in for the HIP runtime, INDEX:BUS:INTEGRATED,...
 function Get-BrlCards([string]$exe) {
+  # The runtime selector first, before even a test's table: radiance would refuse to list the cards.
+  Assert-BrlSelector
   $cards = @()
   $fake = $env:BRILLIANCE_SERVE_TEST_DEVICES
   if ($fake) {
@@ -239,9 +447,14 @@ function Get-BrlCards([string]$exe) {
   try {
     $p = Start-Process -FilePath $exe -ArgumentList "--list-cards --out `"$out`" --for-pid $PID" -WindowStyle Hidden -PassThru
   } finally { [Environment]::SetEnvironmentVariable('SEE_MASK_NOZONECHECKS', $savedZone, 'Process') }
+  # Its handle now, so the exit code can still be read after the probe has gone.
+  try { $null = $p.Handle } catch { }
   if (-not $p.WaitForExit(60000)) { throw "the HIP runtime did not answer within 60 s while listing the cards (pid $($p.Id), left running); close other GPU programs and try again" }
+  $rc = $null
+  try { $rc = $p.ExitCode } catch { }
   $lines = @()
   if (Test-Path -LiteralPath $out) { $lines = @([IO.File]::ReadAllLines($out)); Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue }
+  if ($rc -eq 2 -and -not $lines.Count) { throw (Get-BrlProbeRefusal $exe) }
   foreach ($l in $lines) {
     if ($l -match '^error (.*)$') { throw "the HIP runtime answered $($Matches[1])" }
     if ($l -match '^device (\d+) [0-9a-fA-F]+:([0-9a-fA-F]+):\S* (-?\d+)$') {
@@ -312,6 +525,8 @@ function Invoke-BrlSetup([hashtable]$a) {
     if ($e.cards.Source -eq 'HIP_VISIBLE_DEVICES') { Write-Host '  (HIP_VISIBLE_DEVICES is set in this shell: it chooses the cards, and settings.json''s cards are not used)' }
     return 0
   }
+  # The runtime selector (above) before anything -Setup does: it asks radiance for the cards.
+  Assert-BrlSelector
   if ($s.Newer) { throw "$path was written by a newer Brilliance; -Setup does not rewrite it. Edit it by hand, or use that version's -Setup" }
   $ask = Test-BrlCanAsk ([bool]$a.NoPrompt)
   if (-not $ask -and -not $a.NoPrompt) { throw 'there is no console to ask in. Give the values with -NoPrompt: serve.ps1 -Setup -NoPrompt -ModelDir <folder> -Bus <buses> -Port <port> -Listen local|lan -ApiKey off|env:NAME|file:PATH -Channel stable|prerelease -UpdateCheck on|off' }
@@ -341,7 +556,8 @@ function Invoke-BrlSetup([hashtable]$a) {
   $exe = $a.Exe
   $cards = @()
   $why = ''
-  try { $cards = @(Get-BrlCards $exe) } catch { $why = "$($_.Exception.Message)" }
+  # A card list that failed is noted and -Setup goes on; a refused radiance start stops it, nothing written.
+  try { $cards = @(Get-BrlCards $exe) } catch { if ($script:BrlStartRefused) { throw }; $why = "$($_.Exception.Message)" }
   $discrete = @($cards | Where-Object { -not $_.Integrated })
   if ($cards.Count) {
     Write-Host 'setup: the cards HIP shows:'

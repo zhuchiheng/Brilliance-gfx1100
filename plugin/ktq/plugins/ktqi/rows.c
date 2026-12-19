@@ -25,6 +25,7 @@
 #include "ktqi_rerank.h"
 #include "embed_ktqi.h"
 #include "embed_tq.h"
+#include "embed_packed.h"
 #include "ktqi_moe.h"
 #include "ktqi_dev.h"
 #include "ktqi_a8_dev.h"
@@ -430,6 +431,15 @@ static const RadKernelInfo k_rows[] = {
         .constraints = c_moe_dn4, .n_constraints = N_MOE_DN4,
         .launch = ktqi_moe_ref_down4, .opd_shape = ktqi_moe_dn4_shape,
     },
+    {
+        .name = "host_embed_lookup_packed", .op = EMBED_PACKED_OP, .family = "vocab",
+        .computes = "per-row lossless Huffman host lookup (ktq_hpack): i8/fp8_e4m3 + scale or bit-exact bf16",
+        .shape = "any n_embd, n_vocab > 0; negative id writes zero row, id >= n_vocab fails",
+        .dtypes = "i32/i64 tokens, u8 header, u64 offsets, u8 stream, optional bf16/f32 scale, bf16/f32 x",
+        .domain = RAD_DOMAIN_HOST, .priority = 50,
+        .constraints = NULL, .n_constraints = 0,
+        .launch = embed_packed_host_launch, .layout = embed_packed_layout, .opd_shape = embed_packed_shape,
+    },
 };
 
 #ifndef KTQI_BUILD_TARGET
@@ -507,14 +517,15 @@ const RadOptionSpec* rad_plugin_option_at(int i) {
     return (i < 0 || i >= rad_plugin_option_count()) ? NULL : &k_options[i];
 }
 
-int                rad_kernel_schema_count(void) { return ktqi_schema_count() + 3 + ktqi_moe_schema_count(); }
+int                rad_kernel_schema_count(void) { return ktqi_schema_count() + 4 + ktqi_moe_schema_count(); }
 const RadOpSchema* rad_kernel_schema_at(int i) {
     const int n = ktqi_schema_count();
     if (i < n) return ktqi_schema_at(i);
     if (i == n) return ktqi_rerank_schema();
     if (i == n + 1) return embed_tq_schema();
     if (i == n + 2) return embed_ktqi_schema();
-    return ktqi_moe_schema_at(i - n - 3);
+    if (i == n + 3) return embed_packed_schema();
+    return ktqi_moe_schema_at(i - n - 4);
 }
 int                rad_kernel_count(void) { return (int)(sizeof k_rows / sizeof k_rows[0]); }
 const RadKernelInfo* rad_kernel_at(int i) { return i >= 0 && i < rad_kernel_count() ? &k_rows[i] : 0; }

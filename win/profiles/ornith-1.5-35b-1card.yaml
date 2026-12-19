@@ -1,9 +1,8 @@
 # Ornith 1.5 35B-A3B W4A8 on one Radeon AI PRO R9700. Text and pictures.
 # The IQ8R trunk and four-bit experts stay on the card. Eight requests share an
-# int8 KV cache, with a 98,304-token limit per request. MTP runs at fixed depth 3.
-# Windows speed card (2026-12-07, Brilliance 4ce884aa): 160.3 tok/s for one request,
-# 598.2 tok/s total at eight. Peak VRAM 29.01 GiB, pinned host RAM 5.47 GiB.
-# The 9.27 GiB KV and state pool backed eight full-length sessions.
+# int8 KV cache, with a 98,304-token limit per request. MTP runs at fixed depth 2.
+# At four streams depth 2 rejected fewer drafts and improved total throughput. Outputs varied.
+# Use ornith-1.5-35b-1card-depth3 for the original depth.
 # Hub: keptn/ornith-1.5-35b-a3b-w4a8 (56f4a300), 19.75 GiB,
 # SHA-256 7b99deb23e05372944a3aabdebef7db5a98ccace6a018eb24e663b7104652e32.
 # Start from win: .\serve.ps1 ornith-1.5-35b-1card -Bus 3
@@ -24,7 +23,7 @@ models:
     max-num-seqs: 8
     max-num-batched-tokens: 2048
     kv-cache-dtype: i8
-    num-speculative-tokens: 3
+    num-speculative-tokens: 2
     draft-window: fixed
     temp: 1.0
     top-p: 0.95

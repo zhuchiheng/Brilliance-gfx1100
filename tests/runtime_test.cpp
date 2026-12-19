@@ -26,6 +26,9 @@
 #include "runtime/residency.h"
 #include "runtime/rowprefetch.h"
 #include "runtime/wtab.h"
+#if defined(_WIN32)
+#include "brt/card_tables.h"
+#endif
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -617,6 +620,42 @@ TEST(a_pending_weight_is_waited_on_by_each_lane_that_reads_it) {
 /* With no residency table (all in VRAM: everything on tier 0, the mover never runs) the lookup
  * collapses to WeightInfo::ptr and there is nothing to wait on. The common case must not pay for
  * the dynamic one. */
+/* Brilliance: BRILLIANCE_LANE1_PRIORITY (RadianceErnie55 PR #15, Radiance PR #1221) is an
+ * opt-in. Unset, or set to a value that is neither high nor normal (warned), the second lane is
+ * built at normal priority, as before; `high` asks the backend for a high-priority stream. The
+ * host backend ignores the priority, so the check is what the context asked for, and that the
+ * lane still runs an op either way. */
+TEST(the_second_lane_is_high_priority_only_when_asked) {
+    struct Case { const char* value; bool high; bool warned; };
+    const Case cases[] = { { nullptr, false, false }, { "normal", false, false }, { "0", false, false },
+                           { "high", true, false }, { "1", true, false }, { "fast", false, true } };
+    for (const Case& k : cases) {
+        if (k.value) setenv("BRILLIANCE_LANE1_PRIORITY", k.value, 1);
+        else unsetenv("BRILLIANCE_LANE1_PRIORITY");
+        Fixture f;
+        auto [w, x, y] = f.add_xyw();
+        rad_op op = f.add_gemm(w);
+        CHECK_OK(f.start());
+        CHECK(!f.ctx.lane1_high_priority());           /* no lane yet: nothing asked */
+        g_rec.clear();
+        const std::string log = stderr_of([&] {
+            CHECK_OK(f.step(4, 0, [&](Ctx& c) {
+                RadOperand opd[3] = { RAD_B(x), RAD_W(w), RAD_B(y) };
+                CHECK_OK(c.set_lane(1));
+                CHECK_OK(c.issue(op, opd, 3, RAD_N_BATCH));
+                CHECK_OK(c.set_lane(0));
+            }));
+        });
+        CHECK(f.ctx.lane1_stream() != nullptr);
+        CHECK_EQ(f.ctx.lane1_high_priority(), k.high);
+        CHECK_EQ(g_rec.size(), (size_t)1);
+        CHECK_EQ(log.find("is not high or normal") != std::string::npos, k.warned);
+        f.ctx.shutdown();
+        CHECK(!f.ctx.lane1_high_priority());
+    }
+    unsetenv("BRILLIANCE_LANE1_PRIORITY");
+}
+
 TEST(all_in_vram_collapses_to_weightinfo_ptr) {
     Fixture f;
     auto [w, x, y] = f.add_xyw();
@@ -1930,6 +1969,266 @@ TEST(a_weight_table_with_an_offset_a_slice_or_too_many_entries_is_refused) {
     next_step_clean(f, 3, op, { RAD_WTAB(w[0], 4) });
 }
 
+#if defined(_WIN32)
+namespace {
+namespace brt = brl::brt;
+
+// No route banks or host arena. Only the device arena and the tables
+// contribute to these dispatch counters. Counts survive a free.
+struct TableAllocations {
+    int64_t host, device, pins, cards;
+    TableAllocations() {
+        rad::rad_dev_alloc_totals(RAD_MEM_HOST_PINNED, &host, &pins);
+        rad::rad_dev_alloc_totals(RAD_MEM_DEVICE, &device, &cards);
+    }
+    void unchanged() const {
+        const TableAllocations now;
+        CHECK_EQ(now.host, host);
+        CHECK_EQ(now.device, device);
+        CHECK_EQ(now.pins, pins);
+        CHECK_EQ(now.cards, cards);
+    }
+};
+
+brt::CardExtras table_sizes(int64_t bytes) {
+    brt::CardExtras x{};
+    x.base.device = 0;
+    x.table_miss = brt::CardTableMiss::Refuse;
+    x.additional_pins = x.pins.weight_tables = bytes;
+    if (bytes) x.device.push_back({brt::CardExtraKind::WeightTables, bytes});
+    return x;
+}
+
+struct TableFixture : Fixture {
+    XYW a = add_xyw();
+    TableFixture() {
+        P.meta.n_expert = 0;
+        for (int i = 2; i <= 10; ++i)
+            add_weight("expert", RAD_BF16, 8, 4, g_weight_bytes);
+    }
+    CtxDesc desc(brt::CardTables* limits) {
+        CtxDesc d;
+        d.program = &P;
+        d.arch_step = arch_step_trampoline;
+        d.record_passes = false;
+        d.card_tables = limits;
+        return d;
+    }
+    rad_op table(std::vector<rad_weight> weights) {
+        const auto op = add_op("moe_gemm", "M", {8192}, {k_pre}, {"prefill"}, &g_moe_schema, weights);
+        P.ops[op].weight_opd.assign(weights.size(), 1);
+        return op;
+    }
+    rad_op fixed() {
+        const auto op = add_gemm(a.w);
+        P.ops[op].weight_opd = {1};
+        return op;
+    }
+    int tab_step(int step, rad_op op, rad_weight first, int64_t count) {
+        return issue_once(*this, step, op, {RAD_B(a.x), RAD_WTAB(first, count), RAD_B(a.y)});
+    }
+};
+}  // namespace
+
+TEST(card_tables_require_exact_host_and_one_raw_device_charge_before_init) {
+    if (!rad::device_is_host()) SKIP("host dispatch accounting");
+    auto reject = [](brt::CardExtras x) {
+        TableFixture f;
+        f.table({1, 2});
+        const TableAllocations before;
+        brt::CardTables limits(f.P, x);
+        CHECK(!limits.valid());
+        CHECK_EQ(f.ctx.init(f.desc(&limits)), RAD_E_INVAL);
+        CHECK_EQ(f.ctx.init(f.desc(nullptr)), RAD_E_STATE);
+        before.unchanged();
+    };
+    for (int64_t n : {-1, 0, 63, 65, 128}) reject(table_sizes(n));
+    auto x = table_sizes(64);
+    x.device.clear();
+    reject(x);
+    x.device.push_back({brt::CardExtraKind::RouteRows, 64});
+    reject(x);
+    x = table_sizes(64);
+    x.device.push_back({brt::CardExtraKind::WeightTables, 64});
+    reject(x);
+    x = table_sizes(64);
+    for (int64_t n : {0, 63, 65, 128}) {
+        x.device.front().bytes = n;
+        reject(x);
+    }
+    x = table_sizes(64);
+    x.pins.weight_tables = x.additional_pins = 63;
+    reject(x);
+    x = table_sizes(64);
+    x.additional_pins = 0;
+    reject(x);
+    for (auto policy : {brt::CardTableMiss::Unknown, brt::CardTableMiss::SeparateGrant}) {
+        x = table_sizes(64);
+        x.table_miss = policy;
+        reject(x);
+    }
+}
+
+TEST(card_tables_validate_all_runs_and_effective_shapes_before_either_slab) {
+    if (!rad::device_is_host()) SKIP("host dispatch accounting");
+    auto reject = [](auto change) {
+        TableFixture f;
+        f.table({1});
+        const auto op = f.table({2, 3, 4, 5});
+        change(f.P.ops[op], f.P.weights[4]);
+        const TableAllocations before;
+        brt::CardTables limits(f.P, table_sizes(128));
+        CHECK_EQ(f.ctx.init(f.desc(&limits)), RAD_E_INVAL);
+        before.unchanged();
+    };
+    reject([](auto& op, auto&) { op.weights[1] = 4; });  // min/max and count still agree
+    reject([](auto& op, auto&) { op.weights.back() = 6; });
+    reject([](auto& op, auto&) { op.weight_opd.pop_back(); });
+    reject([](auto& op, auto&) { op.weight_opd[1] = 2; });
+    reject([](auto& op, auto&) { op.schema = nullptr; });
+    reject([](auto&, auto& w) { w.stored_dtype = RAD_F32; });
+    reject([](auto&, auto& w) { w.decl.rank = RAD_MAX_RANK; });
+    reject([](auto&, auto& w) { w.decl.shape[1] = 3; });
+}
+
+TEST(card_tables_recheck_the_program_even_when_the_padding_hides_a_change) {
+    if (!rad::device_is_host()) SKIP("host dispatch accounting");
+    auto reject = [](auto change) {
+        TableFixture f;
+        const auto op = f.table({1, 2, 3});
+        brt::CardTables limits(f.P, table_sizes(64));
+        REQUIRE(limits.valid());
+        auto d = f.desc(&limits);
+        change(d, f.P.ops[op]);
+        const TableAllocations before;
+        CHECK_EQ(f.ctx.init(d), RAD_E_INVAL);
+        before.unchanged();
+    };
+    reject([](auto&, auto& op) { op.weights = {2, 3, 4}; });
+    reject([](auto&, auto& op) { op.weights.pop_back(); op.weight_opd.pop_back(); });
+    reject([](auto& d, auto&) {
+        for (auto& w : d.program->weights) w.decl.shape[1] = 2;
+    });
+    reject([](auto& d, auto&) { d.device = 1; });
+    reject([](auto& d, auto&) { d.world_size = 2; });
+}
+
+TEST(card_tables_zero_blocks_misses_only_on_the_private_context) {
+    if (!rad::device_is_host()) SKIP("host dispatch accounting");
+    TableFixture f, ref;
+    const auto op = f.fixed();
+    const auto other = ref.fixed();
+    auto extra = table_sizes(0);
+    extra.device.push_back({brt::CardExtraKind::WeightTables, 0});
+    CHECK(!brt::CardTables(f.P, extra).valid());
+    brt::CardTables limits(f.P, table_sizes(0));
+    REQUIRE_OK(f.ctx.init(f.desc(&limits)));
+    REQUIRE_OK(ref.ctx.init(ref.desc(nullptr)));
+    const TableAllocations before;
+    for (int i = 0; i < 2; ++i)
+        refused(f, f.tab_step(i, op, 1, 2), RAD_E_UNSUPPORTED, "undeclared weight table");
+    next_step_clean(f, 2, op, {RAD_B(f.a.x), RAD_W(f.a.w), RAD_B(f.a.y)});
+    before.unchanged();
+    REQUIRE_OK(ref.tab_step(0, other, 1, 2));
+    const TableAllocations once;
+    CHECK_EQ(once.pins, before.pins + 1);
+    CHECK_EQ(once.cards, before.cards + 1);
+    REQUIRE_OK(ref.tab_step(1, other, 1, 2));
+    refused(f, f.tab_step(3, op, 1, 2), RAD_E_UNSUPPORTED, "undeclared weight table");
+    once.unchanged();
+}
+
+TEST(card_tables_charge_each_position_and_resolve_colliding_keys_without_growth) {
+    if (!rad::device_is_host()) SKIP("host dispatch accounting");
+    TableFixture f;
+    const auto a = f.add_op("moe_gemm2", "M", {8192}, {k_pre}, {"prefill"}, &g_moe2_schema,
+                            {9, 2, 3, 4, 5, 6, 7, 8, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+    f.P.ops[a].weight_opd.assign(9, 1);
+    f.P.ops[a].weight_opd.insert(f.P.ops[a].weight_opd.end(), 9, 2);
+    // Same direct-mapped index for operand 1 at op, op + 256 and op + 512.
+    rad::OpInfo declined;
+    declined.optional_declined = true;
+    declined.schema = &g_moe_schema;
+    f.P.ops.resize(a + 256, declined);
+    const auto b = f.table({3, 2});
+    f.P.ops.resize(a + 512, declined);
+    const auto miss = f.fixed();
+    constexpr int64_t bytes = 2 * 128 + 64;
+    brt::CardTables limits(f.P, table_sizes(bytes));
+    REQUIRE(limits.valid());
+    std::swap(f.P.ops[b].weights[0], f.P.ops[b].weights[1]);
+    const TableAllocations before;
+    REQUIRE_OK(f.ctx.init(f.desc(&limits)));
+    const TableAllocations bound;
+    CHECK_EQ(bound.pins, before.pins + 1);
+    CHECK_EQ(bound.cards, before.cards + 2);
+    CHECK_EQ(bound.host - before.host, bytes);
+    CHECK_EQ(bound.device - before.device, bytes + rad::arena_plan_bytes(f.P, nullptr, nullptr));
+
+    auto pair = [&](int step) {
+        return issue_once(f, step, a, {RAD_B(f.a.x), RAD_WTAB(1, 9), RAD_WTAB(1, 9), RAD_B(f.a.y)});
+    };
+    REQUIRE_OK(pair(0));
+    REQUIRE_EQ(g_rec.size(), size_t{1});
+    void* const first = g_rec[0].t[1].data;
+    CHECK(g_rec[0].t[2].data == static_cast<char*>(first) + 128);
+    REQUIRE_OK(f.tab_step(1, b, 2, 2));
+    REQUIRE_EQ(g_rec.size(), size_t{1});
+    CHECK(g_rec[0].t[1].data == static_cast<char*>(first) + 256);
+    refused(f, f.tab_step(2, b, 1, 2), RAD_E_INVAL, "fixed by the declaration");
+    refused(f, f.tab_step(3, miss, 2, 2), RAD_E_UNSUPPORTED, "undeclared weight table");
+    REQUIRE_OK(pair(4));
+    refused(f, f.tab_step(5, b, 2, 1), RAD_E_INVAL, "fixed by the declaration");
+    refused(f, f.tab_step(6, b, 2, INT64_MAX), RAD_E_INVAL, "count exceeds");
+    REQUIRE_OK(f.tab_step(7, b, 2, 2));
+    bound.unchanged();
+    f.ctx.shutdown();
+    const TableAllocations closed;
+    CHECK_EQ(closed.host, before.host);
+    CHECK_EQ(closed.device, before.device);
+}
+
+TEST(card_tables_refuse_rebind_downgrade_and_second_consumption) {
+    if (!rad::device_is_host()) SKIP("host dispatch accounting");
+    TableFixture f;
+    const auto op = f.table({1, 2});
+    brt::CardTables limits(f.P, table_sizes(64));
+    REQUIRE_OK(f.ctx.init(f.desc(&limits)));
+    REQUIRE_OK(f.tab_step(0, op, 1, 2));
+    const TableAllocations bound;
+    brt::CardTables fresh(f.P, table_sizes(64));
+    CHECK_EQ(f.ctx.init(f.desc(&fresh)), RAD_E_STATE);
+    CHECK_EQ(f.ctx.init(f.desc(nullptr)), RAD_E_STATE);
+    REQUIRE_OK(f.tab_step(1, op, 1, 2));
+    bound.unchanged();
+    f.ctx.shutdown();
+    const TableAllocations closed;
+    CHECK_EQ(f.ctx.init(f.desc(&fresh)), RAD_E_STATE);
+    CHECK_EQ(f.ctx.init(f.desc(nullptr)), RAD_E_STATE);
+    Ctx other;
+    CHECK_EQ(other.init(f.desc(&limits)), RAD_E_STATE);
+    closed.unchanged();
+}
+
+TEST(card_tables_unwind_both_slabs_when_the_later_op_plan_is_invalid) {
+    if (!rad::device_is_host()) SKIP("host dispatch accounting");
+    TableFixture f;
+    f.table({1, 2});
+    f.P.scratch_bytes = 0;   // the fake kernel declares 128, checked after table binding
+    brt::CardTables limits(f.P, table_sizes(64));
+    const TableAllocations before;
+    REQUIRE_EQ(f.ctx.init(f.desc(&limits)), RAD_E_SCRATCH);
+    const TableAllocations after;
+    CHECK_EQ(after.host, before.host);
+    CHECK_EQ(after.device, before.device);
+    CHECK_EQ(after.pins, before.pins + 1);
+    CHECK_EQ(after.cards, before.cards + 2);
+    f.ctx.shutdown();
+    CHECK_EQ(f.ctx.init(f.desc(nullptr)), RAD_E_STATE);
+    after.unchanged();
+}
+#endif
+
 /* Operands past the runtime's fixed per-issue array, and handles declare never returned, are
  * refused rather than read out of bounds. */
 TEST(too_many_operands_or_an_unknown_handle_is_refused) {
@@ -2277,6 +2576,210 @@ TEST(a_streamed_groups_layers_may_all_alias_one_pool_slot) {
     CHECK_EQ(b[1].layer_stride, stride);
     CHECK_EQ(b[1].shape[0], n_blocks);
     for (int l = 0; l < 13; ++l) CHECK_EQ(rad::kv_binding_offset(b[1], l), 0);
+}
+
+namespace {
+/* Two layers, four block ids, two slots per layer. Request A's block 3 occupies slot 0,
+ * exactly where request B's staged block 0 will land. Use the real host stream and pass driver. */
+struct StageRing {
+    static constexpr int bb = 16;
+    alignas(16) uint8_t pool[4 * bb]{}, host[8 * bb]{};
+    int32_t res[8] = {-1, 1, -1, 0, -1, 1, -1, 0};
+    int32_t owner[4] = {3, 1, 3, 1};
+    int32_t state[8] = {7, 3, 8, 1, 9, 2, 10, 3};
+    RadKVStream view{};
+    RadKVGroupBatch group{};
+    Fixture f;
+
+    StageRing() {
+        rad::KVGroupPlan p;
+        p.base = pool;
+        p.n_layers = 2;
+        p.n_blocks = 4;
+        p.n_slots = 2;
+        p.depth = 1;
+        p.block_size = 2;
+        p.bytes_per_block = 2 * bb;
+        f.kv.resize(2);
+        rad::kv_bind_views(p, &f.kv[1]);
+        f.kv[1].layer_slot = {0, 1};
+        f.kv[1].stage_runs = {{0, bb}};
+        f.kv[1].has_copy_runs = true;   /* initially a fresh prompt */
+        view.host = host;
+        view.res = res;
+        view.slot_block = owner;
+        view.slot_state = state;
+        view.block_bytes = bb;
+        view.host_layer_stride = 4 * bb;
+        view.host_bytes = sizeof host;
+        view.slots = 2;
+        group.group = 1;
+        group.block_size = p.block_size;
+        group.stream = &view;
+        f.batch.kv = &group;
+        f.batch.n_kv_groups = 1;
+        for (int i = 0; i < 8; ++i) std::memset(host + i * bb, 0x40 + i, bb);
+        for (int i = 0; i < 4; ++i)
+            std::memcpy(pool + i * bb, host + (4 * (i / 2) + owner[i]) * bb, bb);
+    }
+
+    rad::KVPoolBinding& binding() { return *f.ctx.kv_binding(1); }
+    void sync() { CHECK_OK(rad_stream_sync(f.ctx.stream())); }
+    void empty_maps() {
+        for (int32_t x : res) CHECK_EQ(x, -1);
+        for (int32_t x : owner) CHECK_EQ(x, -1);
+        for (int32_t x : state) CHECK_EQ(x, 0);
+    }
+    void only_block(int id, int slot) {
+        CHECK(!binding().stage_dirty);
+        CHECK(binding().handoff_runs.empty());
+        for (int l = 0; l < 2; ++l) {
+            for (int i = 0; i < 4; ++i) CHECK_EQ(res[4 * l + i], i == id ? slot : -1);
+            for (int i = 0; i < 2; ++i) CHECK_EQ(owner[2 * l + i], i == slot ? id : -1);
+            CHECK_EQ(std::memcmp(pool + (2 * l + slot) * bb, host + (4 * l + id) * bb, bb), 0);
+        }
+        for (int32_t x : state) CHECK_EQ(x, 0);
+    }
+};
+}  /* namespace */
+
+TEST(untouched_stage_and_nested_draft_preserve_the_ring) {
+    if (!rad::device_is_host()) SKIP("uses host arrays for KV maps and pool");
+    StageRing s;
+    REQUIRE_OK(s.f.start());
+    const auto intact = [&](Ctx&) {
+        s.sync();
+        CHECK(!s.binding().stage_dirty);
+        CHECK(s.binding().handoff_runs.empty());
+        const int32_t heat[] = {7, 3, 8, 1, 9, 2, 10, 3};
+        CHECK_EQ(std::memcmp(s.state, heat, sizeof heat), 0);
+        for (int i = 0; i < 4; ++i) {
+            const int id = i % 2 ? 1 : 3;
+            CHECK_EQ(s.owner[i], id);
+            const int block = 4 * (i / 2) + id;
+            CHECK_EQ(s.res[block], i % 2);
+            CHECK_EQ(std::memcmp(s.pool + i * s.bb, s.host + block * s.bb, s.bb), 0);
+        }
+    };
+    CHECK_OK(s.f.step(2, 0, intact));
+    CHECK_EQ(s.binding().depth, 1);
+    s.f.batch.draft_pass = -1;
+    CHECK_OK(s.f.step(2, 1, intact));
+    s.f.batch.draft_pass = 0;
+    CHECK_OK(s.f.step(1, 2, intact));
+    CHECK_EQ(s.binding().depth, 0);
+}
+
+TEST(stage_store_without_history_invalidates_before_write_and_survives_an_idle_draft) {
+    if (!rad::device_is_host()) SKIP("uses host arrays for KV maps and pool");
+    StageRing s;
+    REQUIRE_OK(s.f.start());
+    CHECK_OK(s.f.step(2, 0, [&](Ctx& c) {
+        for (int l = 0; l < 2; ++l) {
+            CHECK_EQ(rad_kv_stage_layer(&c, 1, &s.group, l), 1);
+            s.sync();
+            s.empty_maps();
+            CHECK(s.binding().stage_dirty);
+            /* Emulate the two store destinations for B, including both tokens. */
+            std::memset(s.host + 4 * l * s.bb, 0xb0 + l, s.bb);
+            std::memcpy(s.pool, s.host + 4 * l * s.bb, s.bb);
+        }
+    }));
+    const auto writer = s.binding().handoff_pass_id;
+    s.binding().stage_runs = {{s.bb, s.bb}};
+    s.f.batch.draft_pass = 1;
+    CHECK_OK(s.f.step(2, 1, [](Ctx&) {}));
+    CHECK(s.binding().stage_dirty);
+    CHECK_EQ(s.binding().handoff_pass_id, writer);
+    /* Even the store-only draft needs no new history copy or snapshot here. */
+    s.f.batch.draft_pass = -1;
+    CHECK_OK(s.f.step(2, 2, [&](Ctx& c) {
+        CHECK_EQ(rad_kv_stage_layer(&c, 1, &s.group, -1), 1);
+    }));
+    s.sync();
+    CHECK_EQ(s.binding().handoff_pass_id, writer);
+    /* Seed stale metadata to distinguish a full return reset from a refill alone. */
+    s.res[3] = 1;
+    s.owner[1] = 3;
+    s.state[3] = 2;
+    s.f.batch.draft_pass = 0;
+    CHECK_OK(s.f.step(1, 3, [](Ctx&) {}));
+    s.sync();
+    s.only_block(0, 0);
+    /* A returns through the mirror. Its old slot now contains B, so A must miss. */
+    CHECK_EQ(s.res[3], -1);
+    CHECK_EQ((int)s.pool[0], 0xb0);
+    CHECK_EQ((int)s.host[3 * s.bb], 0x43);
+    s.binding().stage_runs = {{3 * s.bb, s.bb}};
+    s.binding().copy_runs = s.binding().stage_runs;
+    CHECK_OK(s.f.step(2, 4, [&](Ctx& c) {
+        CHECK_EQ(rad_kv_stage_layer(&c, 1, &s.group, 0), 1);
+        s.sync();
+        s.empty_maps();
+        CHECK_EQ((int)s.pool[3 * s.bb], 0x43);
+    }));
+    CHECK_OK(s.f.step(1, 5, [](Ctx&) {}));
+    s.sync();
+    s.only_block(3, 0);
+    CHECK_EQ((int)s.pool[0], 0x43);
+    CHECK_EQ((int)s.host[0], 0xb0);
+}
+
+TEST(stage_copy_alone_invalidates_and_the_last_writer_selects_the_refill) {
+    if (!rad::device_is_host()) SKIP("uses host arrays for KV maps and pool");
+    StageRing s;
+    REQUIRE_OK(s.f.start());
+    for (int i = 0; i < 2; ++i) {
+        const int id = i == 0 ? 0 : 3;
+        s.binding().stage_runs = {{id * s.bb, s.bb}};
+        s.binding().copy_runs = s.binding().stage_runs;
+        s.f.batch.draft_pass = i == 0 ? 0 : -1;
+        CHECK_OK(s.f.step(2, i, [&](Ctx& c) {
+            CHECK_EQ(rad_kv_stage_layer(&c, 1, &s.group, 1), 1);
+            s.sync();
+            s.empty_maps();
+            CHECK(s.binding().stage_dirty);
+            CHECK_EQ(std::memcmp(s.pool + id * s.bb, s.host + (4 + id) * s.bb, s.bb), 0);
+        }));
+    }
+    s.f.batch.draft_pass = 0;
+    s.binding().stage_runs = {{0, s.bb}};
+    CHECK_OK(s.f.step(1, 2, [](Ctx&) {}));
+    s.sync();
+    s.only_block(3, 0);
+}
+
+TEST(mtp_store_only_clears_resident_aliases_without_copying_history) {
+    if (!rad::device_is_host()) SKIP("uses host arrays for KV maps and pool");
+    StageRing s;
+    REQUIRE_OK(s.f.start());
+    s.f.batch.draft_pass = -1;
+    s.binding().copy_runs = s.binding().stage_runs;
+    CHECK_OK(s.f.step(2, 0, [&](Ctx& c) {
+        CHECK_EQ(rad_kv_stage_layer(&c, 1, &s.group, -1), 1);
+        s.sync();
+        s.empty_maps();
+        CHECK_EQ((int)s.pool[0], 0x43);
+        std::memset(s.host + 4 * s.bb, 0xda, s.bb);
+    }));
+    s.f.batch.draft_pass = 0;
+    CHECK_OK(s.f.step(1, 1, [](Ctx&) {}));
+    s.sync();
+    s.only_block(0, 0);
+}
+
+TEST(covered_reset_still_replaces_clean_scrambled_maps_with_only_the_prefix) {
+    if (!rad::device_is_host()) SKIP("uses host arrays for KV maps and pool");
+    StageRing s;
+    REQUIRE_OK(s.f.start());
+    s.view.covered = 2;
+    std::memset(s.pool, 0xee, sizeof s.pool);
+    s.binding().stage_runs = {{0, 2 * s.bb}};
+    s.binding().copy_runs = {{s.bb, s.bb}};
+    CHECK_OK(s.f.step(2, 0, [](Ctx&) {}));
+    s.sync();
+    CHECK_EQ(s.binding().depth, 0);
+    s.only_block(1, 1);
 }
 
 /* ================================================================== arena levels */
@@ -2826,6 +3329,12 @@ TEST(the_prefill_geometry_key_reuses_equal_grids_and_separates_changed_grids) {
     rad_op op = loose_op(f);
     attach_host_row(f, op, k_host_read, "host_read");
     CHECK_OK(f.start(nullptr, false, false, test_prefill_geometry_key));
+    /* The pass key follows the context's own WGP count (32 on the host backend and RDNA4, fewer
+     * on a smaller card), so the expected splits are worked out for that count. */
+    const int wgps = rad_ctx_wgp_count((RadCtx*)&f.ctx);
+    auto split = [&](int used_ctx) {
+        return rad_prefill_splits_law(192, 48, 128, 128, 1, 4, used_ctx, wgps);
+    };
 
     RadKVGroupBatch kv{};
     kv.group = 3;
@@ -2834,22 +3343,30 @@ TEST(the_prefill_geometry_key_reuses_equal_grids_and_separates_changed_grids) {
     b.max_q_len = 128; b.max_ctx_len = 4096; b.n_kv_groups = 1; b.kv = &kv;
     int32_t used[1] = {2304};
     b.kv_used_max_h = used;
-    const int split6 = rad_prefill_splits_law(192, 48, 128, 128, 1, 4, used[0], 32);
-    const uint64_t k6 = f.ctx.pass_key(&b);
+    const int split_a = split(used[0]);
+    const uint64_t ka = f.ctx.pass_key(&b);
+    /* 2304 and 2305 are 48 and 49 tiles: one cap of 6, so the same split at any count. */
     used[0] = 2305;
-    const int same_split = rad_prefill_splits_law(192, 48, 128, 128, 1, 4, used[0], 32);
-    CHECK_EQ(split6, 6);
-    CHECK_EQ(same_split, 6);
-    CHECK_EQ(f.ctx.pass_key(&b), k6);
+    CHECK_EQ(split(used[0]), split_a);
+    CHECK_EQ(f.ctx.pass_key(&b), ka);
 
-    used[0] = 3072;
-    const int split8 = rad_prefill_splits_law(192, 48, 128, 128, 1, 4, used[0], 32);
-    const uint64_t k8 = f.ctx.pass_key(&b);
-    CHECK_EQ(split8, 8);
-    CHECK(k8 != k6);
-    CHECK_EQ(((128 + 192 - 1) / 192) * split6 * 768, 4608);
-    CHECK_EQ(((128 + 192 - 1) / 192) * split8 * 768, 6144);
-    CHECK_EQ(rad_ctx_wgp_count((RadCtx*)&f.ctx), 32);
+    /* A depth whose split differs. The cap binds only below the count's own bound, so on a small
+     * card that depth is shallower than 2304, not deeper; a card too small to split this grid at
+     * all has none, and its key rightly ignores the depth. */
+    int other = 0;
+    for (int u = 48; u <= 4096 && !other; u += 48)
+        if (split(u) != split_a) other = u;
+    if (!other) SKIP("no depth changes this grid's split at this WGP count");
+    used[0] = other;
+    CHECK(f.ctx.pass_key(&b) != ka);
+
+    /* The law's own values on the host backend's 32 WGPs. */
+    if (wgps == 32) {
+        CHECK_EQ(split_a, 6);
+        CHECK_EQ(split(3072), 8);
+        CHECK_EQ(((128 + 192 - 1) / 192) * split_a * 768, 4608);
+        CHECK_EQ(((128 + 192 - 1) / 192) * split(3072) * 768, 6144);
+    }
 }
 
 TEST(the_pass_key_changes_with_every_field_a_pass_depends_on) {

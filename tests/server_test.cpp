@@ -208,6 +208,36 @@ TEST(oai_seeds_sampling_from_the_deployment_default) {
     CHECK_NEAR(r3.sp.top_p, 0.95f, 1e-6);
 }
 
+TEST(independent_completion_requires_positive_http_evidence) {
+    Fixture f;
+    auto parse_independent_input = [&](const std::string& body, bool native = false) {
+        auto lim = f.limits();
+        lim.supports_logprobs = true;
+        OaiRequest parsed;
+        ApiError err;
+        CHECK_OK(parse_completion_request(body, f.odeps(), lim, &parsed, &err, native));
+        return parsed;
+    };
+    const auto r = parse_independent_input(
+        R"({"prompt":[41,42],"temperature":0,"logprobs":5,"return_token_ids":true,"seed":9})");
+    CHECK(r.independent_completion() && r.want_logprobs && r.return_tokens);
+    CHECK_EQ(r.sp.n_probs, 5);
+    auto chat = r;
+    chat.endpoint = Endpoint::Chat;
+    CHECK(!chat.independent_completion());
+    CHECK(!parse_independent_input(R"({"prompt":"x","temperature":0})", true).independent_completion());
+    CHECK(!parse_independent_input(R"({"prompt":["x","y"],"temperature":0})").independent_completion());
+    CHECK(!parse_independent_input(R"({"prompt":"x","temperature":1})").independent_completion());
+    for (const char* extra : { R"("session_id":"")", R"("session_id":"chat")", R"("n":2)",
+                               R"("metadata":{})", R"("previous_response_id":"abc")",
+                               R"("prompt_cache_key":"abc")", R"("id_slot":2)", R"("echo":true)",
+                               R"("logit_bias":{})", R"("continue_final_message":true)" }) {
+        const auto q = parse_independent_input(std::string(R"({"prompt":"x","temperature":0,)") +
+                                               extra + "}");
+        CHECK(!q.independent_completion());
+    }
+}
+
 TEST(oai_parses_a_completion_prompt_in_every_shape) {
     Fixture f;
     OaiLimits lim = f.limits();
@@ -641,6 +671,9 @@ TEST(n_greater_than_one_fans_out_into_one_choice_each) {
     CHECK_EQ((int)j["choices"].size(), 3);
     CHECK_EQ(j["choices"][2]["index"].get<int>(), 2);
     CHECK_EQ((int)f.sched.submitted.size(), 3);
+    REQUIRE_EQ(f.sched.seen.size(), 3u);
+    for (const auto& rq : f.sched.seen)
+        CHECK_EQ(rq.response_id, j["id"].get<std::string>());
 }
 
 TEST(a_stop_string_is_cut_out_of_the_answer) {
@@ -2133,6 +2166,89 @@ TEST(usage_reports_the_reasoning_tokens_inside_completion_tokens) {
     }
 }
 
+/* The real Hermes parser defers a possible call until the block closes or the turn ends.
+ * FakeTokenizer emits one token per byte, including every byte of a split marker. */
+TEST(hermes_usage_follows_the_final_call_boundary_in_both_response_modes) {
+    const json tools = json::parse(R"([{"type":"function","function":{"name":"read",
+        "parameters":{"type":"object","properties":{}}}}])");
+    ChatFormat fmt;
+    fmt.reasoning_open = "<think>";
+    fmt.reasoning_close = "</think>";
+    fmt.args_form = ChatArgs::Object;
+    fmt.name_prefix = "<tool_call>";
+    fmt.call_end = "</tool_call>";
+    fmt.object_args_key = "arguments";
+    fmt.triggers = fmt.reasoning_breaks = { fmt.name_prefix };
+    std::shared_ptr<const ReplyFormat> format;
+    std::string why;
+    REQUIRE_EQ(ReplyFormat::compile(fmt, &format, &why), RAD_OK);
+    const std::string call = R"(<tool_call>{"name":"read","arguments":{}}</tool_call>)";
+    const std::string quoted = "example " + call + " done";
+    const std::string bad = "<tool_call>{}</tool_call>";
+    const std::string partial = call.substr(0, call.size() - 1);
+    struct Case { std::string reply; size_t count; int calls; };
+    for (bool starts_open : { false, true }) {
+        ReplyOptions opt;
+        opt.tools = &tools;
+        if (starts_open) opt.generation_prompt = fmt.reasoning_open;
+        std::shared_ptr<const ReplyParser> parser;
+        REQUIRE_EQ(ReplyParser::create(format, opt, &parser, &why), RAD_OK);
+        const std::string prefix = starts_open ? "" : fmt.reasoning_open;
+        const auto& close = fmt.reasoning_close;
+        for (const Case& c : {
+                 Case{ "abc" + close + call, 3 + close.size(), 1 },
+                 Case{ "abc\n" + call, 4, 1 },
+                 Case{ call + "\n" + call, 0, 2 },
+                 Case{ quoted + close + call, quoted.size() + close.size(), 1 },
+                 Case{ quoted + close + "text", quoted.size() + close.size(), 0 },
+                 Case{ "abc", 3, 0 },
+                 Case{ bad, bad.size(), 0 },
+                 Case{ partial, partial.size(), 0 } }) {
+            for (bool stream : { false, true }) {
+                Fixture f;
+                f.tmpl.real_parser = std::make_shared<ReplyParserBridge>(parser);
+                f.tmpl.think_open = fmt.reasoning_open;
+                f.tmpl.think_close = close;
+                f.tmpl.think_starts_open = starts_open;
+                f.sched.reply = prefix + c.reply;
+                json body = json::parse(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":512})");
+                body["tools"] = tools;
+                if (stream) {
+                    body["stream"] = true;
+                    body["stream_options"]["include_usage"] = true;
+                }
+                HttpResponse response = chat_post(f, body.dump());
+                REQUIRE_EQ(response.status, 200);
+                json usage;
+                std::string finish, reasoning;
+                if (stream) {
+                    const auto events = parse_sse_ok(drain(response));
+                    for (const auto& event : events) {
+                        if (event == "[DONE]") continue;
+                        const json chunk = json::parse(event);
+                        if (chunk.contains("usage")) { usage = chunk["usage"]; continue; }
+                        const auto& ch = chunk["choices"][0];
+                        if (!ch["finish_reason"].is_null()) finish = ch["finish_reason"].get<std::string>();
+                        reasoning += ch["delta"].value("reasoning_content", std::string());
+                    }
+                } else {
+                    const json result = json::parse(response.body);
+                    usage = result["usage"];
+                    const auto& ch = result["choices"][0];
+                    finish = ch["finish_reason"].get<std::string>();
+                    reasoning = ch["message"].value("reasoning_content", std::string());
+                    CHECK_EQ(ch["message"].value("tool_calls", json::array()).size(), (size_t)c.calls);
+                }
+                CHECK_EQ(usage["completion_tokens"].get<size_t>(), f.sched.reply.size());
+                CHECK_EQ(usage["completion_tokens_details"]["reasoning_tokens"].get<size_t>(),
+                         prefix.size() + c.count);
+                CHECK_EQ(finish, std::string(c.calls ? "tool_calls" : "stop"));
+                if (c.reply.find(quoted) == 0) CHECK_EQ(reasoning, quoted);
+            }
+        }
+    }
+}
+
 /* A reply that starts inside its reasoning block keeps its stop strings for the answer: one written
  * while thinking is text, and the first one after the closer cuts. The scheduler, which cannot
  * tell reasoning from answer, is handed none. A multi-token closer arrives across drains, which
@@ -2280,6 +2396,57 @@ TEST(effort_ranges_follow_the_mapped_effort_and_requests_override_each_bound) {
         R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"medium","max_tokens":65})";
     CHECK_EQ(parse_chat_request(short_output, f.odeps(), lim, &r, &e), RAD_E_INVAL);
     CHECK_EQ(e.param, std::string("reasoning.min_tokens"));
+}
+
+TEST(thinking_temperature_is_independent_of_answer_temperature_and_budget) {
+    Fixture f;
+    f.tmpl.think_close = "|";
+    f.tmpl.think_starts_open = true;
+    OaiLimits lim = f.limits();
+    lim.strict_api = true;
+    CHECK(!chat_with(f, lim, R"("temperature":0.4)").sp.uses_thinking_temp());
+    lim.default_sampling.thinking_temp = 0.25f;
+    auto sp = chat_with(f, lim, R"("temperature":0)").sp;
+    CHECK_EQ(sp.temp, 0.0f);
+    CHECK_EQ(sp.thinking_temp, 0.25f);
+    CHECK(!sp.greedy());
+    CHECK_EQ(sp.thinking_budget, -1);
+    CHECK(chat_with(f, lim, R"("top_k":1)").sp.greedy());
+    sp = chat_with(f, lim, R"("temperature":2,"thinking_temperature":0)").sp;
+    CHECK_EQ(sp.temp, 2.0f);
+    CHECK_EQ(sp.thinking_temp, 0.0f);
+    CHECK_EQ(chat_with(f, lim, R"("thinking_temperature":null)").sp.thinking_temp, 0.25f);
+    sp = chat_with(f, lim, R"("temperature":0,"thinking_temperature":2,"top_p":0.9,
+                              "samplers":["top_p","temperature"])").sp;
+    CHECK(sp.temp_last);
+    CHECK_EQ(sp.thinking_temp, 2.0f);
+    sp = chat_with(f, lim, R"("thinking_temperature":2,"samplers":["top_k"])").sp;
+    CHECK_EQ(sp.thinking_temp, 1.0f);
+    for (const char* bad : { "-1", "2.1", "1e-8", "true", R"("0.5")" }) {
+        OaiRequest r;
+        ApiError e;
+        const std::string body = std::string(R"({"messages":[{"role":"user","content":"hi"}],
+                                                  "thinking_temperature":)") + bad + "}";
+        CHECK_EQ(parse_chat_request(body, f.odeps(), lim, &r, &e), RAD_E_INVAL);
+        CHECK_EQ(e.param, std::string("thinking_temperature"));
+    }
+    f.tmpl.think_close.clear();
+    CHECK(chat_with(f, lim, R"("temperature":0)").sp.greedy());
+}
+
+TEST(thinking_temperature_uses_the_reply_parsers_tool_breaks_only_with_tools) {
+    Fixture f;
+    f.tmpl.think_close = "</think>";
+    f.tmpl.think_starts_open = true;
+    const json tools = json::parse(R"([{"type":"function","function":{"name":"bash",
+        "parameters":{"type":"object","properties":{}}}}])");
+    f.tmpl.real_parser = qwen_reply_parser(tools);
+    REQUIRE(f.tmpl.real_parser != nullptr);
+    const std::string extra = R"("thinking_temperature":0.25)";
+    CHECK(chat_with(f, f.limits(), extra).sp.thinking_breaks.empty());
+    const auto r = chat_with(f, f.limits(), extra + R"(,"tools":)" + tools.dump());
+    REQUIRE_EQ(r.sp.thinking_breaks.size(), 1u);
+    CHECK_EQ(r.sp.thinking_breaks.front(), std::string("<tool_call>\n"));
 }
 
 TEST(the_deployment_s_thinking_budget_is_a_default_a_request_can_override) {
@@ -3777,8 +3944,8 @@ TEST(version_load_and_ping_answer_the_shapes_clients_read) {
     CHECK(has(v.body, "\"version\""));
 #ifdef _WIN32
     const auto version = json::parse(v.body);
-    CHECK(version.at("abi_version") == 50);
-    CHECK(version.at("brilliance").at("windows_plugin_abi") == 1);
+    CHECK(version.at("abi_version") == 51);
+    CHECK(version.at("brilliance").at("windows_plugin_abi") == 2);
 #endif
 
     HttpResponse l = f.get("/load");
@@ -5248,10 +5415,12 @@ TEST(messages_carry_the_thinking_budget_to_the_sampler) {
     const HttpResponse r = messages_post(f, 
                                   R"({"model":"test-model","max_tokens":32,
                                       "thinking":{"type":"enabled","budget_tokens":2048},
+                                      "thinking_temperature":0.25,
                                       "messages":[{"role":"user","content":"hi"}]})");
     CHECK_EQ(r.status, 200);
     CHECK(f.tmpl.last_opt.enable_thinking);
     CHECK_EQ(f.sched.last_sp.thinking_budget, (int32_t)2048);
+    CHECK_EQ(f.sched.last_sp.thinking_temp, 0.25f);
 }
 
 TEST(messages_disable_thinking_when_asked) {
@@ -6317,6 +6486,7 @@ TEST(every_request_key_is_served_refused_or_ignored_as_its_list_says) {
         { "max_new_tokens", { 4, none } }, { "n_predict", { 4, none } },
         { "min_tokens", { 2, none } }, { "stop_token_ids", { json::parse(R"([10,11])"), none } },
         { "temperature", { 0.5, none } },
+        { "thinking_temperature", { 0.75, none } },
         { "top_p", { 0.9, none } }, { "top_k", { 5, none } }, { "min_p", { 0.1, none } },
         { "typical_p", { 0.9, none } }, { "typ_p", { 0.9, none } },
         { "presence_penalty", { 0.1, none } },

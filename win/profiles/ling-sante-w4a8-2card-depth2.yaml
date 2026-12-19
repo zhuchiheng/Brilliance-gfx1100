@@ -1,0 +1,30 @@
+# Brilliance profile: Ling Sante W4A8 on two cards, two MTP draft tokens.
+# Throughput option for ling-sante-w4a8-2card. Changing draft verification can change generated text.
+# brilliance-fetch: keptn/ling-3.0-flash-sante-w4a8 6bd26bf59df74389c47b48657397e662d76006e9 ling-3.0-flash-sante-w4a8.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,libavx
+memory:
+  gpu-headroom-mib: 1536
+scheduler:
+  load-timeout: 1200s
+models:
+  ling-3.0-flash-sante:
+    model: D:/models/hf/keptn/ling-3.0-flash-sante-w4a8/ling-3.0-flash-sante-w4a8.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 16384
+    max-model-len: 65536
+    max-num-seqs: 1
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 2
+    draft-window: fixed
+    mm-max-patches: 0
+    temp: 1.0
+    top-p: 0.95
+    chat-template-kwargs: {"enable_thinking":false}
+    deterministic: true

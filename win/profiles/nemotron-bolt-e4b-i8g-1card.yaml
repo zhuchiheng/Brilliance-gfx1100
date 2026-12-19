@@ -1,9 +1,8 @@
 # Brilliance profile: NVIDIA Nemotron 3.5 Bolt E4B I8G on one Radeon AI PRO R9700.
-# 65,536 tokens of context, eight requests, bf16 KV and DFlash at its trained depth of seven.
-# On an R9700 the KV pool backed all eight full-length sessions (524,304 tokens). The speed card
-# measured 154.0 tok/s at one stream and 866.5 tok/s total at eight, with 24.85 GiB peak VRAM
-# and 8.74 GiB pinned host memory. Checked with fixed greedy repeats, a tool round trip, pictures,
-# video and an audio input. The publisher measured mean KL 0.00275 against BF16 (A4: 0.0537).
+# 65,536 tokens of context, eight requests, bf16 KV and DFlash with a seven-token ceiling.
+# Adaptive verification rejected fewer drafts and improved total throughput at eight streams.
+# For comparisons without timing-based window changes use nemotron-bolt-e4b-i8g-1card-fixed.
+# The publisher measured mean KL 0.00275 against BF16 (A4: 0.0537).
 # Thinking is off by default. A request can turn it on with "chat_template_kwargs":
 # {"enable_thinking": true}.
 #
@@ -25,7 +24,7 @@ models:
     max-num-seqs: 8
     kv-cache-dtype: bf16
     num-speculative-tokens: 7
-    draft-window: fixed
+    draft-window: adaptive
     mm-max-patches: 2520
     vision-tower-placement: ram
     temp: 1.0

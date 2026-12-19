@@ -10,22 +10,24 @@ import re
 import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import webbrowser
-from concurrent.futures import Future
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from attachments import GooseError, media_urls
 from benchmarks import Benchmarks
-from catalog import Catalog, browse, download_info, local_path, windows_adapters
-from discover import Discovery, best_profile, shipped_plugins, profile_fit
-from load_failures import explain as explain_failure
+from catalog import (Catalog, Profile, browse, companion_plan, download_info, local_path, machine_snapshot,
+                     safe_size, utc_stamp, windows_adapters)
+from discover import Discovery, best_profile, family, profile_fit, scale, shipped_plugins
+from load_failures import explain as explain_failure, pool_refusal
 from goose_chat import GooseChat, goose_command
 from goose_composer import register_composer
 from goose_context import register as register_goose_context
@@ -41,13 +43,15 @@ from goose_scheduler_relay import SCHEDULER_RADIANCE_PATH, SchedulerRadianceRela
 from goose_scheduler_runtime import GooseSchedulerRuntime, bundled_goose_cli
 from history import History
 from goose_history import register as register_chat_history
-from model_scan import ModelScan
+import model_plugins
+from model_scan import ModelScan, header_stream
 from updates import Updates
-from user_data import UserData
+from user_data import UserData, atomic_bytes, disk_lock, load_json, store_json
 
 
 HERE = Path(__file__).resolve().parent
 WIN = HERE.parent
+NATIVE_PROFILE = "native-local"
 LOOPBACK = "127.0.0.1"
 KEY_NAME = "BRILLIANCE_DASHBOARD_ENGINE_KEY"
 ASSETS = {"/": ("index.html", "text/html"), "/dashboard.css": ("dashboard.css", "text/css"),
@@ -63,6 +67,45 @@ MAX_PROMPT_BODY = 7 * MAX_BODY
 STILL_STOPPING = "The engine is finishing its work and freeing the cards."
 STOP_WAIT_S = 120
 STOP_POLL_S = 1
+# The engine's plan report (BRT W2): an optional "plan_report" block beside the legacy fields of plan.rank0.json.
+# It is advisory: Load still decides at launch. Malformed facts read as unknown (None), never 0.
+PLAN_SCHEMA = "brilliance.plan-report"
+PLAN_MAJOR = 1
+PLAN_TIERS = ("vram", "pool", "ram", "drive", "mapped")
+PLAN_STAGES = ("before-the-pools", "from-the-plans")
+PLAN_RESOURCES = ("host-ram", "pin-cap", "commit", "job-object", "vram")
+PLAN_CHANGED_BY = ("busy-card-fit", "startup-resolution")
+PLAN_CODE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+PLAN_SETTING = re.compile(r"--[a-z0-9][a-z0-9-]{0,47}")
+# An unknown[] field as the engine names one: dotted segments, each with optional [index] parts, where an index is a
+# number, '*' (every row: "settings[*].requested") or a code with an optional ":number" ("cards[pci-bus:3]"). A colon
+# appears only inside brackets, so no drive can pass. At most 128 characters, as the engine's field_ok.
+PLAN_FIELD_SEGMENT = r"[A-Za-z0-9_-]+(?:\[(?:[0-9]+|\*|[a-z0-9-]+(?::[0-9]+)?)\])*"
+PLAN_FIELD = re.compile(rf"{PLAN_FIELD_SEGMENT}(?:\.{PLAN_FIELD_SEGMENT})*")
+PLAN_FIELD_MAX = 128
+# An unknown[] entry this reader cannot name (malformed, or past PLAN_LIST_MAX) still counts: the panel shows it as
+# "other figure". Never engine text.
+PLAN_FIELD_OTHER = "other"
+# More unknown[] entries than this read as an unknown list (None), never as a shorter one.
+PLAN_UNKNOWN_MAX = 1024
+PLAN_BDF = re.compile(r"(?:[a-f0-9]{4}:)?([a-f0-9]{2}):[a-f0-9]{2}\.[0-7]", re.I)
+PLAN_LIST_MAX = 64
+# Plain words and figures only. A dot before a letter (a file or process name), a drive, or a long key-like run
+# makes the notice unsafe to show.
+FIT_NOTICE = re.compile(r"[A-Za-z0-9 .,:;()%+'-]{1,240}")
+FIT_NOTICE_UNSAFE = re.compile(r"\.[A-Za-z]|[A-Za-z]:\S|[A-Za-z0-9-]{24,}")
+# A busy-card fit may lower an explicit override only of these, each the legacy device_budgets field it sets.
+FIT_KEYS = {"max_model_len": ("--max-model-len", "tokens"), "max_num_seqs": ("--max-num-seqs", "count")}
+# No flag sets these GPU budgets: the engine sizes them at startup, so a report's requested copy holds a placeholder
+# zero, not a request. They are read as effective budgets only (requested None), never as changes from zero.
+PLAN_COMPUTED = frozenset({"--vram-weights-mib", "--vram-kv-mib"})
+# The engine resolves these at startup whether or not anyone set them. A requested copy is a request only when the
+# row says the profile or command line set it, and it is a positive size; a derived default's copy (dense: 0 from
+# default-or-resolved) is not, and reads as no request (requested None).
+PLAN_EXPLICIT_ONLY = frozenset({"--host-pool-mib"})
+PLAN_EXPLICIT_SOURCES = ("profile", "cli")
+# A panel refresh waits at most this long for a machine reading already running (its own run stops at 10 s).
+SNAPSHOT_WAIT_S = 15
 WELCOME_DOCUMENTS = {
     "/api/readme": ("README.txt", "app/README.txt"),
     "/api/guide/agent": ("docs/AGENT-INSTRUCTIONS.md", "AGENT-INSTRUCTIONS.md"),
@@ -143,6 +186,54 @@ def model_file(raw):
     return path
 
 
+def rad_architecture(path, *, selected=False):
+    """Read only the RAD header and a bounded architecture ID on explicit selection."""
+    try:
+        with header_stream(path) as (stream, final):
+            if final != path:
+                return None
+            # abi/rad_format.h: arch_id is relative to the string blob.
+            header = stream.read(248)
+            magic, version = struct.unpack_from("<4sI", header)
+            if magic != b"RAD1":
+                return None
+            if version != 2:
+                if selected:
+                    raise ValueError(f"This file uses unsupported .rad format version {version}. Choose a version 2 file.")
+                return None
+            size, arch, offset, length = struct.unpack_from("<QQ32xQQ", header, 8)
+            if size != os.fstat(stream.fileno()).st_size:
+                return None
+            if offset < 248 or offset + length > size or not 0 < arch < length:
+                return None
+            stream.seek(offset + arch)
+            value, end, _ = stream.read(min(128, length - arch)).partition(b"\0")
+            return value if end and value else None
+    except (OSError, struct.error):
+        return None
+
+
+def check_local_preset(path, detected):
+    # A filename can suggest a preset but cannot establish or rule out compatibility.
+    if detected and path == Path(detected):
+        return
+    arch = rad_architecture(path, selected=True)
+    expected = rad_architecture(model_file(detected)) if arch and detected else None
+    if expected and arch != expected:
+        raise ValueError("This file and the preset’s detected model have different architectures. Choose another preset.")
+
+
+def plugin_choice(body, path, source):
+    plugin = body.get("plugin", "")
+    if "plugin" in body and (not isinstance(plugin, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,47}", plugin)):
+        raise ValueError("Choose a valid plugin ID, auto or off.")
+    if path is not None:
+        model_plugins.validate(path, source, WIN, plugin)
+    elif plugin not in ("", "auto", "off"):
+        raise ValueError("Download the model before choosing a specific plugin.")
+    return plugin
+
+
 def check_engine_port(requested_port):
     with socket.socket() as probe:
         try:
@@ -157,22 +248,53 @@ def file_identity(path):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
+def plan_file(run):
+    try:
+        return json.loads((run / "plan.rank0.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def plan_refused(run, plan, returncode):
+    """Keep the planner's reason. Missing output alone is not a memory verdict."""
+    reason = plan.get("refusal") if isinstance(plan, dict) else None
+    # A refusal before placement, such as malformed YAML, can precede the figures file.
+    stderr = tail(run / "plan.stderr.log")
+    log_error = re.search(r"(?m)^E(?:\[[^\]\r\n]*\])? +([^\r\n]+)", stderr)
+    launcher_error = re.search(r"(?m)^([^\r\n]+)\r?\nAt .+:\d+ char:\d+",
+                               tail(run / "launcher.log"))
+    pool = pool_refusal(stderr.splitlines())
+    detail = pool or next((m[1] for m in (log_error, launcher_error) if m), reason)
+    # An older engine can append generic card advice to a precise host refusal.
+    if not pool and isinstance(reason, str) and "host memory check [" in reason and (
+            not detail or "out of VRAM with other processes" in detail):
+        detail = reason
+    if not isinstance(plan, dict):
+        return ValueError(f"GPU memory estimate failed. {detail or 'No readable plan.rank0.json was returned.'} "
+                          f"Launcher exit code {returncode}. See launcher.log and plan.stderr.log in {run}.")
+    if not detail:
+        if plan.get("admitted") is True:
+            detail = "The plan was admitted but the launcher failed."
+        else:
+            detail = "No refusal reason was returned."
+        detail += f" Launcher exit code {returncode}. See launcher.log and plan.stderr.log in {run}."
+    return ValueError(f"Memory estimate refused. {detail}")
+
+
 def plan_budget(run, returncode, bus, context, parallel):
+    """The legacy reader: an admitted one-card plan's device_budgets v1, checked against the request."""
     if returncode == 124:
         raise ValueError("The GPU memory estimate timed out while planning.")
-    path = run / "plan.rank0.json"
-    try:
-        plan = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        plan = None
+    plan = plan_file(run)
     if returncode or not isinstance(plan, dict) or plan.get("admitted") is not True:
-        reason = plan.get("refusal") if isinstance(plan, dict) else None
-        # A refusal before placement, such as malformed YAML, can precede the figures file.
-        log_error = re.search(r"(?m)^E(?:\[[^\]\r\n]*\])? +([^\r\n]+)", tail(run / "plan.stderr.log"))
-        launcher_error = re.search(r"(?m)^([^\r\n]+)\r?\nAt .+:\d+ char:\d+",
-                                   tail(run / "launcher.log"))
-        detail = next((m[1] for m in (log_error, launcher_error) if m), reason)
-        raise ValueError(f"GPU memory estimate refused. {detail or 'See the estimate logs in ' + str(run)}")
+        raise plan_refused(run, plan, returncode)
+    return device_budget(plan, bus, context, parallel)
+
+
+def device_budget(plan, bus, context, parallel, adjusted=None):
+    """plan_budget's checks of the legacy fields. `adjusted` holds the only override mismatches accepted:
+    {legacy key: effective value} from busy_card_fit."""
+    adjusted = adjusted or {}
     budget = plan.get("device_budgets")
     if (plan.get("shape") != "one" or type(plan.get("world")) is not int or plan["world"] != 1
             or not isinstance(budget, dict)
@@ -189,13 +311,343 @@ def plan_budget(run, returncode, bus, context, parallel):
         raise ValueError("The server did not plan on the selected discrete PCI bus.")
     for key, expected in (("max_model_len", context), ("max_num_seqs", parallel)):
         value = budget.get(key)
-        if type(value) is not int or value <= 0 or expected is not None and value != expected:
+        if (type(value) is not int or value <= 0
+                or expected is not None and value != expected and adjusted.get(key) != value):
             raise ValueError("The server reported different context or parallel settings for this plan.")
     for key in ("weights_pool_bytes", "kv_budget_bytes", "arena_and_scratch_bytes",
                 "batch_and_tier_staging_bytes", "expert_prefetch_bytes"):
         if type(rank.get(key)) is not int or not 0 <= rank[key] < 2**53:
             raise ValueError("The server returned incomplete GPU memory budgets.")
     return budget
+
+
+class EstimateRefused(ValueError):
+    """A coherent engine refusal: a nonzero exit and a plan report for this request that says refused. The
+    message is the estimate's usual refusal error; the reply is still HTTP 400, with the report's facts."""
+
+    def __init__(self, message, plan):
+        super().__init__(message)
+        self.plan = plan
+        self.generation = None
+
+    def reply(self):
+        return {"error": str(self), "generation": self.generation, "refused": True, "plan_state": "ok",
+                "plan": self.plan}
+
+
+def plan_block(plan):
+    """("ok", block), or ("legacy" | "unsupported-major" | "malformed", None): the plan report's schema rules."""
+    block = plan.get("plan_report") if isinstance(plan, dict) else None
+    if block is None:
+        return "legacy", None
+    schema = block.get("schema") if isinstance(block, dict) else None
+    if not isinstance(schema, dict):
+        return "malformed", None
+    major, minor = schema.get("major"), schema.get("minor")
+    if schema.get("name") != PLAN_SCHEMA or type(major) is not int or type(minor) is not int or minor < 0:
+        return "malformed", None
+    if major != PLAN_MAJOR:
+        return "unsupported-major", None
+    return "ok", block
+
+
+def child(value, key):
+    found = value.get(key) if isinstance(value, dict) else None
+    return found if isinstance(found, dict) else {}
+
+
+def requested_limits(defaults, context, parallel):
+    """The settings sent for this load or estimate. Zero context asks for automatic sizing."""
+    def requested(key, override):
+        value = defaults.get(key) if override is None else override
+        if isinstance(value, str) and re.fullmatch(r"[0-9]{1,16}", value):
+            value = int(value)
+        return safe_size(value) or None
+
+    return {"max_model_len": requested("max-model-len", context),
+            "max_num_seqs": requested("max-num-seqs", parallel)}
+
+
+def serving_limits(card, fleet_model, info, requested):
+    """Use only readings for this resident model. Never infer a served value from a profile or log."""
+    context = safe_size(card.get("max_model_len"))
+    slots = safe_size(child(card, "capabilities").get("max_num_seqs"))
+    server = child(info, "server")
+    if (server.get("model") != card["id"]
+            or context and safe_size(server.get("max_model_len")) not in (None, 0, context)
+            or slots and safe_size(server.get("max_num_seqs")) not in (None, 0, slots)):
+        server = info = {}
+    # Fleet also lists configured limits for cold models.
+    slots = slots or safe_size(server.get("max_num_seqs"))
+    if (fleet_model.get("state") not in ("resident", "ready")
+            or slots and safe_size(fleet_model.get("max_num_seqs")) not in (None, 0, slots)):
+        fleet_model = {}
+    engine = child(info, "engine")
+    staging = safe_size(engine.get("prefill_staging_bytes"))
+    return {"requested": requested,
+            **({"prefill_staging_bytes": staging} if staging is not None else {}),
+            "max_model_len": context or safe_size(server.get("max_model_len")) or None,
+            "max_num_seqs": slots or safe_size(fleet_model.get("max_num_seqs")) or None,
+            "max_in_flight": safe_size(server.get("max_in_flight"))
+                             or safe_size(fleet_model.get("max_in_flight")) or None,
+            "max_num_batched_tokens": safe_size(engine.get("max_num_batched_tokens")) or None}
+
+
+def plan_code(value, empty=False):
+    return value if isinstance(value, str) and (empty and value == "" or PLAN_CODE.fullmatch(value)) else None
+
+
+def setting_value(value):
+    return value if type(value) is bool or safe_size(value) is not None else None
+
+
+def one_card_layout(layout):
+    return (isinstance(layout, dict) and layout.get("shape") == "one" and type(layout.get("world")) is int
+            and layout["world"] == 1 and type(layout.get("ranks")) is int and layout["ranks"] == 1)
+
+
+def fit_notice(value):
+    """The engine's fit notice for display only, never parsed: plain words and figures, else None."""
+    if not isinstance(value, str) or not FIT_NOTICE.fullmatch(value) or FIT_NOTICE_UNSAFE.search(value):
+        return None
+    return value
+
+
+def requested_not_captured(block):
+    """The engine had no requested copy of the settings (plan_report.h): the requested layout and its `changed` are
+    null, each named in unknown[] with requested-not-captured, and every settings row's requested and changed are
+    null. True only when all of that holds."""
+    layout, unknown, settings = child(block, "layout"), block.get("unknown"), block.get("settings")
+    marked = {(row["field"], row["reason"]) for row in unknown if isinstance(row, dict)
+              and isinstance(row.get("field"), str) and isinstance(row.get("reason"), str)} \
+        if isinstance(unknown, list) else set()
+    return (layout.get("requested", False) is None and layout.get("changed", False) is None
+            and {("layout.requested", "requested-not-captured"), ("layout.changed", "requested-not-captured")} <= marked
+            and (not isinstance(settings, list) or all(
+                row.get("requested") is None and row.get("changed") is None
+                for row in settings if isinstance(row, dict))))
+
+
+def host_figures(host, admitted):
+    """The host block's (required_available, available, shortfall), or None when an admission contradicts it.
+    The engine states shortfall as max(0, required - available) of these two figures, so the three are read
+    together: a shortfall that disagrees with them, or stands without them, makes all three unknown; an
+    admission with any shortfall, stated or implied, is not a coherent report."""
+    required, available = safe_size(host.get("required_available")), safe_size(host.get("available"))
+    shortfall = safe_size(host.get("shortfall"))
+    computed = max(0, required - available) if required is not None and available is not None else None
+    if admitted and (shortfall or computed):
+        return None
+    if shortfall is not None and shortfall != computed:
+        return None, None, None
+    return required, available, shortfall
+
+
+def plan_unknown(unknown):
+    """unknown[]'s field names, each entry counted once: a field this reader cannot name, or one past
+    PLAN_LIST_MAX, is PLAN_FIELD_OTHER, never dropped and never copied. None when it is no list or too long."""
+    if not isinstance(unknown, list) or len(unknown) > PLAN_UNKNOWN_MAX:
+        return None
+    named = []
+    for index, row in enumerate(unknown):
+        field = row.get("field") if isinstance(row, dict) else None
+        readable = (index < PLAN_LIST_MAX and isinstance(field, str) and len(field) <= PLAN_FIELD_MAX
+                    and PLAN_FIELD.fullmatch(field))
+        named.append(field if readable else PLAN_FIELD_OTHER)
+    return named
+
+
+def plan_facts(block, plan, bus, model, profile, context=None, parallel=None):
+    """Return display facts for this model, profile and card, including tier bytes and the fit notice.
+    Require a plan-only run with no grants or reservations and the same verdict as the legacy figures.
+    Return None on an identity mismatch or a contradiction: an admission with a host shortfall, a context or
+    parallel row whose requested value is not the explicit override (`context`, `parallel`, None: none sent), or
+    one whose effective value is not the admitted legacy device_budgets field. Keep unreadable measurements
+    unknown. A requested copy the engine did not capture reads as unknown: the requested layout is not checked and
+    `changed` is None. A GPU budget no flag sets (PLAN_COMPUTED) is listed with its effective value and no requested
+    one; so is a PLAN_EXPLICIT_ONLY setting unless the profile or command line asked for a positive size.
+    `pins_lower_bound` is the host block's flag exactly when it is a bool, else None (unknown): True means
+    required_available leaves out pins the plan makes (plan_report.h), so it is a minimum."""
+    producer, identity, layout = child(block, "producer"), child(block, "identity"), child(block, "layout")
+    snapshot, verdict, host = child(block, "snapshot"), child(block, "verdict"), child(block, "host")
+    admitted, ranks, cards = plan.get("admitted"), block.get("ranks"), snapshot.get("cards")
+    captured = not requested_not_captured(block)
+    if (producer.get("plan_only") is not True or producer.get("reserves") is not False
+            or producer.get("grants") is not False
+            or not isinstance(identity.get("model"), str) or identity["model"] != model
+            or not isinstance(identity.get("profile"), str) or identity["profile"] != profile
+            or plan.get("shape") != "one" or type(plan.get("world")) is not int or plan["world"] != 1
+            or captured and (not one_card_layout(layout.get("requested")) or layout.get("changed") is not False)
+            or not one_card_layout(layout.get("effective"))
+            or type(admitted) is not bool or verdict.get("ok") is not admitted
+            or verdict.get("estimate_only") is not True
+            or not isinstance(ranks, list) or len(ranks) != 1 or not isinstance(cards, list) or len(cards) != 1):
+        return None
+    rank, card, ident = ranks[0], cards[0], f"pci-bus:{bus}"
+    if (not isinstance(rank, dict) or type(rank.get("rank")) is not int or rank["rank"] != 0
+            or rank.get("card") != ident or type(rank.get("planned")) is not bool
+            or not isinstance(card, dict) or type(card.get("rank")) is not int or card["rank"] != 0
+            or card.get("id") != ident or card.get("integrated") is not False):
+        return None
+    bdf = PLAN_BDF.fullmatch(card["bdf"]) if isinstance(card.get("bdf"), str) else None
+    if not bdf or int(bdf[1], 16) != bus:
+        return None
+    budget = {}
+    if admitted:
+        budget = child(plan, "device_budgets")
+        legacy = budget.get("ranks")
+        legacy = legacy[0] if isinstance(legacy, list) and len(legacy) == 1 and isinstance(legacy[0], dict) else {}
+        if not isinstance(legacy.get("bdf"), str) or legacy["bdf"].casefold() != card["bdf"].casefold():
+            return None
+    figures = host_figures(host, admitted)
+    if figures is None:
+        return None
+    required, available, shortfall = figures
+
+    experts = child(rank, "experts") if rank["planned"] else {}
+
+    def tiers(value):
+        return {tier: safe_size(value.get(tier)) for tier in PLAN_TIERS} if isinstance(value, dict) else None
+
+    settings, changed = block.get("settings"), None
+    rows = [row for row in settings if isinstance(row, dict)] if isinstance(settings, list) else []
+    # The context and parallel rows must describe this request and the budgets returned with them: each requested
+    # value the explicit override sent, each effective value the admitted legacy field. Unknown values are not
+    # compared; anything else is a report about something else.
+    overrides = {FIT_KEYS[key][0]: (key, expected)
+                 for key, expected in (("max_model_len", context), ("max_num_seqs", parallel))}
+    for row in rows:
+        if not isinstance(row.get("key"), str) or row["key"] not in overrides:
+            continue
+        key, expected = overrides[row["key"]]
+        requested, effective, legacy = safe_size(row.get("requested")), safe_size(row.get("effective")), budget.get(key)
+        if (expected is not None and requested is not None and requested != expected
+                or admitted and effective is not None and type(legacy) is int and legacy > 0 and effective != legacy):
+            return None
+    others = safe_size(card.get("other_processes"))
+    # Only an admission from the plans, with no shortfall and other programs' use on this card, can carry a busy-card
+    # fit; its row must lower a context or parallel value to the legacy field. Otherwise the reason is not shown.
+    fit_possible = (admitted is True and verdict.get("code") == "" and verdict.get("stage") == "from-the-plans"
+                    and verdict.get("limiting") is None and shortfall == 0 and bool(others))
+
+    def changed_by(row):
+        by = row.get("changed_by") if row.get("changed_by") in PLAN_CHANGED_BY else None
+        if by != "busy-card-fit":
+            return by
+        key = next((key for key, (name, unit) in FIT_KEYS.items() if row["key"] == name and row.get("unit") == unit),
+                   None)
+        requested, effective = safe_size(row.get("requested")), safe_size(row.get("effective"))
+        legacy = budget.get(key) if key else None
+        attributed = (fit_possible and key is not None and requested is not None and effective is not None
+                      and 0 < effective < requested and type(legacy) is int and effective == legacy)
+        return by if attributed else None
+
+    def coherent(row):
+        # Engine rule: changed is requested != effective. Not comparable when either value is unknown.
+        requested, effective = setting_value(row.get("requested")), setting_value(row.get("effective"))
+        return (type(row.get("changed")) is bool and
+                (requested is None or effective is None or row["changed"] == (requested != effective)))
+
+    def requested_value(row):
+        if row["key"] in PLAN_COMPUTED:
+            return None
+        requested = setting_value(row.get("requested"))
+        if row["key"] in PLAN_EXPLICIT_ONLY and (row.get("source") not in PLAN_EXPLICIT_SOURCES
+                                                 or type(requested) is not int or requested <= 0):
+            return None
+        return requested
+
+    keys = [row.get("key") for row in rows]
+    if (captured and isinstance(settings, list) and len(settings) <= PLAN_LIST_MAX
+            and len(keys) == len(set(map(str, keys))) and all(map(coherent, rows))):
+        changed = [{"key": row["key"], "requested": requested_value(row),
+                    "effective": setting_value(row.get("effective")), "changed_by": changed_by(row)}
+                   for row in rows if row.get("changed") is True
+                   and isinstance(row.get("key"), str) and PLAN_SETTING.fullmatch(row["key"])]
+    unknown = plan_unknown(block.get("unknown"))
+    limiting = verdict.get("limiting")
+    limiting = ({"resource": limiting.get("resource") if limiting.get("resource") in PLAN_RESOURCES else None,
+                 "code": plan_code(limiting.get("code"))} if isinstance(limiting, dict) else None)
+    return {
+        "minor": child(block, "schema")["minor"],
+        "snapshot_to": utc_stamp(snapshot.get("to_utc")),
+        "cards": {ident: {"other_processes": others}},
+        "required_available": required,
+        "available": available,
+        "shortfall": shortfall,
+        "pins_lower_bound": host["pins_lower_bound"] if type(host.get("pins_lower_bound")) is bool else None,
+        "verdict": {"ok": admitted, "code": plan_code(verdict.get("code"), empty=True),
+                    "stage": verdict.get("stage") if verdict.get("stage") in PLAN_STAGES else None},
+        "limiting": limiting,
+        "changed": changed,
+        "ranks": [{"rank": 0, "planned": rank["planned"], "units": tiers(experts.get("units")),
+                   "bytes": tiers(experts.get("bytes"))}],
+        "unknown": unknown,
+        "fit_notice": fit_notice(block.get("fit_notice")),
+    }
+
+
+def busy_card_fit(block, facts, plan, context, parallel):
+    """The explicit overrides the engine lowered through an attributed busy-card fit, as
+    {legacy key: effective}. Each needs a plan report that describes this request (facts), a clean admitted
+    verdict, another program's use on the planned card, and exactly one settings row for the key: requested
+    from the profile or command line equal to the override, changed by busy-card-fit, and a strictly lower
+    positive effective value equal to the legacy device_budgets field. The fit notice is never read."""
+    verdict, budget = child(block, "verdict"), child(plan, "device_budgets")
+    settings = block.get("settings") if isinstance(block, dict) else None
+    if (facts is None or plan.get("admitted") is not True or verdict.get("ok") is not True
+            or verdict.get("code") != "" or verdict.get("stage") != "from-the-plans"
+            or verdict.get("limiting") is not None or facts["shortfall"] != 0
+            or not isinstance(settings, list) or len(settings) > PLAN_LIST_MAX):
+        return {}
+    others = next(iter(facts["cards"].values()))["other_processes"]
+    if not others:
+        return {}
+    accepted = {}
+    for key, expected in (("max_model_len", context), ("max_num_seqs", parallel)):
+        value, (name, unit) = budget.get(key), FIT_KEYS[key]
+        rows = [row for row in settings if isinstance(row, dict) and row.get("key") == name]
+        if expected is None or type(value) is not int or value == expected or len(rows) != 1:
+            continue
+        row = rows[0]
+        requested, effective = row.get("requested"), row.get("effective")
+        if (row.get("unit") == unit and row.get("source") in ("profile", "cli") and row.get("changed") is True
+                and row.get("changed_by") == "busy-card-fit"
+                and type(requested) is int and requested == expected
+                and type(effective) is int and 0 < effective < requested and effective == value):
+            accepted[key] = value
+    return accepted
+
+
+def plan_estimate(run, returncode, bus, context, parallel, model, profile):
+    """plan_budget's reply plus the plan report: plan_state and plan (None unless "ok"). A refusal raises the
+    usual error; EstimateRefused adds the report's facts only for a coherent refusal with a nonzero exit."""
+    if returncode == 124:
+        raise ValueError("The GPU memory estimate timed out while planning.")
+    plan = plan_file(run)
+    state, block = plan_block(plan)
+    facts = plan_facts(block, plan, bus, model, profile, context, parallel) if state == "ok" else None
+    if returncode or not isinstance(plan, dict) or plan.get("admitted") is not True:
+        error = plan_refused(run, plan, returncode)
+        verdict, text = child(block, "verdict"), plan.get("refusal") if isinstance(plan, dict) else None
+        if (facts is not None and type(returncode) is int and returncode != 0 and plan.get("admitted") is False
+                and verdict.get("ok") is False and plan_code(verdict.get("code")) is not None
+                and verdict.get("stage") in PLAN_STAGES and isinstance(text, str) and text
+                and verdict.get("text") == text):
+            raise EstimateRefused(str(error), facts)
+        raise error
+    if state == "ok" and facts is None:
+        state = "malformed"
+    budget = device_budget(plan, bus, context, parallel, busy_card_fit(block, facts, plan, context, parallel))
+    return {**budget, "plan_state": state, "plan": facts}
+
+
+def estimate_reply(app, body):
+    """The memory-estimate route's status and JSON: a coherent refusal is still HTTP 400, with its facts."""
+    try:
+        return 200, app.estimate(body)
+    except EstimateRefused as refusal:
+        return 400, refusal.reply()
 
 
 def working_folder(raw):
@@ -223,10 +675,52 @@ def get_buses(raw):
     return ",".join(map(str, numbers))
 
 
-def build_id(identity):
-    """This build's identity for the first-start note: version and source commit, or "" when unknown."""
-    version, commit = (identity or {}).get("version"), (identity or {}).get("commit")
-    return f"{version}+{commit}" if isinstance(version, str) and version and isinstance(commit, str) and commit else ""
+FIRST_START_FILE = "first-start.json"
+
+
+def first_start_state(path):
+    """The launcher's first-start decision for one load, or None until it is there and whole.
+
+    serve.ps1 -Background writes it to the file BRILLIANCE_FIRST_START_STATE names, in the load's own new
+    folder, just before the engine starts (win/libexec/settings.ps1, "the first start"). Whether a start is
+    the first of this unpacked copy, the silence before the note and the note's wording are the launcher's;
+    the companion only follows them. A file left by an earlier load is never read: each load has a new folder.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(data, dict) or data.get("schema") != 1 or type(data.get("first_start")) is not bool
+            or type(data.get("quiet_s")) is not int or data["quiet_s"] < 1
+            or not all(isinstance(data.get(key), str) for key in ("copy", "marker", "note")) or not data["note"]):
+        return None
+    return data
+
+
+def first_start_note(state, stage, said, reading):
+    """The launcher's note for "Starting the model": on a first start, once its engine log has been silent
+    for the launcher's silence (said), while the load has not begun reading the model's bytes."""
+    if not state or not state["first_start"] or not said or reading:
+        return None
+    return state["note"] if stage in ("launching", "starting", "loading") else None
+
+
+def record_first_start(state, user):
+    """Once a first start's model is ready, the launcher's marker names this copy, as serve.ps1 writes it
+    (user/first-start.txt), so later starts say nothing. Returns whether it was written."""
+    if not state or not state["first_start"] or not state["copy"]:
+        return False
+    marker = Path(state["marker"])
+    expected = Path(user) / "first-start.txt"
+    # The same file however each side reached it (an install's "current" junction, a drive mapping).
+    if not marker.is_absolute() or os.path.normcase(os.path.realpath(marker)) != os.path.normcase(os.path.realpath(expected)):
+        return False
+    try:
+        expected.parent.mkdir(parents=True, exist_ok=True)
+        atomic_bytes(expected, (state["copy"] + "\n").encode("utf-8"))
+    except OSError:
+        return False
+    return True
 
 
 def client_api_key(user, source):
@@ -286,6 +780,28 @@ def load_state(value):
     return state
 
 
+def launch_identity(log, pid, generation):
+    """A bad or missing report must never prevent Desktop from owning the live process."""
+    try:
+        with log.with_name("server.log.identity.json").open("rb") as stream:
+            raw = stream.read(16385)
+        if len(raw) > 16384:
+            return "", ""
+        report = json.loads(raw.decode("utf-8-sig"))
+        if (not isinstance(report, dict) or type(report.get("pid")) is not int or report["pid"] != pid
+                or type(report.get("generation")) is not int or report["generation"] != generation):
+            return "", ""
+        path, plugin = report.get("model_path"), report.get("plugin")
+        if (not isinstance(path, str) or any(c in path for c in "\0\r\n") or
+                not Path(path).is_absolute() or Path(path).suffix.lower() != ".rad"):
+            return "", ""
+        if not isinstance(plugin, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,47}", plugin):
+            return path, ""
+        return path, plugin
+    except (OSError, ValueError, RecursionError):
+        return "", ""
+
+
 class EngineProcess:
     """Hold the Windows process object so status checks survive PID reuse."""
 
@@ -307,7 +823,8 @@ class EngineProcess:
 
 
 class DownloadRun:
-    def __init__(self, folder):
+    def __init__(self, folder, plan):
+        self.plan = plan
         self.progress = folder / "download.json"
         self.gate = folder / "download-ready"
         self.cancelled = False
@@ -411,6 +928,8 @@ class Dashboard:
         self.process = None
         self.estimating = False
         self.lingering_estimate = None
+        # The machine reading in flight for the estimate panel: (generation, Future), shared by concurrent asks.
+        self.reading = None
         self.worker = None
         self.download = None
         self.adapters = None
@@ -425,17 +944,38 @@ class Dashboard:
         self.stop_started = None
         self.break_sent = None
         self.stop_waiting = False
-        # The first load of this build on this PC (Windows security checks the new files; slow once).
-        self.first_build_start = False
+        # The first start of this unpacked copy, as the launcher decided it for the current load (Windows
+        # Security checks the new files; slow once): the decision file in the load's folder, the decision once
+        # read, the engine log's size and when it last changed, whether the silence has reached the launcher's
+        # threshold (the note then stays until the load ends), and whether ready has been recorded.
+        self.first_start_file = None
+        self.first_start = None
+        self.engine_log_size = None
+        self.engine_log_changed = None
+        self.first_start_said = False
+        self.first_start_recorded = False
         self.profile_name = ""
+        self.loaded_model_path = ""
+        self.loaded_plugin = ""
+        self.completed_download = None
         self.profile_model = ""
         self.profile_title = ""
         self.requested_buses = []
+        self.launch_settings = None
+        self.requested_limits = None
         self.logs = None
         self.closing = False
         self.generation = 0
         chat_data = self.user / "dashboard"
         self.data = UserData(chat_data)
+        self.stores_file = chat_data / "download-stores.json"
+        if self.desktop:
+            try:
+                saved = load_json(self.stores_file, {}).get("profiles")
+                if isinstance(saved, dict):
+                    self.catalog.stores = saved
+            except (OSError, ValueError):
+                pass
         self.model_scan = ModelScan(self.data, self.catalog.roots)
         self.discovery = Discovery(chat_data)
         self.catalog.model_scan = self.model_scan
@@ -483,8 +1023,16 @@ class Dashboard:
                 return providers.template(acp, template_id)
             return {"templates": providers.catalog(acp)}
 
+    def goose_workspace(self):
+        with self.chat.lock:
+            if self.chat.current:
+                return self.chat.current.selected_workspace
+        return working_folder(self.data.read()["workspaces"]["selected"])
+
     def update_goose_settings(self, body, workspace):
         action = body.get("action")
+        if action == "mode":
+            return self.chat.update_approval(body)
         with self.chat.lock:
             active = self.chat.current
             using_provider = (active and isinstance(body.get("id"), str) and active.provider == body["id"])
@@ -496,7 +1044,7 @@ class Dashboard:
                 session.refresh_provider_registry(force=True)
             self.chat.idle(save_and_refresh, chat_id=active.id)
         else:
-            self.chat.settings.update(body, workspace)
+            return self.chat.settings.update(body, workspace)
 
     def register_goose_runtime(self, runtime):
         # Register during companion startup, before the HTTP loop is accepting work.
@@ -532,7 +1080,7 @@ class Dashboard:
             except (ValueError, PermissionError):
                 pass
         with self.lock:
-            ready = generation == self.generation and not self.closing and model in self.available_ids(cards)
+            ready = generation == self.generation and not self.closing and model in self.chat_ids(cards)
             return EngineReadiness(self.generation, model, ready)
 
     def start_scheduler(self, port):
@@ -545,16 +1093,21 @@ class Dashboard:
 
     def advance_engine_generation(self):
         self.generation += 1
+        self.launch_settings = None
+        self.requested_limits = None
         if self.scheduler_relay:
             self.scheduler_relay.invalidate()
 
     def set_tray(self, enabled):
+        return self.tray_request(f"TRAY {int(enabled)}")
+
+    def tray_request(self, command):
         token = secrets.token_hex(8)
         result = Future()
         with self.lock:
             self.tray_results[token] = result
         try:
-            desktop_report(f"TRAY {int(enabled)} {token}")
+            desktop_report(f"{command} {token}")
             return result.result(timeout=5)
         finally:
             with self.lock:
@@ -566,19 +1119,42 @@ class Dashboard:
         if result is not None:
             result.set_result(enabled)
 
-    def launch_options(self, body):
-        name = body.get("profile")
+    def resolve_profile(self, name):
+        if name != NATIVE_PROFILE:
+            return self.catalog.profiles().get(name)
+        for folder in (WIN / "libexec/brilliance", WIN / "libexec"):
+            path = folder / "native-local.yaml"
+            if path.is_file():
+                return Profile(path, "Local .rad file", "Built-in", None, self.catalog.budget)
+        return None
+
+    def profile_details(self, name):
         if not isinstance(name, str) or name == "sandbox":
             raise ValueError("Choose a single-model profile.")
-        profile = self.catalog.profiles().get(name)
+        profile = self.resolve_profile(name)
         if profile is None:
             raise ValueError("That profile is no longer available.")
         source = profile.path.read_text(encoding="utf-8-sig")
-        info = self.catalog.profile_info(profile, self.catalog.roots(), source)
+        if name == NATIVE_PROFILE:
+            # The launcher's placeholder must never trigger a model lookup, even by scanned basename.
+            metadata = re.sub(r"^    model:.*$", "", source, flags=re.M)
+            info = self.catalog.profile_info(profile, (), metadata, local_models=())
+            info.update(downloads=[], generated_fetch=None, missing_companions=[])
+        else:
+            info = self.catalog.profile_info(profile, self.catalog.roots(), source, name=name)
         if len(info["entries"]) != 1:
             raise ValueError("Choose a single-model profile.")
         if info.get("pipeline"):
             raise ValueError("This is a pipeline profile. Start it with tools\\serve-pipe.ps1, not from Desktop.")
+        if name == NATIVE_PROFILE and (info["entries"][0]["id"] != "local-model" or info["gpus"] != 1):
+            raise ValueError("The local model profile is invalid.")
+        return profile, source, info
+
+    def launch_options(self, body):
+        name = body.get("profile")
+        profile, source, info = self.profile_details(name)
+        if name == NATIVE_PROFILE and (body.get("discover") is not None or body.get("confirmation") is not None):
+            raise ValueError("Choose a local .rad file. This profile cannot download a model.")
         buses = get_buses(body.get("buses", ""))
         cards = int(info["entries"][0]["defaults"].get("tp", "1") or 1)
         if buses and len(buses.split(",")) != cards:
@@ -603,8 +1179,22 @@ class Dashboard:
     def catalog_view(self):
         """The catalog with each profile's fit hint, the same one Discover shows."""
         data = self.catalog.list()
-        adapters = self.adapters if self.adapters is not None else windows_adapters()
+        with self.lock:
+            adapters = self.adapters
+        if adapters is None:
+            adapters = windows_adapters()
         host_total = (host_memory() or {}).get("total")
+        # Keep the virtual profile out of preset recommendations and filename matching.
+        data["profiles"] = [item for item in data["profiles"] if item["profile"] != NATIVE_PROFILE]
+        try:
+            profile, _, native = self.profile_details(NATIVE_PROFILE)
+        except (OSError, ValueError):
+            data["native_profile"] = None
+        else:
+            del native["generated_fetch"]
+            native.update(profile=NATIVE_PROFILE, recommended=False, family=profile.title, variant="")
+            native["fit"] = profile_fit(native, adapters, host_total)
+            data["native_profile"] = native
         for item in data["profiles"]:
             item["fit"] = profile_fit(item, adapters, host_total)
         # A file several profiles use (a -16g layout and the full one) opens the one that suits this PC.
@@ -614,6 +1204,8 @@ class Dashboard:
             if configured.endswith(".rad"):
                 by_file.setdefault(configured, []).append(item)
         preferred = {name: best_profile(items, adapters, host_total) for name, items in by_file.items()}
+        # Use the same hardware-aware suggestion for directly opened files as for scanned ones.
+        data["preferred_profiles"] = {name: item["profile"] for name, item in preferred.items() if item}
         for name, items in by_file.items():
             chosen = preferred[name]
             fit = chosen["fit"]
@@ -628,6 +1220,21 @@ class Dashboard:
         for model in data["local_models"]:
             chosen = preferred.get(model["name"].casefold())
             model["profile"] = chosen["profile"] if chosen else None
+        # Reuse Discover's name hints without consulting the Hub or reading files during a scan.
+        unmatched = [model for model in data["local_models"] if not model["profile"]]
+        if unmatched:
+            plugins = shipped_plugins(WIN)
+            for item in data["profiles"]:
+                text = (item["profile"] + " " + Path(item["entries"][0]["configured"]).name).lower()
+                hint = family(text)
+                item["preset_family"] = hint["key"] if hint else None
+                item["preset_scale"] = scale(text)
+            for model in unmatched:
+                hint = family(model["name"].lower())
+                if hint:
+                    model["preset_family"] = hint["key"]
+                    model["preset_scale"] = scale(model["name"])
+                    model["plugin_missing"] = plugins is not None and plugins.isdisjoint(hint["plugins"])
         data["load_settings"] = self.data.load_settings()
         return data
 
@@ -671,21 +1278,28 @@ class Dashboard:
             self.lingering_estimate = None
         return self.estimating or self.lingering_estimate is not None
 
+    def scanned_file(self, path):
+        return any(Path(item["path"]) == path for item in self.model_scan.catalog())
+
     def estimate(self, body):
         if not self.desktop or self.observe:
             raise ValueError("GPU memory estimates are available in managed Brilliance Desktop.")
-        if body.keys() - {"profile", "model_path", "buses", "context", "parallel", "drafting", "generation"}:
+        if body.keys() - {"profile", "model_path", "buses", "context", "parallel", "drafting", "generation", "plugin"}:
             raise ValueError("GPU memory estimates take only local model and GPU settings.")
         name, profile, source, info, buses, context, parallel, drafting, *_ = self.launch_options(body)
         entry = info["entries"][0]
-        if profile.source != "Built-in" or entry["defaults"].get("tp", "1") != "1" or not entry["detected"]:
-            raise ValueError("Choose a built-in one-GPU profile with its local model detected.")
+        if profile.source != "Built-in" or entry["defaults"].get("tp", "1") != "1":
+            raise ValueError("Choose a built-in one-GPU profile.")
         raw_path = body.get("model_path", "")
         if not isinstance(raw_path, str) or len(raw_path) > 1024:
             raise ValueError("Enter a local .rad model path.")
-        path = model_file(raw_path.strip() or entry["detected"])
-        if path != model_file(entry["detected"]):
-            raise ValueError("Use the detected file for this profile to estimate GPU memory.")
+        path = model_file(raw_path.strip() or entry["detected"] or "")
+        scanned = not entry["detected"] or path != model_file(entry["detected"])
+        if scanned:
+            if not self.scanned_file(path):
+                raise ValueError("Use the detected file or choose a scanned model in My models to estimate GPU memory.")
+            check_local_preset(path, entry["detected"])
+        plugin = plugin_choice(body, path, source)
         if not buses or "," in buses:
             raise ValueError("Select one discrete PCI bus explicitly before estimating GPU memory.")
         bus = int(buses)
@@ -702,12 +1316,14 @@ class Dashboard:
                 raise ValueError("Finish or cancel BetterBench before estimating GPU memory.")
             self.estimating = True
         try:
-            return self.run_estimate(name, profile, source, path, bus, context, parallel, drafting, generation)
+            return self.run_estimate(name, profile, source, path, bus, context, parallel, drafting, generation,
+                                     scanned=scanned, plugin=plugin, defaults=entry["defaults"])
         finally:
             with self.lock:
                 self.estimating = False
 
-    def run_estimate(self, name, profile, source, path, bus, context, parallel, drafting, generation):
+    def run_estimate(self, name, profile, source, path, bus, context, parallel, drafting, generation, *,
+                     scanned=False, plugin="", defaults=None):
         adapters = windows_adapters()
         with self.lock:
             self.adapters = adapters
@@ -724,6 +1340,8 @@ class Dashboard:
             config = run / profile.path.name
             config.write_text(profile.tuned(source, context, parallel), encoding="utf-8")
         args = ["-Profile", str(config), "-Model", str(path), "-Bus", str(bus), "-EstimateDir", str(run)]
+        if plugin:
+            args += ["-Plugin", plugin]
         if drafting == "off":
             args += ["-Draft", "off"]
         if self.exe:
@@ -731,7 +1349,7 @@ class Dashboard:
         with (run / "launcher.log").open("wb") as log:
             launcher = subprocess.Popen(self.serve_command(args), cwd=WIN,
                                         stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                        env=self.child_environment(), creationflags=subprocess.CREATE_NO_WINDOW)
+                                        env=self.serve_environment(name), creationflags=subprocess.CREATE_NO_WINDOW)
             try:
                 returncode = launcher.wait(timeout=145)
             except subprocess.TimeoutExpired:
@@ -744,15 +1362,73 @@ class Dashboard:
             self.adapters = current_adapters
             if self.generation != generation or self.closing:
                 raise ValueError("The engine changed while planning. Estimate again for the current selection.")
-        current = self.catalog.profiles().get(name)
+        current = self.resolve_profile(name)
         if (current != profile or current_adapters != adapters or file_identity(path) != identity
                 or profile.path.read_text(encoding="utf-8-sig") != source
                 or (file_identity(settings) if settings.is_file() else None) != settings_identity):
             raise ValueError("The model file, profile settings or GPU inventory changed. Estimate again.")
-        detected = self.catalog.profile_info(current, self.catalog.roots(), source)["entries"][0]["detected"]
-        if not detected or model_file(detected) != path:
-            raise ValueError("The detected model file changed. Estimate again.")
-        return {"generation": generation, **plan_budget(run, returncode, bus, context, parallel)}
+        if scanned:
+            if not self.scanned_file(path):
+                raise ValueError("The scanned model file changed. Estimate again.")
+        else:
+            detected = self.catalog.profile_info(current, self.catalog.roots(), source, name=name)["entries"][0]["detected"]
+            if not detected or model_file(detected) != path:
+                raise ValueError("The detected model file changed. Estimate again.")
+        try:
+            result = plan_estimate(run, returncode, bus, context, parallel, path.name, profile.path.name)
+            result["requested"] = requested_limits(defaults or {}, context, parallel)
+            return {"generation": generation, **result}
+        except EstimateRefused as refusal:
+            refusal.generation = generation
+            raise
+
+    def reading_blocked(self):
+        """Whether a machine reading must not start now (the caller holds self.lock): a model is running or
+        loading, a stop or download is under way, an estimate (or its lingering launcher) runs, or BetterBench is
+        active. Only the start of a reading is refused; nothing here gates Load or an estimate."""
+        return (self.process is not None or self.stage not in ("idle", "failed") or self.estimate_running()
+                or self.benchmarks.active())
+
+    def memory_snapshot(self, body):
+        """A fresh host-only machine reading for the estimate panel: {generation, snapshot},
+        snapshot None when unavailable. Concurrent asks share one run; no lock is held over it. A reading
+        started under another engine generation is never returned, nor one that finishes after a change.
+        No reading starts while Desktop is busy (reading_blocked): that ask is answered unavailable at once."""
+        if not self.desktop or self.observe:
+            raise ValueError("GPU memory estimates are available in managed Brilliance Desktop.")
+        if body.keys() != {"generation"}:
+            raise ValueError("A memory reading takes only the engine generation.")
+        generation = body["generation"]
+        while True:
+            with self.lock:
+                if type(generation) is not int or generation != self.generation or self.closing:
+                    raise ValueError("The engine generation changed. Refresh the estimate for the current selection.")
+                flight = self.reading
+                owner = flight is None
+                if owner:
+                    if self.reading_blocked():
+                        return {"generation": generation, "snapshot": None}
+                    flight = self.reading = (generation, Future())
+            if owner:
+                snapshot = None
+                try:
+                    snapshot = machine_snapshot(self.catalog.exe)
+                finally:
+                    with self.lock:
+                        if self.reading is flight:
+                            self.reading = None
+                    flight[1].set_result(snapshot)
+            try:
+                snapshot = flight[1].result(timeout=SNAPSHOT_WAIT_S)
+            except FutureTimeout:
+                snapshot = None   # the reading in flight never finished: unavailable
+                break
+            if flight[0] == generation:
+                break
+        with self.lock:
+            if self.generation != generation or self.closing:
+                raise ValueError("The engine changed while reading memory. Refresh the estimate again.")
+        return {"generation": generation, "snapshot": snapshot}
 
     def review_download(self, options, folder=None, *, resolve_sizes=False):
         if self.closing:
@@ -762,31 +1438,43 @@ class Dashboard:
             raise ValueError("This profile has no available automatic download.")
         if folder is not None and (not isinstance(folder, str) or not folder.strip()):
             raise ValueError("Enter an absolute local download folder.")
-        path = local_path(folder.strip()) if folder is not None else local_path(self.catalog.download_root, WIN)
+        path = local_path(folder.strip()) if folder is not None else local_path(self.catalog.store_for(name), WIN)
         existing = next((parent for parent in (path, *path.parents) if parent.exists()), None)
         if existing is None or not existing.is_dir():
             raise ValueError("Choose a folder on an available local drive.")
         free = shutil.disk_usage(existing).free
         destination = str(path)
-        # The model is on this PC and only some of its own files are not (a Looper adapter, a drafter, a
-        # weight sidecar, a chat template): download those alone, and serve.ps1 serves the local model
-        # (-Model with -Fetch fetches only the declared files that are not here). Drafting off needs no drafter.
-        missing = [entry for entry in info.get("missing_companions") or []
-                   if drafting != "off" or entry["kind"] != "draft"]
-        companions_only = bool(info["entries"][0]["detected"] and not info.get("community") and missing)
-        files = (missing if companions_only else
-                 [entry for entry in info["downloads"] if drafting != "off" or entry["kind"] != "draft"])
-        for entry in files:
-            if entry.get("unavailable"):
-                raise ValueError(entry["unavailable"])
-        proof = json.dumps([name, source, destination, files, buses, context, parallel, drafting, requested_port,
-                            api_enabled, api_source])
-        review = {"destination": destination, "free_bytes": free, "files": files, "companions_only": companions_only,
-                  "model_gib": None if companions_only else info["download_gib"], "community": info.get("community"),
+        entry = info["entries"][0]
+        model = model_file(entry["detected"]) if entry["detected"] and not info.get("community") else None
+        primary = next(d for d in info["downloads"] if d["kind"] == "model")
+        # A new model can already have a template or a sidecar beside its eventual path.
+        model_folder = model.parent if model else path / primary["repo"] / Path(primary["file"] or "").parent
+        missing, resolved = companion_plan(source, info["downloads"], model_folder, path, WIN, drafting)
+        files = missing if model else [primary, *missing]
+        if model:
+            resolved["model"] = model
+        # Bind file identity even when substitution would leave exactly the same download list.
+        local, identities = {}, {}
+        for role, file in resolved.items():
+            identity = file_identity(file)
+            identities[role] = identity
+            local[role] = {"path": str(file), "size": identity[2],
+                           "mtime": str(identity[3] // 100 + 116444736000000000)}  # Windows FILETIME
+        plan = {"destination": destination, "local": local, "files": files}
+        for transfer in files:
+            if transfer.get("unavailable"):
+                raise ValueError(transfer["unavailable"])
+        proof = json.dumps([name, source, entry["id"], info["generated_fetch"], plan, identities, buses, context,
+                            parallel, drafting, requested_port, api_enabled, api_source])
+        review = {"destination": destination, "free_bytes": free, "files": files,
+                  "companions_only": bool(model and missing),
+                  "model_gib": None if model else info["download_gib"], "community": info.get("community"),
                   # The desktop default (user/models) is inside the portable folder: deleting it deletes the models.
                   "inside_package": inside_folder(path, portable_root(WIN)),
                   "confirmation": hmac.digest(self.review_key, proof.encode(), "sha256").hex()}
-        if resolve_sizes:
+        if not resolve_sizes:
+            review["plan"] = plan  # internal, never sent by the review endpoint
+        else:
             review.update(self.download_sizes(files, path))
             # The time a whole download takes: the fetcher's sizes, else the catalog's estimate for the model.
             size = review["known_bytes"] if not review["unknown_sources"] else None
@@ -836,13 +1524,15 @@ class Dashboard:
                     or body.get("expected_generation") != self.generation):
                 raise ValueError("The running server changed. Review it before switching.")
             current_port = self.engine_port
-        _, profile, source, info, _, context, parallel, drafting, port, api, reference = self.launch_options(body)
+        name, profile, source, info, buses, context, parallel, drafting, port, api, reference = self.launch_options(body)
         if info.get("community"):
             raise ValueError("Stop the running model to download and load a Discover model.")
         raw = body.get("model_path", "")
         if not isinstance(raw, str) or len(raw) > 1024 or body.get("confirmation") is not None:
             raise ValueError("Choose a local model file before switching.")
         path = model_file(raw.strip() or info["entries"][0]["detected"] or "")
+        check_local_preset(path, info["entries"][0]["detected"])
+        plugin = plugin_choice(body, path, source)
         if api:
             client_api_key(self.user, reference)
         if port != current_port:
@@ -853,8 +1543,12 @@ class Dashboard:
             if context is not None or parallel is not None:
                 config = Path(scratch) / profile.path.name
                 config.write_text(profile.tuned(source, context, parallel), encoding="utf-8")
-            args = ["-Profile", str(config), "-Model", str(path), "-Check", "-NoPrompt",
+            args = ["-Profile", str(config), "-Model", str(path), "-Check", "-SwitchCheck", "-NoPrompt",
                     "-Listen", LOOPBACK, "-Port", str(port), "-ApiKey", "off"]
+            if buses:
+                args += ["-Bus", buses]
+            if plugin:
+                args += ["-Plugin", plugin]
             if drafting == "off":
                 args += ["-Draft", "off"]
             if self.exe:
@@ -862,14 +1556,15 @@ class Dashboard:
             try:
                 checked = subprocess.run(self.serve_command(args), cwd=WIN,
                                          stdin=subprocess.DEVNULL, capture_output=True, timeout=25,
-                                         env=self.child_environment(), creationflags=subprocess.CREATE_NO_WINDOW)
+                                         env=self.serve_environment(name), creationflags=subprocess.CREATE_NO_WINDOW)
             except subprocess.TimeoutExpired as error:
                 raise ValueError("The replacement profile check timed out.") from error
         if re.search(rb"^serve: WARNING: .* is missing:", checked.stdout, re.M):
             raise ValueError("The replacement profile is missing a drafter, sidecar, template or adapter file. "
                              "Restore the file or turn off drafting for a missing drafter.")
         if checked.returncode:
-            raise ValueError("The replacement profile failed validation. Check it with serve.ps1 -Check.")
+            raise ValueError("The replacement profile failed validation. Check the selected GPUs and saved PCI "
+                             "buses, or run serve.ps1 -Check -SwitchCheck with the same options.")
         memory = host_memory()
         if not memory:
             raise ValueError("Available host RAM could not be checked.")
@@ -900,10 +1595,16 @@ class Dashboard:
                     or not hmac.compare_digest(confirmation, review["confirmation"])):
                 raise ValueError("The download details changed. Review the files before confirming.")
             destination = review["destination"]
+            if "model" in review["plan"]["local"]:
+                path = model_file(review["plan"]["local"]["model"]["path"])
         elif path or entry["detected"]:
             path = model_file(path or entry["detected"])
+            check_local_preset(path, entry["detected"])
+        elif name == NATIVE_PROFILE:
+            raise ValueError("Choose a local .rad file.")
         else:
             raise ValueError("Choose a local model file or download the profile’s model.")
+        plugin = plugin_choice(body, path or None, source)
         engine_key = client_api_key(self.user, api_source) if api_enabled else secrets.token_urlsafe(32)
         with self.lock:
             self.refresh()
@@ -932,10 +1633,10 @@ class Dashboard:
                     "-ApiKey", f"env:{KEY_NAME}", "-Background", "-NoPrompt", "-Log", str(engine_log)]
             if fetch:
                 args += ["-Fetch", "-ModelDir", str(destination)]
-                if review["companions_only"]:
-                    args += ["-Model", str(model_file(entry["detected"]))]
-            elif path:
+            if path:
                 args += ["-Model", str(path)]
+            if plugin:
+                args += ["-Plugin", plugin]
             if buses:
                 args += ["-Bus", buses]
             if drafting == "off":
@@ -950,20 +1651,34 @@ class Dashboard:
                                         {"buses": buses, "context": context, "parallel": parallel,
                                          "drafting": drafting if not info.get("community") else "default"})
             self.profile_name = name
+            self.loaded_model_path = self.loaded_plugin = ""
             self.profile_model = entry["id"]
             self.profile_title = info["title"]
             self.requested_buses = list(map(int, buses.split(","))) if buses else []
             self.engine_port = requested_port
             self.logs = (launcher_log, engine_log)
             self.advance_engine_generation()
+            self.requested_limits = requested_limits(entry["defaults"], context, parallel)
+            # Keep the accepted inputs separate from live, possibly reduced capacity.
+            # Key references and credentials never travel in the status response.
+            self.launch_settings = {"buses": buses, "context": context, "parallel": parallel,
+                                    "drafting": drafting, "engine_port": requested_port,
+                                    "api": api_enabled, "custom_key": bool(api_enabled and api_source)}
+            args += ["-DesktopGeneration", str(self.generation)]
             self.key = engine_key
             self.api_enabled = api_enabled
             self.stage = "downloading" if fetch else "launching"
             self.launch_started = time.monotonic()
-            self.first_build_start = self.data.first_start_of_build(build_id(self.updates.identity))
+            self.first_start_file = run / FIRST_START_FILE
+            self.first_start = None
+            self.engine_log_size = None
+            self.engine_log_changed = self.launch_started
+            self.first_start_said = False
+            self.first_start_recorded = False
             self.message = "Downloading the model files, then starting the model." if fetch else "Starting the model."
-            self.download = DownloadRun(run) if fetch else None
-            self.worker = threading.Thread(target=self.launch, args=(args, launcher_log, self.download))
+            self.download = DownloadRun(run, review["plan"]) if fetch else None
+            self.worker = threading.Thread(target=self.launch,
+                                           args=(args, launcher_log, self.download, self.first_start_file, self.generation))
             self.worker.start()
 
     def queue_benchmark(self, body):
@@ -1002,13 +1717,49 @@ class Dashboard:
             env["PSModuleAnalysisCachePath"] = str(cache / "powershell-module-analysis")
         return env
 
-    def launch(self, args, log, download=None):
+    def remember_store(self, name, destination):
+        if not self.desktop:
+            return
+        base = self.catalog.download_root
+        if name not in self.catalog.stores and destination == base:
+            return
+        with disk_lock(self.stores_file.parent):
+            data = load_json(self.stores_file, {})
+            stores = data.get("profiles")
+            if not isinstance(stores, dict):
+                stores = {}
+            stores.pop(name, None)
+            if destination != base:
+                stores[name] = {"base": base, "folder": destination}
+            data["profiles"] = dict(list(stores.items())[-64:])
+            store_json(self.stores_file, data)
+            self.catalog.stores = data["profiles"]
+
+    def serve_environment(self, name=None):
+        # These belong to one launch. An estimate never needs the local engine
+        # key or a previous launch's download gates or first-start destination.
+        env = self.child_environment()
+        for key in (KEY_NAME, "BRILLIANCE_FETCH_STATE", "BRILLIANCE_FETCH_GATE", "BRILLIANCE_FIRST_START_STATE"):
+            env.pop(key, None)
+        env.pop("BRILLIANCE_DESKTOP_FETCH_PLAN", None)
+        if self.desktop:
+            env["BRILLIANCE_HF_CACHE"] = str(local_path(self.catalog.store_for(name), WIN))
+            env["BRILLIANCE_DESKTOP_FETCH_PLAN"] = "offline"
+        return env
+
+    def launch(self, args, log, download=None, first_start=None, generation=None):
         try:
-            env = {**self.child_environment(), KEY_NAME: self.key}
-            env.pop("BRILLIANCE_FETCH_STATE", None)
-            env.pop("BRILLIANCE_FETCH_GATE", None)
+            with self.lock:
+                profile_name, key = self.profile_name, self.key
+            env = self.serve_environment(profile_name)
+            env[KEY_NAME] = key
+            if first_start:
+                # serve.ps1 writes this start's first-start decision here (first_start_state reads it).
+                env["BRILLIANCE_FIRST_START_STATE"] = str(first_start)
             if download:
-                env.update(BRILLIANCE_FETCH_STATE=str(download.progress), BRILLIANCE_FETCH_GATE=str(download.gate))
+                env.update(BRILLIANCE_FETCH_STATE=str(download.progress), BRILLIANCE_FETCH_GATE=str(download.gate),
+                           BRILLIANCE_HF_CACHE=download.plan["destination"],
+                           BRILLIANCE_DESKTOP_FETCH_PLAN=json.dumps(download.plan))
             with log.open("wb") as stream:
                 launched = subprocess.run(self.serve_command(args), cwd=WIN,
                                           stdin=subprocess.DEVNULL, stdout=stream, stderr=stream,
@@ -1025,10 +1776,19 @@ class Dashboard:
             if launched.returncode or pid is None:
                 raise OSError("The launcher did not report a running server. See the startup log.")
             process = EngineProcess(int(pid))
+            warning = ""
+            if download:
+                try:
+                    self.remember_store(profile_name, download.plan["destination"])
+                except (OSError, ValueError):
+                    warning = " Could not save the download folder for the next launch."
+            identity = launch_identity(log, process.pid, generation)
             with self.lock:
                 self.process = process
+                if self.generation == generation:
+                    self.loaded_model_path, self.loaded_plugin = identity
                 self.stage = "starting"
-                self.message = "Waiting for the model to finish loading."
+                self.message = "Waiting for the model to finish loading." + warning
         except (OSError, ValueError) as error:
             with self.lock:
                 self.stage = "failed"
@@ -1037,6 +1797,8 @@ class Dashboard:
             with self.lock:
                 if self.download is download:
                     self.download = None
+                    if download and self.generation == generation:
+                        self.completed_download = generation
 
     def download_pending(self):
         with self.lock:
@@ -1214,6 +1976,11 @@ class Dashboard:
     def available_ids(cards):
         return [name for name, card in (cards or {}).items() if card.get("state") in ("resident", "ready")]
 
+    def chat_ids(self, cards):
+        # Older engines have no capabilities object. Keep their ready models selectable.
+        return [name for name in self.available_ids(cards)
+                if not isinstance(caps := cards[name].get("capabilities"), dict) or caps.get("chat") is True]
+
     @staticmethod
     def media_inputs(card):
         caps = card.get("capabilities")
@@ -1222,7 +1989,7 @@ class Dashboard:
         return [kind for kind in ("image", "video", "audio") if caps.get(kind) is True]
 
     def chat_session(self, model, workspace=None, saved=None, provider_selection=None, *, local_engine=None,
-                     mode=CHAT_MODE):
+                     mode=CHAT_MODE, source=None):
         record = self.chat.saved(saved) if saved is not None else None
         choosing = bool(record and record.get("needs_provider") is True)
         if local_engine is not None:
@@ -1234,16 +2001,19 @@ class Dashboard:
             defaults = self.chat.settings.provider_defaults() if self.chat.command else {
                 "local": True, "provider": LOCAL_PROVIDER,
             }
-            provider = LOCAL_PROVIDER if defaults["local"] else defaults["provider"]
+            provider = defaults.get("provider")
+            if not isinstance(provider, str) or not provider.strip() or defaults.get("local") is not (provider == LOCAL_PROVIDER):
+                raise GooseError("Goose did not confirm the default provider. Review Goose settings.")
+            requested = provider_selection if isinstance(provider_selection, dict) else {}
             if choosing:
-                requested = provider_selection if isinstance(provider_selection, dict) else {}
                 model = requested.get("model") if defaults["local"] else defaults["model"]
                 if (not model or requested.get("local") is not defaults["local"]
                         or requested.get("provider") != provider or requested.get("model") != model):
                     raise GooseError("Choose and confirm a provider and model before continuing this imported chat.")
                 workspace = None
-            elif not defaults["local"]:
-                model = defaults["model"]
+            elif (requested.get("provider") != provider or requested.get("local") is not defaults["local"]
+                  or requested.get("model") != model or (not defaults["local"] and defaults.get("model") != model)):
+                raise GooseError("The default provider or model changed. Review Goose settings before sending.")
         if not isinstance(model, str) or not model or len(model) > 1024:
             raise ValueError("Choose a loaded model or configure a Goose provider and model.")
         folder = working_folder(workspace)
@@ -1262,23 +2032,33 @@ class Dashboard:
             self.refresh()
             if self.closing or (selection.local and relay.generation != self.generation):
                 raise ValueError("The server or Brilliance Desktop changed. Try again.")
-            self.chat.bind(model, relay.key if selection.local else "", context, folder, record,
-                           local=selection.local, provider=provider, vision="image" in media, media=media,
-                           engine_generation=relay.generation if selection.local else None, relay=relay,
-                           if_empty=local_engine is not None, mode=mode)
+            first_send = not record and isinstance(provider_selection, dict) and provider_selection.get("if_empty") is True
+            return self.chat.bind(model, relay.key if selection.local else "", context, folder, record,
+                                  local=selection.local, provider=provider, vision="image" in media, media=media,
+                                  engine_generation=relay.generation if selection.local else None, relay=relay,
+                                  if_empty=local_engine is not None or first_send, mode=mode, source=source)
 
     def status(self):
-        if self.adapters is None:
-            self.adapters = windows_adapters()
+        with self.lock:
+            adapters = self.adapters
+        if adapters is None:
+            adapters = windows_adapters()
+            with self.lock:
+                if self.adapters is None:
+                    self.adapters = adapters
+                else:
+                    adapters = self.adapters
         with self.lock:
             self.refresh()
             running = self.process is not None
             stage = self.stage
             generation, key, port = self.generation, self.key, self.engine_port
+            profile_model = self.profile_model
             with self.chat.lock:
                 bound = self.chat.current
         models = None
         engine_version = None
+        info = None
         fleet = {}
         failure = ""
         failed_stage = ""
@@ -1294,6 +2074,14 @@ class Dashboard:
                     fleet = self.read_engine("/admin/fleet", key, port) or {}
                 except (PermissionError, ValueError):
                     pass
+                ready_ids = self.available_ids(self.model_cards(models))
+                target = ready_ids[0] if self.observe and ready_ids else profile_model
+                if target in ready_ids:
+                    try:
+                        # A dashboard read does not load a cold model. Keep only the matching limits below.
+                        info = self.read_engine("/server_info?model=" + quote(target, safe=""), key, port)
+                    except (PermissionError, ValueError):
+                        pass
                 if self.observe:
                     try:
                         version = self.read_engine("/version", key, port) or {}
@@ -1307,26 +2095,32 @@ class Dashboard:
             stage, message, profile, logs = self.stage, self.message, self.profile_name, self.logs
             api_enabled = self.api_enabled
             if generation != self.generation:
-                key, models, fleet, engine_version = self.key, None, {}, None
+                key, models, fleet, engine_version, info = self.key, None, {}, None, None
                 failed_stage, failure = "", ""
             model_cards = self.model_cards(models)
             ids = self.available_ids(model_cards)
-            if model_cards is not None and bound and bound.local and bound.model not in ids:
+            chat_ids = self.chat_ids(model_cards)
+            if model_cards is not None and bound and bound.local and bound.model not in chat_ids:
                 with self.chat.lock:
                     if self.chat.current is bound:
                         bound.invalidate_engine()
             download = self.download
+            completed_download = self.completed_download
             estimating = self.estimate_running()
             generation, port = self.generation, self.engine_port
             profile_model, profile_title, requested_buses = self.profile_model, self.profile_title, self.requested_buses
+            requested = None if self.observe else self.requested_limits
+            launch_settings = None if self.observe else self.launch_settings
+            loaded_model_path = self.loaded_model_path
+            loaded_plugin = self.loaded_plugin
         ready = bool(ids)
+        first_start, first_start_said = self.first_start_progress(logs, ready, generation)
         with self.lock:
             if ready and generation == self.generation:
                 self.ready_generation = generation
             ever_ready = self.ready_generation == generation
             started = self.launch_started
             stop_started, stop_waiting = self.stop_started, self.stop_waiting
-            first_build_start = self.first_build_start
         if stage in ("starting", "observing"):
             if ready:
                 stage = "ready"
@@ -1376,37 +2170,75 @@ class Dashboard:
             devices = [card for card in cards if (card.get("card") in assigned if isinstance(assigned, list)
                                                   else str(card.get("card")) in footprint)]
             load_progress = load_state(model.get("load_progress")) if stage == "loading" else None
-            capabilities = (model_cards or {}).get(active_id, {}).get("capabilities")
-            if stage == "ready" and isinstance(capabilities, dict):
-                notice = capabilities.get("vram_fit_notice")
+            limits = None
+            if stage == "ready" and active_id in ids:
+                card = model_cards[active_id]
+                limits = serving_limits(card, model, info, requested)
+                notice = child(card, "capabilities").get("vram_fit_notice")
                 if isinstance(notice, str) and notice:
                     message = f"{message} {notice}".strip()
-            can_chat = not isinstance(capabilities, dict) or capabilities.get("chat") is True
             active = {"profile": profile, "model": active_id, "title": profile_title or active_id,
-                      "requested_buses": requested_buses, "port": port,
+                      "model_path": loaded_model_path, "plugin": loaded_plugin,
+                      "requested_buses": requested_buses, "port": port, "limits": limits,
+                      "launch_settings": launch_settings,
                       "devices": devices, "model_vram": footprint,
-                      "chat_model": active_id if active_id in ids and can_chat else "",
+                      "chat_model": active_id if active_id in chat_ids else "",
                       "monitor": f"http://{LOOPBACK}:{port}/dashboard" if ready else "",
                       "monitor_key": ("configured" if self.observe or api_enabled else "temporary") if key else ""}
         return {"stage": stage, "message": message, "profile": profile, "client_api": client_api,
                 "observe": self.observe,
                 "active": active, "generation": generation,
                 "estimating": estimating, "desktop": self.desktop,
-                "download": progress,
+                "download": progress, "completed_download": completed_download,
                 "load_progress": load_progress,
                 "load_elapsed": (int(time.monotonic() - started) if started is not None
                                  and stage in ("downloading", "launching", "loading") else None),
-                "first_build_start": first_build_start and stage in ("downloading", "launching", "loading"),
+                "first_start_note": first_start_note(first_start, stage, first_start_said,
+                                                     bool(load_progress and load_progress.get("total_bytes"))),
                 "stop_elapsed": (int(time.monotonic() - stop_started) if stop_started is not None
                                  and stage == "stopping" else None),
                 "stop_waiting": stop_waiting and stage == "stopping",
                 "cause": explain_failure(recent) if stage == "failed" else None,
-                "adapters": self.adapters,
+                "adapters": adapters,
                 "can_start": not self.closing and not self.observe and not running and not estimating and stage in ("idle", "failed"),
                 "can_stop": running and stage != "stopping", "ready": ready, "engine_port": port,
-                "models": ids, "attachment_models": {name: self.media_inputs(model_cards[name]) for name in ids},
+                "models": ids, "chat_models": chat_ids,
+                "attachment_models": {name: self.media_inputs(model_cards[name]) for name in ids},
                 "memory": host_memory(), "cards": cards, "log": recent,
                 "engine_version": engine_version if isinstance(engine_version, str) else None}
+
+    def first_start_progress(self, logs, ready, generation):
+        """The current load's first-start decision (the launcher's, first_start_state) and whether its engine
+        log has been silent for the launcher's threshold since the load began; that stays true until the next
+        load. A first start that has reached ready is recorded once (record_first_start)."""
+        with self.lock:
+            path, state = self.first_start_file, self.first_start
+        if path is None:
+            return None, False
+        if state is None:
+            state = first_start_state(path)
+        try:
+            size = logs[1].stat().st_size if logs else None
+        except OSError:
+            size = None
+        now = time.monotonic()
+        record = False
+        with self.lock:
+            if self.first_start_file != path or generation != self.generation:
+                return None, False
+            if state is not None:
+                self.first_start = state
+            if size != self.engine_log_size:
+                self.engine_log_size, self.engine_log_changed = size, now
+            first = bool(state and state["first_start"])
+            if first and now - self.engine_log_changed >= state["quiet_s"]:
+                self.first_start_said = True
+            if first and ready and not self.first_start_recorded:
+                self.first_start_recorded = record = True
+            said = self.first_start_said
+        if record:
+            record_first_start(state, self.user)
+        return state, said
 
     def chat_action(self, body, action):
         with self.lock:
@@ -1523,10 +2355,10 @@ def context_overflow(raw):
         return None
     need = f" This request needs {n_prompt:,} tokens." if isinstance(n_prompt, int) and n_prompt > 0 else ""
     if n_ctx < SANDBOX_SHORT_CONTEXT:
-        advice = (" Sandbox chat uses about 9K tokens before your first message. Open Local Models, then Advanced,"
+        advice = (" Sandbox chat uses about 9K tokens before your first message. Open Local Models, then Context,"
                   " set Context tokens to 16,384 or more and load the model again.")
     else:
-        advice = (" Start a new chat, or open Local Models, then Advanced, raise Context tokens and load the model"
+        advice = (" Start a new chat, or open Local Models, then Context, raise Context tokens and load the model"
                   " again.")
     message = (f"This model is loaded with {n_ctx:,} tokens of context (maximum context length is"
                f" {n_ctx} tokens).{need}{advice}")
@@ -1752,7 +2584,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(200, app.chat.settings.provider_defaults())
                 return
             if path.path == "/api/goose/settings":
-                workspace = working_folder(app.data.read()["workspaces"]["selected"])
+                workspace = app.goose_workspace()
                 provider = parse_qs(path.query).get("provider", [""])[0]
                 self.json(200, app.chat.settings.snapshot(provider, workspace))
                 return
@@ -1760,8 +2592,21 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(200, browse(parse_qs(path.query).get("folder", [""])[0]))
                 return
             if path.path == "/api/model-file":
-                file = model_file(parse_qs(path.query).get("path", [""])[0])
-                self.json(200, {"path": str(file), "bytes": file.stat().st_size})
+                query = parse_qs(path.query, keep_blank_values=True)
+                file = model_file(query.get("path", [""])[0])
+                result = {"path": str(file), "bytes": file.stat().st_size}
+                if "preset" in query:
+                    if not app.scanned_file(file):
+                        raise ValueError("This file is no longer in My models. Scan again.")
+                    _, source, info = app.profile_details(query["preset"][0])
+                    check_local_preset(file, info["entries"][0]["detected"])
+                if "plugins_for" in query:
+                    name = query["plugins_for"][0]
+                    if "preset" not in query or name != query["preset"][0]:
+                        _, source, info = app.profile_details(name)
+                        check_local_preset(file, info["entries"][0]["detected"])
+                    result["plugins"] = model_plugins.describe(file, source, WIN)
+                self.json(200, result)
                 return
             if path.path == "/api/working-folder":
                 folder = working_folder(parse_qs(path.query).get("path", [""])[0])
@@ -1826,17 +2671,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
         elif path.path == "/api/goose/settings":
             body = self.read_body()
-            workspace = working_folder(app.data.read()["workspaces"]["selected"])
-            app.update_goose_settings(body, workspace)
-            with app.chat.lock:
-                active = app.chat.current
-                if active and active.busy and body.get("action") == "mode":
-                    active = None
-            if active and active.state == "ready" and body.get("action") == "mode":
-                app.chat.idle(lambda session: session.acp.request(
-                    "session/set_mode", {"sessionId": session.session_id, "modeId": body["mode"]}, 12),
-                    chat_id=active.id)
-            self.json(200, {"ok": True})
+            result = app.update_goose_settings(body, app.goose_workspace())
+            self.json(200, {"ok": True, **(result or {})})
             return
         elif path.path in ("/api/model-scan/start", "/api/model-scan/cancel", "/api/model-scan/settings"):
             body = self.read_body()
@@ -1861,7 +2697,10 @@ class Handler(BaseHTTPRequestHandler):
             self.json(200, app.discover(force=True))
             return
         elif path.path == "/api/model-memory-estimate":
-            self.json(200, app.estimate(self.read_body()))
+            self.json(*estimate_reply(app, self.read_body()))
+            return
+        elif path.path == "/api/model-memory-snapshot":
+            self.json(200, app.memory_snapshot(self.read_body()))
             return
         elif path.path == "/api/preferences/tray":
             enabled = self.read_body().get("enabled")
@@ -1931,7 +2770,12 @@ class Handler(BaseHTTPRequestHandler):
                     if path.path.endswith("/resume"):
                         saved = body.get("id")
                         History.validate(saved)
-                        app.chat_session(None, saved=saved, provider_selection=body.get("providerSelection"))
+                        source = body.get("source")
+                        if (not isinstance(source, dict) or "session" not in source
+                                or type(source.get("revision")) is not int):
+                            raise ValueError("Review the current chat before continuing from History.")
+                        app.chat_session(None, saved=saved, provider_selection=body.get("providerSelection"),
+                                         source=source)
                     else:
                         engine = body.get("local_engine")
                         if "local_engine" in body and (type(engine) is not int or body.get("provider") != LOCAL_PROVIDER):
@@ -1939,7 +2783,10 @@ class Handler(BaseHTTPRequestHandler):
                         mode = body.get("mode", CHAT_MODE)
                         if mode not in (CHAT_MODE, AGENT_MODE):
                             raise ValueError("Choose Chat or Agent.")
-                        app.chat_session(body.get("model"), body.get("workspace"), local_engine=engine, mode=mode)
+                        session = app.chat_session(body.get("model"), body.get("workspace"), local_engine=engine,
+                                                   mode=mode, provider_selection=body)
+                        self.json(202, {"ok": True, "session": session})
+                        return
                 except PermissionError as error:
                     self.json(403, {"error": str(error)})
                     return

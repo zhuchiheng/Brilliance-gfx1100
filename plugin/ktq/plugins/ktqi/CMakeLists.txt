@@ -12,11 +12,12 @@ set(KTQI_C_FLAGS -ffp-contract=off -Wall -Wextra)
 add_library(ktq_embed_host OBJECT
   embed_ktqi.cpp
   embed_tq.cpp
+  embed_packed.cpp
 )
 set_target_properties(ktq_embed_host PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(ktq_embed_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(ktq_embed_host PRIVATE -ffp-contract=off)
-target_link_libraries(ktq_embed_host PUBLIC ktq_import_headers)
+target_link_libraries(ktq_embed_host PUBLIC ktq_import_headers Threads::Threads)
 
 if(KTQ_BUILD_TESTS)
   add_executable(ktqi_plan_test
@@ -91,6 +92,20 @@ if(KTQ_BUILD_TESTS)
   add_test(NAME embed_ktqi_test COMMAND embed_ktqi_test)
   set_tests_properties(embed_ktqi_test PROPERTIES LABELS "host;unit;fast")
 
+  add_executable(embed_packed_test
+    tests/embed_packed_test.cpp
+    embed_packed.cpp
+    $<TARGET_OBJECTS:ktq_import_c>
+  )
+  target_include_directories(embed_packed_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_compile_options(embed_packed_test PRIVATE -ffp-contract=off)
+  target_link_libraries(embed_packed_test PRIVATE ktq_import_headers Threads::Threads)
+  if(KTQI_LIBM)
+    target_link_libraries(embed_packed_test PRIVATE ${KTQI_LIBM})
+  endif()
+  add_test(NAME embed_packed_test COMMAND embed_packed_test)
+  set_tests_properties(embed_packed_test PROPERTIES LABELS "host;unit;fast")
+
   add_executable(ktqi_moe_host_test
     tests/ktqi_moe_host_test.cpp
     moe_ref.c
@@ -159,7 +174,7 @@ if(KTQ_OOT_HIP)
       embed_ktqi.hip
       embed_tq.hip
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
-    LIBS ktq_import_headers
+    LIBS ktq_import_headers Threads::Threads
     GPU_TARGETS ${KTQI_TARGETS}
   )
   set_target_properties(ktqi PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)

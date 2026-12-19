@@ -738,6 +738,16 @@ int h_memcpy_ranges_async(void* dst, const void* src, int64_t prefix, const RadC
                          dst, src);
         return RAD_E_UNSUPPORTED;
     }
+    /* Match the Windows HIP path. Reject a malformed tail before queuing even the
+     * prefix, so the caller can retry without an outstanding partial write. */
+    for (int i = 0; i < n; ++i) {
+        const RadCopyRange& r = ranges[i];
+        if (r.src < 0 || r.dst < 0 || r.bytes < 0 || ((r.src | r.dst | r.bytes) & 3) ||
+            r.src > INT64_MAX - r.bytes || r.dst > INT64_MAX - r.bytes) {
+            device_set_error("rad_memcpy_ranges_async: invalid range %d", i);
+            return RAD_E_INVAL;
+        }
+    }
     Task t;
     t.kind = Task::Ranges;
     t.dst = dst;

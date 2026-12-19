@@ -17,7 +17,7 @@
  * console never sees it.
  *
  * WHAT THIS DOES NOT COVER. No kernel runs, so nothing here says a W1/C1 wait ends on a card, or that
- * HIP releases a card cleanly at exit; artifacts/pm/r034/ppc5/cards.ps1 is the solo card session for
+ * HIP releases a card cleanly at exit; a separate session on the cards, run alone, covers
  * those (Ctrl-Break under load, a cooperative follower failure), and it runs with the last resort OFF.
  *
  *   Words       the abort word's encoding, the fault text, BRILLIANCE_PPC_TEST_FAIL's forms
@@ -91,10 +91,11 @@ int rank_main(const std::string& job, int rank, int world, const std::string& mo
     /* The orphan keeps the bound link_start started (its grace from BRILLIANCE_PPC_EXIT_GRACE_MS, which
      * the supervisor-fault case sets); every other stand-in pushes its own far off. */
     const uint32_t own_bound = mode == "orphan" ? 0 : 120000;
-    if (link_start(job, rank, world) < 0) return 90;
+    RankLink link;
+    if (link.start(job, rank, world) < 0) return 90;
     const char* sx = std::getenv("BRL5T_STACKS");
     rank_life_start(rank, own_bound, sx ? sx : "");
-    Ctl* c = link_ctl();
+    Ctl* c = link.get();
     RankStatus* me = c->status(rank);
     if (rank == 0) {
         os::on_terminate([](int) { g_term.store(true); });
@@ -306,20 +307,6 @@ int child_main(int argc, wchar_t** argv) {
     return 100;
 }
 
-struct ChildHook {
-    ChildHook() {
-        int n = 0;
-        wchar_t** a = CommandLineToArgvW(GetCommandLineW(), &n);
-        if (a && n >= 2 && std::wcscmp(a[1], L"--brl-ppc5-child") == 0) {
-            const int rc = child_main(n, a);
-            std::fflush(stdout);
-            std::fflush(stderr);
-            ExitProcess((UINT)rc);
-        }
-        if (a) LocalFree(a);
-    }
-} g_child_hook;
-
 /* ------------------------------------------------------------------ the parent's fixtures */
 
 std::string fresh_job() {
@@ -374,9 +361,9 @@ HANDLE start_sup(const std::vector<std::string>& args, const std::string& logp) 
 }
 
 /* One case: the supervisor with `modes`, triggered by `how` after `go_ms`. */
-Run run_job(const std::string& modes, const std::string& how, const std::string& graces, uint32_t go_ms) {
+Run run_job_id(const std::string& job, const std::string& modes, const std::string& how,
+               const std::string& graces, uint32_t go_ms) {
     Run r;
-    const std::string job = fresh_job();
     const std::string res = tmp_path(job + ".result"), logp = tmp_path(job + ".log"),
                       stacks = tmp_path(job);
     HANDLE go = CreateEventA(nullptr, TRUE, FALSE, ev_name(job, "go").c_str());
@@ -407,6 +394,10 @@ Run run_job(const std::string& modes, const std::string& how, const std::string&
     r.ok = done && !r.kv.empty();
     if (!r.ok || r.num("exit") != (long long)r.sup_code) std::fprintf(stderr, "---- supervisor log\n%s----\n", r.log.c_str());
     return r;
+}
+
+Run run_job(const std::string& modes, const std::string& how, const std::string& graces, uint32_t go_ms) {
+    return run_job_id(fresh_job(), modes, how, graces, go_ms);
 }
 
 struct EnvSet {
@@ -456,6 +447,30 @@ TEST(words_test_fail) {
 
 /* ------------------------------------------------------------------ the record, in one process */
 
+TEST(follower_start_status_names_the_aborting_rank_without_setting_the_abort) {
+    const std::string job = fresh_job();
+    Ctl sup, lead, f1, f2;
+    REQUIRE_OK(sup.create(job, 3, kRing, 1));
+    REQUIRE_OK(lead.open(job, 0, 3));
+    REQUIRE_OK(f1.open(job, 1, 3));
+    REQUIRE_OK(f2.open(job, 2, 3));
+    f1.post_error(RAD_E_STATE, kStartStep);
+    f2.post_error(RAD_E_NOMEM, kStartStep);
+    CHECK(!lead.aborted());
+    sup.set_abort(2, kAbortRankError);
+    const Fault f = read_fault(lead);
+    CHECK_EQ(f.err_rank, 2);
+    CHECK_EQ(f.err, RAD_E_NOMEM);
+    CHECK_EQ(f.step, kStartStep);
+    CHECK_EQ(fault_text(f), std::string("rank 2 ran out of memory"));
+    Fault other = f;
+    other.err = RAD_E_DEVICE;
+    CHECK_EQ(fault_text(other), std::string("rank 2 stopped: device error"));
+    int who = -1;
+    CHECK_EQ(lead.agree_equal("declare.program", 0, &who), RAD_E_CANCELLED);
+    CHECK_EQ(who, -1);
+}
+
 TEST(record_follower_fault_and_leader_check) {
     const std::string job = fresh_job();
     Ctl sup, lead, f1, f2;
@@ -492,7 +507,7 @@ TEST(record_follower_fault_and_leader_check) {
     CHECK_EQ(f.step, 4);
     CHECK_EQ(s2.header()->rank[1].state.load(), (int)kRankFailed);
     CHECK_EQ(leader_check(a), RAD_E_CANCELLED);
-    /* The rings refuse on the abort: a write with room and a follower's wait (ctl.cpp, 94e24092). */
+    /* The rings refuse on the abort: a write with room and a follower's wait (ctl.cpp). */
     int64_t v = 1;
     CHECK_EQ(a.ring_write(1, kFrameCmd, &v, sizeof v, 100), RAD_E_CANCELLED);
     const uint8_t* src = nullptr; uint16_t ty = 0; int64_t by = 0;
@@ -571,6 +586,30 @@ TEST(follower_fault_ends_job) {
     CHECK(r.get("text").find("rank 2 failed at step 3") != std::string::npos);
     std::fprintf(stderr, "  follower fault: the job ended %s ms after it; %s\n", r.get("ms").c_str(),
                  r.get("text").c_str());
+}
+
+TEST(short_job_id_follower_fault_ends_job) {
+    test_fail_reset();
+    const std::string job = fmt("s%lx-%04x", (unsigned long)GetCurrentProcessId(),
+                                (unsigned)(GetTickCount64() & 0xffffu));
+    /* Stay within MSVC's 15-byte std::string inline buffer so any static-init-order defect
+     * on the stand-in link path fails deterministically instead of only on tick wraparound. */
+    CHECK(job.size() <= 15);
+    CHECK(valid_job_id(job));
+    EnvSet e("BRILLIANCE_PPC_TEST_FAIL", "1:2");
+    const Run r = run_job_id(job, "lead,follow", "run", "40000,20000,30000", 0);
+    CHECK(r.ok);
+    CHECK_EQ(r.num("end"), (long long)JobEnd::RankFailed);
+    CHECK_EQ(r.num("fault_rank"), 1);
+    CHECK_EQ(r.num("fault_err_rank"), 1);
+    CHECK_EQ(r.num("fault_step"), 2);
+    CHECK_EQ(r.num("fault_reason"), (long long)kAbortTest);
+    CHECK_EQ(r.num("terminated"), 0);
+    CHECK_EQ(r.num("exit"), kExitFailed);
+    CHECK_EQ(r.get("codes"), std::string("2,1,"));
+    CHECK(std::atoll(r.get("stat0").c_str()) <= 6);
+    CHECK(r.num("ms") < 5000);
+    CHECK(r.get("text").find("rank 1 failed at step 2") != std::string::npos);
 }
 
 /* The product's shape: one job object for the whole job (supervise.cpp). */
@@ -698,10 +737,24 @@ TEST(supervisor_fault_ranks_leave) {
     CloseHandle(go);
 }
 
+int main(int argc, char** argv) {
+    int n = 0;
+    wchar_t** a = CommandLineToArgvW(GetCommandLineW(), &n);
+    if (a && n >= 2 && std::wcscmp(a[1], L"--brl-ppc5-child") == 0) {
+        const int rc = child_main(n, a);
+        LocalFree(a);
+        std::fflush(stdout);
+        std::fflush(stderr);
+        return rc;
+    }
+    if (a) LocalFree(a);
+    return ::radtest::run_all(argc, argv);
+}
+
 #else
 
 TEST(ppc_lifecycle_windows_only) { SKIP("process-per-card is Windows only"); }
 
-#endif
-
 RAD_TEST_MAIN()
+
+#endif

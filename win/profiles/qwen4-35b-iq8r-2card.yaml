@@ -31,9 +31,9 @@
 #   ngram-placement: disk         the 19.07 GiB n-gram table is read from the file mapping (the default
 #                                 for these profiles).
 #
-# Memory (measured 2026-12-05, buses 6+32): the cards 27.5 GiB each without drafts, 29.1 GiB with MTP 3
-# (the plan: 17.89 GiB weights and 9.99 GiB KV a card, 1.88 GiB unclaimed; under the 30.5 GiB bus-32
-# limit); pinned about 1 GiB (the token embedding; the 32 checkpoint slots add about 2 GiB, an estimate
+# Memory (measured 2026-12-05 on two of the test machine's cards, one of them its fourth): the cards 27.5 GiB each without drafts, 29.1 GiB with MTP 3
+# (the plan: 17.89 GiB weights and 9.99 GiB KV a card, 1.88 GiB unclaimed; under
+# the 30.5 GiB the test machine's fourth card allows); pinned about 1 GiB (the token embedding; the 32 checkpoint slots add about 2 GiB, an estimate
 # not yet measured) of the about 47.8 GiB one process seeing two cards
 # may pin. Host RAM: Windows' Available fell about 3.6 GiB when the server started alone. Its private
 # bytes read 60-63 GiB: with two cards visible HIP's virtual memory is off and Windows charges every

@@ -8,7 +8,7 @@ imported.
 ## prefill_bench.py: prefill speed on fixed, fresh text
 
 BetterBench's prefill at 32K moved 6-11% between two warm runs on one server
-(`artifacts/pm/results/2026-11-20-0918-tp2-baseline-a2.md`). This bench sends the same text every
+(measured 2026-11-20 on two cards). This bench sends the same text every
 time, so two repeats differ only in the run:
 
 - **Fixed:** one body of English-like prose made from a seed (`--seed`) by the script itself, with

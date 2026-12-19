@@ -1,0 +1,31 @@
+# Private W5 text-only control under the 92 GiB aggregate Windows job cap.
+# Test host only. Requires the verified 1214 ds87 loader and matching kernels.
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,libref
+scheduler:
+  load-timeout: 1200s
+models:
+  deepseek-v4.1-flash:
+    model: D:/models/hf/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD/deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad
+    override-chat-template: D:/models/hf/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD/deepseek41-1214-minja.jinja
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 5120
+    mm-max-patches: 0
+    checkpoint-slots: 2
+    weights-disk-tier: true
+    expert-ram-mib: 512
+    max-model-len: 32768
+    max-num-seqs: 1
+    max-num-batched-tokens: 512
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 0
+    ngram-placement: disk
+    deterministic: true
+    override-add-bos: true
+    # weight-prefetch off: Windows TP2 A/B on flashnext-2card's wht6 form (prefetch-ab, 2026-11-22): update p50 18.2 -> 13.1 ms, combined decode +37%, greedy output identical; same host-staged collective path.
+    weight-prefetch: off

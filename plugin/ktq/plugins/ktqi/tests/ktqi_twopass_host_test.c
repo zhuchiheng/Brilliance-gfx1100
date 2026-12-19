@@ -1156,14 +1156,15 @@ static void test_row_flags(void) {
     const int n0 = CHECKS;
     int i, u = -1, d = -1, up = -1, u4 = -1, d4 = -1, dg = -1;
     const int n = rad_kernel_count();
-    check(n == 19, "rows.c: the table's count");
+    check(n == 20, "rows.c: the table's count");
     for (i = 0; i < n; ++i) {
         const int ok = rad_kernel_concurrent(i);
         const int ch = rad_kernel_chain(i);
         const RadKernelInfo* ki = rad_kernel_at(i);
         const char* name = ki->name;
         if (i < 4) check(ok, "the dense rows are concurrent");
-        if (!strncmp(name, "embed_", 6) || !strncmp(name, "ref_", 4))
+        if (!strncmp(name, "embed_", 6) || !strncmp(name, "ref_", 4) ||
+            !strncmp(name, "host_embed_", 11))
             check(!ok, "the gathers and the host references stay ordered");
         check(!(ok && rad_kernel_reference(i)), "no row is both concurrent and a host reference");
         if (!strcmp(name, "ktqi_moe_down_gather")) check(ch == 0, "prefill-only down_gather reports chain level 0");

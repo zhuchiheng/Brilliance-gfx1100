@@ -1,9 +1,17 @@
 # RadianceOpenCast
 
+## Current Windows intake, 2026-12-16
+
+Source revision `4e0b5bf08c81cb739bd2f2f41e8be98f5fac87e9`. Version 6.5.0 is source only. The Windows build and package omit this project. The updated source includes the telemetry and TTC gateway headers, gateway implementation and CLI tests. It has no Windows runtime qualification.
+
+The current Windows SDK uses epoch 2 and Radiance ABI 51.
+
+## Prior port notes
+
 - Repository: https://github.com/Code000-211/RadianceOpenCast, `main`.
 - Base: `ce0fb9c0e37c67378bfcb88e82a08be2e23bef59` (2026-12-11), plugin 4.1.0.
-- Upstream targets Radiance 2.7.0 (ABI 49). Build here with Brilliance SDK ABI 1 and
-  Radiance ABI 50. Never copy a stock plugin binary into this tree.
+- Upstream targets Radiance 2.7.0 (ABI 49). Build here with Brilliance SDK ABI 2 and
+  Radiance ABI 51. Never copy a stock plugin binary into this tree.
 - Apache-2.0. `LICENSE` is carried as `win/licenses/RadianceOpenCast.LICENSE` and credited
   in the root `NOTICE`. There is no separate upstream NOTICE.
 

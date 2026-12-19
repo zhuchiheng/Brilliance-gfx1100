@@ -1,13 +1,37 @@
 # radiance-ktq
 
+## NemoChonk KTQ text intake, 2026-12-18
+
+[keptn42/radiance-ktq PR 365](https://codeberg.org/keptn42/radiance-ktq/pulls/365),
+merged at `5e9f3430a0cb431c32b8646b47e8867f69622645`, Apache-2.0.
+`61a83bb3` provides the ungated expert clamp in the common bank, ABI,
+host and GPU implementations and tests. The local SDK supplies the BF16
+rounding field directly. `171ad958` supplies `plugins/nemochonk_ktq/`.
+The Windows adaptation omits the vision tower and image injection and
+leaves chaining at the runtime default. Its two claims are restricted to
+`mistrallarge5` with `ktq` or `exl3`. Its kernels include the native
+[GDP and sparse attention plugin](../nemochonk/UPSTREAM.md).
+`tests/nemochonk_ktq_test.cpp` checks the mixed graph on both TP2 ranks.
+The H385 presets use BF16 KV with optional two-token MTP.
+
+## Earlier Windows intake, 2026-12-16
+
+Base revision `4d799bfd664137472dbf1f9fe6a98b84ebe12369` updates the mapped common headers, host codec, KTQI, Bailing and Qwen4 KTQ. The host embedding gather uses the packed-table codec.
+
+Reviewed through `447f04887b4983348eb8184894594e4db8dc45cc`. Applied `cc1ad86607e3564ab6ffc358a7bbe6fb36e672a5` to the mapped common, Bailing and Qwen4 sources and tests. These architectures can now select stock int8 records per tensor alongside KTQ records. The optional float32 residual path requires a separate `libr4d_qwen4moe` plugin outside the Windows package. PP2×TP2 and other unmapped plugin families remain separate.
+
+The current Windows SDK uses epoch 2 and Radiance ABI 51.
+
+## Prior port notes
+
 The source pin below describes upstream, not DLL compatibility. Rebuild Windows plugins with
-the matching [Brilliance SDK ABI 1](../../win/PLUGINS.md) on Radiance ABI 50.
+the matching [Brilliance SDK ABI 2](../../win/PLUGINS.md) on Radiance ABI 51.
 
 - Upstream: keptn42/radiance-ktq (formerly radiance-exl3-oot), https://codeberg.org/keptn42/radiance-ktq
   (Apache-2.0; exllamav3's trellis decode is MIT).
 - Base: `main` at 163ff57d0d677fc889b97dfb99e4397939b945a8 (2026-12-13, Radiance v2.9.0, plugin ABI 50,
-  unreleased), taken 2026-12-13 on pm/ktq-main: 11 commits past tag ktq-2.9.0-r0.6.10 (88e744bb18c0c86fde17f93665071b08603797f6),
-  merged 2026-12-12 on pm/ktq-2612. Before that: ktq-2.6.0-r0.6.1, 53da394ab78cd1ae3ab0383e3a45cbe5e4981b77 (ABI 48).
+  unreleased), taken 2026-12-13: 11 commits past tag ktq-2.9.0-r0.6.10 (88e744bb18c0c86fde17f93665071b08603797f6),
+  merged 2026-12-12. Before that: ktq-2.6.0-r0.6.1, 53da394ab78cd1ae3ab0383e3a45cbe5e4981b77 (ABI 48).
 - What main brought into the paths below (`git diff ktq-2.9.0-r0.6.10 163ff57d -- plugins common`), both files
   taken as upstream's bytes (ours were still r0.6.10's):
   - `2483459` refactor(common,gemma4,ktqquant): `MoeQKTQ::Cfg::sh_first_rows` (default 100, <= 0 turns
@@ -73,7 +97,9 @@ Brilliance changes to the vendored files are listed below, one line each.
     ktq_test_headers, ktq_add_claim_test and pipe_relay_test, as keptn's root CMakeLists.txt and
     cmake/KtqOotHelpers.cmake define them; the arch layer is defined before plugins/ktqi, whose
     ktqi_moe_cohort_arch_test needs it; the claim test is skipped on Windows (it needs an executable's
-    exported symbols seen by a loaded module).
+    exported symbols seen by a loaded module). On Windows ktqi links with /opt:nolldtailmerge and /Brepro,
+    so its bytes depend on its source alone (the build id's string no longer moves .rdata; no link time
+    stamp); keptn's plugins/ktqi/CMakeLists.txt is unchanged.
 Dropped at ktq-2.9.0-r0.6.10, now upstream's own: the bailing_ktq history gather bound by max_tok; the
   qwen4_ktq quote includes of rad_qsa.h / rad_block_ple.h (and the CMake include path to
   arch/qwen4exp_fp8 that served them: upstream vendors both headers now); rad_qsa_ktq.h's second

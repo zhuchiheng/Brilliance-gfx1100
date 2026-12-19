@@ -37,7 +37,13 @@
  * base makes the C handle to C++ object conversion a well-defined static_cast. */
 struct RadCtx { };
 
+#if defined(_WIN32)
+namespace brl::brt { class CardTables; struct RankTiming; }
+#endif
+
 namespace rad {
+
+struct IKVManager;
 
 class Registry;
 struct XpState;
@@ -200,9 +206,20 @@ struct KVPoolBinding {
     KVViewState ring;
     KVViewState stage;
     bool        has_stage = false;
+    /* True once a staged pass actually wrote or staged into this group's pool at depth 1 (set in
+     * kvstage_run). Guards the Stage->Ring reset so a pass that switched views without touching
+     * this group (e.g. a block drafter) never wipes the ring maps unnecessarily. */
+    bool        stage_dirty = false;
+    uint64_t    handoff_pass_id = 0;
     /* The ranges of a layer's mirror row a staged pass copies (kvstream/stage.h, "Volume"), set
-     * each step. Empty copies the whole row. */
+     * each step. Empty copies the whole row. `copy_runs` narrows `stage_runs` to pre-existing
+     * history blocks (excluding current-chunk unwritten blocks) when `has_copy_runs` is true.
+     * `handoff_runs` snapshots `stage_runs` on the last pass that actually staged this group, for
+     * the Stage->Ring hand-off fill. */
     std::vector<KVStageRun> stage_runs;
+    std::vector<KVStageRun> copy_runs;
+    bool                    has_copy_runs = false;
+    std::vector<KVStageRun> handoff_runs;
 };
 
 /* The KV stage's driver (kvstream/stage.cpp), declared here for Ctx::tape_kv_stage. */
@@ -235,6 +252,10 @@ struct CtxDesc {
      * reference library's host rows. Null: the oracle checks a band only where the reference
      * library won its host row. */
     Registry*       registry    = nullptr;
+#if defined(_WIN32)
+    /* Private TP1 only. Borrowed through init. A claim consumes it even on failure. */
+    brl::brt::CardTables* card_tables = nullptr;
+#endif
 };
 
 /* ------------------------------------------------------------------ Ctx */
@@ -311,6 +332,9 @@ public:
     /* Brilliance: the second lane's stream, null until a lane is asked for (the stop journal's
      * stream probe, Engine::~Engine). */
     RadStream       lane1_stream() const { return lane1_; }
+    /* Brilliance: whether lane_init asked for the second lane's stream at high priority
+     * (BRILLIANCE_LANE1_PRIORITY); false until the lane is built. */
+    bool            lane1_high_priority() const { return lane1_high_; }
     int             lane()       const { return lane_; }
     int             set_lane(int lane);
     /* Builds the second stream and its events on first use; free when no lane is asked for. */
@@ -366,6 +390,9 @@ public:
     KVPoolBinding* kv_binding(rad_kvgroup g) {
         return g < kv_.size() ? &kv_[(size_t)g] : nullptr;
     }
+    /* Rank 0's KV manager interface for covered-mode hand-off verdicts (kvstream/stage.cpp). */
+    void        set_kv_iface(IKVManager* kv) { kv_iface_ = kv; }
+    IKVManager* kv_iface() const             { return kv_iface_; }
 
     /* ---------------------------------------------------------- a checkpoint inside the step
      * (RadBatch::ckpt_cut, rad_ckpt_snap). The engine arms the rank before it releases such a
@@ -496,6 +523,13 @@ public:
     int64_t     row_prefetch_pages() const { return rowpf_pages_; }
     /* Of the calls, those whose read-ahead ran beside the kernel (runtime/rowprefetch.h). */
     int64_t     row_prefetch_beside_calls() const { return rowpf_beside_calls_; }
+#if defined(_WIN32)
+    bool mapped_inline_scratch(size_t count, int64_t arena) const noexcept {
+        return host_arena_.live() && host_arena_.bytes() == arena && row_prefetch_on_ &&
+               !rowpf_worker_ && !rowpf_beside_ && rowpf_.cap == count &&
+               rowpf_.runs.empty() && rowpf_.runs.capacity() == count;
+    }
+#endif
     bool        row_prefetch_busy() const { return rowpf_worker_ && rowpf_worker_->busy(); }
     /* This rank's all-reduce traffic. The inter-card link carries both the tensor-parallel
      * all-reduce and the expert mover's transfers; the mover counts its own (MoverStats), so the
@@ -624,6 +658,16 @@ private:
     /* The block every table declared at prepare is carved from, at the same offset in both; a
      * table resolved later has arrays of its own. */
     static constexpr int64_t kWtabAlign = 64;
+#if defined(_WIN32)
+    /* A private attempt owns one fresh context. Shutdown cannot renew the
+     * allowance or switch that context to the reference miss path. */
+    enum class WtabMode { Fresh, Reference, Pending, Carving, Bound };
+    WtabMode wtab_mode_ = WtabMode::Fresh;
+    int64_t wtab_limit_ = -1;
+    bool declared_tables_only() const {
+        return wtab_mode_ != WtabMode::Reference && wtab_mode_ != WtabMode::Fresh;
+    }
+#endif
     void*   wtab_host_ = nullptr;
     void*   wtab_dev_ = nullptr;
     int64_t wtab_bytes_ = 0, wtab_used_ = 0;
@@ -921,6 +965,9 @@ private:
     int       rank_       = 0;
     int       slot_       = 0;
     int       world_size_ = 1;
+#if defined(_WIN32)
+    std::unique_ptr<brl::brt::RankTiming> rank_timing_;
+#endif
     int       device_     = 0;
     RadStream stream_     = nullptr;
     bool      own_stream_ = false;
@@ -962,6 +1009,7 @@ private:
      * and a spinner plus a large copy on two streams cost the max of the two, not the sum. */
     RadStream lane1_      = nullptr;
     bool      own_lane1_  = false;
+    bool      lane1_high_ = false;   /* lane1_ was created at high priority (lane_init) */
     int       lane_       = 0;
     RadEvent  lane_ev_[2] = { nullptr, nullptr };
     /* An op was issued on lane 1 since lane 1 was last joined into lane 0; lane 0 joins it before
@@ -1117,6 +1165,7 @@ private:
     std::atomic<int64_t> pc_played_{0}, pc_recorded_{0}, pc_audited_{0};
     std::atomic<int64_t> pc_unkeyed_{0}, pc_refused_{0}, pc_first_{0};
     std::atomic<int64_t> pc_dispatched_{0}, pc_unordered_{0};
+    IKVManager*          kv_iface_ = nullptr;
 };
 
 }  /* namespace rad */

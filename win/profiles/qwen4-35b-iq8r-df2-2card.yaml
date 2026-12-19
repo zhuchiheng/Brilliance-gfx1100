@@ -33,9 +33,9 @@
 #   ngram-placement: disk         the 19.07 GiB n-gram table is read from the file mapping (the default
 #                                 for these profiles).
 #
-# Memory (measured 2026-12-05, buses 6+32): the cards 27.5 GiB each without drafts, 28.3 GiB with
-# DFlash2 (the plan: 17.86 GiB weights and 9.16 GiB KV a card, 2.71 GiB unclaimed; under the 30.5 GiB
-# bus-32 limit); pinned about 3 GiB (embedding about 0.95, 32 checkpoint slots 1.93-2.04) of the about
+# Memory (measured 2026-12-05 on two of the test machine's cards, one of them its fourth): the cards 27.5 GiB each without drafts, 28.3 GiB with
+# DFlash2 (the plan: 17.86 GiB weights and 9.16 GiB KV a card, 2.71 GiB unclaimed; under
+# the 30.5 GiB the test machine's fourth card allows); pinned about 3 GiB (embedding about 0.95, 32 checkpoint slots 1.93-2.04) of the about
 # 47.8 GiB one process seeing two cards may pin. Host RAM: Windows' Available fell about 5.3 GiB when
 # the server started alone. Its private bytes read 60-62 GiB: with two cards visible HIP's virtual
 # memory is off and Windows charges every VRAM allocation to the process's commit (private bytes =
@@ -55,7 +55,10 @@
 #
 # Loopback only and no key. To serve the local network: .\serve.ps1 qwen4-35b-iq8r-df2-2card -Bus 3,9
 # -Listen 0.0.0.0 -ApiKey env:NAME (or -ApiKey off), and allow the port for the private network only.
+# brilliance-fetch: StillDeadcode/qwen4-35b-a3b-iq8r-rtn 7e3f4bfd8a54687af4be6066ee30508b51b7e84b qwen4-35b-a3b-iq8r-df2.rad
 server:
+  # Keep the standard kernels for this preset. Use -Plugin auto to detect a patch.
+  kernels: libr4d,libavx,libgeneric,libref,spechub
   host: 127.0.0.1
   port: 8000
 memory:

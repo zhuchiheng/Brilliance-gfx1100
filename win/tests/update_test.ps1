@@ -71,11 +71,21 @@ function New-Package([string]$dir, [string]$ver, [switch]$MissingScheduler, [str
   Copy-Item (Join-Path $win 'libexec\settings.ps1') (Join-Path $dir 'libexec\brilliance\settings.ps1')
   Copy-Item (Join-Path $win 'libexec\activation.ps1') (Join-Path $dir 'libexec\brilliance')
   Copy-Item (Join-Path $win 'cmake\package.tsv') (Join-Path $dir 'libexec\brilliance')
+  if ($ver -eq '2026.12.13') {
+    foreach ($name in 'runtime/brt/radiance.exe', 'dashboard/model_plugins.py', 'libexec/brilliance/native-local.yaml') {
+      WriteText (Join-Path $dir $name) "stub $name $ver"
+    }
+  }
   $files = [ordered]@{}
   foreach ($f in (Get-ChildItem -LiteralPath $dir -Recurse -File | Sort-Object FullName)) {
     $files[$f.FullName.Substring($dir.Length + 1).Replace('\', '/')] = Sha $f.FullName
   }
   $m = [ordered]@{ package = "Brilliance-$ver-abcdef1-win64$(if ($Variant) { "-$Variant" })"; brilliance = $ver; files = $files }
+  if ($ver -eq '2026.12.13') {
+    $m.source_commit = 'a' * 40
+    $m.brilliance_runtime = @{schema=2; mode='integrated'; device='brt-hip'; supervisor='runtime/brt/radiance.exe';
+                              rank='bin/radiance.exe'; source_commit=$m.source_commit}
+  }
   if ($Variant) { $m.Insert(1, 'variant', $Variant) }
   [IO.File]::WriteAllText((Join-Path $dir 'MANIFEST.json'), ($m | ConvertTo-Json -Depth 4), $utf8)
 }
@@ -401,6 +411,24 @@ try {
   Check ($r.Rc -eq 0 -and (ReadJson "$D\current\MANIFEST.json").brilliance -eq '2027.01.05') "2027.01.05 is the newest, over 2026.12.31:`n$($r.Out)"
   $st = ReadJson "$D\update-state.json"
   Check ($st.active -eq '2027.01.05' -and $st.previous -eq '2026.12.13') "update-state.json names 2027.01.05 and 2026.12.13:`n$($st | ConvertTo-Json -Compress)"
+  $prior = "$D\versions\2026.12.13"
+  $supervisor = "$prior\runtime\brt\radiance.exe"
+  $manifest = "$prior\MANIFEST.json"
+  $original = [IO.File]::ReadAllText($manifest)
+  $content = [IO.File]::ReadAllText($supervisor)
+  foreach ($fault in 'missing','changed','omitted') {
+    if ($fault -eq 'missing') { [IO.File]::Delete($supervisor) }
+    if ($fault -eq 'changed') { WriteText $supervisor 'corrupt' }
+    if ($fault -eq 'omitted') {
+      $m = ReadJson $manifest
+      $m.files.PSObject.Properties.Remove('dashboard/model_plugins.py')
+      WriteText $manifest ($m | ConvertTo-Json -Depth 5)
+    }
+    $r = Run "$D\serve.ps1" @('-Update', '-Rollback')
+    Check ($r.Rc -eq 1 -and (Has $r.Out 'not switched') -and (ReadJson "$D\current\MANIFEST.json").brilliance -eq '2027.01.05') "rollback refuses $fault runtime component: $($r.Out)"
+    WriteText $supervisor $content
+    WriteText $manifest $original
+  }
   $r = Run "$D\serve.ps1" @('-Update', '-Rollback')
   Check ($r.Rc -eq 0 -and (ReadJson "$D\current\MANIFEST.json").brilliance -eq '2026.12.13') "-Rollback returns to 2026.12.13:`n$($r.Out)"
   Add-Release '2027.01.06' -ClaimVer '2027.01.07'

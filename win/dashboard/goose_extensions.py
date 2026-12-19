@@ -7,6 +7,7 @@ import re
 import secrets
 from urllib.parse import urlsplit
 
+import goose_computer_use as computer_use
 from attachments import GooseError
 
 
@@ -20,7 +21,7 @@ CATALOG = {
 }
 PREFIX = "_goose/unstable/"
 # A Sandbox chat's mode: Chat (the default for new chats) is a plain chat with Goose's four default extensions
-# left out (the owner, 2026-12-13); Agent keeps Goose's configured extensions. Recipes and schedules keep their
+# left out (since 2026-12-13); Agent keeps Goose's configured extensions. Recipes and schedules keep their
 # own extension settings. On MiniCPM5-2B the first turn is 5,932 prompt tokens without them, 8,360 with them.
 CHAT_MODE = "chat"
 AGENT_MODE = "agent"
@@ -95,6 +96,8 @@ def validate_extension(body):
         raise ValueError("Choose stdio or Streamable HTTP.")
     name = field(body.get("name"), "extension name", 64)
     key = checked_key(extension_key(name))
+    if key == computer_use.KEY:
+        raise ValueError("Add DeepSeek Computer Use from an Agent chat’s Extensions instead.")
     timeout = body.get("timeout")
     if type(timeout) is not int or not 1 <= timeout <= 3600:
         raise ValueError("Enter a timeout from 1 to 3600 seconds.")
@@ -280,6 +283,8 @@ class GooseExtensions:
             enabled = body.get("enabled")
             if type(enabled) is not bool:
                 raise ValueError("Choose whether the extension is enabled by default.")
+            if enabled and key == computer_use.KEY:
+                raise ValueError("Computer Use cannot be a default extension. Add it in an Agent chat.")
             if enabled and self.managed_cli(key, configured["extension"]):
                 cli = self.full_cli()
                 if not cli:
@@ -356,26 +361,43 @@ class GooseExtensions:
 
     def session_entries(self, acp, session_id, timeout=12):
         response = self.request(acp, "session/extensions/list", {"sessionId": session_id}, timeout)
-        return {row["key"]: row for entry in sequence(response.get("extensions")) if isinstance(entry, dict)
-                if (row := display_extension(entry, key_field="extensionKey")) is not None}
+        entries = response.get("extensions")
+        if not isinstance(entries, list):
+            raise GooseError("Goose did not return a live extension inventory.")
+        live = {}
+        for entry in entries:
+            row = display_extension(mapping(entry), key_field="extensionKey")
+            if not row or not row["key"] or row["key"] in live:
+                raise GooseError("Goose returned an incomplete live extension inventory.")
+            live[row["key"]] = row
+        return live
+
+    def after_failure(self, acp, session_id, message):
+        try:
+            return self.session_entries(acp, session_id, 5), message
+        except GooseError:
+            return {}, message + " The live extension list is unknown."
 
     def drop(self, acp, session_id, keys, live, restore=None):
         """Remove extensions from a session (Chat mode) and return the verified live set.
 
         `restore`, when given, collects each removed extension's setup so a switch to Agent can add it back."""
         try:
-            if restore is not None:
+            removing = set(keys).intersection(live)
+            if restore is not None and removing:
                 listed = self.request(acp, "session/extensions/list", {"sessionId": session_id}, 5)
-                for entry in sequence(listed.get("extensions")):
-                    if (isinstance(entry, dict) and entry.get("extensionKey") in keys and entry["extensionKey"] in live
-                            and isinstance(entry.get("extension"), dict)):
-                        restore[entry["extensionKey"]] = entry["extension"]
+                setups = {entry["extensionKey"]: entry["extension"] for entry in sequence(listed.get("extensions"))
+                          if isinstance(entry, dict) and entry.get("extensionKey") in keys
+                          and isinstance(entry.get("extension"), dict)}
+                if setups.keys() != removing:
+                    raise GooseError("The default extensions changed before removal.")
+                restore.update(setups)
             for key in keys:
                 if key in live:
                     self.request(acp, "session/extensions/remove", {"sessionId": session_id, "extensionKey": key})
             live = self.session_entries(acp, session_id, 5)
         except GooseError:
-            return live, "Goose could not turn off the tools for this Chat-mode chat. Open Extensions to remove them."
+            return self.after_failure(acp, session_id, "Goose could not turn off the tools for this Chat-mode chat.")
         if any(key in live for key in keys):
             return live, "Goose kept some tools in this Chat-mode chat. Open Extensions to remove them."
         return live, ""
@@ -385,6 +407,7 @@ class GooseExtensions:
 
         Each comes back with the setup Chat mode removed (`saved`). Otherwise Goose's saved entry is used if it
         is enabled, and a default extension with no saved entry is Goose's built-in platform extension."""
+        required = {key for key in keys if key in live}
         wanted = []
         for key in keys:
             if key in live:
@@ -392,6 +415,7 @@ class GooseExtensions:
             entry = installed.get(key)
             wire = saved.get(key) or (entry["extension"] if entry else {"type": "platform", "name": key})
             if key in saved or not entry or entry.get("enabled") is True:
+                required.add(key)
                 wanted.append((key, wire))
         try:
             for key, wire in wanted:
@@ -400,8 +424,8 @@ class GooseExtensions:
                 self.request(acp, "session/extensions/add", {"sessionId": session_id, "extension": wire}, timeout + 5)
             live = self.session_entries(acp, session_id, 5)
         except GooseError:
-            return live, "Goose could not turn the tools back on for this chat. Open Extensions to add them."
-        if any(key not in live for key, _ in wanted):
+            return self.after_failure(acp, session_id, "Goose could not turn the tools back on for this chat.")
+        if any(key not in live for key in required):
             return live, "Goose did not turn all the tools back on for this chat. Open Extensions to add them."
         return live, ""
 
@@ -409,19 +433,38 @@ class GooseExtensions:
         failed = {extension_key(item["name"]) for item in sequence(mapping(result.get("_meta")).get("extensionResults"))
                   if isinstance(item, dict) and isinstance(item.get("name"), str) and item.get("success") is False}
         try:
-            return self.session_entries(acp, session_id, 5), failed, ""
+            live = self.session_entries(acp, session_id, 5)
         except GooseError:
             return {}, failed, "Goose could not verify the extensions loaded for this chat."
+        # A saved launch ticket is inert. Remove its stale inventory entry
+        # before the first prompt so the user can opt in again.
+        if computer_use.KEY in live:
+            live, error = self.drop(acp, session_id, (computer_use.KEY,), live)
+            if error:
+                raise GooseError("Goose could not detach saved Computer Use. Reopen this chat.")
+        failed.discard(computer_use.KEY)
+        return live, failed, ""
 
     def consent(self, session_id, key, wire):
         payload = json.dumps([session_id, key, wire], sort_keys=True, separators=(",", ":")).encode()
         return hmac.new(self.consent_key, payload, hashlib.sha256).hexdigest()
+
+    def computer_use_offer(self, session, installed):
+        if computer_use.KEY in installed:
+            return {"unavailable": "Remove the conflicting dsh_cua entry in Goose settings first."}
+        path, reason = computer_use.offer(session)
+        if reason:
+            return {"unavailable": reason}
+        scope = [path, session.acp.generation, session.extension_revision, session.provider, session.model]
+        return {"command": path, "consent": self.consent(session.session_id, computer_use.KEY, scope)}
 
     def inventory(self, session, settings_acp):
         installed, _ = self.config_entries(settings_acp)
         live = self.session_entries(session.acp, session.session_id)
         available, active = [], []
         for key, item in installed.items():
+            if key == computer_use.KEY:
+                continue
             if key in live and key not in session.extension_failures:
                 continue
             row = display_extension(item, key_field="configKey")
@@ -429,13 +472,40 @@ class GooseExtensions:
                 row["consent"] = self.consent(session.session_id, key, item["extension"])
                 available.append(row)
         for key, row in live.items():
+            if key == computer_use.KEY:
+                # Do not display the interpreter or the ephemeral launch ticket.
+                row = {"key": key, "name": computer_use.NAME, "transport": "stdio",
+                       "command": "dsh", "args": computer_use.PROFILE}
             active.append({**row, "loaded": key not in session.extension_failures})
         return {"active": active, "available": available, "failed": sorted(session.extension_failures),
+                "computer_use": None if computer_use.KEY in live else self.computer_use_offer(session, installed),
                 "revision": session.extension_revision}
 
     def change_live(self, session, body, installed):
         key = checked_key(body.get("key"))
         params = {"sessionId": session.session_id}
+        if body.get("action") == "add" and key == computer_use.KEY:
+            offer = self.computer_use_offer(session, installed)
+            if offer.get("unavailable"):
+                raise ValueError(offer["unavailable"])
+            consent = body.get("consent")
+            if (body.get("confirmed") is not True or not isinstance(consent, str) or not consent.isascii()
+                    or not hmac.compare_digest(offer["consent"], consent)
+                    or key in self.session_entries(session.acp, session.session_id)):
+                raise ValueError("Review Computer Use in this Agent chat and confirm again.")
+            with computer_use.launch_ticket() as ticket:
+                wire = computer_use.extension(offer["command"], ticket)
+                # A timeout may mean the helper started but the acknowledgement
+                # was lost. Block prompts until a verified change or a reopen.
+                with session.chat.lock:
+                    session.computer_use_error = ("Computer Use is unverified. Remove it in Extensions "
+                                                  "or reopen this chat before sending.")
+                try:
+                    self.request(session.acp, "session/extensions/add", {**params, "extension": wire}, 35)
+                except GooseError:
+                    raise GooseError("Check the DSH installation and MCP form support. " +
+                                     session.computer_use_error) from None
+            return
         if body.get("action") == "add":
             entry = installed.get(key)
             if not entry:

@@ -83,6 +83,7 @@
 #include "grammar.h"
 #include "host_ref.h"
 #include "vocab_view.h"
+#include "word_scan.h"
 
 #include <memory>
 #include <string>
@@ -223,7 +224,8 @@ public:
      * write_packet serialises the staging for one follower (core/ppc/wire.h, SampHdr) and the
      * follower stages exactly that with load_packet. A follower never sees begin_request,
      * accept_token or end_request. A drafter's greedy build (build_greedy) crosses as a header
-     * alone and the follower repeats it (wire version 2); a coupled build is refused. */
+     * alone and the follower repeats it. A coupled traversal carries the bound rows
+     * in sampler order, including zero states for unbound rows. */
     VocabWindow window() const;
     void set_peer_windows(const std::vector<VocabWindow>& peers);
     int  n_peers() const { return (int)peers_.size(); }
@@ -236,7 +238,8 @@ public:
                          int status) const;
     /* Stage a packet. `*skip` is set when rank 0's staging failed. RAD_E_STATE on a damaged,
      * out-of-sequence or mis-sized packet. */
-    int load_packet(const uint8_t* src, int64_t cap, uint64_t want_seq, bool* skip);
+    int load_packet(const uint8_t* src, int64_t cap, uint64_t want_seq, bool* skip,
+                    const RadBatch* batch = nullptr);
     /* The rest of what `run` uploads, so a load can be checked against a follower's own build. */
     const int32_t* staged_hist(int64_t row) const { return hist_stage_ + row * cfg_.max_hist; }
     const uint8_t* staged_brk(int64_t row) const { return brk_stage_ + row * cfg_.max_hist; }
@@ -312,6 +315,17 @@ private:
         return cfg_.world_size > 1 && cfg_.n_vocab_local < cfg_.n_vocab;
     }
 
+    /* The same counter as usage, plus a tentative Hermes envelope while the lazy grammar
+     * is gated. Kept by value so each speculative path gets its own lookahead. */
+    struct ThinkingBudget : ReasoningCount {
+        WordScanner::State tool_scan;
+        bool tool_started = false;
+        enum Phase : uint8_t { Prose, Open, Object, After } phase = Prose;
+        uint8_t matched = 0;
+        bool quoted = false, escaped = false;
+        void advance(const ReasoningSpan& span, int32_t token, const VocabView* hermes);
+    };
+
     /* `dry` holds the resolved sequence breakers, empty when the request sent none. Empty does
      * not mean DRY is off; DRY runs whenever its multiplier is set. */
     struct SeqState {
@@ -322,8 +336,10 @@ private:
         bool                            grammar_deferred = false;
         DryBreakers                     dry;
         /* Reasoning-block state over `output[0, think_seen)`. build_step advances it over the
-         * newly committed tokens only. Read only when the request carries a thinking budget. */
-        ReasoningCount                  think;
+         * newly committed tokens only, for a thinking budget or a distinct temperature. */
+        ThinkingBudget                  think;
+        std::unique_ptr<WordScanner>    tool_breaks;
+        bool                            hermes = false;
         size_t                          think_seen = 0;
         /* SamplingParams::grammar_after_reasoning: the reasoning block over the tokens the grammar
          * was offered, kept beside it by accept_token, and the span it is read by. */
@@ -381,6 +397,8 @@ private:
     rad_buf buf_trav_    = RAD_NULL_HANDLE;   /* [rows, 2] i32: parent row (-1 root), draft token */
     int32_t* trav_stage_ = nullptr;           /* pinned, 2 words a sampled row */
     bool    trav_        = false;
+    RadEvent packet_copy_ = nullptr;  /* follower's last traversal packet upload */
+    bool packet_copy_armed_ = false;
     rad_op op_logprobs_  = RAD_NULL_HANDLE;   /* summary of the raw distribution */
     rad_op op_lp_gather_ = RAD_NULL_HANDLE;   /* every rank's summary, under a split vocabulary */
 

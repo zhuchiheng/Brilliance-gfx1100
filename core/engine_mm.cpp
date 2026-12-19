@@ -15,6 +15,12 @@
  */
 #include "engine_priv.h"
 
+#if defined(_WIN32)
+#include "sched/encoder_drain.h"
+#include "device/pin_snapshot.h"
+#include "os/os.h"
+#include <optional>
+#endif
 #include "mm/processor.h"
 
 #include <chrono>
@@ -24,6 +30,43 @@
 #include <string>
 
 namespace rad {
+
+#if defined(_WIN32)
+/* Text admission reserves no encoder bytes. Use the live HIP ledger and
+ * fresh Windows readings here, including commit and the job object's limit.
+ * The normal allocator then enforces the live pin guard again under its lock. */
+static int vision_pin_room(int64_t bytes, int64_t floor) {
+    auto machine = device_pin_snapshot();
+    const auto held = device_pin_counters();
+    if (bytes <= 0 || !held.active || held.engine < 0 || held.lib < 0) return RAD_E_STATE;
+    const auto mem = os::mem_info();
+    const auto job = os::job_memory_limit().binding();
+    machine.ram_avail = hb::reading(mem.avail);
+    machine.commit_avail = hb::reading(mem.commit_avail);
+    machine.job_object = job < 0 ? hb::Bytes::unbounded() : hb::Bytes::known(job);
+    if (job >= 0) machine.process_commit = os::process_commit();
+    hb::Charges claim;
+    claim.pinned_now = held.engine;
+    claim.lib_pinned = held.lib;
+    claim.pins_new = bytes;
+    hb::Policy policy;
+    policy.floor = floor;
+    const auto verdict = hb::admit(machine, claim, policy);
+    if (!verdict.ok) {
+        RAD_WARN("vision disk: %s", hb::refusal(verdict.why, verdict.text).c_str());
+        return RAD_E_NOMEM;
+    }
+    return RAD_OK;
+}
+
+static void release_vision_pin(void* host, int kind) {
+    pin_outcome = PinOutcome::CheckingRelease;
+    rad_dev_free(host, kind);
+    if (pin_outcome != PinOutcome::Released)
+        fatal("vision disk: cannot verify release of the encoder pin");
+    RAD_INFO("vision disk: released temporary tower pins");
+}
+#endif
 
 int Engine::run_encodes() {
     std::vector<std::shared_ptr<mm::Item>> items;
@@ -165,12 +208,69 @@ int Engine::run_encodes() {
     }
 
     if (!parts.empty()) {
+#if defined(_WIN32)
+        /* The step thread has no outer handler. Establish one locally so
+         * exception unwinding runs the drains even if rethrow terminates it. */
+        try {
+        std::optional<TpStepLock> tp_lock;
+        DiskTowerPass tower(r0.disk_tower, r0.mover, release_vision_pin);
+        if (cfg_.tower_resolved == TablePlacement::Disk) {
+            if (audio || ranks_.size() != 1 || !file_) return RAD_E_STATE;
+            RAD_TRY(rad_dev_set(r0.device));
+            const int64_t pins = r0.disk_tower.pins;
+            int rc = vision_pin_room(pins, host_margin_bytes());
+            if (rc == RAD_OK) {
+                pin_outcome = PinOutcome::Unknown;
+                tower.host = static_cast<uint8_t*>(rad_dev_alloc(pins, RAD_MEM_HOST_MAPPED));
+                if (!tower.host) {
+                    if (pin_outcome != PinOutcome::Refused) return RAD_E_DEVICE;
+                    RAD_WARN("vision disk: %s", rad_dev_last_error());
+                    rc = RAD_E_NOMEM;
+                } else {
+                    auto* device = static_cast<uint8_t*>(rad_dev_device_ptr(tower.host));
+                    if (!device) return RAD_E_DEVICE;
+                    rc = tower.bind(*file_, device);
+                }
+            }
+            if (rc == RAD_E_NOMEM || rc == RAD_E_IO) {
+                RAD_WARN("vision disk: refused encoder pass (%s temporary pins): %s",
+                         humanb(pins).c_str(), rad_strerror(rc));
+                sched_.fail_encodes(parts, rc);
+                sched_.requeue_encodes(&items);
+                return RAD_OK;
+            }
+            RAD_TRY(rc);
+            RAD_INFO("vision disk: read %s from the container, %s pinned for this encoder pass",
+                     humanb(r0.disk_tower.payload).c_str(), humanb(pins).c_str());
+        }
+#endif
         const RadBatch* b = sched_.build_encoder(parts, enc_step_++, enc);
         if (!b) return RAD_E_STATE;
+#if defined(_WIN32)
+        /* Take the builder's uploads before rank_devices or the gate can
+         * allocate. Acquire at the original point, release after the drain. */
+        auto sync_rank = [this](size_t r) { return rad_stream_sync(ranks_[r]->ctx.stream()); };
+        EncoderDrain pass(ranks_.size(), sync_rank, [] {
+            fatal("encoder readback did not drain; request storage is still owned");
+        });
+        /* Debug destinations have a shorter lifetime than the pass. Even
+         * a failed copy must finish before its temporary leaves scope. */
+        auto read_dump = [&](void* dst, const void* src, int64_t bytes) {
+            EncoderDrain local(1, sync_rank, [&] {
+                pass.finish();
+                fatal("encoder diagnostic readback did not drain; staging is still owned");
+            });
+            return rad_memcpy_async(dst, src, bytes, r0.ctx.stream());
+        };
+#endif
         /* Hold the per-card step gate across encoder passes (exclusive for TP>=2, shared for
          * TP=1) so TpCardPause waits for encoder GPU work to drain before remapping VMem. */
         const std::vector<int> tp_cards = rank_devices();
+#if defined(_WIN32)
+        tp_lock.emplace(tp_cards, !tp_cards.empty());
+#else
         TpStepLock tp_lock(tp_cards, !tp_cards.empty());
+#endif
         RAD_TRY(prepare_release(b));
         /* Diagnostic: RADIANCE_DEBUG_MM_DUMP also writes the card's pixel staging exactly
          * as the pass reads it, so a bad upload is visible without a host probe. */
@@ -178,8 +278,12 @@ int Engine::run_encodes() {
             const int64_t nbytes = (int64_t)b->enc_n_patch * enc.patch_dim *
                                    (int64_t)sizeof(uint16_t);
             std::vector<char> pix((size_t)nbytes);
+#if defined(_WIN32)
+            if (read_dump(pix.data(), b->enc_pixels, nbytes) >= 0) {
+#else
             if (rad_memcpy_async(pix.data(), b->enc_pixels, nbytes, r0.ctx.stream()) >= 0) {
                 rad_stream_sync(r0.ctx.stream());
+#endif
                 char path[512];
                 std::snprintf(path, sizeof path, "%s/mm_pix.%016llx%016llx.raw", dump_dir,
                               (unsigned long long)parts.front().item->key_hi,
@@ -210,12 +314,16 @@ int Engine::run_encodes() {
         auto finish_copies = [&](int first_error) {
             /* Never release a request's destinations or tp_lock while GPU work from this pass can
              * still be running, even after an error. */
+#if defined(_WIN32)
+            pass.finish();
+#else
             int fence_error = RAD_OK;
             for (auto& rk : ranks_) {
                 const int status = rad_stream_sync(rk->ctx.stream());
                 if (status < 0 && fence_error == RAD_OK) fence_error = status;
             }
             if (fence_error < 0) fatal("encoder readback did not drain; request storage is still owned");
+#endif
             return first_error;
         };
         const int st = step_status_.load(std::memory_order_acquire);
@@ -271,15 +379,28 @@ int Engine::run_encodes() {
             /* `out` is the encoder's device buffer. The untyped path copies with
              * rad_memcpy_async; a host memcpy of that pointer faults. */
             std::vector<uint16_t> host_out((size_t)ncopy, 0);
+#if defined(_WIN32)
+            /* Both destinations must outlive the guard, including if the
+             * second allocation throws while host_out is in flight. */
+            std::vector<uint16_t> sr;
+            EncoderDrain typed_copy(1, sync_rank, [] {
+                fatal("encoder typed readback did not drain; host staging is still owned");
+            });
+#endif
             if (ncopy > 0 &&
                 rad_memcpy_async(host_out.data(), out,
                                  host_out.size() * sizeof(uint16_t), r0.ctx.stream()) < 0)
                 return RAD_E_STATE;
+#if defined(_WIN32)
+            auto drain_typed = [&]() { typed_copy.finish(); };
+            sr.resize((size_t)(4 * n_embd), 0);
+#else
             auto drain_typed = [&]() {
                 if (rad_stream_sync(r0.ctx.stream()) < 0)
                     fatal("encoder typed readback did not drain; host staging is still owned");
             };
             std::vector<uint16_t> sr((size_t)(4 * n_embd), 0);
+#endif
             if (enc.span_rows) {
                 void* sp = r0.ctx.buf_ptr(enc.span_rows);
                 if (sp &&
@@ -319,10 +440,14 @@ int Engine::run_encodes() {
                     const int64_t rows = d.rows > 0 ? std::min<int64_t>(d.rows, nrow) : nrow;
                     void* ptr = r0.ctx.buf_ptr((rad_buf)bi);
                     std::vector<char> raw((size_t)(rows * rowb));
+#if defined(_WIN32)
+                    if (!ptr || read_dump(raw.data(), ptr, raw.size()) < 0) continue;
+#else
                     if (!ptr || rad_memcpy_async(raw.data(), ptr, raw.size(),
                                                  r0.ctx.stream()) < 0)
                         continue;
                     rad_stream_sync(r0.ctx.stream());
+#endif
                     char path[512];
                     std::snprintf(path, sizeof path, "%s/mm_%016llx%016llx_buf.%s.raw",
                                   dump_dir, (unsigned long long)parts.front().item->key_hi,
@@ -350,6 +475,11 @@ int Engine::run_encodes() {
                 if (dump_dir && *dump_dir) dump(it, ".bf16", it.embd.data(), it.embd.size());
             }
         }
+#if defined(_WIN32)
+        } catch (...) {
+            throw;  // Preserve the original exception after draining.
+        }
+#endif
     }
 
     std::vector<std::shared_ptr<mm::Item>> remaining;
