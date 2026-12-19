@@ -15990,3 +15990,85 @@ kbench 每 case 单 kernel + 设备同步，测不出**链式**乱序。引擎�
 **修正后的引擎 TDR 因果链**：RADIANCE_ANYORDER=1 把**所有** kernel 标成「彼此无顺序依赖」——其中包含 §43 那类跨 kernel 全局 barrier 的 spin 等待核。调度器合法重排/并行 → barrier 核等到一个永远排在其后的 peer → GPU 挂 → 141 重置。**这是 API 误用的预期后果，任何版本的运行时/驱动都不该「修」它。**
 
 **结论（路线关闭）**：gate 保留、默认 OFF（无副作用）。选择性开启在这里永无可能——引擎的层间数据依赖全靠 stream 顺序隐含保证，不是个别 kernel 可豁免；真想吃到 overlap 收益要换 PDL/事件驱动细粒度依赖，那是重写发射层，不划算。**不需要换驱动、不需要 7.2、不需要任何运行时改动。** 三门禁全绿（417/417、hash 782BD37FD282D7C7、8K spec 523-524 tok/s，PID 26620）。
+
+## 280. RADIANCE_AQL_HOST_CHAIN=1 强开链实验：负结果，且是结构性的（2026-12-20，exp46）
+
+**问题**（用户批准）：链式发射在 2×R9700 上值 10-30% 的步时（engine_bringup.cpp:2918-2926 注释里的
+实测表），本机日志却是 `chained launches: off -- the device backend does not chain`。
+之前查到的拦截点是 host_kargs（Windows 无 /sys/class/kfd mem_banks → vram_host_writable()=-1 →
+chain_ok=false，aql.cpp:2303），而 `RADIANCE_AQL_HOST_CHAIN=1` 恰好是 chain_blocked_why
+（aql.cpp:5856-5871）给出的解锁钥匙。强开试一次。
+
+**做法**：`E:\software\radiance-qwen4\exp46-chain-start.bat`（复刻生产 env 三件套 +
+RADIANCE_AQL_HOST_CHAIN=1，引擎输出重定向到 `exp46-chain-engine.log`），计划任务起，
+PID 28336，12.7 s resident。
+
+**实测**：日志照旧 `I chained launches: off -- the device backend does not chain`。flag 无效果。
+
+**根因（三条独立证据，全部指向「机制不在 Windows 二进制里」）**：
+
+1. `win/cmake/RadWindows.cmake:438`：
+   `list(FILTER _src EXCLUDE REGEX "/core/device/(aql\\.cpp|aql_blit\\.hip)$")` ——
+   **AQL 后端整个文件不参与 Windows 构建**。上游注释原文（:164）：
+   "the AQL backend that writes HSA queues is Linux's and is left out of this build"。
+2. `core/device/dispatch.cpp:1162`（唯一名字门，与构建无关，永远生效）：
+   `mode = pays && std::strcmp(rad::device_backend_name(), "aql") == 0 ? pays : 0;`
+   —— 链只认后端名 **"aql"**；Windows 后端名是 **"brt-hip"**
+   （`win/brt/hip_device.cpp:3607 ops.name = "brt-hip";`）。
+   所以 engine_bringup.cpp:2943 的 `on` 恒 false，日志落到最后一个 else 分支
+   "the device backend does not chain"（:2951）——chain_env_off/chain_blocked_why 在
+   Windows 侧是空桩（`win/brt/hip_device.cpp:3933-3934` 返回 false/nullptr；
+   `aql.cpp:6258-6259` 编译期排除时的同款桩），env 变量根本没有消费者。
+3. **二进制证据**：`dumpbin /exports radiance.exe` 共 127 个导出，无 `hipLaunchKernel`
+   /`hipMemsetAsync`/`rad_aql*` 符号 —— core/CMakeLists.txt 给 Linux 目标加的
+   「interposition 导出」（让插件绑到引擎的 hipLaunchKernel 而非真 HIP）在 Windows 上
+   按 RadWindows.cmake:430 注释被移除。插件的 launch 直通 amdhip64。
+
+**文档原文背书**：`REFERENCE.md:1050`（RADIANCE_AQL_HOST_CHAIN 行）：
+"No effect in the Windows build: the AQL backend that reads it is Linux's."
+`win/SUPPORT.md:1401` 早已写明 Windows 无 AQL 队列、不链式发射。
+**⇒ 这不是「差一个开关」，是这台机器上该机制物理不存在。**
+
+**机制层面为什么搬不过来**：链式的本质是引擎自己写 AQL 包 —— chain record
+（magic+target+ctr+check）由 `chain_record`（aql.cpp:1508）写在 kernarg slot 尾部
+RAD_CHAIN_KARG_OFF=992（rad_abi.h:654），kernel 侧 `r3dh_chain_wait()`
+（r3dh_chain.h:102-120，lane(0,0,0) 单点 spin `__hip_atomic_load(ctr)<target` + 前
+R3DH_CHAIN_FAST=8 次 s_sleep(1) 后 s_sleep(16)）读它，kernel 尾
+`r3dh_chain_done()` fetch_add ctr，于是**下一颗包在上一颗 kernel 没跑完时就能被 CP 取走**
+（同队列 barrier 位免掉）。前提是队列 ring 和 doorbell 在自己手里。
+Windows 上「A RadStream HERE IS A REAL hipStream_t」（hip_device.cpp:8-9 注释），
+队列归 HIP 运行时/PAL 所有，引擎写不了自己的包，也拿不到 ring/doorbell 地址
+（Windows AMD 驱动无公开 queue-creation 接口）。硬搬 = 在 WDDM 上重写命令提交层，死路。
+
+**Windows 上真正被关掉的对应物**（记录以免以后再找）：
+
+- 选核：`core/plugin/select.cpp:409` `if (r.row->chain && rad_dev_chain_enabled())` 恒假 →
+  所有 row 解析成 plain 形态（hip_device.cpp:13-14 注释 "Under any other name every row
+  resolves its plain kernel form"）。libr3d 的 r4dchain 模板（如 r3dh_gemm_iqr.hip:232
+  `LAUNCH2` 宏 `r3dh_chain_flag() ? 链式 : HaloUnchained`）在本机全走 HaloUnchained 分支，
+  链式模板与 `r3dh_chain_small` 的 weight prefetch-over-wait 是死代码。
+- 收益参照（Linux 实测，engine_bringup.cpp:2918-2926 注释原文）：2×R9700 Qwen3.8-27B IQ8R
+  32.1→22.0 ms（无 drafter）/36.5→26.5（DFlash2）；Gemma 4 31B int8 35.8→27.6/42.1→31.2；
+  Flash-Next 开 drafter +10%；4×R9700 26B-A4B +1%；**routed Qwen3.6-35B-A3B（grouped GEMM
+  无链式形态）反而 -1~2%**。
+
+**等价方向（未做，登记 idea）**：
+
+1. **HIP graph**（最像的可行物）：hip_device.cpp:19-21 明写 "recorded passes (HIP graph
+   replay is deferred)" 是有意留空。ROCm 6.4 Windows 有 hipGraphCreate/Instantiate/Launch。
+   收益 = host 侧免每次 launch 建 command buffer + 驱动侧压缩 kernel 间空隙。
+   难点 = decode 每步 kernel 参数变（block table、advance 的 positions、KV 页游标）→
+   需要 hipGraphExecKernelNodeSetParams 逐节点更新（有成本）或指针双缓冲固定。工程按周计。
+2. **hipExtAnyOrderLaunchKernel**（`#define hipExtAnyOrderLaunch 0x01`，hip_ext.h）：
+   去 dispatch 间依赖。decode 步内真串行依赖，收益只在独立支路（logits 支、专家组）；
+   llama.cpp #35127 是 +3% tg128 量级，且 Windows HIP 对该 flag 的驱动支持未验证。
+
+**处置**：实验引擎已停，生产引擎 01:22:29 经计划任务路径恢复（PID 6744，12.5 s load，
+/v1/models resident，冒烟推理正常）。`RADIANCE_AQL_HOST_CHAIN=1` **不要**加进生产 bat——
+无害但纯属噪音。exp46 证据文件留存：
+`E:\software\radiance-qwen4\exp46-chain-start.bat`、`exp46-chain-engine.log`。
+
+**教训**：chain_blocked_why 里那句 "(RADIANCE_AQL_HOST_CHAIN=1 forces them on)" 是
+Linux-AQL 语境下的逃生门，fg-test.log 时代我们把它误当成了本机的拦截点——本机的拦截点在
+更上游的 dispatch.cpp:1162 名字门，且 aql.cpp 本身没链进 Windows 二进制。**判据先行：
+一个 env 开关能不能生效，先 grep 它在当前构建的翻译单元里有没有消费者，再上机测。**
