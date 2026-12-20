@@ -16853,7 +16853,9 @@ block_rows_>0 && block_steps_>0 && !flex_pending_ && !quiet_pending_`，
 在 pack 模式下会编码 `1 | (tm<<8)`，那样连 `==1` 都凑不上，幸好生产不 pack。
 （`mtp_couple_bind.h:48` 用的是安全写法 `(d.mode & 0xFFu) == 1u`，不受 temp 位影响。）
 
-**A/B 实测**（`exp-d09-ab.log`，12-20 14:44-14:48，temp=0.7、8K/200gen、6 发取中位）：
+**A/B 实测**（`exp-d09-ab.log`，12-20 14:44-14:48，temp=0.7、6 条短散文 prompt（KB 级）/200gen、
+6 发取中位；`exp-d09-ab.ps1` 头部注明「temperature>0 是强制项——greedy() = top_k==1||temp<=0」
+「prompts 按 run index 固定而非每发 GUID」）：
 
 ```
 ARM baseline-temp07 : MEDIAN 150.3 tok/s | 12.92 ms/step
@@ -16861,10 +16863,13 @@ ARM A-off           : MEDIAN 148.7 tok/s | 13.32 ms/step
 ARM B-on (D09=1)    : MEDIAN 145.2 tok/s | 13.25 ms/step
 ```
 
-B-on 相对 A-off 无吞吐差异（ms/step 13.25 vs 13.32，噪声内）；
-两臂最终 `/metrics` 逐字节一致（`engine_steps_decode_total 340`、
-`draft_acceptance_ratio 0.46211063861846924`）——语义无损符合设计，但吞吐侧本来就不该有收益。
-**处置：关闭。temp=0 生产不可达 + temp>0 无吞吐收益，两条路都堵死。**
+B-on 相对 A-off 无吞吐差异（ms/step 13.25 vs 13.32，噪声内）。
+`exp-d09-A-clean.log` / `exp-d09-B-on.log` 尾部的 `/metrics` 快照两臂完全一致
+（`engine_steps_decode_total 340`、`draft_acceptance_ratio 0.46211063861846924`）——
+但这两份是**同一轮 clean 基线复测**留下的快照，不构成 D09 的逐字节语义证明，
+只说明该轮里两臂行为一致。
+**处置：关闭。temp=0 生产不可达 + temp>0 无吞吐收益（且 D09 本就是延迟换吞吐的延迟项），
+两条路都堵死。**
 
 ### 二、exp43 fixed：十三臂消融，串行移除成本排名（400K / 256 gen，`exp43-fixed.log` 12-20 17:28）
 
