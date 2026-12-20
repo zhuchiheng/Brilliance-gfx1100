@@ -18933,7 +18933,7 @@ encoding 反推 —— 生产路径 `allow_unsized_sources_ = false`，**行为�
 
 ### 四、`declare_matrix_test` 落地并跑通
 
-上游 `tests/declare_matrix_test.cpp`（+819 行，新）的定位（文件头 `:6`）：
+上游 `tests/declare_matrix_test.cpp`（819 行，新；本机裁到 **388 行**）的定位（文件头 `:6`）：
 
 > real Builder + real kernel .so + real architecture plugin + real libquant recipe declare matrix
 > across GPU backends (libr4d, libr3d, libhalo). Unlike arch_test (which mocks rad_decl_op without
@@ -18952,13 +18952,26 @@ for kv in {RAD_BF16, RAD_I8}:        # 2
   qwen4-35b-a3b-iqr-v4-mtp  (max_spec=3)              # 1
 ```
 
-= **9 checks over 1 case**。
+= 源码里 4 条 `check_declare_case` 调用，运行 **14 次 declare**（3 条在 kv×tp 双循环内 = 12 次，
+第 4 条在 kv 单循环内 = 2 次）。
+
+**⚠️ `9 check(s) over 1 case` 这个计数不是 declare 的次数。** `rad_test.h:401-441` 里只有
+`CHECK`/`CHECK_EQ`/`REQUIRE`/`REQUIRE_EQ`/`CHECK_NEAR`/`CHECK_OK` 会 `++::radtest::checks()`；
+`check_declare_case` 失败时走的是 `::radtest::fail(__FILE__, __LINE__, os.str())`（`:272`），
+**不递增计数器**。所以那 9 个是 `:361` 的 `REQUIRE(env.init(...))` 加 `:364-371` 的 8 条
+`REQUIRE(...load_file/load_text...)` —— 即「插件装好了、四个 recipe 读进来了」这 9 件事。
+
+含义：**14 次 declare 里任何一次落空都会让进程 exit 1（`fail()` 累加 `failures()`，`:313-316`
+据此返回 1），所以门禁本身是硬的；但 `9 checks` 这个数字不能当成「覆盖了 9 个形状」来读**，
+它只覆盖到「配方装载成功」。要真正数 declare 覆盖，得给 `check_declare_case` 末尾补一句
+`++::radtest::checks()` 或一个 `CHECK(misses.empty())`（上游同样没有，`:225-284` 只有两处
+`radtest::fail`）—— **这是上游留下的计数盲点，本机照搬未改，记在这里以免下次误读。**
 
 落地改动（`tests\CMakeLists.txt` +17/-2）：
 
 | 位置 | 改动 |
 |---|---|
-| `:268` | `set(RAD_TEST_CPU_BUDGET_declare_matrix_test 40)`，注释记实测 `9 checks over 1 case: ~2.6 s CPU, 2026-12-20` |
+| `:268` | `set(RAD_TEST_CPU_BUDGET_declare_matrix_test 40)`，注释记实测 `9 checks over 1 case: ~2.6 s CPU, 2026-12-20`（计数含义见上，是 9 条 REQUIRE 不是 9 个形状） |
 | `:318` | `RAD_TESTS_WHOLE_CORE` 追加 `declare_matrix_test`（它 dlopen 插件、插件回调宿主 ABI ⇒ 必须整 core + `ENABLE_EXPORTS ON`） |
 | `:623-631` | `RAD_MATRIX_HOME="${RAD_PLUGIN_OUT}"`、`RAD_MATRIX_RECIPES="${CMAKE_SOURCE_DIR}/data/recipes"` + 依赖 `libref libquant libgeneric libr3d qwen4exp_fp8` |
 
@@ -19044,7 +19057,7 @@ draft passes 结束、verify 提交后）、`:961`（late 选择）、`:1022`/`:
 |---|---|---|
 | `core/build/rad_build.h` | +4（`set_allow_unsized_sources` + 成员） | 上游逐字移植，生产路径 false，零行为变化 |
 | `core/build/rad_builder.cpp` | +12/-4（5 处 `unsized` 判定） | 同上 |
-| `tests/declare_matrix_test.cpp` | +819（新文件） | 上游逐字，裁到本机 qwen4 的 9 个 case |
+| `tests/declare_matrix_test.cpp` | +388（上游 819 行，裁到本机 qwen4 的 4 条 `check_declare_case` / 14 次 declare） | 上游逐字，只留 qwen4 的四条调用 |
 | `tests/CMakeLists.txt` | +17/-2（budget / WHOLE_CORE / 宏 / 依赖） | 落地 |
 | `arch/common/rad_block_attn_gated_q.h` | +10/-1（`covered_prefill`） | 上游 `:1052-1056` 逐字，本机 `kv_stream_misses_total 0`，待实测 |
 | `core/plugin/{loader.cpp,registry.h}` | +28/-13、+5（`set_skip_open`） | 上游逐字，测试专用 |
