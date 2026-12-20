@@ -86,6 +86,8 @@ extern "C" int brl_hip_copy2d(void* dst, uint64_t dpitch, const void* src, uint6
 extern "C" int brl_hip_cvt2d(void* dst, uint64_t dpitch, int dst_dtype, const void* src,
                              uint64_t spitch, int src_dtype, uint64_t n, uint64_t height,
                              void* stream);
+/* The stream gate's hold kernel, same file: one workgroup polling a pinned word (gates below). */
+extern "C" int brl_hip_gate_hold(void* word, uint64_t cap_polls, void* stream);
 
 /* DXGI for the per-process video-memory budgets, gdi32 for the kernel thunks (D3DKMT*) that count
  * every process's use of a card. Named here so the backend carries its own link needs. */
@@ -1781,6 +1783,130 @@ int n_stream_sync(RadStream s) {
     stall::Wait w;
     HIP_TRY("stream_sync", hipStreamSynchronize((hipStream_t)s), HipUse::Fence);
     return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ stream gates
+ *
+ * rad_stream_gate's contract (core/device/device.h, "A gate on a stream"): the stream stops at the
+ * hold and goes on once the host opens it, so a batch enqueued behind the gate lands at once and
+ * the host's submission cost falls outside the timed span. Upstream leaves these ops null on
+ * Windows -- the AQL packet path has no HIP equivalent for a queue-level barrier -- but the kernel
+ * hold is close enough for the one tool that needs gates: kbench's device-side batch timing
+ * (tools/kbench_timer.cpp) gates every timed batch, and without these ops no device row is timed at
+ * all on this platform (it reports "the launch floor could not be measured"). The engine never
+ * calls them.
+ *
+ * The words are pinned host (portable + mapped, so the card reads them in place at the host
+ * address, as every pin here is). Slots are a fixed ring: a slot recycles when its own hold has
+ * completed -- an event recorded behind the hold answers that, and every contract-following user's
+ * rad_stream_sync after rad_gate_open makes the answer arrive -- so a ring half-depth of
+ * un-synced gates is refused with RAD_E_STATE rather than racing a live word. A stream never
+ * carries two of its own gates: the caller must open one before arming the stream's next. */
+namespace gates {
+
+struct Slot {
+    unsigned*  word = nullptr;   /* pinned; host address == device address */
+    hipEvent_t past = nullptr;   /* recorded behind the hold, for the recycle check */
+    bool       live = false;     /* armed and not yet known-complete */
+};
+
+constexpr int      kSlots = 16;
+constexpr int64_t  kRoom = 256;   /* HIP hides its queue depth: a conservative submission room */
+constexpr uint64_t kCapPolls = 2000000ull;   /* the hold's bail cap: a PCIe read a poll is ~1 us,
+                                              * so ~2 s -- gates open within milliseconds */
+constexpr uint64_t kGateMagic = 0x5241442d48495047ull;   /* "RAD-HIPG" */
+
+struct Gate {
+    uint64_t magic = kGateMagic;
+    Slot*    slot  = nullptr;
+};
+
+std::mutex   mu;
+Slot         slots[kSlots];
+unsigned*    pool = nullptr;   /* kSlots words, one cache line apart */
+int          next = 0;
+
+/* The pool is made once, lazily; nullptr on failure. Called with mu held. */
+unsigned* ensure_pool() {
+    if (pool) return pool;
+    void* p = nullptr;
+    const hipError_t e = hipHostMalloc(&p, kSlots * 64,
+                                       hipHostMallocPortable | hipHostMallocMapped);
+    (void)observed("gate_pool_alloc", e, HipUse::Optional);
+    if (e != hipSuccess || !p) return nullptr;
+    pool = (unsigned*)p;
+    for (int i = 0; i < kSlots; ++i) {
+        slots[i].word = (unsigned*)(void*)((char*)pool + i * 64);
+        *slots[i].word = 0;
+        const hipError_t he = hipEventCreateWithFlags(&slots[i].past, hipEventDisableTiming);
+        (void)observed("gate_event", he, HipUse::Optional);
+        if (he != hipSuccess) slots[i].past = nullptr;
+    }
+    return pool;
+}
+
+}  // namespace gates
+
+int n_stream_gate(RadStream s, void** out) {
+    using namespace gates;
+    if (!s || !out) {
+        device_set_error("rad_stream_gate: null or foreign argument");
+        return RAD_E_INVAL;
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    if (!ensure_pool()) {
+        device_set_error("rad_stream_gate: the pinned gate pool could not be made");
+        return RAD_E_DEVICE;
+    }
+    Slot* sl = nullptr;
+    for (int i = 0; i < kSlots && !sl; ++i) {
+        Slot& c = slots[(next + i) % kSlots];
+        if (!c.live) { sl = &c; break; }
+        if (c.past) {
+            const hipError_t q = hipEventQuery(c.past);
+            if (q == hipSuccess) {                   /* its hold retired on its own */
+                c.live = false;
+                sl = &c;
+                break;
+            }
+            clear_sticky(q, HipUse::Poll);
+        }
+    }
+    if (!sl) {
+        device_set_error("rad_stream_gate: no gate slot had completed since it opened (the "
+                         "contract asks a rad_stream_sync between a gate's open and its reuse)");
+        return RAD_E_STATE;
+    }
+    next = (int)((sl - slots + 1) % kSlots);
+    *sl->word = 0;
+    const int rc = brl_hip_gate_hold(sl->word, kCapPolls, (void*)s);
+    if (rc < 0) {
+        device_set_error("rad_stream_gate: the hold kernel failed to launch");
+        return RAD_E_DEVICE;
+    }
+    if (sl->past) {
+        if (!hip_ok("gate_record", hipEventRecord(sl->past, (hipStream_t)s), HipUse::Optional))
+            sl->past = nullptr;   /* the recycle check degrades to the bail cap only */
+    }
+    sl->live = true;
+    Gate* g = new Gate();
+    g->slot = sl;
+    *out = g;
+    return RAD_OK;
+}
+
+int n_gate_open(void* p) {
+    gates::Gate* g = static_cast<gates::Gate*>(p);
+    if (!g || g->magic != gates::kGateMagic) return RAD_E_INVAL;
+    __atomic_store_n(g->slot->word, 1u, __ATOMIC_RELEASE);   /* the card polls this word */
+    g->slot->live = false;   /* the open retires it; its word may still be read for microseconds */
+    g->magic = 0;
+    delete g;
+    return RAD_OK;
+}
+
+int64_t n_gate_room(RadStream s) {
+    return s ? gates::kRoom : 0;
 }
 
 
@@ -3619,6 +3745,9 @@ bool brt_bind_hip(DeviceBackend& ops) {
     ops.stream_create = n_stream_create;
     ops.stream_destroy = n_stream_destroy;
     ops.stream_sync = n_stream_sync;
+    ops.stream_gate = n_stream_gate;
+    ops.gate_open = n_gate_open;
+    ops.gate_room = n_gate_room;
     ops.event_create = n_event_create;
     ops.event_destroy = n_event_destroy;
     ops.event_record = n_event_record;

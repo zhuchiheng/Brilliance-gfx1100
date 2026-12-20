@@ -16257,3 +16257,163 @@ KFD 停用，空闲 98+91W→5+13W，性能全等；② `vm.compaction_proactive
 C1+C2 若同时落地且推导兑现（1.5-2.4 ms + 1.3-1.75 ms），16.45 ms → ~12.5-13.5 ms，
 即 **225 → 275-290 tok/s** 量级——超过当初 400K>200tps 目标的 40%。三者互不正交冲突：
 C1 是提交层、C2/C3 是计算层，可分别独立 A/B。
+## 二百八十六、C1 graph 重放：负结果——提交层在本机没有可回收的成本（2026-12-20 07:50，exp/graph-20261220）
+
+§285 候选①（graph-per-round，估 10-15%）按探针先行流程关闭。
+
+**探针**：`libr4d/isa/graphrate.hip`（现成 11 臂 host 提交成本探针，原为 gfx1201 写，
+纯 HIP 无依赖，gfx1100 直接重编）实测本机（WDDM + AQL 直提交）：
+
+```
+per-op host dispatch        0.53 µs
+45-dispatch pass (host)    23.8 µs
+graph replay vs 45 dispatch 只省 4.2 µs（≈0.09 µs/dispatch）
+graph 重放 floor（graph_floor probe） 1.23 µs —— 与 gate 修复后的普通 launch b2b floor 1.30 µs 相同
+```
+
+**判定**：graph 提交在本机的收益上限 = 每 pass 4.2 µs，而 decode 每步 GPU 侧 16.5 ms、
+kernel 间隙池 §279 测得 ~2.4 ms/step 的大头不在提交队列而在依赖等待
+（exp26 AQL 链式实验 §280-284 同根因：强开 host chain 反而 -1~2%）。
+且 `ctx.cpp:1664-1760` 的 BRILLIANCE_GRAPH_* 门控套件注释里留着历史结论
+「decode 过 graph 时下一个 op 的参数会被破坏」——decode 每步参数变
+（block table、advance positions、KV 页游标），逐节点 hipGraphExecKernelNodeSetParams
+的更新成本会把 4.2 µs 吃穿。**C1 关闭，不做引擎级验证。**
+
+Nibbler 10-15% 估算的适用前提（高提交成本的 Linux+HIP 栈）在本机不成立：
+本机 AQL 直提交已经在 floor。
+
+## 二百八十七、kbench 计时系统修复：brt-hip 补上 stream gate（2026-12-20 07:50，exp/kbench-gate-20261220）
+
+**症状**：本分支上所有 device 计时 either withheld（「the 4.00 MiB read probe measured no rate」）
+或方差 ±20-30%。此前 gemm 探针 60 步 batch 数据被驱动降频稀释，不可用于 A/B。
+
+**根因链**：
+1. kbench 的抗节流设计（sweep 预热 + stream gate 分批）依赖 `rad_stream_gate/gate_open/gate_room`，
+   而 **brt-hip 后端从未实现这三个 op**（ops 表留空）→ gate 全链路静默失效。
+2. read probe 的 range list 用 `RAD_MEM_DEVICE` 分配，而 brt 契约（hip_device.cpp:2918
+   `rk == RAD_MEM_DEVICE → RAD_E_UNSUPPORTED`）**要求 host 可读**——校验循环本身要读列表
+   （「the range list one the host reads too」）→ probe setup 静默短路。
+3. pinned 列表用 `rad_dev_free(…, RAD_MEM_DEVICE)` 释放（kind 不匹配，stderr 连打
+   `freed as kind 0, allocated as kind 1`）。
+4. HIP event 对出现**负时间戳**（实测 -13.86 µs，n=2 小 batch 偶发），read_rate 在 r=0
+   直接 `return -1`，把可重试的偶发当硬失败。
+
+**修复**（全部在本分支）：
+- `win/brt/hip_device.cpp`：n_stream_gate/n_gate_open/n_gate_room——16 槽 hipEventQuery
+  回收环（kRoom=256 launch 上限，cap 2×10⁶ poll ≈2 s），gate kernel
+  `brl_gate_hold`（`win/device/hip_copy.hip` 尾部）1 block 1 thread 有界忙等 host word，
+  `__atomic_store_n(RELEASE)` 开门。
+- `tools/kbench_timer.cpp`：range list 改 `RAD_MEM_HOST_PINNED`（分配/释放 kind 对齐，
+  copy kernel 读 mapped pin 原位，计时等价）；`ms<=0` 改为重试（≤12 轮），仅 sync/rc
+  失败才判死；probe setup 失败加 stderr dbg。
+
+**验证（两连跑全绿）**：
+```
+launch floor: 1.30 µs b2b / 2.26 µs bracketed
+read bw warm/cold: 4MiB 696/386, 16MiB 640/387, 64MiB 506/378, 256MiB 392/391 GB/s
+gemm_nt_q (data/kernels_moe.rkb 匹配行) 84 行全出数，方差 0.7-1.4%，n=14-20
+  例: N=12288 K=2048 i8a8h M=512 = 269.34 µs (min 232.42)
+moe_gemm_q i8a8 20 行全出数（方差 ±20% 为 fixture 合成路由散布，非计时噪声）
+  N=1024 K=2048 token-ord: M=1 185.4 / M=8 346.7 / M=512 1261.0 µs
+  N=2048 K=512 sorted-ord: M=1 106.3 / M=8 210.3 / M=512 787.3 µs
+```
+
+**遗留边界（C2′ 卡点，登记）**：fixture（621 cases，2026-11-19 从
+qwen3.6-35b-a3b-iq8r 容器录）只含 i8a8h 行 case；moe_gemm_w4nl / moe_gemm_iqr /
+mxfp4a8 等 16 行 record-rows 全报「no recorded case of its op」——
+**w4nl 码域对比需要合成 case（新 probe 或从容器重录 fixture），不是 kbench 配置问题**。
+
+**意义**：从这一起，本分支的 kernel 级 A/B 数字可信；此前所有 Windows kbench 计时作废。
+
+## 二百八十七、C2 MoE 码域迁移：三臂同形实测关闭——现役 iqr 就是最快形式（2026-12-20 08:10，exp/graph-20261220）
+
+§285 候选②（MoE 码域迁移，估 8-13%）与 §286 尾部登记的「遗留边界 C2′ 卡点」
+（fixture 无 w4nl/iqr case，record-rows 报 no recorded case）一并了结。
+绕过 kbench，新写三臂直驱探针 `deploy/windows-launchers/probe/moe_w4nl_probe.cpp`
+（rad_kernel_at 拿行、走行自带 hook，构造见后），生产 decode 几何 + 生产形态路由
+（NE=256 TK=8，hot0=100 起每专家 1 行的短 run 带）实测：
+
+```
+形状               M    iqr(现役)   w4nl     i8a8     字节/调用
+S1 N1024 K2048 token  AG256  1     27.3 µs   41.9    227.7    8.04 / 8.25 / 16.25 MiB
+S1                          2     46.2      44.0    497.5
+S1                          4     71.4     107.1    490.9
+S1                          8    126.6     221.3    495.9
+S2 N2048 K512  sorted AG128  1     19.4      46.3    244.7    4.07 / 4.12 / 8.12 MiB
+S2                          2     28.3      53.0    298.1
+S2                          4     44.0     131.6    296.5
+S2                          8     78.8     172.0    327.4
+                            Σ    442.1 µs  817.2   2878.8
+```
+
+**判定：C2 关闭。** 三条理由：
+
+1. **同字节数对手输**：moe_gemm_w4nl 行（r3d_rows.cpp:2452，libhalo w4a8i8 移植，
+   码本 int4 + GEMV≤4行 + LDS staging）与 iqr（u4-mad trellis 计算码本）存储同为 4 bit，
+   iqr 快 1.5-2.4 倍。§285 设想「装载时预展开 int8、内循环纯 dot、解码成本只付一次」
+   ——w4nl 就是这个设计的现成物，**实测不支持「每读付一次解码税」是瓶颈**：
+   iqr S1 M1 有效带宽已打到 287-495 GB/s（gather 形态贴近顶），mad dot 不是指令墙。
+   iqr 行文本（:2395）自证它早就有短 run 专属路径：「a run of one or two rows dots each
+   decoded value's hash with its activation byte」+ PRMT byte-permute（关闭清单 §286 五
+   已记 r3dh_moe_gemv.hip 形态最优）。
+2. **i8a8 臂输在形态不在码宽**：字节 2 倍却慢 8 倍（69-129 GB/s）。行声明（:2439-2440）
+   「16 (or 8) sorted rows per block」——每专家 1 行的 decode 路由下 15/16 是 padding 行
+   重复读，M≥2 起 500 µs 平台全是浪费。**即便未来某容器只有 i8 档，decode 也不该走
+   grouped 16-row 形**；i8a8 fixture 的 185/106 µs「快」是 T%NE 构造把所有行塞进单 run 的
+   假象（与本探针不同形，不可比，§286 尾部那条一并作废）。
+3. **转码路径（C2′）不存在**：容器已是 IQ4R-V4 = iqr 行，转 w4nl 是降级。
+
+**探针要点（复用资产）**：iqr 的 relayout hook 会**逐条校验 trellis 表等于
+mad(index,A,B) 哈希**（r3dh_moe_iqr_layout.cpp:166，不符 -14 RAD_E_FORMAT），
+构造必须按 selftest_util.h:541-545 公式生成表（`h=((st&0xFFFFFF)*A+Bc)&0x3F3F3F3F`，
+四字节和-126）；scale.col 是 f32[1,K/128] 且必须全有限值（:177）。
+libr3d 导出 rad_kernel_count/at（无 rad_init，调用可选）；行结构自带
+launch/scratch/layout/relayout 字段，探针经此直驱，无需 dlsym 具体 kernel 名。
+交叉验证：iqr ΣM1=46.7 µs/对，vs §266 profile「moe_gemm_q 130 µs/call×30」——
+profile 均值含 prefill 大块与 shared 形状，方向一致，无矛盾。
+
+**队列更新**：C1 关（§286）、C2 关（本节）。下一位 **C3 head screen**
+（logits_gemm 10.2% 池，先钉 row_topk 口径分歧 414.8 µs vs 0.14 ms），然后 C6 阶梯表。
+
+## 288. logits「640 vs 977」悬案的机制判决：共享 GPU 的时钟墙（2026-12-20，C3 收官）
+
+**动机**：§277 时代留下矛盾——standalone logits_probe 在同一 kernel、同一布局上跑到
+620-650 µs/call（793-831 GB/s），而 400K decode 引擎里 profile 表报 927-977 µs（晚期窗口
+31 步差分甚至 1699 µs）。旧注释判定「损失在 kernel 内部」（logits_probe.cpp:3-4），本轮推翻。
+
+**测量基建**：`_kvfull-prof.yaml`（prod 副本 + profile-ops: true）前台起 exp29 协议
+6×400K。两个必须先立的方法论警告：
+
+1. **profile-ops 表自带同步膨胀**：该跑 70.1 ms/step（无 sync 引擎 16.2 ms）——us/call
+   列含 device-event 对与 lane 气泡，只能用于**排序**，不能与 standalone 比绝对值。
+2. **表是从启动起累计的**：每 ~2547 行一张，取相邻两张的 (Δtotal_ms)/(Δcalls) 才是当期值。
+   晚期 31 步差分出 logits #1539 = **1699 µs**——比均值还高 74%，这是持续满载下的
+   功率墙最深处。
+
+**probe2 机制判别**（deploy/windows-launchers/probe/logits_probe2.cpp，M=8 WMMA 档）：
+
+| 模式 | med µs/call | 判别 |
+|---|---|---|
+| b2b（40 连发一 event 对） | 689 | 基线 |
+| solo（每次 sync 单测） | 672 | **A 流水红利不存在**（solo≈b2b） |
+| sleep 100 µs | 662 | 短空闲无损 |
+| **sleep 16 ms** | **965** | **B 时钟/功耗爬升坐实：+44%，且 965 ≈ 引擎均值 977** |
+| pollute 100 MB D2D | 737 | L2 冲刷轻度 |
+| pollute 300 MB D2D | 910 | **C L2 污染也为真：+32%** |
+
+**结论**：引擎里 logits 的「变慢」是 **B+C 的物理叠加**——logits 调用间隔里 GPU 在跑
+moe/attn/KV，（a）整卡持续满载触发功耗/时钟下探，（b）L2 被邻居流量冲走、Y 写回还要
+逐出脏行。kernel 本身没有明显问题：solo 672 µs = 805 GB/s ≈ 纯流式读 887 GB/s 的 91%。
+§277 的「损失在 kernel 内部」是误判——528 GB/s 是引擎物理条件，不是布局或算法缺陷。
+
+**⑨ 判决：关闭，不做**。任何 kernel 重写（更激进的 unroll/双缓冲/预取）都无法绕开共享
+GPU 的时钟墙与 L2 竞争；唯一真杠杆是**减 logits 读流量**（i8 head→i4，480 MB→240 MB），
+收益上限 ≈1.5% step time，代价是 logits 精度——不值得。gemm_nt_q 的 41→77 µs 膨胀同因。
+
+**副产品**：⑧-era 的 profile 表若引用绝对 us/call 需标注 sync 膨胀；C 系列 head screen
+至此收官（C1 §286、C2 §287、C3 本节），剩余只有 C6 阶梯表。再往上 decode 只剩接受率
+与硬件两件事。
+
+**处置**：prof 实例（harness 前台 job）已停；生产引擎 09:13 经计划任务路径恢复。
+probe2 留在 probe 目录，libr3d 真实路径是 `build-win/hip/radiance_home/kernels/libr3d.dll`
+（旧 probe 头注里的路径是错的，argv[1] 必须显式传）。
