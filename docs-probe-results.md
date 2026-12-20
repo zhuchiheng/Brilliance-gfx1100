@@ -17131,3 +17131,147 @@ C1 判负（§286：graph replay 只省 4.2 µs ≈ 0.09 µs/dispatch，逐节�
 - **探针判负跨天复现**（§287 12-17 vs 本节 12-20，±1 µs）⇒ 判负不是单次噪声。
 - **生产引擎 PID 37584 全程未停**（用户约束），本节所有生产侧数字都取自它的 `/metrics` 与 `/stats`。
 - 本节追加后 `docs-probe-results.md` 17133 行 / 949514 B / **CR count = 0**（纯 LF，UTF-8 无 BOM）。
+
+## 295. C4-(b) qkv 融合实测判负：省 0.224 ms/step = 1.36%，不到 1 ms 判定线（2026-12-20，exp/c4-qkv-20261220）
+
+§290 的候选表里 C4（融合族）只剩 (b) 未落地：把同层同 M/K/group 的 `attn_qg` + `attn_k` + `attn_v`
+三条 `gemm_nt_q` 融成一条 `gemm_nt_q_multi`。arch 侧**已经全接好**，只缺 libr3d 的 row。
+本节用探针把这个融合的成本**在动 libr3d 之前**量掉。
+
+### 一、arch 侧全通、唯一缺口是 libr3d 的 row
+
+- schema 有：`abi/rad_op_schemas.h:948` `"gemm_nt_q_multi"` —— "up to five gemm_nt_q at one M, K,
+  group and dtype in one launch"。
+- arch 有：`arch/common/rad_block_attn_gated_q.h:126 rad_op op_qkv_multi = 0;`、
+  `:127 static constexpr int64_t kMultiMaxM = 16;`、`:521-523` 注释（M <= kMultiMaxM 且无 LoRA 时
+  融 qg/k/v，否则保留三条声明）、`:533 rad_op_declared(b, "gemm_nt_q_multi")`、
+  `:540 const int64_t m_hi = g.max_tok < kMultiMaxM ? g.max_tok : kMultiMaxM;`、
+  `:549 op_qkv_multi = rw(b, o, { w.h.q8, w.h.s8 }, { w.qg, w.k, w.v });`
+  （**两个激活操作数共享、三个权重操作数**）、step 侧 `:1002-1003
+  else if (op_qkv_multi && T <= kMultiMaxM) RAD_ISSUE_N(c, op_qkv_multi, T,`。
+- **缺口**：`libr3d/*.hip` 与 `libhalo/*.hip` grep `gemm_i8_kpar_multi|gemm_nt_q_multi|gemm_i8a8_multi`
+  **各 0 命中**。而 `core/build/rad_builder.cpp:1018-1028 Builder::op_declared` 要求
+  `reg_.code_device() >= 0` 时 `reg_.rows_for(op)` 非空 ⇒ **有 schema 无 row ⇒ 恒 0 ⇒ 融合永不请求**。
+  profile 里 `gemm_nt_q_multi` **0 行**，与此吻合。
+- 移植量：libr4d 已有完整形态（`libr4d/r4d_gemm_i8a8.hip:683-691 struct I8KparSlices`、
+  `:693-710 gemm_i8_kpar_multi_kernel(I8KparSlices S, uint32_t cols, uint32_t M)`、
+  entry `:1387-1450`、row `libr4d/r4d_rows.cpp:5082 ROW_DEV_NOTUNE("gemm_i8a8_multi_m16","gemm_nt_q_multi",...)`）。
+  但它的 body 依赖 `Stage8`/`frag_*`/`i2v`/`f8v`（`libr4d/r4d_fp8_wmma.h:49-50`），libr3d 没有；
+  multi hooks 在 `kernelcommon/rad_gpu_fp8_layout.h:427-485` 被 `#if RAD_FP8L_IS_R4D`（`:361`）包住，
+  `libhalo/halo_fp8_layout.cpp` 的 `IS_R4D 0` 拿不到。生产 row 是
+  `gemm_nt_q_i8a8_halo_m16`（`libr3d/r3d_i8_gemm_rows.h:93-103`），entry `r3dh_rad_gemm_i8a8_m16`
+  （`libr3d/r3dh_gemm_i8a8.hip:839-851`）调的 `i8_nt_m16` **只收单个 (a,as,b,bs,y)** ⇒ multi 要新函数。
+  最省写法 = `blockIdx.z` 当 slice、每 slice 跑自己的 `i8_nt_m16` body（~40 行 wrapper + 逐 slice `law_sk`）。
+
+### 二、收益的两项，以及它们的量级差
+
+qkv 家族的实测占比（`E:\software\radiance-qwen4\_prof.err.log` 的 5 个**累积** dump，
+行 321/1651/2981/4311/5641；步数标记 `dflash_couple_propose` cumulative = 7,15,23,31,39 ⇒
+每窗口 8 新步、首窗 10 步。解析脚本 `E:\software\radiance-qwen4\qkv-audit.py`）：
+
+| 口径 | qg | k | v | 合计 | % of 16.45 |
+|---|---|---|---|---|---|
+| window 1（10 步，含 prefill 尾） | 2735.2 us | 454.1 | 519.6 | 3708.9 us | 22.55% |
+| **window 5 delta（8 步，稳态）** | 764.9 | 300.4 | 465.1 | **1530.4 us** | **9.30%** |
+
+**有 attn_qg 的 target block = 3,7,11,15,19,23,27,31,35,39，共 10 个**（不是 9 个——
+`attn_k/v/q/qg` 不是 op 名，是 `gemm_nt_q` 行里的权重名，按 op 名 grep 得 0 行）。
+
+- **发射项（确定）**：10 block × 3 = 30 launch/step → 10 = **省 20**。× 实测地板 4.14 µs =
+  **0.083 ms/step = 0.50%**。**低于 §272 的噪声地板 1.3%（基线自身极差 0.21 ms）。**
+- **occupancy 项**：`attn_k`/`attn_v` 的 N=512 ⇒ grid = ceil(512/128) = **4 blocks = 48 CU 的 8%**。
+  合成 N=9216 ⇒ 72 blocks。先前按异族外推估 0.699 ms = 4.25%。
+
+### 三、判决性实测：给探针加 6 个 shape，不动 libr3d
+
+`deploy/windows-launchers/probe/i8v_probe.cpp` 的 shape 表（`:127-153`）是硬编码的，但 **N 是自由变量**
+⇒ 加 6 行 `qkv-occ N=512/1024/2048/4096/8192/9216`（全部 K=2048、M=8、group=128、i8a8h）就能
+在**同一 kernel、同一 K** 上直接量 occupancy 曲线。这正是表里原有一组
+`1MiB wide-short / 1MiB narrow-tall / 2MiB tall / 2MiB wide / 4MiB tall / 4MiB wide`
+（`:140-146`，注释「same 1 MiB and 2 MiB of weight at two shapes: how much is the grid, not the bytes」）
+缺的那一段：**K 固定、N 从 512 扫到 9216**。
+
+实测（`qkv_occ.log`，device = `AMD Radeon RX 7900 XTX (gfx1100), 48 CU`）：
+
+| N | MiB/call | us/call | GB/s | grid | % of 48 CU |
+|---|---|---|---|---|---|
+| 512 | 1.00 | 10.9 | 90 | 4 | 8% |
+| 1024 | 2.00 | 12.5 | 156 | 8 | 17% |
+| 2048 | 4.00 | 13.8 | 283 | 16 | 33% |
+| 4096 | 8.00 | 13.5 | 579 | 32 | 67% |
+| 8192 | 16.00 | 17.4 | 898 | 64 | 133% |
+| 9216 | 18.00 | 16.8 | 1045 | 72 | 150% |
+
+**关键读数：N=512 → N=9216 权重 ×18、时间只 ×1.54（10.9 → 16.8 µs）**
+⇒ **N=512 的 10.9 µs 里约 9.9 µs 是与 N 无关的固定成本**（launch 4.14 µs + grid 太小压不满 48 CU）。
+**N=9216 比 N=8192 还快 0.6 µs**（16.8 vs 17.4）——72 blocks 压满 48 CU 的效应，已含在下面的账里。
+
+**fused 代理成立**（两条独立核）：① 9216×2048 = 18 MiB = 8192×2048(16 MiB) + 512×2048(1) + 512×2048(1)；
+② libr4d 的 `gemm_i8_kpar_multi_kernel` 用 `S.end[s]` 切 block 区间 ⇒ fused grid =
+ceil(8192/128)+ceil(512/128)+ceil(512/128) = 64+4+4 = **72 blocks**，与单权重 N=9216 完全一致。
+
+**C4-(b) 的账（探针口径，无同步放大）**：
+
+```
+每 block 分离：N=512 (10.9) + N=512 (10.9) + N=8192 (17.4) = 39.2 us
+每 block 融合：N=9216 (16.8)                              = 16.8 us
+省            22.4 us/block × 10 block = 224 us/step = 0.224 ms = 1.36% of 16.45
+```
+
+**对照 §290 判定线（每步省 ≥ 1 ms 才值得扩面）：0.224 ms 差 4.5 倍 ⇒ 不到线，判负。**
+
+### 四、为什么先前外推的 0.699 ms 高了 5 倍
+
+外推用的是「N=512 的 47 µs 里 41× 是 latency 界」这条推理，把低 occupancy 当成**带宽损失**。
+实测说不是：**N=512 慢不是因为读得慢，是因为 4 个 block 根本填不满 48 个 CU，
+而那 10.9 µs 的大头是压不满的固定开销**。融合把 4 个 block 变成 72 个确实有效，
+但有效的那部分只有 22.4 µs——**因为 N=8192 的 17.4 µs 已经跑到 898 GB/s，贴着 HBM 887 的顶**。
+⇒ **融合救不了本来就贴顶的那条**，只救得了两条 1 MiB 的小权重。
+
+### 五、交叉验证（探针绝对值可信）
+
+| | 探针 | 引擎 profile（稳态） | 比值 |
+|---|---|---|---|
+| N=512 / attn_k | 10.9 µs | ~30 µs/step | 2.75× |
+| N=8192 / attn_qg | 17.4 µs | ~75 µs/step | 4.31× |
+
+`i8v_probe.cpp:3-5` 原文：「the engine's per-op profile synchronises around every launch
+(`core/runtime/ctx.cpp:905`), so its absolute times are inflated (~2.5x)」⇒ **2.75× 与 2.5× 吻合**，
+探针绝对值可信。口径警告：探针是 32 连发 hipEvent 中位（批内重叠），引擎是逐 launch 计时；
+两臂同口径 ⇒ **比值可信、绝对值偏乐观**。
+
+### 六、漏算项核查（都小）
+
+- dflash 侧：`attn_k`/`attn_v` 同 N=256 ⇒ 可两两融合，5 block × 1.5 = 7.5 对/步，
+  省 1 launch × 4.14 µs × 7.5 = **31 µs/step = 0.031 ms**，可忽略。
+- 共享激活：`w.h.q8` + `w.h.s8` 只读一次（省 2 次重复读），但 M=8 × K=2048 = **16 KB vs 权重 18 MiB**，可忽略。
+- scale 操作数：N=8192 256 KB + 2×16 KB = **288 KB vs 18 MiB = 1.6%**，可忽略。
+- M 覆盖：decode M=8，`kMultiMaxM = 16` 覆盖。
+
+### 七、C4 全族的处置
+
+| 子项 | 状态 |
+|---|---|
+| (a) norm/RoPE/cache-write 折叠 | **已在生产**：`qkv_norm_rope_kv_store` 7.5 call/step，1.4%（仅 dflash.blk.{0..4}） |
+| (b) qkv 三投影融合 | **本节判负**：0.224 ms = 1.36%，不到 1 ms 线 |
+| (c) hc persistent mix | **已在生产**：`hc_write_read` 54.6 call/step，3.1%。残差 25 `hc_write`/step 是**链头**（8 条链无 prev write 可折）⇒ 结构性不可再折（`rad_block_hc.h` 与 `r3d_rows.cpp` grep `hc_read_write|"hc_wr|read_write` **零命中**） |
+
+**⇒ C4 关闭。** 与 §272 九一致：「合并 launch」这条路的真实收益一直被层间串行依赖与小权重的
+固定成本两头夹住。
+
+### 八、可复用资产
+
+- `deploy/windows-launchers/probe/i8v_probe.cpp` +6 个 `qkv-occ` shape（**任何「固定 K、扫 N 的
+  occupancy 曲线」都能这么量，不动 libr3d、不重编引擎、不停引擎**）。
+- 编译命令必须用 SDK 工具链（系统 ROCm 6.4 链 amdhip64_6，生产 libr3d.dll 导入 amdhip64_7 ⇒
+  `RAD_E_DEVICE(-15)`），并加 `-Wno-format-extra-args -Wno-deprecated-declarations`
+  （否则 clang 的 warning 走 stderr，PowerShell 报 exit=-1）。
+- `E:\software\radiance-qwen4\qkv-audit.py`：解析累积 dump、按权重名归族、出稳态/首窗两口径。
+
+### 九、构建纪律（本节用到）
+
+**build 不用停引擎**：ninja 直接链到 TARGET_FILE（`build-win/hip/build.ninja:9880`
+`build radiance_home/kernels/libr3d.dll: HIP_MODULE_LIBRARY_LINKER__libr3d_RelWithDebInfo`，
+`:9889 TARGET_FILE`），无 temp+rename ⇒ 对锁定的目标会失败；**解法 = 先 `Move-Item` 改名 → ninja
+链新的**，引擎继续跑旧 inode（实测通过，生产引擎 PID 37584 全程未停）。
+**measure 必须停**（重启走计划任务）。链接耗时 373 ms。
