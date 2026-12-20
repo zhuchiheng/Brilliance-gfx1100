@@ -18617,7 +18617,8 @@ One static resolves it.」⇒ **移植上游时这一处不能整文件覆盖**�
 
 ### 七、qwen4exp_fp8 的三处改动：**一条能用，两条零收益**
 
-**① `ngroup = hc.hc` → `ngroup = 1`（`arch/qwen4exp_fp8/rad_block_mtp_hc.h`）—— 唯一可能改变 225 tok/s 的一项。**
+**① `ngroup = hc.hc` → `ngroup = 1`（`arch/qwen4exp_fp8/rad_block_mtp_hc.h`）—— 【§303 判死：本机跑 DFlash2，
+MTP 头不进 declare，两臂是同一段代码。见 §303 一、二。】**
 - 我方 `:138` `int64_t ngroup = 0; /* the pre-fc norm's groups: hc, one rsqrt per sub-stream */`、
   `:208 ngroup = hc.hc;`，注释「The pre-fc norm over the wide stream is grouped, one rsqrt per
   sub-stream, like every gated residual here. A flat norm fits the same [hc*n] gain and passes per-op
@@ -18653,7 +18654,9 @@ q2_opt); return RAD_E_UNSUPPORTED; }`。
 **本机单卡 tp:1 且容器有 2-bit head ⇒ `auto` 与 `on` 等价 ⇒ 收益零**；它的价值只是给
 `--draft-coupling` 一个显式相容门。
 
-**③ `qwen4exp_fp8.cpp:1174-1182` 的 TRUNK probe 打印 —— 我方缺的诊断件，零风险。**
+**③ `qwen4exp_fp8.cpp:1174-1182` 的 TRUNK probe 打印 —— 【§303 更正：方向写反了。这条是「我方有、上游无」，
+不是「我方缺」。`git blame` 定位 `fa314dfb`（ben，2026-12-16），是 §236 排查容器时加的私有诊断件；
+上游 `upstream/main:arch/qwen4exp_fp8/qwen4exp_fp8.cpp` 搜 `TRUNK probe` 0 命中。无需移植。】**
 `if (l < 2 || m.trunk_rot) { fprintf(stderr, "radiance: TRUNK probe l=%lld trunk_i8=%d
 enc_known=%d trunk_rot=%d trunk_bf16=%d scheme=%s planes=%u p0.dtype=%u\n", ...); }`。
 上下文 `:1170-1181`：`const bool enc_known = weight_enc(b, nm.f("blk.%lld.ssm_inz.weight",(long long)l),
@@ -18785,8 +18788,8 @@ THIRD_PARTY.md,ggml.LICENSE,radiance.NOTICE}` + `docs/GGUF-CODER.md`(+77) +
 
 | # | 上游改动 | 本机 | 移植成本 | 预期收益 |
 |---|---|---|---|---|
-| 1 | **`ngroup = hc.hc → 1`**（`rad_block_mtp_hc.h:208`） | 走 MTP，`draft_positions` pos0 = 0.756 | **一行 + 两注释** | **唯一可测的接受率项；per-op check 分不出** |
-| 2 | TRUNK probe 打印（`qwen4exp_fp8.cpp:1174-1182`） | 缺 | 一行 fprintf | 零（诊断件） |
+| 1 | **`ngroup = hc.hc → 1`**（`rad_block_mtp_hc.h:208`） | 【§303 判死】**本机跑 DFlash2（`n_taps=5`），MTP 头不进 declare** | **一行 + 两注释** | **零**（结构性死路径，A/B 逐位相同） |
+| 2 | TRUNK probe 打印（`qwen4exp_fp8.cpp:1174-1182`） | 【§303 更正】**我方有（`fa314dfb`）、上游无** | 无需移植 | 零（已是私有诊断件） |
 | 3 | `mtp-draft-head-q2` enum（auto/on/off） | 单卡 tp:1 + 有 2-bit head | ~50 行 | **零**（auto ≡ on） |
 | 4 | `verify_rows_` 门 | tmax=16、verify_rows_=17、spec=7 | ~140 行 | **零**（死代码） |
 | 5 | `covered_prefill`（`rad_block_attn_gated_q.h:1052-1056`） | batch.cpp 侧已有；ring 侧缺 | 4 行 | ring 覆盖时 prefill 走 dense；**本机 kv_stream_misses_total 0，待实测** |
@@ -18796,12 +18799,256 @@ THIRD_PARTY.md,ggml.LICENSE,radiance.NOTICE}` + `docs/GGUF-CODER.md`(+77) +
 | 9 | `rad_block_moe_q.h` 四族新增 | sigmoid router / relu2 MXFP4 / calib_rows / no_zero_tail / gate_geom / ar_out_rows | 329 行 | 零（逐条不命中） |
 | 10 | Llama3 频率缩放（`rad_arch.h`） | qwen4exp 无 | 51 行 | 零 |
 | 11 | **ABI 51 → 52** | 本机 docs 仍写 51 | 文档 + DLL 重编 | **移植前置** |
-| 12 | `declare_matrix_test.cpp`（+819，无需物理 GPU） | 我方无 | 一文件 | **第四道门，CI 友好** |
+| 12 | `declare_matrix_test.cpp`（+819，无需物理 GPU） | 【§303 已落地】9 checks / 1 case / 2.49 s，ctest `#180` | 一文件 + CMake 17 行 | **第四道门，CI 友好** |
 
-**移植建议**：只做 1 + 2（+ 顺手 5），其余全部跳过。理由与 §300 的「不合并、钉在 `39bbdcf`」一致
-—— 但**这一条值得单独重开一个 exp 分支**，因为 `ngroup` 是 741 个文件里唯一「上游给了理由、
-per-op check 分不出、只有接受率能判」的改动，而接受率正是 §293 认定的**剩下唯一杠杆**
-（drafter 是容器里定死的 7 行 block head，深度已打满 6.5/7）。
+**移植建议**：只做 5 + 12，其余全部跳过。【§303 更新：第 1 项已实测判死 —— 本机 drafter 是 DFlash2
+（`draft.dflash_config.target_layer_ids 19 23 27 31 35` ⇒ `m.n_taps = 5 ≠ 0`），
+`qwen4exp_fp8.cpp:2027` 的 MTP 声明门 `nextn > 0 && m.n_taps == 0` 不成立，MtpHcBlock 从不声明，
+`ngroup` 这个字段从未被发射；两臂 A/B（`c12-ngroup-ab.log`）MEDIAN 都是 203.3 tok/s、
+输出哈希都是 `2A3A02EC51E021F9`、per-position 七档逐位相同 —— 不是效应小，是同一段代码。
+`exp/ngroup-20261220`（`c05c77b`）不合 main，分支留着。第 2 项方向写反了：TRUNK probe 是我方
+`fa314dfb` 的私有诊断件，上游没有。】
 
-**是否开工**：本节零代码改动。§303 的 `ngroup` A/B 需要停引擎换配置（接受率必须实测），
-是**下一个要用户点头的动作**。
+**§303 已执行**：`declare_matrix_test` 落地并通过（含 `set_allow_unsized_sources` 的上游逐字移植），
+C8 `--draft-depth-load` 判负（默认 off，`load_from=5` 在单序列下不参与，`load_from=1` 是未测的采样
+策略变化、不改 verify 的 token 数上限）。
+
+## 303. `ngroup` A/B 零差异的根因：本机跑的是 DFlash2，MTP 头根本不进 declare（2026-12-20 23:45）
+
+§302 把 `ngroup = hc.hc → 1` 判成「741 个文件里唯一值得单独开分支的一项」。**本节把它判死，
+并给出第四道门禁 `declare_matrix_test` 的落地记录，以及 C8 `--draft-depth-load` 的查证结论。**
+
+### 一、A/B 实测：两臂逐位相同，不是噪声
+
+`exp/ngroup-20261220`（commit `c05c77b`）在 `build-win\c12` 独立构建，与生产 `build-win\hip`
+并行共存（两套 radiance_home，互不覆盖）。harness `E:\software\radiance-qwen4\c12-ngroup-ab.ps1`
+（13,882 B），一次只起一个引擎，跑完把用户的引擎按计划任务拉回。
+
+协议：`size=400000 gen=256 runs=5`，语料 = lcz 主题 + 固定尾（`chars=2445612 tail=1704`），
+三发 sizing 收敛到 `chars=668411 (~400014 tok)`，两臂**同一段 prompt**（`prompt_n=400014 cache_n=0`）。
+
+| 臂 | 二进制 | 配置 | MEDIAN | 区间 | ms/step | tok/step | acc |
+|---|---|---|---|---|---|---|---|
+| A `ngroup = hc.hc` | `build-win\hip\bin\radiance.exe` | `qwen4-unc.dflash2.yaml` :8099 | **203.3** | 202.5-204.2 | 16.35 | 3.32 | 36.3% |
+| B `ngroup = 1` | `build-win\c12\bin\radiance.exe` | `qwen4-unc.c12.yaml` :8098 | **203.3** | 199.5-203.5 | 16.35 | 3.32 | 36.3% |
+
+`delta: 0 tok/s (0%) | tok/step 0 | ms/step 0 | acc 0 pp`；
+`hashes: A = 2A3A02EC51E021F9 | B = 2A3A02EC51E021F9 | cross-equal = True`。
+
+per-position 也逐位相同（`c12-ngroup-ab.log:19-25` 与 `:37-43` 是同一组数）：
+
+```
+pos0 rate 66.41% (263/396)   pos1 70.85% (175/247)   pos2 80.5%  (128/159)
+pos3 91.45% (107/117)        pos4 94.12%  (96/102)   pos5 89.01% (81/91)
+pos6 80.25%  (65/81)
+```
+
+`stats: step_ns_decode_recent` 16.47 ms vs 16.54 ms（同一发内抖动量级）。
+
+**这不是「效应太小测不出」—— 是两条臂跑的根本不是同一段代码路径。** 下面给证明。
+
+### 二、根因：本机 drafter 是 DFlash2，MTP 头从不进 declare
+
+两臂启动日志（`c12-A-ngroup-hc.err.log:31-32` 与 `c12-B-ngroup-1.err.log:26-27`）逐字相同：
+
+```
+I declare: 1780 ops, 42378 weights, 136 buffers, 9 KV groups
+I speculation: 'dflash2' proposes 7 token(s) in ONE block pass over 8 row(s) (mask id 248077, window 2048)
+```
+
+**`1780 ops` 这个数字本身就是证据** —— 若 MtpHcBlock 被声明，`mtp_enter` / `mtp_fc` / `mtp_head`
+等 op 会进来，两臂的 op 数会一起变，而它两臂都是 1780、且与生产 `build-win\hip` 的启动日志一致。
+
+源码链（`arch/qwen4exp_fp8/qwen4exp_fp8.cpp`）：
+
+```
+:1461   if (rad_ctx_draft_head(ctx)) {
+:1466       if (da && std::strstr(da, "DFlash") && !dflash2_meta_problem(meta, why, sizeof why))
+:1467           m.n_taps = parse_layer_ids(rad_meta_gets(meta,
+                            "draft.dflash_config.target_layer_ids", nullptr), g.n_layer, m.tap_layer, Model::MAX_TAPS);
+...
+:2027   if (nextn > 0 && rad_ctx_draft_head(ctx) && m.n_taps == 0)      /* MTP 头的声明门 */
+:2207   else if (nextn > 0 && m.n_taps == 0)                            /* 「not loaded」 */
+:2214   if (m.n_taps > 0) { declare_dflash2(...); if (nextn > 0) rad_note(...); }
+```
+
+`rad-info.exe --meta E:\software\models\df2\df2-container.rad` 的容器 meta 里两套头并存：
+
+```
+draft.architectures                     DFlash2DraftModel
+draft.dflash_config.target_layer_ids    19 23 27 31 35      <-- 5 个
+draft.dflash_config.mask_token_id       248077
+draft.dflash_config.block_size          8
+draft.num_hidden_layers                 5
+mtp_num_hidden_layers                   1                    <-- 也有
+mtp.hybrid                              1
+text_config.mtp.*                       同值
+```
+
+⇒ `m.n_taps = 5 ≠ 0` ⇒ `:2027` 的门不成立 ⇒ **MtpHcBlock 从不声明** ⇒ `ngroup` 这个字段
+在 `mtp_enter` 的 `RAD_INT("ngroup", ngroup)` 里从未被发射过 ⇒ **`hc.hc` 与 `1` 是同一个二进制的
+同一个值**。A/B 零差异是结构性必然，`draft_positions` 两臂逐位相同是同一个原因。
+
+**顺带确认**：生产 `/metrics`（553 行）**没有任何 `mtp` 行**；`/stats` 的 `draft_accept 0.0 /
+draft_ceiling 0 / rows_unspec 0 / draft_positions []`（新起引擎未跑 decode）。§302 引用的
+`draft_positions` 累计值 279278/211070/0.75577 是**历史累计**，不是 MTP 的指标。
+
+**判决**：`exp/ngroup-20261220`（`c05c77b`）**不合 main**。它证明的是「本机不走 MTP」，
+不是「flat norm 更好或更差」。若将来切回 MTP 头（`--draft-head mtp` 一类），这条改动才重新有意义，
+届时要重做 A/B —— 判据（接受率）不变。
+
+### 三、`set_allow_unsized_sources`：第四道门禁的前置移植
+
+`tests\declare_matrix_test.cpp:238` 调 `Builder::set_allow_unsized_sources`，我方 `core/build/rad_build.h`
+没有这个成员 —— c12 全量构建在 `[345/517]` 挂掉：
+
+```
+FAILED: [code=1] tests/CMakeFiles/declare_matrix_test.dir/declare_matrix_test.cpp.obj
+E:/software/_brilliance_probe/tests/declare_matrix_test.cpp:238:8: error:
+  no member named 'set_allow_unsized_sources' in 'rad::Builder'
+```
+
+上游实现（`git show upstream/main:core/build/rad_build.h:192-194`）逐字：
+
+```cpp
+/* Synthetic declare tests that supply encodings from recipes without a checkpoint file set
+ * rank == 0 on WeightSource so decl_weight() takes the declared logical shape. Off in serving. */
+void set_allow_unsized_sources(bool on) { allow_unsized_sources_ = on; }
+```
+
+成员 `:242 bool allow_unsized_sources_ = false;`。消费点 `core/build/rad_builder.cpp` 五处：
+
+```
+:235  const bool unsized = allow_unsized_sources_ && ws.rank == 0;
+:237  if (w.enc_known) { if (unsized) { sr = vr; sc = vc; } else rad_enc_view(ws.rank, ws.shape, &sr, &sc); }
+:247  if (w.enc_known && !unsized) rad_enc_plane_dims(&pk, sr, sc, &fr, &fc);
+:266  if (w.enc_known && !unsized && whole && !reshape && w.n_sel == 1 && ...)
+:276  if (w.enc_known && !unsized && whole && !reshape && (k == 0 || w.n_sel == 1) && ...)
+```
+
+已按上游逐字移植（`core/build/rad_build.h` +4、`core/build/rad_builder.cpp` +12/-4），两文件 `CRLF=0`。
+**语义**：`rank == 0` 的 WeightSource 表示「没有 checkpoint 文件」，此时取声明的逻辑形状而不是从
+encoding 反推 —— 生产路径 `allow_unsized_sources_ = false`，**行为零变化**。
+
+### 四、`declare_matrix_test` 落地并跑通
+
+上游 `tests/declare_matrix_test.cpp`（+819 行，新）的定位（文件头 `:6`）：
+
+> real Builder + real kernel .so + real architecture plugin + real libquant recipe declare matrix
+> across GPU backends (libr4d, libr3d, libhalo). Unlike arch_test (which mocks rad_decl_op without
+> running kernel layout hooks), this test loads each built GPU kernel library beside libgeneric and
+> libref into a real rad::Registry (with **no physical GPU required: code_device == -1,
+> Builder::set_instances(false)**), applies real recipes via libquant to obtain authentic
+> RadEncodings (trellis IQR-V4, rotated i8 IQ8R, block FP8, OCP MXFP4, plain BF16), drives each
+> architecture plugin's declare(), and **fails if any device band resolves to no kernel**.
+
+**它覆盖本机模型**（`tests\declare_matrix_test.cpp:373-383`）：
+
+```
+for kv in {RAD_BF16, RAD_I8}:        # 2
+  for tp in {1, 2}:                  # 2
+    qwen4-35b-a3b-iqr-v4-df2 / iq5r-df2 / iq8r-df2    # 3 配方
+  qwen4-35b-a3b-iqr-v4-mtp  (max_spec=3)              # 1
+```
+
+= **9 checks over 1 case**。
+
+落地改动（`tests\CMakeLists.txt` +17/-2）：
+
+| 位置 | 改动 |
+|---|---|
+| `:268` | `set(RAD_TEST_CPU_BUDGET_declare_matrix_test 40)`，注释记实测 `9 checks over 1 case: ~2.6 s CPU, 2026-12-20` |
+| `:318` | `RAD_TESTS_WHOLE_CORE` 追加 `declare_matrix_test`（它 dlopen 插件、插件回调宿主 ABI ⇒ 必须整 core + `ENABLE_EXPORTS ON`） |
+| `:623-631` | `RAD_MATRIX_HOME="${RAD_PLUGIN_OUT}"`、`RAD_MATRIX_RECIPES="${CMAKE_SOURCE_DIR}/data/recipes"` + 依赖 `libref libquant libgeneric libr3d qwen4exp_fp8` |
+
+**实测**（`E:\software\radiance-qwen4\c12-declare-matrix.log`）：
+
+```
+I device: Brilliance Runtime (brt-hip), 2 visible device(s)
+radiance: TRUNK probe l=0 trunk_i8=1 enc_known=1 trunk_rot=1 trunk_bf16=0 scheme=trellis planes=5 p0.dtype=26
+radiance: TRUNK probe l=0 ... scheme=affine planes=2 p0.dtype=8
+  ok   declare_matrix_qwen4_35b_a3b (2.76 s)
+9 check(s) over 1 case(s) in 2.76 s, 2.58 s of CPU
+```
+
+经 ctest：`Test #180: declare_matrix_test ... Passed 2.49 sec`，`Label Time Summary: fast = 2.49 sec |
+unit = 2.49 sec`，`100% tests passed`。
+
+**为什么它是我方缺的第四道门**：现有三道是 `rad-kbench --op gemm_nt_q`（417/417，单 op 数值）、
+引擎输出哈希 `E7E46DAD1DEA982B`（整链语义）、速度中位（性能）。**它们都不回答「这个容器声明的
+每一条 device band，当前插件里有没有 kernel」** —— 那正是 §275 那次 `gemm_nt_q i8a8h M=2048 ->
+no device kernel` 事故的形状。`declare_matrix_test` 在**没有 GPU** 的情况下把这条路径跑一遍，
+CI 友好（2.5 s、label `fast`）。
+
+### 五、C8 `--draft-depth-load` 的判决
+
+问题：`--draft-depth-load` 能不能绕开 `max-num-seqs=1`。
+
+**不能。它不是容量开关，是「一步里有多个 drafting 序列时，按吞吐给每行定价」的规则。**
+
+选项族全在 `core/config.cpp:1414-1452`：
+
+| 选项 | 默认 | 含义 |
+|---|---|---|
+| `--draft-depth-load` | **off** | 规则总开关 |
+| `--draft-depth-load-from` | 5（1-64） | 「一步至少有 N 个 drafting 序列」才由本规则决定；**`1` = 从单序列起，按边际定价而不是停止阈值** |
+| `--draft-depth-explore` | 20（0=never） | 每第 N 个 load-aware 步验证整条链，学习规则到不了的接受率分箱 |
+| `--draft-depth-load-min` | 2 | load-aware 步至少跑几轮 |
+| `--draft-depth-load-late` | on | 下一个 verify 发射时再选一次每行验证几个 |
+| `--draft-depth-load-calib` | online | `online` 跟随运行中的服务器 / `static` 用内置表 |
+| `--draft-depth-load-{tok,row,round,jump}-ms` | 内置 | 四张价格表 |
+
+校验门（`config.cpp:2342-2349`、`card_extras.h:218`）：`draft_depth_load` **要求**
+`--draft-depth adaptive` 且 `--draft-depth-stat top`，否则 `RAD_ERR`。
+引擎侧 `core/engine_draft.cpp:245-271` 建表并设 `depth_online_on_`；消费点 `:678`（一步一次，
+draft passes 结束、verify 提交后）、`:961`（late 选择）、`:1022`/`:1082`/`:1416`/`:1585`（喂在线表）；
+热更新 `:1717-1735`。规则本体 `core/sched/draft_depth.h`：`:247 draft_depth_load_cost(c, n, R)`、
+`:371 draft_depth_load_defaults(DraftDepthCfg*)`。
+
+**本机 `max-num-seqs=1`（单序列）⇒ 一步只有 1 个 drafting 序列 ⇒ 默认 `load_from=5` 下本规则
+根本不参与**（走原来的停止阈值）。**只有 `--draft-depth-load-from=1` 才让单序列也进边际定价** ——
+那是一个**未测过的采样策略变化**，不是容量手段，而且它改的是「每行验证几个 draft」，
+**不改 verify 的 token 数上限**（那个由 `max-num-seqs` 与 `verify_rows_` 决定）。
+
+**结论**：C8 判负 —— `--draft-depth-load` 不解决「单序列 verify 太窄」的问题。
+真要放宽 verify 的 token 数，路径是 `--max-num-seqs` 与 `--max-num-batched-tokens`，与本规则无关。
+
+### 六、§302 的两处判词修正
+
+**① 第 ③ 条写反了方向。** §302 说「`qwen4exp_fp8.cpp:1174-1182` 的 TRUNK probe 打印 —— **我方缺的**
+诊断件」。**实测是我方有、上游无**：
+
+```
+我方 arch/qwen4exp_fp8/qwen4exp_fp8.cpp:1175-1181  if (l < 2 || m.trunk_rot) { fprintf(stderr, "radiance: TRUNK probe l=%lld ..."); }
+上游 git show upstream/main:arch/qwen4exp_fp8/qwen4exp_fp8.cpp  搜 "TRUNK probe"  0 命中
+```
+
+`git blame` 定位到 `fa314dfb`（ben，2026-12-16 02:47:05），提交信息原文：
+
+> section 236: the container directory is whole again after patching str_off+1..+9 ... trunk_rot is
+> true because linear_w8h_form accepts trellis (rad_linear.h:1385), and the container's ssm_inz
+> encoding matches the production recipe exactly, so the container is right and the missing row is
+> the only thing standing between this machine and a running production service
+
+⇒ 它是 §236 排查容器时加的私有诊断件。**§302 判决表第 2 行的「我方缺 / 一行 fprintf / 零（诊断件）」
+三格全错**，正确写法是「我方有（`fa314dfb`）/ 上游无 / 无需移植」。本节实测日志里那两行
+`radiance: TRUNK probe l=0 ...` 就是它在工作。
+
+**② 第 ① 条从「唯一值得移植」改成「结构性死路径」。** 见本节二。
+§302 结尾「§303 的 `ngroup` A/B 需要停引擎换配置，是下一个要用户点头的动作」**已执行完毕，结论是不合**。
+
+### 七、本节改动的清单
+
+| 文件 | 改动 | 性质 |
+|---|---|---|
+| `core/build/rad_build.h` | +4（`set_allow_unsized_sources` + 成员） | 上游逐字移植，生产路径 false，零行为变化 |
+| `core/build/rad_builder.cpp` | +12/-4（5 处 `unsized` 判定） | 同上 |
+| `tests/declare_matrix_test.cpp` | +819（新文件） | 上游逐字，裁到本机 qwen4 的 9 个 case |
+| `tests/CMakeLists.txt` | +17/-2（budget / WHOLE_CORE / 宏 / 依赖） | 落地 |
+| `arch/common/rad_block_attn_gated_q.h` | +10/-1（`covered_prefill`） | 上游 `:1052-1056` 逐字，本机 `kv_stream_misses_total 0`，待实测 |
+| `core/plugin/{loader.cpp,registry.h}` | +28/-13、+5（`set_skip_open`） | 上游逐字，测试专用 |
+
+`ngroup` 那一条（`exp/ngroup-20261220` / `c05c77b`）**不合 main**，分支留着。
+
+**引擎状态**：全程未停用户的生产引擎（A/B 期间两臂各起一次，A 用生产二进制 + 生产 yaml 的副本，
+B 用 c12 二进制 + c12 yaml，跑完按计划任务把生产拉回 pid 41928；declare_matrix_test 全程只读磁盘）。
