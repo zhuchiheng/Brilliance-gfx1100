@@ -17275,3 +17275,169 @@ ceil(8192/128)+ceil(512/128)+ceil(512/128) = 64+4+4 = **72 blocks**，与单权�
 `:9889 TARGET_FILE`），无 temp+rename ⇒ 对锁定的目标会失败；**解法 = 先 `Move-Item` 改名 → ninja
 链新的**，引擎继续跑旧 inode（实测通过，生产引擎 PID 37584 全程未停）。
 **measure 必须停**（重启走计划任务）。链接耗时 373 ms。
+## 296. C11 第 0 步：层内链计数与判决（2026-12-20 19:57）
+
+llama-local 给 C11（每层 persistent megakernel）留了一个**纯计数**的第 0 步：
+「用 `r3d` 的 op 日志数清每步发射按层内链的分布，选出链最长的 3-5 条」
+（`radiance-kernel-candidates.md:115`）。这一节就是那次计数，外加两个推翻先前读数的口径修正。
+
+### 一、口径修正：cumulative 的 us/call 不可用，必须用 dump 间 delta
+
+`E:\software\radiance-qwen4\_prof.err.log`（6970 行）里有五个 `per-op timing` dump，
+锚点在 line **123 / 321 / 1651 / 2981 / 4311 / 5641**（123 是 `W per-op timing is on…` 警告行，
+真正的 dump 从 321 起，尾行 `total` 在 1650/2978/4308/5638/6968）。步数标记取
+`dflash_couple_propose` 的 cumulative calls = **7 / 15 / 23 / 31 / 39**，
+⇒ 每窗口增量 **7/8/8/8/8 步**。五个 dump 的 `total` 行：
+1103.538 / 1376.576(waited 548.310) / 1672.691(744.771) / 2036.454(985.849) / 2340.842(1185.138) ms。
+dump 5 尾行原文：`I req cmpl-0949d96160b6f0d82fcb42c5 done … prompt=4838 (cache 0) gen=128 ttft=0.96s 47.9 tok/s 3.62s`
+⇒ **这份 profile 是 4838 prompt / 128 gen 的短上下文跑，不是 400K 的 225 tok/s**。
+
+**修正一：cumulative 计数器被部分重置。** dump 2-5 出现负的 total ms
+（`dflash_couple_propose` −0.531/−1.229/−1.924、`gemm_nt N=1 K=2048 #34 blk.0.ffn_gate_shexp` −4.310 ms / −1436.77 us/call）。
+
+**修正二：cumulative us/call 被 prefill 摊派污染。** 同形状 `blk.0.ssm_inz.weight`
+（N=12288 K=2048 i8a8h）cumulative 读数 1064.26 → 895.15 us/call；
+**delta 口径（dump5−dump4）= +7 calls / +0.516 ms = 73.7 us/call**。
+同族 `blk.37.ssm_inz`：162.97 → 148.05，delta = +7 / +0.529 ms = **75.6 us/call**。
+⇒ 两层同形状纯 decode 一致（73.7 vs 75.6，差 2.5%），而 cumulative 读数差 6 倍（895 vs 148）——
+那 6 倍全是 prefill 摊派。**delta 口径才是真实纯 decode 耗时**（cumulative 相减 = 整段真实耗时，无逐 launch 放大）。
+
+delta 口径的 blk.37 逐 op 真实 us/call：
+
+| op | N | delta us/call |
+|---|---|---|
+| `blk.37.ssm_inz` | 12288×2048 | **75.57** |
+| `blk.37.ssm_out` | 2048×4096 | 34.00 |
+| `blk.37.ssm_ab` (bf16) | 64×2048 | 7.29 |
+| `blk.37.ffn_gate_up_shexp` | 1024 | 4.43 |
+| `blk.37.ffn_down_shexp` | 2048 | 13.00 |
+
+对照 §295 探针（`i8v_probe`，M=8，32 连发 hipEvent 中位）：N=512 10.9 / N=1024 12.5 /
+N=2048 13.8 / N=4096 13.5 / N=8192 17.4 us。引擎的 `ffn_gate_up_shexp` N=1024 = 4.43 us，
+**比探针快 2.8 倍**——探针是 32 连发批内重叠口径，引擎 delta 是整段真实耗时，两者不可直接比。
+
+### 二、层结构：30 GDN + 10 attention，非连续交替
+
+dump5 内有 `gdn_conv_recurrent_update_had` 的 blk（30 个）：
+`0,1,2,4,5,6,8,9,10,12,13,14,16,17,18,20,21,22,24,25,26,28,29,30,32,33,34,36,37,38`
+有 `attn_qg.weight` 的 blk（10 个）：`3,7,11,15,19,23,27,31,35,39`
+
+**逐 blk 的纯 decode 层内链（delta 实测，0.9 launch/step = 每步 1 次）**：
+
+GDN 层 = **11 op**：`gemm_nt_q ssm_inz` / `gemm_nt ssm_ab` / `gemm_nt_q ssm_out` /
+`gemm_nt_q ffn_gate_up_shexp` / `gemm_nt_q ffn_down_shexp` / `gdn_conv_recurrent_update_had` /
+`router_gemm_topk_scatter` / `moe_gemm_q ffn_gate_up_exps.0` / `moe_gemm_q ffn_down_exps.0` /
+`hc_write_read attn_hc_norm` / `hc_write_read ffn_hc_norm`。
+**blk.0 与 blk.1 例外**：`attn_hc_norm` 走 `hc_read` 而非 `hc_write_read`。
+
+attention 层 = **16 op**：上述 11 个中 8 个同名 + `gemm_nt_q attn_qg` / `gemm_nt_q attn_k` /
+`gemm_nt_q attn_v` / `gemm_nt_q attn_output` / `qk_norm_rope_gate` / `qk_norm_rope_gate_kv_store` /
+`qsa_block_key` / `gemm_nt qsa_qk` / `gemm_nt_q ffn_gate_up_shexp` / `rmsnorm qsa_q_norm`。
+blk.3 与 blk.7 的主模型 op 集合**完全相同**（#112↔#251、#113↔#252、…、#155↔#294），
+只是 `#opid` 不同。
+
+**blk.1 额外有 6 个 PLE 专属 op**：`ngram_ids ple_mult` / `ple_gate ple_norm_key` /
+`gemm_nt_q ple_key` / `gemm_nt_q ple_value` / `embed_lookup_q ple_ngram` / `ple_conv ple_conv`
+——这是 blk.1 层内链最长（28.9 launch/step）的原因。
+
+### 三、总 launch 分解（dump5−dump4 delta，8 步）
+
+| 组 | launch/step | 占比 |
+|---|---|---|
+| 主模型 `blk.N`（非 dflash） | **425.2** | 59.5% |
+| 　其中 GDN 层（30 个） | 294.0 | 9.8/层 |
+| 　其中 attention 层（10 个） | 131.2 | 13.1/层 |
+| dflash drafter | 96.0 | 13.4% |
+| 其它（无 `blk` 前缀） | 193.8 | 27.1% |
+| **合计** | **715.0** | 100% |
+
+dump4 cumulative 总 calls = 27882，dump5 = 33602，delta = 5720 ⇒ 5720/8 = **715 launch/step**。
+
+### 四、判据一：层内链覆盖率
+
+主模型层内链 425.2 / 715 = **59.5%**（op 名口径 30×11 + 10×16 = 490 / 715 = 68.5%）。
+两个口径都 **> 40% 判负线 ⇒ 不判负**。
+
+### 五、判据二：时间收益
+
+launch 地板有三个口径，必须先分清：
+- `tools/kbench_timer.cpp`：**`launch floor: 1.30 µs b2b / 2.26 µs bracketed`**
+  （b2b = 连续发射无 sync；bracketed = hipEvent 夹单次）。
+- `launch_floor.exe`（probe，gfx1100 48 CU，§287/§293/§295 一直引用的数）：
+  `empty 1 blk×32 4.14 µs / 16×32 4.14 / 128×128 4.32 / 512×256 6.11 (1.48×)`；
+  `lds 4K/16K/32K/48K = 4.17/4.27/4.55/4.15 µs`
+  ⇒「launch 地板 4.14 µs，与块数、LDS 占用、块波数几乎无关」。
+- 生产（AQL 连发、不开 profile）该按 **1.30 µs** 算；4.14 µs 是 probe 的 bracketed 口径。
+  §16312 另注：clr 的 doorbell batching 已含在 ~4.6 µs 里
+  （`2dbd9227ff fix(clr): batch AQL doorbells on WSL like on Windows (#18539)`），剩余是 PAL dispatch 本体。
+
+形态 A（只省 launch，每 phase 用自己的 grid）：
+
+| 口径 | 省下的 launch | 收益 |
+|---|---|---|
+| 385.2 × 1.30 µs（b2b） | 425.2 → 40 launch | 0.501 ms = **3.0%** |
+| 385.2 × 2.26 µs（bracketed） | 同上 | 0.871 ms = 5.3% |
+| 385.2 × 4.14 µs（probe 地板） | 同上 | **1.595 ms = 9.7%** |
+
+形态 B（Strata 的 persistent + work pull，加 occupancy 项）：
+blk.37 有 4 个小 grid op（`ssm_ab` N=64→1 block 2%、`router` N=256→2 blocks 4%、
+`ffn_gate_up_shexp` N=1024→8 blocks 17%、`ffn_down_shexp` N=2048→16 blocks 33%），
+按 §295 occupancy 曲线扣数据项得固定成本 N=512 ~9.7 / N=1024 ~10.1 / N=2048 ~9.1 µs，
+其中 launch 占 4.14、其余 ~5-6 µs 是「压不满 48 CU」⇒ 4 × ~5.5 = 22 µs/层 × 30 = **0.66 ms (4.0%)**。
+⇒ 形态 B 合计 **1.53–2.26 ms（9.3%–13.7%）**。
+
+**两个折扣**：
+(i) per-phase counter 自旋——§292 实测 chain wait 几乎免费 `(D-Z)/(B-Z)=0.843`，
+但 D 单次离散 13% > 效应本身；10 phase = 9 次 wait。
+(ii) 形态 B 要求所有被融核**共享 barrier 语义**，跨 gemm/gdn/hc/router/moe/qsa 六种核
+比核内融合难得多；Strata 只在 GDN 一条链做过 prototype、没测过整步。
+
+### 六、第二块靶：跨层核（193.8 launch/step）
+
+「其它」组里最大的三项，都是**逐 tensor 的量化核**（无 `blk` 前缀，每个权重 tensor 一个调用点）：
+
+| op | launch/step | 调用点数 |
+|---|---|---|
+| `gated_had_quant_i8g` | **75.0** | 81 个 `#opid`（`#1436 n=6144` 195 calls = dflash；其余 `n=512` 各 41 calls） |
+| `moe_gather` | 35.0 | 40 行（`n=2048 top_k=8`） |
+| `had_quant_act_i8g` | 16.9 | — |
+
+QSA 四件套（`qsa_work`/`qsa_score`/`qsa_select`/`qsa_tail_store`）各 8.8 launch/step
+= 35.2，是 attention 层的 QSA 路径；另有 `attn_paged_gate_had_quant` 8.8 / `attn_paged` 5.0 / `pool_rows` 4.4。
+
+⇒ 可攻覆盖率 = (425.2 + 126.9) / 715 = **77.2%**。
+`gated_had_quant_i8g` 与前后 gemm 的融合正是 C3/C4（GEMM+激活）的邻域——
+**C11 与 C3/C4 在同一个靶上重叠**。
+
+### 七、判决与 prototype 选型
+
+**C11 第 0 步不判负。** 判据一 59.5%（远超 40%），判据二 **0.50–1.60 ms（3.0%–9.7%）**、
+形态 B 上限 **2.26 ms（13.7%）**。这是 C1–C12 里**收益上限最高**的一项
+（C1 的 1.42 ms 落在此区间内）。
+
+prototype 该打哪条链——四个候选：
+
+| 候选 | 内容 | 省 launch/step | 形态 A 收益 | 判决 |
+|---|---|---|---|---|
+| A 整层 | GDN 11 op / attention 16 op → 1 launch | 385.2 | 0.50–1.595 ms | **过线** |
+| B `q/k/v+norm+rope+attn` | 10 attention 层 | 20 | 0.083 ms = 0.50% | 太小 |
+| C GDN 层 gemm 子链 | 5 gemm + 1 gdn = 6 op → 1 launch | 150 | 0.621 ms = 3.8% | 不过线 |
+| D GDN 层 gemm+gdn | 同 C（口径修正后与 C 同） | 150 | 0.621 ms | 不过线 |
+
+⇒ **prototype 必须打整层（候选 A）**，子链版本不过 1 ms 线。
+最长的单链是 **blk.1**（PLE 6 op + GDN 11 op + dflash 14 op = 28.9 launch/step）。
+
+**实现难点**：GDN 层 9.8 op 含 4 种核（`gemm_nt_q`/`gemm_nt`/`moe_gemm_q`/`gdn`/`hc`/`router`），
+attention 层 13.1 op 含 8 种核。形态 B 要求它们共享 barrier 语义，
+跨 8 种核比核内融合难得多；Strata 只在 GDN 一条链做过 prototype、没测过整步。
+
+### 八、可复用资产（本节的解析口径）
+
+- `_prof.err.log` 的解析：**cumulative 相减（dump5−dump4）才是纯 decode**；
+  `qkv-audit.py` 只出稳态/首窗两口径，未处理 prefill 摊派。
+- per-blk 统计的坑：正则 `blk\.(\d+)\.` 会同时匹配 `dflash.blk.1.` 里的 `blk.1.`
+  ⇒ 必须先排除含 `dflash.` 的 key，否则 GDN 层被算成 23.6–28.9 launch/step（真值 9.8）。
+- PowerShell 陷阱三条（本节实踩）：① `@d = @(...)` 报 `SplattingNotPermitted`
+  （变量名以 `@` 开头被当 splatting）；② 单引号串里含 `'s`/全角引号会断串；
+  ③ hashtable 值做 `$h[$k].ms/$h[$k].c` 报 `op_Division`（Object[] 无除法），
+  须显式 `[double]($h[$k].ms)/[double]($h[$k].c)` 或用 `[pscustomobject]`。
