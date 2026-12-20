@@ -265,6 +265,7 @@ set(RAD_TEST_CPU_BUDGET_device_test 30)  # on a card, the paging and remap cases
 set(RAD_TEST_CPU_BUDGET_glm5next_test 20)  # GLM-5.3-Flash's graphs and op schemas: ~4.8 s built by GCC 16, ~10.1 s by GCC 14 (the image's Ubuntu)
 set(RAD_TEST_CPU_BUDGET_museglimmer_test 10)  # Muse Glimmer's trunk and tower graphs and steps: ~2 s built by GCC 14
 set(RAD_TEST_CPU_BUDGET_ernie55_test 40)  # Brilliance: ERNIE-5.5's graphs plus the prefill lint sweep (TP1/2/4 x pipe x span x experts, over 300 step lints): 13.0 s alone (2026-12-12; 4.8-5.0 s before the sweep, 10.1-11.7 s at -j 32)
+set(RAD_TEST_CPU_BUDGET_declare_matrix_test 40)  # real declare matrix, trimmed to the qwen4 cases here (9 checks over 1 case: ~2.6 s CPU, 2026-12-20)
 if(WIN32)
   # Brilliance: built by AMD clang 24 with LLVM's libomp, quant_ggml_test spends ~24.0 s of CPU alone
   # on the machine (its four threads busy for the whole 6.3 s run; measured 2026-11-16), which leaves
@@ -314,7 +315,7 @@ string(APPEND RAD_PERF_SCRIPT "include([==[${CMAKE_CURRENT_SOURCE_DIR}/perf_entr
 
 # shipped_plugins_test loads the shipped architecture plugins, which bind the plugin-facing C ABI
 # back to the host at dlopen, so like the engine it carries all of rad_core and exports it.
-set(RAD_TESTS_WHOLE_CORE shipped_plugins_test generator_lora_engine_test deepseek41_hip_test)
+set(RAD_TESTS_WHOLE_CORE shipped_plugins_test generator_lora_engine_test deepseek41_hip_test declare_matrix_test)
 
 # Grouped domain runner binaries: compile each test TU with RAD_TEST_NO_MAIN + RAD_TEST_SUITE
 # and link rad_core once per domain instead of once per test file. Supports per-test sharding
@@ -615,6 +616,18 @@ foreach(t ${RAD_TESTS})
   # engine binary.
   if(n STREQUAL "mem_test")
     set_target_properties(${n} PROPERTIES ENABLE_EXPORTS ON)
+  endif()
+  # declare_matrix_test (upstream 0b50714, trimmed to the qwen4 cases here) loads real kernel
+  # plugins, libref/libgeneric/libquant and the architecture DLLs out of the built radiance_home,
+  # with no physical GPU: RAD_MATRIX_HOME points at it, RAD_MATRIX_RECIPES at data/recipes.
+  if(n STREQUAL "declare_matrix_test")
+    target_compile_definitions(${n} PRIVATE
+      RAD_MATRIX_HOME="${RAD_PLUGIN_OUT}" RAD_MATRIX_RECIPES="${CMAKE_SOURCE_DIR}/data/recipes")
+    foreach(_dm_dep libref libquant libgeneric libr3d qwen4exp_fp8)
+      if(TARGET ${_dm_dep})
+        add_dependencies(${n} ${_dm_dep})
+      endif()
+    endforeach()
   endif()
   if(n STREQUAL "mtp_block_test" OR n STREQUAL "mtp_rrs_test" OR n STREQUAL "spechub_device_test")
     target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/plugin/spechub)
