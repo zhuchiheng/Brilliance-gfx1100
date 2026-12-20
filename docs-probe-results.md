@@ -16928,3 +16928,206 @@ pos3/4 已 92-94% 无油水**。pos0 +5pp ⇒ 期望链长 3.31→3.45+，tok/st
   生产 `max-num-seqs: 1`，待查 `--draft-depth-load` 离线路径能否绕开）。
 - 预期账（两杠杆独立可乘）：C7 −1.5~2.5 ms/step → 250-270；C8 pos0 +5-8pp → 240-250；
   双成 ~275-290。执行顺序：docs 落库（本节）→ C7 前置测量 → C8 管道查证。
+## 二百九十四、两个「活杠杆」的判决：C7 与 C8 双双判负（2026-12-20）
+
+§293 收尾时留了两个活杠杆——C7-kernel（gemm_nt_q 阶梯表）与 C8-draft（per-position 校准表）。
+这一节把它们钉死。**两条都判负，而且都不是「测出来没用」，是「结构上到不了」。**
+
+判负的写法分三类：**源码门**（代码路径证明参数不可达）、**实测**（本机跑过）、**探针**（独立 kernel 复跑）。
+凡是只读过代码没跑过的，都标了「未确认静态分析」。
+
+### 一、C7-kernel 判负：gemm_nt_q 没有可下的阶梯
+
+#### 1.1 源码门：M=1..16 全走同一条路径，本来就没有档
+
+`libr3d/r3d_gemm_i8a8.hip:563` 的分派只有两个分支：
+
+    const int mt = M <= 16 ? 1 : 2;
+
+`kTM = 128`。M ≥ 128 走 tile kernel；**M ≤ 16 全部落在 mt=1**，即 M=1 与 M=8 用同一套 rows
+阶梯、同一个 grid（`r3d_gemm_i8a8.hip:565-566`）。`launch_form`（`r3dh_gemm_iqr.hip:419-489`）
+更明确：`nt=(M+15)/16` 上限 8，`!wide && nt>4 → nt=4`。
+
+`libr3d\r3dh_gemm_iqr.hip:18-20` 是作者自己写的「还没移植」清单，其中一条正是这条候选：
+
+    Not ported (yet): that tile, the 16 < M <= 64 narrow tile and the gated fold
+
+**但那条 narrow tile 服务的是 16 < M ≤ 64——是 prefill，不是 decode。** 我们的 decode 步 M ≤ 8，
+落在这个区间之外。所以「Strata 有 5-8 token 第二张表」不构成「我们缺一档」：
+**我们这一档已经有表了，而且它就是 gemv 路径。**
+
+#### 1.2 实测：探针三件，M 轴与波数轴都没有油水
+
+`gemm_iqr_probe.exe <lib> 4`（ssm_inz 形状 N=12288 K=2048）：
+
+    M=1   16.52 µs  (gemv)
+    M=2   22.94 µs
+    M=4   24.33 µs  (tile)
+    M=8   ~24 µs    （kw/vgpr 三档全在噪声）
+
+**M=1→M=8 只 +47%**，而 M 每加一档就多验一个 token。成本曲线是平的：
+**阶梯表要打的正是「M 变大成本跳一档」这个点，而这里没有跳。**
+
+`moe_w4nl_probe.exe iqr`（NE=256 TK=8, hot0=1）复跑（12-20 18:38，高性能电源）：
+
+    S1  N1024 K2048 AG256   M=1/2/4/8 = 28.3/43.0/69.4/125.9 µs  (277.1/365.1/452.2/498.8 GB/s)
+    S2  N2048 K512  AG128   M=1/2/4/8 = 19.4/28.3/43.5/75.0 µs   (205.2/280.9/365.0/423.7 GB/s)
+    Σ 两形状四档 = 432.8 µs
+
+§287 记录的是 442.1 µs ⇒ **±1 µs，判负稳定复现**（两次跨天、跨电源状态）。
+
+`launch_floor.exe`（gfx1100 48 CU）：
+
+    empty 1 blk×32   4.14 µs        16×32  4.14 µs        128×128  4.32 µs        512×256  6.11 µs (1.48×)
+    lds 4K/16K/32K/48K = 4.17/4.27/4.55/4.15 µs
+
+**launch 地板 4.14 µs，与块数、LDS 占用、块波数几乎无关。**
+对照 §293 的 per-position 表：`gemm_nt_q` 的 223 个形状实例 us/call 中位数在 41 µs 量级——
+**地板只占 10%，可优化余量最多 37 µs，而 §272 已经证明这 37 µs 不是波数也不是预取。**
+
+#### 1.3 实测：§272 的三重否定（warm/cold、波数、预取）
+
+- **warm/cold = 1.0**：`ffn_down_shexp` warm 9.8 / cold 9.7 = 1.01x；`ffn_gate_up` 36.9 / 36.0 = 1.03x。
+  24 MiB 轮转 4 份共 96 MiB 仍等速 ⇒ 96 MB Infinity Cache 装得下整个轮转集 ⇒ **权重读取不是瓶颈**。
+- **波数 A/B**（`R3DH_I8V_BLOCK_WAVES` = 1/2/4/8/16）：六形状合计 4.941/5.272/4.953/5.213/5.244 ms
+  ⇒ 全在噪声内。端到端中位 baseline 16.44 vs BW=1 16.39（−0.3%）。
+- **预取深度**（`R3DH_I8V_D` 2 vs 4）：5.290 vs 5.202 ms ⇒ 噪声内。
+- 三道门全过：`rad-kbench --op gemm_nt_q` → **417 checked / 417 passed / worst rel_l2 3.442e-03**。
+
+`r3dh_gemm_iqr.hip:427-430` 的作者原话把这件事写在了代码里：
+
+    Four waves a tile where the tiles alone nearly fill the card, eight on narrow weights.
+    (The T8 sweep raised this threshold to N >= 12288 for the 96-CU card and measured 1 % in
+    the per-op profile, so it is not kept: what limits these rows is the trellis decode,
+    not the wave count.)
+
+**限制这些行的是 trellis 译码本身，不是波数。** 这与 §272 的 warm/cold=1.0 是同一个结论的两种测法。
+
+#### 1.4 源码门：223 个形状实例无法合并
+
+§293 测到 `gemm_nt_q` 有 223 个形状实例、41 步里 9064 次调用。§272 九（`docs-probe-results.md:15424-15446`）
+查过这些实例能不能合并：**214 次 launch 里 `N=2048 K=512` 那 40 次对应 40 个不同 blk**
+（blk.27/26/12…），而第 28 层的 ffn_down 要吃第 27 层的输出 ⇒ **没有并行宽度**。
+唯一有合并空间的是 `ffn_gate_up` 宽单发，**已跑到 677 GB/s（122% of 553 读模式上限），没有余量。**
+
+⇒ **⑧（gemm_nt_q）在这里正式关闭，不是搁置。**
+
+### 二、C8-draft 判负：`--draft-depth-load` 在 max-num-seqs: 1 上结构性不可达
+
+#### 2.1 gate 链（逐跳有行号）
+
+生产 `E:\software\radiance-qwen4\qwen4-unc.dflash2.yaml`（`start-radiance-qwen4.bat:124` 的 `CFG`）
+**没有 `draft-depth-load` 行** ⇒ 走默认 off（`REFERENCE.md:562`）。就算打开，还要过四道门：
+
+    core/config.cpp:2342-2353   draft_depth_load 需 draft_depth_adaptive 且 draft_depth_stat == 0
+    core/engine_draft.cpp:186   block_chain = (kind == RAD_DRAFT_BLOCK && !tree_)      ← DFlash2 为真
+    core/engine_draft.cpp:1478  load = depth_cfg_.load && n >= depth_cfg_.load_from
+    core/config.cpp:1422-1425   load_from 默认 5（范围 1..64，注释明写 "1 = from one sequence"）
+
+生产 yaml `:126` 是 **`max-num-seqs: 1`** ⇒ **n 恒为 1 ⇒ 1 < 5 ⇒ `load` 恒 false**。
+于是每步走 `draft_depth_block_stop`（`draft_depth.h:626-642`，conf 门控，生产 stop=0.850），
+**`draft_depth_load` 那张在线校准表从头到尾没被写过。**
+
+把 `load_from` 改成 1 技术上可行（config 允许），但那时：
+
+- 成本模型的 `lam`、`row_ms`、`round_ms` 全部来自 **n=1 的表**——而表名 `lam[8]`/`row[8]`/`round[8]`
+  就是「8 条序列」的意思，n=1 只占第 0 列；
+- `load_min` 默认 2（`draft_depth.h` 的 `kLoadSeqs=8`、`draft_depth_load_from` 注释「1 = from one
+  sequence」），**单序列下这条规则的决策空间只剩「跑几轮」一个维度**；
+- `depth_explore_force`（`core/engine_draft.cpp:548-551`）= `!load || explore_every<=0 || n>=5 ? 0 : ...`
+  ⇒ **n=1 时 load 恒 false ⇒ force 恒 0 ⇒ 探索分支从不触发**，`-explore` 白给。
+
+#### 2.2 那张表的出处与本机不匹配
+
+`core/sched/draft_depth.h:366-401` 的静态表，作者自己标注了录制条件：
+
+    The rule's tables as measured once: Qwen3.8-Flash-Next IQR-V4 on two R9700 (tensor parallel),
+    sampled at temperature 1.0, MTP head with coupling and traversal verify
+
+    lam[8]   = {0.2325,0.3558,0.4341,0.5125,0.5494,0.5863,0.6232,0.6602}
+    row[8]   = {1.159,0.824,0.706,0.587,0.548,0.510,0.471,0.432}
+    round[8] = {0.470,0.540,0.570,0.600,0.645,0.690,0.735,0.780}
+    jump[4]  = {1.30,1.40,2.30,1.00}
+
+**两处错位**：①两张 R9700 + tensor parallel，我们是 1×7900 XTX；②temp=1.0 采样，我们 temp=0
+（而 §293 刚证过 temp=0 会把 D09 的 mode 钉死在 0——同一个「greedy 让自适应开关失效」的模式）。
+
+#### 2.3 在线校准也够不着
+
+`depth_load_log`（`core/engine_draft.cpp:729-751`）打印校准结果，gate 是
+`o.reg[n].n < 64 && o.lam[n].n < 32 → continue`——**不足 64 步一行不打印**。
+而 `draft_depth_online_step` 的 gate（`:696-699`）要求 `depth_note_step_ == b->step-1 &&
+depth_note_rows_ == n`，这条链在 `load == false` 时根本不进。
+
+**三份生产日志（`_prof.err.log`、`exp42-engine2.err.log`、`exp46-chain-engine.log`）
+全部只有一行**：
+
+    I draft depth adaptive (block): the next verify carries 1..7 of the block's draft(s),
+      position j while the product of the walk's top probabilities up to j is >= 0.850 (1 always);
+      a row with no law verifies 7
+
+**这就是生产实际走的路径，与 2.1 的 gate 链完全对上。** 日志里没有第二行，就是证据。
+
+#### 2.4 这不是新发现——§35 判过一次
+
+`docs-probe-results.md:1523`（第三十五节的表）：
+
+    | `--draft-depth-load` | **several sequences** in a step | ✗ `max-num-seqs: 1` |
+
+**当时就判过了，理由完全相同。** §293 的「待查 `--draft-depth-load` 离线路径能否绕开」
+是在没有回读 §35 的情况下立的——这是 §293 自身的一个疏漏，这一节补上。
+
+### 三、per-position 数据仍然有效，但它是读数不是杠杆
+
+§293 三测的 per-position 接受率（生产引擎 `/metrics`，400K/256gen/temp=0，4 发）：
+
+    pos0 66.5% | pos1 70.9% | pos2 80.5% | pos3 91.5% | pos4 93.9% | pos5 89.0% | pos6 80.0%
+
+**pos0 确实是唯一结构弱点**（失败即丢整链）。但 C8 判负意味着：**没有现成的旋钮能改它。**
+改 pos0 要换 drafter 头（容器里定死的 7 行 block head，深度已打满 6.5/7，§260 已证），
+或者换语料（§264 已证接受率随切片摆 20 个百分点）。
+**pos0 +5pp ⇒ tok/step +4-5% 这个账仍然成立，只是它的载体不在 C8 里。**
+
+### 四、§293 的预期账作废
+
+§293 四写的是「C7 −1.5~2.5 ms/step → 250-270；C8 pos0 +5-8pp → 240-250；双成 ~275-290」。
+**三张票全部落空**：
+
+| §293 预期 | 实际 |
+|---|---|
+| C7 −1.5~2.5 ms/step | **0**（M 轴无油水，波数/预取/warm-cold 三证皆无） |
+| C8 pos0 +5-8pp | **0**（load 路径不可达，校准表从未被写） |
+| 双成 ~275-290 | 维持 **225.3 tok/s（生产 MEDIAN）** |
+
+**这不是坏事**：§293 自己立的规矩是「先测后算」，而这三个数**全是算的**——
+正是铁律一表格里的第六次跑偏。写下来比删掉有用。
+
+### 五、剩下什么
+
+**已关闭**（累计）：D09、tree verify、C1 graph（§286）、C2 码域（§287）、C3 logits（§288）、
+C6 调参（§289）、C7-kernel（本节）、C8-draft（本节）、⑧ gemm_nt_q（§272 + 本节 1.4）。
+
+**尚未单独验的**（来自 `docs-probe-results.md:16130-16170` 的候选总表）：
+
+| 候选 | 预估 | 状态 |
+|---|---|---|
+| C4 融合族 | 4-8% | 四源同向，**从未落地** |
+| C5 sampler device 一体化 | 3-9% | 未落地 |
+| C9 split-KV | 4-5% | 边界情形 |
+| C10 GDN NT-hint | 2-4% | 未落地 |
+| C11 megakernel | — | 排在 C1 之后，C1 已关 ⇒ **优先级上升** |
+| C12 NT load | — | 风险高 |
+
+**C11 值得单列**：它原先排 C1（graph）之后，理由是「graph 先试，成了就不用 megakernel」。
+C1 判负（§286：graph replay 只省 4.2 µs ≈ 0.09 µs/dispatch，逐节点
+`hipGraphExecKernelNodeSetParams` 吃穿）之后，**C11 是同一个问题（per-op dispatch 开销）的最后一张牌**，
+而 §293 的 214-launch 口径与 4.14 µs launch 地板说明这确实是个真开销。
+
+### 六、纪律记录
+
+- **探针可复用**：`moe_w4nl_probe.exe`（12-20 08:11）、`gemm_iqr_probe.exe`（12-20 10:49）、
+  `i8v_probe.exe`（12-17 23:20）、`launch_floor.exe`（12-17 23:18）——
+  全部用 `.toolchain\rocm-venv\Lib\site-packages\_rocm_sdk_devel` 的 clang++ 编（见 `radiance-perf-work` skill）。
+- **探针判负跨天复现**（§287 12-17 vs 本节 12-20，±1 µs）⇒ 判负不是单次噪声。
+- **生产引擎 PID 37584 全程未停**（用户约束），本节所有生产侧数字都取自它的 `/metrics` 与 `/stats`。
+- 本节追加后 `docs-probe-results.md` 17133 行 / 949514 B / **CR count = 0**（纯 LF，UTF-8 无 BOM）。
