@@ -17837,3 +17837,247 @@ C9 的「WG 数 vs 96 CU」在 §274 的 L14936 有逐行推导、C10 的「先�
 
 ⇒ **队列里的「未判」项，先查它的最小验证条件是否已被覆盖，再决定要不要开新 probe。**
 本节的三项一个 probe 都没开，全部靠已有实测判掉。
+## 300. 上游 v2026.12.20 扫描：C 队列判据全部存活，xprefetch 在本机不可达（2026-12-20）
+
+用户问「再出去看看各个引擎，包括我的引擎的上游，看看今天有什么新动作没有」。
+8 个仓库全部 `git fetch --prune --tags` 后逐条核过。**结论先行：上游今天的巨提交
+没有动到我方任何一条判负所依赖的文件；而它新带来的 xprefetch 在本机结构性不可达。**
+
+### 一、八个仓库的今日增量
+
+| 仓库 | 今日新提交 | 性质 | 与本机相关？ |
+|---|---|---|---|
+| **Brilliance upstream** | 1（`39bbdcf..0b50714` + tag `v2026.12.20`） | 巨提交，见下 | **部分** |
+| **Nibbler** | 15（`3bf184a..20a64c6`） | 全是 CUDA/DGX Spark 侧 | 否 |
+| **Strata-rdna3** | 7（`d8df42f5..968925df`） | 全是双卡 TP / geometry builds | 间接 |
+| **Strata (Niko1221)** | **0**（595 条全在 12-17→12-19） | NVIDIA 侧 + NemoChonk serve | 否 |
+| **llama.cpp** | 6（`8f3abefc7..18e1bd7e5`） | CUDA MMQ re-quant、metal TQ1_0、mtmd | **否**（无 HIP） |
+| **hipfire** | 0（只 fetch 到 37 个旧 tag） | — | 否 |
+| **rocm-systems** | develop 有增量 | 未逐条看 | 低 |
+| **我方 fork** | 0（main = origin/main = `911b55c`） | — | — |
+
+**llama.cpp 12-20 的 6 条**：`18e1bd7e5` CUDA MMQ re-quant iq2_xs→q8_0 on load (#35243)、
+`f8de65784` CUDA `__launch_bounds__` rms_norm_f32 (#34667)、`8f504eec6` metal TQ1_0 ternary
+matmul (#35093)、`fae5626b7` metal copy transposed in tiles (#34426)、`15a95b76b` metal
+CONV_TRANSPOSE_1D contiguous (#35121)、`7e9975545` mtmd transfer embeddings direct (#35055)。
+**12-18/19/20 三条窗口里唯一 HIP/AMD 相关 = `80d05b1e6` opencl flash attention Adreno (#34784)**
+—— 是 Adreno，不是 RDNA3。
+
+**Strata-rdna3 的 7 条全部是双卡 TP**，与单卡 7900 XTX 无关，但其中两条的机制值得记住：
+`65902960` TP prompt read takes parts from 512 tokens（`src/prefill/prefill.cpp` +9/−1，
+UD-Q6_K_XL 双 7900 XTX 1K prompts **1.4K→5.6K tok/s**，**defaults unchanged，TP_PREFILL_MIN 1984**）、
+`8397df84` TP pair prompt loan never starts below elastic K/V region（`src/program/generate.cpp` +38/−2）。
+⇒ **他们的「短 prompt 快」靠的是 parts 粒度，不是 ring。** 我方短 prompt 已判负过同类旋钮。
+
+**Nibbler 的 15 条**全是 CUDA/DGX Spark（grep gfx/RDNA/HIP/AMD/7900 **零命中**），
+唯一与我方语义相通的是 `1619b62` "cache evicts (/metrics engine.cache counters)" —— 但那是
+prompt cache 的驱逐计数，不是 KV 全驻留那套。
+
+**我方 fork 相对上游 = ahead 457 / behind 1**，merge-base `39bbdcf`。那「behind 1」就是
+v2026.12.20 这个巨提交。
+
+### 二、v2026.12.20 的版本与 ABI（`win/cmake/RadWindows.cmake`）
+
+- `BRILLIANCE_VERSION` **2026.12.18-r2 → 2026.12.20**
+- `BRILLIANCE_UPSTREAM` **v2.10.1 `fb0b4a3c` → v2.11.0 `127f1647`**
+- 新增 `add_link_options("LINKER:/build-id")`（无 PDB 时 lld-link 不写 CodeView，
+  rad-kbench 靠 build ID 命名库）
+- `abi/rad_abi.h`：**RAD_ABI_VERSION 51 → 52**；README「Brilliance SDK ABI 2: rebuild
+  out-of-tree plugin DLLs with this SDK, as ABI 51 DLLs are refused」
+- `win/SUPPORT.md:20` 新增「## Radiance v2.11.0 on Windows」表，关键行：
+  「**The RDNA4 library includes fused int8 gate and quantization paths and paired BF16 QSA
+  decoding. The runtime selects these by operator geometry. Private Qwen4 and ERNIE kernels
+  remain separate.**」⇒ **gfx1200/1201 专属，本机 gfx1100 = RDNA3 不覆盖**。
+  同表：「The PDF helper, Linux AQL chaining and the dedicated XP staging stream are
+  unavailable in the Windows native HIP backend.」⇒ **§284 的 Windows 无 AQL chaining 判据原样保留。**
+
+### 三、C 队列判据逐条复核 —— 全部存活
+
+上游 `libr3d/` 的 3773 行新增里，与 C 队列相关的文件：
+
+| 判负项 | 依赖的文件/行 | 上游是否改动 |
+|---|---|---|
+| C6 iqr 调参轴 | `libr3d/r3dh_gemm_iqr.hip` | **原样（0 命中）** |
+| C7 M 分派 | `libr3d/r3d_gemm_i8a8.hip:563` | **原样（0 命中）** |
+| C9 split 打满 | `libr3d/r3d_attn_decode_h256.hip` | 改 14 行，**是 QSA union 掩码不是 split 定律** |
+| C10 NT-hint | `r3dh_gdn_recurrent_update.hip` | **原样** |
+| C11 megakernel | launch 口径（launch_floor） | **口径未变** |
+| C12 NT 流式 | `libr3d/r3dh_gemm_i8a8.hip` | **原样** |
+| ⑧ gemm_nt_q | `libr3d/r3d_rows.cpp` + i8a8 | rows 改 132 行但**无 gemm_nt_q row 变动** |
+| §284 chain 门 | `core/device/dispatch.cpp:1162` | **原样**（`core/device/` 只改了 aql.cpp） |
+| §294 D09 门 | `core/engine.cpp:3197` + `core/sched/mtp_couple_plan.h:31` | **门与默认值都未改** |
+
+- **四个 gemm/moe kernel 文件全部原样**（`r3dh_gemm_iqr.hip`、`r3d_gemm_i8a8.hip`、
+  `r3dh_gemm_i8a8.hip`、`r3dh_moe_gemm_q.hip`）⇒ C6/C7/C12/⑧ 的判据不变。
+- `libr3d/r3d_rows.cpp` 改 132 行，**新增的 7 个 row 全是 attn/elem 类**：
+  `attn_dense_h160_bf16`、`loop_ctl_bf16`、`loop_ctl_blend_bf16`、`plane_copy_bf16`、
+  `kv_clip_norm_store_bf16`、`kv_clip_norm_store_i8`、`qr_l2_clip_bf16`；
+  **删/改 0 行、`gemm_nt_q` 的 14 个 row 无变动**。⇒ ⑧「合并 launch 结构不可行」不变。
+- `libr3d` 的新文件 `r3d_inkling.hip`（931）、`r3dh_attn_rel.hip`（2098）、
+  `r3d_qsa_union.h`（24）、`r3d_shapes.cpp` +117（新函数 `r3d_shape_attn_paged_rel`）
+  ⇒ **全是 Inkling2 的新 arch，与生产 qwen4exp 无关**。
+- `libr4d` 是巨改（`r4d_ernie_dsa.hip` +4749、新 `r4d_ar_wres_i8g.hip` 2220、
+  新 `r4d_attn_mqa_sparse_h256.hip` 1586、`r4d_ds41_sparse.hip` +272）⇒ **RDNA4 侧，本机不编**。
+- `libhalo` 仅 25 行（`halo_attn_dense_bf16.hip` +13/−2、`halo_rows.cpp` +12、
+  `halo_ar_gather_2rank.hip` +3/−1）。
+
+### 四、新文件 `libr3d/r3d_qsa_union.h`（24 行，唯一动到 C9 那条链的改动）
+
+    namespace r3d_qsa_union {
+    constexpr int rows = 7;
+    /* The low seven nibbles are per-query prefix lengths. OR the prefixes as
+     * bitsets in the spare nibble so V staging sees every slot any query needs. */
+    constexpr uint32_t page_bits(int row, uint32_t count) {
+        return (count << (4 * row)) | (((1u << count) - 1u) << 28);
+    }
+    constexpr uint32_t guard_v(uint32_t mask, int slot, uint32_t bits) {
+        return (mask & (1u << (28 + slot))) ? bits : 0u;
+    }
+    }  // namespace r3d_qsa_union
+
+`r3d_attn_decode_h256.hip` 的 14 行改动全是它的接线：`kR3dG8UnionR = r3d_qsa_union::rows`、
+`atomicOr(&sm[u], r3d_qsa_union::page_bits(r, tk))`、`union_v` lambda 做
+`guard_v(mask, key & 3, bits)`，注释「A masked score still multiplies V in WMMA, and
+0 * NaN is NaN. Use the logical key before clamping: tile padding has zero mask words」。
+⇒ **是 QSA 的稀疏掩码正确性修复，不是 split 定律的改动** ⇒ C9 判负不受影响。
+
+### 五、上游给 §292 的 G 案补了实现（Linux AQL 侧）
+
+`core/device/aql.cpp` 改 62 行，新增 **chain 的 CU 预算**：
+
+    uint64_t unbarred_waves, unbarred_blocks;
+    bool large_lds_inflight;
+    inline uint64_t waves_of(const hsa_kernel_dispatch_packet_t* p);
+    inline uint64_t chain_room(const Stream* s, const hsa_kernel_dispatch_packet_t* p,
+                               uint64_t pkt_blocks, uint64_t pkt_waves);
+    /* const uint64_t ncu = ...n_cu >= 16u ? n_cu : 16u;
+       const uint64_t max_w = ncu * 6u;
+       const uint64_t max_b = (s->large_lds_inflight || p->group_segment_size > 32768u) ? ncu : ncu * 2u; */
+
+注释原话：「**bounded by cumulative waves/blocks so spinning chained blocks cannot starve
+an upstream chained kernel of CU slots**」。
+
+⇒ **这正是 §292 G 案（每链 block 数必须能全驻留，否则占满饿死）在上游 Linux AQL 侧的
+正式实现。** 我方 §292 用探针独立量出了同一条规律（F 案 96×4=384 > 48 CU ⇒ 24/24 block
+超时、77.75×；G 案每链 8 block、4 链 32 < 48 ⇒ 0/32 超时），**上游的 `chain_room` 是它的
+工程化版本**，`max_b = ncu * 2u` 与我方实测的「48 CU 常驻 96 block」量级一致。
+**但 Windows 不走这条路**（`dispatch.cpp:1162` 只认 "aql"，本机是 "brt-hip"）⇒ 判据不变，
+只是多了一条「上游已经把这条规律写进代码」的旁证。
+
+### 六、xprefetch：本机结构性不可达（三条独立理由）
+
+`core/runtime/xprefetch.h`（4885 B）/ `.hip`（15997 B）/ `.cpp`（22917 B）
+**早已在本地存在**（commit `245ed6e` Brilliance 0.3.0-alpha.1），不是今天新进来的；
+上游 v2026.12.20 只是改它（`0b50714`）。它在 `core/CMakeLists.txt:112-114,122` 已进构建。
+
+**机制**（头注释）：「Under expert-tiered placement, a routed layer's GEMMs read off-card
+experts from the pinned host pool across the link. A layer's router input predicts the next
+routed layer's choice well, so at each routed layer the prefetch applies the next layer's
+router to this layer's router input, copies the likeliest pinned-pool experts onto the card
+with the DMA engine, and points the next layer's weight tables at the copies just before its
+GEMMs. **Results never change**… Late copies go unused; nothing waits for them.」
+
+**本机不可达的三条理由：**
+
+1. **门控要求 pinned expert pool，生产没有。**
+   `core/engine_bringup.cpp:6992-6998`：
+   `if (!cfg_.deterministic && cfg_.tp == 1) for (auto& r : ranks_) { const int n = r->mover.pool_ranges(...); if (n > 0) r->ctx.xp_open(...); }`。
+   `core/place/mover.h:737-747 pool_ranges` 的判据是 `cp.pool_dev && cp.stride > 0`。
+   生产 stderr 的 tiers 行：`routed experts: VRAM 15.13 GiB (10240), **pinned pool 0 B (0)**, RAM store 0 B (0 of a 0 B budget), drive 0 B (0); file tier: 0 B pinned windows`
+   ⇒ **pinned pool 是 0 ⇒ pool_ranges 返回 0 ⇒ xp_open 不被调用 ⇒ xp_ == nullptr ⇒ xp_on() 恒 false**。
+   预算行也印证：`expert prefetch  0 B  the next-layer prefetch's ring of expert units and buffers`。
+
+2. **上游自己的实测说它在多卡时更慢，而本机连单卡的前提都不满足。**
+   `engine_bringup.cpp:6985-6991` 注释原文：「Off under `--deterministic`, and off over several
+   ranks: there each card keeps most of its experts, a copy saves little, and a pass with the
+   prefetch's stream beside it starts every ordered dispatch about **11 us later**（Qwen3.8-Flash-Next
+   at `--tp 2`, one sequence: **724 ordered starts a pass, 20.5 ms a step against 10.1 without it**;
+   four and eight sequences 5% and 1% slower with it).」
+
+3. **`xp_wait` 用 mwaitx，是 x86 CPU 侧的等待，不是 GPU 侧。**
+   `core/runtime/xprefetch.cpp:11` `#include <x86intrin.h>   // Clang keeps MONITORX/MWAITX here,
+   not in immintrin.h`；`:65` 「AMD's MONITORX/MWAITX run at user level (CPUID 0x80000001 ECX bit 29)」；
+   `:74-79 __attribute__((target("mwaitx"))) void xp_arm/xp_nap(...)` + `_mm_mwaitx(2, 0, kXpNapCycles)`；
+   `:86-90 xp_wait(...)` 里 `const bool nap = xp_have_mwaitx();`。
+   ⇒ 这是 **host 侧等 DMA 完成**的路径（CPU 自旋 + MONITORX 省电），与 GPU kernel 无关；
+   `.hip` 侧的 `xp_logits` kernel（`kLgE=16, kLgJ=16, kLgLds=40u<<10`，
+   `__launch_bounds__(256)`，注释「Requires n_embd % 256 == 0 and n_embd <= 4096」）
+   在 gfx1100 上能编，但**没有 pinned pool 就没有它的活干**。
+
+**⇒ 与 §284 的 chain、§291 的 tape 同类：Linux/流式侧 feature，本机全驻留 + Windows 拿不到。**
+
+### 七、上游 mode 解释的修正（影响 §294 的一处措辞）
+
+`core/engine_draft.cpp` 的 15 行改动把 `mode` 改成掩码解释：
+
+    - draft_depth_begin(depth_cfg_, &depth_row_[i], couple_draw_stage_[i].mode != 1);
+    + const uint32_t dm = couple_draw_stage_[i].mode & 0xFFu;
+    + draft_depth_begin(depth_cfg_, &depth_row_[i], dm != 0u && dm != 1u);
+    - if (d.seq != e.seq || d.mode != 1) continue;
+    + const uint32_t dm = d.mode & 0xFFu;
+    + if (d.seq != e.seq || (dm != 0u && dm != 1u)) continue;
+    + /* Probe after each pass, as block_pass does: the step loop's dump sees only the last. */
+    + static const char* const kPassName[] = { "draft-h", "draft-1", ..., "draft-7" };
+    + dump_buffers(ranks_[0]->ctx, step, kPassName[rd > 0 && rd < 8 ? rd : 0]);
+
+⇒ **上游把 mode 解释成「低 8 位 = 采样模式，高位 = temp 千分位」，与
+`abi/rad_spechub.h:84-93 rad_mtp_couple_pack_mode` 的 `1u | (tm << 8)` 编码一致。**
+
+**对 §294 的修正**：D09 的门 `core/engine.cpp:3197 any_law |= couple_draw_stage_[i].mode == 1;`
+**仍是全等**（未改），而 `draft_depth_begin` 的新门变成「低 8 位 != 0 且 != 1」。
+⇒ **在带 temp 的部署里，`mode == 1` 全等比新门更严**：`mode = 1 | (temp<<8)` 时
+`mode == 1` 为假，而 `dm == 1` 为真。§294 说「temp=0 时 greedy() 为真 ⇒ mode 恒 0 ⇒ D09 不可达」
+仍然成立（temp=0 时 `greedy()` 真 ⇒ `mode = 0u` ⇒ 两个门都假）；
+但**带 temp 时 D09 的门会漏掉 `mode = 1|(tm<<8)` 这一档**，而 draft_depth_begin 不会。
+⇒ **若将来要在 temp>0 下开 D09，`engine.cpp:3197` 的 `mode == 1` 应改成 `(mode & 0xFF) == 1`**
+—— 这与 §294 的 A/B（temp=0.7 下 A/B 无差异）一致：A/B 之所以测不出差异，
+部分原因就是这个门在 temp=0.7 下**也**不满足（`mode = 1 | (700<<8) = 179201 != 1`）。
+⇒ **§294 的 A/B 结论要收紧措辞：它证明的是「在 mode==1 全等的门真的成立时」D09 无差异，
+而 temp=0.7 的那轮 A/B 里这个门本来就没开。**
+
+### 八、其它上游新东西（与 C 队列无关但值得记住）
+
+- **`arch/common/rad_row_reservoir.h`（217 行）+ `rad_calib_rows.h`（+338）**：
+  `RADIANCE_CALIB_ROWS=N` keeps a uniform sample of up to N activation rows of every tapped
+  input beside the Grams（Vitter's algorithm R）；`RADIANCE_CALIB_ROWS_SEED`（default 0）；
+  输出 `<dir>/rows.r<rank>.<stem>.bin`；**measured +4 to +30% of calibration time**。
+  ⇒ **这是 rad-convert 侧的（转容器时），不影响 decode。**
+- **`arch/common/rad_block_attn_gated_q.h` 改 6 行 = `covered_prefill` 门**：
+  `const bool covered_prefill = st && st->covered && batch->draft_pass == 0 && batch->phase == RAD_PHASE_PREFILL && batch->n_seq == 1 && batch->n_tok_decode == 0 && T > 1 && qsa_exact_to > 0 && reach <= qsa_exact_to;`
+  然后 `const bool ring_bound = ring_addressed && !covered_prefill && !kv_stage_layer(c, kv, kvb, layer);`
+  ⇒ **prefill 阶段 QSA 已覆盖的层不再被 ring 约束**，与本机的 KV 全驻留正交。
+- **`arch/common/` 新 arch**：`mistrallarge5`（6 文件 3110 行：mistrallarge5.cpp 1018 /
+  rad_block_latent_moe.h 795 / rad_block_sdsa.h 816 / rad_block_ml5_mtp.h 562 /
+  rad_block_wide_resid.h 479 / rad_block_gdp.h 450 / chat.h 61）、`u2net`（577）、
+  `voxcpm2`（1387 + audiovae.h 417）、`cohereasrv2_bf16`（1260）；`relicy2k` 从别处移入 `arch/`。
+  ⇒ **全是新 arch，本机 qwen4exp 不消费。**
+- **`core/engine_bringup.cpp` 的 ladder cap**：`const int64_t ladder_cap = span_rows > 0 ? std::min(span_rows, cfg_.max_tok) : cfg_.max_tok; for (int64_t R = lo; R < ladder_cap; R *= 4) want.push_back(R);`
+- **`core/engine.h` 的 `PinnedBytes enc_readback_`**（encoder pass 输出行的 pinned 落地缓冲）。
+- **`abi/rad_builder.h:262-271` 有 ABI 28 的 weight prefetch 段**（`int weight_prefetch_off;`，
+  注释「Nonzero from --weight-prefetch off… An engine that shares its cards with another server
+  sets it」）。
+- **新 profiles**：`win/profiles/muse-glimmer-1.5-30b-{2card,ktq-1card,ktq-2card,u5-1card}.yaml`、
+  `sandbox.yaml`、`win/profiles/experimental/{deepseek41-4card-bakon3,flashnext-coder-gguf-1card}.yaml`。
+- **`radiance-ktq r0.7.0`**（keptn42 的 `ktq-2.11.0-r0.7.0`，新增 `museglimmer_ktq` arch plugin
+  + `libr4d_museglimmer` kernels；Ling 的 KTQ 文件获 `libr4d_bailing` router kernel）。
+- **`tekken-to-hf.cmd`**（Mistral tekken.json → tokenizer.json）。
+- **OpenCast 6.5.0** opt-in kernel plugin + bundle tool（TTC gateway 不在 Windows）。
+- **「Upstream's two-frontier expert pool stays off on Windows」**（README 明写）。
+- **「Stock Radiance 现含 NemoChonk 与 Relic-Y2K」**；DeepSeek-V4.1 取上游 distributed index gather；
+  checkpoint reader 接受 split GGUF。
+
+### 九、是否要 merge
+
+**behind upstream by 1**（那 1 条就是 v2026.12.20 巨提交），ahead 457。
+merge-base `39bbdcf`。**判据：不需要 merge。**
+
+- 它动的 3773 行 libr3d 里，与本机相关的只有 `r3d_qsa_union.h`（QSA 掩码正确性）与
+  `r3dh_hc_read.hip` 的 PARTS/det 轴（**`r3d_rows.cpp` 的 hc_read row 未加 parts ⇒ 默认 PARTS=1，行为不变**）；
+- `libr4d` 的巨改是 RDNA4 侧，本机不编；
+- 新 arch（mistrallarge5/u2net/voxcpm2/cohereasrv2/relicy2k）本机 qwen4exp 不消费；
+- xprefetch 已在本地且不可达；
+- 唯一真正要改的是 **§294 的措辞收紧**（D09 门在 temp>0 下应写成 `(mode & 0xFF) == 1`），
+  那是**我方门的写法问题，不是上游改了它**。
+
+⇒ **维持不 merge，把上游钉在 `39bbdcf`（v2.10.1）作为基线，与本节并列记录。**
+若将来要开 D09 或碰 hc_read 的 PARTS，再回来取这一条。
