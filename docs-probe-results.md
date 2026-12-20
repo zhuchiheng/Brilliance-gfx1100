@@ -16825,3 +16825,101 @@ E/F 都是 `3:96`、G 是 `3:8`，即每条链都由 link 3 收尾。
 前提是放开 `rad_dev_chain_enabled` 对后端名的硬认（`core/device/dispatch.cpp:1162`），
 而 §284 的 `RADIANCE_AQL_HOST_CHAIN=1` 在 AQL 上是负结果；在 brt-hip 上重做之前，
 本 § 只证明「机制可用、代价可测」，不证明「值得开」。
+
+## 293. 12-20 夜间三组判决：D09 结构性不可达、exp43 十三臂消融（gemm_nt_q 41.5% 是唯一未打的大项）、per-position 接受率复现（2026-12-20，生产引擎）
+
+本节记录「好，开工」之后的三组实测。数据都只在 `E:\software\radiance-qwen4\` 的日志里，
+本节是唯一落库处。**协议注记**：profiling 开启后每步 49.7 ms（`_prof.err.log` 末块
+total 2036 ms / 41 步），是生产 16.2 ms 的 3 倍——同步恢复改变了步耗，**profile 的绝对值不可比，
+只有比例可用**（引擎自己打印了这句警告，docs line 5641 附近）。§264 的语料纪律同样适用：
+本节所有 tok/s 都是固定语料切片上的数，跨实验比较必须同切片。
+
+### 一、D09（BRILLIANCE_D09）判负：不是慢，是在生产基准下根本不可达
+
+D09 移植自 RadianceHy4Flash（Code000，Apache-2.0），`core/engine.cpp:3172-3192`。
+语义是**用本步的 pipelined issue 换 token 早流 4-6 ms**——一个首 token/中间 token 延迟优化，
+不是吞吐优化。开关 `static const bool d09_on`（`:3176-3179`，环境变量 `=1`），
+触发条件链：`d09_on && pipelining_ && !embedding_ && so.early && block_depth_pending_ &&
+block_rows_>0 && block_steps_>0 && !flex_pending_ && !quiet_pending_`，
+再要求 `any_law`：`couple_draw_stage_[i].mode == 1`（`:3186`，与自适应深度的 block 路径
+`engine_draft.cpp:1441` 同一惯用法），最后 `rad_event_query(depth_ev_[0]) == 0` 才 `defer_ahead`。
+
+**结构性判决（源码链，唯一事实源）**：`mode` 的生产赋值链是
+`engine_draft.cpp:1196 mtp_couple_plan_stage(..., &why)` **不传 pack_temp** →
+`core/sched/mtp_couple_plan.h:31` 默认 `pack_temp = false` →
+`:43-44` 走 `(greedy ? 0u : 1u)`。即 **temp=0（贪心）时 mode 恒 0**，
+`:3186` 的 `mode == 1` 在生产基准协议（temp=0）下**永远为假，D09 不可达**。
+只有 temp>0 才 mode==1 可达——注意 `rad_mtp_couple_pack_mode`（`abi/rad_spechub.h:84-93`）
+在 pack 模式下会编码 `1 | (tm<<8)`，那样连 `==1` 都凑不上，幸好生产不 pack。
+（`mtp_couple_bind.h:48` 用的是安全写法 `(d.mode & 0xFFu) == 1u`，不受 temp 位影响。）
+
+**A/B 实测**（`exp-d09-ab.log`，12-20 14:44-14:48，temp=0.7、8K/200gen、6 发取中位）：
+
+```
+ARM baseline-temp07 : MEDIAN 150.3 tok/s | 12.92 ms/step
+ARM A-off           : MEDIAN 148.7 tok/s | 13.32 ms/step
+ARM B-on (D09=1)    : MEDIAN 145.2 tok/s | 13.25 ms/step
+```
+
+B-on 相对 A-off 无吞吐差异（ms/step 13.25 vs 13.32，噪声内）；
+两臂最终 `/metrics` 逐字节一致（`engine_steps_decode_total 340`、
+`draft_acceptance_ratio 0.46211063861846924`）——语义无损符合设计，但吞吐侧本来就不该有收益。
+**处置：关闭。temp=0 生产不可达 + temp>0 无吞吐收益，两条路都堵死。**
+
+### 二、exp43 fixed：十三臂消融，串行移除成本排名（400K / 256 gen，`exp43-fixed.log` 12-20 17:28）
+
+单发/臂，臂 = 跳过指定 op。base（none）16.54 ms/step | 3.12 tok/step | 188.8 tok/s（切片偏低，与 §264 一致）。
+
+| 臂（跳过该 op） | ms/step | saved | 占比 | 备注 |
+|---|---|---|---|---|
+| gemm_nt_q | 9.67 | **6.87** | 41.5% | 每步 221 次调用（9064/41），N=12288×K=2048 i8a8h 为主 |
+| moe_gemm_q | 12.20 | 4.34 | 26.2% | C2 已关闭（iqr 即最快形式） |
+| router_gemm_topk_scatter | 14.00 | 2.53 | 15.3% | 未单独攻过 |
+| hc_write_read | 15.22 | 1.32 | 8.0% | |
+| gdn_conv_recurrent_update_had | 15.42 | 1.11 | 6.7% | |
+| qsa_score | 15.46 | 1.07 | 6.5% | |
+| logits_gemm | 15.64 | 0.89 | 5.4% | C3 已判决为时钟墙（§288） |
+| attn_paged_gate_had_quant | 15.97 | 0.56 | 3.4% | |
+| gemm_nt | 16.04 | 0.50 | 3.0% | |
+| dflash_conv | 16.15 | 0.39 | 2.3% | |
+| qsa_select | 16.73 | **−0.20** | — | 负（跳过反而慢：等待重排） |
+| gated_had_quant_i8g | 17.51 | **−0.97** | — | 负 |
+
+**账**：11 个正臂 saved 之和 18.13 ms > base 16.54——各臂移除的不只是 kernel 工时，还有其串行
+等待，重叠计入，故排名可信、加法不可加。**剩余最大且未攻项只有 gemm_nt_q（6.87 ms/step）**；
+moe 已闭、logits 是时钟墙、gdn/qsa/hc 都在 1 ms 级且 C4-C6/C9-C11 多数已关闭或判负。
+附带发现：`cast n=2048 from=bf16 to=bf16`（bf16 自拷贝，每步 1 次）工时 ~0.15 ms/步，
+但 wait us 1.24-4.75 ms/call 波动——它是 host 同步间隙的显形处之一，与 2.8 ms gap 同源，非独立成本。
+
+### 三、实验 1：per-position 接受率复现（`exp-perpos.log` 12-20 16:03，生产引擎直读 /stats+/metrics，400K / 256 gen / 4 发）
+
+MEDIAN **205.5 tok/s**（194.8-205.9）| 16.18 ms/step | 3.32 tok/step | acc 36.3%。
+最终聚合（reached 319 / accepted 212）：
+
+| 位置 | reached | accepted | 率 |
+|---|---|---|---|
+| pos0 | 319 | 212 | **66.5%** |
+| pos1 | 199 | 141 | 70.9% |
+| pos2 | 128 | 103 | 80.5% |
+| pos3 | 94 | 86 | 91.5% |
+| pos4 | 82 | 77 | 93.9% |
+| pos5 | 73 | 65 | 89.0% |
+| pos6 | 65 | 52 | 80.0% |
+
+数据源 `core/sched/draft.cpp:102-106`（`observe()`：位置 j 仅在前序全接受时被 reach，
+`++reach_[j]; if (j < accepted) ++hit_[j];`），暴露于 `draft.h:299/302`、
+`/metrics radiance:draft_position_*`（`core/metrics.cpp:765` 一带）与 `/stats` 的 `draft_positions`
+——**不需要新埋点**。与 §258 exp8（pos0 68.7%）同形复现：**pos0 是唯一结构弱点（失败即丢整链），
+pos3/4 已 92-94% 无油水**。pos0 +5pp ⇒ 期望链长 3.31→3.45+，tok/step +4-5%。
+
+### 四、处置与开工顺序
+
+- 已关闭：D09（本节）、tree verify（三重堵死：`declare_dflash2` 不设 `o.tree`、`:3039` 不设
+  `tree_pays`、层循环不设 `lay.attn/gdn.tree`，另有 QSA 挡路与 §40 traversal −2.6% 警示）、
+  C1 graph（§286）、C2 码域（§287）、C3 logits（§288）、C6 调参（§289）。
+- 两个活杠杆：**C7-kernel**（gemm_nt_q rows/waves 阶梯表，Strata 同卡 5-8 token 档 1.83× 证据；
+  前置=确认 M=8 是否走 M=1 阶梯，i8v 已证盲目加大 ring 更慢，先测后算）；
+  **C8-draft**（per-position 校准表，`draft_depth_online_chain` 机制已在，缺 ≥5 序列数据管道——
+  生产 `max-num-seqs: 1`，待查 `--draft-depth-load` 离线路径能否绕开）。
+- 预期账（两杠杆独立可乘）：C7 −1.5~2.5 ms/step → 250-270；C8 pos0 +5-8pp → 240-250；
+  双成 ~275-290。执行顺序：docs 落库（本节）→ C7 前置测量 → C8 管道查证。
