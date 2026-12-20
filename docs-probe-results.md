@@ -19119,3 +19119,71 @@ RESULT raw read (ceiling)             |    512.0 MB | best    0.578 ms | median 
 引擎零代码改动；probe 目录仍在构建图外。分工：**rad-kbench（kernel 级）**已有 correctness-first +
 带宽天花板 + 拒绝；**probe_common.h（ad-hoc 级）**给新探针统一格式。**存量 34 个不动，纪律只管新增**
 —— 它们都已出过结论、数字在 docs 里，回填的成本大于收益。
+## 305. 全网优化扫描（gh-sweep + web-sweep）+ 寄存器压力实测（2026-12-21 00:52）
+
+**用户令**（m23828，verbatim）：「接下来再在全网寻找优化方案，包括github，lcz，raddit等等，来源不设局限，你尽量自己找，确实要开子代理也建议不要开超过两个」。
+两个子代理（gh-sweep = GitHub/代码；web-sweep = 社区/论文），加本会话对头号轴的实测。**先测后算的回报见 §305 乙。**
+
+### 甲、信源
+- gh-sweep：Strata-rdna3（**nicejunjie = lcz 发帖人**，同模型 Qwen4-35B-A3B 同卡族 gfx1100/7900 XTX，最可比信源）、carnelian fork、llama.cpp、rocm-systems、hipfire、Nibbler 0.4.4→0.4.8、radiance-wsl-rdna3、Deadcode/radiance 2.11.0、keptn42-ktq、lcz.me 缓存。
+- web-sweep：Strata/carnelian 内核机制、lcz.me（412 topics + 6 新）、HF cards（davetha/StillDeadcode）、arXiv 4 篇（2605.09992 Attention-Drift / 2610.34440 / 2609.22156）、ROCm/vLLM blog、中文社区（shaqiu/aliyun/CSDN/lcz t4036/t4005）。Reddit 直连被 block（shreddit HTML），用 GitHub issues/PR 补。
+- Strata-rdna3 已 fetch 核实：origin=nicejunjie，12-13..12-20 提交全部对上 gh-sweep 引文；其大量工作在我方没有的 **batch/TP/多 slot regime**，可直接移植的是单卡机制。
+
+### 乙、punchline（头号轴在生产上是休眠的）
+扫描把**寄存器压力**推成头号新轴（4 个独立信源：llama.cpp #31751 + Strata-rdna3 8608ca0a + carnelian #9039 + EXL3）。实测（§305 丙）：
+**生产热路径（decode verify M=8 + prefill group=128→SB=128）全线 0 spill。** Strata 的 +39% prefill 修复（把 Q8_0 MMQ k01 dot 保持 rolled → 237 VGPR 无 spill，1-GPU IQ4 19.5K prefill 4452→6184 tok/s）**在我们树上不适用** —— 我们 prefill 走的是干净的 SB=128 tile kernel（176 VGPR，0 spill），不是会溢出的 SB=256（198 spill / 564 B scratch，= Strata 同款病，但**只在 group=256 时到达，生产是 group=128**）。
+⇒ **decode 队列确认空**（C1-C12 全判，无新 decode 侧存活者过 1 ms 线）；剩余 headroom 在 **（a）接受率/草稿质量（oracle 140.6 vs 现 119.6 tok/s）与（b）prefill/TTFT（400K prefill = 88.8 s，host-bound，24.4 s 空等）**。
+
+### 丙、寄存器压力实测（F1 的第一刀）
+方法：`-Rpass-analysis=kernel-resource-usage` 重编 libr3d 三个热 kernel TU（同 build flags：clang++ -O3 --offload-arch=gfx1100，.toolchain/rocm-venv），读每 kernel 的 VGPR/ScratchSize/Spill。产物 `build-win/{i8a8,iqr,moe}_res.o`。
+
+| kernel（TU） | 形态 | VGPR | Scratch B/lane | VGPR Spill | 热路径？ |
+|---|---|---|---|---|---|
+| r3d_gemm_i8a8 | wmma mt=1（decode ssm_out/ffn，M≤16） | 104-182 | 0 | 0 | ✓ decode |
+| r3d_gemm_i8a8 | wmma mt=2 | 150-182 | 0 | 0 | prefill 边缘 |
+| r3d_gemm_i8a8 | tile **SB=128**（prefill，group=128） | 176 | 0 | 0 | ✓ prefill |
+| r3d_gemm_i8a8 | tile **SB=256**（group=256） | **256** | **564** | **198** | 休眠 |
+| r3dh_gemm_iqr | tile（ssm_inz M≥2，含 M=8 verify） | 109-224 | 0 | 0 | ✓ decode |
+| r3dh_gemm_iqr | gemv（M=1 u5，部分变体） | 97-146 | 12-68 | 2-24 | M=1 冷路径 |
+| r3dh_moe_gemm_q | **ES=true**（decode gate/up） | 161-230 | 0 | 0 | ✓ decode |
+| r3dh_moe_gemm_q | ES=false（宽/prefill 形态） | 149-256 | 92-364 | 22-92 | prefill |
+| r3dh_moe_gemm_q | moe_down_dec（down） | 155-218 | 0 | 0 | ✓ decode |
+| r3dh_moe_gemm_q | moe_blockmap | 27 | 0 | 0 | prefill |
+
+- 模板映射（r3dh_moe_gemm_q.hip:1074）：`template <int W4, bool ES, uint32_t NTL, uint32_t WGN, uint32_t HC, uint32_t FKP, uint32_t MTP=2, uint32_t WMP=1, class CH=HaloUnchained>`。go lambda 用 `<W4, true, 4, 4, 1, kFK>`（**ES=true**，:1493-1501，decode 分支 `(form==0 && moe_gemm_decode_band)||form==2`）= **干净臂**；ES=false 是宽形态（NTL=8/MTP=4/HC=2，launch_bounds 256 threads + `amdgpu_waves_per_eu 4`）= 溢出臂。
+- SB 选择（r3d_gemm_i8a8.hip:499-501,558,590）：`grp = r3d_geti_or(a,"group",kGroup)`，`grp!=128 && grp!=256 → E_SHAPE`，`grp==256` 须 dtype i8a8h。容器 i8 权重全 `group=128` ⇒ **grp=128 ⇒ SB=128（干净）**；SB=256 tile 只在 group=256 到达（生产无）。
+- **结论**：decode 全 0-spill（这就是 225 稳定的微观原因）；prefill group=128 也 0-spill；spill 全落在休眠/宽/冷形态。**寄存器压力轴对生产关闭。**
+
+### 丁、存活者排序（去重后，按 impact×cost 对 1 ms 线 = 16.4 ms 步的 6%）
+**decode 侧（225 tok/s 目标）：**
+| 存活者 | 信源 | 机制 | 数 | 我方相关性 | 成本 | 判决 |
+|---|---|---|---|---|---|---|
+| NT loads | web F1 carnelian IQ_NT=2+DF2_NT=1 | NT 32/64-bit load 替 16-bit get_int_b2 pair read | +2.0-2.3% decode，24/24 bit-exact；MoE 774 GB/s = 82.3% RO ceiling | moe_gemm_q 24% + gemm_nt_q 21% = 45.3% | med | **re-measure**（与已判 C12 NT-hint 部分矛盾：NT load path ≠ cache hint；0.37 ms<1ms 但 bit-exact+便宜） |
+| HC 并排 load | web F5 #9039-1 STRATA_GR_LOADS=1 | rdna_gr down/up 每 token loads 并排发 | +0.9-1.7% | hc_write_read 12.3% | low（1 文件 ~280 行） | **measure**（0.15-0.28 ms<1ms） |
+| Q4_K 专家 down 单发射 | gh F4 c0f404ab | IQ4_XS gate/up + Q4_K down 一 launch | +7.2% solo（IQ4 1-GPU 347→372） | moe_gemm_q down 投影 | med | **measure**（down 比 gate/up 耐粗量化） |
+| 共享专家流重叠 | gh F2 ncx 01a439062 | 共享专家链跑 stream 2（≠融合族） | +? | hc/moe overlap | med | measure |
+| 草稿质量/接受率 | gh F3 + web F6/F7/F8/F9 | oracle headroom 在草稿质量 | oracle 140.6 vs 119.6 | pos0 66.5% 最弱，3.71 tok/step | F8 cheap / F6-F7 high | **F8 audit first**（tap 对齐）+ F9 measure（dedup 交叉点 r=0.32-0.75，我方 M=1+7 正在 5-8 交叉区） |
+
+**prefill/TTFT 侧（88.8 s 400K prefill）：**
+| 存活者 | 信源 | 机制 | 数 | 成本 | 判决 |
+|---|---|---|---|---|---|
+| QSA exact-score 线程核 | web F11 carnelian SCORES_THREAD | HIP port，≥64q & ≥16385 blocks | +10-13%@131K，+22%@240K，500K +34% | low（已移植） | **measure TTFT**（qsa 3.8% decode 但 +22% 是 prompt-read） |
+| int8-HC 重展开 | web F13 carnelian HC_REQ8 | int8 HC 行在每个 GEMM 内重展开 → 每半展开一次成 BF16 scratch | +13-16% fresh 32K | med | **audit**（我方 int8-HC 路径是否重展开） |
+| Fused FP16 pair 扩展 | gh F9 443409bd | 已融双核吃量化布局 | TP prefill +15..81%，1-GPU +11..48% | med | measure |
+| 寄存器压力（SB=256 tile） | gh F1 + web F2/F3/F10 | rolled dot | Strata +39% prefill | — | **closed**（§305 丙：group=128→SB=128 干净） |
+
+**条件/驻留/ISA：** device-resident 表（gh F5 ncx，+4% 3090 decode，audit 我方 moe 有无 host 往返可重叠）；lost-expert ring cap（gh F13，+84% Q6_K TP 1M，我方全驻留→audit）；Windows headroom 旋钮（web F14，RESIDENT_HEADROOM_GIB 8→4 prefill 2.2× decode flat，audit）；EXL3 trellis ISA（web F10，v_dot4 half-rate / asm groups of 8 / no-shuffle lane-tile / **scratch slows launch** —— 后者已在 SB=256 应验）；QSA 选择栈（gh F7，QSAQUAD+DPF int8-shadow，+4%@1M / 256K 不变，400K 取低端）。
+
+### 戊、判负/无新物（印证已判清单）
+Graph replay/tape（web F12 fence floor 2.2-2.8 µs、HIP 无 acquire-fence 开关，印证 §286）；megakernel/chaining（同 fence floor；C11 bound 3-4% 仍立；web F4 last-WG-runs-follow-up 是唯一新中间选项但 medium-high cost）；stride camping / D09 / ngroup=1 / router fusion / fuse_decode family / draft vocab zh60k / **perwave（§218 端到端 -0.2%，已关）**；Octave 3-bit KV + TRITON_ATTN on gfx1100（web F15，vLLM only，high cost）。
+
+### 己、实测负数（值得记录）
+HC down 更多 blocks（4/2 行 vs 8：−1.6%/−8%，每 block 重 stage 激活）；GPU_MAX_HW_QUEUES=8（prompts −10-20%）；RouterLookahead/Foresight（−3-4%，"hyper-connections 改 router input"；1.9 MB copy +14 µs）；--mtp-q4 all（−7%）；adapt-swaps 0（−24%）；STRATA_DEQUANT_WIDE（bit-exact 但 −8-14%，已 ~1.6 TB/s）；SPEC_LOOKUP_Q with lookup-chain（wash）。
+**llama.cpp #35137**：~42% decode 回归来自「share the compute buffers of a draft context with its target」（b13338，MTP-only，2×XTX ROCm 7.2.1）—— 警示我方 drafter 若共享 draft/target buffer。
+**unsloth #22084**：Qwen4 spill-ctx gain/cap mismatch（115→78 tok/s on XTX）—— 我方 400K auto-placement 的 config 卫生。
+
+### 庚、下一步（便宜审计，按性价比）
+1. **F8**：我方 DFlash2 prefill tap 接线 —— verify taps `mixed`@layer+1 但 prefill 只 capture `output` taps？cheap grep，直击 pos0 接受率（66.5% 最弱）。
+2. **F13**：我方 int8-HC 路径是否在每个 GEMM 内重展开（→ 每半展开一次成 BF16 scratch）。
+3. **web F1 NT loads**：re-measure（与 C12 部分矛盾，bit-exact，便宜）。
+4. 寄存器压力：**closed**（§305 丙）。
