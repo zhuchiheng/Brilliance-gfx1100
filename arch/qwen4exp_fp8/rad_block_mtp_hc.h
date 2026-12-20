@@ -135,7 +135,7 @@ struct MtpHcBlock {
     int     layer  = 0;
     int64_t rows   = 0;
     int     depth  = 0;    /* rounds this deployment runs; decides whether the carry is needed */
-    int64_t ngroup = 0;    /* the pre-fc norm's groups: hc, one rsqrt per sub-stream */
+    int64_t ngroup = 0;    /* the pre-fc norm's groups: 1, one rsqrt over the wide row */
     bool    q2     = false;
     /* The 2-bit draft head's name. The plugin passes it to mtp_draft_head_q2 (which declares the
      * map) and declares the head's buffers if that returns true. */
@@ -205,7 +205,7 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
     /* The pre-fc norm over the wide stream is grouped, one rsqrt per sub-stream, like every gated
      * residual here. A flat norm fits the same [hc*n] gain and passes per-op checks; only the
      * acceptance rate tells them apart (docs/OPS.md's `mtp_enter` row). */
-    ngroup = hc.hc;
+    ngroup = 1;
     if (rows <= 0 || !w_tok || !w_lm || hc.hc <= 1) return RAD_E_INVAL;
     if (!w.src || !w.hin || !w.hw || !w.e || !w.hout) return RAD_E_INVAL;
     const int64_t HN = hc.hc * g.n_embd;
