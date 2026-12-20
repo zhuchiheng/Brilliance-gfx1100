@@ -150,6 +150,18 @@ int main(int argc, char** argv) {
         {"tiny 128x128", 128, 128, 1.0},
         {"tiny 256x128", 256, 128, 1.0},
         {"tiny 512x128", 512, 128, 1.0},
+        // C4-(b): the qkv fusion at a fixed K=2048, sweeping N from the narrow
+        // attn_k/attn_v (512) up to the fused qg+k+v width (9216). The grid is
+        // ceil(N / (kWmmaWaves*16)) = ceil(N/128) blocks, so N=512 is 4 blocks on
+        // 48 CUs (8% occupancy) and N=9216 is 72 blocks. This is the occupancy
+        // curve C4-(b)'s second claimed benefit rests on -- measured on the same
+        // kernel and the same K rather than extrapolated from another family.
+        {"qkv-occ N=512", 512, 2048, 10.0},
+        {"qkv-occ N=1024", 1024, 2048, 10.0},
+        {"qkv-occ N=2048", 2048, 2048, 10.0},
+        {"qkv-occ N=4096", 4096, 2048, 10.0},
+        {"qkv-occ N=8192", 8192, 2048, 10.0},
+        {"qkv-occ N=9216", 9216, 2048, 10.0},
     };
     const int COPIES = 4;
 
