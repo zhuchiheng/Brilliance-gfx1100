@@ -18893,8 +18893,9 @@ text_config.mtp.*                       同值
 draft_ceiling 0 / rows_unspec 0 / draft_positions []`（新起引擎未跑 decode）。§302 引用的
 `draft_positions` 累计值 279278/211070/0.75577 是**历史累计**，不是 MTP 的指标。
 
-**判决**：`exp/ngroup-20261220`（`c05c77b`）**不合 main**。它证明的是「本机不走 MTP」，
-不是「flat norm 更好或更差」。若将来切回 MTP 头（`--draft-head mtp` 一类），这条改动才重新有意义，
+**判决**：`exp/ngroup-20261220`（`c05c77b`）**不合 main**（merge `5a27c0e` 把它一并带了进来，
+`4c6c24f` 已撤）。它证明的是「本机不走 MTP」，不是「flat norm 更好或更差」。
+若将来切回 MTP 头（`--draft-head mtp` 一类），这条改动才重新有意义，
 届时要重做 A/B —— 判据（接受率）不变。
 
 ### 三、`set_allow_unsized_sources`：第四道门禁的前置移植
@@ -19048,7 +19049,9 @@ draft passes 结束、verify 提交后）、`:961`（late 选择）、`:1022`/`:
 | `arch/common/rad_block_attn_gated_q.h` | +10/-1（`covered_prefill`） | 上游 `:1052-1056` 逐字，本机 `kv_stream_misses_total 0`，待实测 |
 | `core/plugin/{loader.cpp,registry.h}` | +28/-13、+5（`set_skip_open`） | 上游逐字，测试专用 |
 
-`ngroup` 那一条（`exp/ngroup-20261220` / `c05c77b`）**不合 main**，分支留着。
+`ngroup` 那一条（`exp/ngroup-20261220` / `c05c77b`）**不合 main**。那个分支里有两件事：
+`declare_matrix_test` 的移植（合了）和这一行（不合）—— merge `5a27c0e` 把两件一起带了进来，
+`4c6c24f` 已把 `rad_block_mtp_hc.h` 还原到 `722b5ae`，`ngroup = hc.hc` 保持不变。分支留着。
 
 **引擎状态**：全程未停用户的生产引擎（A/B 期间两臂各起一次，A 用生产二进制 + 生产 yaml 的副本，
 B 用 c12 二进制 + c12 yaml，跑完按计划任务把生产拉回 pid 41928；declare_matrix_test 全程只读磁盘）。
