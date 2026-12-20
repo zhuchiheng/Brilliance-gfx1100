@@ -18081,3 +18081,344 @@ merge-base `39bbdcf`。**判据：不需要 merge。**
 
 ⇒ **维持不 merge，把上游钉在 `39bbdcf`（v2.10.1）作为基线，与本节并列记录。**
 若将来要开 D09 或碰 hc_read 的 PARTS，再回来取这一条。
+## 301. Nibbler 通读：三条纪律可移植、四条判据获印证、一条 reading 与实测相反（2026-12-20 21:52）
+
+用户：「Nibbler的CUDA，对于我的HIP也有很大参考价值的，去看看」。仓库 `E:\software\Nibbler`，
+origin `github.com/HelgeMagnusKeck/Nibbler`。**本地 HEAD `3bf184a`（0.4.4），落后 origin/main
+`20a64c6`（0.4.8）15 条** ⇒ 读最新一律 `git show origin/main:<path>`（本地 `Get-Content` 会读到旧版，
+`lab/hostretry/README.md` 与 `lab/pin/README.md` 在本地根本不存在）。
+`git diff --stat 3bf184a origin/main` = 86 files / +4534 / −427；**唯一动 kernel 的是
+`src/kern/hc/chunk.cu` + `device.cuh`**：`cp.async.bulk.shared::cluster` → `.shared::cta`，
+因为 `.shared::cluster` 下 ptxas 分不清本地/远端地址、每 copy 加一条分支调
+`__cuda_syscall_cp_async_bulk_unicast`，**该例程的栈让驱动把每线程 local memory 涨到 13,408 B
+⇒ 16 行 round 吃 870 MiB 共享内存**（issue #4）。另一处：CUDA 13.0 的 ptxas（sm_121a）把带
+`.L2::cache_hint` 的 cp.async 汇编成读 UR0:UR1 的 LDGSTS ⇒ illegal instruction，故
+`FP4_HC_CP_ASYNC_HINT` 在 <13.5 时关掉。
+
+机器：RTX Spark（sm_121a，48 SM，~280 GB/s），**同款 Qwen4-35B-A3B NVFP4 + DFlash2**。
+每 token **4.84 GiB**（README `:405`「As shipped, that is 4.84 GiB per token」、`:434`
+「designed by this byte budget (4.84 GiB per token, read at a measured 272-297 GB/s)」）
+vs 我方 ~3.6 GB（`:16124` 合计行）。§285 已判：「它的纪律可移植，它的绝对数字不可移植」。
+
+### 一、lab/ 的五条纪律 —— 本节真正的产出
+
+`lab/README.md`：① 一题一程序一表（`lab/<topic>/` + 自带 CMakeLists +
+`build.cmd <build> lab/<topic>`，经 `tools\gpu.ps1` 跑）；② <1 分钟、打 `RESULT` 行；
+③ **读速度测试用 ≥512 MB（远超 24 MiB L2），内层循环每次重复用不同数据，并同场打
+`lab::raw_read` 天花板**；④ **kernel 先对同程序内 CPU 朴素计算证正确，不符 exit 1 ——
+"A fast wrong kernel is worth nothing"**；⑤ 每 topic 留 README：question / one-line answer /
+table / rejected。lab 清单：`common cpu graph hostretry l2req memory mma mx8 pin stream`。
+
+`lab/common/lab.h`（已逐行验证）：`CK(x)` 宏（错误 → stderr + exit 1）；
+`struct Timing { double best_ms, median_ms; }`；
+`template <class F> Timing time_gpu(F&& fn, int reps = 10, cudaStream_t s = nullptr)`
+= 预热 2 次 + reps 次 event 计时，排序后返回 `{ms.front(), ms[ms.size()/2]}`；
+`report(name, bytes, t)` 打
+`RESULT %-44s | %8.1f MB | best %8.3f ms | median %8.3f ms | %6.1f GB/s best | %6.1f GB/s median`
+（GB/s 用 1e9）。`raw_read_kernel(const uint4* p, size_t n, unsigned* out)`（`:67`）+
+`raw_read(dev_ptr, bytes, dev_scratch, reps=10)`（`:83`）= `raw_read_kernel<<<sms*16, 512>>>`。
+
+**对照我方**：铁律零/一/二/三与它高度同源，但 `deploy/windows-launchers/probe/` 里
+`launch_floor.exe` / `graphrate.exe` / `anyorder_*_probe` **各打各的格式、无统一 RESULT 行、
+无同场 raw_read 基线**，且本次复测暴露 graphrate 两轮方差 20%+（见三）而**无人记录**。
+⇒ 这是一条纯工程纪律，零 kernel 改动，可直接落。
+
+### 二、lab/graph —— 对我方 §286/§291/§292 最直接对照
+
+负载：400 kernel，kernel k 读 `(1 + k % 8)` MB（共 1,887 MB，`cudaMalloc`）+ XOR，
+再折进前一 kernel 结果。**天花板 = 一个大读 kernel：best 6.706 ms / 281.4 GB/s**
+（`lab/graph/graph.cu:263-265`，注释「the median of one long kernel swings by 5% between
+runs; its best is the stable ceiling」）。CPU 算同样 400 checksums，**每变体每次运行都 MATCH，
+PDL 亦然**。
+
+| 方案 | pass median | GB/s | over ideal/kernel | host enqueue |
+|---|---|---|---|---|
+| stream launches | 9.068 ms | 208 | +5.9 µs | 8,603 µs（**21.5 µs/launch**）|
+| stream + PDL wait-first | 9.712 | 194 | +7.5 | 9,541 |
+| stream + PDL overlap | 8.528 | 221 | +4.6 | 6,169 |
+| graph | 7.081 | 266.6 | +0.94 | 8.9 |
+| graph + PDL wait-first | 7.028 | 268.6 | +0.80 | 9.2 |
+| **graph + PDL overlap** | **6.573** | **287.2** | **−0.33** | 8.3 |
+| graph 4 并行链×100 | 6.577 | 287.0 | −0.32 | 23.2 |
+| graph 4 链 + PDL | 6.570 | 287.3 | −0.34 | 45.5 |
+| graph 400 空 kernel | 0.173 ms | | 0.43 µs/node | |
+| 同上 + PDL | 0.128 ms | | **0.32 µs/node** | |
+
+- 原话：「The loss in a plain graph is not the launch. It is the empty GPU between kernels
+  (0.54 µs) plus each kernel's ramp-up and tail… PDL overlap lets the next kernel's reads fill
+  the tail, which is why it even beats one big kernel」「Parallel branches give the same gain
+  without PDL, but a decode pass is mostly a chain」「Plain stream launches are host-bound:
+  15-24 us per launch on this CPU. The GPU starves.」
+- **间隙分解**（`%globaltimer`）：plain graph kernel 间空档 median **0.54 µs**（p10 0.51 /
+  p90 0.58）；PDL wait-first 0.29 µs；**PDL overlap −20.6 µs**（kernel k+1 在 k 结束前
+  6-34 µs 就开始读）。
+- **PDL 核规则**：`griddepcontrol.launch_dependents` 发在开头 → load 权重/scale/一切不依赖
+  前核的东西 → `griddepcontrol.wait` 后才碰前核输出。「Leave room for the next kernel's
+  blocks: 96x512 to 192x512 on 48 SMs.」
+- **per-step 值**：`cudaGraphExecKernelNodeSetParams` 0.46-0.96 µs/node（400 节点 182.7 µs，
+  且把 launch call 从 10-24 µs 拉到 23-64 µs）；`cudaGraphExecNodeSetParams` 0.26 µs/node
+  （400 节点 104.0 µs）；**mapped-pinned 放 400 个值让 kernel 读 = host 0 µs、GPU pass
+  7.164 ms vs 参考 7.235 ms** ⇒ 「Values as data cost nothing」。
+  ⇒ **这条正是 §286 判负 C1 时引用的「逐节点更新成本会把 4.2 µs 吃穿」的解法**：
+  它不是把更新做便宜，而是**根本不更新** —— `src/gpu/stream.h:35-36`「Node parameters are
+  never updated: per-step values live in device or mapped memory (lab/graph 2).」
+- **等待方式**：`cudaDeviceScheduleSpin` + 高优先级线程 spin mapped done word ⇒
+  **GPU end → host knows = 0.0/0.1 µs**；`cudaStreamSynchronize` 3.1/4.7；`BlockingSync`
+  median **155 µs（p99 670）**；normal priority + CPU 满载 ⇒ median 22 ms、p99 89 ms。
+  「A server must not run its loop thread at normal priority.」
+- **提交假设被推翻**：「'Spin on word, no CUDA call' never timed out: 0 of 6,000+ runs…
+  The driver starts a graph launch without a later driver call. Basalt's claim that queued
+  work waits for the next call does not hold for `cudaGraphLaunch` here.」
+- WHILE 条件节点：x1000 时 3.8 µs/iteration（普通 node 0.43 µs），一次 launch 付 ~40 µs；
+  「for a 7 ms pass the loop neither gains nor loses」。
+- 未解决：device-side graph launch（tail launch）与 device-updatable kernel nodes 未试；
+  「Whether the gain of PDL overlap holds for real kernels with tensor-core math and
+  shared-memory pressure. These kernels only stream and XOR.」
+
+### 三、三个探针复测（全程只读 GPU，引擎 PID 37584 未停）
+
+**`probe\graphrate.exe 45 300 10` 与 `45 500 10` —— 两轮方差 20%+**：
+- 300 iters：individual 37.4 µs（0.83/dispatch）/ ind 15 args 37.3 / emit 15 args
+  **32.8（0.73）** / +GetLastError 39.5 / **graph 23.2（0.52/dispatch）** / 4 graphs+5 29.2 /
+  graph+set 26.7 / graph+get+set 27.4 / recap+update 66.8（capture 29.7 = 0.66/node，
+  ExecUpdate 11.0）/ full ring 39.0。
+- 500 iters：individual 45.0 / ind 15 args 54.0 / emit 47.6 / +GetLastError 56.5 /
+  **graph 35.3（0.78）** / 4 graphs+5 49.1 / graph+set 42.3 / graph+get+set 40.4 /
+  recap+update 103.0（capture 49.0 = 1.09/node，ExecUpdate 17.1）/ full ring 32.5（0.72）。
+- **结论：同一 exe 两轮 graph 23.2 → 35.3 µs，但「graph ≤ individual」方向两轮都成立**
+  （−14.2 / −9.7 µs）。§286 引的 0.53 µs/dispatch 与 23.2 µs 是 300-iter 那一轮。
+- `libr4d/isa/graphrate.hip`（281 行）：`:34 tiny(float*)`、`:39 fat(...13 参)`、
+  `:50 slow(float*, int n)`。`:147-151` individual arm = `clk::now()` 包 45 次
+  `hipLaunchKernelGGL` **后 sync 再取差**（⇒ **含 device 时间，不是纯 host 提交**）；
+  `:223-227` graph arm 同口径；`:254-258` full ring arm **不 sync**（队列跨迭代保持深）。
+  `:86 hipGraphInstantiate(&ge, g, nullptr, nullptr, 0)` ⇒ **未用 InstantiateFlagUpload**，
+  与 Nibbler 的 `src/gpu/stream.cpp:75 params.flags = cudaGraphInstantiateFlagUpload` 不同。
+
+**`probe\launch_floor.exe`**（160768 B，12-17 23:18）：
+`empty 1×32 4.32 / 16×32 4.22 / 128×128 4.35 / 512×256 5.97（1.38×）/ shape_only 16×512 4.89 /
+lds 4 KiB 4.48 / 16 KiB 4.38 / 32 KiB 4.32 / 48 KiB 4.73`
+⇒ **与块数、LDS、波数几乎无关，地板 ≈4.2-4.4 µs**（§293 记的 4.14 是同一探针早期一轮）。
+`launch_floor.hip`（100 行）用 hipEvent 计时，n 自适应到 20000，取 7 次中位。
+⇒ 与 Nibbler 的 plain launch 18-21.5 µs / graph node 0.43 µs **口径不同**：我方已在 floor。
+
+**`probe\anyorder_order_probe.exe`**（9974 B 源 / 162304 B exe，12-20 18:10）—— **跑了 4 次
+（1、2 reps），case 4 的 timeout 恒为 0**：
+- `CUs 48, max resident blocks/CU 8 -> fill grid 384`；`runtime: 71726434`（HIP runtime
+  7.17.26434）；`dll C:\WINDOWS\SYSTEM32\amdhip64_7.dll`。
+- case 0（1 block plain）457 ms、`snap_done=1/1`；case 1（1 block anyorder）456 ms、
+  **`snap_done=0/1`** ⇒ flag 确实去掉 wait-for-completion。
+- case 2（1536×1536 anyorder，prod first）4840-4962 ms、`snap_done≈1200-1276/1536`、
+  `timeout=0`、`producer_done=1536/1536`。
+- case 3（1536×1536，cons first）9275-10303 ms、`snap_done=0/1536`、timeout=0。
+- **case 4（FILL 384 cons blocks，cons first）5548-5627 ms、`seen=384`、`timeout=0`、
+  `producer_done=1536/1536`**；case 5（FILL prod first）4859-4953 ms、
+  `snap_done≈1200-1276/1536`、timeout=0。
+- ⚠️ **源码 `:215` 的 reading 写「case 4 : timeout > 0 -> consumers that fill every CU slot
+  starve a later producer」，但四轮实测 case 4 的 timeout 全是 0** ⇒ 该 reading 是写死的
+  预期文本，**与实测不符**。`k_cons`（`:69-87`）：
+  `while (n < cap) { d = ld_agent(&c->prod_done); if (d >= nb) break; ++n; }`，
+  `cap = prod_ms * 10.0 * 1e6 / 75.0 + 1e6`（≈6.46e8 polls）。`k_prod`（`:54-67`）有不可折叠
+  依赖链 `acc += (i ^ (acc >> 7))`。
+- **影响**：§292 的 G 案与 §291 的「anyorder 下消费者不饿死后提交的生产者」引用的正是这个
+  探针；本轮复测说明**在 384 blocks 的 FILL 形态下消费者并未饿死生产者**（timeout=0），
+  与源码预期相反。§292 的 G 案本身（每链 8 block、32 block 全驻留 ⇒ 0/32 超时）不受影响，
+  但 **§291 把 case 4 当作「chain 绝不能产生的形态」的依据需要复核** —— 实测它并不饿死。
+
+### 四、四条判据获 Nibbler 印证
+
+| 我方判据 | Nibbler 对照 | 判决 |
+|---|---|---|
+| §295 C4-(b) qkv 融合省 0.224 ms = 1.36% 判负 | 原话「**fusing q\|k\|v and gate\|up saved 15 launches but no time**」 | **强印证** —— 同款模型、同款融合、同结论 |
+| §292 chain 反序饿死（G 案：每链 8 block、32 block 全驻留 ⇒ 0/32 超时） | 「Leave room for the next kernel's blocks: 96x512 to 192x512 on 48 SMs」+「Parallel branches give the same gain without PDL, but a decode pass is mostly a chain」 | **印证** —— 独立发现同一约束 |
+| §299 C12 NT-hint 判负「warm/cold = 1.0」 | l2req「**Fewer bytes help, other request sizes do not.**」 | **印证** |
+| §296/§298 C11 megakernel 上界 3.0-4.13% | Strata mk 逐层 +6.5% → 整窗 +1.6%（覆盖率缩水） | **印证** |
+
+**§286 C1 graph 判负不被推翻**：我方 graph floor 1.23 µs ≈ b2b 1.30 µs 是 **b2b floor
+（已含 AQL 直提交红利）**，Nibbler 的 18 µs plain launch 是 **WDDM host-bound**，口径不同。
+**但我方从未测过「PDL overlap」这一档**（§286 只比 graph replay vs 45 dispatch 的提交成本，
+没测空档填充）—— HIP 侧唯一旋钮是 `hipExtAnyOrderLaunch`（`hip_runtime_api.h:829`），
+而 §282/§283 已判负全量 anyorder（TDR 141）⇒ **选择性 anyorder 仍是唯一没有否证的分支**
+（§291 原话）。
+
+### 五、lab/ 其余四个 topic 的硬数字
+
+**lab/l2req —— L2 请求数 vs 字节数**（48 CTAs、每 SM 一个 384 线程，各搬自己 128 KB 的
+L2 常驻 buffer；2026-12-18，GPU 2.3-2.45 GHz）：
+
+| 机制/片 | GB/s per SM（48 SM） | 全 SM |
+|---|---|---|
+| load cp.async 16 B | 38.6 | 1,852 |
+| load cp.async 8 B | 39.0 | 1,870 |
+| **load ld.cg 16 B 进寄存器** | **20.0** | 960 |
+| load ld.cg 32 B 进寄存器 | 38.6 | 1,852 |
+| load TMA 96 B | 6.5 | 310 |
+| load TMA 512 B | 27.1 | 1,300 |
+| load TMA 4 KB / 32 KB | 38.9 / 39.7 | 1,870 / 1,900 |
+| store st 8/16/32 B | 21.2 / 20.6 / 20.5 | ~1,000 |
+| store TMA 96 B / 4 KB | 23.1 / 20.5 | ~1,000 |
+
+慢钟态（1.6-2.45 GHz）：load 28.8-29.1、store 18.3-19.0；**12 CTAs 时 load 45-47、
+store 37-38 ⇒ 上限是 L2 的不是 SM 的**。Answer in one line：「By the bytes: every load
+mechanism with pieces of 8 bytes and more ends at the same 39 GB/s per SM… stores at half of
+it… 16-byte register loads at 20 GB/s, bulk copies of pieces under 512 bytes far below
+(96 B: 6.5 GB/s). **No mechanism is faster than cp.async of 16 bytes; what a bulk copy buys
+is that it does not hold a warp while it runs.**」推论：「**Fewer bytes help, other request
+sizes do not.**」「a bulk copy of the row into shared memory (a piece of 4 KB and more),
+not built」「Stores cost twice what loads cost per byte. `up` storing R' (16 KB per row with
+BF16 streams) next to its loads was the slow mixed state: folding once in prep and storing
+R' there removed it (`Read::hc2`)」。Rejected：96 B 片 6.5 GB/s，比 cp.async 慢 6 倍；
+片须 ≥512 B，需另一套 staged 布局。
+
+**lab/stream —— 4-bit「矩阵 × 少量向量」天花板**：`y[N x M] = x[N x K] W^T`，
+N = 1..16（投机窗口），W 为 NVFP4。**四种 kernel（K1 mxf4nvf4 / K3 exact cvt→f16+mma /
+K3F exact FMA / K0 BF16）用 PDL 链起来全部 286-297 GB/s（102-105% of raw_read）**，
+output head 277-284（97-100%）。**K3（exact W4xA16）与 K1 在 N=1..16 只差 1-2% ⇒
+「K1 is not needed for speed… The design question is the launch, not the math」**；
+K1 多一次量化 + 0.6%（至 4%）sum|products| 误差。`512x2048` PDL 297 GB/s / **1.99 µs**
+（cfg c1w4G4）vs plain graph 162-165 GB/s / 3.58-3.77 µs（55-58%）⇒ **小 kernel 的差距全在
+发射上**；`248320x2048`（head）PDL 284 GB/s / 1007 µs；`8192x2048` 31.8 µs；
+`2048x4096` 15.9 µs。设计：权重按 16 行 tile（m16n8 mma 的 A 操作数）；**Stream-K** ——
+unit 按 tile-major 编号、每 warp 取连续区间 `[U*w/W, U*(w+1)/W)`，tile 被两 warp 分割时
+`atomicAdd`（输出须先置零）；「Two units in registers」下一 unit 的 load 与当前 unit 的计算
+重叠；权重用 `ld.global.nc.L1::no_allocate.v4`（每 lane 16 B）。先证正确：CPU double 求和
+对照，容差 2×2^-24 per chained mma；最大误差 K1 4.2e-7 / K3 1.3e-6 / K0 6.9e-7 /
+K3F 7.5e-8。`lab::raw_read` 同场 284.4 GB/s（40 次中位，256.7-285.9）。
+
+**lab/memory —— 放置纪律**：`cudaMalloc` carve-out 内 **280 GB/s**；carve-out 外溢出到
+Windows RAM 243-260；`cudaHostAlloc(Mapped)` 240-250。**随机 gather 的悬崖在 256 MiB 与
+2 GiB 之间**：dev 20 GiB carve-out 表 16 行 +0.48 µs；**host 2 GiB 表 +2.33 µs、
+host 20 GiB +3.28 µs**（1 token）；1024 token 时 host 20 GiB +1,719 µs。根因「**shared
+segment 用 4 KiB 小页 ⇒ 每随机行一次 page walk，近乎串行：约 100 ns/行，9-10 M 行/s**」。
+**device 与 host 共享同一条带宽上限**：dev 4 GiB 单独 281.7 / host 4 GiB 单独 241.3 /
+两 stream 同时 257.2 / 一 kernel 内 50-56% blocks 分放 dev = 256.9 ⇒ **带宽不加和**。
+「there is one memory bus, and placing weights on both sides gains nothing.」推荐：权重全进
+`cudaMalloc`；20 GiB n-gram 表进 `cudaHostAlloc(Mapped)`（每 16 行 batch ~3 µs vs 0.5 µs，
+但搬进 carve-out 会挤掉 20 GiB 权重 = 每 token −10% 带宽 ≈ 2 ms vs 3 µs）；
+**Never: managed memory；`cudaHostRegister`/host-VMM 放流式数据（160 GB/s）；
+<8 MB kernel 用 plain stream launch**。
+
+**lab/mma**：「Every kind issues one mma per 16 clocks per warp scheduler（0.0625/clk with
+1 warp, 0.25/clk with 4+ warps per SM）」「a dependent mma takes about 29 clocks」；
+FP4 得 4× f16 FLOPs ⇒ 约 55× 于 283 GB/s 权重流所需，而 K3 达 5-8.5×。NVFP4 字节原样进
+`mxf4nvf4`（含 subnormal scale `m × 2^-9`，498 blocks 无需修复），只有 `weight_scale_2`
+在指令外做一次 FP32 乘。code words 需 load-time permutation（"fragment order"）才能
+16 B load；scale words 原样即可。E4M3 × E4M3 每种拼写都只 0.24-0.25 mma/clk/SM。
+
+**lab/hostretry**（issue #4）：19 GiB `cudaHostAlloc(Mapped|Portable)` 失败后重试报
+"resource already mapped (208)"；结论 = 失败不留下任何东西，208 只在「另一 server 还持有/
+正在释放内存」时出现 3 次。
+**lab/pin**（Linux/WSL2）：20 GiB 匿名 mmap + 16 线程 fault-in + 一次
+`cudaHostRegister(Mapped|Portable)` = **1.7-1.9 s**，THP 时 **1.0-1.2 s**，对比单次
+`cudaHostAlloc` 7.0-10.0 s；GPU 读速度相同。
+
+### 六、PDL 的全部实现与 HIP 侧缺口
+
+`src/gpu/kernels.cuh`（52 行）：`pdl_wait()` = `asm volatile("griddepcontrol.wait;" ::: "memory")`；
+`pdl_trigger()` = `asm volatile("griddepcontrol.launch_dependents;" ::: "memory")`；
+`globaltimer_ns()` = `mov.u64 %0, %%globaltimer`；`signal_done(uint32_t* word, uint32_t seq)`
+= `__threadfence_system()` + volatile store。`launch_pdl(kernel, grid, block, smem, stream,
+args...)` = `cudaLaunchKernelEx` +
+`attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+attr[0].val.programmaticStreamSerializationAllowed = 1`。
+**「Without the launch attribute both are no-ops, so one binary serves both forms.」**
+`lab/graph/graph.cu` 三档 MODE：`:48` MODE 0 plain；`:49` MODE 1 = PDL wait-first
+（"hides only the launch"）；MODE 2 = PDL overlap。实现 `:63 if constexpr (MODE > 0) asm
+volatile("griddepcontrol.launch_dependents;");`、`:64 if constexpr (MODE == 1) asm volatile
+("griddepcontrol.wait;" ::: "memory");`、`:87 if constexpr (MODE == 2) asm volatile
+("griddepcontrol.wait;" ::: "memory");`。`:213 if (v.pdl && !first_of_chain)` 决定加不加 attribute。
+`src/gpu/stream.h:37-63` `Graph::capture(cudaStream_t stream, F&& record)` = `begin(stream)` →
+`record()` → `cudaStreamEndCapture` → `finish(g, stream)`；`launch(stream)` =
+`cudaGraphLaunch(exec_, stream)`。
+
+**HIP 侧核实（`C:\Program Files\AMD\ROCm\6.4\include\hip\`）**：
+- `#define hipExtAnyOrderLaunch 0x01` 在 **`hip_runtime_api.h:829`**（§282/§291 引的 8111 已错位）；
+  `hipExtLaunchKernel(const void* function_address, dim3 numBlocks, dim3 dimBlocks, void** args,
+  size_t sharedMemBytes, hipStream_t stream, hipEvent_t startEvent, hipEvent_t stopEvent, int flags)`
+  在 **`:6357`**；`hip_ext.h:98` 同名声明 + `:126 hipExtLaunchKernelGGL` 模板；
+  `hip_ext.h:67`「not supported on AMD GFX9xx boards」。
+- **PDL 的缺口**：全 include 树搜 `ProgrammaticStream|gridDependency|GridDependency|
+  ProgrammaticDependent|hipTriggerProgrammatic` 只命中 **`hip_runtime_api.h:1780` 的一行注释**
+  「hipTriggerProgrammaticLaunchCompletion() or have terminated」——**该函数本身无声明**。
+  `hipGraphKernelNodePortLaunchCompletion 2`（`:1776`）与 `hipGraphKernelNodePortProgrammatic 1`
+  （`:1783`）+ `hipGraphDependencyTypeProgrammatic = 1`（`:1787`）+
+  `hipGraphEdgeData{from_port, reserved[5], to_port, type}`（`:1790-1803`）**都在**，
+  但 `:1801` 注明「Currently no node types define non-zero ports. This field must be set to zero.」
+- **graph exec 更新 API 全在**：`hipGraphInstantiateWithParams`（`:7609`）、
+  `hipGraphInstantiateFlagUpload`（`:1539`）、`hipGraphUpload`（`:7633`）、
+  `hipGraphExecNodeSetParams`（`:7683`）、`hipGraphExecKernelNodeSetParams`（`:7763`）、
+  `hipGraphExecUpdate`（`:7711`）+ `hipGraphExecUpdateResult` 七个枚举（`:1490-1503`）。
+- **我方实际用法**：`win/brt/hip_device.cpp:1932` 与 `:1962` 两处
+  `hipStreamBeginCapture((hipStream_t)s, hipStreamCaptureModeRelaxed)`、
+  `:1997 hipGraphInstantiate(&e, (hipGraph_t)graph, nullptr, nullptr, 0)`（**未用
+  WithParams/FlagUpload**）、`:2007 hipGraphLaunch`。
+  **全树（libr3d/libr4d/win/core）零处调用 `hipExtLaunchKernel` / `hipExtAnyOrderLaunch`**
+  （只有 roctracer 的 `hip_api_trace.hpp`/`hip_prof_str.h` 声明与三个探针）。
+- `hip_device.cpp:1944-1955` 注释原文：「Windows HIP does implement hipGraph -- verified
+  against amdhip64_7.dll: BeginCapture, EndCapture, Instantiate and Launch all return
+  hipSuccess, and the export table carries the whole hipGraphAdd* family. The engine's motive
+  is measured: a 400K prefill issues 208,925 launches and the GPU idles 24.4 s of an 88.8 s
+  step waiting for the host between them, because Windows takes the real hipLaunchKernel
+  (~1 us) where Linux uses the AQL packet path (6 ns).」+ `:18-21`「Left out on purpose, with
+  the entries null: recorded passes (HIP graph replay is deferred)…」
+
+### 七、Nibbler 有而我方无的结构
+
+- **hc**：「One kernel per read of the 81 modules（80 block reads + final mixer）」，
+  **一个 kernel 内做完** fold（`R[c] = fma(w_c, y, R[c])`）→ 四流 norm → 两个 rank-256
+  BF16 乘（W_down 256×8192、W_up 8192×256，占 99% 字节）→ 返回 mixed + 四个 inject 权重。
+  **"Writes cost no kernel."** 三条路径：`read`/`read_m1`（1..8 行，1 kernel 48 CTAs，
+  `src/kern/hc/hc.cu`）/ `read_window`（1..32 行，`window.cu`）/ `read_chunk`（≤4096 行，
+  每 256 行子块 4 kernel）。**我方 hc_read / hc_write 是两个 op。**
+- `src/kern/hc/hc.cu:33-91`（已逐行验证）：
+  `__global__ void __launch_bounds__(kThreads, 1) read_kernel(const Read a)` →
+  **`:44 pdl_trigger();`** → 大段「Before the wait」把工作做完（`:46` 注释「the down weights
+  into registers, the small weights into L2」：`uint4 wd[3][4]` / `uint32_t we[3][2]`，
+  `__ldg(e0 + 2 * c)` 取指数平面，`prefetch_l2(a.m.norm, kWidth * 2)`、
+  `prefetch_inject<E4>(...)`）→ **`:90 pdl_wait();`** → 才读 `a.nrows`。
+  ⇒ **trigger 在最前、wait 在最后，中间塞满与前任无关的 load。** 这正是 §291 说「PDL 的
+  契约缺口在 wait 而非 trigger」的具体形态 —— 我方 `r3dh_chain_wait` 有对应物，
+  `r3dh_chain_rec` 读 `RAD_CHAIN_KARG_OFF=992` 的 record，但 **Windows 上没有 AQL 写它**。
+- window kernel 的 CTA 间交换用 **tagged 64-bit words `{value, tag}`**（`st.relaxed.gpu`，
+  tag = launch count + 1）避免第二/三个 grid barrier；原因「a gpu-scope release fence waits
+  for every TMA copy in flight on the SM (1.4-2.7 µs per barrier with the weights streaming),
+  the tagged words need none」。
+- **draft**：`src/kern/draft/draft.h:177`「Five kernels kinds, **13 launches**」+
+  `:239`「**92 launches up to 4 slots**」；`draft_round(m, rings, slots, ncap, n_live, out,
+  scratch, stream, bool pdl = true)`（`draft.h:244`）。`src/kern/draft/draft.cu` 20 个
+  `__global__`、6 处 `<<<>>>` + 大量 `launch(...)` 经 `DCK()` 宏。
+  **drafter 的 launch 数（13+92）比 target 少一个量级 ⇒ 不是发射大户** ——
+  与本机「pos0 接受率 66.5% 是唯一结构弱点、瓶颈在链不在发射」同向。
+- 全 src 树 launch 点分布（`launch_pdl(|<<<` 计数）：`src/engine/kernels.cu` 13、
+  `src/kern/draft/draft.cu` 6、`src/vision/kernels.cu` 5、`src/gpu/kernels.cu` 3、
+  `src/kern/prod/mx8.cu` 2，其余各 1。
+
+### 八、已有调研与结论
+
+`docs/nibbler-draft-survey.md`（17,458 B）与 `docs/nibbler-kernel-survey.md`（21,263 B）
+**均已存在**（nib-draft 报告产物）。**前者在 `Get-Content` 下是 GBK 乱码**（UTF-8 写入但被按
+GB18030 读）。内容 = 我方 6 候选（#1 head 小副本 screen 6.4-8.1% 清单最大、#2 drafter
+cost model 3-6%、#3 融合族 3-5%、#4 sampler device 化 3-6%、#5 GDN NT-hint 2-4%、
+#6 QSA two-pass 1-3%），全部已判（C1-C12 队列，§297 收官）。其对照原文已含「它的 hc/gdn/qsa
+单 op 成本其实和我们**相当甚至更慢**（hc M1 @1 表 24.9 µs vs 我们 21.6 µs/call）⇒ hc/gdn
+不是大矿」。Nibbler head 锚点已在我方 docs `:16205`：「3,664→1,927→1,058 µs（3.46×），
+recall 100% top-1/top-20（11,654 rows）」；`src/kern/head/README.md:43-56`：「Speed (graph of
+6 calls, k = 20; raw read of the lm_head 285 GB/s)」「Byte model: 1,017 MB at 280 GB/s =
+3,633 us」；`head2_convert` 把 BF16 lm_head **原地**转两个字节平面（同一 1,017 MB buffer，
+high plane [16][2048] 后 low plane [16][2048]，byte offset binary），`byte_perm` 进 0x64xx +
+减 1152 解码到 f16，f16×f16 mma + f32 累加。
+
+**结论四条**：
+1. **可移植**：lab/ 的五条纪律（≥512 MB + 同场 raw_read 天花板 + 先证正确再计时 + RESULT 行
+   + 一题一表）。「bytes decide speed」预算模型已在 §285 落地。「A fast wrong kernel is worth
+   nothing」与铁律一同源。**唯一缺口 = probe 目录无统一格式、无同场基线、方差无人记录。**
+2. **不可移植**：PDL 本体（ROCm 6.4 无 `griddepcontrol`、`hipTriggerProgrammaticLaunchCompletion`
+   只有注释无声明）。**但「graph + overlap 填充空档」这一档我方从未测过** —— §286 只比
+   graph replay vs 45 dispatch 的提交成本，没测空档填充；HIP 侧唯一旋钮是 anyorder，
+   §282/§283 已判负全量（TDR 141）⇒ **选择性 anyorder 仍是唯一没有否证的分支**。
+3. **印证四条**：融合省 launch 不省时间；占满饿死约束；请求数不是瓶颈；megakernel 覆盖率缩水。
+4. **一条 reading 与实测相反**（待办）：`anyorder_order_probe` case 4 的源码 reading 写
+   「timeout > 0」，四轮实测全为 0 ⇒ §291 把 case 4 当「chain 绝不能产生的形态」的依据需复核。
+
+**是否开工**：本节零代码改动，只产出一条工程纪律（probe 格式统一）与一条待复核项。
+§300 已把 C1-C12 队列判负收官、上游钉在 `39bbdcf`；本节不重开队列，
+**新战场仍是 pos0 接受率 / drafter 头**（需用户决定）。
