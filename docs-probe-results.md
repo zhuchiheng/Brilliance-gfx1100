@@ -17577,3 +17577,142 @@ nib-draft 的原始裁定：「draft-suffix 已占 drafter head 的 hot-vocab sc
 - cumulative ms 出现**负数** ⇒ 该 op 是 host-wait 而非计算，cumulative 相减也救不回。
   已踩过的三个负时间 op：`dflash_couple_propose`（−0.531/−1.229/−1.924）。
 - `rad-info --planes '*<glob>*'` 是查容器内单张权重字节的最快路径（0.14 s 出全表）。
+
+## 298. C11 判负：形态 A 省 0.501 ms = 3.03%、A+B 上界 0.683 ms = 4.13%，都不到 1 ms 线（2026-12-20）
+
+§296 把 C11（每层 persistent megakernel）留成「唯一判据已过线、收益上限最高的活靶」，
+并给形态 B 的上限 2.26 ms（13.7%）。本节把那两个数字**逐项复核**，结论是它们都用了
+错口径。C11 的真实上界是 **0.683 ms = 4.13%**，不到 §290 的 1 ms 判定线（6.05%）⇒ **判负**。
+
+### 一、形态 A：385.2 launch × 1.30 µs = 0.501 ms = 3.03%
+
+§296 三的实测照抄（dump5−dump4 delta，8 步）：主模型 `blk.N` **425.2 launch/step**
+（GDN 30 层 × 9.8 = 294.0；attention 10 层 × 13.1 = 131.2）。融合到每层 1 launch = 40
+⇒ 省 **385.2**。
+
+| 口径 | 每 launch | 收益 | % of 16.54 |
+|---|---|---|---|
+| **b2b（生产，AQL/hipStream 连发）** | **1.30 µs** | **0.501 ms** | **3.03%** |
+| bracketed（hipEvent 夹单次） | 2.26 µs | 0.871 ms | 5.3% |
+| probe 地板（`launch_floor.exe`） | 4.14 µs | 1.595 ms | 9.7% |
+
+分层拆：GDN 省 300 launch = 0.39 ms = 2.36%；attention 省 150 launch = 0.195 ms = 1.18%。
+1 ms 线 = 16.54 ms/step 的 **6.05%** ⇒ **形态 A 单独不过线**，连 bracketed 口径（5.3%）都不过。
+
+### 二、§296 形态 B 的「0.66 ms」有两处错
+
+**错一：`router_gemm_topk_scatter` 已经是 ONE launch 融合核。**
+`libr3d\r3d_rows.cpp:2330` `moe_router_gemm_topk_scatter` 的 desc 原文：
+"**ONE launch**: the router GEMM's split partials, then the last-arriving workgroup reduces them,
+runs the top-k selection and the counting sort; the shared expert's gate is one more column block"，
+约束 "one launch; M <= 16; n_expert <= 512, top_k <= 32; M*top_k <= 1024"，
+numerics "byte-identical to gemm_nt_bf16_m16 (split-K ascending, one bf16 narrowing) followed by
+router_topk_scatter"。`:2344` `moe_router_gemm_topk_scatter_upto64` = "ONE launch for M = 1..64"
+（`R3D_PRIO_ONLY + 10`，M > 16 的 WMMA 形态）。
+⇒ **§293 消融表里 router 的 2.53 ms/step（15.3%）已经是融合后的数字**，它不能再算「可省的 launch」。
+
+**错二：0.66 ms 用的是 probe 口径的 4.14 µs，生产该按 1.30 µs。**
+
+**排除 router 后只剩 3 个小 grid op**（§296 的 delta 口径 µs/call）：
+`ssm_ab` N=64 = **7.29**（1 block，2% occ）、`ffn_gate_up_shexp` N=1024 = **4.43**（8 blocks，17%）、
+`ffn_down_shexp` N=2048 = **13.00**（16 blocks，33%）。
+其中 launch 部分 = 3 × 1.30 = 3.90 µs/层 × 30 = **0.117 ms = 0.71%**（不是 0.66 ms）。
+
+### 三、GPU tail 项：0.116–0.182 ms（0.7–1.1%）
+
+§295 的 `qkv_occ.log` 固定成本 9.7 µs 是**探针 32 连发口径**，减去 launch 的 bracketed 4.14 µs
+得 tail + dispatch = 5.56 µs（探针口径）。按 §295 五自己给出的探针/引擎比值
+（N=512/attn_k **2.75×**、N=8192/attn_qg **4.31×**）换算到引擎口径：
+
+```
+5.56 / 4.31 = 1.29 µs      5.56 / 2.75 = 2.02 µs
+3 op × 1.29 µs × 30 层 = 116.1 µs = 0.116 ms = 0.70%
+3 op × 2.02 µs × 30 层 = 181.8 µs = 0.182 ms = 1.10%
+```
+
+### 四、判决
+
+```
+形态 A            0.501 ms   3.03%
++ GPU tail        0.116-0.182 ms   0.70-1.10%
+--------------------------------------------
+合计上界          0.617-0.683 ms   3.73-4.13%   < 6.05%（1 ms 线）
+```
+
+⇒ **C11 判负。** 它是 C1–C12 里收益上限最高的一项（§296 七），但**上限本身就在判定线以下**。
+§296 给的 9.3%–13.7% 全部来自 probe 口径的 4.14 µs 与重复计入的 router。
+
+### 五、为什么形态 B 救不回来：Strata 的同类实测
+
+`4d1ab01c`（Junjie Li, 2026-10-22）"Megakernel prototype 1: one GDN layer's dense chain … as one
+persistent kernel, **bitwise equal to the six kernels at T=1..8; 62.8 vs 67.2 µs a layer at T=4
+(+6.5%), 84.4 vs 87.0 at T=8**" —— 逐层 **+6.5%**。
+`f59a2c2c` "… **16.38 vs 16.65 ms/window** with STRATA_MEGAKERNEL=1" —— 整窗只有 **+1.6%**。
+
+**+6.5% → +1.6% 的缩水原因是覆盖率**：他们的 mk 只覆盖 GDN dense chain 的 6 个 node
+（q8_1 quantize / qkv+z GEMV / conv+ab / recurrence+norm / out GEMV），其余 op 仍是独立 launch。
+**那 6 个 node 对应我们 11 op 里的 4 个**（ssm_inz / ssm_ab / gdn_conv / ssm_out）。
+⇒ 我们若只做等量融合，预期收益也在 1–3% 量级 —— 与上面的 3.03% 吻合。
+
+`src\core\verify.cpp:1888-1894` 的门控还有一条直接相关的注释：q4 shape 下
+「with the fused node path the six nodes beat the persistent kernel on the TP pair:
+6 interleaved 46-prompt pairs, **9.96 vs 10.06 ms/window**」⇒ **融合节点路径反而赢 1%**。
+`arch_defaults_test.cpp:218`：`CHECK(has(a1,"STRATA_PREFILL_EQUAL","1") && !has(a1,"STRATA_MEGAKERNEL","1"));
+// one card: tier C, not B` ⇒ **单卡是 tier C，他们自己也不开 mk**。
+
+### 六、C11 相对 chain 的优势是真的，但奖品不在那
+
+**优势**：megakernel 是**核内 phase counter**，不是核间 barrier record ⇒ 完全绕开 §284
+（`win/cmake/RadWindows.cmake:438` 把 `core/device/aql.cpp|aql_blit.hip` 整个排除出 Windows 构建；
+`core/device/dispatch.cpp:1162` 的链只认后端名 `"aql"`，Windows 是 `"brt-hip"`）。
+**这是 C11 唯一相对 chain 的决定性优势。**
+
+**但奖品不在 launch 数**：§292 的 `E/(4A) = 0.497`（5 次中位 0.533，离散仅 2.1%）是
+**chain** 的收益 —— chain 省的是 AQL barrier bit 的等待间隙，megakernel 省的是 launch 的提交成本。
+**两个不同的靶，不要混算。**
+
+**§292 G 案给 megakernel 一条硬约束**（若将来还要做）：persistent grid 必须 ≤ 共驻留数
+（48 CU × blocks/CU），否则核内自旋饿死 —— F 案 96 block × 4 链 = 384 > 48 ⇒ 24/24 block 超时、
+25332 µs（**77.75×**）；G 案每链 8 block（4 链 32 < 48）⇒ **0/32 超时、`order[]` = `3:8`、298.6 µs 正常**
+⇒ 机制是**占满饿死**，不是反序非法。Strata 用 `hipOccupancyMaxActiveBlocksPerMultiprocessor`
+算 grid（`megakernel_gdn.cu:528`），并留 `chunk` 动态调度器作退路
+（`:376-378`「safe on any residency, but **25-35% slower**（GEMV phase 47 vs 37 µs at T=4）」）。
+
+### 七、C1–C12 队列的最终形态
+
+| C | 内容 | 预估 | 判决 | 出处 |
+|---|---|---|---|---|
+| C1 | graph 重放 | 10-15% | 关闭 | §286 |
+| C2 | MoE 码域迁移 | 8-13% | 关闭 | §287 |
+| C3 | head screen | 6.4-8.1% | 收官 | §288 |
+| C4 | 小核融合族 | 4-8% | (a)(c) 已在生产，(b) 判负 | §295 |
+| C5 | sampler 进 graph | — | 随 C1 事实死 | §286 |
+| C6 | GEMV per-cell 阶梯表 | 5-8% | 关闭 | §289 |
+| C7 | few-row WMMA int8 | 5-9% | 判负 | §294 |
+| C8 | `--draft-depth-load` | — | 判负 | §294 |
+| C9 | split-KV attention decode | 4-5% | **未判** | 待 rocprof |
+| C10 | GDN NT-hint 阈值 | 2-4% | **未判** | 待消融 gdn |
+| **C11** | **每层 persistent megakernel** | **5-8%** | **判负（本节）** | **§298** |
+| C12 | NT 流式权重 load | 5-7% | **未判** | 流式段已贴顶 |
+
+⇒ **C1–C12 全部收官或判负，只剩 C9 / C10 / C12 三项未判，预估都在 2–7% 且都带「先 probe 才动」
+的前置条件 —— 没有一项能单独过 1 ms 线。**
+
+### 八、可复用资产
+
+- **`build-win\c11\` 是已配好的独立构建树**（Ninja、`RelWithDebInfo`、`gfx1100`、
+  `CMAKE_TOOLCHAIN_FILE=win/cmake/windows-rocm.cmake`），与 hip 树**唯一 flag 差异 = `RAD_KV_PROBE`**
+  （c11=OFF / hip=ON，compile_commands 逐条对比确认）。**c11/bin 零 exe**（只有 ROCm runtime dll）
+  ⇒ 要做端到端 A/B 必须补 `ninja radiance`。
+- **构建不停引擎**（§295 九已验证）：ninja 直接链到 `TARGET_FILE`
+  （`build-win/hip/build.ninja:9880 build radiance_home/kernels/libr3d.dll:
+  HIP_MODULE_LIBRARY_LINKER__libr3d_RelWithDebInfo`），无 temp+rename ⇒ 对锁定目标失败；
+  **解法 = 先 `Move-Item` 改名 → ninja 链新的**，引擎继续跑旧 inode。链接 373 ms。**measure 必须停。**
+- **§295 的 qkv-occ 探针手法**（`i8v_probe.cpp:127-153` 的 shape 表 N 是自由变量）：
+  任何「固定 K、扫 N 的 occupancy 曲线」都能这么量，**不动 libr3d、不重编引擎、不停引擎**。
+- **launch 地板三口径**：`tools/kbench_timer.cpp:433-466 DeviceTimer::calibrate()` 的
+  1.30 µs b2b / 2.26 µs bracketed 量的是 **`rad_memset_async(word_, j, 4, s_)` 的 4-byte fill**
+  （`:446-458`），经 `rad_stream_gate` 后的 device 侧计时。`win/brt/hip_device.cpp:1789-1797`
+  注释原文：「the AQL packet path has no HIP equivalent for a queue-level barrier …
+  **without these ops no device row is timed at all on this platform**. The engine never calls them.」
+  ⇒ 1.30 µs 是本平台唯一可比的提交地板。
