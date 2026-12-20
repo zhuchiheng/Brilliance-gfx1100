@@ -19187,3 +19187,31 @@ HC down 更多 blocks（4/2 行 vs 8：−1.6%/−8%，每 block 重 stage 激�
 2. **F13**：我方 int8-HC 路径是否在每个 GEMM 内重展开（→ 每半展开一次成 BF16 scratch）。
 3. **web F1 NT loads**：re-measure（与 C12 部分矛盾，bit-exact，便宜）。
 4. 寄存器压力：**closed**（§305 丙）。
+## 306. 三个便宜审计的判决（2026-12-21 07:00）
+
+**用户令**（m23934，verbatim）：「跑这三个审计」。三个都是适用性审计（grep/read，无需 GPU）；**三个全部判 N/A / 已处理** —— web-sweep 里看着便宜的存活者，撞上我们真实的树都不成立。这印证 §305 的 punchline。
+
+### 甲、F8 DFlash2 tap 对齐 → N/A（已对齐）
+- `issue_taps`（arch/qwen4exp_fp8/qwen4exp_fp8.cpp:2360-2366）把 `a_x.x`（layer li+1 的 HC read 之后的 normed block input）拷进 `b_dfsrc` 的 tap 列切片。
+- 调用点：`step_pipelined` 的层循环 `for (li)`（:2430）内 :2495（只被 `nx` 门控）+ `step_serial` 的 looper 路径 :2805 + tail :2945。**共享层循环，prefill 与 verify 都跑。** phase 检查（:2278/:2418/:2907）只门控优化，不门控 issue_taps。
+- tap 位置 = `a_x.x` right after that layer's HC read = **SGLang 的 Qwen4 capture（_prepare_attn_stage，PR #55182）= RadixArk 的 DFlash2 训练位置**（:350-352 注释原文）。
+- 注释记录了替代方案的实测：四个子流取均值（layer i 之后）在首草稿位置接受 **45%**，本 tap **56%**。
+- `kv_only_last_chunk`（:2370-2374）对中间 prefill chunk 用 `!m.has_tail_tap` 门控 ⇒ 有 tail tap 时 prefill chunk 会产 residual（供 tap）。
+- **判决：carnelian 的错位（verify tap mixed@layer+1 vs prefill output-only）在我们树上不存在 —— 我们每条路径都已 tap 训练位置。F8 N/A。**
+
+### 乙、F13 int8-HC 重展开 → N/A（宽流已是 BF16）
+- 宽流 `h` = `decl_b(b, nm.f("h_wide"), g.act_dtype, {T, HN})`（:1199），`g.act_dtype` = **RAD_BF16**（arch/common/rad_arch.h:1056 默认；qwen4exp_fp8 **不覆盖** —— 只有 deepseek41/gemma4/ltx2 设它，且都是 BF16；inkling2 的 dflash2 设 I8/F8E4M3，非本模型）。
+- carnelian 的病 = int8 HC 行（81-module 宽流）在每个 GEMM 内重展开 → 修 = 每半展开一次成 BF16 scratch。**我们的宽流已是 BF16，无重展开。**
+- 存在的 int8 路径（`codes_i8`/`xrot`，:1284-1291）是 **block input x 的 codes**（ActQ），不是宽流：`m.hccfg.codes_i8 = ((trunk_i8||iqr_bf16_bridge)&&(exp8||expert_bf16))`。routed experts 经 grouped GEMM 的 int8 rows 读那些 codes，由 `moeq_stage_i8` staged 成 LDS f16（每 moe pass 一次，**不是** per-GEMM scratch 重展开）。
+- **判决：F13 N/A —— 宽流 BF16；int8 激活路径走 LDS staging，不是重展开-into-scratch 形态。**
+
+### 丙、NT loads re-measure → N/A（code load 已宽）
+- `Dec::fetch`（kernelcommon/rad_gpu_iqr_dec.h:267-290）读「a lane's raw code dwords of one 16-row × 128-K unit」：`load_dw<ND>(r.d, unit + lane*(LANE_BITS/8), live)`。`load_dw<ND>`（:90-110）= **v4u/v3u/v2u 向量 load**（128/96/64-bit）+ 32-bit 尾。u5（B=5）：LANE_BITS = 64×5 = 320 → ND = 10 dwords = 40 bytes/lane。**宽。**
+- 权重 load 走 `RAD_GPU_IQR_LDG` = `r3dh_ldg`（r3dh_iqr_dec.h:5）= `*(__attribute__((address_space(1))) const T*)p`（libr3d/r3dh_common.h:141-147）= **只读/L2 cache（address_space 1），非 nontemporal**。
+- WMMA tile 路径（M≥2，含 M=8 verify）：「each 128-K unit is decoded once, written row by row into the wave's LDS tile and read back as eight A fragments（**one 16-byte read**）; the activation's B fragment is a lane's sixteen consecutive bytes, read from global memory where the M×K activation sits in L2」（r3dh_gemm_iqr.hip:10-14）。GEMV（M=1）：激活 `*(const uint32_t*)` 32-bit load（:131），权重 pipelined（cur/nxt 在 chain wait 前先 fetch，:120-126）。
+- carnelian 的 +2.0-2.3% = 「NT 32/64-bit loads replacing **16-bit get_int_b2 pair reads**」—— 他们的病是 **2-bit codes 读成 16-bit pair**（窄、instruction-bound）。我们的 codes 是 u5/u4/u3/i8，读成 ND×32-bit dwords 向量 load —— **窄 pair 病不存在**。
+- 剩余的 NT 杠杆（address_space(1) → nontemporal）是 cache-policy 问题，不是 load 宽度：ssm_inz（24 MB）装得进 96 MB Infinity Cache 且每 decode 步重读 → NT（no-allocate，绕 L2）迫使每步 HBM 重读 → **对我们大概是 wash 或负**（carnelian 的赢是 instruction-bound 于窄 load，不是 cache-bound）。
+- **判决：N/A —— code load 已是宽向量 load；NT cache hint 可选且预期 marginal。无需 kernel 实验。**
+
+### 丁、结论
+三个便宜审计全部 **N/A / 已处理**：tap 已 SGLang 对齐、宽流已 BF16、code load 已宽。**decode 队列确认空**；剩余 headroom 仍是 **（a）接受率/草稿质量（oracle 140.6 vs 119.6）与（b）prefill/TTFT（88.8 s 400K prefill）**。这三个不产生新 kernel 工作。
