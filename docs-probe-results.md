@@ -16324,3 +16324,53 @@ mxfp4a8 等 16 行 record-rows 全报「no recorded case of its op」——
 **w4nl 码域对比需要合成 case（新 probe 或从容器重录 fixture），不是 kbench 配置问题**。
 
 **意义**：从这一起，本分支的 kernel 级 A/B 数字可信；此前所有 Windows kbench 计时作废。
+
+## 二百八十七、C2 MoE 码域迁移：三臂同形实测关闭——现役 iqr 就是最快形式（2026-12-20 08:10，exp/graph-20261220）
+
+§285 候选②（MoE 码域迁移，估 8-13%）与 §286 尾部登记的「遗留边界 C2′ 卡点」
+（fixture 无 w4nl/iqr case，record-rows 报 no recorded case）一并了结。
+绕过 kbench，新写三臂直驱探针 `deploy/windows-launchers/probe/moe_w4nl_probe.cpp`
+（rad_kernel_at 拿行、走行自带 hook，构造见后），生产 decode 几何 + 生产形态路由
+（NE=256 TK=8，hot0=100 起每专家 1 行的短 run 带）实测：
+
+```
+形状               M    iqr(现役)   w4nl     i8a8     字节/调用
+S1 N1024 K2048 token  AG256  1     27.3 µs   41.9    227.7    8.04 / 8.25 / 16.25 MiB
+S1                          2     46.2      44.0    497.5
+S1                          4     71.4     107.1    490.9
+S1                          8    126.6     221.3    495.9
+S2 N2048 K512  sorted AG128  1     19.4      46.3    244.7    4.07 / 4.12 / 8.12 MiB
+S2                          2     28.3      53.0    298.1
+S2                          4     44.0     131.6    296.5
+S2                          8     78.8     172.0    327.4
+                            Σ    442.1 µs  817.2   2878.8
+```
+
+**判定：C2 关闭。** 三条理由：
+
+1. **同字节数对手输**：moe_gemm_w4nl 行（r3d_rows.cpp:2452，libhalo w4a8i8 移植，
+   码本 int4 + GEMV≤4行 + LDS staging）与 iqr（u4-mad trellis 计算码本）存储同为 4 bit，
+   iqr 快 1.5-2.4 倍。§285 设想「装载时预展开 int8、内循环纯 dot、解码成本只付一次」
+   ——w4nl 就是这个设计的现成物，**实测不支持「每读付一次解码税」是瓶颈**：
+   iqr S1 M1 有效带宽已打到 287-495 GB/s（gather 形态贴近顶），mad dot 不是指令墙。
+   iqr 行文本（:2395）自证它早就有短 run 专属路径：「a run of one or two rows dots each
+   decoded value's hash with its activation byte」+ PRMT byte-permute（关闭清单 §286 五
+   已记 r3dh_moe_gemv.hip 形态最优）。
+2. **i8a8 臂输在形态不在码宽**：字节 2 倍却慢 8 倍（69-129 GB/s）。行声明（:2439-2440）
+   「16 (or 8) sorted rows per block」——每专家 1 行的 decode 路由下 15/16 是 padding 行
+   重复读，M≥2 起 500 µs 平台全是浪费。**即便未来某容器只有 i8 档，decode 也不该走
+   grouped 16-row 形**；i8a8 fixture 的 185/106 µs「快」是 T%NE 构造把所有行塞进单 run 的
+   假象（与本探针不同形，不可比，§286 尾部那条一并作废）。
+3. **转码路径（C2′）不存在**：容器已是 IQ4R-V4 = iqr 行，转 w4nl 是降级。
+
+**探针要点（复用资产）**：iqr 的 relayout hook 会**逐条校验 trellis 表等于
+mad(index,A,B) 哈希**（r3dh_moe_iqr_layout.cpp:166，不符 -14 RAD_E_FORMAT），
+构造必须按 selftest_util.h:541-545 公式生成表（`h=((st&0xFFFFFF)*A+Bc)&0x3F3F3F3F`，
+四字节和-126）；scale.col 是 f32[1,K/128] 且必须全有限值（:177）。
+libr3d 导出 rad_kernel_count/at（无 rad_init，调用可选）；行结构自带
+launch/scratch/layout/relayout 字段，探针经此直驱，无需 dlsym 具体 kernel 名。
+交叉验证：iqr ΣM1=46.7 µs/对，vs §266 profile「moe_gemm_q 130 µs/call×30」——
+profile 均值含 prefill 大块与 shared 形状，方向一致，无矛盾。
+
+**队列更新**：C1 关（§286）、C2 关（本节）。下一位 **C3 head screen**
+（logits_gemm 10.2% 池，先钉 row_topk 口径分歧 414.8 µs vs 0.14 ms），然后 C6 阶梯表。
