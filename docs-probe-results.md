@@ -17441,3 +17441,139 @@ attention 层 13.1 op 含 8 种核。形态 B 要求它们共享 barrier 语义�
   （变量名以 `@` 开头被当 splatting）；② 单引号串里含 `'s`/全角引号会断串；
   ③ hashtable 值做 `$h[$k].ms/$h[$k].c` 报 `op_Division`（Object[] 无除法），
   须显式 `[double]($h[$k].ms)/[double]($h[$k].c)` 或用 `[pscustomobject]`。
+
+## 297. 候选 7 判负 + C1–C12 队列全表收官（2026-12-20，exp/c7-vocab-20261220）
+
+候选 7 是 `radiance-kernel-candidates.md` 里唯一标「★（app 层，零 kernel 工作）」的一项。
+三个子项逐条查，**三条全关**，不需要任何 kernel 改动。
+
+### 一、(ii) presence_penalty —— 我们已经是 0
+
+`core\rad_core.h:1021`：`float pres_penalty = 0.0f;`（`SamplingParams` 默认值，同结构里
+`temp=1.0f / top_k=0 / top_p=1.0f / min_p=0 / typical_p=1.0 / rep_penalty=1.0 /
+freq_penalty=0.0 / penalty_last_n=64 / dry_base=1.75 / dry_allowed_length=2 /
+xtc_threshold=0.1`）。
+
+生产引擎启动日志 `exp43-engine.err.log` 打的 defaults 行：
+
+```
+I sampling defaults for requests that send none: temperature 1.00, top_k 20,
+  top_p 0.95, min_p 0.00 (from the container)
+```
+
+没有 presence_penalty ⇒ 走结构体默认 **0.0**。Strata 的「关掉 presence_penalty」
+是在它还开着的时候做的；我们这边**已经是目标状态**，无收益可拿。
+
+### 二、(i) draft vocab 60K —— 0.43 ms = 2.6%，不过 1 ms 线
+
+容器 `E:\software\models\df2\df2-container.rad`（RAD2，40.31 GiB，architecture `qwen4exp`）：
+
+```
+draft.hidden_size        2048
+draft.vocab_size         248320
+draft.draft_vocab_size   248320     <- 与 vocab_size 相等 = 未裁剪
+draft.num_hidden_layers  5
+draft.model_type         qwen3
+draft.tie_word_embeddings 0
+draft.max_position_embeddings 1048576
+```
+
+`rad-info --planes '*draft*'`：
+
+```
+20887748608  508559360  dflash.draft_head.weight
+21396307968    7946240  dflash.draft_head.weight
+```
+
+508559360 = **248320 × 2048 × 1 B**（8-bit head，正好整除 ⇒ 无 padding）。
+砍到 60000 词 ⇒ 122,880,000 B ⇒ 省 368 MiB。
+
+**成本量不出来，只能走带宽估算。** draft head GEMV **没有独立 op** —— 它整个藏在
+`dflash_couple_propose` 里：
+
+```
+39  -1.924  -49.33  dev  -  5.83  dflash_couple_propose steps=7 top_k=16 rank=256
+    n_vocab=248320 anchor_stride=8 max_rounds=7 q_temp=0.6 #1544 dflash.sel_pred
+39   0.600   15.38  dev  - 50.91  dflash_select steps=7 top_k=16 rank=256
+    n_vocab=248320 anchor_stride=8 dtype=bf16 #1543 dflash.sel_pred
+```
+
+`dflash_couple_propose` 的 cumulative ms 是**负数**（dump4 −1.229 → dump5 −1.924，
+us/call −39.65 → −49.33）—— 这是 host-wait 伪影（它等 target 的 accept，profile 把
+等待记成从总时间里减掉），所以 **cumulative 相减也救不回来**。
+
+两条独立证据给出同一个数：
+
+| 口径 | 推导 | 结果 |
+|---|---|---|
+| 带宽界 | 508,559,360 B ÷ 887 GB/s = 573 µs；砍到 60K 后 139 µs | 省 434 µs = **0.434 ms = 2.6%** |
+| Strata 实测外推 | 「draft step ~12% cheaper」× draft step 占整步 21.7% | **2.6%** |
+
+对照 §296 的 `dflash_select`：dump4 31 calls / 0.590 ms → dump5 39 calls / 0.600 ms
+⇒ delta 8 calls / +0.010 ms = **1.25 µs/call**（这个是可减的，不是伪影）。
+**select 极便宜，贵的是 propose 里的 head GEMV，而它连口径都没有。**
+
+2.6% < 1 ms 判定线 ⇒ **判负**。
+
+### 三、(iii) spec 深度 —— 已打满
+
+`E:\software\radiance-qwen4\qwen4-unc.dflash2.yaml` 现状：
+
+```yaml
+num-speculative-tokens: 7
+draft-depth: adaptive
+draft-suffix: 'on'
+draft-window: fixed
+draft-hybrid: on
+draft-verify: token
+```
+
+配置注释里已经写着三条结论：
+
+- adaptive 下 `num-speculative-tokens` 是**上限**，不是固定值；
+- `draft-suffix` 把窗口填回 7 行，MTP 串行 pass 从 ~7 降到 ~2（边际 pass 成本 0.17 ms），
+  实测 decode 64K **+38%**、250K +22%、370K +28%；
+- 400K 中位 277.0 vs spec=7 当日带 255-266，`draft_accept` **0.9724 ≈ spec7 的 0.9726**；
+  无损证据 = 8K/800 温度 0 三发哈希 `E7E46DAD1DEA982B`。
+
+nib-draft 的原始裁定：「draft-suffix 已占 drafter head 的 hot-vocab screen，别重复」——
+也就是说 60K 子集想吃的正是 draft-suffix 已经吃掉的收益。**深度侧无提升空间。**
+
+### 四、C1–C12 队列全表（本节收官时状态）
+
+编号来自 §285 五代理深读，**与 `radiance-kernel-candidates.md` 的「候选 1-7」不是同一套**。
+
+| C | 内容 | 预估 | 判决 | 出处 |
+|---|---|---|---|---|
+| C1 | graph 重放（graph-per-round） | 10-15% | **关闭** | §286 提交层无可回收成本 |
+| C2 | MoE 码域迁移 | 8-13% | **关闭** | §287 三臂同形，现役 iqr 已最快 |
+| C3 | head screen | 6.4-8.1% | **收官** | §288 = 共享 GPU 时钟墙 |
+| C4 | 小核融合族 | 4-8% | (b) qkv 融合**判负** | §295 0.224 ms = 1.36% |
+| C5 | sampler 进 graph | — | 未判 | 依赖 C1（已关）⇒ 事实死 |
+| C6 | GEMV per-cell rows/waves 阶梯表 | 5-8% | **关闭** | §289 kw 默认最优 / vgpr 无效果 / tile 忽略两轴 |
+| C7 | few-row WMMA int8（M≤8） | 5-9% | **判负** | §294 |
+| C8 | `--draft-depth-load` 绕开 max-num-seqs=1 | — | **判负** | §294 |
+| C9 | split-KV attention decode | 4-5% | 未判 | 待 rocprof 看 QSA WG 数 vs 96 CU |
+| C10 | GDN NT-hint 阈值（96 MB Infinity Cache 带） | 2-4% | 未判 | 待先消融 gdn |
+| C11 | 每层 persistent megakernel | 5-8% | **不判负** | §296 —— **唯一未验证的大项** |
+| C12 | NT 流式权重 load（L1 旁路） | 5-7% | 未判 | 流式段已贴顶 + warm/cold=1.0 |
+
+**候选 7（app 层三项）在本节判负**，不进表。
+
+### 五、队列剩下的形态
+
+- **已关 6 项**（C1 C2 C3 C6 C7 C8）+ **C4(b) 判负** + **候选 7 判负** + **C5 随 C1 事实死**。
+- **未判 3 项**：C9（split-KV attention）、C10（GDN NT-hint）、C12（NT 流式 load）。
+  三项的预估都在 2-7% 且都带「先 probe 才动」的前置条件 —— 没有一项能单独过 1 ms 线。
+- **C11 是唯一判据已过线、收益上限最高（形态 B 2.26 ms = 13.7%）的活靶**，
+  代价是要跨 8 种核共享 barrier 语义，且 Strata 只在 GDN 一条链做过 prototype。
+
+⇒ **下一位是 C11 prototype，但它是本队列里工程量最大的一项，不是一个「顺路查一下」的候选。**
+
+### 六、可复用资产
+
+- `dflash_couple_propose` / `dflash_select` 的 `#opid` 是 `#1543` / `#1544`，
+  key 都是 `dflash.sel_pred` —— 查 draft 侧成本时先看这两个。
+- cumulative ms 出现**负数** ⇒ 该 op 是 host-wait 而非计算，cumulative 相减也救不回。
+  已踩过的三个负时间 op：`dflash_couple_propose`（−0.531/−1.229/−1.924）。
+- `rad-info --planes '*<glob>*'` 是查容器内单张权重字节的最快路径（0.14 s 出全表）。
