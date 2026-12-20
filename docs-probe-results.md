@@ -16498,3 +16498,92 @@ probe2 留在 probe 目录，libr3d 真实路径是 `build-win/hip/radiance_home
   `N > 2048` 拿 3-5%，但收益只出现在这一个几何上，暂不动。
 
 **处置**：`exp/c6-iqr-knobs-20261220` 分支提交（含本 § 与探针源码）；2026-12-20 按用户指示推送至 origin 同名分支。生产不做改动，合并与否由用户定。
+
+## 290. 引擎距离「通用 op 库 + 少量 persistent 调度 kernel + fallback」这种混合形态有多远：源码层面的构件盘点（2026-12-20，exp/exec-model-20261220）
+
+背景：§285 候选表里 C11（每层 persistent megakernel，llama-local②，估 5-8%）因
+「Muse-Glimmer 实测 multi-CTA mega −3.2%、graph replay 已捕获 launch 侧收益」被排在 C1 之后。
+C1（graph-per-round）已在 §286 实测关闭（每 pass 收益上限 4.2 µs；graph floor 1.23 µs
+≈ 普通 launch b2b floor 1.30 µs）。C11 因此是候选表里**唯一未验证的大项**。
+本 § 不改代码，只回答：要落地「保留通用 op 库 + 只把热点段换成 persistent kernel」，
+引擎里已经有什么、缺什么。
+
+### 一、现行执行模型（源码确认）
+
+- **声明期**：架构插件经 `RadBuilder` 声明 weight/buffer/op，产出 `class Program`
+  （`core/rad_core.h:401`）。`arch/` 下 63 个架构目录（不含 `common`）。
+- **运行期**：每步 `Ctx::run_step`（`core/runtime/ctx.cpp:1890`）→ 架构插件注册的 step 函数
+  → 按层顺序逐 op 调 `rad_issue`（`core/runtime/issue.cpp:1836`）或宏 `RAD_ISSUE` /
+  `RAD_ISSUE_N`（`abi/rad_runtime.h:1023-1024`）。
+- 每次 `rad_issue`：按 op 的 bucket 表索引 → 从执行域选域 → 解析权重句柄 → 填 `RadArgs`
+  → 调 `RadLaunchFn`（`abi/rad_abi.h:184`）。**无分配、无 host 同步、无设备读回。**
+- 单架构插件里 `RAD_ISSUE` 的静态条数：`breeze` 29、`gemma4` 31、`mossimage` 32，
+  `common` 84（被多插件共用）。这是「每步 host 发射次数」的量级下界。
+- 发射封装 `r3dh_emit`（`libr3d/r3dh_emit.h:24`）内部走 `hipLaunchKernel`。
+  **每个 op 一次真实 launch，层间依赖靠 stream 顺序隐式保证。**
+
+### 二、已有的三条「半步」，两条在 Windows 上是死的
+
+| 机制 | 定义 / 实现 | 语义 | Windows 可用 |
+|---|---|---|---|
+| **tape 录制重放** | `DeviceBackend::tape_begin`（`core/device/device.h:358`，文档 352）；`Ctx::record_pass`（`core/runtime/ctx.cpp:1283`）、`haz_mark`（`ctx.cpp:1356`）；实现 `a_tape_begin/a_tape_record/a_tape_play`（`core/device/aql.cpp:2776/2862/3101`），绑定在 `aql.cpp:5979/5984/5986` | 录制一次 pass 后重放，免逐 op host 提交 | **否**。`tape_supported()` 就是 `dev()->tape_begin != nullptr`（`core/device/dispatch.cpp:996`）；`win/brt/` 全目录**零个** `tape_*` 绑定 |
+| **chain（kernel 内等待，最接近 PDL 的东西）** | `rad_kernel_chain`（`abi/rad_abi.h:629-657`）；`libr3d/r3dh_chain.h`；消费点全在 `core/device/aql.cpp:1633/1770/2303/5845` | 去掉 AQL barrier bit，kernel 里一个 lane 等 `ctr` 到 `target` 再 acquire+barrier，结束 release+计数 | **否**。只存在于 AQL packet 路径；`aql.cpp` 整体在 `#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP` 内，而 Windows 构建显式关掉 HSA（`win/cmake/RadWindows.cmake:175-176` 设 `RAD_HSA_RUNTIME=brl_no_hsa`，`build-win/hip/CMakeCache.txt` 同值），`aql_backend_if_present()` 返回 null，`dispatch.cpp:107` 落到 host 后端 + HIP |
+| **concurrent 标记** | `rad_kernel_concurrent`（`abi/rad_abi.h:621-627`）→ `KernelRow::concurrent`（`core/rad_core.h:57`） | 声明「只碰自己的 operand 和 scratch」，两个 launch 可并行 | **编译上可用，实际是空操作**。全仓唯一消费点是 `core/runtime/issue.cpp:1595` 的 `haz_note`，即**只喂给 tape 的冒险分析**；tape 关掉（Windows 恒关）时这个 flag 不改变任何调度 |
+| **graph capture** | `win/brt/hip_device.cpp:1914-1997`（注释 `:1919` 记 400K prefill 208,925 launches、88.8 s 步里 24.4 s 等 host） | hipGraph 录制重放 | **可用，但已判负**（§286） |
+
+这一格比「差一个 API」更糟：**引擎里三个最像 PDL 的机制（tape、chain、concurrent）在 Windows 上
+要么不存在、要么不生效**，而它们本来也只是「省提交/省 barrier」，不是「设备侧自己调度」。
+
+### 三、缺的那一块：设备侧任务表
+
+在 `core/`、`libr3d/`、`libr4d/`、`arch/`、`abi/`、`win/`、`libgeneric/`、`kernelcommon/`
+全量搜 `megakernel` / `persistent_kernel` / `task_table` / `work_queue` / `worklist`：
+**引擎相关命中为零**（只有 `persistent buffer`、`persistent id` 这类无关词，和
+`core/sample/gbnf.cpp` 的语法分析 worklist）。
+
+同时 `libr3d/*.hip`、`libr4d/*.hip`、`libgeneric/*.hip`、`kernelcommon/*.h` 里的
+`hipLaunchKernelGGL` **全部在 host 函数里**，没有一处从 device kernel 内发起（无 dynamic
+parallelism）。
+
+也就是说：**不存在任何一个 kernel 能「常驻卡上、从设备可读队列取工作、跨 op 复用线程上下文」**。
+每次 op 切换都是完整 `hipLaunchKernel`（§286 实测 per-op host dispatch 0.53 µs，
+gate 修复后 launch b2b floor 1.30 µs）。
+
+现有计划结构全是 host 侧的：`IssuePlan`（`core/runtime/ctx.h:65`，持 `RadArgs` /
+`RadLaunchFn` / `KernelRow*`）、`OpPlan`（`ctx.h:79`）、`StepPlan`（`core/sched/batch.h:83`）。
+它们描述「host 下一步发什么」，**不能直接当设备侧任务表用**；但 `Program` 的静态 op 列表
++ op schema 可以作为生成任务表的输入。
+
+### 四、混合形态需要什么、已有多少
+
+1. **fallback 完整** —— **零成本，已满足**。没声明并发/链式的 kernel 一律串行且正确
+   （`rad_abi.h:625`「which is always correct」）；现有 417/417 kbench 门禁与输出哈希
+   `E7E46DAD1DEA982B` 就是这条路径的护栏。
+2. **少量 persistent 调度 kernel** —— **缺，要新写三块**：
+   - 设备侧持久工作循环（取任务 → 执行 → 发布完成），现有 kernel 全是一进一出；
+   - planner：从 `Program.ops` + schema 生成任务表（含每任务的 grid/block/参数偏移）；
+   - host→device 任务写入接口，替代热点段的逐 op `rad_issue`。
+3. **可观测/可回滚** —— 需要一个开关让同一模型在「persistent 段」与「原路径」之间 A/B，
+   否则无法用 8K/800-token/3-5 次取中位的老协议判收益。
+
+### 五、判断与最小验证
+
+- **不是「差一个补丁」，是「差一个设备侧运行时层」。** host 发射管线
+  （`rad_issue` → `RadLaunchFn`）、op 声明（`Program`）、schema（`OpInfo`）都齐备，且
+  `RadArgs` 已经带了持久 kernel 需要的上下文（`instance`、`scratch`、`rank/world_size`、
+  `wgp_count`）；缺的是设备侧工作循环、任务队列、任务写入。
+- **收益上限先算清楚**：§286 已证提交层每 pass 最多 4.2 µs；decode 每步 GPU 侧 16.5 ms、
+  kernel 间隙池约 2.4 ms/step（§279），且其大头是**依赖等待**不是提交队列。
+  persistent kernel 真正能碰的是那 2.4 ms 里与依赖等待相关的部分，不是 host 提交。
+  所以 §285 给的 5-8% 是**乐观上界**，且 Muse-Glimmer 的 −3.2% 反例说明 multi-CTA 形态
+  可能倒亏。
+- **最小验证（铁律一：先测再算）**：只对 decode 步前三项（`moe_gemm_q` 24.0% /
+  `gemm_nt_q` 21.3% / `hc_write_read` 12.3%，合计 57.6% 且不随上下文增长，§266）写一个
+  只覆盖这三者的持久 kernel，其余 op 原路。判定线：每步省 ≥1 ms 才值得扩面；
+  省不到就说明启动/依赖开销不在这一层，C11 直接判负，不再投入。
+- **C11 之前还有更便宜的两项**：C4（小核融合族，4-8% + 接受率）与 C6 阶梯表
+  （§289 已测 kw/vgpr 两轴无收益，但 wide 边界与阶梯本身仍开着）。
+  persistent 是投入最大、证据最少的一项，排序不该提前。
+
+**处置**：仅调研，无代码改动、无生产改动。追加在 `exp/c6-iqr-knobs-20261220`（§289 之后，
+该分支尚未合入 main），2026-12-20 按用户指示推送 origin。
