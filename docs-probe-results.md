@@ -17716,3 +17716,124 @@ persistent kernel, **bitwise equal to the six kernels at T=1..8; 62.8 vs 67.2 µ
   注释原文：「the AQL packet path has no HIP equivalent for a queue-level barrier …
   **without these ops no device row is timed at all on this platform**. The engine never calls them.」
   ⇒ 1.30 µs 是本平台唯一可比的提交地板。
+
+## 299. C9 / C10 / C12 判负：三项的靶都已被别的节量过（2026-12-20）
+
+§298 把 C11 判掉后，C1–C12 只剩 C9 / C10 / C12 三项未判。逐项查它们的**最小验证条件**，
+发现三项的靶**都已经被更早的节用实测覆盖过了**，不需要新 probe。
+
+### 一、C9 split-KV attention decode —— split 已经打满
+
+预估 4-5%，攻击对象 `qsa ~1.1 ms 及 400K 增长部分`，最小验证 =
+「rocprof 看 QSA kernel WG 数 vs 96 CU，**饥饿则立移**」。
+
+exp43 的十三臂消融已给出 QSA 三件套的可攻部分：
+
+| 臂 | ms/step | 占比 |
+|---|---|---|
+| `qsa_score` | 1.07 | 6.5% |
+| `qsa_select` | **−0.20** | 负（跳过反而慢） |
+| `attn_paged_gate_had_quant` | 0.56 | 3.4% |
+| `qsa_tail_store` / `qsa_block_key` | ~0.1 | 1.0%/1.0%（44.7/44.4 µs，190 calls） |
+
+⇒ 可攻部分 = 1.07 + 0.56 = **1.63 ms = 9.9%**，比预估大。
+
+**但 split-KV 只改 KV 的分片方式，不改 score/select 的算法**，而 split 已经打满
+（`docs-probe-results.md:14936-14938` 的实测）：
+
+```
+units = kv_heads(2) x num_seqs(1) = 2、gqa = 8、q_len*gqa = 8（不 >32）、
+head_dim 256 使 r3dh_dec_ds > 1
+=> s = 192/2 = 96 splits，96 x 2 = 192 workgroups，正是那段注释里写的目标值
+```
+
+两条 attention 路径（`attn_paged_gate_had_quant -> attn_decode_ghq_h256_gqa8_bs4_i4r` 与
+`attn_paged -> attn_decode_h128_gqa8w_i8`）**都走 `r3d_attn_decode_h256.hip` 的 split 定律**，
+`r3d_attn_paged_h128.hip` 的 `pick_splits` **一次都不执行**（它只有 `:1174` 与 `:1589` 两个调用者，
+都在 `r3d_rad_attn_decode_h128` / `r3d_rad_attn_prefill_h128` 里）。
+
+⇒ 最小验证的条件是「**饥饿则立移**」，而 **96 splits 已经等于 96 CU，不饥饿** ⇒ **不移，判负**。
+
+### 二、C10 GDN NT-hint 阈值 —— state 已经在 L2 里
+
+预估 2-4%，攻击对象 `gdn ~1.2 ms（未消融）`，最小验证 = 「先消融 gdn，再 probe NT on/off」。
+
+**消融已经做了**（§293 exp43）：`gdn_conv_recurrent_update_had` = **1.11 ms = 6.7%**，
+比预估的靶大一倍。但 §六十（`docs-probe-results.md:2914-2953`）已经把这个 op 的**瓶颈**查清：
+
+```
+state per head = V x K = 128 x 128 = 16384 元素 fp32 => 64 KB
+32 heads => 2 MB 总 state
+T = 8 candidate tokens => 8 x 2 MB = 16 MB 一次调用
+16 MB / 118.4 us = 142 GB/s
+```
+
+§六十 的结论原文：「**142 GB/s 是这张卡的 16%，但 state 只有 2 MB 而 L2 是 6 MB ——
+它整个在 L2 里，L2 的带宽是 TB/s 量级。所以 142 GB/s 不是带宽上限**」；
+作者的设计说明（`r3dh_gdn_recurrent_update.hip` 头两段）已把三条做到位：
+state 驻留寄存器、单 lane↔lane^1 交换代替树归约、64 个独立 FMA 无跨 lane 流量、
+每线程 64 个 state 元素在 k 上连续（load 与 store 都是四次 16 字节访问跑一个 256 字节 run）。
+grid = `dim3(N, H, vs)`，decode 时 `(8, 32, 2) = 512 blocks`。
+
+**NT-hint 改的是 L1/L2 的 cache 策略，而 state 整个在 L2 里 ⇒ 无靶可打。**
+§六十 的收尾原话：「**4.1% × 保守估计能省一半 = 2%，而改它要动投机验证的状态管理。
+这一节到此为止。**」剩下的空间只在「8 个 candidate token 各自写一份 state」，
+而那是**投机验证的语义要求**（哪个 token 存活要到这一层之后才知道），不是实现浪费。
+
+⇒ **判负。**
+
+### 三、C12 NT 流式权重 load —— 已三重否定
+
+预估 5-7%（风险高），攻击对象 `gemm_nt_q 流式段`，最小验证 =
+「流式段已贴顶 + warm/cold=1.0；**probe NT vs plain 才动**」。
+
+**三重否定已经在 §272 / §274 1.3（`docs-probe-results.md:16988-17004`）做过**：
+
+- **warm/cold = 1.0**：`ffn_down_shexp` warm 9.8 / cold 9.7 = **1.01x**；
+  `ffn_gate_up` 36.9 / 36.0 = **1.03x**。**24 MiB 轮转 4 份共 96 MiB 仍等速**
+  ⇒ 96 MB Infinity Cache 装得下整个轮转集 ⇒ **权重读取不是瓶颈**。
+- **波数 A/B**（`R3DH_I8V_BLOCK_WAVES` = 1/2/4/8/16）：六形状合计
+  4.941/5.272/4.953/5.213/5.244 ms ⇒ **全在噪声内**。端到端中位 baseline 16.44 vs BW=1 16.39（−0.3%）。
+- **预取深度**（`R3DH_I8V_D` 2 vs 4）：5.290 vs 5.202 ms ⇒ **噪声内**。
+
+`r3dh_gemm_iqr.hip:427-430` 的作者原话把这件事写在了代码里：
+
+```
+Four waves a tile where the tiles alone nearly fill the card, eight on narrow weights.
+(The T8 sweep raised this threshold to N >= 12288 for the 96-CU card and measured 1 % in
+the per-op profile, so it is not kept: what limits these rows is the trellis decode,
+not the wave count.)
+```
+
+⇒ **限制这些行的是 trellis 译码本身，不是波数，也不是读取带宽。**
+NT 解决的是 cache 污染，而 warm/cold = 1.0 已经说明「读」不是瓶颈 ⇒ **无靶可打**。
+
+⇒ **判负。**
+
+### 四、C1–C12 全表收官
+
+| C | 内容 | 预估 | 判决 | 出处 |
+|---|---|---|---|---|
+| C1 | graph-per-round 重放 | 10-15% | 关闭 | §286 提交层无可回收成本 |
+| C2 | MoE 码域迁移 | 8-13% | 关闭 | §287 三臂同形，现役 iqr 已最快 |
+| C3 | head 小副本 screen | 6.4-8.1% | 收官 | §288 = 共享 GPU 时钟墙 |
+| C4 | 小核融合族 | 4-8% | (a)(c) 已在生产；(b) 判负 | §295 0.224 ms = 1.36% |
+| C5 | sampler device 侧一体化 | 3-9% | 随 C1 事实死 | §286 |
+| C6 | decode GEMV per-cell 阶梯表 | 5-8% | 关闭 | §289 kw 默认最优 / vgpr 无效果 / tile 忽略两轴 |
+| C7 | few-row WMMA int8 | 5-9% | 判负 | §294 |
+| C8 | drafter 每轮 cost model | 3-6% | 判负 | §294 |
+| **C9** | **split-KV attention decode** | **4-5%** | **判负** | **§299：96 splits 已 = 96 CU，不饥饿** |
+| **C10** | **GDN NT-hint 阈值** | **2-4%** | **判负** | **§299：state 整个在 L2 里，NT 无靶** |
+| C11 | 每层 persistent megakernel | 5-8% | 判负 | §298 上界 4.13% |
+| **C12** | **NT 流式权重 load** | **5-7%** | **判负** | **§299：三重否定，trellis 译码是限制** |
+
+⇒ **C1–C12 十二项全部收官。** 已关/判负 12 项，未判 **0 项**。
+
+### 五、这一节的教训（比判决本身有用）
+
+**「未判」不等于「没量过」。** 三项的最小验证条件都指向一个**更早的节已经做过的实测**：
+C9 的「WG 数 vs 96 CU」在 §274 的 L14936 有逐行推导、C10 的「先消融 gdn」在 §293 exp43 有
+1.11 ms 的数、C12 的「probe NT vs plain」在 §272/§274 1.3 有三重否定。
+
+⇒ **队列里的「未判」项，先查它的最小验证条件是否已被覆盖，再决定要不要开新 probe。**
+本节的三项一个 probe 都没开，全部靠已有实测判掉。
