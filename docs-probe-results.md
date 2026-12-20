@@ -18422,3 +18422,386 @@ high plane [16][2048] 后 low plane [16][2048]，byte offset binary），`byte_p
 **是否开工**：本节零代码改动，只产出一条工程纪律（probe 格式统一）与一条待复核项。
 §300 已把 C1-C12 队列判负收官、上游钉在 `39bbdcf`；本节不重开队列，
 **新战场仍是 pos0 接受率 / drafter 头**（需用户决定）。
+
+## 302. 上游 12.20 巨提交（`0b50714`）的本机消费面判决 —— 741 个文件里只有两条能用
+
+**一句话**：上游从 `39bbdcf` 走到 `0b50714`（Adam Zhang，2026-12-20 06:24:03 +0000，message 只写
+"Brilliance 2026.12.20"）是 **741 files / +122,742 / −9,005**（A=219 / M=517 / D=3），比 §300 扫的
+`39bbdcf` 大一个数量级；逐文件核到本机后，**对 400K@225 tok/s 真正可用的只有两条**，其余全是
+本机不跑的 arch、或本机已在走的路径。
+
+### 一、规模与目录分布
+
+| 目录 | 文件 | 目录 | 文件 |
+|---|---|---|---|
+| `plugin` | 280（ktq 194 + gguf-on-radiance 65） | `libr4d` | 43 |
+| `win` | 94 | `libavx` | 16 |
+| `core` | 93 | `libref` | 15 |
+| `tests` | 72 | **`libr3d`** | **11** |
+| `arch` | 57 | `libgeneric` | 11 |
+| | | `docs` / `data` | 11 / 10 |
+
+**`libr3d` 的 11 个文件就是本机 kernel 的全部消费面**：
+`CMakeLists.txt +6` · `r3d_attn_decode_h256.hip +12/-2` · **`r3d_inkling.hip +931`（新）** ·
+`r3d_plugin.h +22/-2` · **`r3d_qsa_union.h +24`（新）** · `r3d_rows.cpp +129/-3` ·
+`r3d_selftest.cpp +403/-16` · `r3d_shapes.cpp +117` · **`r3dh_attn_rel.hip +2098`（新）** ·
+`r3dh_attn_window.hip +5/-3` · `r3dh_hc_read.hip +26/-16`。
+
+### 二、新增 row 名：上游有 7 个，全部归本机不跑的 arch
+
+`r3d_rows.cpp` 的 row 名全集：**上游 222 / 我方 217**。上游独有：
+`attn_dense_h160_bf16` · `loop_ctl_bf16` · `loop_ctl_blend_bf16` · `plane_copy_bf16` ·
+`kv_clip_norm_store_bf16` · `kv_clip_norm_store_i8` · `qr_l2_clip_bf16`。
+我方独有（Brilliance 私有件）：`attn_decode_h128_gqa8w_bf16kv` · `gemm_nt_q_i8_bf16scale`。
+
+**消费方逐条查证**（grep 全 arch 树）：
+
+| 新 row | 消费方 | 本机 |
+|---|---|---|
+| `loop_ctl_*` / `plane_copy` / `qr_l2_clip` / `kv_clip_norm_store` | `arch/inkling2/inkling2.cpp`（x3/x2/x8/x2/x1/x1）；`plane_copy` 另有 `arch/deepseek41.cpp:785` | `qwen4exp_fp8.cpp` 的 include 清单**不含 inkling2**（`:94` rad_arch.h、`:118` rad_block_attn_gated_q.h、`:119` rad_block_dflash2.h、`:120` rad_block_gdn_q.h、`:121` rad_block_hc.h、`:122` rad_block_moe_q.h、`:125` rad_pipe_relay.h、`:126` rad_calib_full.h、`:128` rad_block_vit.h）⇒ **不跑** |
+| `attn_dense_h160_bf16` | **全 arch 树 0 命中** —— 给上游新 arch `cohereasrv2_bf16`（Cohere Transcribe 2，head_dim 160） | 不跑 |
+| `attn_paged_rel` 的 12 个 `R3D_REL_ROW`（`attn_rel_h128_gqa{1,2,3,4,8}_{bf16kv,i8kv}`，gqa3 另有 `_short` 带 `C_LE("q_len",8)`） | family `attn_paged_rel`，**不是 ROW_DEV 宏 ⇒ row 名对比抓不到**；配 `r3dh_attn_rel.hip` 的 5 个 `__global__`（`rel_kernel:156` / `rel_dec_kernel:699` split-KV / `rel_merge_kernel:778` / `rel_wmma_kernel:885` / `rel_vfy_kernel:1791`） | 本机 qwen4exp 用 `attn_paged`，不用 rel ⇒ **不跑** |
+
+`r3dh_attn_rel.hip` 的 gfx1151 注释值得记：「The WMMA prefill and packed verify are ported to
+gfx1151's 16x16x16 fragment layout (r3dh_dt16.h): a lane's A/B fragment is its sixteen k values
+and its accumulator element e is row 2*e + (lane>>4), where gfx12 has eight and 8*(lane>>4)+e.
+**R3DH_REL_WMMA_PREFILL / R3DH_REL_WMMA_VERIFY 0 send a prefill to the generic kernel and a verify
+to the decode kernel instead.**」—— 上游自己留了关闭开关，说明 rel 的 WMMA 路径在 RDNA3 上未定案。
+
+`r3d_inkling.hip`（新 861 行）是 Inkling 2 的 drafter-side fusions，从 libr4d 移植：「Verbatim but
+for the r4d_ -> r3d_ rename and the launch path… the wave sums are libr3d's wave_sum / r3d_xor_sum,
+which are the same DPP butterflies as libr4d's, **so a row's bytes do not depend on the plugin**.
+The chained form keeps libr4d's `r4dchain` tag spelling (r3dh_chain.h) so the engine recognises a
+chained dispatch; the plain form is HaloUnchained.」6 个 `__global__`：`loop_ctl_down_kernel:226` /
+`loop_ctl_apply_kernel:303` / `loop_ctl_blend_kernel:319` / `plane_copy_kernel:371` /
+`kv_clip_norm_store_kernel:503` / `qr_l2_clip_kernel:581`；宏 `R3D_INK_EMIT:54-56`。
+**loop_ctl 融合 12 个 controller op（两个 RMS norm、down projection 进 f32 scratch、gain/forget
+projection、tanh softcap、gated blend）成两个 chained launch，M ≤ 16**；`loop_ctl_blend` 融 M > 16
+的 7 个 elementwise op。⇒ 这是 **§296/§298 C11 megakernel 队列之外的第二个融合实例**，
+且是上游自己做的「层内多 op 融一个 kernel」——但融的是 Inkling 2 的 controller，不是 GDN。
+
+`r3d_qsa_union.h`（新 24 行）：`namespace r3d_qsa_union`，`constexpr int rows = 7`；
+`page_bits(row, count) = (count << (4*row)) | (((1u << count) - 1u) << 28)`；
+`guard_v(mask, slot, bits) = (mask & (1u << (28+slot))) ? bits : 0u`。注释「The low seven nibbles are
+per-query prefix lengths. OR the prefixes as bitsets in the spare nibble so V staging sees every
+slot any query needs.」配 `tests/r3d_qsa_union_mask_test.cpp`（34 行，穷举 5^7=78,125 种混合前缀）。
+⇒ **与 §299 的 C10/QSA two-pass 相关**，但本机 qsa 已定案，此件属 inkling2。
+
+### 三、`r3dh_hc_read.hip` 的 det/PARTS 轴：**上游改了 kernel，没改 row**
+
+上游 `+26/-16` 给 `hcf_down_dec_kernel` 与 `template <int LR, bool BF = false, int PARTS = 1>
+hcf_down_pf_kernel` 都加了 `int det`：
+- `constexpr int cols = LR / PARTS; static_assert(LR % (64 * PARTS) == 0);`
+- `const int first_col = PARTS == 1 ? 0 : (int)blockIdx.z * cols;`
+- **`const int krot = det ? 0 : (int)((blockIdx.x * (unsigned)max(nk/16,1)) % (unsigned)nk);`**
+  （det=1 关掉 krot 旋转）
+- `:1986 const int det = (int)(r3dh_geti_or(a, "det", 0) != 0);`
+- `:2045 hcf_down_pf_kernel<LR,BF,4><<<dim3(8,4,4),256,0,st>>>(...)`（PARTS=4 专用 grid）
+
+**但 row 侧两边都没接**：上游 `libr3d/r3d_rows.cpp:3493` 的 `hc_read_bf16` row 与我方 `:3468`
+**逐字相同**（`R3D_PRIO_ONLY, cHcRead, r3d_rad_hc_read, r3d_rad_hc_read_scratch, nullptr, nullptr,
+r3d_shape_hc_read`），两边都不传 `det` 也不传 `parts`。而 `arch/common/rad_block_hc.h` 的声明侧
+**倒是加了** `if (rad_deterministic_on()) rp.push_back(RAD_INT("det", 1));`（从 `RAD_OP` 宏改成
+`std::vector<RadParam> rp` + `rad_decl_op`），`hc_write_read` 同改。
+⇒ **det 是「arch 声明侧已通、row 约束未加」的半成品**，与 §300 的「上游改了 PARTS/det 轴」判词一致。
+**本机 `rad_deterministic_on()` 为假**（§279 的 det-check 门禁走 `det-check.ps1` 固定散文 prompt）
+⇒ 即使接上也走 det=0，**不改变本机任何数字**。
+
+### 四、上游新 arch 目录：5 个，本机全无
+
+`mistrallarge5`（9 文件 4,629 行：`mistrallarge5.cpp` 1018 + `rad_block_gdp.h` 450 +
+`rad_block_latent_moe.h` 795 + `rad_block_ml5_mtp.h` 562 + `rad_block_sdsa.h` 816 +
+`rad_block_vision.h` 439 + `rad_block_wide_resid.h` 479 + chat.h 61 + CMakeLists 9）·
+`voxcpm2`(3) · `u2net`(2) · `cohereasrv2_bf16`(2) · `relicy2k`(2)。另 25 个已有 arch 各改 1-2 文件。
+
+`docs/ARCHITECTURES.md` +140 的 mistrallarge5 条目：「Mistral NemoChonk-Nano-95B-A7B-Preview
+(native `params.json` release): gated DeltaProduct linear attention (3 Householder steps) +
+DSA-indexed sparse MQA (1 KV head of 256), shortcut latent MoE (512 experts, top-10, 1 shared),
+3-stream wide residual; BF16 trunk as stored + MXFP4 experts copied bit-exact, TP 1/2/4, optional
+FP8 core KV. Pixtral vision tower and MTP drafter.」⇒ **DS41-Flash-1214 那条「三层墙」的邻居**，
+但它是 95B-A7B + DeltaProduct，不是 MoE-GDN，**对本机三层墙结论无影响**。
+
+### 五、`core` 的 93 个文件：四条真改动
+
+**① `core/sched/scheduler.{h,cpp}` +141 —— 新 `verify_rows_` 门，本机不触发。**
+`core/sched/scheduler.h:1003-1006`（上游）：「The rows one sequence's chain verify may carry:
+1 + RAD_SCHED_MAX_SPEC, or fewer when a gated-delta-net op keeps its state under the anchor form,
+whose replay records hold rad_gdn_anchor_tmax rows (abi/rad_gdn_anchor.h). Set by init() from the
+program's ops.」+ `int verify_rows_ = RAD_SCHED_MAX_SPEC + 1;`（我方 scheduler.h **无此字段**）。
+`core/sched/scheduler.cpp:201-220` 遍历 `prog.ops` 取 `o.op.rfind("gdn_",0)==0 &&
+strcmp(form,"anchor")==0` 的 `head_k`/`head_v`，`tmax = rad_gdn_anchor_tmax(hk,hv)`，取最小；
+再 `if (req_spec + 1 > verify_rows_) RAD_WARN(...)`。消费点 `:1858`（`suffix_propose` 的
+`std::min({draft_suffix_max, RAD_SCHED_MAX_SPEC, verify_rows_-1})`）与
+`:3837-3838`「A chain never verifies more rows than the program serves (verify_rows_).」。
+
+**本机实算**：`RAD_SCHED_MAX_SPEC = 64`（`core/sched/draft.h:71 enum { RAD_SCHED_MAX_SPEC = 64 };`）；
+容器 meta `text_config.linear_key_head_dim 128` ⇒ head_k = head_v = 128 ⇒ `groups = 4`、
+`fstr = 4*128 + 128 + 2*4 = 648`、`fit = (128*128-1)/648 = 25`、`tmax = min(25,16) = 16`、
+**`verify_rows_ = 17`** ⇒ n_draft 上限 16。生产 `num-speculative-tokens: 7` + `draft-suffix: 'on'`
+⇒ `req_spec = 7`，`7+1 = 8 ≤ 17` ⇒ **RAD_WARN 不触发、cut 不生效 ⇒ 本机是死代码。**
+`abi/rad_gdn_anchor.h`（54 行）**我方已有且逐字相同**；`arch/common/rad_block_gdn_q.h:310` 与 `:445`
+两边都是 `RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate")` ⇒ 移植价值零、成本也零。
+
+**② `core/sched/batch.cpp` 的 `covered` 三态化：我方已有，且比上游多。**
+上游 `:1142-1203` 与我方 `:1099-1160` **逐字相同**（`in_ring_prefill` / `in_ring_draft_hist` /
+`covered = need_reset ? 2 : 1` / `covered = 1` 三态，注释也相同）。
+`arch/common/rad_block_attn_gated_q.h` 两边都有 `st->covered` 消费（我方 `:1117`、上游 `:1082`
+`if (st && st->covered) return; /* covered decode: the ids ARE the slots */`）。
+**唯一差别是 `covered_prefill`**：上游 `:1052-1056` 有
+`const bool covered_prefill = st && st->covered && batch->draft_pass == 0 &&
+batch->phase == RAD_PHASE_PREFILL && batch->n_seq == 1 && batch->n_tok_decode == 0 &&
+T > 1 && qsa_exact_to > 0 && reach <= qsa_exact_to;` 且
+`ring_bound = ring_addressed && !covered_prefill && !kv_stage_layer(...)`；
+我方 `:1091` 是 `ring_bound = ring_addressed && !kv_stage_layer(...)`（**无 covered_prefill**）。
+⇒ 上游这一处是**真新增**，让「ring 覆盖上下文的 prefill 走 dense」。
+
+**③ `core/runtime/xprefetch.{h,cpp,hip}` —— 加 `kXpTabs = 2` 与 `xp_update_pools`，可达性未变。**
+注释：「A weight two ops read is in a table of each (MoeQ declares the routed gate_up as
+moe_gemm_q and as the fused moe_gemm_q_gated over the same run), so the map keeps an entry per
+table and each is redirected on its own: an op refreshes only its own table, at its issue, so the
+other may hold an older address or, never issued, none yet (xp_unit_slot).」
+`core/engine.cpp` 的 `rank_loop` 新增 pool epoch 同步块（`r.mover.pool_ranges_epoch()` →
+`r.ctx.xp_update_pools(lo,hi,st,n)` → `r.xp_pool_epoch = ep`）。
+**但 `/metrics` 实测 `tiered` 只有 vram 10240（pinned/pageable/ssd/mapped 全 0）⇒ §300 的
+「xprefetch 本机不可达（pinned pool 0 B ⇒ pool_ranges 0 ⇒ xp_open never called）」结论不变。**
+
+**④ `core/kvstream/stage.cpp` +17/-7 —— `stage_dirty` 语义收紧。**
+原来 `kb->stage_dirty = false;` 无条件先清；上游改成 **`kb->stage_dirty = !ok;`**（wipe_maps
+成功才清），部分 refill 失败且 wipe 也失败时 `= true;`，两分支各加 `} else { kb->stage_dirty =
+false; }`。「Clean once the maps are wiped; dirty again only if a partial refill cannot be wiped
+back (Radiance 2.11.0).」⇒ 本机 `kv_stream_misses_total 0` + `kv_resident_blocks 0` ⇒ **不触发**。
+
+另有 `core/sched/draft_depth.h` +1/-1：`draft_depth_stat` 的门由 `if (s.status != 1 || ...)` 改成
+**`if ((s.status != 1 && s.status != 2) || ...)`**（status 2 现在也出统计），但 `abi/rad_spechub.h:117`
+`rad_mtp_couple_state_valid` 仍 `s.status != 1`、`:168` `rad_mtp_couple_binds` 仍 `c.status == 1`
+⇒ **status 2 是新增第三态，valid/binds 未放宽**（半成品）。
+
+### 六、`arch/common` 的 13 个文件：只有 `rad_block_moe_q.h` 大改，而它本机全不消费
+
+| 文件 | 上游行 | 我方行 | diff 行 | 判决 |
+|---|---|---|---|---|
+| `rad_block_moe_q.h` | 3413 | 3162 | **329** | 上游新增 4 族，**本机全不命中**（见下） |
+| `rad_linear.h` | 2680 | 2586 | 106 | `rad_calib_rows.h` 接入，标定专用 |
+| `rad_arch.h` | 2286 | 2251 | 51 | Llama3 频率缩放，qwen4exp 不用 |
+| `rad_block_hc.h` | 1162 | 1159 | 43 | det 声明侧（见 §三） |
+| `rad_block_glm_router.h` | 196 | 176 | 30 | GLM 专属 |
+| `rad_calib_full.h` / `rad_glm_tp.h` | 423 / 172 | 400 / 163 | 31 / 32 | — |
+| **`rad_block_attn_gated_q.h`** | 1295 | **1330** | 45 | **我方多 35 行**（QSA_USE_TRACE） |
+| **`rad_block_dflash2.h`** | 1834 | **1845** | 21 | **我方多 11 行** |
+| `rad_calib_rows.h` / `rad_row_reservoir.h` | 0 / 0 | 338 / 217 | — | 上游新，本机不用 |
+
+**`rad_block_moe_q.h` 的四族上游新增，逐条判死**：
+1. **`router_sigmoid_gemm_topk_scatter`**（`op_sigmoid_gemm_scatter` / `sigmoid_gemm_scatter_rows`，
+   cap = `min(kMoeRouterFusedRows, 64)`，条件 `!sigmoid_scatter_gate && glm_router.w_bf16 &&
+   !c.router_score && c.n_group <= 1 && !glm_router.masked() && (g.n_embd % 16 == 0)`）。
+   上游还把 `if (c.ext_router || (c.sigmoid_router && c.n_group > 1))` 放开成
+   `if (c.ext_router || c.sigmoid_router)`。**但 `qwen4exp_fp8.cpp` 对
+   `router_fuse|ext_router|sigmoid_router|n_group|label_ids|ar_out_rows` 零命中** ⇒ 不消费。
+2. **`moe_gemm_q_relu2_fp8`**（条件 `cohorts[0].s[0].f == 8 && ncls == 2 && down_eff.group == 32
+   && down_eff.ue8m0 && !strcmp(gact,"relu2") && act_limit > 0.0`）⇒ 本机是 **silu + IQR**，
+   不是 relu2 + MXFP4 ⇒ 不命中。
+3. **`no_zero_tail` / `ep_no_tail` / `active_rows_buf` / `clamped_fp8`**（expert-parallel MoE 的
+   `eoff[ne]`）⇒ 本机 `layer_routed` 全 0（256 专家全驻留，`experts.bytes 16,247,685,120`）⇒ 不命中。
+4. **`gate_geom`**（`Geom gate_geom = g; if (ext_in && (a8 || c.expert_mx)) gate_geom.w_bf16 =
+   false;` 替代我方 `Geom gx = g; gx.w_bf16 = false;`）⇒ bf16 external norm 喂 rotated int8
+   experts；本机 `ext_router` 未设 ⇒ 不消费。
+   另 `ar_out_rows` 语义反转（上游 `if (ar_out && ar_out_rows > 0) return op_ar && T > ar_out_rows;`
+   vs 我方 `if (ar_out && T <= ar_out_rows) return false;`）⇒ deepseek41 TP3/TP4 专属，本机 world=1。
+
+**`rad_block_attn_gated_q.h` 我方多出的 39 行是 `QSA_USE_TRACE`**（diff hunk `@@ -249,0 +250,39 @@`）：
+`static const bool qsa_use_trace = getenv("QSA_USE_TRACE") != nullptr;` + 一个 24 槽去重的
+`fprintf(stderr, "[qsa use] %s n_tok=%lld ... reach=%lld exact_to=%lld table_rows=%d\n", ...)`。
+注释：「The trace itself must not cost anything when it is off: qsa_use runs twice a layer a step,
+so getenv on the hot path would be a scan of the whole environment thirty thousand times a request.
+One static resolves it.」⇒ **移植上游时这一处不能整文件覆盖**。
+
+### 七、qwen4exp_fp8 的三处改动：**一条能用，两条零收益**
+
+**① `ngroup = hc.hc` → `ngroup = 1`（`arch/qwen4exp_fp8/rad_block_mtp_hc.h`）—— 唯一可能改变 225 tok/s 的一项。**
+- 我方 `:138` `int64_t ngroup = 0; /* the pre-fc norm's groups: hc, one rsqrt per sub-stream */`、
+  `:208 ngroup = hc.hc;`，注释「The pre-fc norm over the wide stream is grouped, one rsqrt per
+  sub-stream, like every gated residual here. A flat norm fits the same [hc*n] gain and passes per-op
+  checks; **only the acceptance rate tells them apart** (docs/OPS.md's `mtp_enter` row).」
+- 上游 `:138` 注释改 `/* the pre-fc norm's groups: 1, one rsqrt over the wide row */`、
+  `:210 ngroup = 1;`，注释改「The pre-fc norm over the wide stream is **flat, one rsqrt over the
+  whole [hc*n] row, as the Qwen4 MTP of vLLM and SGLang defines it (GemmaRMSNorm(hc * hidden_size),
+  split into the streams after the norm)**, not grouped like the gated residuals' reads. The
+  [hc*n] gain fits both and per-op checks pass either way; only the acceptance rate tells them
+  apart.」
+- **`ngroup` 全文件只有三处用法**（上游 `:138`/`:210`/`:266`，我方 `:138`/`:208`/`:264`），第三处都是
+  `RAD_INT("ngroup", ngroup),` ⇒ **改动面 = 一个赋值 + 两处注释，零结构改动**。
+- `cMtpEnter` row 两边逐字相同、**不含 ngroup 约束**；`docs/OPS.md` 的 `mtp_enter` 行两边相同
+  （上游 `:552` / 我方 `:535`）：`| \`mtp_enter\` | \`M\`(range) \`n\` \`hc\` \`eps\`:f64 \`dtype\`
+  \`wadd\`:f64/opt \`ngroup\`/opt \`fc\`/opt | ... |` ⇒ **`ngroup` 是 optional，per-op check 两种都过。**
+- **本机生产确实走 MTP**（`draft-hybrid: on`、`num-speculative-tokens: 7`、`draft-depth: adaptive`、
+  `draft-suffix: 'on'`）；`/metrics` 的 `draft_positions` 累计 reached/accepted/rate =
+  **279278/211070/0.75577** · 0.88831 · 0.89589 · 0.90542 · 0.92833 · 0.94369 · **0.95275**
+  ⇒ **pos0 仍是唯一结构弱点（75.6%），pos3-6 已 90-95%**。
+  **这是唯一一处「上游给了理由、per-op check 分不出、只有接受率能判」的改动 ⇒ 值得移植并实测接受率。**
+
+**② `mtp-draft-head-q2` enum 选项（auto/on/off）—— 移植收益为零。**
+上游新增 `kMtpDraftHeadQ2[] = { "auto", "on", "off" }` + `kOptions[]`（`RAD_OPT_ENUM`，默认 "on"）+
+`kBrlStockOptions` 合并逻辑（`rad_plugin_option_count()` 返 `kBrlStockOptions +
+sizeof(kLooperOptions)/sizeof(...)`，`option_at(i)` 先 stock 后 looper）；
+**我方 `:3106` 仍只返 kLooperOptions**，且 `:2036` 直接 `if (mtp_draft_head_q2(b, MtpHcBlock::
+head_name(nm), nm.ckpt("lm_head.weight")))` 无条件。
+上游的相容门：`const bool q2_off = strcmp(q2_opt,"off")==0 || (strcmp(q2_opt,"auto")==0 &&
+g.world > 1 && !MtpHcBlock::head_sharded(g));`，
+`if (q2_off && ctx->draft_coupling) { fprintf(stderr, "radiance: qwen4exp: --draft-coupling on
+requires the 2-bit candidate head's reranked top8 (incompatible with mtp-draft-head-q2=%s)\n",
+q2_opt); return RAD_E_UNSUPPORTED; }`。
+**本机单卡 tp:1 且容器有 2-bit head ⇒ `auto` 与 `on` 等价 ⇒ 收益零**；它的价值只是给
+`--draft-coupling` 一个显式相容门。
+
+**③ `qwen4exp_fp8.cpp:1174-1182` 的 TRUNK probe 打印 —— 我方缺的诊断件，零风险。**
+`if (l < 2 || m.trunk_rot) { fprintf(stderr, "radiance: TRUNK probe l=%lld trunk_i8=%d
+enc_known=%d trunk_rot=%d trunk_bf16=%d scheme=%s planes=%u p0.dtype=%u\n", ...); }`。
+上下文 `:1170-1181`：`const bool enc_known = weight_enc(b, nm.f("blk.%lld.ssm_inz.weight",(long long)l),
+&enc); m.trunk_bf16 = g.w_bf16 || (enc_known && rad_enc_is(&enc,"plain") && enc.n_planes==1 &&
+enc.plane[0].dtype==RAD_BF16); m.trunk_rot = m.trunk_i8 && enc_known && (linear_is_w8h(enc) ||
+linear_is_wnh(enc));` + 一个 `return RAD_E_UNSUPPORTED` 门（rotated int8 的 scale group 不匹配时）。
+另上游 `:88` 删了 `#include <cstring>`。**这两处可原样照搬，零行为变化。**
+
+### 八、`win` 的 94 个文件：8 个新测试全是 runtime review 的 finding 修复
+
+- `win/brt/hip_device.cpp` +290/-61：`Rec` 加 `bool view = false;`（「A view registered with
+  hipHostRegister (map_file, map_shared). Unlike every other record, its host address is not the
+  cards' address」）、`rec_add/rec_at/rec_kind`、`#include "../device/stream_card.h"` + `"brt/vm_pending.h"`。
+- **`win/brt/vm_pending.h`（新 63 行）**：「the address ranges an elastic-memory commit is working
+  on. A commit (hip_device.cpp, n_vmem_commit) checks its range under the backend's lock, then
+  leaves the lock for the runtime's create, map and access calls… Between the check and the record
+  the range is in neither map, so a second commit over the same pages passed the same check and one
+  mapping's record replaced the other's (its handle was never released), and a release of the
+  reservation freed the address space under a map call still running. So the range is claimed
+  before the lock is dropped… No HIP here, so the host tests cover it (brt_vm_pending_test).」
+  ⇒ **这是 §287 补的 stream gates 之上的第二层修复**（elastic commit 的 check-then-act 竞争）。
+- `win/brt/load_reservation_win32.h` +55/-1：「Serialize Windows model bring-up across independent
+  Brilliance processes. A kernel name is the reservation. No PID files, stale totals or process
+  polling. Fleet already accounts for its own simultaneous loads. They share ownership until the
+  last one finishes. PPC followers join only after leader agreement.」+「The name is machine-wide
+  (Global\\)…」
+- `win/brt/copy_list.h`（新 50 行）：「Windows copy-list submission. The host tests use the same
+  walk with a fake submitter.」+ `inline bool copy_span(const void* p, int64_t available,
+  int64_t off, int64_t bytes)`。
+- `win/brt/ppc_identity_win32.h` +32/-11：新增 `kBakonModel = L"deepseek-v4.1-flash-1214-uncensored.rad"`
+  + `kBakonBytes = 284954742784ull`（265.4 GiB）+ `Role::BakonModel`。
+- **8 个新测试**（全 12-18/19 runtime review 的 finding）：`brt_vm_pending_test.cpp`(+90) ·
+  `child_handles_test.cpp`(+242, 10a「a child process inherits its three standard handles and
+  nothing else. The process-per-card supervisor started every rank with bInheritHandles = TRUE and
+  no handle …」) · `compat_mman_test.cpp`(+135, 12b「mprotect over a range whose pages are not all
+  in one state. An anonymous PROT_NONE mapping is reserved address space on Windows…」) ·
+  `compat_spawn_test.cpp`(+282, 10b posix_spawn/posix_spawnp/waitpid；「a dup2 action naming a
+  descriptor that is not open is EBADF」) · `console_stop_test.cpp`(+163, 7a「a console event that
+  arrives while a stop is already under way must not end the process」) ·
+  `thread_timer_test.cpp`(+81, 12「two Windows resources that were never given back. brl_usleep
+  keeps one high-resolution waitable timer…」) · `view_copy_card_test.cpp`(+298, 1「copies to and
+  from a REGISTERED VIEW, on a card, through the copy kernels. rad_dev_map_file and
+  rad_dev_map_shared…」) · 另 `child_handles` 系。
+- `win/upstream/upstream-paths.tsv` +222（逐文件归属账本：`M`/`A` + 标签
+  `radiance+brilliance`/`brilliance`/`nano`/`ar hy4flash+brilliance`/`gpu radiance+brilliance`）、
+  `upstream-rules.tsv` +1（`q4g | project adaptation | Flash-Next Coder | ...`）。
+- `win/profiles/experimental/` 新增 6 个 yaml（`deepseek41-4card-bakon3` +38、
+  `flashnext-coder-gguf-1card` +32、`muse-glimmer-1.5-30b-2card` +54、
+  `muse-glimmer-1.5-30b-ktq-1card` +63、`muse-glimmer-1.5-30b-ktq-2card` +66、
+  `muse-glimmer-1.5-30b-u5-1card` +75）。
+
+### 九、`plugin` 的 280 个文件与 `tests` 的 72 个
+
+**`plugin/ktq` 194**：vendored from keptn42's radiance-ktq（codeberg，Apache-2.0，exllamav3 的 MIT
+decode）。`UPSTREAM.md`：「ktq-2.11.0-r0.7.0, 2026-12-19 / at tag `ktq-2.11.0-r0.7.0`,
+`a7f42cac01122ecdc39cef61fc2a0ba794b57cc0` (Radiance v2.11.0, **ABI 52**), Apache-2.0. Every part of
+this folder is on this tag (KTQ moves as one unit). It was first taken for keptn's Muse Glimmer 1.5
+KTQ-v1 containers (`keptn/muse-glimmer-1.5-30b-ktq`): **its TP2 file needs r0.7.0's host-mailbox
+all-reduce twins in `libr4d_museglimmer` when `p2p` is off, as it always is on Windows.** NemoChonk
+and `libr4d_bailing` followed the same evening. A three-way merge of `789b9854..a7f42cac`…:
+plugins/ktqi, plugins/bailing_ktq, common/ktq_arch, common/ktqimport, common/tests, LICENSE and
+NOTICE: r0.7.0 (**MoE prefill host seqlock, t-outer loads and BM=128 down; the optional `post_eps`
+of the dual-epsilon sandwich norm**).」⇒ **r0.7.0 是 12-19 当天才升的**，与 §300 的「上游钉在
+`39bbdcf`」之间隔了一整条 KTQ 线。
+**`plugin/gguf-on-radiance` 65**（新）：配套 `win/licenses/gguf-on-radiance.{LICENSE,NOTICE,
+THIRD_PARTY.md,ggml.LICENSE,radiance.NOTICE}` + `docs/GGUF-CODER.md`(+77) +
+`win/libexec/tekken-to-hf.cmd`(+20) ⇒ **GGUF 直接上线的通路**（配合 `docs/TOOLS.md` 的 split 支持）。
+
+**`tests` 的 72 个（新增 68）**，两条对本机有意义：
+- **`tests/declare_matrix_test.cpp`（+819，新）**：「real Builder + real kernel .so + real
+  architecture plugin + real libquant recipe declare matrix across GPU backends (libr4d, libr3d,
+  libhalo). Unlike arch_test (which mocks rad_decl_op without running kernel layout hooks), this
+  test loads each built GPU kernel library beside libgeneric and libref into a real rad::Registry
+  (with **no physical GPU required: code_device == -1, Builder::set_instances(false)**), applies
+  real recipes via libquant to obtain authentic RadEncodings (trellis IQR-V4, rotated i8 IQ8R,
+  block FP8, OCP MXFP4, plain BF16), drives each architecture plugin's declare(), and **fails if any
+  device band resolves to no kernel**.」env `RAD_DECLARE_MATRIX_KERNELS_DIR`/`RAD_DECLARE_MATRIX_ONLY`。
+  **它确实覆盖本机模型**：`:290 m.arch_id = "qwen4exp";`、`:671 check_declare_case(env,
+  "qwen4-35b-a3b-iqr-v4-df2", "qwen4exp_fp8", ...)`、`:673 iq5r-df2`、`:675 iq8r-df2`、
+  `:678 iqr-v4-mtp`。**⇒ 这是我方三门验证之外的第四道门，且不需要物理 GPU**（CI 友好）。
+- **`arch_test.cpp` +253 但未覆盖任何新 row 名** ⇒ 上游自己的 arch_test 也没跟上新 row。
+- `moe_calib_rows_test.cpp`(+307) / `calib_rows_device_test.cpp`(+164) / `calib_rows_test.cpp`(+162)
+  / `r3d_qsa_union_mask_test.cpp`(+34) / `dsa_indexer_bench.cpp`(+309，「NemoChonk indexer
+  microbenchmark… Not a correctness gate; the gpu label keeps it out of the default run.」+
+  `LABELS gpu SKIP_RETURN_CODE 77`) / `mistrallarge5_vision_test.cpp`(+828) /
+  `voxcpm2_arch_test.cpp`(+514) / `nemochonk_ktq_h385_test.cpp`(+264) 等。
+- 既有测试改动：`tests/CMakeLists.txt` +75（新 `RAD_TESTS_NO_CORE` 33 项 + dsa_indexer_bench）、
+  `engine_e2e_test.cpp` +535、`deepseek41_test.cpp` +348、`checkpoint_test.cpp` +200、
+  `convert_test.cpp` +168、`build_test.cpp` +45、`abi_layout_test.cpp` +18、
+  `abi_layout_table.h` +49、`arch_fakes.h`(+54 新)。
+
+### 十、`docs` 的 11 个文件：ABI 51 → 52 是移植前置
+
+- **`docs/PLUGIN.md` +15/-5**：「Brilliance on Windows requires **Brilliance SDK ABI 2** on
+  **Radiance ABI 52**. Rebuild every older Brilliance DLL: one reporting 51 was built against
+  Radiance 2.10 headers, and one reporting 50 lacks the Windows SDK identity.」
+  ⇒ **本机 `docs/PLUGIN.md:3` 与 `:540` 仍写 ABI 51**；`docs/HC-CASCADE.md` +1/-1、
+  `docs/LOOP.md` +2/-2 同步（后者另加「The original Looper fork **calls** its ABI 51, but adds a
+  field to `RadBatch`. Its binaries are incompatible with Brilliance.」）。
+- `docs/OPS.md` +24/-7 的**新 op 表行全在 libgeneric/libr4d 侧，不是 r3d**：`wres_read`/`wres_write`、
+  `relu2_clamped`、`kv_store_fp8ds`（「one K/V head as K e4m3, V e4m3, then an f32 scale per 128
+  values: **528 bytes at head_dim 256**」）、`gemm_nt_q_quant_fp8`、`gemm_nt_q_relu2_had_i8g`、
+  `seg_groupnorm`、`subframe_expand`、`fsq_tanh_round`、`cfg_zero_euler`、`max_pool_nhwc`、
+  `dsa_quant`、`mqa_attn_sparse`、`gdp_update`、`gdp_chunk`、`router_sigmoid_gemm_topk_scatter`、
+  `moe_gemm_q_relu2_fp8`；既有行加参数：`conv2d` 加 `groups`、`conv1d_dw` 加 `causal`/`pad`/`dil`、
+  `im2col_nhwc` 加 `dil`、`gated_quant_fp8` 加 `gate_cap`/`up_cap`/`ue8m0`、
+  **`moe_gemm_q` 加 `no_zero_tail`**、`ar_rmsnorm_had_quant_i8g` 加 `overlap`、
+  `dsa_index_store` 加 `eps`+`norm_w`/`norm_b`/`gate_in`→`gate_out`。
+- `docs/GUIDE.md` +22：PDF/文档读入（「Each page becomes a header (`--- report.pdf, page 3 of 12
+  ---`)… The picture is drawn to a token budget (`document-page-tokens`)… The PDF is read by
+  `rad-pdf` (pdfium) in a process of its own with memory, CPU and time limits, so a broken or
+  hostile file fails its own request only. Pages render deterministically and the prefix cache keys
+  a picture by its pixels… the read itself is cached by content (`document-cache-mib`)」
+  + `/v1/images/mask`（U²-Net / IS-Net）+ 词级时间戳 + audio card 字段。
+- `docs/MULTIMODEL.md` +17：`request-defaults:` + `pool:` 虚拟 id 复用 + `GET /v1/loras` 不加载即回答。
+- `docs/PLUGIN.md` 其余：音频特征提取器三种变**四种**（`Gemma4`/`Qwen3ASR` Whisper/**`CohereAsr`**/
+  `Gemma4Unified`，后者由 `encoder_config.model_type` 选）；`rad_arch_audio_format` 加
+  `language_auto`；**新增 `rad_arch_align_words(lang, text)`**（`RAD_ALIGN_WORDS_SPACE` 与
+  `RAD_ALIGN_WORDS_TOKEN`，「The plugin owns this because only it knows what its alignment
+  vocabulary's word rule is; the cut, the CTC alignment and the boundary refinement are the core's
+  (`core/mm/align.cpp`)」）。
+- `docs/TOOLS.md` +9：`rad-convert` 支持 GGUF split（`<name>-00001-of-0000N.gguf`，给第一部分即可；
+  缺件/`split.*` 不一致/张量重件/命名非第一件都会停）+ tekken 三条命令。
+- `docs/NEMOCHONK.md` +31：「The profile fetches `nemochonk-nano-iq8r.rad` (**56.11 GiB**) from
+  `1337Hero/nemochonk-nano-native-radiance` tree `438fad5e92cefd912a5bb40d7d92f74036739767`.
+  The container includes the draft head and Tekken v15 tokenizer.」
+
+### 十一、判决表（本节结论）
+
+| # | 上游改动 | 本机 | 移植成本 | 预期收益 |
+|---|---|---|---|---|
+| 1 | **`ngroup = hc.hc → 1`**（`rad_block_mtp_hc.h:208`） | 走 MTP，`draft_positions` pos0 = 0.756 | **一行 + 两注释** | **唯一可测的接受率项；per-op check 分不出** |
+| 2 | TRUNK probe 打印（`qwen4exp_fp8.cpp:1174-1182`） | 缺 | 一行 fprintf | 零（诊断件） |
+| 3 | `mtp-draft-head-q2` enum（auto/on/off） | 单卡 tp:1 + 有 2-bit head | ~50 行 | **零**（auto ≡ on） |
+| 4 | `verify_rows_` 门 | tmax=16、verify_rows_=17、spec=7 | ~140 行 | **零**（死代码） |
+| 5 | `covered_prefill`（`rad_block_attn_gated_q.h:1052-1056`） | batch.cpp 侧已有；ring 侧缺 | 4 行 | ring 覆盖时 prefill 走 dense；**本机 kv_stream_misses_total 0，待实测** |
+| 6 | `stage_dirty = !ok` 收紧 | misses 0 | 7 行 | 零（不触发） |
+| 7 | `xprefetch` kXpTabs / `xp_update_pools` | tiered 只有 vram | — | 零（pinned pool 0 B） |
+| 8 | 7 个新 row + 12 个 attn_rel row | 全归 inkling2/deepseek41/cohereasrv2 | 861+2098+24 行 | 零（本机不跑那些 arch） |
+| 9 | `rad_block_moe_q.h` 四族新增 | sigmoid router / relu2 MXFP4 / calib_rows / no_zero_tail / gate_geom / ar_out_rows | 329 行 | 零（逐条不命中） |
+| 10 | Llama3 频率缩放（`rad_arch.h`） | qwen4exp 无 | 51 行 | 零 |
+| 11 | **ABI 51 → 52** | 本机 docs 仍写 51 | 文档 + DLL 重编 | **移植前置** |
+| 12 | `declare_matrix_test.cpp`（+819，无需物理 GPU） | 我方无 | 一文件 | **第四道门，CI 友好** |
+
+**移植建议**：只做 1 + 2（+ 顺手 5），其余全部跳过。理由与 §300 的「不合并、钉在 `39bbdcf`」一致
+—— 但**这一条值得单独重开一个 exp 分支**，因为 `ngroup` 是 741 个文件里唯一「上游给了理由、
+per-op check 分不出、只有接受率能判」的改动，而接受率正是 §293 认定的**剩下唯一杠杆**
+（drafter 是容器里定死的 7 行 block head，深度已打满 6.5/7）。
+
+**是否开工**：本节零代码改动。§303 的 `ngroup` A/B 需要停引擎换配置（接受率必须实测），
+是**下一个要用户点头的动作**。
