@@ -16714,3 +16714,114 @@ hipGraph，测过了，不做。**
 
 **处置**：探针与本文一并提交 `exp/c6-iqr-knobs-20261220`，2026-12-20 推送 origin。
 生产不做改动。
+
+## 292. chain 的真实代价与死锁边界：真实 GEMM 上省一半，但反序提交会占满饿死（2026-12-20，exp/c6-iqr-knobs-20261220）
+
+§291 四、建议顺序第 2 条留了一个必须用真实 kernel 回答的问题：chain 的空转代价是多少。
+§291 的探针是纯自旋 kernel，「消费者先」慢 10%、全网格消费者先慢一倍，但那是空转比例，
+不能外推。本 § 用引擎的 decode GEMM 本体量它。
+
+**探针**：`deploy/windows-launchers/probe/pdl_chain_cost.hip`（新增）。GEMM 逐字复刻
+`gemm_stages.hip` variant 0：M=8、N=12288、K=2048、grid 96 blocks × 256 threads、24 MB 权重，
+用 chain 的 wait/done 原样包住 kernel 体（`r3dh_chain.h` 的写法：lane 0 轮询 agent 作用域原子 →
+`__syncthreads` → `fence(acquire, agent)` → `s_gl1_inv`/`s_dcache_inv`/`s_waitcnt`；尾声
+`fence(release)` → 写 order → `atomic_fetch_add`）。轮询有界（约为生产者单独耗时的 10 倍），
+任何配置都不会挂死 GPU（§282 的教训）。编译：
+`. .\win\env.ps1; hipcc --offload-arch=gfx1100 -O2 pdl_chain_cost.hip -o pdl_chain_cost.exe`，
+跑法 `pdl_chain_cost.exe <reps> [cap_scale]`。
+
+### 一、先修三个测量 bug，否则所有数字都是假的
+
+**① `__clock64()` 在 gfx1100 是 20 位计数器，在 2^20 = 1048576 tick 处回绕**（2431 MHz 下 431 µs），
+不是 32 位。16 次采样里抓到 3 次回绕。这是前几版所有负数间隔（-212 µs、-370 µs、body -375 µs）
+的**真正原因**，不是编译器把读重排到自旋之前——那个诊断是错的，为此白改了两轮 asm 屏障。
+`s_memtime` / `s_memrealtime` 在 gfx1100 上根本不存在（`ld.lld: instruction not supported`），
+`target("s-memrealtime")` 能编过但硬件读回 0，所以只能 `__clock64()` + 掩码：
+
+```cpp
+static inline long long clk_delta(long long a, long long b) {
+    return (long long)(((unsigned long long)b - (unsigned long long)a) & 0xFFFFFULL);
+}
+```
+
+**任何跨 431 µs 的差值都无效。** 本探针最宽的一对是 link 的 wait+body ≈ 230 µs，仍在界内。
+
+**② slot 复用**：所有 case 共用 slot 0–3，E/F 覆盖 A–D，事后 dump 打出 E/F 的数字却标着 A–D 的
+标签（这就是「B body = -378 µs」的来源：那是 E 的 link 0 被当成 B 的消费者）。改为每 launch
+独立 slot（`kSlots = 24`），并在 summarize 时把 block 0 的原始时钟拷进 `Stat`。
+
+**③ 权重 buffer 复用（影响最大）**：初版所有 launch 读同一块 24 MB 张量，落在 gfx1100 的
+96 MB Infinity Cache 里，于是 B 的第二个 kernel 净成本只有约 35 µs——「串行基线」是个缓存命中，
+所有比值都被系统性低估。改为 8 个 buffer 轮转（连续两次 launch 不共享权重，同一张量要
+192 MB 流过去才复用，是 MALL 的两倍）。各 buffer 内容相同、地址不同，所以 checksum 交叉校验仍成立。
+
+**④ 底座**：5 次独立 `hipMemset` 曾占 A 的 48%，合成 1 次（`gArena` 切三个 int 数组）后底座
+降到 31.5%。
+
+### 二、结果（9 reps，单次运行）
+
+| case | 形态 | 墙钟 | vs A |
+|---|---|---|---|
+| Z | 只有 reset()，底座 | 102.7 µs | — |
+| A | 一个 GEMM | 325.8 µs | 1.00 |
+| B | 两个 GEMM，普通 launch 串行 | 429.5 µs | 1.32 |
+| C | 两个 GEMM，anyorder 不等（重叠上限） | 397.3 µs | 1.22 |
+| D | 两个 GEMM，anyorder + wait（chain 形态） | 378.2 µs | 1.16 |
+| E | 4 个 GEMM 串成链，正序提交 | 647.6 µs | 1.99 |
+| F | 4 个 GEMM 串成链，**反序提交 3,2,1,0** | 25332.2 µs | 77.75 |
+| G | F 的形态但每链 8 block（32 block 全驻留） | 298.6 µs | 0.92 |
+
+block 0 时钟：A body 40.6 µs；D 生产者 body 46.6 µs（消费者自旋时，噪声内）；
+**D 消费者 wait 50.7 µs、256 次轮询**；E link 3 wait 119.6 µs / body 53.2 µs；
+G link 3 wait 67.3 µs / body 20.2 µs。
+
+扣掉底座：`A-Z = 223.1`、`B-Z = 326.8`、`C-Z = 294.6`、`D-Z = 275.5` µs。
+
+### 三、四条结论
+
+**1. wait 本身几乎免费，chain 拿到的重叠是真的。**
+`(D-Z)/(B-Z) = 0.843`（毛 0.881）、`(D-Z)-(C-Z) = -19.1 µs`——chained 与「完全不管顺序的重叠」
+C 持平甚至略快，说明自旋等待没有吃掉重叠收益。**5 次独立运行的中位数**给
+`D/B = 0.962`、净 `0.949`，即省 4%–16%，最好的估计约 10%。
+**注意 D 的单次离散 13% 大于效应本身**，所以单对 D/B 不能当判决依据。
+
+**2. 唯一稳健的数字是 E/(4A)。** E 的离散只有 2.1%（全探针最稳的一项），
+`E/(4A) = 0.497`（5 次中位数 0.533）。**4 个 GEMM 串成链只要 4 次串行 launch 的一半**，
+这个结论不依赖底座扣除、也不依赖单次噪声。
+
+**3. 生产者不被自旋拖慢**：46.6 vs 40.6 µs body（0.87x，噪声内）。
+「消费者占着 CU 空转会拖慢生产者」在本形态下不成立，因为消费者 block 在等的时候不占带宽。
+
+**4. 反序提交会占满饿死，且加 cap 救不回来。**
+F 稳定 24/24 block 超时（3/3 复现），耗时 24.5–25.3 ms ≈ cap 长度。
+cap_scale 加到 4 和 16，仍是 16/24 超时，耗时 95.2 / 381.4 ms，轮询顶到 cap
+（966186 / 3916373）——**不是 cap 太紧，是死锁**：先被派发的 link 3 的 96 个 block 占满全部
+48 个 CU，link 0 永远得不到调度，计数器永不递增。
+
+**G 是这个解释的判决实验**：同样反序提交，但每链只有 8 个 block，4 个 link 共 32 个 block
+能同时驻留 → **0/32 超时、顺序正确（`3:8`）、耗时 298.6 µs，完全正常**。
+所以机制是**占满饿死**，不是「反序本身非法」。
+
+### 四、对 §291 的修正
+
+§291 三、结论 2「消费者不会饿死生产者，即使消费者填满所有 CU」**只在生产者先提交时成立**。
+本 § 的 F 直接测了反面：反序提交、先派发者的 block 数足以填满设备时，后派发者被永久饿死。
+CUDA PDL 用 `cudaTriggerProgrammaticLaunchCompletion` / `griddepcontrol` 提供的正是
+「primary grid 保证被调度」这条语义，HIP 没有对应指令——这是 chain 在 HIP 上**唯一**真正的
+契约缺口，其余（代码、屏障、记录传递）都可移植。
+
+**工程含义**：引擎的 chain 是**正序提交**的（E 形态），所以 F 的场景不会自然出现；
+但任何让运行时重排 launch 的改动（anyorder 的激进用法、多 stream、图重排）都会把 E 变成 F。
+**这不是理论风险，是 77 倍的实测代价。**
+
+### 五、校验的弱点（必须写明）
+
+四个 case 的 checksum 全部 `c6ba2821652f0383` MATCH，但**这个校验很弱**：每个 link 都从同一份
+A/B 独立算出结果、写同一个 Y，link 之间没有数据传递，所以**即使完全错过 wait 也仍然 MATCH**。
+真正证明顺序的只有 `order[]`（每个 block 记「最后自增的是哪条链」）：
+E/F 都是 `3:96`、G 是 `3:8`，即每条链都由 link 3 收尾。
+
+**处置**：探针与本文提交 `exp/c6-iqr-knobs-20261220`。生产不做改动——chain 在 Windows 上的
+前提是放开 `rad_dev_chain_enabled` 对后端名的硬认（`core/device/dispatch.cpp:1162`），
+而 §284 的 `RADIANCE_AQL_HOST_CHAIN=1` 在 AQL 上是负结果；在 brt-hip 上重做之前，
+本 § 只证明「机制可用、代价可测」，不证明「值得开」。
