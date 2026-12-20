@@ -16417,3 +16417,84 @@ GPU 的时钟墙与 L2 竞争；唯一真杠杆是**减 logits 读流量**（i8 
 **处置**：prof 实例（harness 前台 job）已停；生产引擎 09:13 经计划任务路径恢复。
 probe2 留在 probe 目录，libr3d 真实路径是 `build-win/hip/radiance_home/kernels/libr3d.dll`
 （旧 probe 头注里的路径是错的，argv[1] 必须显式传）。
+
+## 289. C6 gemm_nt_q iqr 调参轴实测：kw 默认规则最优、vgpr 无效果、tile 路径忽略两轴（2026-12-20，C6 收官，exp/c6-iqr-knobs-20261220）
+
+**目标**：摸清 `gemm_nt_q_iqr` 的 `kw`（K 方向的 wave 数，4/8）与 `vgpr`（GEMV 寄存器预算 128/192/auto）
+两条 tune 轴对 **GEMV 路径**（decode：M=1，2/3-bit 码时还含 M=2）的真实影响；并确认 **tile 路径**
+（M 更大的档）是否被同一个 kernel 折叠（两轴不生效）。
+
+**结论（先给）**：
+
+- `kw`：代码编译进去的默认规则（`wide = N >= 2048` → 宽形 kw=4、窄形 kw=8）**就是最优**。
+  宽形（N=8192/12288）手选 kw=8 慢 3-12%；窄形（N≤512）手选 kw=4 慢 9-15%；N=1024 无差。
+  唯一例外：**边界 N=2048 处 kw=8 略快约 4%**（u3/u4/u5 三个码宽一致），量级小，不改规则。
+- `vgpr`：128 / 192 / auto 三档在任何形状、任何码宽、任何 M 上都无差异（±1-2%，在噪声内）。
+- tile 路径：`kw`/`vgpr` 两轴**完全不生效**——代码的 tile 分支只用 `wide` 选 KW=4/8、不读 `g.kw`/`g.vgpr`；
+  实测 9 个组合落同一 kernel，时间差都在噪声内。
+- 判决：**不做任何生产改动，C6 关闭。**
+
+**方法（含本机噪声口径）**：
+
+- 探针 `deploy/windows-launchers/probe/gemm_iqr_probe.cpp`（本次新增，已在分支里）：dlopen
+  `build-win/hip/radiance_home/kernels/libr3d.dll` 取 kernel 表，用 `k->launch` 发**真** kernel；
+  命令行 `gemm_iqr_probe.exe <libr3d.dll> <bits:3|4|5> <run:128|256>`。
+- **必须用 SDK 工具链编译探针**。系统 ROCm 6.4 的 clang 链的是 `amdhip64_6.dll`，而生产
+  `libr3d.dll` 导入 `amdhip64_7.dll`；同进程两套 HIP 运行时并存 → `hipLaunchKernel` 走 6 的注册表
+  找不到 7 注册的 kernel，返回非 success，`r3dh_emit` 报 `RAD_E_DEVICE(-15)`。用 `_rocm_sdk_devel`
+  里的 clang++（与生产 libr3d 同一个 toolchain）编译即解决：
+  ```
+  $sdk='E:\software\_brilliance_probe\.toolchain\rocm-venv\Lib\site-packages\_rocm_sdk_devel'
+  & "$sdk\lib\llvm\bin\clang++.exe" -O2 -std=gnu++17 '-D__HIP_PLATFORM_AMD__=1' '-D__HIP_ROCclr__=1' `
+      "-I$sdk\include" -IE:\software\_brilliance_probe deploy\windows-launchers\probe\gemm_iqr_probe.cpp `
+      -o deploy\windows-launchers\probe\gemm_iqr_probe.exe -L"$sdk\lib" -lamdhip64
+  ```
+- **交错轮询 + 31 轮 + 对照**：9 个 `kw×vgpr` 组合（kw∈{0,4,8}，vgpr∈{0,128,192}，0=按编译规则）
+  加 1 个重复的 `(0,0)` 对照；每轮正反交替方向，每个样本 32 连发用 hipEvent 取平均；比中位数。
+- **噪声口径（关键）**：同一配置 31 个样本连续散布 **17.6–33.8 µs（1.9x）**，随 GPU 时钟/占空比
+  状态漂移；不同次运行之间同一配置中位数可在 1.5x 内摆动（u5 N12288 M=1 曾在 19.3 与 28 之间）。
+  **同轮对照 (0,0) 与首条 (0,0) 差 ≤2.6%**（u5 19.32 vs 19.83）→ 只有同轮、同一次进程内的比较可信。
+- 数据文件（probe 目录）：`iqr6_u5_256.log`、`iqr6_u4_256.log`、`iqr6_u3_256.log`（31 轮，
+  每行含 31 个样本值）；u3/u4/u5 全部重跑了一遍 31 轮。
+
+**主表（N12288 K2048，M=1，u5/u4/u3 各 15/12/9 MiB 权重，中位数 µs；括号 `vgpr 128/192` 与 0 无差）**
+
+| 码宽 | kw0（auto=4） | kw4 | kw8 | 对照(0,0) |
+|---|---|---|---|---|
+| u5 | 19.32（19.67/19.58） | 19.47–20.04 | **21.76–22.02（+12%）** | 19.83 |
+| u4 | 19.46（19.62/19.39） | 19.23–19.86 | **21.77–22.23（+12%）** | 19.83 |
+| u3 | 25.87（25.78/26.22） | 24.57–25.97 | **26.73–27.51（+4%）** | 25.78 |
+| u3 M=2（GEMV） | 20.06–20.37 | 19.80–20.41 | **21.86–22.22（+9%）** | 20.37 |
+
+**其它形状（M=1，u5/u4/u3 同向）**：
+
+| 形状 | kw4 | kw8 | 规则/结果 |
+|---|---|---|---|
+| N2048 K4096 | 14.0–14.9 | **13.4–13.9（快 3-5%）** | wide 边界，auto 选 4 → 8 略快，不改 |
+| N8192 K2048 | 20.1–20.7 | 20.9–22.0（慢 3-7%） | wide，auto=4 正确 |
+| N1024 K2048 | 8.1–8.4 | 8.2–8.4 | 无差 |
+| N512 K2048 | 7.5–9.6 | **6.8–8.5（快 9-15%）** | 窄，auto=8 正确 |
+| N256 K2048 | 7.6–9.3 | **6.8–8.1（快 9-15%）** | 窄，auto=8 正确 |
+
+**tile 路径**（M=2/4/8，u4/u5；u3 的 M≥4）：全部 9 个 `kw×vgpr` 组合中位数相同（u5 N12288：M=2
+25.5–26.5、M=4 25.1–26.4、M=8 26.5–26.8；N2048 M=2/4/8 均 21.2–21.8；N1024 均 10.3–10.4），差值为噪声。
+即 tile 被同一 kernel 折叠，两个调参轴对它无效。
+
+**代码依据**（`libr3d/r3dh_gemm_iqr.hip`）：
+
+- L431 `const bool wide = N >= 2048u;`
+- L432 `const uint32_t kwsel = g.kw ? (uint32_t)g.kw : (wide ? 4u : 8u);   /* the `kw` axis */`
+- L435–450：GEMV 分支（`M <= gemv_max<F>()`）用 `kwsel` 和 `g.vgpr`（128/192/0 → `amdgpu_waves_per_eu(12/8/1)`，
+  L443–446）；`gemv_max<F>() = (F::B <= 3u && F::SC == kRowF32) ? 2u : 1u`（u3 的 M=2 走 GEMV）。
+- L471 `#define R3DH_IQR_TK(nt_) do { if (wide) R3DH_IQR_T(4u, nt_); else R3DH_IQR_T(8u, nt_); } while (0)`
+  —— tile 分支只用 `wide` 选 KW，`g.kw`/`g.vgpr` 在 tile 分支里一字未读。
+- 备注：探针早期版本把 u4 的 M=2 行标成 "gemv" 是标签 bug（u4 `gemv_max=1`，M=2 实为 tile），已修。
+
+**副产品 / 相关观察**：
+
+- 本机的「同一 kernel 在 17.6 与 33.8 µs 间漂」与 §288 的 logits 时钟墙同源；本表所有结论都建立在同轮交错
+  比较上，未引用跨进程绝对值。
+- 「wide=N>=2048」这个阈值把边界 N=2048 判成宽形；若能确认生产有热的 N=2048 GEMV，可把边界改成
+  `N > 2048` 拿 3-5%，但收益只出现在这一个几何上，暂不动。
+
+**处置**：`exp/c6-iqr-knobs-20261220` 分支提交（含本 § 与探针源码）**不 push**，合并与否由用户定。
