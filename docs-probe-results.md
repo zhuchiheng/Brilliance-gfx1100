@@ -16374,3 +16374,46 @@ profile 均值含 prefill 大块与 shared 形状，方向一致，无矛盾。
 
 **队列更新**：C1 关（§286）、C2 关（本节）。下一位 **C3 head screen**
 （logits_gemm 10.2% 池，先钉 row_topk 口径分歧 414.8 µs vs 0.14 ms），然后 C6 阶梯表。
+
+## 288. logits「640 vs 977」悬案的机制判决：共享 GPU 的时钟墙（2026-12-20，C3 收官）
+
+**动机**：§277 时代留下矛盾——standalone logits_probe 在同一 kernel、同一布局上跑到
+620-650 µs/call（793-831 GB/s），而 400K decode 引擎里 profile 表报 927-977 µs（晚期窗口
+31 步差分甚至 1699 µs）。旧注释判定「损失在 kernel 内部」（logits_probe.cpp:3-4），本轮推翻。
+
+**测量基建**：`_kvfull-prof.yaml`（prod 副本 + profile-ops: true）前台起 exp29 协议
+6×400K。两个必须先立的方法论警告：
+
+1. **profile-ops 表自带同步膨胀**：该跑 70.1 ms/step（无 sync 引擎 16.2 ms）——us/call
+   列含 device-event 对与 lane 气泡，只能用于**排序**，不能与 standalone 比绝对值。
+2. **表是从启动起累计的**：每 ~2547 行一张，取相邻两张的 (Δtotal_ms)/(Δcalls) 才是当期值。
+   晚期 31 步差分出 logits #1539 = **1699 µs**——比均值还高 74%，这是持续满载下的
+   功率墙最深处。
+
+**probe2 机制判别**（deploy/windows-launchers/probe/logits_probe2.cpp，M=8 WMMA 档）：
+
+| 模式 | med µs/call | 判别 |
+|---|---|---|
+| b2b（40 连发一 event 对） | 689 | 基线 |
+| solo（每次 sync 单测） | 672 | **A 流水红利不存在**（solo≈b2b） |
+| sleep 100 µs | 662 | 短空闲无损 |
+| **sleep 16 ms** | **965** | **B 时钟/功耗爬升坐实：+44%，且 965 ≈ 引擎均值 977** |
+| pollute 100 MB D2D | 737 | L2 冲刷轻度 |
+| pollute 300 MB D2D | 910 | **C L2 污染也为真：+32%** |
+
+**结论**：引擎里 logits 的「变慢」是 **B+C 的物理叠加**——logits 调用间隔里 GPU 在跑
+moe/attn/KV，（a）整卡持续满载触发功耗/时钟下探，（b）L2 被邻居流量冲走、Y 写回还要
+逐出脏行。kernel 本身没有明显问题：solo 672 µs = 805 GB/s ≈ 纯流式读 887 GB/s 的 91%。
+§277 的「损失在 kernel 内部」是误判——528 GB/s 是引擎物理条件，不是布局或算法缺陷。
+
+**⑨ 判决：关闭，不做**。任何 kernel 重写（更激进的 unroll/双缓冲/预取）都无法绕开共享
+GPU 的时钟墙与 L2 竞争；唯一真杠杆是**减 logits 读流量**（i8 head→i4，480 MB→240 MB），
+收益上限 ≈1.5% step time，代价是 logits 精度——不值得。gemm_nt_q 的 41→77 µs 膨胀同因。
+
+**副产品**：⑧-era 的 profile 表若引用绝对 us/call 需标注 sync 膨胀；C 系列 head screen
+至此收官（C1 §286、C2 §287、C3 本节），剩余只有 C6 阶梯表。再往上 decode 只剩接受率
+与硬件两件事。
+
+**处置**：prof 实例（harness 前台 job）已停；生产引擎 09:13 经计划任务路径恢复。
+probe2 留在 probe 目录，libr3d 真实路径是 `build-win/hip/radiance_home/kernels/libr3d.dll`
+（旧 probe 头注里的路径是错的，argv[1] 必须显式传）。
