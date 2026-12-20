@@ -1,3 +1,9 @@
+// NOTE (2026-12-20, sec 290): kept for the T117/T118 history. Its sentinels are
+// ambiguous — h_busy starts at -1 and the seen poison 0xFF is also -1 — so
+// "seen=-1" cannot distinguish "fast ran before slowk's first store" from
+// "fast never ran". Use anyorder_probe2.cpp (per-kernel ran counters and
+// distinct sentinels) for any conclusion about the flag.
+//
 // anyorder_probe.cpp — does hipExtAnyOrderLaunch actually reorder same-stream
 // kernels on Windows (driver 32.0.32029, HIP runtime 3686 / ROCm72-portable 3679)?
 //

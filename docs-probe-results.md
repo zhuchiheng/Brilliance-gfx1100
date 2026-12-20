@@ -16417,3 +16417,43 @@ GPU 的时钟墙与 L2 竞争；唯一真杠杆是**减 logits 读流量**（i8 
 **处置**：prof 实例（harness 前台 job）已停；生产引擎 09:13 经计划任务路径恢复。
 probe2 留在 probe 目录，libr3d 真实路径是 `build-win/hip/radiance_home/kernels/libr3d.dll`
 （旧 probe 头注里的路径是错的，argv[1] 必须显式传）。
+
+## 290. hipExtAnyOrderLaunch 二次更正：3679 也实测重排，「静默 no-op」是旧探针歧义（2026-12-20，接 §283）
+
+§283 依据 `anyorder_probe.cpp` 读回 `seen=-1`，判定 10.0.3679「kernel 根本没跑」、官方文档的
+Windows 不支持与此对应。但该探针把 `h_busy` 初始化为 -1，而 `seen` 的毒值 `0xFF` 有符号读回
+也是 -1：fastk 若在 slowk 第一次存 `busy=1` 之前执行，读到的就是 -1。**「fast 先跑」与「fast
+根本没跑」在旧探针里不可区分**，所以 §283 的 3679 条、由此推出的「Windows 不支持」以及
+「选择性开启永无可能」都要收回。
+
+**新探针** `deploy/windows-launchers/probe/anyorder_probe2.cpp`：slowk/fastk 各有一个执行计数器
+（每 kernel 仅 thread 0 `atomicAdd` 一次，读回 `slow_ran`/`fast_ran`），`busy` 初值 -7，
+`seen` 毒值 `0x7F7F7F7F`；三分支 `normal` / `hipExtLaunchKernel(flags=0)` /
+`hipExtLaunchKernel(hipExtAnyOrderLaunch)`；同流先慢后快，每配置 `iters=2,000,000 × 3 reps`。
+编译用 pip rocm-sdk 10.2.0 的 clang（命令见源码头注释）；3679 轮把
+`ROCm72-portable\bin\amdhip64_7.dll` 放在 exe 旁，3686 轮去掉本地副本走 System32。
+
+| runtime（`hipRuntimeGetVersion`） | normal | ext(flags=0) | ext(anyorder) |
+|---|---|---|---|
+| 10.0.3679（70260201，本地 dll） | slow_ran=1 fast_ran=1，seen=0，串行 | 串行 | **slow_ran=1 fast_ran=1，seen=1，重叠 3/3** |
+| 10.0.3686（71726434，System32） | slow_ran=1 fast_ran=1，seen=0，串行 | 串行 | **slow_ran=1 fast_ran=1，seen=1，重叠 3/3** |
+
+两个运行时上每分支 `err=0`、退出码 0；两个 kernel 每次都确实执行（各 ran=1），normal 与
+flags=0 分支串行，anyorder 分支 fast 看到 slow 自旋中的 `busy=1`。
+
+**修正后的结论：**
+
+- **10.0.3679 与 10.0.3686 在 Windows 上都实现了同流 anyorder 重排**；不存在「3679 静默
+  no-op」，也没有「官方文档不支持 Windows」的依据。§283 那个 3679 条的证据本身是歧义。
+- §282/§283 的 **TDR 归因不变**：`RADIANCE_ANYORDER=1` 把全部 kernel（含跨 kernel 同步/等待
+  的核）标成彼此无依赖，是 API 语义误用，141 = 预期后果，不是驱动 bug；且引擎当时实际加载
+  的是 10.0.3686 userland，不是 6.4。
+- 「选择性开启永无可能 / 整条路线永久关闭」仍是**过宽的结论**：本轮只证明了全量标记会炸、
+  以及 anyorder 在两版 Windows runtime 都生效；没做过「只标无依赖 launch」的选择性 A/B。
+  仍需记住 anyorder 不是 PDL（没有 trigger/wait 语义，不保证提前调度），Windows 的 AQL
+  chain 也确实编译期不存在（§284）。要再试，只有在明确拆出真正互相独立的 kernel 对之后；
+  默认仍应关死。
+- 生产未动：本轮只在临时目录跑探针，服务 8099 未重启、未改 DLL。
+
+**产物**：`anyorder_probe2.cpp`（含构建命令注释）；旧 `anyorder_probe.cpp` 头部加了歧义说明，
+其 3686「flag 生效」的结论仍成立，只是 3679/Windows 的推断被纠正。
