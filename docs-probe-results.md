@@ -16417,3 +16417,509 @@ GPU 的时钟墙与 L2 竞争；唯一真杠杆是**减 logits 读流量**（i8 
 **处置**：prof 实例（harness 前台 job）已停；生产引擎 09:13 经计划任务路径恢复。
 probe2 留在 probe 目录，libr3d 真实路径是 `build-win/hip/radiance_home/kernels/libr3d.dll`
 （旧 probe 头注里的路径是错的，argv[1] 必须显式传）。
+
+## 289. C6 gemm_nt_q iqr 调参轴实测：kw 默认规则最优、vgpr 无效果、tile 路径忽略两轴（2026-12-20，C6 收官，exp/c6-iqr-knobs-20261220）
+
+**目标**：摸清 `gemm_nt_q_iqr` 的 `kw`（K 方向的 wave 数，4/8）与 `vgpr`（GEMV 寄存器预算 128/192/auto）
+两条 tune 轴对 **GEMV 路径**（decode：M=1，2/3-bit 码时还含 M=2）的真实影响；并确认 **tile 路径**
+（M 更大的档）是否被同一个 kernel 折叠（两轴不生效）。
+
+**结论（先给）**：
+
+- `kw`：代码编译进去的默认规则（`wide = N >= 2048` → 宽形 kw=4、窄形 kw=8）**就是最优**。
+  宽形（N=8192/12288）手选 kw=8 慢 3-12%；窄形（N≤512）手选 kw=4 慢 9-15%；N=1024 无差。
+  唯一例外：**边界 N=2048 处 kw=8 略快约 4%**（u3/u4/u5 三个码宽一致），量级小，不改规则。
+- `vgpr`：128 / 192 / auto 三档在任何形状、任何码宽、任何 M 上都无差异（±1-2%，在噪声内）。
+- tile 路径：`kw`/`vgpr` 两轴**完全不生效**——代码的 tile 分支只用 `wide` 选 KW=4/8、不读 `g.kw`/`g.vgpr`；
+  实测 9 个组合落同一 kernel，时间差都在噪声内。
+- 判决：**不做任何生产改动，C6 关闭。**
+
+**方法（含本机噪声口径）**：
+
+- 探针 `deploy/windows-launchers/probe/gemm_iqr_probe.cpp`（本次新增，已在分支里）：dlopen
+  `build-win/hip/radiance_home/kernels/libr3d.dll` 取 kernel 表，用 `k->launch` 发**真** kernel；
+  命令行 `gemm_iqr_probe.exe <libr3d.dll> <bits:3|4|5> <run:128|256>`。
+- **必须用 SDK 工具链编译探针**。系统 ROCm 6.4 的 clang 链的是 `amdhip64_6.dll`，而生产
+  `libr3d.dll` 导入 `amdhip64_7.dll`；同进程两套 HIP 运行时并存 → `hipLaunchKernel` 走 6 的注册表
+  找不到 7 注册的 kernel，返回非 success，`r3dh_emit` 报 `RAD_E_DEVICE(-15)`。用 `_rocm_sdk_devel`
+  里的 clang++（与生产 libr3d 同一个 toolchain）编译即解决：
+  ```
+  $sdk='E:\software\_brilliance_probe\.toolchain\rocm-venv\Lib\site-packages\_rocm_sdk_devel'
+  & "$sdk\lib\llvm\bin\clang++.exe" -O2 -std=gnu++17 '-D__HIP_PLATFORM_AMD__=1' '-D__HIP_ROCclr__=1' `
+      "-I$sdk\include" -IE:\software\_brilliance_probe deploy\windows-launchers\probe\gemm_iqr_probe.cpp `
+      -o deploy\windows-launchers\probe\gemm_iqr_probe.exe -L"$sdk\lib" -lamdhip64
+  ```
+- **交错轮询 + 31 轮 + 对照**：9 个 `kw×vgpr` 组合（kw∈{0,4,8}，vgpr∈{0,128,192}，0=按编译规则）
+  加 1 个重复的 `(0,0)` 对照；每轮正反交替方向，每个样本 32 连发用 hipEvent 取平均；比中位数。
+- **噪声口径（关键）**：同一配置 31 个样本连续散布 **17.6–33.8 µs（1.9x）**，随 GPU 时钟/占空比
+  状态漂移；不同次运行之间同一配置中位数可在 1.5x 内摆动（u5 N12288 M=1 曾在 19.3 与 28 之间）。
+  **同轮对照 (0,0) 与首条 (0,0) 差 ≤2.6%**（u5 19.32 vs 19.83）→ 只有同轮、同一次进程内的比较可信。
+- 数据文件（probe 目录）：`iqr6_u5_256.log`、`iqr6_u4_256.log`、`iqr6_u3_256.log`（31 轮，
+  每行含 31 个样本值）；u3/u4/u5 全部重跑了一遍 31 轮。
+
+**主表（N12288 K2048，M=1，u5/u4/u3 各 15/12/9 MiB 权重，中位数 µs；括号 `vgpr 128/192` 与 0 无差）**
+
+| 码宽 | kw0（auto=4） | kw4 | kw8 | 对照(0,0) |
+|---|---|---|---|---|
+| u5 | 19.32（19.67/19.58） | 19.47–20.04 | **21.76–22.02（+12%）** | 19.83 |
+| u4 | 19.46（19.62/19.39） | 19.23–19.86 | **21.77–22.23（+12%）** | 19.83 |
+| u3 | 25.87（25.78/26.22） | 24.57–25.97 | **26.73–27.51（+4%）** | 25.78 |
+| u3 M=2（GEMV） | 20.06–20.37 | 19.80–20.41 | **21.86–22.22（+9%）** | 20.37 |
+
+**其它形状（M=1，u5/u4/u3 同向）**：
+
+| 形状 | kw4 | kw8 | 规则/结果 |
+|---|---|---|---|
+| N2048 K4096 | 14.0–14.9 | **13.4–13.9（快 3-5%）** | wide 边界，auto 选 4 → 8 略快，不改 |
+| N8192 K2048 | 20.1–20.7 | 20.9–22.0（慢 3-7%） | wide，auto=4 正确 |
+| N1024 K2048 | 8.1–8.4 | 8.2–8.4 | 无差 |
+| N512 K2048 | 7.5–9.6 | **6.8–8.5（快 9-15%）** | 窄，auto=8 正确 |
+| N256 K2048 | 7.6–9.3 | **6.8–8.1（快 9-15%）** | 窄，auto=8 正确 |
+
+**tile 路径**（M=2/4/8，u4/u5；u3 的 M≥4）：全部 9 个 `kw×vgpr` 组合中位数相同（u5 N12288：M=2
+25.5–26.5、M=4 25.1–26.4、M=8 26.5–26.8；N2048 M=2/4/8 均 21.2–21.8；N1024 均 10.3–10.4），差值为噪声。
+即 tile 被同一 kernel 折叠，两个调参轴对它无效。
+
+**代码依据**（`libr3d/r3dh_gemm_iqr.hip`）：
+
+- L431 `const bool wide = N >= 2048u;`
+- L432 `const uint32_t kwsel = g.kw ? (uint32_t)g.kw : (wide ? 4u : 8u);   /* the `kw` axis */`
+- L435–450：GEMV 分支（`M <= gemv_max<F>()`）用 `kwsel` 和 `g.vgpr`（128/192/0 → `amdgpu_waves_per_eu(12/8/1)`，
+  L443–446）；`gemv_max<F>() = (F::B <= 3u && F::SC == kRowF32) ? 2u : 1u`（u3 的 M=2 走 GEMV）。
+- L471 `#define R3DH_IQR_TK(nt_) do { if (wide) R3DH_IQR_T(4u, nt_); else R3DH_IQR_T(8u, nt_); } while (0)`
+  —— tile 分支只用 `wide` 选 KW，`g.kw`/`g.vgpr` 在 tile 分支里一字未读。
+- 备注：探针早期版本把 u4 的 M=2 行标成 "gemv" 是标签 bug（u4 `gemv_max=1`，M=2 实为 tile），已修。
+
+**副产品 / 相关观察**：
+
+- 本机的「同一 kernel 在 17.6 与 33.8 µs 间漂」与 §288 的 logits 时钟墙同源；本表所有结论都建立在同轮交错
+  比较上，未引用跨进程绝对值。
+- 「wide=N>=2048」这个阈值把边界 N=2048 判成宽形；若能确认生产有热的 N=2048 GEMV，可把边界改成
+  `N > 2048` 拿 3-5%，但收益只出现在这一个几何上，暂不动。
+
+**处置**：`exp/c6-iqr-knobs-20261220` 分支提交（含本 § 与探针源码）；2026-12-20 按用户指示推送至 origin 同名分支。生产不做改动，合并与否由用户定。
+
+## 290. 引擎距离「通用 op 库 + 少量 persistent 调度 kernel + fallback」这种混合形态有多远：源码层面的构件盘点（2026-12-20，exp/exec-model-20261220）
+
+背景：§285 候选表里 C11（每层 persistent megakernel，llama-local②，估 5-8%）因
+「Muse-Glimmer 实测 multi-CTA mega −3.2%、graph replay 已捕获 launch 侧收益」被排在 C1 之后。
+C1（graph-per-round）已在 §286 实测关闭（每 pass 收益上限 4.2 µs；graph floor 1.23 µs
+≈ 普通 launch b2b floor 1.30 µs）。C11 因此是候选表里**唯一未验证的大项**。
+本 § 不改代码，只回答：要落地「保留通用 op 库 + 只把热点段换成 persistent kernel」，
+引擎里已经有什么、缺什么。
+
+### 一、现行执行模型（源码确认）
+
+- **声明期**：架构插件经 `RadBuilder` 声明 weight/buffer/op，产出 `class Program`
+  （`core/rad_core.h:401`）。`arch/` 下 63 个架构目录（不含 `common`）。
+- **运行期**：每步 `Ctx::run_step`（`core/runtime/ctx.cpp:1890`）→ 架构插件注册的 step 函数
+  → 按层顺序逐 op 调 `rad_issue`（`core/runtime/issue.cpp:1836`）或宏 `RAD_ISSUE` /
+  `RAD_ISSUE_N`（`abi/rad_runtime.h:1023-1024`）。
+- 每次 `rad_issue`：按 op 的 bucket 表索引 → 从执行域选域 → 解析权重句柄 → 填 `RadArgs`
+  → 调 `RadLaunchFn`（`abi/rad_abi.h:184`）。**无分配、无 host 同步、无设备读回。**
+- 单架构插件里 `RAD_ISSUE` 的静态条数：`breeze` 29、`gemma4` 31、`mossimage` 32，
+  `common` 84（被多插件共用）。这是「每步 host 发射次数」的量级下界。
+- 发射封装 `r3dh_emit`（`libr3d/r3dh_emit.h:24`）内部走 `hipLaunchKernel`。
+  **每个 op 一次真实 launch，层间依赖靠 stream 顺序隐式保证。**
+
+### 二、已有的三条「半步」，两条在 Windows 上是死的
+
+| 机制 | 定义 / 实现 | 语义 | Windows 可用 |
+|---|---|---|---|
+| **tape 录制重放** | `DeviceBackend::tape_begin`（`core/device/device.h:358`，文档 352）；`Ctx::record_pass`（`core/runtime/ctx.cpp:1283`）、`haz_mark`（`ctx.cpp:1356`）；实现 `a_tape_begin/a_tape_record/a_tape_play`（`core/device/aql.cpp:2776/2862/3101`），绑定在 `aql.cpp:5979/5984/5986` | 录制一次 pass 后重放，免逐 op host 提交 | **否**。`tape_supported()` 就是 `dev()->tape_begin != nullptr`（`core/device/dispatch.cpp:996`）；`win/brt/` 全目录**零个** `tape_*` 绑定 |
+| **chain（kernel 内等待，最接近 PDL 的东西）** | `rad_kernel_chain`（`abi/rad_abi.h:629-657`）；`libr3d/r3dh_chain.h`；消费点全在 `core/device/aql.cpp:1633/1770/2303/5845` | 去掉 AQL barrier bit，kernel 里一个 lane 等 `ctr` 到 `target` 再 acquire+barrier，结束 release+计数 | **否**。只存在于 AQL packet 路径；`aql.cpp` 整体在 `#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP` 内，而 Windows 构建显式关掉 HSA（`win/cmake/RadWindows.cmake:175-176` 设 `RAD_HSA_RUNTIME=brl_no_hsa`，`build-win/hip/CMakeCache.txt` 同值），`aql_backend_if_present()` 返回 null，`dispatch.cpp:107` 落到 host 后端 + HIP |
+| **concurrent 标记** | `rad_kernel_concurrent`（`abi/rad_abi.h:621-627`）→ `KernelRow::concurrent`（`core/rad_core.h:57`） | 声明「只碰自己的 operand 和 scratch」，两个 launch 可并行 | **编译上可用，实际是空操作**。全仓唯一消费点是 `core/runtime/issue.cpp:1595` 的 `haz_note`，即**只喂给 tape 的冒险分析**；tape 关掉（Windows 恒关）时这个 flag 不改变任何调度 |
+| **graph capture** | `win/brt/hip_device.cpp:1914-1997`（注释 `:1919` 记 400K prefill 208,925 launches、88.8 s 步里 24.4 s 等 host） | hipGraph 录制重放 | **可用，但已判负**（§286） |
+
+这一格比「差一个 API」更糟：**引擎里三个最像 PDL 的机制（tape、chain、concurrent）在 Windows 上
+要么不存在、要么不生效**，而它们本来也只是「省提交/省 barrier」，不是「设备侧自己调度」。
+
+### 三、缺的那一块：设备侧任务表
+
+在 `core/`、`libr3d/`、`libr4d/`、`arch/`、`abi/`、`win/`、`libgeneric/`、`kernelcommon/`
+全量搜 `megakernel` / `persistent_kernel` / `task_table` / `work_queue` / `worklist`：
+**引擎相关命中为零**（只有 `persistent buffer`、`persistent id` 这类无关词，和
+`core/sample/gbnf.cpp` 的语法分析 worklist）。
+
+同时 `libr3d/*.hip`、`libr4d/*.hip`、`libgeneric/*.hip`、`kernelcommon/*.h` 里的
+`hipLaunchKernelGGL` **全部在 host 函数里**，没有一处从 device kernel 内发起（无 dynamic
+parallelism）。
+
+也就是说：**不存在任何一个 kernel 能「常驻卡上、从设备可读队列取工作、跨 op 复用线程上下文」**。
+每次 op 切换都是完整 `hipLaunchKernel`（§286 实测 per-op host dispatch 0.53 µs，
+gate 修复后 launch b2b floor 1.30 µs）。
+
+现有计划结构全是 host 侧的：`IssuePlan`（`core/runtime/ctx.h:65`，持 `RadArgs` /
+`RadLaunchFn` / `KernelRow*`）、`OpPlan`（`ctx.h:79`）、`StepPlan`（`core/sched/batch.h:83`）。
+它们描述「host 下一步发什么」，**不能直接当设备侧任务表用**；但 `Program` 的静态 op 列表
++ op schema 可以作为生成任务表的输入。
+
+### 四、混合形态需要什么、已有多少
+
+1. **fallback 完整** —— **零成本，已满足**。没声明并发/链式的 kernel 一律串行且正确
+   （`rad_abi.h:625`「which is always correct」）；现有 417/417 kbench 门禁与输出哈希
+   `E7E46DAD1DEA982B` 就是这条路径的护栏。
+2. **少量 persistent 调度 kernel** —— **缺，要新写三块**：
+   - 设备侧持久工作循环（取任务 → 执行 → 发布完成），现有 kernel 全是一进一出；
+   - planner：从 `Program.ops` + schema 生成任务表（含每任务的 grid/block/参数偏移）；
+   - host→device 任务写入接口，替代热点段的逐 op `rad_issue`。
+3. **可观测/可回滚** —— 需要一个开关让同一模型在「persistent 段」与「原路径」之间 A/B，
+   否则无法用 8K/800-token/3-5 次取中位的老协议判收益。
+
+### 五、判断与最小验证
+
+- **不是「差一个补丁」，是「差一个设备侧运行时层」。** host 发射管线
+  （`rad_issue` → `RadLaunchFn`）、op 声明（`Program`）、schema（`OpInfo`）都齐备，且
+  `RadArgs` 已经带了持久 kernel 需要的上下文（`instance`、`scratch`、`rank/world_size`、
+  `wgp_count`）；缺的是设备侧工作循环、任务队列、任务写入。
+- **收益上限先算清楚**：§286 已证提交层每 pass 最多 4.2 µs；decode 每步 GPU 侧 16.5 ms、
+  kernel 间隙池约 2.4 ms/step（§279），且其大头是**依赖等待**不是提交队列。
+  persistent kernel 真正能碰的是那 2.4 ms 里与依赖等待相关的部分，不是 host 提交。
+  所以 §285 给的 5-8% 是**乐观上界**，且 Muse-Glimmer 的 −3.2% 反例说明 multi-CTA 形态
+  可能倒亏。
+- **最小验证（铁律一：先测再算）**：只对 decode 步前三项（`moe_gemm_q` 24.0% /
+  `gemm_nt_q` 21.3% / `hc_write_read` 12.3%，合计 57.6% 且不随上下文增长，§266）写一个
+  只覆盖这三者的持久 kernel，其余 op 原路。判定线：每步省 ≥1 ms 才值得扩面；
+  省不到就说明启动/依赖开销不在这一层，C11 直接判负，不再投入。
+- **C11 之前还有更便宜的两项**：C4（小核融合族，4-8% + 接受率）与 C6 阶梯表
+  （§289 已测 kw/vgpr 两轴无收益，但 wide 边界与阶梯本身仍开着）。
+  persistent 是投入最大、证据最少的一项，排序不该提前。
+
+**处置**：仅调研，无代码改动、无生产改动。追加在 `exp/c6-iqr-knobs-20261220`（§289 之后，
+该分支尚未合入 main），2026-12-20 按用户指示推送 origin。
+
+## 291. 「从 CUDA 移植 PDL」不成立；真正能移植的是引擎自己的 AQL 三件套，且 chain 的死锁担忧被本机实测推翻（2026-12-20，exp/c6-iqr-knobs-20261220）
+
+### 一、CUDA 侧没有可移植的对应物
+
+查本机 HIP 头（`.toolchain/rocm-venv/.../include/hip/hip_runtime_api.h`）：
+
+- `hipLaunchAttributeID` 只有 `Cooperative=2`、`ClusterDimension=4`、
+  `ClusterSchedulingPolicyPreference=5`、`Priority=8`（:1782-1794），无 PDL 属性。
+- 全头文件搜 `GridDependency` / `grid_dependency` / `ProgrammaticStream`：**零命中**。
+  CUDA PDL 的 `cudaGridDependencySynchronize` / `cudaTriggerProgrammaticLaunchCompletion`
+  与 PTX `griddepcontrol` 在 HIP 里没有对应指令。
+- 唯一的 any-order 旋钮是 `hipExtAnyOrderLaunch 0x01`（:1099），语义写在
+  `hipExtLaunchKernel` 的注释里：「signifies if kernel can be launched in any order」（:8111）。
+
+**⇒ PDL 本身不能移植。** 能移植的是引擎 Linux 侧 AQL 后端自己的三个机制（tape / chain /
+concurrent），它们与 CUDA 无关，是 radiance 自己的实现。
+
+### 二、三项分开判：concurrent 可移植、chain 需探针、tape 已判负
+
+**① concurrent —— 可移植，且不需要任何 CUDA 能力。**
+
+依赖分析已经在 host 侧、与后端无关地写好了：`Ctx::haz_note`（`core/runtime/issue.cpp:1583-1630`）
+按 operand 与 schema role 算出每个 op 的读写区间，`Ctx::haz_mark`（`core/runtime/ctx.cpp:1356`）
+做区间冲突判定。它今天唯一的消费点是 tape 的冒险分析
+（`issue.cpp:1595` 的 `o.opaque = p.collective || !count_ok || !ip.row || !ip.row->concurrent`），
+而 tape 在 Windows 恒关（§290），所以这段逻辑在本机从未真正跑过，但它是完整可用的。
+
+名单本身已是保守的：`libr3d/r3d_rows.cpp:3646-3656` 的 `rad_kernel_concurrent` 排除了
+`ar_`、`ministral_rope_`、`gemm_nt_q_w4a16asym_m64`、`gemm_nt_q_w5a16_m64`、`lora_`
+这些跨 launch 有状态的 row。
+
+**关键在语义相容**：`concurrent` 的承诺是「两个 launch 的 operand 与 scratch 不重叠，谁先谁后都对」，
+`hipExtAnyOrderLaunch` 的契约是「可以任意顺序」，**两者要求完全一致**，契约层面没有缺口。
+改法：把 `issue.cpp:1554` 里被 `rec_` 门控的区间提取拆出来，在 `win/brt` 发射路径维护
+per-stream 在飞区间表，无冲突时走 `hipExtLaunchKernel(..., anyorder)`。`r3dh_emit`
+（`libr3d/r3dh_emit.h:56`）本来就把参数收进 `params[]`，换 API 是直接替换。
+
+这正是 §282 TDR 唯一没有否证的分支：那次是**全量**标记，把所有隐式依赖谎报成不存在。
+
+**② chain —— 代码可移植，契约不可移植。**
+
+chain 需要「保持提交顺序、只去掉等前一个完成」。AQL 上引擎自己写包，FIFO 顺序由自己保证，
+清掉 barrier bit 即可；Windows 上唯一的旋钮是 anyorder，契约是「任意顺序」，比 chain 需要的弱。
+若运行时真的重排，消费者先被派发并自旋等待一个永远拿不到 CU 的生产者 → 无限自旋死锁，
+且无法超时降级。
+
+代码侧其实都能搬：`r3dh_chain_wait`/`r3dh_chain_done`（`libr3d/r3dh_chain.h:65-120`、
+`libr4d/r4d_chain.h:109-119`）是纯 HIP 原子 + `__builtin_amdgcn_fence` + gfx 分支的
+`s_dcache_inv`/`s_gl1_inv`，gfx1100 本来就编得过；记录不必塞在 `RAD_CHAIN_KARG_OFF=992`
+（`core/device/aql.cpp:1508-1514` 的 `chain_record`），改显式 kernel 参数传 device 指针即可；
+引擎门 `rad_dev_chain_enabled` 硬认后端名 `"aql"`（`core/device/dispatch.cpp:1162`，
+说明在 `:1130`），放开到 `brt-hip` 是一行。
+
+**但放开之前必须先测「anyorder 下派发是否保序、自旋消费者是否饿死后提交的生产者」。**
+
+**③ tape —— 有 CUDA 等价物（hipGraph），但已判负。**
+
+`win/brt/hip_device.cpp:19` 明写「recorded passes (HIP graph replay is deferred)」，
+§286 已实测关闭：每 pass 收益上限 4.2 µs，graph floor 1.23 µs ≈ 普通 launch b2b floor 1.30 µs，
+且 decode 每步参数都变，逐节点更新成本吃掉这点收益。**把 tape 移植到 HIP 本质是重写一个
+hipGraph，测过了，不做。**
+
+### 三、探针：anyorder 下的顺序与前进保证（`anyorder_order_probe.cpp`）
+
+**探针**：`deploy/windows-launchers/probe/anyorder_order_probe.cpp`（新增）。
+生产者 kernel 自旋 `iters` 次（有界），消费者 kernel 在 prologue 里以 agent-scope 原子
+轮询 `prod_done`，轮询次数有界（约为生产者单独耗时的 10 倍），所以**任何配置都不可能挂死 GPU**
+（这是 §282 的教训：不能写无界自旋的探针）。
+
+六个 case，`reps=3`，两个迭代规模（8e6 与 2e7）结论一致。下表是 2e7 那轮
+（`nb=1536`、`fill=384`＝48 CU × 8 常驻 block/CU）：
+
+| case | 形态 | 首个运行者 | snap_done | seen | timeout | producer_done |
+|---|---|---|---|---|---|---|
+| 0 | nb=1 生产者先，普通 launch | producer | 1/1 | 1 | 0 | 1/1 |
+| 1 | nb=1 生产者先，anyorder | producer | **0/1** | 1 | 0 | 1/1 |
+| 2 | nb=N 生产者先，anyorder | producer | 1194-1200/1536 | 1536 | **0** | 1536/1536 |
+| 3 | nb=N 消费者先，anyorder | consumer | 0/1536 | 1536 | **0** | 1536/1536 |
+| 4 | **FILL** 消费者先，anyorder | consumer | 0/1536 | 384 | **0** | 1536/1536 |
+| 5 | **FILL** 生产者先，anyorder | producer | 1200-1240/1536 | 384 | **0** | 1536/1536 |
+
+**四条结论**：
+
+1. **flag 确实去掉「等完成」**：case 0 的 `snap_done=1/1`（消费者看到生产者已全部结束），
+   case 1 的 `snap_done=0/1`（消费者在生产者还没结束时就已经跑起来）。复现 §283。
+2. **消费者不会饿死生产者，即使消费者填满所有 CU**：case 4 是**消费者先提交**、
+   384 个 block 填满全部常驻槽位的极端情形，`timeout=0`、`producer_done=1536/1536`。
+   **我上一轮担心的死锁在实测中不成立**——本机运行时不会让先提交的 kernel 独占所有资源
+   而不给后提交的 kernel 任何执行机会。
+3. **但「消费者先」要付真实代价**：case 4 耗时 5597/5402/5824 ms，而 case 5（同形态但生产者先）
+   只要 4997/4890/5226 ms，慢约 10%；case 3 更是 10.0-11.6 s vs case 2 的 4.9-5.0 s，
+   **慢一倍**。原因是自旋的消费者占着 CU 空转。所以顺序不是免费的，只是不会死锁。
+4. **chain 的真实形态（生产者先）既安全又有重叠**：case 5 是 chain 的形态——
+   生产者先、消费者在后、消费者填满槽位，结果是 `snap_done=1200/1536`（尾部重叠）、
+   `timeout=0`（无饥饿）、`producer_done=1536/1536`（前进保证成立）。
+
+**⇒ chain 在 Windows 上不是不可移植，而是「可移植但要付空转代价」。**
+§284 判「此路在本机不通」的依据是 AQL 后端物理不存在（那仍然正确），但把结论外推到
+「anyorder 会死锁、所以 chain 不可行」是不成立的——本 § 的 case 4/5 直接测了那个假设。
+
+### 四、待定问题与建议顺序
+
+**仍未测的**：anyorder 下派发**顺序**是否稳定保持（本探针测的是「先跑起来的是谁」，
+不是「完整调度顺序」）。case 0-5 里 `first=producer` 在生产者先提交时 3/3 稳定出现，
+但这是弱证据——真正的保序验证要 N 个互相依赖的 kernel 串成链、每个都检查前驱是否已完成。
+
+**建议顺序**：
+
+1. **concurrent 先做**（改动小、构件齐备、契约相容、正好是 §282 唯一没否证的分支）。
+   判定线照旧：8K + 800 token + 唯一 nonce + 3-5 次取中位，省不到就判负。
+2. **chain 再做，但要先量空转代价**：case 4/5 显示「消费者先」慢 10%、「全网格消费者先」
+   慢一倍。decode 场景里消费者是 GEMM/attention（不是空转自旋），实际代价会小得多，
+   但必须用真实 kernel 量，不能用本探针的空转比例外推。
+3. **tape 不碰。**
+
+三项都只「省 barrier / 省提交」，**都不构成 §290 说的混合形态**（那还缺设备侧任务表）。
+但 concurrent 若落地，能让真正独立的 op 并行，可能是比 persistent kernel 更便宜地拿到
+一部分收益的路径。
+
+**探针产物**：`anyorder_order_probe.cpp` / `anyorder_order_probe.exe`，编译命令
+`. .\win\env.ps1; hipcc --offload-arch=gfx1100 -O2 anyorder_order_probe.cpp -o ...exe`
+（**必须先用 env.ps1 设 HIP_PATH，否则 clang 会去捡机器上 ROCm 6.4 的头，
+报 `__ocml_ceil_f64` 未声明**——这是本次踩到的坑）。
+
+**处置**：探针与本文一并提交 `exp/c6-iqr-knobs-20261220`，2026-12-20 推送 origin。
+生产不做改动。
+
+## 292. chain 的真实代价与死锁边界：真实 GEMM 上省一半，但反序提交会占满饿死（2026-12-20，exp/c6-iqr-knobs-20261220）
+
+§291 四、建议顺序第 2 条留了一个必须用真实 kernel 回答的问题：chain 的空转代价是多少。
+§291 的探针是纯自旋 kernel，「消费者先」慢 10%、全网格消费者先慢一倍，但那是空转比例，
+不能外推。本 § 用引擎的 decode GEMM 本体量它。
+
+**探针**：`deploy/windows-launchers/probe/pdl_chain_cost.hip`（新增）。GEMM 逐字复刻
+`gemm_stages.hip` variant 0：M=8、N=12288、K=2048、grid 96 blocks × 256 threads、24 MB 权重，
+用 chain 的 wait/done 原样包住 kernel 体（`r3dh_chain.h` 的写法：lane 0 轮询 agent 作用域原子 →
+`__syncthreads` → `fence(acquire, agent)` → `s_gl1_inv`/`s_dcache_inv`/`s_waitcnt`；尾声
+`fence(release)` → 写 order → `atomic_fetch_add`）。轮询有界（约为生产者单独耗时的 10 倍），
+任何配置都不会挂死 GPU（§282 的教训）。编译：
+`. .\win\env.ps1; hipcc --offload-arch=gfx1100 -O2 pdl_chain_cost.hip -o pdl_chain_cost.exe`，
+跑法 `pdl_chain_cost.exe <reps> [cap_scale]`。
+
+### 一、先修三个测量 bug，否则所有数字都是假的
+
+**① `__clock64()` 在 gfx1100 是 20 位计数器，在 2^20 = 1048576 tick 处回绕**（2431 MHz 下 431 µs），
+不是 32 位。16 次采样里抓到 3 次回绕。这是前几版所有负数间隔（-212 µs、-370 µs、body -375 µs）
+的**真正原因**，不是编译器把读重排到自旋之前——那个诊断是错的，为此白改了两轮 asm 屏障。
+`s_memtime` / `s_memrealtime` 在 gfx1100 上根本不存在（`ld.lld: instruction not supported`），
+`target("s-memrealtime")` 能编过但硬件读回 0，所以只能 `__clock64()` + 掩码：
+
+```cpp
+static inline long long clk_delta(long long a, long long b) {
+    return (long long)(((unsigned long long)b - (unsigned long long)a) & 0xFFFFFULL);
+}
+```
+
+**任何跨 431 µs 的差值都无效。** 本探针最宽的一对是 link 的 wait+body ≈ 230 µs，仍在界内。
+
+**② slot 复用**：所有 case 共用 slot 0–3，E/F 覆盖 A–D，事后 dump 打出 E/F 的数字却标着 A–D 的
+标签（这就是「B body = -378 µs」的来源：那是 E 的 link 0 被当成 B 的消费者）。改为每 launch
+独立 slot（`kSlots = 24`），并在 summarize 时把 block 0 的原始时钟拷进 `Stat`。
+
+**③ 权重 buffer 复用（影响最大）**：初版所有 launch 读同一块 24 MB 张量，落在 gfx1100 的
+96 MB Infinity Cache 里，于是 B 的第二个 kernel 净成本只有约 35 µs——「串行基线」是个缓存命中，
+所有比值都被系统性低估。改为 8 个 buffer 轮转（连续两次 launch 不共享权重，同一张量要
+192 MB 流过去才复用，是 MALL 的两倍）。各 buffer 内容相同、地址不同，所以 checksum 交叉校验仍成立。
+
+**④ 底座**：5 次独立 `hipMemset` 曾占 A 的 48%，合成 1 次（`gArena` 切三个 int 数组）后底座
+降到 31.5%。
+
+### 二、结果（9 reps，单次运行）
+
+| case | 形态 | 墙钟 | vs A |
+|---|---|---|---|
+| Z | 只有 reset()，底座 | 102.7 µs | — |
+| A | 一个 GEMM | 325.8 µs | 1.00 |
+| B | 两个 GEMM，普通 launch 串行 | 429.5 µs | 1.32 |
+| C | 两个 GEMM，anyorder 不等（重叠上限） | 397.3 µs | 1.22 |
+| D | 两个 GEMM，anyorder + wait（chain 形态） | 378.2 µs | 1.16 |
+| E | 4 个 GEMM 串成链，正序提交 | 647.6 µs | 1.99 |
+| F | 4 个 GEMM 串成链，**反序提交 3,2,1,0** | 25332.2 µs | 77.75 |
+| G | F 的形态但每链 8 block（32 block 全驻留） | 298.6 µs | 0.92 |
+
+block 0 时钟：A body 40.6 µs；D 生产者 body 46.6 µs（消费者自旋时，噪声内）；
+**D 消费者 wait 50.7 µs、256 次轮询**；E link 3 wait 119.6 µs / body 53.2 µs；
+G link 3 wait 67.3 µs / body 20.2 µs。
+
+扣掉底座：`A-Z = 223.1`、`B-Z = 326.8`、`C-Z = 294.6`、`D-Z = 275.5` µs。
+
+### 三、四条结论
+
+**1. wait 本身几乎免费，chain 拿到的重叠是真的。**
+`(D-Z)/(B-Z) = 0.843`（毛 0.881）、`(D-Z)-(C-Z) = -19.1 µs`——chained 与「完全不管顺序的重叠」
+C 持平甚至略快，说明自旋等待没有吃掉重叠收益。**5 次独立运行的中位数**给
+`D/B = 0.962`、净 `0.949`，即省 4%–16%，最好的估计约 10%。
+**注意 D 的单次离散 13% 大于效应本身**，所以单对 D/B 不能当判决依据。
+
+**2. 唯一稳健的数字是 E/(4A)。** E 的离散只有 2.1%（全探针最稳的一项），
+`E/(4A) = 0.497`（5 次中位数 0.533）。**4 个 GEMM 串成链只要 4 次串行 launch 的一半**，
+这个结论不依赖底座扣除、也不依赖单次噪声。
+
+**3. 生产者不被自旋拖慢**：46.6 vs 40.6 µs body（0.87x，噪声内）。
+「消费者占着 CU 空转会拖慢生产者」在本形态下不成立，因为消费者 block 在等的时候不占带宽。
+
+**4. 反序提交会占满饿死，且加 cap 救不回来。**
+F 稳定 24/24 block 超时（3/3 复现），耗时 24.5–25.3 ms ≈ cap 长度。
+cap_scale 加到 4 和 16，仍是 16/24 超时，耗时 95.2 / 381.4 ms，轮询顶到 cap
+（966186 / 3916373）——**不是 cap 太紧，是死锁**：先被派发的 link 3 的 96 个 block 占满全部
+48 个 CU，link 0 永远得不到调度，计数器永不递增。
+
+**G 是这个解释的判决实验**：同样反序提交，但每链只有 8 个 block，4 个 link 共 32 个 block
+能同时驻留 → **0/32 超时、顺序正确（`3:8`）、耗时 298.6 µs，完全正常**。
+所以机制是**占满饿死**，不是「反序本身非法」。
+
+### 四、对 §291 的修正
+
+§291 三、结论 2「消费者不会饿死生产者，即使消费者填满所有 CU」**只在生产者先提交时成立**。
+本 § 的 F 直接测了反面：反序提交、先派发者的 block 数足以填满设备时，后派发者被永久饿死。
+CUDA PDL 用 `cudaTriggerProgrammaticLaunchCompletion` / `griddepcontrol` 提供的正是
+「primary grid 保证被调度」这条语义，HIP 没有对应指令——这是 chain 在 HIP 上**唯一**真正的
+契约缺口，其余（代码、屏障、记录传递）都可移植。
+
+**工程含义**：引擎的 chain 是**正序提交**的（E 形态），所以 F 的场景不会自然出现；
+但任何让运行时重排 launch 的改动（anyorder 的激进用法、多 stream、图重排）都会把 E 变成 F。
+**这不是理论风险，是 77 倍的实测代价。**
+
+### 五、校验的弱点（必须写明）
+
+四个 case 的 checksum 全部 `c6ba2821652f0383` MATCH，但**这个校验很弱**：每个 link 都从同一份
+A/B 独立算出结果、写同一个 Y，link 之间没有数据传递，所以**即使完全错过 wait 也仍然 MATCH**。
+真正证明顺序的只有 `order[]`（每个 block 记「最后自增的是哪条链」）：
+E/F 都是 `3:96`、G 是 `3:8`，即每条链都由 link 3 收尾。
+
+**处置**：探针与本文提交 `exp/c6-iqr-knobs-20261220`。生产不做改动——chain 在 Windows 上的
+前提是放开 `rad_dev_chain_enabled` 对后端名的硬认（`core/device/dispatch.cpp:1162`），
+而 §284 的 `RADIANCE_AQL_HOST_CHAIN=1` 在 AQL 上是负结果；在 brt-hip 上重做之前，
+本 § 只证明「机制可用、代价可测」，不证明「值得开」。
+
+## 293. 12-20 夜间三组判决：D09 结构性不可达、exp43 十三臂消融（gemm_nt_q 41.5% 是唯一未打的大项）、per-position 接受率复现（2026-12-20，生产引擎）
+
+本节记录「好，开工」之后的三组实测。数据都只在 `E:\software\radiance-qwen4\` 的日志里，
+本节是唯一落库处。**协议注记**：profiling 开启后每步 49.7 ms（`_prof.err.log` 末块
+total 2036 ms / 41 步），是生产 16.2 ms 的 3 倍——同步恢复改变了步耗，**profile 的绝对值不可比，
+只有比例可用**（引擎自己打印了这句警告，docs line 5641 附近）。§264 的语料纪律同样适用：
+本节所有 tok/s 都是固定语料切片上的数，跨实验比较必须同切片。
+
+### 一、D09（BRILLIANCE_D09）判负：不是慢，是在生产基准下根本不可达
+
+D09 移植自 RadianceHy4Flash（Code000，Apache-2.0），`core/engine.cpp:3172-3192`。
+语义是**用本步的 pipelined issue 换 token 早流 4-6 ms**——一个首 token/中间 token 延迟优化，
+不是吞吐优化。开关 `static const bool d09_on`（`:3176-3179`，环境变量 `=1`），
+触发条件链：`d09_on && pipelining_ && !embedding_ && so.early && block_depth_pending_ &&
+block_rows_>0 && block_steps_>0 && !flex_pending_ && !quiet_pending_`，
+再要求 `any_law`：`couple_draw_stage_[i].mode == 1`（`:3186`，与自适应深度的 block 路径
+`engine_draft.cpp:1441` 同一惯用法），最后 `rad_event_query(depth_ev_[0]) == 0` 才 `defer_ahead`。
+
+**结构性判决（源码链，唯一事实源）**：`mode` 的生产赋值链是
+`engine_draft.cpp:1196 mtp_couple_plan_stage(..., &why)` **不传 pack_temp** →
+`core/sched/mtp_couple_plan.h:31` 默认 `pack_temp = false` →
+`:43-44` 走 `(greedy ? 0u : 1u)`。即 **temp=0（贪心）时 mode 恒 0**，
+`:3186` 的 `mode == 1` 在生产基准协议（temp=0）下**永远为假，D09 不可达**。
+只有 temp>0 才 mode==1 可达——注意 `rad_mtp_couple_pack_mode`（`abi/rad_spechub.h:84-93`）
+在 pack 模式下会编码 `1 | (tm<<8)`，那样连 `==1` 都凑不上，幸好生产不 pack。
+（`mtp_couple_bind.h:48` 用的是安全写法 `(d.mode & 0xFFu) == 1u`，不受 temp 位影响。）
+
+**A/B 实测**（`exp-d09-ab.log`，12-20 14:44-14:48，temp=0.7、8K/200gen、6 发取中位）：
+
+```
+ARM baseline-temp07 : MEDIAN 150.3 tok/s | 12.92 ms/step
+ARM A-off           : MEDIAN 148.7 tok/s | 13.32 ms/step
+ARM B-on (D09=1)    : MEDIAN 145.2 tok/s | 13.25 ms/step
+```
+
+B-on 相对 A-off 无吞吐差异（ms/step 13.25 vs 13.32，噪声内）；
+两臂最终 `/metrics` 逐字节一致（`engine_steps_decode_total 340`、
+`draft_acceptance_ratio 0.46211063861846924`）——语义无损符合设计，但吞吐侧本来就不该有收益。
+**处置：关闭。temp=0 生产不可达 + temp>0 无吞吐收益，两条路都堵死。**
+
+### 二、exp43 fixed：十三臂消融，串行移除成本排名（400K / 256 gen，`exp43-fixed.log` 12-20 17:28）
+
+单发/臂，臂 = 跳过指定 op。base（none）16.54 ms/step | 3.12 tok/step | 188.8 tok/s（切片偏低，与 §264 一致）。
+
+| 臂（跳过该 op） | ms/step | saved | 占比 | 备注 |
+|---|---|---|---|---|
+| gemm_nt_q | 9.67 | **6.87** | 41.5% | 每步 221 次调用（9064/41），N=12288×K=2048 i8a8h 为主 |
+| moe_gemm_q | 12.20 | 4.34 | 26.2% | C2 已关闭（iqr 即最快形式） |
+| router_gemm_topk_scatter | 14.00 | 2.53 | 15.3% | 未单独攻过 |
+| hc_write_read | 15.22 | 1.32 | 8.0% | |
+| gdn_conv_recurrent_update_had | 15.42 | 1.11 | 6.7% | |
+| qsa_score | 15.46 | 1.07 | 6.5% | |
+| logits_gemm | 15.64 | 0.89 | 5.4% | C3 已判决为时钟墙（§288） |
+| attn_paged_gate_had_quant | 15.97 | 0.56 | 3.4% | |
+| gemm_nt | 16.04 | 0.50 | 3.0% | |
+| dflash_conv | 16.15 | 0.39 | 2.3% | |
+| qsa_select | 16.73 | **−0.20** | — | 负（跳过反而慢：等待重排） |
+| gated_had_quant_i8g | 17.51 | **−0.97** | — | 负 |
+
+**账**：11 个正臂 saved 之和 18.13 ms > base 16.54——各臂移除的不只是 kernel 工时，还有其串行
+等待，重叠计入，故排名可信、加法不可加。**剩余最大且未攻项只有 gemm_nt_q（6.87 ms/step）**；
+moe 已闭、logits 是时钟墙、gdn/qsa/hc 都在 1 ms 级且 C4-C6/C9-C11 多数已关闭或判负。
+附带发现：`cast n=2048 from=bf16 to=bf16`（bf16 自拷贝，每步 1 次）工时 ~0.15 ms/步，
+但 wait us 1.24-4.75 ms/call 波动——它是 host 同步间隙的显形处之一，与 2.8 ms gap 同源，非独立成本。
+
+### 三、实验 1：per-position 接受率复现（`exp-perpos.log` 12-20 16:03，生产引擎直读 /stats+/metrics，400K / 256 gen / 4 发）
+
+MEDIAN **205.5 tok/s**（194.8-205.9）| 16.18 ms/step | 3.32 tok/step | acc 36.3%。
+最终聚合（reached 319 / accepted 212）：
+
+| 位置 | reached | accepted | 率 |
+|---|---|---|---|
+| pos0 | 319 | 212 | **66.5%** |
+| pos1 | 199 | 141 | 70.9% |
+| pos2 | 128 | 103 | 80.5% |
+| pos3 | 94 | 86 | 91.5% |
+| pos4 | 82 | 77 | 93.9% |
+| pos5 | 73 | 65 | 89.0% |
+| pos6 | 65 | 52 | 80.0% |
+
+数据源 `core/sched/draft.cpp:102-106`（`observe()`：位置 j 仅在前序全接受时被 reach，
+`++reach_[j]; if (j < accepted) ++hit_[j];`），暴露于 `draft.h:299/302`、
+`/metrics radiance:draft_position_*`（`core/metrics.cpp:765` 一带）与 `/stats` 的 `draft_positions`
+——**不需要新埋点**。与 §258 exp8（pos0 68.7%）同形复现：**pos0 是唯一结构弱点（失败即丢整链），
+pos3/4 已 92-94% 无油水**。pos0 +5pp ⇒ 期望链长 3.31→3.45+，tok/step +4-5%。
+
+### 四、处置与开工顺序
+
+- 已关闭：D09（本节）、tree verify（三重堵死：`declare_dflash2` 不设 `o.tree`、`:3039` 不设
+  `tree_pays`、层循环不设 `lay.attn/gdn.tree`，另有 QSA 挡路与 §40 traversal −2.6% 警示）、
+  C1 graph（§286）、C2 码域（§287）、C3 logits（§288）、C6 调参（§289）。
+- 两个活杠杆：**C7-kernel**（gemm_nt_q rows/waves 阶梯表，Strata 同卡 5-8 token 档 1.83× 证据；
+  前置=确认 M=8 是否走 M=1 阶梯，i8v 已证盲目加大 ring 更慢，先测后算）；
+  **C8-draft**（per-position 校准表，`draft_depth_online_chain` 机制已在，缺 ≥5 序列数据管道——
+  生产 `max-num-seqs: 1`，待查 `--draft-depth-load` 离线路径能否绕开）。
+- 预期账（两杠杆独立可乘）：C7 −1.5~2.5 ms/step → 250-270；C8 pos0 +5-8pp → 240-250；
+  双成 ~275-290。执行顺序：docs 落库（本节）→ C7 前置测量 → C8 管道查证。
