@@ -16587,3 +16587,130 @@ gate 修复后 launch b2b floor 1.30 µs）。
 
 **处置**：仅调研，无代码改动、无生产改动。追加在 `exp/c6-iqr-knobs-20261220`（§289 之后，
 该分支尚未合入 main），2026-12-20 按用户指示推送 origin。
+
+## 291. 「从 CUDA 移植 PDL」不成立；真正能移植的是引擎自己的 AQL 三件套，且 chain 的死锁担忧被本机实测推翻（2026-12-20，exp/c6-iqr-knobs-20261220）
+
+### 一、CUDA 侧没有可移植的对应物
+
+查本机 HIP 头（`.toolchain/rocm-venv/.../include/hip/hip_runtime_api.h`）：
+
+- `hipLaunchAttributeID` 只有 `Cooperative=2`、`ClusterDimension=4`、
+  `ClusterSchedulingPolicyPreference=5`、`Priority=8`（:1782-1794），无 PDL 属性。
+- 全头文件搜 `GridDependency` / `grid_dependency` / `ProgrammaticStream`：**零命中**。
+  CUDA PDL 的 `cudaGridDependencySynchronize` / `cudaTriggerProgrammaticLaunchCompletion`
+  与 PTX `griddepcontrol` 在 HIP 里没有对应指令。
+- 唯一的 any-order 旋钮是 `hipExtAnyOrderLaunch 0x01`（:1099），语义写在
+  `hipExtLaunchKernel` 的注释里：「signifies if kernel can be launched in any order」（:8111）。
+
+**⇒ PDL 本身不能移植。** 能移植的是引擎 Linux 侧 AQL 后端自己的三个机制（tape / chain /
+concurrent），它们与 CUDA 无关，是 radiance 自己的实现。
+
+### 二、三项分开判：concurrent 可移植、chain 需探针、tape 已判负
+
+**① concurrent —— 可移植，且不需要任何 CUDA 能力。**
+
+依赖分析已经在 host 侧、与后端无关地写好了：`Ctx::haz_note`（`core/runtime/issue.cpp:1583-1630`）
+按 operand 与 schema role 算出每个 op 的读写区间，`Ctx::haz_mark`（`core/runtime/ctx.cpp:1356`）
+做区间冲突判定。它今天唯一的消费点是 tape 的冒险分析
+（`issue.cpp:1595` 的 `o.opaque = p.collective || !count_ok || !ip.row || !ip.row->concurrent`），
+而 tape 在 Windows 恒关（§290），所以这段逻辑在本机从未真正跑过，但它是完整可用的。
+
+名单本身已是保守的：`libr3d/r3d_rows.cpp:3646-3656` 的 `rad_kernel_concurrent` 排除了
+`ar_`、`ministral_rope_`、`gemm_nt_q_w4a16asym_m64`、`gemm_nt_q_w5a16_m64`、`lora_`
+这些跨 launch 有状态的 row。
+
+**关键在语义相容**：`concurrent` 的承诺是「两个 launch 的 operand 与 scratch 不重叠，谁先谁后都对」，
+`hipExtAnyOrderLaunch` 的契约是「可以任意顺序」，**两者要求完全一致**，契约层面没有缺口。
+改法：把 `issue.cpp:1554` 里被 `rec_` 门控的区间提取拆出来，在 `win/brt` 发射路径维护
+per-stream 在飞区间表，无冲突时走 `hipExtLaunchKernel(..., anyorder)`。`r3dh_emit`
+（`libr3d/r3dh_emit.h:56`）本来就把参数收进 `params[]`，换 API 是直接替换。
+
+这正是 §282 TDR 唯一没有否证的分支：那次是**全量**标记，把所有隐式依赖谎报成不存在。
+
+**② chain —— 代码可移植，契约不可移植。**
+
+chain 需要「保持提交顺序、只去掉等前一个完成」。AQL 上引擎自己写包，FIFO 顺序由自己保证，
+清掉 barrier bit 即可；Windows 上唯一的旋钮是 anyorder，契约是「任意顺序」，比 chain 需要的弱。
+若运行时真的重排，消费者先被派发并自旋等待一个永远拿不到 CU 的生产者 → 无限自旋死锁，
+且无法超时降级。
+
+代码侧其实都能搬：`r3dh_chain_wait`/`r3dh_chain_done`（`libr3d/r3dh_chain.h:65-120`、
+`libr4d/r4d_chain.h:109-119`）是纯 HIP 原子 + `__builtin_amdgcn_fence` + gfx 分支的
+`s_dcache_inv`/`s_gl1_inv`，gfx1100 本来就编得过；记录不必塞在 `RAD_CHAIN_KARG_OFF=992`
+（`core/device/aql.cpp:1508-1514` 的 `chain_record`），改显式 kernel 参数传 device 指针即可；
+引擎门 `rad_dev_chain_enabled` 硬认后端名 `"aql"`（`core/device/dispatch.cpp:1162`，
+说明在 `:1130`），放开到 `brt-hip` 是一行。
+
+**但放开之前必须先测「anyorder 下派发是否保序、自旋消费者是否饿死后提交的生产者」。**
+
+**③ tape —— 有 CUDA 等价物（hipGraph），但已判负。**
+
+`win/brt/hip_device.cpp:19` 明写「recorded passes (HIP graph replay is deferred)」，
+§286 已实测关闭：每 pass 收益上限 4.2 µs，graph floor 1.23 µs ≈ 普通 launch b2b floor 1.30 µs，
+且 decode 每步参数都变，逐节点更新成本吃掉这点收益。**把 tape 移植到 HIP 本质是重写一个
+hipGraph，测过了，不做。**
+
+### 三、探针：anyorder 下的顺序与前进保证（`anyorder_order_probe.cpp`）
+
+**探针**：`deploy/windows-launchers/probe/anyorder_order_probe.cpp`（新增）。
+生产者 kernel 自旋 `iters` 次（有界），消费者 kernel 在 prologue 里以 agent-scope 原子
+轮询 `prod_done`，轮询次数有界（约为生产者单独耗时的 10 倍），所以**任何配置都不可能挂死 GPU**
+（这是 §282 的教训：不能写无界自旋的探针）。
+
+六个 case，`reps=3`，两个迭代规模（8e6 与 2e7）结论一致。下表是 2e7 那轮
+（`nb=1536`、`fill=384`＝48 CU × 8 常驻 block/CU）：
+
+| case | 形态 | 首个运行者 | snap_done | seen | timeout | producer_done |
+|---|---|---|---|---|---|---|
+| 0 | nb=1 生产者先，普通 launch | producer | 1/1 | 1 | 0 | 1/1 |
+| 1 | nb=1 生产者先，anyorder | producer | **0/1** | 1 | 0 | 1/1 |
+| 2 | nb=N 生产者先，anyorder | producer | 1194-1200/1536 | 1536 | **0** | 1536/1536 |
+| 3 | nb=N 消费者先，anyorder | consumer | 0/1536 | 1536 | **0** | 1536/1536 |
+| 4 | **FILL** 消费者先，anyorder | consumer | 0/1536 | 384 | **0** | 1536/1536 |
+| 5 | **FILL** 生产者先，anyorder | producer | 1200-1240/1536 | 384 | **0** | 1536/1536 |
+
+**四条结论**：
+
+1. **flag 确实去掉「等完成」**：case 0 的 `snap_done=1/1`（消费者看到生产者已全部结束），
+   case 1 的 `snap_done=0/1`（消费者在生产者还没结束时就已经跑起来）。复现 §283。
+2. **消费者不会饿死生产者，即使消费者填满所有 CU**：case 4 是**消费者先提交**、
+   384 个 block 填满全部常驻槽位的极端情形，`timeout=0`、`producer_done=1536/1536`。
+   **我上一轮担心的死锁在实测中不成立**——本机运行时不会让先提交的 kernel 独占所有资源
+   而不给后提交的 kernel 任何执行机会。
+3. **但「消费者先」要付真实代价**：case 4 耗时 5597/5402/5824 ms，而 case 5（同形态但生产者先）
+   只要 4997/4890/5226 ms，慢约 10%；case 3 更是 10.0-11.6 s vs case 2 的 4.9-5.0 s，
+   **慢一倍**。原因是自旋的消费者占着 CU 空转。所以顺序不是免费的，只是不会死锁。
+4. **chain 的真实形态（生产者先）既安全又有重叠**：case 5 是 chain 的形态——
+   生产者先、消费者在后、消费者填满槽位，结果是 `snap_done=1200/1536`（尾部重叠）、
+   `timeout=0`（无饥饿）、`producer_done=1536/1536`（前进保证成立）。
+
+**⇒ chain 在 Windows 上不是不可移植，而是「可移植但要付空转代价」。**
+§284 判「此路在本机不通」的依据是 AQL 后端物理不存在（那仍然正确），但把结论外推到
+「anyorder 会死锁、所以 chain 不可行」是不成立的——本 § 的 case 4/5 直接测了那个假设。
+
+### 四、待定问题与建议顺序
+
+**仍未测的**：anyorder 下派发**顺序**是否稳定保持（本探针测的是「先跑起来的是谁」，
+不是「完整调度顺序」）。case 0-5 里 `first=producer` 在生产者先提交时 3/3 稳定出现，
+但这是弱证据——真正的保序验证要 N 个互相依赖的 kernel 串成链、每个都检查前驱是否已完成。
+
+**建议顺序**：
+
+1. **concurrent 先做**（改动小、构件齐备、契约相容、正好是 §282 唯一没否证的分支）。
+   判定线照旧：8K + 800 token + 唯一 nonce + 3-5 次取中位，省不到就判负。
+2. **chain 再做，但要先量空转代价**：case 4/5 显示「消费者先」慢 10%、「全网格消费者先」
+   慢一倍。decode 场景里消费者是 GEMM/attention（不是空转自旋），实际代价会小得多，
+   但必须用真实 kernel 量，不能用本探针的空转比例外推。
+3. **tape 不碰。**
+
+三项都只「省 barrier / 省提交」，**都不构成 §290 说的混合形态**（那还缺设备侧任务表）。
+但 concurrent 若落地，能让真正独立的 op 并行，可能是比 persistent kernel 更便宜地拿到
+一部分收益的路径。
+
+**探针产物**：`anyorder_order_probe.cpp` / `anyorder_order_probe.exe`，编译命令
+`. .\win\env.ps1; hipcc --offload-arch=gfx1100 -O2 anyorder_order_probe.cpp -o ...exe`
+（**必须先用 env.ps1 设 HIP_PATH，否则 clang 会去捡机器上 ROCm 6.4 的头，
+报 `__ocml_ceil_f64` 未声明**——这是本次踩到的坑）。
+
+**处置**：探针与本文一并提交 `exp/c6-iqr-knobs-20261220`，2026-12-20 推送 origin。
+生产不做改动。
