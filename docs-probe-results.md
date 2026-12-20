@@ -19068,3 +19068,54 @@ draft passes 结束、verify 提交后）、`:961`（late 选择）、`:1022`/`:
 
 **引擎状态**：全程未停用户的生产引擎（A/B 期间两臂各起一次，A 用生产二进制 + 生产 yaml 的副本，
 B 用 c12 二进制 + c12 yaml，跑完按计划任务把生产拉回 pid 41928；declare_matrix_test 全程只读磁盘）。
+
+## 304. probe_common.h —— Nibbler 的 lab/ 格式移植进 probe 目录（2026-12-21 00:07）
+
+**用户**（m23692）：「前面你提到Nibbler有三条纪律可移植，这个移植是移植测试用例吗？会动到主引擎吗？」
+**答**：不是测试用例，是 lab/ 的格式；不动主引擎。三条证据：① probe 目录在 CMake 里 0 命中
+（`windows-launchers` 不在任何构建图里）；② 34 个探针全是独立 exe（29 个只 include hip_runtime +
+std 头；另 5 个只吃 `abi/rad_abi.h` 或直接 include kernel 源文件）；③ launch_floor.exe 的 import
+表只有 amdhip64，不链 rad_core/libr3d。
+且核查发现 **rad-kbench 已内含五条纪律里的两条**：kbench_timer.h:3 "Correctness runs first"
+（纪律 4）；kbench_core.h:356 streaming-read probe + kbench_core.cpp:723 `bandwidth_refusal`
+（冷读太慢直接拒绝出报告）+ kbench_timer.cpp:469（四种尺寸 warm/cold）（纪律 3 的同场天花板）。
+**真缺口 = 34 个 ad-hoc 探针**：RESULT 行 1/34（只有 vmm_probe）、同场基线 9/34、CPU 对照 12/34、
+**共享头 0 个** —— 且 graphrate 两轮 23.2→35.3 µs 的 20%+ 方差无人记录。m23741「好，开工」。
+
+### 产出（commit `c18621e`）
+
+| 文件 | 内容 |
+|---|---|
+| `deploy/windows-launchers/probe/probe_common.h` | 共享头，Nibbler `lab/common/lab.h`（93 行，逐行读过）的 HIP 化移植：`CK` 宏 / `probe::Timing` / `time_gpu`（预热 ×2 + reps，best+median）/ `report`（RESULT 两变体格式，与 lab.h 字节同构）/ `device_line`（每次运行的机器身份行）/ `clk`+`clk_delta`（gfx1100 20 位时钟，wrap-safe）/ `raw_read_kernel`+`raw_read`（天花板，cu×16 blocks × 512 threads） |
+| `probe_common_selftest.hip` | 自测：CPU 对照（1,048,576 元素 bitwise 相等）/ clk_delta / time_gpu + report bytes=0 变体 / 640 MB raw_read 天花板 + stream arm bytes>0 变体 |
+| `probe_common_smoke.cpp` | 证明 .cpp 路径可用 —— 16 个 .cpp 探针里 10 个带 `__global__`（hipcc 把 .cpp 编进 HIP 模式） |
+| `README.md` | 五条纪律 + API + 构建配方 + 三个 HIP 命名坑 |
+
+### 三个 HIP 命名坑（编译期抓出，文档里都没有）
+
+1. `hipDeviceAttributeWavefrontSize` 不存在 → **`hipDeviceAttributeWarpSize`**（hip_runtime_api.h:575；AMD 的 warp size = wavefront size，gfx1100=32）。
+2. `hipDeviceAttributeMaxComputeUnits` 不存在 → **`hipDeviceAttributeMultiprocessorCount`**（hip_runtime_api.h:536）。
+3. `__ldcs` 不存在（HIP 只有 `__ldg`，hip_ldg.h:65）→ **普通 `__restrict__` load**，与 `hbm_peak.hip:30` 的 stream_read 同形 —— 天花板与 887 GB/s 基线同口径。
+
+### 自测实测（引擎 PID 41928 全程在跑未停 —— 「不动主引擎」实证）
+
+```
+DEVICE AMD Radeon RX 7900 XTX | 48 CUs | wave32 | 2431 MHz
+CHECK ref_kernel: 1048576 elements bitwise equal to the CPU reference
+CHECK clk_delta: 100000 FMAs in 813103 ticks (< 2^20 wrap)
+RESULT time_gpu smoke (ref_kernel)    | best    0.001 ms | median    0.026 ms
+RESULT raw read (ceiling)             |    640.0 MB | best    0.654 ms | median    0.736 ms |  979.1 GB/s best |  869.1 GB/s median
+RESULT selftest stream arm (640 MB)   |    640.0 MB | best    0.712 ms | median    0.729 ms |  899.1 GB/s best |  877.7 GB/s median
+RESULT raw read (ceiling)             |    512.0 MB | best    0.578 ms | median    0.587 ms |  886.1 GB/s best |  872.1 GB/s median   <- smoke
+```
+
+- **raw_read 天花板复现基线**：512 MB smoke 886.1 best / 872.1 median ≈ AGENTS.md 的 887 GB/s；640 MB 979.1/869.1。
+- **设备报 48 CUs**（与 anyorder 探针的 "CUs 48" 一致；multiProcessorCount=48 而非 96）—— grid 随运行时查询走，天花板照样到基线；device_line 把这台机器身份打进每次运行，方差从此可归因。
+- clk_delta 813103 ticks = **20 位量程的 78%** —— 正好演示 wrap 为什么要紧（§292）；smoke 的 10 万 FMA 循环已接近回绕。
+- time_gpu smoke 的 best 0.001 ms 是 event 计时 artifact（median 0.026 ms 才合理）；smoke 只证机制，不证数字。
+
+### 与主引擎的关系和分工
+
+引擎零代码改动；probe 目录仍在构建图外。分工：**rad-kbench（kernel 级）**已有 correctness-first +
+带宽天花板 + 拒绝；**probe_common.h（ad-hoc 级）**给新探针统一格式。**存量 34 个不动，纪律只管新增**
+—— 它们都已出过结论、数字在 docs 里，回填的成本大于收益。
