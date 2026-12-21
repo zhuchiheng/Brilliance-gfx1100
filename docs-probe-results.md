@@ -19257,3 +19257,96 @@ expH 设计（`E:\software\radiance-qwen4\expH-stale-clean.ps1`）：固定 400K
 - §306 (a) 接受率/草稿质量 headroom 的两项自查：**stale 效应真实但属状态摆动**（非 kernel headroom）；**置信度截断已实现且现役**（avg depth 2.05），remainder 仅 stop 阈值标定。
 - (a) 不产生新 kernel 工作 ⇒ **decode 队列仍空**（与 §306 丁一致）。oracle 140.6 vs 119.6 的差距落在「草稿质量/接受率」，而该层已被 suffix/coupling/adaptive 吃满（§294 C8 cost model 判负），唯一未标定的是 bs=1 的 stop 阈值。
 - **Open**：(b) prefill/TTFT（88.8 s 400K prefill）未动；stop 阈值扫描待用户决定是否重启引擎（40GiB 容器 + 24GB VRAM 装不下第二实例）。
+## 308. decode 随上下文衰退 + 1M 内存账（含换机硬指标对照）（2026-12-21 22:25）
+
+**用户问链**（m26096→m26238）：「是不是都不如这个？」（百应 AI 主机 300）→「RTX Spark 和百应 300 哪个更好？」→「京东上 DGX Spark 和 RTX Spark 的区别」→「DGX Spark 跑 qwen4 35b a3b 如何？」→「为啥你说是 Nibbler 的速度？」→「Nibbler 的上下文只有 128K？」→「测 1M 上下文用的多大内存」→「decode 随上下文长度衰退得厉害吗」→「好」（落库）。
+**本节全部是别人机器上的实测**，不是本项目的 GPU 实测；每条都标了信源文件。
+
+### 甲、换机硬指标（对照背景）
+
+| | **现役 Radiance**（ThinkBook 14 G6+ APH + eGPU dock） | 百应 AI 主机 300 | DGX Spark | RTX Spark 桌面 |
+|---|---|---|---|---|
+| 芯片 | RX 7900 XTX **96 CU** gfx1100 | Radeon 8060S **40 CU** gfx1151 | GB10 **48 SM** sm_121a | N1X **48 SM** sm_121a |
+| 带宽 | **887 GB/s**（实测） | **256 GB/s** | **273 GB/s**（实测 272，median 263） | **301 GB/s** |
+| 内存 | 24GB HBM3 + 29.8GB DDR5（焊死） | 128GB LPDDR5X-8000 | 128GB LPDDR5X-8533 | 128GB LPDDR5X-9400 |
+| FP4/FP8 张量核 | 有 | **无**（gfx11 无 fp8 矩阵指令） | 有 NVFP4 | 有 |
+
+- **FP4 那条是真差异**：`libr3d/r3dh_fp8_wmma_gfx11.h:3`「**gfx1151 has no fp8 matrix instruction**, so halo's fp8 GEMMs dequantise to bf16 in registers」；N1X 有 `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3`（`Nibbler/docs/spec/10-gpu-instructions.md:59`，assembles for sm_121a）。**但对 decode 帮助有限** —— Strata 实测「The native FP4 tensor-core instruction **serves prompts only: +16% prompt speed** on the GB10, paid with accuracy」。
+- `decode-kernel-techniques.md:178`：「GB10 L2 is 24 MB. Community measurements of GB10 copy bandwidth are **205-230 GB/s**. **Our engine's 254-280 GB/s is better than any public number found**, so the practical ceiling for decode is ~272-280 GB/s」。
+- `linux.md:215` + `linux-spark-tests.md:97`：**DGX Spark 8533 MT/s = 273 GB/s vs 笔记本 9400 MT/s = 301 GB/s ⇒ 笔记本快 ~9%**。
+
+### 乙、同引擎同模型，两台 256 GB/s 机器打平
+
+Strata 引擎 + Qwen4-35B-A3B IQ3_S + 64K（`Strata-rdna3/bench/results/`）：
+
+| 机器 | decode tok/s | prompt tok/s | 出处 |
+|---|---|---|---|
+| DGX Spark（GB10） | **42.8 / 40.5 / 40.1** | 1,296 | `13-other-engines.md:457` G1 |
+| 8060S（EVO-X2，UD-IQ4_XS default） | **42.1 / 44.4 / 42.8** | 617.4 / 687.2 / 627.4 | `2026-10-09-community-gfx1151-ud-iq4xs-0.1.41/README.md` |
+| 8060S（FN Q2_0 全驻留 31.64 GiB） | **46.96**（MTP 接受率 3,169/4,684 = **67.7%**） | — | `2026-10-05-community-gfx1151/README.md` |
+| 8060S（fast，STRIX_HALO.md §5 九开关） | **47.5 / 49.6 / 40.1** | 1,108.6-1,165.4 | 同上 |
+
+⇒ **同一引擎把 273 和 256 GB/s 两颗芯片都压到 40-50 tok/s**，因为限幅不是带宽而是 launch/compute：Strata 对 GB10 的原话「decode is limited by the GPU's work, **about 930 kernel launches per token**. **No configuration switch measured here moved it more than a few percent.**」（`13-other-engines.md:478` G6）；H1 把 gate/up+SwiGLU+反量化融进一个 launch、hc 投影两种变体、unroll、dependent launch 全试，**全部落在 0.2-1% 散布内**。
+⇒ **这与 7900 XTX 正好相反**：XTX 是带宽屋顶（810 GB/s = 887 的 91%），GB10/8060S 是发射屋顶。
+**为什么 225 tok/s 买不到**：那来自 **Nibbler**（自研 C++/CUDA，`sm_121a` 专用 kernel，**无 portability layer**），在 N1X 上 128K/4slots/speed options = **224-257 tok/s（18 ms/轮 × 4.1 tok）**。同机 Basalt 0.8.0 = 149-166，llama.cpp b13358 = 57-58。**Nibbler 跑不到 8060S 上**（无 HIP 后端）。
+**两个 225 是巧合**：现役 225.3 = Radiance + IQ4R-V4 + 400K（16.47 ms/step × 3.71 tok，acc 42.5%）；Nibbler 224-257 = NVFP4 + N1X + 128K。共同点是**都撞各自机器的带宽屋顶**（3.9 GB/token ÷ 16.47 ms = 887×91%；4.84 GiB/轮 ÷ 18 ms = 269 GB/s）。
+
+### 丙、1M 上下文的内存账
+
+| 项 | 值 | 出处 |
+|---|---|---|
+| 机器总内存 | 128 GB（GPU 与 Windows 共享） | `BENCHMARKS.md:4` |
+| **GPU share** | **64 GB**（NVIDIA 应用里调；CUDA 另见 Windows 借的，32GiB share 时共 106.8 GiB） | 同上 |
+| **KV @1M BF16**（10 层 full attention × 20,480 B/token） | **21.47 GB** | `03-attention-qsa.md:498-506` |
+| + Key16 副本（660 B/token） | +0.64 GiB | `qsa/README.md:588-591` |
+| **kv8（8-bit，实测设置）** | 压到约一半 | `BENCHMARKS.md:79` |
+| KV 池（`kv_gib` auto） | **64 GiB share 下自动给 16 GiB** | `src/engine/README.md:137-140` |
+| device block | **40.7 GiB**（44.6 of 64 GB in use） | 同上 |
+| pinned memory（n-gram/embedding/snapshot） | **~23 GB**，GPU share 之外 | `README.md:511` |
+| 权重 NVFP4 checkpoint | **43.6 GiB**，11 shards | `AGENTS.md` |
+| DFlash2 drafter | 0.74 GiB | 同上 |
+
+- **128K 不是上限** —— 128K 只出现在 `AGENTS.md:114` 的 speed options **测试条件**。上限是 **1M**：`README.md:24`「a context of up to **1M tokens**」、`01-forward.md:82` `max_position_embeddings` = 1048576、**默认 192K**。
+- **1M 就是实测过的**：`BENCHMARKS.md:15-16,79` —— 97% 覆盖 4K→1M，**982,090 token 的 prompt 用 176.0 s 读完 = 5,582 tok/s**，settings = 1M context / 8 slots / kv8 / 8-bit prompt path（chunks 16,384）+ 16-bit streams + chunked GDN scan + two-term 4-bit experts + wide copy rounds 128 + Key16 + snapshot every 8,192。
+- **横向**：Nibbler 1M ✅ / Basalt 0.8.0 1M ✅（8 并发 149-166）/ **llama.cpp b13358 ❌「the 1M read ran out of GPU memory」** ⇒ **1M 跑不跑得动不是芯片的事，是 KV 量化的事**。
+- **用户 Radiance 同构**：35B 也是 40 层里 10 层 full attention ⇒ 同 20,480 B/token ⇒ 128K 2.68 GB / **400K 8.19 GB** / 1M 21.47 GB。生产 `kv-resident: 409600` 是**全驻留的刻意选择**，不是天花板。
+
+### 丁、decode 随上下文衰退（`Nibbler/src/kern/qsa/README.md:618-632`）
+
+引擎实测：`tests/forward/long prompt_long`，`decode=512 nolookup chunk=16384` + serving set，engine 开两次 `key16ab`/`key16ba`，DFlash 草稿，greedy，**同一批 512 token 哈希相等**。
+
+| ctx | Key16 **off**（ms/round, tok/s） | Key16 **on** | round | tok/s |
+|---|---|---|---|---|
+| 131,072 | AB 16.63, **123.1**；BA 16.40, **124.9** | AB 15.93, **128.6**；BA 15.72, **130.3** | -4.2% | **+4.4%** |
+| 524,288 | AB 19.26, **88.0**；BA 18.99, **89.3** | AB 16.60, **102.1**；BA 16.37, **103.5** | -13.8% | **+16.0%** |
+| 1,000,000 | AB 23.01, **65.4**；BA 23.01, **65.4** | AB 17.56, **85.0**；BA 17.53, **85.1** | -23.8% | **+30.1%** |
+
+⇒ **Key16 on：128.6 → 102.1 → 85.0 = -34%**；**off：123.1 → 88.0 → 65.4 = -47%**。
+⇒ **对照 prefill**（同机同设置）：8,382(16K) → 7,614(128K) → 6,359(512K) → **5,582(1M) = -33%**。**两者衰退幅度几乎相同。**
+
+**衰退的三个来源**：
+1. **投机接受率下降（最大头）**：rows/round 3.36/3.31@128K → 2.98/2.87@512K → 2.83/2.58@1M；**tokens/round 2.05 → 1.70 → 1.51/1.49（-26%）**。注释原话「the window policy prices rounds by their measured time and **drafts a little less when rounds are cheaper**」⇒ 被动适应不是损失。
+2. **QSA 索引器扫全量 group key**：单层 whole layer 204 µs@131K → 573@524K → 906/1,037/1,739@1M（8 rows）= **4.4×**。「At 1M and 8 rows score + select take ~8.7 ms of the 10 layers, **about 30% of a round**」。
+3. **不是 attention 读全量 KV**：`02-gated-deltanet.md:64` GDN 状态「**constant whatever the context length**, there is no position encoding」⇒ **40 层里 30 层与长度无关**。
+
+**Key16 就是为这条造的**：score 从「f32 每 group key 512 B / 8 rows」改成「f16 264 B / 32 rows」（`bound16_kernel`，96 CTAs × 8 warps，A-fragment 直读不转换）⇒ 1M **+30.1%**，512K +16.0%，128K 只 +4.4%。代价 660 B/token（~0.64 GiB@1M），KV 池少装 5.3%。
+
+**口径澄清**：该表是 **`nolookup`**（纯 DFlash 草稿）。BENCHMARKS 的 224-257 是 128K/4slots/speed options 全套。lookup 在重复文本上：「With prompt-lookup copy rounds (~31 rows, repeated text, **128K**): 39.16 → 35.66 ms per round, **726 → 797 tok/s**, the same tokens」⇒ 这就是「rewrite a whole file **1,249 tok/s**」的来源。**「1M 下 85」与「128K 下 224-257」不矛盾**。
+
+### 戊、与本项目的对照
+
+| | Nibbler（N1X） | **现役 Radiance（7900 XTX）** |
+|---|---|---|
+| ms/step 随上下文 | 15.93(128K) → 17.56(1M) = **+10%** | 15.08(8K) → **16.43(400K) = +9%** |
+| tok/s | 128.6 → 85.0 = -34%（nolookup） | **225.3 @400K**（最优语料档 260.9） |
+| 衰退主因 | 接受率（-26%）+ QSA 索引器（4.4×） | 接受率（28%-50% 摆动，离散 44% 全来自它） |
+
+⇒ **步耗衰退两者接近（+10% vs +9%）**。差别在绝对速度：本项目 16.5 ms/步 × 3.71 tok = **225 tok/s**；Nibbler 15.9 ms/轮 × 2.05 tok = **129 tok/s** ⇒ **同样步耗，本项目每步产出多 81%**，来自 DFlash2 容器（`blk.40` u3 草稿头）+ 887 GB/s。
+
+### 己、最便宜的未做验证
+
+`_brilliance_probe` 的 Docker 镜像**早就带 gfx1151 的 libhalo**（`docker/build.sh:29` `GPU_TARGETS="gfx1201;gfx12-generic;gfx11-generic;gfx1150;gfx1151"`）+ `deploy/compose/unified-128.radiance.yaml` 现成 + **DFlash2 容器本身就是在 gfx1151 上验证的**（`patches/radiance-2.8.0-rdna3/RADIANCE-2.8.0-RDNA3-补丁说明.md:93`）⇒ **不用买机器就能量「我们的 35B 容器在 8060S 上能跑多快」**。
+
+### 庚、不在这节的
+
+**采购判决本身**（每 tok/s 边际成本 ¥167.6、RigMark 榜、京东 SKU 与抓取坑）留在记忆 `mem_20261221_10f6701010f6`，不进本仓库 —— 本节按 AGENTS.md 的定位只收实测与对照。
