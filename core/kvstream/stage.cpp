@@ -236,11 +236,13 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
             /* In-ring covered prefill reset: wipe dirty/scrambled maps and restore only
              * pre-existing prefix blocks (if any) at block-id identity. Fresh prompts (ctx == 0)
              * copy zero bytes from the host mirror. */
-            kb->stage_dirty = false;
             kb->handoff_runs.clear();
             if (blocks > 0 && layers > 0 && ks->slots > 0 && ks->slots < blocks) {
                 stage_pipe_drain(c, st, /*sync_stream=*/false);
                 bool ok = wipe_maps(c, ks, layers, blocks) >= 0;
+                /* Clean once the maps are wiped; dirty again only if a partial refill cannot be
+                 * wiped back (Radiance 2.11.0). */
+                kb->stage_dirty = !ok;
                 const std::vector<KVStageRun>* pre =
                     kb->has_copy_runs ? &kb->copy_runs : &kb->stage_runs;
                 bool partial = false, ident = true;
@@ -248,7 +250,8 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                 if (ok && pre && !pre->empty()) {
                     ok = ring_prefill_from_mirror(c, kb, ks, b->kv[i].block_size, &partial,
                                                   &filled, &ident, pre);
-                    if (!ok && partial) wipe_maps(c, ks, layers, blocks);
+                    if (!ok && partial && wipe_maps(c, ks, layers, blocks) < 0)
+                        kb->stage_dirty = true;
                 }
                 if (IKVManager* kv = c->kv_iface()) {
                     const int32_t gi = (int32_t)b->kv[i].group;
@@ -259,17 +262,10 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                         kv->set_stream_gate(gi, false);
                     }
                 }
+            } else {
+                kb->stage_dirty = false;
             }
         } else if (was_dirty && kb->depth == 0) {
-            kb->stage_dirty = false;
-            /* Back on the ring after a staged pass, the residency maps describe bytes the stage has
-             * overwritten. A staged pass copies whole layers to the pool at block-id identity (block b
-             * at base + b * block_bytes), which overlaps the ring's slots of other layers, and the
-             * copy leaves the maps alone: a decode that trusts them reads another layer's, or another
-             * request's, KV without a fault. The maps are reset, so the first ring pass resolves every
-             * live block from the mirror as a request's first pass does. `slots < blocks` holds for
-             * every stream with a stage: bringup gives a stream whose ring covers its context no
-             * mirror, no resolve and no stage. */
             if (blocks > 0 && layers > 0 && ks->slots > 0 && ks->slots < blocks) {
 #ifdef RAD_KV_PROBE
                 /* BRILLIANCE-EXPROBE (2026-12-16): how often does the staged->ring handoff wipe
@@ -289,10 +285,14 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                 stage_pipe_drain(c, st, /*sync_stream=*/false);
                 bool partial = false, ident = false;
                 int64_t filled = 0;
-                const bool ok = wipe_maps(c, ks, layers, blocks) >= 0 &&
-                                ring_prefill_from_mirror(c, kb, ks, b->kv[i].block_size,
-                                                         &partial, &filled, &ident);
-                if (!ok && partial) wipe_maps(c, ks, layers, blocks);
+                bool ok = wipe_maps(c, ks, layers, blocks) >= 0;
+                kb->stage_dirty = !ok;
+                if (ok) {
+                    ok = ring_prefill_from_mirror(c, kb, ks, b->kv[i].block_size,
+                                                  &partial, &filled, &ident);
+                    if (!ok && partial && wipe_maps(c, ks, layers, blocks) < 0)
+                        kb->stage_dirty = true;
+                }
                 if (IKVManager* kv = c->kv_iface()) {
                     const int32_t gi = (int32_t)b->kv[i].group;
                     if (ok && filled > 0 && ident) {
@@ -302,6 +302,8 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                         kv->set_stream_gate(gi, false);
                     }
                 }
+            } else {
+                kb->stage_dirty = false;
             }
             kb->handoff_runs.clear();
         } else if (kb->depth == 1 && b->draft_pass == 0) {
