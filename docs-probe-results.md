@@ -19215,3 +19215,45 @@ HC down 更多 blocks（4/2 行 vs 8：−1.6%/−8%，每 block 重 stage 激�
 
 ### 丁、结论
 三个便宜审计全部 **N/A / 已处理**：tap 已 SGLang 对齐、宽流已 BF16、code load 已宽。**decode 队列确认空**；剩余 headroom 仍是 **（a）接受率/草稿质量（oracle 140.6 vs 119.6）与（b）prefill/TTFT（88.8 s 400K prefill）**。这三个不产生新 kernel 工作。
+## 307. §306 点名的 (a) 接受率/草稿质量 headroom 自查（2026-12-21 08:36）
+
+**用户令**（m24066，verbatim）：「先a后b」。§306 丁、结论把 decode 队列清空后点名两个 headroom：
+（a）接受率/草稿质量（oracle 140.6 vs 119.6 tok/s）、（b）prefill/TTFT（88.8 s 400K prefill）。
+**本节做 (a)；(b) 未动。** 引擎 PID 41928（生产 8099）全程未停（用户令「测量别停」）。
+
+### 甲、prefix-cache stale 自查（expH-stale-clean）—— 效应真实 + 一个预热瞬态
+
+动机：§264 已知「同一配置换语料切片，接受率摆 20pp」。本节查的是**同一 prompt 在 prefix-cache 冷/热两态下 decode 是否分叉**（cache 里的 KV 与重算的 KV 是否逐位一致）。
+
+expA-E（12-20 09:44，孤立未进 docs）已被 expH 取代：expA/expB 的 warm 被 ring refill 污染（A-warm refills=1 refillTok=2048）；expD 的「cold」其实 `linearCached>0`（非真冷）⇒ 六长度全 IDENTICAL；expE 真冷 ⇒ 分叉但语料短。
+
+expH 设计（`E:\software\radiance-qwen4\expH-stale-clean.ps1`）：固定 400K-char 切片（offset 2000000，exp29/expA/expE 未用区）+ 固定 tail，**nonce 头保证首 send 真冷**，cold/warm1/warm2 各 128 gen temp=0，per-position metrics delta + 文本 sha + ttft。结果 `expH-stale-clean.txt`：
+
+| 运行 | prefillTok | linCached | hitCut | ttft | acc | 文本 sha |
+|---|---|---|---|---|---|---|
+| cold | 241912 | 0 | 0 | 72.0s | 32.1% | D354212D… |
+| warm1 | 384959 | 67584 | 87392 | 93.3s | 63.9% | D1CB377F… |
+| warm2 | 3397 | 235520 | 1348 | 0.63s | 22.6% | E5621D0A… |
+
+- **真冷下三发文本全分叉**（DIVERGED at char 64，三个不同 sha）⇒ stale 效应在 400K 真实存在（与 expE 真冷分叉一致，与 expD 假冷 identical 互补）。
+- **新发现：一次性缓存预热瞬态**。warm1 只命中 2048 token（几乎全重打，ttft 93s 反比 cold 72s 长），warm2 才命中 235520（ttft 0.63s）⇒「warm」不是单一状态，**第一次重发是缓存再填充，第二次才是真命中**。这解释了 expA/expB 的 warm 数字为何一直被污染。
+- acc 三发不可横比（文本已分叉）；clean 对照（cold 全打 vs warm2 全命中）= 32.1% vs 22.6%。
+- **判决**：stale 效应真实但**不推翻「decode 队列空」**——它影响的是「同 prompt 不同 cache 态的接受率」，属语料/状态摆动（与 §264 的 20pp 摆动同源），不是可回收的 kernel headroom。
+
+### 乙、置信度标定动态截断 —— 已实现且现役，不是「未做」
+
+另一会话（PDL 检查，记忆 mem_20261220_7e1fa5b5cac0）把「置信度标定动态截断」列为未做；磁盘代码说不是：
+
+- `core/sched/draft_depth.h`（748 行）整套机器都在：串行 adaptive（`draft_depth_go`，round j runs iff `j<=max && (j<=min || conf(j-1-lag)>=stop)`，:185）、DFlash2 块截断（`draft_depth_block_stop` :626 / `_cut` :724 / `_load` :685）、load-aware cost model（`draft_depth_go_load` :262）、**online 标定**（`DraftDepthOnline` :445：acceptance-by-confidence + PAVA 单调池化 + ridge 价格回归）、late choice（`draft_depth_select` :315）、exploration（`--draft-depth-explore`）。
+- **DFlash2 确实用块截断**：`core/engine_draft.cpp:1510 depth_of_[i] = draft_depth_block_stop(depth_cfg_, depth_row_[i], steps)`、`:1503/:1507 draft_depth_block_stop_capped(…)`，且 `:207 depth_cfg_.on = true` 无条件开。
+- **yaml 已开**：`qwen4-unc.ckf32.yaml:105 draft-depth: adaptive`（+ draft-hybrid on :96 / suffix on :106 / window fixed :107；`num-speculative-tokens: 7` :104 在 adaptive 下是【上限】非固定值，:63）。
+- **git log**：draft_depth.h 自 Brilliance 0.3.0-alpha 就有，`--draft-depth adaptive` 0.4.0-rc1，块截断 0.4.2 —— 全是旧件，非本周新增。
+- **现役截断很猛**（/stats 累计，`draft_position_reached_total{position=j}`，reached[0]=156807）：P(reach pos j) = 40.4 / 24.7 / 15.8 / 10.7 / 7.6 / **5.7%**（j=1..6）⇒ 平均验证深度 ≈ **2.05 draft/step**，远低于 7 上限。「低置信带把验证槽 7→3-4」已在发生且更激进。per-position 接受率反而随深度升（pos0 0.711 → pos6 0.908）。
+- **真正剩下的增量只有一处**：online 标定（`DraftDepthOnline`）目前**只喂 load-aware 规则**（`--draft-depth-load`，需 n≥5 条序列；`engine_draft.cpp:847 depth_load_step_ = load && n >= load_from`，`load_from` 默认 5，draft_depth.h:98）。生产 **bs=1**（n=1 < 5）⇒ 走 **stop 规则，阈值固定 0.85**（`DraftDepthCfg::stop`，draft_depth.h:60；`--draft-depth-stop` config.cpp:1401），标定表在 bs=1 未被消费。
+- **判决**：(b) 档「置信度截断」本体已完成且现役；remainder = 把标定接进 bs=1 stop 规则、或扫 stop 阈值（0.70-0.90）看 0.85 是否被 beat。这是**配置/小代码**，不是新 kernel。
+
+### 丙、结论
+
+- §306 (a) 接受率/草稿质量 headroom 的两项自查：**stale 效应真实但属状态摆动**（非 kernel headroom）；**置信度截断已实现且现役**（avg depth 2.05），remainder 仅 stop 阈值标定。
+- (a) 不产生新 kernel 工作 ⇒ **decode 队列仍空**（与 §306 丁一致）。oracle 140.6 vs 119.6 的差距落在「草稿质量/接受率」，而该层已被 suffix/coupling/adaptive 吃满（§294 C8 cost model 判负），唯一未标定的是 bs=1 的 stop 阈值。
+- **Open**：(b) prefill/TTFT（88.8 s 400K prefill）未动；stop 阈值扫描待用户决定是否重启引擎（40GiB 容器 + 24GB VRAM 装不下第二实例）。
