@@ -19812,3 +19812,49 @@ ASCII 串扫描，`RAD_QSA_WPT` 全盘只有重建后的 arch dll 才有；`qsa_
 **对性能队列的含义**：§315 说 QSA 三件套合计 2.8%，本轮证明「消掉其中两件的一半往返」
 只值 0.5% 上下——**要拿 QSA 的 2.8% 得换 kernel 本体（exact-score 线程核方向），
 融合调度只是零头**。prefill 侧的 6% 同理是零头，§305 戊的 QSA exact-score 仍是唯一大靶。
+
+## 318. 收尾两件：anyorder case-4 读数矛盾结案 + llama.cpp 归因评论与去重（2026-12-23）
+
+### 一、anyorder_order_probe case 4「reading 与实测相反」结案
+
+**矛盾**：探针源码 `deploy/windows-launchers/probe/anyorder_order_probe.cpp` 末尾自带的
+`reading:` 块把 case 4 写成「`timeout > 0` -> consumers that fill every CU slot starve a
+later producer」，但 §291 的四轮实测（含本轮重跑 reps=3）全是 **`timeout=0`、
+`producer_done=1536/1536`**——消费者填满全部 384 个常驻槽位也**没有**饿死后提交的生产者。
+
+**判决**：源码那行是**被证伪的假设**，不是结果。case 4 的正确读数是
+`timeout==0 && producer_done==nb` → 前进保证成立（运行时不会让先提交的 kernel 独占所有
+资源而不给后提交的任何机会）。已把 reading 块改成实测口径并重编 exe（`hipcc
+--offload-arch=gfx1100`，C:\ROCm64\bin\hipcc.exe），commit `8dfd040`。case 5（chain 的真实
+形态，生产者先）依旧 `timeout=0` + `snap_done≈1200/1536` 尾部重叠——chain 可移植的结论不变。
+
+**教训**：探针的 `reading:` 是写死在 `main()` 里的 `printf`，属于**随源码走文档**；假设被
+实测推翻后必须回头改它，否则下一个人读 exe 输出会被误导。§291 的结论表早就对了，错的是
+源码里那行自我注释。
+
+### 二、llama.cpp：归因评论已发 + #35400/#33992 去重判决
+
+**先纠一条旧账**：此前摘要记的「PR #35514 已开」是**错号**——API 查 #35514 是
+「ggml-cpu : optimize LIGHTNING_INDEXER」。kv_rows FA on RDNA3/4 的真实 PR 是 **#35400
+（clarkbox）**，早先一版是 **#33992（pepijndevos，12-07）**；我们的 fork 分支
+`exp/kvrows-rdna3-20261221`（ahead 1）**从未开过 PR**（`repos/zhuchiheng/llama.cpp-inkling2-amd/pulls` 为空）。
+
+**去重判决**：clarkbox 在 #33992 的评论里自述「i have posted a cleaned up version of this
+PR in #35400. feel free to copy that over here for a maintainer to decide which」——即
+**#35400 是 #33992 的清理继任版**，不是两个独立重复单，留一个 maintainer 定夺即可，我们无需动作。
+holden093 已在 #33992 用 **RX 7900 XTX（gfx1100）+ Qwen4-35B-A3B** 验证过同一形态。
+
+**归因评论已发两条**（q4_0 FA NaN 是上游存量、非 kv_rows PR 引入）：
+- [#35400 评论](https://github.com/ggml-org/llama.cpp/pull/35400#issuecomment-7971216019)：
+  HEAD~1 基线（无 kv_rows 改动）`FLASH_ATTN_EXT` 全量 245 FAIL 全是 `q4_0/q4_0`，PR 树 246
+  FAIL 同指纹（+2 是新用例撞同一根因）；`MUL_MAT q4_0` 3663/3663 PASS ⇒ 隔离到 FA 路径里的
+  q4_0 dequant，非 q4_0 点积本身。
+- [#35241 评论](https://github.com/ggml-org/llama.cpp/issues/35241#issuecomment-7971216855)：
+  同一结论挂到 q4_0-NaN 的 canonical issue（NaN index 聚在 32 元素块边界、无形状/长度相关性）。
+
+### 三、剩余队列更新
+
+旧账「anyorder case4 矛盾」**清**；「q4_0 issue + #35400 评论」**清**；「Strata-rdna3 2 条
+Windows 修复待推 origin」——实际已在 `mine/main`（zhuchiheng fork），origin=nicejunjie 落后
+103 是上游漂移，**清**。**唯一剩下的性能大工程 = QSA exact-score 线程核**（§305 戊 +22%@240K，
+§317 证明融合调度只是 0.5% 零头，QSA 那 2.8% 得换 kernel 本体才能吃）。
