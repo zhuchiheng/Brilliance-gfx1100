@@ -19494,3 +19494,64 @@ C 每步把 ~9000 块的 union 从镜像拉回（1.45M 次 miss 计数），步�
 5. 与 lcz topic/4005 的数字对照：帖（Linux / 62 GiB RAM ngram=ram / i8 / ring 65536）编号任务
    530/509/463（短/64K/250K）；本机（Windows / ngram=disk）同口径 150K = 248。差距主因是
    ngram 落盘与平台差异，不影响本次 A/B 的有效性（A/B/C 同机同配置）。
+
+## 312. 编号任务塌缩结案与 draft-depth fixed 上位（2026-12-22 上午）
+
+### 起因
+
+m27955 用户「248 tps 我很不满意，还有救吗」。248 = §311 的 i8+ring64K 流式档 B 跑 150K 编号任务。
+
+### 一、先摆正：248 不是流式税，是 drafter 链深
+
+同机同日上午在生产实例（i4r 全驻留）跑同一条 150K 编号任务（fill 148000 + gen 800，尾 nonce，
+cache=145408 复用，协议同 §258）：**245.1 tok/s（13.54 ms/步、3.32 tok/步、acc 78-81%）**——
+和流式档 B 的 14.3 ms/步只差 0.8 ms。**全驻留 ≈ 流式，USB4/SDMA 不是本案瓶颈。**
+帖 250K=463（≈11.9 ms/步、5.5 tok/步）与本机的差全部落在 tok/步：3.3 vs 5.5，
+即 **draft-depth adaptive 在数字流上塌链**。
+
+短上下文侧同样实锤（fill 200 + gen 400，3 发）：adaptive 179.5（run2/3 每步只提 1 个草稿、
+acc 99.5%，/stats draft_ceiling=0）；bandit 塌缩：缩深只需一次低接受率，扩深要求它已停止试探的
+深位数据，永远回不来。
+
+### 二、draft-depth fixed A/B（同日同机，四组协议）
+
+| 协议 | adaptive | fixed(=num-spec 7) | Δ |
+|---|---:|---:|---|
+| 编号短（542t/400g，中位 3 发） | 179.5 | **458.6**（run1 508.0，7.69 tok/步） | **+156%** |
+| 编号 150K 全驻留（800g） | 245.1 | **402.0**（15.8ms/步，6.35 tok/步，acc 87.8%） | **+64%** |
+| 400K 散文 exp29 gen128 | 119.6 | **149.6** | +25% |
+| 400K 散文 exp29 gen256 | **162.6** | 150.4 | -7% |
+| det-check 8K 散文 | 523 | 521-528 哈希 782BD37FD282D7C7 不变 | ≈0 |
+
+fixed 在数字/代码类上是决定性的；散文 400K 长窗只让出 7%。**生产已切 fixed**
+（qwen4-unc.dflash2.yaml:105，备份 .bak-adaptive；字节级替换，除该行外零字节差）。
+
+### 三、draft-verify 值域实测（三次启动被拒的收获）
+
+本 fork（12-20 合流后）`--draft-verify` 值域 = **token (rowwise) | block | traversal**：
+
+- `last` 不存在（「takes token (rowwise), block or traversal, not 'last'」）——**帖 4005 的
+  `draft-verify: last` 是 2.10.1 的东西，本机不可照抄**；
+- `block` 与 `draft-suffix: on` 互斥（「a suffix chain is no block」）；
+- `traversal` 要求 `draft-coupling: on`（「the walk needs the draft's law Q」——§40 是 MTP 头时代的配置）；
+- ⇒ suffix-on 的 DF2 生产唯一合法值 = **token**（yaml 注释 :106「A/B 2026-12-20 baseline side」由此自洽）。
+
+教训：**改 draft-verify 一族前先翻 config.cpp 值域与组合约束**；这次三连拒多停了引擎 ~9 分钟。
+启动被拒时 radiance.stderr.log 的拒绝行在 FINDINGS 报告**之前**，翻 `^E ` 行要往前多翻。
+
+### 四、新开放问题（§313 候审）：400K 散文 adaptive 已死
+
+12-18 记录：225.3 tok/s、**6.4 draft/步**、acc 42.5%（当时 exe=12-17 版、depth adaptive、
+n_spec=我们的 n_tokens-1 过声明版）。今日 adaptive 同协议：119.6（gen128）/162.6（gen256）、
+**1.3-1.75 draft/步**、acc 38.5-63.2%。时间轴上的两个嫌疑：①今天上午的 n_spec 回归
+（estimator 读 block_context 声明宽度，过声明 2047→上游 0/7 可能直接改了天花板），
+②12-20 上游合流改了 draft.h 的 ceiling 逻辑。定位手段：RAD_INFO 打点 draft.h ceiling 决策点。
+本案不影响当前生产（已 fixed），但决定 adaptive 这条特性在这台机器上还有没有存在价值。
+
+### 五、生产终态与验收线（本节起生效）
+
+- PID 37576（10:47 计划任务路径起）；yaml：depth **fixed** + verify token + suffix on + window fixed。
+- 验收线更新：编号短 ≥438、编号 150K ≥400、det-check 8K ≥520（哈希 782BD37FD282D7C7）、
+  400K gen256 ≥150。计划任务重启周期实测：stop→12s→start→health ready ~15s（文件缓存热）。
+- 日志：radiance.err.log（bat 用 HOME_DIR\radiance.log / radiance.err.log，旧 radiance.log 停在
+  12-21 15:04 那次启动，勿以其判断当前实例）。
