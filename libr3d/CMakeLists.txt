@@ -62,6 +62,8 @@ set(R3D_UNITS
   "r3d_vsa_shim|"
   # A weight's leading bytes read into the on-die cache beside a collective; writes nothing.
   "r3d_prefetch|"
+  # The fused QSA indexer key side: work list, block key and bounded tail store in one launch.
+  "r3d_qsa_work_bkey_tail_bf16|"
   # The rotated int4 / int6 KV caches' store (kv-cache-dtype i4r, i6r; abi/rad_kv_i4r.h).
   "r3d_kv_store_i4r|"
   # The sampler's pre-filters: penalties, DRY, the n-gram ban, the bitmask, and the logprobs

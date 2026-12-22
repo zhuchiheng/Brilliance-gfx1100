@@ -286,17 +286,21 @@ inline int QsaIndexer::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                     RAD_NOWEIGHTS),
                 {w.qk}, {});
 
-    /* Fused key-side pass (qsa_work + qsa_block_key + bounded qsa_tail_store) in one launch on
-     * RDNA4, eliminating the staging buffer round-trip and two dispatch barriers. Declared
-     * optional after qsa_block_key so kv_qsa_bkey keeps qsa_block_key as its KV consumer and
-     * other backends or shapes fall back cleanly to the three unfused ops above. */
+    /* Fused key-side pass (qsa_work + qsa_block_key + bounded qsa_tail_store) in one launch,
+     * eliminating the staging buffer round-trip and two dispatch barriers. Registered for RDNA4
+     * and RDNA3 (gfx11xx). Declared optional after qsa_block_key so kv_qsa_bkey keeps
+     * qsa_block_key as its KV consumer and other backends or shapes fall back cleanly to the
+     * three unfused ops above. RAD_QSA_WPT=0 forces the unfused path even when the kernel is
+     * registered -- the same-session A/B switch; default is fused when declared. */
     op_wpt = 0;
+    static const bool wpt_off = []{ const char* e = std::getenv("RAD_QSA_WPT");
+                                    return e && e[0] == '0'; }();
     const bool wpt_mode_ok = !g.rope_mc ||
                              !std::strcmp(g.rope_mode, "mrope") ||
                              !std::strcmp(g.rope_mode, "imrope");
     if (!std::strcmp(g.dtype, "bf16") && (c.head_dim == 128 || c.head_dim == 256) &&
         c.ratio == 4 && c.rot >= 0 && c.rot <= c.head_dim && (c.rot & 1) == 0 &&
-        wpt_mode_ok && rad_op_declared(b, "qsa_work_bkey_tail")) {
+        wpt_mode_ok && !wpt_off && rad_op_declared(b, "qsa_work_bkey_tail")) {
         const RadParam ps[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", c.head_dim),
                                 RAD_INT("ratio", c.ratio), RAD_INT("ring", c.ring),
                                 RAD_INT("seqs", g.max_seqs), RAD_INT("work", c.max_work),
