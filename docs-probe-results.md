@@ -19404,6 +19404,7 @@ PR 净新增可归因的只有 hsk=72+bias 选择一条（vec q4_0 两条是旧 
 ### 出（submit out）
 
 - **fork → adamczhang/Brilliance 四簇**：① DFlash2×KV-streaming 修复簇（8727d54 §247：block_context/block_query 声明真实投机宽度、删 per-step staged→ring handoff 与 residency wipe → 400K streaming **261→425-428 tps**，resolve kernel 1173→48.4 µs）= 最大卖点；② ckpt_store 加固（3015b2f，tri-state event query / failed fences hold buffer）；③ PLE 重叠头范围守卫（c1e3cd3）；④ 元数据鲁棒性三修（dacdb37 / 6dab5cb / fd57840）。c05c77b/4c6c24f（ngroup）互相抵消，不提。
+  - **① 的提法更正（12-22 核对）**：上游并非「同病未修」——upstream/main 在 9d855a0（Brilliance 2026.12.17，12-17 09:03）自己修了一版「Carry the verify's n_spec」，但 block_context 读的是 `d.n_spec`，而 block-context entry 不携带该字段（它是 query pass 的字段）⇒ context pass 的 max_spec 仍为 0；我们的 Fix-A（scheduler.cpp:6288-6299）用 `d.n_tokens - 1`（context pass 的真实宽度），block_query 用 `steps`（:6331）。故①以**字段更正 + 实测**追提给 9d855a0，不是重复提交；对照注释在 scheduler.cpp:6294-6295。
 - **fork → ggml-org/llama.cpp**：① 新 issue「gfx1100 FLASH_ATTN_EXT q4_0/q4_0 确定性 NaN」（指纹：32 对齐 index、ROCm0=inf 而 CPU 有限、mask=0&sinks=0 裸例也挂、两轮 FAIL 签名逐一相同；交叉引用 #34186 gfx1102 race 型 / #32639 gfx1030 SIGSEGV 型 / #35241 / #35290）；② PR **#35400** 线程只提 hsk=72+bias 一条真回归（该 PR mergeable=unstable、0 CI contexts、0 评论——CI 空白待查；#35514 这个号不存在，404）。
 - Strata-rdna3 → origin：2 条 Windows 修复（issue #25 邻域）。
 
