@@ -19555,3 +19555,57 @@ n_spec=我们的 n_tokens-1 过声明版）。今日 adaptive 同协议：119.6�
   400K gen256 ≥150。计划任务重启周期实测：stop→12s→start→health ready ~15s（文件缓存热）。
 - 日志：radiance.err.log（bat 用 HOME_DIR\radiance.log / radiance.err.log，旧 radiance.log 停在
   12-21 15:04 那次启动，勿以其判断当前实例）。
+
+## 313. 400K adaptive 塌缩结案：上游 2.11 port 放宽 lawless 种子（2026-12-22 13:40）
+
+### 一、根因（commit 77e02be）
+
+12-21 ef3af5c 合流上游 Brilliance 2.11.0（含 0b50714）时，把 `draft_depth_begin` 的 lawless
+种子从 `mode != 1` 放宽成 `mode != 0 && mode != 1`，于是 mode 0（seq 直写行）也进统计扫描。
+status=0 的贪心行由 device 写 q[]=全零，在扫描里成了**假 lawless 种子**，`block_depth_decide`
+因此把 adaptive 压到 depth 1：400K **6.4 -> 1.3 draft/步、225 -> 150 tok/s**。
+
+修：**77e02be**（12-22 11:51）revert 回 f7844c1 语义：只有 mode==1（block path）算 law-seeded，
+status=0 贪心行 lawless=true，DF2 lawless depth 保持 max。三处：`core/engine_draft.cpp`
+draft_depth_begin（:836 附近）、couple_settle（:1025）、block_depth_decide（:1487），
+均改回 `mode != 1`。exe mtime 11:36:42 / 源码 11:35:09 ⇒ 主树 exe 已含此修。
+
+### 二、证据（今天同机、同 prompt）
+
+| 臂 | 400K gen128 MEDIAN | ms/step | tok/step | acc | draft_n/acc_n |
+|---|---|---|---|---|---|
+| c12（v2.10.1，12-20 22:33 exe，port 前） | 149.2 (146.0-149.5) | 16.18 | 2.42 | 22.1% | 344/76 |
+| 主树 77e02be + adaptive（8101） | **149.4 (149.2-149.7)** | 16.16 | 2.42 | 22.1% | 344/76 |
+| 主树·修前 adaptive（11:29） | 117.9 | 12.77 | 1.51 | 38.5% | 109/42 |
+| §312 fixed | 149.6 gen128 / 150.4 gen256 | — | — | — | — |
+
+c12 与修后主树逐位一致 ⇒ adaptive 塌缩 = 2.10.1→2.11.0 的回归，与 n_spec/estimator 无关。
+**不能跨日比 tok/s**：corpus `E:\software\lcz-cache\topics` 12-21 00:23 更新（432→438 文件、
+2,549,848 chars），当前尾巴更难（acc 22.1%）；12-18 的 225.0（3.71 tok/步、acc 42.5%）是旧 corpus。
+
+编号任务（修后 adaptive，主树 8101）：
+- 短（fill~200 tok，gen 400，3 发）：MEDIAN **505.6**（504.7-519.9）| 14.93 ms/步 | 7.55 tok/步 |
+  acc 94.6% | draft 371/351；
+- 150K（gen 400）：MEDIAN **414.1**（399.6-416.6）| 15.84 ms/步 | 6.56 tok/步 | acc 89.4%；
+- 比 §312 fixed（458.6 / 402.0）还好 ⇒ 10:47 前「adaptive 编号短 179.5」也是这个回归，不是 bandit 病。
+
+### 三、生产终态
+
+- yaml 还原 adaptive（== `qwen4-unc.dflash2.yaml.bak-adaptive`，11205B：depth adaptive、verify token、
+  suffix on、window fixed、radiance-home = main hip home）。
+- 停 8101 测试引擎（PID 28728）后经**计划任务路径**（`_restart-prod-task.cmd` → `_relaunch-8099.bat` →
+  start bat）重启：**PID 22340**（13:40:02），/health 200，高性能电源。
+- det-check（8K+800）：fixed 臂 513.3/525.6/527.1，nonce 臂 524.2/524.7/523.7，**两臂同 hash
+  782BD37FD282D7C7**（len 3821）；8K 中位 decode 527.1（fixed）/ 524.7（nonce）。
+
+### 四、era 旧引擎重生记录（未根因，留档）
+
+- era tree f1fef7f（v2.9.0/2026.12.14）用同 pip 工具链重编（`_build-f9.cmd`，RelWithDebInfo，
+  RAD_KV_PROBE=ON）：内核 12:50 成功、exe 12-22 11:59（22,104,576 B）。
+- 启动两次都崩：①ABI 52 vs 50（era yaml radiance-home 指到 main home，已改）；②`I device: HIP
+  virtual memory is on` 之后 AV -1073741819，faulting module `amdhip64_7.dll` 10.0.3686.0
+  offset **0x460090**（DLL 哈希同 main bin）；`BRILLIANCE_VMM=0` 同崩（过了 vmem 行）；yaml
+  `link-probe: off` 同崩（越过 TRUNK probe 行，崩在 op declare/pin 阶段）。
+- 符号化（exe 无 PDB，用 `radiance.map` 解析 dump 栈）：`pin_reserve` ← `job_pin_reserve` ←
+  `admit_pin` ← `decl_op` ← …, 不能确认 HIP 调用点。2.11 port 已把设备层重写到
+  `win/brt/hip_device.cpp`。**未解决，不再追**；c12（v2.10.1）能跑，当旧引擎对照组。
