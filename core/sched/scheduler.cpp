@@ -6285,17 +6285,14 @@ const RadBatch* Scheduler::block_context(int step) {
         if (all_evicted) return nullptr;
     }
 
-    /* BRILLIANCE-EXPROBE fix-A (2026-12-16, docs 246): declare the pass's true speculative width.
-     * With n_spec 0 the batch's row bound came out at one token a sequence, so kv_pass_view saw
-     * n_tok > rows and ran the pass in the STAGE view -- every step then handed back to the ring
-     * through the map wipe at stage.cpp:183, and every resolve reloaded the whole union from the
-     * mirror (12 ms a step under DFlash2, measured). The context pass commits at most
-     * 1 + block_rows - 1 rows a sequence -- the trunk's own verify width, which runs on the ring.
-     * Upstream's max_spec reads d.n_spec, which a block-context entry does not carry (that is the
-     * query pass's field); the context pass's width is d.n_tokens - 1. */
+    /* Upstream 9d855a0's expression (docs 311 A/B): with DFlash2 a block-context entry carries
+     * the trunk's own verify width in d.n_spec (measured 7 with the 8-row block), so the pass
+     * runs on the ring view instead of the per-step stage handback (docs 246). The fork-local
+     * n_tokens-1 variant is retired: measured equivalent on DFlash2 (8K+800 A/B: 414 vs 417
+     * tok/s, misses 0) and it inflates prefill-chunk blocks to 2047; n_spec=0 stays broken
+     * (150K streaming: 215.5 ms a step, 16 tok/s, vs 14.3 ms / 248 with the fix). */
     int32_t max_spec = 0;
-    for (const BlockSeq& d : block_)
-        if (d.n_tokens > 1 && d.n_tokens - 1 > max_spec) max_spec = d.n_tokens - 1;
+    for (const BlockSeq& d : block_) max_spec = std::max(max_spec, d.n_spec);
     init_draft_plan(block_plan_, /*draft_pass=*/-1, /*tok_shift=*/0, /*n_spec=*/max_spec, block_.size());
 
     for (const BlockSeq& d : block_) {
