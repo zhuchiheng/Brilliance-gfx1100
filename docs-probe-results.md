@@ -19755,3 +19755,60 @@ prompt_ms/(prompt_n) 一致（65K 档 0.184、262K 档 0.173、342K 档 0.174 ms
 脚本：`ttft_ladder.py`（阶梯）、`ttft_decomp.py`（冷/热分解）、`ttft_truecold2.py`（novel prefix 真冷）；
 日志 `ttft_ladder.log`。环境：python = `C:\Users\X\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe`；
 引擎 PID 33332 未停；yaml 无 draft-depth-stop 行（默认 0.85）。
+
+## 317. a935 qsa_work_bkey_tail 移植 + 同二进制真 A/B：融合收益 ≈0.5%，噪声级（2026-12-23）
+
+**背景**：§310/§315 判定 a935 fork 的 `qsa_work_bkey_tail`（融合 qsa_work +
+qsa_block_key + qsa_tail_store 三件，消掉 staging 往返和两个 dispatch barrier）是唯一
+「kernel 已写好」的可搬项——但 fork 只把 kernel 编进 libr3d，**没在 r3d_rows.cpp 注册 row**，
+arch 侧 `decl_rotary("qsa_work_bkey_tail")` 拿到 nullptr，在我们 HEAD 里同样是死 kernel。
+
+**移植内容**（分支即 main，改动清单）：
+
+    libr3d/r3d_qsa_work_bkey_tail_bf16.hip   355 行，取自 fork 0779d5d
+    libr3d/CMakeLists.txt:64                 R3D_UNITS 加入该 unit
+    libr3d/r3d_plugin.h:337                  rad/shape 函数指针声明
+    libr3d/r3d_shapes.cpp:166                r3d_shape_qsa_work_bkey_tail（12 个 RadOpdDesc）
+    libr3d/r3d_rows.cpp:3189                 ROW_DEV_NOTUNE 注册 + 约束
+                                             cQsaWorkBkeyTail = M>=1, n in [128,256], ratio==4,
+                                             ring>=4, seqs>=1, dtype==bf16
+    arch/qwen4exp_fp8/rad_qsa.h:296          RAD_QSA_WPT=0 的 env 门（A/B 开关，默认融合）
+
+arch 侧 op_wpt 接线（声明 + `RAD_ISSUE_N(op_wpt)` 顶替三件）12-20 上游巨提交已带进来，
+本次只补 libr3d 的 row，让它真的 resolve。
+
+**先算后测的账**（回答「staging 往返占比」）：stage buffer 是 `[work*ratio, 256]` bf16，
+T=1 decode 时 8 行 = 4 KB，读写往返 8 KB @887 GB/s = **0.009 us**，占 qsa_block_key 单次
+44.4 us 的 0.02%；prefill 2048-chunk 时 1.05 MB、往返 2.1 MB = 2.4 us，占 40 us 的 6%。
+省的两个 barrier ≈ 17.6 launch/step × 0.53 us = 9.3 us = 0.06%。**预测收益 <1%**。
+
+**实测 A/B**（同二进制、同 lcz 语料 400,013 tok、exp29 256tok×5 中位）：
+
+    fused   (PID 49504, 06:53):  268.2 tok/s | 16.46 ms/step | 4.41 tok/step | acc 55.2%
+    fused   (PID 17704, 00:18):  269.5 tok/s | 16.37 ms/step | 4.41 tok/step | acc 55.2%
+    unfused (PID 52576, 06:49):  267.5 tok/s | 16.50 ms/step | 4.41 tok/step | acc 55.2%
+
+    det-check 两臂 hash 同为 782BD37FD282D7C7（3821 字符）→ 融合 kernel 数值与三件路径逐字一致。
+
+**Δ = +0.3~0.7%，落在会话噪声内，与 <1% 的预估同阶。判定：保留 fused**——无损、输出哈希
+不变、且与上游 libr4d 的形态一致（维护成本零）。`RAD_QSA_WPT=0` 开关留在代码里。
+
+**坑一（必须记住）：arch 头文件改动编译进的是 arch DLL，不是 radiance.exe。**
+rad_qsa.h 的门在 `radiance_home/architectures/qwen4exp_fp8.dll` 里；昨晚 build-restart
+bat 只建 `libr3d.dll + bin/radiance.exe`，arch dll 还是 12-21 的旧货（无门、有旧接线），
+于是 00:27 起的「unfused 臂」实际仍在跑 fused——**假 A/B**。字节级取证：对 exe/dll 做
+ASCII 串扫描，`RAD_QSA_WPT` 全盘只有重建后的 arch dll 才有；`qsa_work_bkey_tail ->` 是否
+出现在 stderr resolve 表是每臂生效的直接判据。规则：**改 arch/** 就连带
+`ninja ... radiance_home/architectures/qwen4exp_fp8.dll`（target 名即相对路径，25 秒建完）。
+
+**坑二：`cmd /c restart.bat | Select-Object -Last N` 会挂死。** 引擎继承 restart bat 的输出
+管道后常开，`Select-Object -Last` 要等管道关闭才出结果——job 卡 12 分钟无一行输出。流式
+`ForEach-Object` 或干脆走计划任务轮询 /health，别管道化。
+
+**坑三（铁律负一第 N+1 次验证）**：00:30 从 agent 进程树起的 24244 随 harness 重启静默死亡
+（06:40 /health 拒连）。本轮所有起停全部走 schtasks 计划任务路径，引擎现以 49504（fused，
+生产默认）驻留。
+
+**对性能队列的含义**：§315 说 QSA 三件套合计 2.8%，本轮证明「消掉其中两件的一半往返」
+只值 0.5% 上下——**要拿 QSA 的 2.8% 得换 kernel 本体（exact-score 线程核方向），
+融合调度只是零头**。prefill 侧的 6% 同理是零头，§305 戊的 QSA exact-score 仍是唯一大靶。

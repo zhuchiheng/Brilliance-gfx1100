@@ -1763,6 +1763,13 @@ static const RadConstraint cQsaScore[] = {
     C_GE("blocks", 1), C_IN("dtype", "bf16"),
 };
 
+/* The fused QSA key-side pass. Same indexer geometry as cQsaScore's, plus the work-list kernel's
+ * own contract: ratio pinned to 4, a ring at least that wide, and the activation dtype bf16. */
+static const RadConstraint cQsaWorkBkeyTail[] = {
+    C_GE("M", 1), C_GE("n", 128), C_LE("n", 256), C_EQ("ratio", 4),
+    C_GE("ring", 4), C_GE("seqs", 1), C_IN("dtype", "bf16"),
+};
+
 /* hc_read and mtp_enter: libhalo's constraints (r3dh_hc_fp8.h sets the E4M3 row geometry). */
 static const RadConstraint cHcRead[] = {
     C_GE("M", 1), C_DIV("n", 128), C_LE("n", 7552), C_GE("hc", 2), C_LE("hc", 4),
@@ -3175,6 +3182,15 @@ ROW_DEV_NOTUNE("qsa_score_bf16", "qsa_score", "attn",
     "n a multiple of 32 up to 256, at most 8 heads, any block count and any M",
     "bf16 queries and block keys, an i32 page-id table, f32 scores; a negative table entry scores -inf and not zero",
     R3D_PRIO_ONLY, cQsaScore, halo_rad_qsa_score, nullptr, nullptr, nullptr, r3d_shape_qsa_score),
+
+/* The fused QSA key-side pass: qsa_work, qsa_block_key and bounded qsa_tail_store in one launch,
+ * keeping the staging buffer on chip. The arch plugin (rad_qsa.h) declares it optional after
+ * qsa_block_key, so this row replaces the three generic launches whenever it resolves. */
+ROW_DEV_NOTUNE("qsa_work_bkey_tail_bf16", "qsa_work_bkey_tail", "attn",
+    "the fused QSA key-side pass: the work list, the block key and the bounded tail store in one launch",
+    "the fused kernel's geometry: n 128 or 256, ratio 4, ring at least 4, rotary_dim even and at most n",
+    "bf16 queries, state and cache; i32 positions, page ids and counts; f32 or bf16 weights",
+    R3D_PRIO_ONLY, cQsaWorkBkeyTail, r3d_rad_qsa_work_bkey_tail, nullptr, nullptr, nullptr, r3d_shape_qsa_work_bkey_tail),
 
 ROW_DEV_NOTUNE("mla_project_bf16", "mla_project", "attn",
     "per-head absorbed MLA projections",
