@@ -19450,3 +19450,47 @@ Nibbler 4.1 tok/round ÷ 18 ms = **0.228 tok/ms** vs Radiance 3.71 tok/step ÷ 1
 decode code 4K/256K/1M = 321/256/245 tok/s（1GPU）、417/339/331（2GPU）；English 234/197/187 与 289/256/242；prefill 16K/256K/1M = 7146/6239/4092（1GPU）。780M gfx1103 移植：32K prefill 90→186（hipBLASLt 表）→277（WMMA opt-ins）tok/s。fork vs 原版 Strata 同卡：prefill 1151→3558（1GPU）@32K。与 Radiance 225@400K 对照时须钉 §264 语料切片口径。
 
 Open objectives: ① §310 的 S 档四件（weights_budget / ab-window / KLD 分域 / FA 补轴）待用户点头排序；② q4_0 issue + #35400 评论待发（需用户确认）；③ Strata-rdna3 2 条 Windows 修复待推 origin；④ QSA 三件套先 probe；⑤ 旧账：§302 未写、C8 --draft-depth-load、anyorder case4 矛盾、ngroup=1 实测。
+
+## 311. n_spec 悬案结案：采纳上游 9d855a0 表达式，fork-local fix-A 退役（2026-12-22）
+
+**背景**。246 节（2026-12-16）记录过一个流式 + 投机的病：block_context 传 n_spec=0 时
+verify 批走 STAGE 视角，每步经 stage.cpp:183 的 map wipe 交还 ring，resolve 从镜像整体重载，
+8K+800 从 425 掉到 261。当时上游 9d855a0 已带 `max(d.n_spec)` 修复但我们的树保留了自写的
+`n_tokens-1` 变体，注释断言「block-context 条目不携带 n_spec」。310 节把它记成「上游读错字段」。
+**本次 A/B 证明两条断言都错了，上游修复完全正确。**
+
+**方法**（分支 exp/upstream-nspec-ab-20261222，同一台机器同一套二进制，只改 scheduler.cpp 一行）。
+复现配置 = 生产 df2 容器 + `kv-streaming: 98304` 强制流式（exp247ab.yaml）。
+探针版（RAD_INFO 打 block_[0]）给出决定性事实：
+
+    I A/B311 blockctx nseq=1 tok0=2048 spec0=0    <- prefill 分块（只有我们的表达式会把它算进 max_spec）
+    I A/B311 blockctx nseq=1 tok0=735  spec0=0    <- prefill 尾块
+    I A/B311 blockctx nseq=1 tok0=8    spec0=7    <- DFlash2 verify 步：d.n_spec 携带 7，条目在场
+    I A/B311 blockctx nseq=1 tok0=2    spec0=1    <- 接受 1 草稿后的推进步
+
+**8K+800 三值 A/B（exp-247ab.ps1，ring 96K 盖住提示，无流式 miss）**：
+
+    A 我们的 n_tokens-1   MEDIAN 414.2 tok/s (410.9-416.1) 15.38-15.58 ms/步  acc 89.7%  misses=0
+    B 上游 max(d.n_spec)  MEDIAN 417.1 tok/s (414.4-417.2) 15.34-15.44 ms/步  acc 89.7%  misses=0
+    C 硬编码 n_spec=0     MEDIAN 416.0 tok/s (415.0-418.3) 15.30-15.42 ms/步  acc 89.7%  misses=0
+
+C 在 8K 不崩，说明 246 节当时的 261 签名需要**提示超出 ring 的真流式**才显现（246 的测试提示长于常驻窗口）。
+
+**150K 编号任务真流式对照（exp4005.yaml：i8 KV / 327680 ctx / kv-streaming 65536 / kv-host 344064，
+按 lcz topic/4005 口径裁剪；ngram 只能落盘——本机 RAM 容不下 19 GiB 表，其余与帖一致）**：
+
+    B 上游表达式  MEDIAN 248.2 tok/s  14.3 ms/步  3.54 tok/步  misses≈2.0e5   <- 修复在场
+    C n_spec=0    MEDIAN  16.4 tok/s  215.5 ms/步 3.54 tok/步  misses=1.45e6  <- 修复缺席，wipe+整体重载
+
+C 每步把 ~9000 块的 union 从镜像拉回（1.45M 次 miss 计数），步耗放大 15 倍——这就是 246 的病，
+且**上游 `max(d.n_spec)` 表达式彻底治好它**（与 A 在 8K 完全等效）。
+
+**结论与处置**：
+1. 310 节「上游读错字段」作废。`e.produces_token && !e.is_prefill ? e.n_spec : 0` 在 DFlash2 verify 条目上取值 7，表达式正确。
+2. 我们的 `n_tokens-1` 变体在 prefill 分块条目上会把 max_spec 抬到 2047，是无谓的过声明；退役。
+3. 代码已改为上游原样（90be134，merge dcd9d90，已推 origin/main）。重建 main 版二进制后
+   门禁：det-check 6/6 同哈希 782BD37FD282D7C7（fixed/nonce 双臂），8K decode 523 tok/s。
+4. MTP 支线（曾计划用 mtp 容器对比表达式分歧）随结案取消——探针已直接给出 DFlash2 真值，无须 MTP 侧证。
+5. 与 lcz topic/4005 的数字对照：帖（Linux / 62 GiB RAM ngram=ram / i8 / ring 65536）编号任务
+   530/509/463（短/64K/250K）；本机（Windows / ngram=disk）同口径 150K = 248。差距主因是
+   ngram 落盘与平台差异，不影响本次 A/B 的有效性（A/B/C 同机同配置）。
