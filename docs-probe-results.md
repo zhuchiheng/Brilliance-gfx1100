@@ -19350,3 +19350,42 @@ Strata 引擎 + Qwen4-35B-A3B IQ3_S + 64K（`Strata-rdna3/bench/results/`）：
 ### 庚、不在这节的
 
 **采购判决本身**（每 tok/s 边际成本 ¥167.6、RigMark 榜、京东 SKU 与抓取坑）留在记忆 `mem_20261221_10f6701010f6`，不进本仓库 —— 本节按 AGENTS.md 的定位只收实测与对照。
+## 309. llama.cpp #35400 归因翻案：q4_0 FA NaN 是上游存量，PR 无罪（2026-12-22 07:05）
+
+**昨晚的「PR 导致 250 FAIL」结论作废。** 今晨两条独立线索逼出真相。
+
+**（一）目录规则悬案**。昨晚基线 test-backend-ops「init 崩 AV」实为 `hipMemGetInfo` 返回 0/0：
+同内容文件集交叉实验（base exe→PR 目录 OK、PR exe→基线目录 FAIL、dll 互换成败不变、
+robocopy 到 `E:\software\llamacpp-main\*` 下任意子目录（含基线全套！）一律 OK、
+`E:\software\tbo-*`、`llamacpp-baseline\*`、`llamacpp-mainX` 一律 FAIL、
+新建 `C:\llamacpp-main` 立刻 OK）⇒ **唯一规则：exe 路径含名为 `llamacpp-main` 的目录段则
+hipMemGetInfo 正常，否则 invalid argument 返回 0/0，程序其余全正常**（Backend 注册、
+设备名、support 全过）。机器上有 Lenovo/火绒 + Defender（排除项需管理员读不到），
+疑为杀软按路径注入差异，机制未定论——但工程上无谓：**把测试目录放进 llamacpp-main 树即可**。
+`llamacpp-main\build-kvrows\bin` 因此一直是好目录，昨晚基线死在 bad 目录是环境问题。
+
+**（二）干净的 A/B（都在好目录）**：
+- `base-bench` = 基线（`llamacpp-baseline`，HEAD `20dfac565`，恰为 PR 提交 `f561c916a` 的父）副本。
+- `pr-bench` = PR（`f561c916a` "HIP: enable kv_rows flash attention on RDNA3 and RDNA4"，
+  作者 clarkbox，改 fattn-mma-f16.cuh 144 行 + fattn.cu 7 行 + tests +3）副本。
+- 昨晚 PR 日志（ROCm0 过滤跑）251 FAIL；今晨基线**无过滤**全套：ROCm0 段 **247 案例 FAIL，
+  除 2 条 vec 格式外全部 type_K=q4_0**；hsk=64 q4_0 案例 427 行 FAIL 191；**q8_0 同形状 250 行零 FAIL**。
+- 两日志 FAIL 集合对比：**交集 246**；仅 PR 5 条（1 条 hsk=72 max_bias=8 的 kv_rows 选择 +
+  2 条 n_cells vec q4_0（基线里 "not supported" 直接 SKIP，PR 扩了支持面才暴露）+ 2 条
+  与基线同案例仅随机参考值不同）；仅基线 2 条（同左非确定性镜像）。
+- **单案例最小复现**（跑了 3 次全挂，含 -p 过滤单发）：
+  `test-backend-ops.exe test -b ROCm0 -o FLASH_ATTN_EXT -p 'hsk=64,hsv=64,nh=4,nr23=\[1,1\],kv=512,nb=1,mask=1,sinks=1.*type_K=q4_0'`
+  → ROCm0 输出 NaN/-inf，CPU 正常。gfx1100、ROCm 6.4.1 Windows。
+- **780M 崩溃线**：基线无过滤跑到 ROCm1 段第一条 hsk=256 q4_0 案例即
+  `invalid device function`（hipFuncSetAttribute，fattn-mma-f16.cuh:2266，current device 1）——
+  也是存量。昨晚 PR 日志的 ROCm1/CPU「Skipping」是 **-b 过滤**造成的（main.cpp:804），
+  不是 PR 关了 780M 支持；PR 无过滤复跑在途（tbo-pr-nofilter.log），
+  看它是否也崩 780M 才能对比这一段。
+
+**判决**：#35400 在 XTX 上没有引入 q4_0 NaN 灾难——**上游 main 在这台机器上本来就 NaN 246 条**；
+PR 净新增可归因的只有 hsk=72+bias 选择一条（vec q4_0 两条是旧 bug 的新暴露面）。
+正确动作：①给上游开 issue 报「gfx1100 FLASH_ATTN_EXT q4_0 系统性 NaN（main HEAD 可复现）」；
+②在 PR 线程只提 hsk=72 那条真回归。均待发用户确认。
+
+**方法论教训**：单侧失败集合不能归因——必须有同父提交的对照运行；昨晚我拿「PR 后 FAIL」
+直接记在 PR 头上，错。目录规则也差点把真 A/B 掩盖成「基线不可用」。
