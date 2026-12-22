@@ -1636,9 +1636,13 @@ std::string Engine::retune_check(const Config& next) const {
         return "--max-num-seqs " + std::to_string(next.max_seqs) + " is above the " +
                std::to_string(cfg_.max_seqs) + " sequence slots this load sized (lower is warm; "
                "higher needs a reload)";
-    /* --draft-depth adaptive: the rule's readback and events exist only if the load served it. */
+    /* --draft-depth adaptive: the rule's readback and events exist only if the load served it.
+     * A block drafter (DFlash2's coupled walk) is a load-served chain too (depth_rule_setup:186
+     * accepts it, :194 sets depth_block_), so its readback is equally warm-switchable; the check
+     * must mirror that, or a warm stop sweep is refused on a load that does have the rule. */
     if (next.draft_depth_adaptive) {
-        if (!mtp_couple_ || drafter_.kind != RAD_DRAFT_SERIAL)
+        const bool block_chain = drafter_.kind == RAD_DRAFT_BLOCK && !tree_;
+        if (!mtp_couple_ || (drafter_.kind != RAD_DRAFT_SERIAL && !block_chain))
             return "--draft-depth adaptive needs a coupled serial draft chain";
         if (!depth_rb_)
             return "--draft-depth adaptive: this load served the fixed chain, so the rule's readback "
