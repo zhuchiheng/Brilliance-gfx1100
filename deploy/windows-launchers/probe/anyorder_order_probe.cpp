@@ -212,8 +212,10 @@ int main(int argc, char** argv) {
     std::printf("  case 1 vs 0 : snap_done < nb only in 1 -> the flag drops the wait-for-completion.\n");
     std::printf("  case 2      : producer_done == nb -> a spinning consumer behind the producer\n");
     std::printf("                does not starve it.\n");
-    std::printf("  case 4      : timeout > 0 -> consumers that fill every CU slot starve a\n");
-    std::printf("                later producer. This is the shape chain must never create.\n");
+    std::printf("  case 4      : timeout == 0 and producer_done == nb -> consumers that fill\n");
+    std::printf("                every CU slot do NOT starve a later producer; the runtime still\n");
+    std::printf("                schedules it, forward progress holds. (The earlier \"timeout > 0\"\n");
+    std::printf("                hypothesis was tested across 4 rounds and disproved -- sec 291.)\n");
     std::printf("  case 5      : timeout == 0 and snap_done < nb -> chain's own shape is safe:\n");
     std::printf("                producer first, overlap at the tail, forward progress holds.\n");
 
