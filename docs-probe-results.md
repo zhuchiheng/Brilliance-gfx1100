@@ -19682,3 +19682,76 @@ tok/s 的高低完全由接受率决定，所以这张表要读 ms/step 那一�
 把三条写进脚本 = 「阶梯协议 v2」：钉死尾 + 预热到全命中 + cold/热分报。
 预期：长度效应从 3.4× 收到 <1.3×，那时 tok/s 列才可横比。
 **本节只落判据，未改脚本未重跑。**
+## 316. ② prefill/TTFT：热路径已平，冷路径 0.20 ms/tok，headroom 在 QSA（2026-12-22 23:34）
+
+**用户令**（m30662，verbatim）：「直接进 ② prefill/TTFT」。① 接受率已判负（深度旋钮全死，
+见 memory `mem_20261222_b523421dea1d`）。本节是 ②。引擎 PID 33332 全程未停。
+
+### 甲、TTFT 阶梯（协议 v2：钉死尾 + warm-to-full-hit + cold/hot 分报）
+
+`ttft_ladder.py`，语料 = lcz topics 拼接，尾缀钉死 1704 字符（~1200 tok），每档冷/热各一发：
+
+| prompt_n | cold ttft (ms) | cold pps | hot ttft (ms) | hot pps | hot cache |
+|---:|---:|---:|---:|---:|---:|
+| 7,031 | 1,765 | 3,986 | **459** | 6,420 | 4,096 FULL |
+| 26,551 | 4,253 | 5,281 | 1,314 | 6,644 | 22,528 FULL |
+| 53,589 | 5,315 | 5,461 | **418** | 5,763 | 51,200 FULL |
+| 109,567 | 12,174 | 4,797 | **535** | 5,875 | 106,496 FULL |
+| 223,484 | 24,806 | 4,636 | **465** | 5,062 | 221,184 FULL |
+| 280,562 | 12,122 | 4,907 | 753 | 5,563 | 276,480 FULL |
+| 336,023 | 13,835 | 4,161 | **491** | 4,660 | 333,824 FULL |
+| 342,209 | 2,578 | 3,281 | **485** | 4,851 | 339,968 FULL |
+
+**结论一：热 TTFT 与长度无关，恒 ~0.42-0.75 s。** prefix cache 全命中后，TTFT 只剩
+「读最后一个 chunk + 出首 token」的固定开销。1,314 ms 与 753 ms 两个点是预热瞬态
+（§315 判据 1 的「warm 只到填 cache 不到全命中」残留），其余六档全在 0.42-0.54 s 带内。
+**对 chat 用例（重复 prompt、prefix cache 命中），TTFT 已经不是问题。**
+
+### 乙、冷路径的真数（novel prefix，cache_n = 0）
+
+阶梯的「冷」其实被前档残留污染（342K 档 cache_n = 131,072）。真冷要 novel prefix：
+取语料 [700000:1270000] 字符段（阶梯没用过的切片）+ 同一钉死尾：
+
+```
+novel prompt 348,861 tok | TRUE-COLD prompt_ms 69,699  cache_n 0  pps 5,005  0.1998 ms/tok
+```
+
+**冷 prefill 边际成本 = 0.20 ms/tok（5,005 tok/s）。** 与阶梯各档的
+prompt_ms/(prompt_n) 一致（65K 档 0.184、262K 档 0.173、342K 档 0.174 ms/tok，
+都是「计算 portion / 计算 token」）。
+
+### 丙、与 §305 的 88.8 s 对账
+
+§305（L19135/L19167）记「400K prefill = 88.8 s，host-bound，24.4 s 空等」。那是
+**KV 流式时代**的数。§260 全驻留后（L14682）已降到 ~71 s。本节真冷实测 **69.7 s**
+（348,861 tok，含 1.42 char/tok 的语料差异）——**与 §260 后的 ~71 s 吻合**。
+所以 88.8 s 的「24.4 s 空等」已被全驻留吃掉，**prefill 的 host-bound 部分已消**。
+
+### 丁、剩余 headroom（§305 戊表里没测的）
+
+§305 戊表点名 prefill 侧三个存活者，本节核：
+
+| 存活者 | 状态 | 判决 |
+|---|---|---|
+| QSA exact-score 线程核（carnelian SCORES_THREAD，+22%@240K） | **未测 TTFT** | decode 端 qsa_score 只 3.8%，但 +22% 是 prompt-read 侧 ⇒ 值得 measure |
+| int8-HC 重展开（carnelian HC_REQ8） | §306 乙判 N/A | 宽流已 BF16，无重展开 |
+| Fused FP16 pair 扩展（gh 443409bd，TP +15..81%） | 未测 | 我方 1-GPU，+11..48% 是 TP 数 |
+
+**QSA 是唯一没测的。** 但它是 kernel 级工作（HIP port），不是配置旋钮。
+
+### 戊、结论
+
+**② prefill/TTFT 判负（配置层）**：热 TTFT 恒 ~0.5 s（prefix cache 已解决重复 prompt）；
+冷 TTFT 0.20 ms/tok 线性、400K = 69.7 s（与 §260 全驻留后的 ~71 s 吻合，88.8 s 的
+24.4 s 空等已消）。**剩余 headroom 只在 QSA kernel（+22%@240K 未测），不是配置问题。**
+与 ① 同构：**深度旋钮死、prefill 配置也死，剩下的都是 kernel 工作。**
+
+### 己、下一步候选
+
+1. **QSA exact-score 线程核 TTFT measure**（§305 戊表最后一个未测存活者）——kernel 级，med 成本。
+2. ③ 并发（max-num-seqs 8 的 kernel 布局约束，tid 4072 的「10/12 seq 报 dflash.draft_head.weight 双布局」那条线）。
+3. 翻 llama.cpp 旧账（q4_0 issue + PR #35400 评论）。
+
+脚本：`ttft_ladder.py`（阶梯）、`ttft_decomp.py`（冷/热分解）、`ttft_truecold2.py`（novel prefix 真冷）；
+日志 `ttft_ladder.log`。环境：python = `C:\Users\X\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe`；
+引擎 PID 33332 未停；yaml 无 draft-depth-stop 行（默认 0.85）。
