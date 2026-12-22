@@ -332,6 +332,9 @@ int r3d_rad_hc_project(const RadArgs* a, RadStream s);
 /* --- r3dh_qsa_score_bf16.hip (libhalo's kernel, r3dh_ renamed): the QSA indexer's block score. */
 int halo_rad_qsa_score(const RadArgs* a, RadStream s);
 
+/* --- r3d_qsa_work_bkey_tail_bf16.hip: fused QSA indexer key side (work list, block key, tail). */
+int r3d_rad_qsa_work_bkey_tail(const RadArgs* a, RadStream s);
+
 
 /* --- r3d_shapes.cpp --- */
 int r3d_shape_rmsnorm         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
@@ -339,6 +342,7 @@ int r3d_shape_hc_enter        (const RadParam* p, int n_p, int operand, RadOpdDe
 int r3d_shape_hc_write        (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_hc_project      (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_qsa_score       (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_qsa_work_bkey_tail(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_hc_read         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_hc_write_read   (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_mtp_enter       (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
