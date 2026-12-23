@@ -20344,3 +20344,14 @@ o.head_w 路径上。合并时两处都活着，语义就断了。
 2. **kernel 深度最高 = Clifford-Swartz**（裸机 ISA，83.5% GDDR6 roofline，DFlash2 draft -24.5%）；**最系统的论 = rdna3-fusions**（libr3d 69 vs libr4d 178 op family 的 fusion 深度缺口，直接打 Radiance）。两者都印证/延伸我们在做的 fusion 移植。
 3. **可迁移**：Clifford 的裸机 Wave32 WMMA（4.34× vs rocBLAS fallback）+ SWAR 符号解包（2.27×）+ 自复位原子退休（-400 launch/step）与我们 libr3d 同类；**rdna3-fusions 的「116 个 RDNA4-only fusion」清单 = 我们 §317/§320/§324 的下一步地图**（若要继续收 fusion，照单移植）。
 4. **无新的大杠杆**：所有同卡同模型引擎都用 DFlash2/MTP + 专家驻留 + KV 量化；差异化在 kernel 库深度（rdna3-fusions 明说）与 arch，不在缺某个 trick。与我们 Radiance = libr3d/libhalo fusion 路线一致。
+## §333 四引擎深入分析报告（2026-12-23）
+
+用户令（m32762）：rdna3-fusions / Clifford 裸机 Wave32 WMMA+SWAR+原子退休 / SmallTide 边生成边还 VRAM /
+nefon PHOTON prefill 深入分析。**独立报告 = `docs/four-engine-deep-dive-20261223.md`**（本节只留索引）。
+
+判决速览（全量见报告）：
+- **rdna3-fusions（0★）= 唯一真 drop-in**：同卡（7900 XTX gfx1100）+ 同模型容器（qwen4-35b-a3b-uncensored-iq4r-v4）+ 同引擎（Radiance 2.9.0，ABI v50）。116 个 RDNA4-only op family 的 14 条融合行（librhc 9 / libr3dmoe 4 / libr3dx 1+4 stub），kbench 2088/2088、worst rel_l2 3.442e-03。**融合行休眠**——graph-confirmed 我们这类模型每步发 ~243 hc + ~730 MoE 未融合 singles；端到端增益未测 ⇒ 廉价探针（编 3 .so + kbench + 查 graph 改指）。
+- **Clifford（2★）= 技术层全搬、数字不搬**（Plato-v4 IQ3_XXS、Linux 裸机、单模型引擎）：SWAR `v_mul_u32_u24(0x00204081)` 1 周期符号解包替 ~80 指令软件模拟（IQ3_S GU B=8 2.27×）；`retire_group_amd` 自复位 device-scope 原子 −227 graph nodes/step；`#pragma unroll 1` VGPR 节食（234→120 VGPR 0 spill，~2× wave 占用）；32×64 Wave32 WMMA 替 rocBLAS 标量 fallback 4.34×；T=1 dense 138.4 tok/s = 960 GB/s roofline 的 83.5%。我们动作 = 解包路径检查 + MoE/HC 内核 VGPR 审计 + last-block 原子退休模板。
+- **SmallTide（121★）= 政策层可搬、代码不可**（LIMITATIONS：gfx1100 编不过，RDNA4 WMMA only）：边生成边还 VRAM（DXGI/amdgpu sysfs 盯空闲 → mid-decode 缩/长专家池，0.44 s 还 ~4 GiB、0 NVMe 读）治我们 400K 边缘态 OOM；phase-aware 采样（think 0.9 / answer 0.6）= 零成本 serving A/B（GPQA +3.53%、停摆 −21%）。Qwen4 16 GB 卡 0.00% skipped 逐位=全驻留。
+- **nefon（45★）= prefill 侧学习对象**（同卡同模型，EXL3 4.0bpw ~30 GB 分层）：**PHOTON-DSA v3 = 层级 8× prefill 压缩**（精确前端/系统锚定 + Tri-Signal indexer + 自适应预算 72..120），实测 19,845 tok/s @142.6K（有损 6/6 Needle）；**无损冷 prefill 6,895.5 @255K vs 我们 5,005（§316）同量级**；`NEFON_HIP_FUSE_EPILOGUE` M=1 router+top8 & WHT128+gate_up 融合 −40 launches/step（与我们 M=1 同形状）；PrefixRingCache 0.31 ms 250K 热恢复。
+- **总判决**：现役 225-260 tok/s @400K 无替代理由；四家 = 下一批候选（①fusions 探针 ②Clifford 三审计 ③PHOTON 学习 ④SmallTide 政策笔记），全落既有队列纪律。
