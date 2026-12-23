@@ -20599,3 +20599,19 @@ rebuild-verify.log。用户指令原话：停+编+起应全在一个脚本。踩
 ⇒ 没有遗留 spill 目标。剩余 headroom 只有：(b) TTFT/prefill 88.8s（新 kernel 活——prefill 路径的 op 全是已有的，非 spill 修复）、清旧账、新方向、容量档（u2/u3 需 +32GB RAM）。
 
 **产物**：纯查，无构建。归属对账 = r3d_rows.cpp 注册表 + 各 arch 的 RAD_OP/ROW 引用 + qwen4exp_fp8.cpp / rad_qsa.h / rad_block_attn_gated_q.h 全文 grep。
+## 340. 旧账对账：§325 列表六条全部已收口（2026-12-23 傍晚，纯查）
+
+§325（line 20117）的「剩旧账」六条是**陈旧快照**——逐条对账，全部已在更早的节收口，无一流亡。§325 的列表本身没跟 §294/§303/§311/§328 对账，这里补上：
+
+| 旧账 | 收口处 | 结论 |
+|---|---|---|
+| docs §302 未写 | §302（line 18426） | 本身就是完整成节（「上游 12.20 巨提交 `0b50714` 的消费面判决：741 文件只有两条能用」），后续另节还补过它的两处判词修正（line 19030 起） |
+| C8 `--draft-depth-load` | §294（line 16931/17015） | **判负**：`max-num-seqs:1` 上结构性不可达——`draft_depth_load` 需 `draft_depth_adaptive` 且 `draft_depth_stat==0`（core/config.cpp:2342-2353），生产无该行 ⇒ 走默认 off |
+| ngroup=1 移植后实测接受率 | §303（line 18620/18807） | **判死**：本机跑 DFlash2（`n_taps=5`），MTP 头不进 declare，`ngroup` 字段从未发射；两臂 A/B（c12-ngroup-ab.log）MEDIAN 均 203.3 tok/s（逐位相同 ⇒ 接受率也相同）；分支 `exp/ngroup-20261220`（c05c77b）不合 main，留着 |
+| Strata-rdna3 两条 Windows 修复推 origin | §311（line 19857）+ 本次复核 | 已在 `mine/main`（zhuchiheng fork：`4e9c6a8a` dflash2.cpp unistd/fcntl 守卫 + `4bfe8e00` HIP clang `__shared__` alignas；`rev-list mine/main...HEAD = 0/0`）；origin=nicejunjie 落后 103/116 是上游漂移。**用户裁定不推 origin** |
+| llama.cpp q4_0 issue + PR #35400 评论 | §311（line 19847-19853） | **清**：归因评论已发 [#35400#issuecomment-7971216019]——q4_0 FA NaN 是上游存量（HEAD~1 基线无 kv_rows 改动，`FLASH_ATTN_EXT` 245 FAIL 全 `q4_0/q4_0`；PR 树 246 FAIL 同指纹；`MUL_MAT q4_0` 3663/3663 PASS ⇒ 隔离到 FA 路径的 q4_0 dequant）；canonical issue = **#35241**（已评论 #issuecomment-7971216855）。纠号：#35514 是 `LIGHTNING_INDEXER` 错号，kv_rows FA 真 PR = #35400（clarkbox，#33992 pepijndevos 的清理继任版）；我方分支 `exp/kvrows-rdna3-20261221` 从未开 PR |
+| mx1h 是否 land（§324） | §327/§328（commit adde1ca） | **已 land 但默认关**：qsa_score 拆头融合 bitwise 等价，端到端今日无增益（生产 M≈7 不过 M≤4 门），用户令默认 OFF |
+
+⇒ **旧账清零，无遗留动作。** 加上 §338/§339 的 kernel 侧收口（moe_iqr 0 spill、vsa_attn/halo_attn_dense off-path、spill 队列全空），本机对「400K>200tps」这条主线**已无未结项**；剩余全是可选方向（TTFT/prefill 88.8s、清账之外的新方向、u2/u3 容量档需 +32GB RAM）。
+
+**产物**：纯查，无构建。对账 = docs 各节交叉 grep（§294/§302/§303/§311/§325/§328）+ Strata-rdna3 `git rev-list` + GitHub API 核 PR/issue 号。
