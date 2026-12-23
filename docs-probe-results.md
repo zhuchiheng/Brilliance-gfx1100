@@ -20764,3 +20764,43 @@ tmp-dig-*-report.md）；m35016「好，逐个执行…重编/重启引擎要保
 - 七份报告 + 探针改动 + scratch 已 commit 964ceb6 并推 origin（166 文件）；
 - 本 §343 + fragW2 补丁另 commit。
 - 元结论不变：kernel 层不欠；剩余真杠杆只有 C8 接受率 + 已落的 fragW2 correctness。
+## §344 PR #52 修复（R3D_WIN_ROW 去重 + fp8 gqa 约束）+ #35137 核查（2026-12-23 23:49–23:56）
+
+**用户令（m35270）**：先把 PR #52 那 4 行修了 + 核 #35137。
+
+### 一、PR #52 两条（murillojndem，RX 7900 XT，上游 open PR）
+
+1. **R3D_WIN_ROW(128,8,i8kv) 去重**：`libr3d/r3d_rows.cpp` 原 4136 与 4138 两条逐字相同的
+   `R3D_WIN_ROW(128, 8, i8kv, i8, cWinH128G8I8, "int8 ...", r3d_shape_attn_paged_i8)`（4137 是
+   256/2 bf16，夹在中间）→ 删 4138。修后 4137-4140。
+2. **fp8 attention 加 gqa≤8 约束**：`cAttnFp8Decode[]` / `cAttnFp8Prefill[]` 补 `C_LE("gqa", 8)`
+   （bf16 行 `cAttnBf16Decode`/`cAttnBf16Prefill` 早已有）。Qwen4-35B-A3B gqa=2 不触发，但缺约束
+   是隐患（放宽 gqa 时会静默命中错误 row）。
+   PR #52 另两条：(3) rep2 test fix — fork 测试不测 rep2，无影响；(4) sample_topk_ab LP64 — fork
+   已覆盖（已是 long long）。
+
+### 二、三门验证（重编 libr3d + 重启）
+
+- 重编：停引擎 PID 67460 → ninja -C build-win\hip radiance_home/kernels/libr3d.dll（exit 0，
+  56,576,000B，23:51:00）→ 计划任务（Register-ScheduledTask cmd.exe `/c ""start-radiance-qwen4.bat" 8099 low detach"`）
+  → PID 67116 起（23:51:21），/v1/models 12s 就绪。
+- ① rad-kbench --op gemm_nt_q：**417 checked, 417 passed, 0 failed, 0 diverged**, worst rel_l2 3.442e-03。
+- ② det-check.ps1（8000/800×3）：fixed 3 发 + nonce 3 发全 **782BD37FD282D7C7**（len 3821），
+  decode deterministic + prefix-cache path reproduces；median decode 529.9 / 528.4 tok/s。
+- ③ 400K 速度（exp29-prod400k.ps1 默认语料）：5 发 median **134.4 tok/s**（122.3-134.8），
+  **15.87 ms/step**（对照 §342 前 15.84-16.4 同量级，无回退）；acc 16.2% 是该切片内容属性
+  （同配置换语料可到 42.5%=225 tok/s，§264 纪律）。kv_resident_blocks 0 / kv_stream_misses_total 0。
+
+### 三、#35137 回退核查（llama.cpp issue，open）
+
+- 该 issue 指的是 llama.cpp commit `d316259b1`（2026-12-15，「llama : share the compute buffers of
+  a draft context with its target」（#34202））在 2×7900 XTX 上把 decode 从 82.1 拖到 47.6（−42%），
+  last good b13335。
+- 核查本地三棵 llama.cpp 树：`llamacpp-main` HEAD f561c916a（12-20）**含** d316259b1（ancestor=0）；
+  `llamacpp-baseline` HEAD 20dfac565（12-21）**含** d316259b1（ancestor=0）；
+  `llamacpp-master-wt` HEAD 7a7142b20（12-04）**不含**（ancestor=1，早于该 commit）。
+  本地树另有 c000059b9（#34863 do not share compute buffers with split mode tensor）。
+- **对生产的结论**：生产引擎是 Brilliance/Radiance（自研 C++ 引擎，不用 llama.cpp），#35137 的回退
+  **不命中生产**。它只影响我们本地 llama.cpp 对照树（benchmark / KLD reference）——若用 llama.cpp
+  跑 7900 XTX 的双卡对照需要避开 d316259b1。Radiance 侧的 draft 是 DFlash2 block head
+  （rad_block_dflash2.h），无 ggml_backend_sched_share_buffers 这类共享；不存在同款回退。
