@@ -434,13 +434,13 @@ static int qsa_form_from_env() {
     return cached;
 }
 
-/* Set 0 to keep the fused matrix form at M <= 4: the mx1h split is the default there, and the
- * switch exists to A/B the two forms on the running engine (docs sec 324). */
+/* Off by default: the sec 327 engine A/B showed no end-to-end gain (400K 142.0 vs 142.4,
+ * 150K paired-flat), so 1 opts in via HALO_QSA_MX1H=1 to retest on a clean machine. */
 static int qsa_mx1h_from_env() {
     static int cached = -1;
     if (cached >= 0) return cached;
     const char* s = getenv("HALO_QSA_MX1H");
-    cached = s ? atoi(s) : 1;
+    cached = s ? atoi(s) : 0;
     return cached;
 }
 
@@ -560,6 +560,7 @@ static int halo_qsa_score_bf16_emit(long long q, long long bk, long long bt, lon
  * the arena fits every mx1h launch; a launch whose live shape does not fit, or whose params
  * say the form does not apply, takes the fused matrix form instead (the emit checks both). */
 extern "C" int64_t halo_qsa_score_scratch(const RadArgs* a) {
+    if (!qsa_mx1h_from_env()) return 0;             /* off: no planes, the fused form takes no scratch */
     const long long n      = halo_geti_or(a, "n", 0);
     const long long heads  = halo_geti_or(a, "heads", 0);
     const long long m      = halo_geti_or(a, "M", 0);

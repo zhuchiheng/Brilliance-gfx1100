@@ -20199,3 +20199,9 @@ o.head_w 路径上。合并时两处都活着，语义就断了。
 - 环境事故记录：约 12:24 起本机 400K warm 连坏（OFF×3、ON×1、以及 11:17 旧构建 c12 也 OOM），radiance.stderr 为 step loop out of memory；空机 FreePhys 只有 ~10.1 GB（进程合计 WS 11 GB，差额疑似驱动/驻留侧，反复 taskkill 重启后恶化）。12:19 那次成功说明 mx1h 构建本身能跑满 400K。⇒ 400K 精确 A/B 留给重启机器后的干净态；若仍无增益，把默认 env 改 0（保留 row+kernel，零显存代价）。
 - 65 MB scratch（6.55 MB×10 层）是从 elastic 池切的，400K 边缘态下值得警惕；若重启后 A/B 无增益，关默认即可全量回收。
 - 教训：env 变量只在进程启动注入（计划任务路径要写 _mx0.bat 包装：set HALO_QSA_MX1H=0 + call start-radiance-qwen4.bat）；taskkill 后必须等 >=20 s 再起新引擎，否则新引擎 plan 缩水（本次实测 n_ctx 从 409688 掉到 391556，warm 400K 直接 400/500）。
+
+## 328. mx1h 默认关（用户 2026-12-23 12:52 决定）
+
+- libhalo/halo_qsa_score_bf16.hip：qsa_mx1h_from_env 默认 1->0（HALO_QSA_MX1H=1 开回，复测姿势），halo_qsa_score_scratch 入口加 env 门（关 = 返回 0，10 层 ~65 MB planes 全回收）。重建 libr3d.dll 12:56:14。
+- 生产：计划任务 + start-radiance-qwen4.bat 拉起，PID 56420（12:56:31 起），12.8 s loaded / hold 22.24 GiB / sanity 233.9 tok/s，qsa_score 行照旧 resolve（avx + bf16 fused 形）。
+- §327 遗留复测不变：重启机器后 HALO_QSA_MX1H=1 跑 400K ON/OFF 各 5 发再定生死。
