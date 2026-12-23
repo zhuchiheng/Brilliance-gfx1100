@@ -20804,3 +20804,13 @@ tmp-dig-*-report.md）；m35016「好，逐个执行…重编/重启引擎要保
   **不命中生产**。它只影响我们本地 llama.cpp 对照树（benchmark / KLD reference）——若用 llama.cpp
   跑 7900 XTX 的双卡对照需要避开 d316259b1。Radiance 侧的 draft 是 DFlash2 block head
   （rad_block_dflash2.h），无 ggml_backend_sched_share_buffers 这类共享；不存在同款回退。
+
+### 四、语料纠正（m35340 用户指正后实测）
+
+**上文 134.4 tok/s 不能用**：exp29-prod400k.ps1 从 `E:\software\lcz-cache\topics` 动态拼语料（按文件名排序、取全量的
+尾段），而该目录今天 09:00 新增 6 个 `*-20261223.txt` 文件（446→452 文件，2,630,458→2,658,473 字符）。尾部 1200 token
+落到新文件上，接受率从上午的 55.2%（446 文件、268.2 tok/s）跌到 16.2%（452 文件）——纯语料切片效应（§264 纪律）。
+按「剔除 20261223 六个文件 = 复原上午 446 文件语料」重新跑（`exp29-prod400k-pinned.ps1`）：
+**MEDIAN 222.5 tok/s（214.4-222.8）| 15.98 ms/step | acc 41.5%** —— 与 §260 基线 225.0 / acc 42.5% 一致（同量级、
+同 16 ms/step）。**PR #52 修复后 400K 无回退，基线复现。**
+教训：exp29 的语料是活的（目录会增长），跑完必须核对日志里的 `corpus: N files` 行；跨日对比必须钉住同一份语料（pinned）。
