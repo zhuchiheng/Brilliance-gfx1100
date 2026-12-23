@@ -19968,3 +19968,77 @@ Windows 修复待推 origin」——实际已在 `mine/main`（zhuchiheng fork�
 - **B 可以叠在 A 上**：A 治 occupancy（VGPR），B 治 shuffle/LDS——机制互补，但先做哪个看实测。
 - 我的倾向：**先做 B 的 micro-probe**（把 QSAQUAD 逐字搬进现有探针加一行计时，零风险），
   若在我们形状上 ≥1.5× 就落 B，否则落 A。
+
+## 322. 更多引擎的新方案（2026-12-23，用户：「那也没多少收益，再去探寻github上更多引擎的新方案」）
+
+§321 的 A/B 都是 ≤2% 量级。这轮把 Strata / sglang / vLLM / hipEngine / Basalt / NInfer / RedStrata /
+hipfire / llama.cpp 的新动作全部过一遍，**结论先行：真正的大杠杆不在 QSA kernel 里，在 launch 融合族、
+draft-step 共享 top-k、和 prefill 的 WMMA 专家路径**。QSA 三件融合（§320/§321）在这个谱系里是最小的一档。
+
+### 一、sglang v0.5.15（[release](https://newreleases.io/project/github/sgl-project/sglang/release/v0.5.15)）—— 最值得抄的一族
+- **Indexer prologue fusion：12 kernels → 4，bs=1 decode ~8%**（#27705）。= 我们 bkey_tail 融合（3→1）的放大版：
+  整个 indexer prologue 一起融，不是只融三件。
+- **IndexShare MTP：跨 draft step 复用 indexer top-k，长文 draft-step 成本至多 −1.9×**（#29959/#29787/#29654）。
+  对我们直接相关：DFlash2 每个 draft step 是否重打分 QSA？若重打，共享 top-k 就是白捡的 1.9×。
+- **TopK V2：top-k 选择与 page-table transform 融合，runtime k ≤ 2048**（#30274/#26788）。我们 qsa_select
+  已产 page id，融掉 transform 再省一个 launch。
+- **Spec V2：CUDA-graphable DSA draft-extend，去 D2H/H2D sync，fused metadata，e2e +11%**（#29413 等）。
+- 其它：FlashKDA prefill（safe-gate KDA）、ReplaySSM buffered decode、FlashInfer A2A routed MoE、
+  DS-V4 FlashMLA sparse prefill 默认开（长文 +10%）、non-paged indexer 长文 prefill（+5% e2e）。
+
+### 二、Strata PR #10687（vletu-ghub，closed 未合，2026-12-20，[PR](https://github.com/Niko1221/Strata/pull/10687)）—— 同卡（7900 XTX）prefill 5.4×
+- NemoChonk 95B-A7B 在 gfx11 上 baseline pp 454.7 → **2,438.8 tok/s（121K prompt，5.4×）**，decode 持平（64.3→62.5）。
+- 内容：gfx11 Wave32 BF16 WMMA grouped experts + 更快 HIP MQA prefill + **gfx11 DSA indexer WMMA scorer** +
+  **deterministic three-pass radix top-k** + 独立 cold-expert stream（registered host-memory DMA）。
+- 坑：baseline 是 stock v0.2.36.1 `--chunk 1024` + cold-expert GPU prefill auto-off；candidate `--chunk 8192` +
+  `STRATA_PCIE_COLD_PREFILL=1` ⇒ 5.4× 里混了配置。单跑 A/B 非 ABBA。相关讨论 #10287。
+- 对我们的映射：prefill 端我们已 5,005 tok/s 真冷（§316）/ Ben Lee 同引擎 8K 7,260 ⇒ **我们不缺 prefill**；
+  可抄的是 radix top-k 的确定性（替代我们的有序和+填充）与 indexer WMMA scorer 的门控写法。
+
+### 三、vLLM / sglang 的 top-k 确定性（tie 治理）
+- vLLM `sparse_attn_indexer.py`：三个 CUDA top-k 核都用 smem atomics 解 tie ⇒ **tie plateau 上选中集与顺序逐 run 变**；
+  ReLU-DSA 分数使 exact-0.0 plateau 常态化。修法 = per-row batch-invariant 路径（只依赖本行内容，tie 按列升序）。
+- sglang PR #31115（zkyue）：opt-in 确定性 CuTe-DSL DSA top-k（SM90/SM100），附 0.0-plateau 结构研究 + scan-emit 优化。
+- 我们的 §21 tie 关切同源；候选修法 = per-row invariant（便宜）或 radix 三遍（Strata）。
+
+### 四、hipEngine（shisa-ai，[PLAN.md](https://github.com/shisa-ai/hipEngine)）—— RDNA3 专用，decode attention 家族
+- `paged_attn_decode.hip` 13 核家族（4K/8K 变体、split-K、context-tensor、warp-cooperative、GQA、int8、split-K reduce/gate）：
+  长文比 SDPA **+12–62%；+33% @32K（warp）；+20% @128K（V-loop）；+11% 长文 GQA**。
+- 三个 HIP profile 抄 nano-vllm-amd：`-mllvm -amdgpu-unroll-threshold-local=600` + `-mcumode`（wave32）。
+- 谱系表（LoC 当复杂度代理）：llama.cpp 在 W7900 **Vulkan 赢 HIP 因 workgroup 形状**（64-thread wave64 单行 vs
+  256-thread 8-wave32）；HIP ~1600 dispatches/token。多 GPU = TP/PP/EP 走 rccl，**核零改**。
+- 对我们的映射：warp-cooperative / V-loop 是长文 decode 的形状技巧；我们已全驻留+断崖消失，靶不在这里。
+
+### 五、Basalt 0.7.0 + NInfer + fcys 私有引擎（N 卡侧参照系）
+- Basalt 0.7.0（[release](https://newreleases.io/project/github/jesdga95/basalt/release/v0.7.0)）：Qwen4-35B-A3B pack
+  **34.4 GB**（int8 dense + int8 head，每行一个 FP32 scale）。社区 bench：RTX 5080 Laptop decode 429 / prose 216.8 /
+  conv 266.6 / struct 563.3，accept 65.7%/94.5%。
+- 4090D 48G + Basalt-rtx40 MXFP8：**prefill 破万、decode 峰值破 550、平均 ~300-400**（要 nv-uefi-unlocker 解锁算力）
+  （tid 4061 @5138）。NInfer-all + FP8 专家全驻留：128K decode 178.5 / 512K 126.4，三路并发 163-242 t/s 无阻塞。
+- fcys 私有引擎（W7900/R9700，tid 4061）：W7900 双卡 C32 **1300+**、prefill 10000+、双 R9700 prefill 18000+、
+  1M prefill 7600+。**量化方案值得记**：主干 IQ8R = `w8a8_fwht128`（int8 权重 + 每 256 列 fp16 scale +
+  **FWHT-128 旋转激活**，走原生 INT8 WMMA `v_wmma_i32_16x16x16_iu8`）；路由专家 MXFP4（E2M1+E8M0，每 32 元素 scale）
+  内核对齐 INT8 WMMA；KV FP8 E4M3 `fp8_ds`（每 128 宽一组 F32 scale，head_dim 256 ⇒ 每 token 2 组）。
+- hipfire docs 同向：kv_cache 有 **fwht4/fwht3/fwht2** 档、state_quant `q8_ef`（Flash-Next 专属）。
+  ⇒ **FWHT 旋转是两家族共同的低 bit 除 outlier 手法**——我们 u2/u3 档的真伤就是 outlier，候选。
+
+### 六、lcz.me 社区（446→452 帖，12-23 增量 6 帖已缓存）
+- **tid 4097/4112（Ben Lee 双卡篇三四）**：单卡 Radiance 2.10.1 + Qwen4-35B-A3B-UC IQ4R-V4、INT8 KV、DFlash2 depth 7、
+  自适应窗口、ngram 在 RAM、`kv-resident 65536 + kv-host-tokens 1064960`：**prefill 7260/6864/6553/4198（8K/128K/256K/1M）、
+  中文 decode 147/143/146/66、代码 221/247/224/118、连续编号 548/523/498/204（8K 编号草稿接受率 ~98%）**；
+  1M TTFT 248 s、显存峰值 23,480 MiB。**异构双模型各卡一个：同跑 decode 中位 −2.0% / +0.2%，2.5 h 276 任务全完成**
+  ⇒ 双卡的现实用法是「一卡一模型」，不是 TP。**Radiance 2.12.0 已支持双卡 TP2**（IQ8R 1M 输入、双并发 256K×2）。
+- **tid 4074（火山岛挑战）**：radiance **2.11.0 在 R9700 gfx1201** 跑通（伊明，OpenCode，~3 min / 单消息 ≈47 s）；
+  strata-rdna3 7900xtx + Q8_K-XL + 256K + KV Q8_0 + High = 7 min 27 s。⇒ gfx1201 与 gfx1100 双 arch 都有社区在跑。
+- **tid 4061 续**：RedStrata（dai8647/RedStrata 的 strata-nemochonk，ROCm 7.2.1 原生 HIP，仅改 1 行 CMake 宏）在
+  7900 XTX 上 decode 47.7-65.3 = llama.cpp ROCm 的 1.9-2.4×；prefill 固定 ~415 t/s 是短板。
+
+### 七、排序（可搬性 × 收益）
+1. **sglang IndexShare：draft step 共享 top-k**（长文 draft-step −1.9×）——先查我们 DFlash2 draft path 是否每步重打分；
+   若是，这是本轮最大的白捡杠杆。
+2. **sglang Indexer prologue fusion 12→4（~8% decode）**——bkey_tail 的放大版；要重排整个 prologue，≈ 数天。
+3. **FWHT 旋转进低 bit 档**（fcys w8a8_fwht128 + hipfire fwht*）——治 u2/u3 的 outlier 真伤，质量杠杆非速度杠杆。
+4. **radix / per-row invariant top-k**（Strata #10687 + vLLM + sglang #31115 三家同向）——治 §21 tie 不确定性，便宜。
+5. **TopK+page-table transform 融合**（sglang TopK V2）——省一个 launch，小。
+6. hipEngine warp/V-loop、llama.cpp localai patch 0041（RDNA3.5 无 GQA masked FA 走 WMMA）——形状技巧，我们靶不在此。
+**判语：QSA 三件融合在这个谱系里是最小档（≤2%）；真正值得动的是 1 和 2，以及把 FWHT 当低 bit 的质量杠杆。**
