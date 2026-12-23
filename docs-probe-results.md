@@ -20310,3 +20310,37 @@ o.head_w 路径上。合并时两处都活着，语义就断了。
 3. **PrefixRingCache 热恢复（nefon 0.31 ms）+ KVarN KV（k4v2/k4v4）**——更细的上下文切换/KV 方案。我们 prefix-cache 热 TTFT 0.42-0.54 s、KV 菜单 bf16|i8|i6r|i4r|fp8。⇒ 记录，非靶。
 
 **净结论**：全域普查没有翻出「我们缺的大 kernel」。nefon（同卡 HIP）与 ruby-gfx906/SmallTide（AMD）反而**印证**我们的 kernel 集（fused GDN、split-K attn、MTP/DFlash2、专家驻留、prefix cache）是当代主流形态。与 §322/§323/§329/§330 一致：**kernel 家族没有大杠杆，剩下的都是配置/采纳/质量杠杆。**
+## 332. 同卡同模型筛选（2026-12-23 13:40 用户令：「筛选出同卡同模型的」；§331 的子集）
+
+筛法定死：**RX 7900 XTX（gfx1100）+ Qwen4-35B-A3B**。GitHub repo search 三组（`gfx1100 qwen4` / `"7900 XTX" qwen4` / `rdna3 qwen4 35b`）共 ~50 命中，去掉 arch 变体（gfx906/RDNA4/Metal/BC-250/手机）与纯打包器，剩下面这些。**关键背景：我们的引擎就是 Radiance，而 rdna3-fusions / syhu-cell / gemmt 都是打 Radiance 的**——所以这一栏里「同族」和「竞品」混在一起。
+
+### A. 独立引擎（真 comparable，按 kernel 深度 / 星数排）
+
+| 引擎 | 栈 | 同卡同模型关键数 | 可迁移点 |
+|---|---|---|---|
+| **Clifford-Swartz/qwen4-radeon-500-tok-sec**（2★） | 裸机 ROCm 7.14/LLVM23 HIP + **RDNA3 ISA**，Linux | HumanEval-164 DFLASH2 **525.7 avg/599.0 peak（92.68% pass@1）**；HYBRID 934.6 peak；冷 prefill 5,491；**NOSPEC 单流 138.4 = 960 GB/s GDDR6 roofline 的 83.5%**；100% 0-DIFF lossless | **kernel 深度最高**：裸机 32×64 Wave32 WMMA（比 rocBLAS 标量 fallback 快 **4.34×**）、1-cycle `v_mul_u32_u24` SWAR 符号解包（IQ3_S **2.27×**）、自复位原子退休消 **~400+ launch/step**、DFlash2 draft **-24.5%（1.606→1.290 ms）**、40× MoE T=8 3.918→3.424 ms；RAM-only gfx1100 ISA forge |
+| **catonooka/nefon**（45★） | CUDA+HIP 全引擎，单 24 GB，零 Python | PHOTON prefill 19,845 @142.6K；无损冷 prefill 6,895 @255K；单流投机 decode 265.8（HIP，MTP k=3）；连续批 555.2（`--max-batch 8`）；PrefixRingCache 热恢复 0.31 ms/250K | PHOTON prefill、3 层 offload、KVarN KV（§331 已详） |
+| **Maggus407/Crimson**（56★） | **Rust + Vulkan**，Linux | **全专家在 VRAM ~300 tok/s**（128K/256K）；code guide（19.5K 入）**323.5 tok/s**、prefill 5,143、first output 3.80 s；Reasoning 301.4、Copy 285.3；最高 1M ctx（experimental，256K 保 61,440 attention 位） | 全专家驻留下的 300 tok/s 锚点；Vulkan 路线 |
+| **kazuho/citri**（67★） | **Vulkan**（llama.cpp + LangFix 钉版基座），RubyGems 分发 | GSQ-RCO-IQ3_XXS + DFlash2 默认开：English decode 178（DFlash2 **232**）/ Python 170（DFlash2 **304**），prefill 4,568，256K ctx | llama.cpp 基座 + DFlash2 的同卡基线 |
+| **Cedriceuh/freetoken-rdna3**（29★） | ROCm（FreeToken MoE 调校） | 专家在 RAM + GPU 留热点，双不等卡分担，262k/1M ctx；Qwen4 NVFP4 47 GB | 专家-RAM 分层 + 双卡分担 |
+| 小引擎 | 各异 | nerdrx/NeuraliX（standalone C++20/HIP 零 llama.cpp 依赖）、thiefyzheng/scoria（lean HIP）、Chromadera/ember（C++20/HIP RDNA3/3.5/4）、NemoNobody/seppia-hip（seppia HIP 移植，512k ctx + native MTP，experimental）、victoralcazardev/rx7900xtx-local-llm（AMD-XTX-Qwen4-Engine SC117，360K ctx，decode 179-260，prefill 4.1-4.3K 到 337K，2.5 GiB free，「Avalon rollback」）、jarojarojaro-jaro/7900-xtx（code 386 tok/s） | 多为 lean/移植，无独有杠杆 |
+
+### B. kernel 库缺口论（直接打 Radiance = 打我们）
+
+**nerdrx/rdna3-fusions（0★）—— 「把 116 个 RDNA4-only fusion 移植到 RDNA3 给 Radiance」。**
+- Radiance 的 RDNA4 库（`libr4d`）出 **178 个 op family**；RDNA3 库（`libr3d`，gfx110x 唯一 device lib）只出 **69**。`docs/KERNELS.md` 说 libr3d 是「libhalo 的 RDNA3.5 WMMA lib 移植」⇒ 更薄。**116 个 op family 有 RDNA4 无 RDNA3**，且不是边角料——全是给 hyper-connection / gated-residual MoE（qwen4、GLM、Flash-Next）写的**单 launch fusion**。
+- 后果（原话）：**更弱的 RDNA4 卡在这些模型上跑赢 7900 XTX**——不是硅（带宽/CU/TFLOPS）而是**每 arch 的 kernel 库深度**不同；fusion op 在 RDNA3 上也发，只是 RDNA3 级 fusion 深度（更多 launch、更少融合）。
+- 目标模型 = `qwen4-35b-a3b-uncensored-iq4r-v4`（**我们的模型**），~311 tok/s decode。做法 = drop-in `.so` kernel plugin（stable C ABI，`docs/PLUGIN.md`）让 Radiance 在 gfx1100 上加载、不重编引擎，赢家再 merge 进 libr3d。
+- ⇒ **这就是我们 §317/§320/§324（bkey_tail 移植、mx1h+reduce）fusion 工作的系统化地图**：它把「libr3d 缺哪 116 个 fusion」列成了清单。
+
+### C. Radiance / Strata / llama.cpp fork + recipe（同卡同模型）
+- **Radiance fork**：syhu-cell/radiance（2.6.0 RDNA3 移植，300K prefill 5,636 / decode 136-139）、gemmt/radiance-fork-RDNA3（2.6.0，320K ctx，bs4 kernel macro guard fix）。
+- **Strata-rdna3 recipe**（Strata 是 gfx1100 fork，跑 Qwen4）：yoruraven（UD-IQ4_XS+DFlash2，prefill ~5,400 / **decode ~267 EN/CODE mean**，262K）、kiiiyooo666/Qwen4-7900XTX-Strata-Patch（Strata 0.1.76 320K，**MTP1 291.11 / DFlash2 335.95**）、Sikianri（210.18 Strata HIP/DFlash2）、abddba1313-art（Strata 0.1.73 PR#7774，4,733 prefill 47K，fused FP16 tensor-core experts）、Foxfire1st（GSQ-RCO IQ3_XXS，**448K all-VRAM**，215-295 MTP）、bigbrid2023（tuning kit + OCuLink 诊断）。
+- **llama.cpp fork**：twystycz/llama.cpp-beta-wave32（RDNA3 Wave32 ROCm/HIP，Qwen4+Muse，DFlash-2，1M ctx）、Theblackcat98/rdna3-qwen4-opt（7900 XT Vulkan kernel opt + graph fusion）、22Caught/llama.cpp-rdna3-qwen4。
+- **其它同卡**：kkomia/rx7900xt（7900 XT 20GB，int8 KV + 524288 ctx，~160 tok/s）、znwang-gpu/hip-rdna（Wave32 HIP kernel，121.41 tok/s pure PyTorch）、Oskis-Poskis/mad-chonk（Vulkan）、wiersbitzki/loom、luochenyi2025（IQ4_XS 262K MTP spec=2）、kisentech（双 RDNA3/4 无 P2P）、zelo533/radeon-ultra-engine（Vulkan RADV，7900 XT）、hfan95091/Aether（8060S+7800XT 异构）、yoboyong / loki-101-11 / SaedestOne（部署/benchmark）。
+
+### 判决（筛选后的净结论）
+1. **速度带**：同卡同模型 + DFlash2/MTP，decode 落在 **~140-340 tok/s**（citri 178-304 / Crimson ~300 / yoruraven 267 / rdna3-fusions 311 / kiiiyooo666 291-336 / Strata recipes 210-295 / nefon 266 / syhu-radiance 136 / avalon 112-151 / Clifford NOSPEC 138）。Clifford 的 525-599 与 kiiiyooo666 的 336 是 HumanEval/短上下文高接受率的峰值，非 400K 长文。**我们 400K 225-260、8K 编号 505-525 正落在这个带里，不落后。**
+2. **kernel 深度最高 = Clifford-Swartz**（裸机 ISA，83.5% GDDR6 roofline，DFlash2 draft -24.5%）；**最系统的论 = rdna3-fusions**（libr3d 69 vs libr4d 178 op family 的 fusion 深度缺口，直接打 Radiance）。两者都印证/延伸我们在做的 fusion 移植。
+3. **可迁移**：Clifford 的裸机 Wave32 WMMA（4.34× vs rocBLAS fallback）+ SWAR 符号解包（2.27×）+ 自复位原子退休（-400 launch/step）与我们 libr3d 同类；**rdna3-fusions 的「116 个 RDNA4-only fusion」清单 = 我们 §317/§320/§324 的下一步地图**（若要继续收 fusion，照单移植）。
+4. **无新的大杠杆**：所有同卡同模型引擎都用 DFlash2/MTP + 专家驻留 + KV 量化；差异化在 kernel 库深度（rdna3-fusions 明说）与 arch，不在缺某个 trick。与我们 Radiance = libr3d/libhalo fusion 路线一致。
