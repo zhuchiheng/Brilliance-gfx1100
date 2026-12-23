@@ -20551,3 +20551,27 @@ rebuild-verify.log。用户指令原话：停+编+起应全在一个脚本。踩
 
 **表外目标剩余**：vsa_attn 436 spill、halo_attn_dense 100-134 spill（§336 手法同款可复用，
 生产是否在路径上待查——两者都不在 400K 画像前十）。
+## 338. 生产 moe 核定钉：trellis u4-mad 走 moe_iqr_kernel，decode+prefill 全 0 spill（2026-12-23 傍晚，纯查）
+
+**触发**：用户令「查一下生产命中哪个 moe_gemm_q 实例，代码都不要动，纯查」（承 §337 spill 普查）。
+
+**结论**：400K 画像里 24% 的「moe_gemm_q」op 跑的是 **moe_iqr_kernel**（libr3d/r3dh_moe_gemm_iqr.hip:554），不是会溢出的 W4A8 kernel `moe_gemm_q_kernel`（r3dh_moe_gemm_q.hip:1078）。moe_iqr_kernel 所有实例 **0 vspill / 0 sspill / 0 private segment**。
+
+**证据链**：
+
+1. **容器专家 dtype**（rad-info -v，E:\software\models\df2\df2-container.rad）：
+   `blk.*.ffn_gate_up_exps.*.weight = trellis:codes=u4[1x1], scale=f32[1x*], trellis=i8{65536x1}, trellis.mad=u32{2x1}, scale.col=f32[*x128]/fwht128`
+   （recipe：`gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128/256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01`）= IQ4R-V4 GPTQ-trellis-mad u4。共享专家 ffn_gate_up_shexp = `i8*bf16[1x128]/fwht128`（i8a8h）。几何 n_expert=256 / top-8 / shared=1 / n_embd=2048 / n_ff=512。
+
+2. **op「moe_gemm_q」下挂多 impl，按 dtype 选**（gen_rows.cpp:1773 `ROW_DEV_NOTUNE("gen_moe_gemm_iqr","moe_gemm_q","moe",…)`；halo_rows.cpp:4399-4441 moe_gemm_mxfp4a8 / fp8a8 / w4a8 / i8a8 + _mod4）：
+   - trellis u4-mad（本容器）→ `gen_moe_gemm_iqr` → **moe_iqr_kernel**。门控 r3dh_moe_gemm_iqr.hip:244 `static_assert(D::MAD && F::SC==kRowF32 && F::LRB==0)`、:665 `(kind!=kTrellisMad || scale!=kRowF32 || lrb!=0 || lrun<4)` 全中（trellis.mad、scale=f32[1x*]=kRowF32、lrun=15）。
+   - w4a8 → `moe_gemm_w4a8`（halo_rows.cpp:4417）→ moe_gemm_q_kernel。**本容器无 w4a8 专家 ⇒ 不触发**。
+   - §49/§50（12-14）入口标记实测已证：8K 跑一次日志 `[moe which] moe_gemm_iqr ENTERED (dtype=i8a8h)`。
+
+3. **spill 实测**（生产 dll build-win\hip\radiance_home\kernels\libr3d.dll 的 code object notes；llvm-readobj --offloading 切 ELF 再 --notes）：
+   - moe_iqr_kernel 全部实例 `vgpr_spill_count=0 / sgpr_spill_count=0 / private_segment_fixed_size=0`；VGPR 158-241（<256 上限）。
+   - decode 形（map=true，Lb1，run-aware，r4dchain/HaloUnchained）VGPR 233-241；prefill 形（map=false，Lb0）VGPR 158-182。**全 0 spill**。
+
+**修正 §337 前 spill 普查口径**：之前「prefill 92 vspill」是 moe_gemm_q_kernel（W4A8 kernel）dn_wide 形（r3dh_moe_gemm_q.hip:1570 `<W4,false,8,4,2,128,4,2>`，W4=3）的实例——只在 w4a8 dtype 专家触发，本容器没有，编译进 dll 但不在生产路径。生产真点的 moe 核 decode+prefill 都干净。
+
+**含义**：400K moe 路径（decode 24% + prefill）整条 0 spill，寄存器压力非瓶颈；瓶颈仍是 IQR 解码指令数（§49/§50：成本在解码不在读）+ 接受率。gdn_recurrent ≤16 vspill 是线性注意力另一回事（量级小）。
