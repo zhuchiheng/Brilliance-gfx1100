@@ -20071,3 +20071,27 @@ draft-step 共享 top-k、和 prefill 的 WMMA 专家路径**。QSA 三件融合
 
 ⇒ **修正 §322 第 6 条**「移植 ≈ 半天、死 kernel」：那是 fork（fork-a935 ref）的状态；HEAD 已注册+门控+实测。
 ⇒ 真正开放：⑤ 的 A/B 决策、③ 的 FWHT 采纳（质量）、旧账（§302/C8/ngroup=1/Strata-rdna3 推送/llama.cpp issue）。
+
+## 324. ⑤ 的 A/B 判决：QSAQUAD 出局，mx1h+reduce 是 decode 赢家（2026-12-23，复跑探针）
+
+`qsa_score_probe.exe` 复跑（引擎共驻，23.84 GiB free）三形态对照，decode M=4 / nb=100355：
+
+```
+ceiling   0.914 ms best  (674 GB/s)
+mx        0.131 ms best  (195 GB/s)   <- 生产形态（HEADS=4 常驻 WMMA）
+mx1h      0.101 ms best  (254 GB/s)   <- HEADS=1 + grid.z=head + 4 plane + 有序 reduce
+scalar    0.430 ms best  ( 60 GB/s)   <- = QSA_QUAD（Strata block_scores_rows 的 reduce-SCATTER）
+CHECK mx1h+reduce vs mx: 0/256 bitwise mismatch（确定性成立）
+CHECK scalar vs mx: 117/256 last-bit 差异（标量形态预测内）
+verify M=8: mx 0.111 median | mx1h 0.154（输）| scalar 0.867
+prefill M=64/256/2048: mx 赢（mx1h 输在 plane 写流量；scalar 最差）
+```
+
+**判决**：
+- **QSAQUAD（scalar reduce-SCATTER）= 出局**。它在 decode M=4 比 mx1h 慢 4.3×、比 mx 慢 3.3×，每个形态都最差。§322 记的「+1.6–2.2% 潜力」是相对 **Strata 自己的 multi-shuffle baseline**，不是相对我们的 WMMA 矩阵形态；在 gfx1100 上 WMMA 已经赢它。
+- **mx1h+reduce = decode M≤4 的赢家**（1.30× vs mx，bitwise 等价 ⇒ 不翻 qsa_select 的 exact tie），但 M=8 与 prefill 都输 ⇒ **land 规则 = M≤4 且 n==128 且 heads==4 用 mx1h+reduce，否则 mx**。
+- 端到端：qsa_score 占 decode step 3.8%，mx1h 1.30× ⇒ ~+1.1% step（§322 记的 +0.8% 同量级）。
+
+**mx1h 尚未 land**：生产 `halo_qsa_score_bf16.hip` 的矩阵形态是 `qsa_score_mx_kernel<HEADS=4>`（RAD_QSA_MX dispatch，:440），无 head-split 路径。land 需要 = HEADS=1 变体写 plane（不乘 inv）+ `qsa_score_reduce_kernel`（探针 :241-252 已有，plane 存 relu 和、reduce 里 `s*=inv`、-INFINITY 传播）+ M≤4 dispatch + 一个 4×out 的 plane scratch + 停引擎重编 libr3d.dll。**边际（+0.8~1.1%）但 bitwise 安全，可做可不做，待用户点头。**
+
+⇒ ⑤ 收口。队列只剩 ③（FWHT u2/u3 采纳评估）。
