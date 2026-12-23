@@ -20814,3 +20814,34 @@ tmp-dig-*-report.md）；m35016「好，逐个执行…重编/重启引擎要保
 **MEDIAN 222.5 tok/s（214.4-222.8）| 15.98 ms/step | acc 41.5%** —— 与 §260 基线 225.0 / acc 42.5% 一致（同量级、
 同 16 ms/step）。**PR #52 修复后 400K 无回退，基线复现。**
 教训：exp29 的语料是活的（目录会增长），跑完必须核对日志里的 `corpus: N files` 行；跨日对比必须钉住同一份语料（pinned）。
+
+## §345 二轮全网扫描七报告收口 + logits_verify 证伪 + i8 WMMA 残留问题（2026-12-24 00:00–02:50）
+
+用户令「不至于。再去扫github。」→ 七份扫描报告全部落盘（tmp-scan-upstream-brilliance.md / tmp-scan-github-broad.md / tmp-scan-llamacpp-rdna3.md / tmp-scan-stew675.md / tmp-scan-new-engines.md / tmp-scan-radiance-lineage.md / tmp-scan-strata-okyloom.md，细节读文件，本节只录判决）。
+
+### 一、判决汇总：本轮对 decode 侧**新增可搬项 = 0**
+
+- 上游 adamczhang/Brilliance：12-22 后零新工作；v2.13.0（fdf733d9）libr3d 净增 +2,186 行，gfx1100 decode 相关只有 logits_verify 一条（见下，证伪）。v2.12.1 纯加固零性能。不要整包 merge（ABI 52→53 会冲掉 fork 40+ 行）。
+- llama.cpp：RDNA3 无新 kernel；#35514 仍 open 0 评论；#35137（双卡 share_buffers 回退）不命中生产（我们是自研引擎），只影响本地 llama.cpp 对照树（避开 d316259b1）。
+- stew675/llama-cpp-rdna-boosts（630★）：是 llama.cpp 补丁栈非独立引擎。唯一候选 r598「p_cum 累计概率早停」≈ 我们已有 --draft-depth adaptive（config.cpp:1426），先例「rule 不触发」判负；阈值 0.3 可再扫但优先级低。ternary TQ1_0/TQ2_0 是普通三值非 trellis，不可替代 IQ4R。
+- marbink/xtx 7668 prefill = UD-IQ3_XXS 口径（比我们少 1.4-1.7× 字节），真信号只是同权重对 llama.cpp 2.6-3×；遗留 = prefill kernel 差异表（半天，预期「差距由字节解释」）。
+- cennac/Strata-rdna3：非 GitHub fork（手工移植 nicejunjie 血统，main 已到上游 v0.2.40）。带走三件**方法论**：①窗口分解「每窗口固定开销≈目标模型一步，每多验证一行 ~1ms」；②节点价钱标定法（每层加空内核 ≈2.8µs/节点）；③负面清单：STRATA_TSUM=1 加载即 SIGABRT、STRATA_GR_FUSED 绝不能设（哪怕置 0）、超 8 行窗口验证不精确偏离贪心、LFUSE 牺牲代码接受率、上游 w64 路由在 XTX 非确定（801 例 25 败）、新 MTP 头只有 DFlash2 一半、DFlash2 窗口 8/置信 0.35 已最优。唯一新内核 gr_upmix 64×64 是 prefill 侧，我们同类已有。
+- tzivaeris/okyloom：llama.cpp b13595 + prompt-lookup 草稿，35B 只有 89 tok/s（我们 225），机制全为「超卡模型」设计，不搬。
+- radiance-omni v3.1.0：分发/UX fork，libr3d 零改动；可搬仅配置级 ngram-placement: disk。TP4-Lab 434.9 = 4×gfx1201+MTP-11 口径不可比；#1680 --prefill-staging 仍 Open，未进 2.13.0 也未进我们 fork，host-tiered 专家场景专属，我们不适用。
+
+### 二、logits_gemm_bf16_verify 证伪（子代理判「值得搬」，本会话复核推翻）
+
+子代理（scan-radiance-lineage）推荐搬上游 2.13.0 新行 `logits_gemm_bf16_verify`（r3d_logits_verify_bf16.hip，band M 2..16、n_vocab≥65536，权重一次读）。复核证据链推翻：
+
+1. **dtype 不命中**：生产启动日志（radiance.stderr.log，PID 67116）`M <= 8 (#1420) 与 M <= 7 (#1562) 都 -> logits_gemm_i8 (prio 60)`——lm_head 在 IQ4R-V4 容器里是 **i8**（516.5 MB = 248320×2080B/行），bf16 系行全部 registered-not-selected。verify 行是 bf16 head 专属（2× 字节）。
+2. **机制已在**：我们的 libr3d/r3d_logits_gemm_i8.hip **自带等价 WMMA form**（:165-183 注释「reads and decodes the head ONCE for up to 64 rows」；logits_launch :390-416，MIN_M=I8?4:2 ⇒ M=7 已在跑一次读 WMMA 路径，模板参数 I8/TB 支持 i8 与 IQR 头）。
+3. 结论：**不搬**，不建 exp 分支。
+
+### 三、由此暴露的残留问题（进队列，优先级低于接受率）
+
+1,139 µs/call = 516.5 MB / 453 GB/s——字节已只读一遍，453 是 tile 计算效率墙（M=7 填不满 16 行 tile；NT=1 每 wave 只占 16 vocab 行）。候选微优化：NT=2（每 wave 32 vocab 行，x tile 复用加倍）或 M=7 特化 tile 高度；改动小（改 #define + 约束表），但先例（GEMM 系一切尝试）都在 435-527 GB/s 墙前止步，预期 ≤+1%，做之前先 profile 确认 logits_gemm 那 39 次/60 步里 M 的分布。
+
+### 四、口径纪律补一条
+
+exp29 的语料是**活的**：lcz-cache/topics 目录会增长（今天 446→452 文件），尾部 1200 token 换了文本，接受率 55.2%→16.2%，假「变慢」。今后跑 exp29 必须核对日志 `corpus: N files` 行；跨日对比用 pinned 版（exp29-prod400k-pinned.ps1，剔 20261223 六文件后 MEDIAN 222.5，与 §260 基线一致）。
+
