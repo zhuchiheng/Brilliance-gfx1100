@@ -20095,3 +20095,23 @@ prefill M=64/256/2048: mx 赢（mx1h 输在 plane 写流量；scalar 最差）
 **mx1h 尚未 land**：生产 `halo_qsa_score_bf16.hip` 的矩阵形态是 `qsa_score_mx_kernel<HEADS=4>`（RAD_QSA_MX dispatch，:440），无 head-split 路径。land 需要 = HEADS=1 变体写 plane（不乘 inv）+ `qsa_score_reduce_kernel`（探针 :241-252 已有，plane 存 relu 和、reduce 里 `s*=inv`、-INFINITY 传播）+ M≤4 dispatch + 一个 4×out 的 plane scratch + 停引擎重编 libr3d.dll。**边际（+0.8~1.1%）但 bitwise 安全，可做可不做，待用户点头。**
 
 ⇒ ⑤ 收口。队列只剩 ③（FWHT u2/u3 采纳评估）。
+
+## 325. ③ 的 FWHT 采纳核验：旋转形态族已覆盖 u2/u3，采纳是 convert-spec 决策（2026-12-23，代码级）
+
+`libv20/v20_iqr.h:153-176` 的形态族（`V20_IQR_FORMS`）：
+
+| 族 | bits | scale | 旋转？ | 备注 |
+|---|---|---|---|---|
+| `kTrellisMad`（IQ*-V4，**生产 i4r 就是它**） | 2..7 | kRowF32 / kBf16 / kE4m3Tensor | 否（trellis/MAD） | L∈{15,16}，lrb=0 |
+| `kSigned`（signed rotated integer） | **{2,3,4}** | kBf16 | **是**（FWHT） | `is_signed_rowmajor` 只对 B∈{2,4} 为真；B=3 是 built 但走另一条 unpack |
+| `kTable`（Int8 LUT rotated） | {3,4} | kBf16 | **是**（v_perm_b32 unpack） | — |
+
+`Form` 带 `rot` 字段（`kernel_word` 透传 `form(w).rot`，:178-181）⇒ 旋转是 per-form 标志。FWHT 本体 = `abi/rad_encoding.h:64` 的 `fwhtN` transform；`rad_convert.cpp` 本身无 fwht/rotate 字样（旋转在 quant/v20 层，不在 convert CLI）。
+
+**核验结论**：
+- **旋转形态族已经覆盖 u2/u3**（kSigned B∈{2,3,4}、kTable B∈{3,4}）⇒ 「FWHT 旋转进低 bit」不需要新 kernel，是 **convert-spec 选哪个形态** 的问题。
+- **生产 u4 用的是 trellis 族（kTrellisMad），不是旋转族** ⇒ 旋转 vs trellis 在 u2/u3 档是**质量对照**（KLD），不是能力缺口。
+- **磁盘上没有 u2/u3 容器**（只有 df2-container.rad 40.3 GiB + iq4r-v4.rad 39.8 GiB，都 u4 trellis）⇒ 要出质量数字得真建一对 u2-rotated / u2-trellis 容器 + 各跑 KLD（两次 35B 全转）。
+- ⇒ **③ 收口为「infra 已在、采纳=convert-spec、推迟到真要 u2/u3 容量档」**。生产是 u4，u2/u3 不是当下瓶颈；质量对照（rotated vs trellis @ u2）可做但非必需，待用户点头。
+
+⇒ **队列 ①-⑥ 全部收口。** 剩旧账：docs §302 未写 · C8 `--draft-depth-load` · `ngroup = 1` 移植后实测接受率 · Strata-rdna3 两条 Windows 修复待推 origin · llama.cpp q4_0 issue + PR #35400 评论 · mx1h 是否 land（§324，边际 +0.8~1.1%）。
