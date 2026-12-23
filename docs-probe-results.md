@@ -20575,3 +20575,27 @@ rebuild-verify.log。用户指令原话：停+编+起应全在一个脚本。踩
 **修正 §337 前 spill 普查口径**：之前「prefill 92 vspill」是 moe_gemm_q_kernel（W4A8 kernel）dn_wide 形（r3dh_moe_gemm_q.hip:1570 `<W4,false,8,4,2,128,4,2>`，W4=3）的实例——只在 w4a8 dtype 专家触发，本容器没有，编译进 dll 但不在生产路径。生产真点的 moe 核 decode+prefill 都干净。
 
 **含义**：400K moe 路径（decode 24% + prefill）整条 0 spill，寄存器压力非瓶颈；瓶颈仍是 IQR 解码指令数（§49/§50：成本在解码不在读）+ 接受率。gdn_recurrent ≤16 vspill 是线性注意力另一回事（量级小）。
+## 339. spill 普查收口：vsa_attn / halo_attn_dense 均 off-path，队列全空（2026-12-23 傍晚，纯查）
+
+承 §335 审计 B 表外目标（vsa_attn_kernel 436 spill、halo_attn_dense_kernel 家族 100-134 spill）。判据「>128 且有 spill」的最后两个目标，纯查钉死归属：
+
+**vsa_attn_kernel（436 spill）→ off-path**
+- kernel 在 `libr3d/r3dh_vsa.hip:492` 与 `libhalo/halo_vsa.hip:487`；op 注册 `r3d_rows.cpp:2955 vsa_select_h128` / `:2961 attn_vsa_h128` / `:5324 vsa_select_cdf_h64` / `:5330 attn_vsa_h64`。
+- 使用者 = `arch/kandinsky6sr.cpp:153/160`（vsa_select / attn_vsa）与 `arch/minimaxh3.cpp:372/1516`（op_vsa）。
+- **`arch/qwen4exp_fp8/qwen4exp_fp8.cpp` 全文 0 处 `vsa`** ⇒ 本 arch 不 fire。
+
+**halo_attn_dense_kernel（100-134 spill）→ off-path**
+- op 注册 `r3d_rows.cpp:2837 attn_dense_h128` / `:2855 attn_dense_h64` / `:2861 attn_dense_h80`（kernel = libhalo 的 `halo_attn_dense_bf16.hip`）。
+- 使用者 = anima / breeze / cohere / rad_block_clef（`attn_dense`）。
+- **qwen4exp 的 attention block = `arch/common/rad_block_attn_gated_q.h:151` `op_attn_gq = "attn_paged + gate_quant_fp8 / gate_had_quant_i8g"`**；QSA 侧 `arch/qwen4exp_fp8/rad_qsa.h` 只声明 qk_norm_rope_gate / rmsnorm / qsa_work / qsa_tail_store / qsa_score / qsa_select，注释明写「the sparse attention is the ordinary attn_paged」。qwen4exp_fp8.cpp 亦 0 处 `attn_dense`。
+- 即 qwen4exp 的「dense attention」（QSA exactness bound 以下）走的就是 attn_paged（全 block 选中），**不是** attn_dense kernel。
+
+**结论**：spill 普查（>128 且有 spill）对本部署**彻底收口，decode + prefill 都是**：
+- qsa_score_mx_kernel 116 spill → 已修（§336/§337，unroll 1）
+- gemm_i8a8_tile_kernel<*,256> 198 spill → 已修（§337，chunk barrier）
+- moe_iqr_kernel（生产 moe）→ 0 spill（§338）
+- vsa_attn 436 / halo_attn_dense 100-134 → **off-path**（kandinsky6/minimaxh3/anima/breeze/cohere 的 op，qwen4exp 不 fire）
+
+⇒ 没有遗留 spill 目标。剩余 headroom 只有：(b) TTFT/prefill 88.8s（新 kernel 活——prefill 路径的 op 全是已有的，非 spill 修复）、清旧账、新方向、容量档（u2/u3 需 +32GB RAM）。
+
+**产物**：纯查，无构建。归属对账 = r3d_rows.cpp 注册表 + 各 arch 的 RAD_OP/ROW 引用 + qwen4exp_fp8.cpp / rad_qsa.h / rad_block_attn_gated_q.h 全文 grep。
