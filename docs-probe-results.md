@@ -20615,3 +20615,40 @@ rebuild-verify.log。用户指令原话：停+编+起应全在一个脚本。踩
 ⇒ **旧账清零，无遗留动作。** 加上 §338/§339 的 kernel 侧收口（moe_iqr 0 spill、vsa_attn/halo_attn_dense off-path、spill 队列全空），本机对「400K>200tps」这条主线**已无未结项**；剩余全是可选方向（TTFT/prefill 88.8s、清账之外的新方向、u2/u3 容量档需 +32GB RAM）。
 
 **产物**：纯查，无构建。对账 = docs 各节交叉 grep（§294/§302/§303/§311/§325/§328）+ Strata-rdna3 `git rev-list` + GitHub API 核 PR/issue 号。
+## 341. QSA 两项深入调查 + 线程核探针判决：close the line（2026-12-23 晚）
+
+用户（m34386）：「QSA exact-score 线程核 + QSA score 占用率重构，这两个值得搏一搏。前面修改都提交推送我的 main 了吗？已经开始的话就开始 qsa 这两项深入调查」。git 已确认全同步（main=ef1ddf9，origin 0/0）。两个只读调研子代理（qsa-decode / qsa-prefill）+ 一个探针构建子代理（qsa-probe-build）并行，归口如下。
+
+### ② decode 占用率（mx1h）+ QSAQUAD：已收口（qsa-decode）
+
+- **mx1h 的占用率动机被 §337 掏空**：当初分头（HEADS=1）是为把 234 VGPR 压下去换波数。但 §337（commit cfa9046+5363567）的 spill 修复（`#pragma unroll 1` + 每头 tile 内装载 `qfh[kMxKS]` + 头求和折进 `tot[8]`）已把**全部 10 个 qsa_score_mx 实例**（含 HEADS=1/PLANE 的 mx1h 形）压到 **171-174 VGPR / 0 spill / 6→8 waves/SIMD**（§337，line 20487-20518）。⇒ HEADS=1 变体**再无任何 VGPR 优势**——不拆头也拿到了同样的占用率收益。clang LICM 会把「移代码」修法撤掉，unroll 1 才是真解。
+- **尺子更正**（§335）：热点核全 wave32，预算 **1536 VGPR/SIMD**（r3dh_gemm_iqr.hip:83 自证），234 VGPR ≈ 6 waves——不是旧 wave64 尺子的「2 waves」；真限制器是 116-VGPR spill，不是波数本身。
+- **M≤4 门放对了，不是太保守**：生产 decode M≈7（tok/step 3.71、acc 42.5%）；§334 干净 A/B（停生产、tail-slice 400K×5）OFF 131.0 vs ON 130.7 tok/s = **+0.25% 噪声带内**。M=8 结构性输（0.74×，plane 写流量 4×M×nb，M=8 时 12.8 MB vs fused 3.2 MB）。加宽门 = 加宽进已知输区。
+- **QSAQUAD（B 案）实质已死**：被 §324 判出局的是 reduce-scatter 形（`halo_qsa_score_bf16.hip:183-195`，慢 4.3×，+1.6-2.2% 是相对 Strata multi-shuffle baseline 非我们 WMMA）；纯 VALU quad 映射（Strata `block_scores_quad_kernel`，qsa_select.cu:1199-1243）从未在我们核上测过，但宿主（occupancy 问题）已被 §337 治掉 + §334 证明 A 端到端 flat ⇒ **B 无可叠宿主**。
+- ⇒ **decode 侧 QSA genuinely closed**。剩余只有低 EV 记录卫生（补测纯 VALU quad / 用 post-§337 mx 复跑探针量 mx1h 残余优势）。
+
+### ① prefill exact-score 线程核：移植进探针，判负收线（qsa-prefill 调研 + qsa-probe-build 探针）
+
+- **carnelian vs Strata = 同一 kernel 三宿主**：PR #1825（xrip，Niko1221/Strata，closed **unmerged**，head 14bf3215，CUDA/Turing）→ Strata-rdna3 `src/kernels/cuda/qsa_select.cu:1356` HIP 副本（盘上可读）→ android-imdad/Carnelian @rx7900xtx（不在盘上）。机制 [V 逐行]：64 query/CTA（8/wave × 4 lanes/query，`ql=(t>>5)*8+(lane>>2)`、`j4=lane&3`），查询全进寄存器 `qv[IDX_HEADS][8]`，key tile 进 LDS `ks[32][32]` float4（16 KiB = 32 blocks×128d）broadcast 喂 4 头 ⇒ **LDS load/FMA 降 4×**；2-shuffle 树（`__shfl_xor` 2 再 1，QG[8]={0,16,8,24,4,20,12,28} 排布）= warp scorer 的 5 级 xor 树逐位；单缓冲流水；`__launch_bounds__(256,1)`；TS_Q=64/TS_KB=32/TS_BR=512；dispatch 门 = prompt 路径 + nq≥64 + live bound≥16385 + arch（gfx1100 仅 env 开 / gfx12 默认）。
+- **carnelian 实测的限定**（README 全文 [V]）：XTX **PCIe 4.0（非 USB4）** + OrcaRouter **Qwen3.8-Flash-Next IQ3_S（非 Qwen4-35B-A3B）**，chunk 16384。e2e fresh −10.45%/−22.64%@131K/240K；scorer microbench（256q）4.126×/3.790×；**cached follow-up 240K = −0.035%（平）** ⇒ 对我们只救**冷 prefill**（chat 重复 prompt 走 prefix cache，qsa_score 不在热路径）。coding pilot 慢 3.27% = opt-in 由来。**「500K +34%」在该分支任何 docs 都没找到（未核实引文）**。docs L19170 的 +10-13%/+22% 与 carnelian bench README 两臂 e2e 吻合。
+- **探针判决**（`qsa_score_probe.hip` 新增 `qsa_score_thread_kernel`：compute tree 逐字、bf16 page-gather keys/queries、score*inv 对齐 mx、单序列 s_nbid=nb、pg<0→-INFINITY 守卫保留）——线程核**在每个形状都输给 mx**：
+
+  | 形状 | thread | mx | thread/mx（best） |
+  |---|---|---|---|
+  | decode M=4 nb=100355 | 0.664 ms | 0.145 ms | 4.6× 慢 |
+  | verify M=8 nb=100355 | 0.465 ms | 0.069 ms | 6.7× 慢 |
+  | prefill M=64 nb=32768 | 0.213 ms | 0.101 ms | 2.11× 慢 |
+  | prefill M=256 nb=32768 | 0.562 ms | 0.255 ms | 2.20× 慢 |
+  | prefill M=2048 nb=16384 | 1.999 ms | 1.359 ms | 1.47× 慢 |
+  | prefill M=2048 nb=32768 | 4.323 ms | 2.172 ms | 1.99× 慢 |
+
+  判据「prefill ≥1.5× 才落 port」——**无一达到（全 >1，即全慢）**。⇒ **close the line**。
+- **副发现**：线程核 beat scalar ~8-13×（M=2048 nb=16384：2.0 vs 25.5 ms），即 LDS key-tile + 4-lane 拆分本身有效——但它坐在 **scalar-FMA roofline（~29.9 TFLOP f32 / 96 CU @2431 MHz）** 上，低于 WMMA。**Strata 的「3.6-4.4×」是对着他们自己的 warp scorer 测的，不是对着 tensor-core 核** ⇒ 不移植到我们的 WMMA 基线。实测带宽梯度：ceiling 679-1590 GB/s、mx1h 246-796、mx 153-375、thread 27-55、scalar 更低。
+- **CHECK 4d 位门**：thread vs mx = max rel 1.9e-06、**117/256 last-bit ties**（与 scalar 同数）——线程树 ≠ WMMA 树，若落地则 det-check 要重基线（不像 mx1h 的 0/256 bitwise）。
+- **构建坑**：`__shfl_xor_sync(0xffffffffu, c, 2)` 在 ROCm 6.4 未声明——`*_sync` warp builtins 在 `HIP_ENABLE_WARP_SYNC_BUILTINS` 后且需 **64-bit mask**（amd_warp_sync_functions.h:271 static_assert sizeof(MaskT)==8）。改 plain `__shfl_xor(c,2)`/`__shfl_xor(d,1)`——同一 wave 树，每 CTA 全 lane live（无 early return），0xffffffff mask 是 no-op 区别。
+
+### 结论
+
+**QSA 这条线（①②）整体收口**：② decode 占用率已被 §337 以更低代价解决并部署（生产 PID 56420，16.01 ms/步）；① prefill 线程核移植进探针、实测全形状输给 WMMA mx。**§322 的「QSA 是最小的一档」「真正的大杠杆不在 QSA kernel 里」坐实**——连 LDS key-tile 线程核都翻不过 WMMA。剩余 headroom 在别处：接受率（36-66% 随语料摆）、moe_gemm_q 24.0%、launch 融合族（§322）、TTFT/prefill 88.8s 的新 kernel 活、u2/u3 容量档（需 +32GB RAM）。
+
+**产物**：`deploy/windows-launchers/probe/qsa_score_probe.hip`（+`qsa_score_thread_kernel` + CHECK 4d + header RESULT 块，721 行，LF，hipcc 编译 exit 0）。无引擎重建、PID 56420 未动、未 commit 引擎侧。两个只读调研子代理报告归口于本节。
