@@ -20205,3 +20205,30 @@ o.head_w 路径上。合并时两处都活着，语义就断了。
 - libhalo/halo_qsa_score_bf16.hip：qsa_mx1h_from_env 默认 1->0（HALO_QSA_MX1H=1 开回，复测姿势），halo_qsa_score_scratch 入口加 env 门（关 = 返回 0，10 层 ~65 MB planes 全回收）。重建 libr3d.dll 12:56:14。
 - 生产：计划任务 + start-radiance-qwen4.bat 拉起，PID 56420（12:56:31 起），12.8 s loaded / hold 22.24 GiB / sanity 233.9 tok/s，qsa_score 行照旧 resolve（avx + bf16 fused 形）。
 - §327 遗留复测不变：重启机器后 HALO_QSA_MX1H=1 跑 400K ON/OFF 各 5 发再定生死。
+
+## 329. 两天复扫（2026-12-23 13:08 用户令：看其它引擎与上游，找错过的大收益）
+
+- **上游 adamczhang/Brilliance**：main tip a5154a25（12-22），merge-base = 934612a6（我们 2.12 合并点）⇒ 上游只多 1 个 README commit，**零新 kernel**。
+- **llama.cpp origin/master**：落后 66 提交（HEAD f561c916a vs b580dc116）。值得注意：#33149 CUDA 软件 UE4M3/F8_E4M3→fp32 decode（RX 7800 XT +11-22% NVFP4 / +20-93% F8_E4M3，n=1..8）；#35431 dp4a MMQ 用 mma data layout；#34307 group MMVQ 共享 src1；#35322 HIP batch small rows；#35463 opencl qwen4exp sparse FA；#35371 llama remove redundant DFlash2 copies。PR #35514 仍 open（0 review comments，我们 12-22 的 q4_0 NaN 评论已发）。
+- **Strata（Niko1221）落后 2045 提交**（HEAD 12-05 vs origin/main 12-23，v0.2.40/engine 0.1.91）：主线在 dsv41（DeepSeek-V4.1-Flash-1214 全平台 cleanroom 引擎）与 nemochonk GSQ-RCO 多 arch（HIP Wave32 DP4A/WMMA IQ*、lossless R4 repack、4-arch tuning）；与我们 decode 直接相关的只有 #10695 R9700 QSA FP16 + HC_REQ8 scratch（gfx1201 专属）。**大收益在 1214 模型线，不是 35B 线**。
+- **Strata-rdna3 落后 116 提交**（HEAD 4e9c6a8a 12-15 vs dadf0ea2）。最有价值的 gfx1100 单卡项：
+  - **352ec7f2** one card: 从未驻留的专家给 virtual slots（zero-doorbell graph）——UD-Q4_K_M 单 XTX，专家缓存 10236/10240 时 verifier 每窗都跑 doorbell graph（100% hit 仍 +7% ms/window）；给缺的 ≤64 专家 virtual slot（host blob 走 PCIe，exact）⇒ **4K 293.8→326.1（+11%）、64K 279.2→310.4（+11.2%），12.81→11.54 ms/window，reply byte-identical**。
+  - **9c0811ee** rdna mmvq 8 列 unroll 1（编译器丢了 unroll 2：2.5x 慢）——**Q6_K 248320 行 head 1975→813 us、IQ4_XS 1521→857 us**，8 行 verify window 全覆盖；单卡 IQ4 ms/window -1.1..-3.6%、强制 T8 -7.6%。
+  - **e728fa47 + 7ae7d59a** v_permlanex16 pin（#45：ROCm 7.1.1 的 clang 20 把 permlanex16 连同 add 沉进 lane-0 分支，rdna_gr 1078/1082 个在 exec-masked block 内；max rel err 0.559→1.3e-7）。**本机 clang 20.0.0git（ROCm 6.4）正是受影响编译器**，而我们的 halo_xor_lane<16>/halo_common.h:161 permlanex16 **无 pin** ⇒ 正确性风险点（DPP moves 不动，permlanex16 会动）。7ae7d59a 再把 pin 限定到非 clang 22（clang 22 下 pin 贵 0.7% TP decode）。
+  - **263b5ba9** mtp draft step trims（shared expert 单 launch、multi-block row select、fused pick+probability：draft 1.53→1.43 ms/window，english 285→287）。
+  - **4c423f7a** MTP draft 独立硬件队列（单卡 hang fix：默认队列数下 drafter 与 verifier 的 zero-doorbell graph 共队列永远互等；GPU_MAX_HW_QUEUES=8 才不挂）。
+  - README 12-21/22 实测（2×7900 XTX，DFlash2 8 draft）：UD-IQ4_XS 单卡 **decode code 370 @4K / 278 @256K / 260 @≥1M**，双卡 433/368/319；UD-Q4_K_M 单卡 333/268/253；TTFT 0.64 s @4K。
+- **Nibbler** 0.4.12：--ngram-ssd（PR #15/#19）、多 Tensor unit、**PR #24 Qwen3.8-Flash-Next 第二几何（open，-DNIBBLER_MODEL_FLASH_NEXT=ON，Qwen4 路径 byte-identical，A/B/B/A 250.6/251.0/251.0/247.8）**。全是 NVIDIA Blackwell 线。
+- **hipfire** 12-21 起 0 提交（静默）。
+- **GitHub 全域新引擎（Qwen4-35B-A3B）**：
+  - **freriadoc/Avalon（675★，llama.cpp fork，experts in RAM）**：RX 7900 XT 上 Qwen4-35B-A3B **151 t/s + 6258 t/s prefill**（PCIe 3.0、Ryzen 3800XT、DDR4-3200 33-35 GB/s 实测、20 GB 卡）；Flash-Next 125B 98 t/s @7900XT；自持 RAM 专家 arena（O_DIRECT 注册，绕开 page-cache 驱逐与驱动 RAM∓RAM/64+1.5GiB 注册上限）、CPU/GPU 专家并行、prefill 期 PCIe 预取、route tail skip（RDNA4 默认开 RDNA3 默认关）、hybrid 5-bit 量化（27 层 up/gate 用 BF16 重量化，PPL 1.443 优于 ISTA IQ3_S 1.469 接近 UD-IQ4_XS 1.401）；同机比 Strata v0.2.9 HIP 快 44%（短）/30%（250k）；4090 上 141.9 vs 141.4 打平。用户报告：7900 XTX+5900X 131k ctx 112.9-122.8 t/s（--moe-cache-cpu-overlap 2 → prefill 2113-2130）；W7800 48GB 单卡 58/87 t/s；6800 XT 16GB 57-76 t/s @262k。
+  - **audiagentic/bigcherry（Radiance 补丁编排器）**：混合代际 Radeon（RDNA4 跑模型 + RDNA2/3 跑选定专家）、IQR/IQ8R 压缩、TP2 双 XTX。**Qwen4-35B-A3B IQ8R TP2 单流 250.3 tok/s、8 请求聚合 525.1**；Muse Glimmer 30B IQ8R TP2 263.5/275.6；Qwen3.8-27B IQ8R TP3（R9700+2×XTX）219.4/511.4；bundle bc-radiance-2110.13.0 = 上游 Radiance 2.11.0（12-22）。⇒ **我们 2.12 已在同一版本线上，bigcherry 是打包+多卡拓扑，无新 kernel 收益**。
+  - 其余小引擎（ignis Rust RTX5090 430-1025 t/s、Scream-P100 双 P100 156 t/s、Augur 4080 115 t/s、Ryuchen/Stralith Basalt fork、Mechres/ocak Rust Vulkan、Layr-Labs MLXFast、Megla123/Scream、wdhash119/aerinfer-ascend 昇腾 310P、Xylolabs oTensix BFP4 74.38 t/s）均为 NVIDIA/Apple/其它 arch 线，无 gfx1100 可搬项。
+
+## 判决（哪些值得动）
+
+1. **值得测（最大单点收益）**：Strata-rdna3 **352ec7f2 virtual slots** —— 我们是单卡 24GB、专家 16.40 GiB 全驻留但 elastic 池边缘（400K OOM 频发的同一根因）；若我们也有「差几个专家驻留 ⇒ 每窗都跑 doorbell graph」的形态，+11% 是实测量级。前提：先确认我们的 expert cache 是否满命中（docs §266 全驻留后 kv miss=0，但专家侧未测）。
+2. **值得查（正确性）**：**permlanex16 pin** —— 本机 clang 20 是 #45 的受影响编译器，halo_common.h:161 / r3d_common.h:112 / r3dh_common.h:161 的 permlanex16 全无 asm volatile pin。风险形态：rdna_gr 类 all-reduce 的 wsum（halo_ar_seq.h:138 h += halo_xor_lane_u32<16>(h) 正是该模式）。若被沉进 lane-0 分支 ⇒ 和错。验证手段：det-check 哈希（782BD…）已 6 发全同，说明**当前生产路径可能没踩到**（或踩到但值恰好对）——需一条针对性探针（reduce-then-lane-0-store harness，Strata 测出 max rel err 0.559→1.3e-7）。
+3. **值得查（kernel 级）**：**9c0811ee 的 8 列 unroll 教训** —— 我们的 r3dh_moe_gemv.hip 是「128 输出列、一波一 16 列 tile」形态，与 Strata 的 8 列 GEMV 不同源；但「编译器丢掉 unroll 2 ⇒ 2.5x 慢」这条教训适用面宽：**任何 unroll 2 的热点都该看 ISA 有没有被丢**。Q6_K head 1975→813 us 是 2.4x，量级大。
+4. **观察项（不追）**：llama.cpp 66 提交里 #33149（F8_E4M3 decode fp32 化）对 NVFP4/F8 线有用，我们生产是 IQ4R-V4 i8a8 线，不直接吃；Strata 主线在 1214/nemochonk，与我们 35B 线正交；Nibbler/hipfire 无 gfx1100 项；bigcherry = 我们自己的打包镜像。
+5. **Avalon 是「另一台机器」的答案**：它优化的是 PCIe 3.0 + DDR4 33-35 GB/s 的老桌面（专家全在 RAM、CPU 算缺失专家）；我们 7900 XTX + USB4 + 24GB 全驻留，瓶颈形态不同（我们的 887 GB/s HBM vs 它 14 GB/s PCIe）。**它的 route tail skip 与 RAM arena 两招在「专家装不下」时才值钱**，我们装得下 ⇒ 不搬。
