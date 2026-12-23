@@ -20483,3 +20483,36 @@ store 仍按 h 0..3 求和（未动的段）。⇒ 与 hoist 形逐位一致，d
 
 **顺带修正**（§335 审计 C 已证）：AGENTS.md 8K 基线表「hc_write_read … 2 个 launch」过时——
 实为 **3**（normdec/down/upmix，write 折进 normdec，`r3dh_hc_read.hip:2077` 注释自证），本次改正。
+
+## 337. qsa_score 去 spill 落地部署：unroll 1 才是真解（2026-12-23 16:37）
+
+§336 的第一版修复（把 per-head 装载挪进 tile 循环）**没有生效**：重编后 .kd 实测
+`qsa_score_mx_kernel<Li4>`（生产 fused 形）纹丝不动 256 VGPR / 116 spill / 468 B——
+clang LICM 把四个头的 32 个 q 片段整体提回 tile 循环外，语法换位只是白忙。
+
+**真解两条腿**（cfa9046，库内先例指路）：
+1. 头循环加 **`#pragma unroll 1`** —— r3d_mhc.hip:304 同款注释「unrolled, the loads of
+   every step went up front and spilled」，本仓早就踩过这坑。
+2. **头求和折进循环体**：acc[4][8]（32 VGPR）换成单一 tot[8]，每头算完立即
+   `tot[e] += fmaxf(acc[e],0)`；store 段 PLANE 分支直接用 tot、fused 分支 tot*inv。
+   位等论证：原 store 就是 s=0.0f 起步、h 0..3 升序累加 relu 值；relu 输出恒 ≥+0
+   （fmaxf(-0,+0)=+0），0+x≡x ⇒ 逐位一致。
+
+**实测**（全部当场过）：
+- .kd（新 dll，109 个 code object carve + llvm-readelf）：**全部 10 个 qsa_score_mx
+  实例化 0 spill / 0 private，171-174 VGPR**（fused 形 256→171，占用 6→8 waves/SIMD）。
+  Li2 从 236→174，连本来不溢出的形态也瘦了。
+- rad-kbench 全量：**2292/2292**，worst rel_l2 4.270e-03。
+- det-check：**782BD37FD282D7C7 / 3821** 六发全同（fixed+nonce 双路）。
+- exp29 400K×5：**MEDIAN 133.2 tok/s | 16.01 ms/step**（run1 120.2 冷），
+  kv_resident 0 / misses 0。ms/step 对比当日 OFF 臂 16.28 / ON 臂 16.32 ——
+  **16.01 优于两臂**，方向与 qsa_score 3.8% 占比自洽（本语料接受率 16.2%，
+  tok/s 与 131.0 同语料臂比 +2.4%）。
+- 部署：stop bat（CPU 下限回 5%）→ ninja libr3d.dll → 计划任务起（PID 61708，
+  13.1 s loaded / 22.24 GiB）→ 三门全过。commits 5363567 + cfa9046。
+
+**教训（进 AGENTS.md 级别）**：对 clang 的「挪代码位置」式寄存器修复不可信——
+LICM 会撤销。要么 unroll 1 阻断提升，要么 amdgpu_waves_per_eu 钉预算
+（r3dh_gemm_iqr.hip:81 先例：allocator 把 floor 读作 target）。验证必须看 .kd 本身，
+kbench 全过 ≠ spill 修好了。**剩余表外目标**（审计 B）：gemm_i8a8_tile_kernel<*,256>
+198 spill、vsa_attn 436 spill、halo_attn_dense 100-134 spill——同款手法可复用。
