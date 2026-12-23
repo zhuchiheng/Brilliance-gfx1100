@@ -1,0 +1,135 @@
+# HANDOVER — Radiance/Brilliance gfx1100 + Qwen4-35B-A3B
+
+截至 2026-12-23。git main `31f7248`（已推 origin）。docs-probe-results.md 到 §322（1,178,907 B）。
+本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs-probe-results.md`（§1–§322）
+与 `AGENTS.md`（工作约定/铁律）。先读 AGENTS.md，再读本文件，再按需跳 §。
+
+---
+
+## 1. 硬件与生产现状
+
+- **卡**：RX 7900 XTX 24 GiB over **USB4**（实测有效带宽 3.86 GB/s，墙在 dock 的 ASM246x 桥）。
+  Host RAM 28 GB（生产引擎 RSS ~26.9 GiB）。CPU 侧 2129 个 op 走 `libavx`（host 串行，吃电源计划）。
+- **生产引擎**：PID **38336**（2026-12-23 08:06 起），端口 **8099**，`/health` = `{"qwen4-unc":"resident"}`。
+  yaml = `E:\software\radiance-qwen4\qwen4-unc.dflash2.yaml`（DFlash2 drafter、i8 KV、kv 全驻留）。
+  **引擎被停的代价**：重编 `radiance.exe` 要先停它（exe 被锁）；§319 的 ladder 脚本就误杀过生产引擎且无重启步。
+- **起服务两条安全路径**（铁律负一）：计划任务 `schtasks` 跑 `start-radiance-qwen4.bat`，或用户自己终端。
+  会话里 `Start-Process` 与 harness 同 Job，harness 一重启整树静默死。
+  **重启 bat**：`E:\software\radiance-qwen4\restart-radiance-qwen4.bat`（stop+start、detach、幂等）；桌面有快捷方式。
+- **电源计划**（铁律零）：必须「高性能」（2.47× 摆动）。start/stop bat 自管；直接跑 radiance.exe 时手动 `powercfg /setactive SCHEME_MIN`。
+- **铁律负二**：动 >1 GiB 容器前先 `Copy-Item` 真副本（硬链接不算）；`--in-place` 失败后别立刻截断。
+
+## 2. 已验收数字（本机实测，别引规格书）
+
+| 项 | 数 | 出处 |
+|---|---|---|
+| 400K chat decode | **MEDIAN 225.0 tok/s**（223.6–225.4），16.47 ms/step，3.71 tok/step，acc 42.5% | §260/exp29 |
+| 最优语料 400K | 260.9 tok/s | §260/exp22 |
+| 8K→400K ms/step | 15.08→16.43（+9%，断崖已消失） | §260 |
+| 真冷 prefill | 5,005 tok/s（348,861 tok / 69.7 s） | §316 |
+| 热 TTFT | ~0.42–0.54 s 与长度无关（prefix cache） | §316 |
+| HBM 纯流式 / decode GEMM | 887 GB/s / 435 GB/s（合并后 827） | 基线 |
+| 400K decode profile | moe_gemm_q 24.0% / gemm_nt_q 21.3% / hc_write_read 12.3% / gdn_conv_recur 7.1% / logits_gemm 5.4% / qsa_score 3.8%；**QSA 三件（work/block_key/tail_store）合计 2.8%** | §266/L17737 |
+| 接受率 | DFlash2 depth 7 固定；**stop/lawless 旋钮全死**（tok/step 恒 6.56、acc 97.4%）；杠杆在 drafter/语料 | §311/§306 |
+| 语料敏感性 | 换语料切片接受率摆 20 个百分点、tok/s 175–260；**400K 数字必须标注语料切片方式** | §264 |
+| 编号类接受率天花板 | 同引擎 8K 编号任务 ~98%（对照我们散文 36–66%） | lcz tid 4097 |
+
+## 3. 仓库、构建、验证
+
+- 仓库 `E:\software\_brilliance_probe`，main `31f7248` 已推，origin = `github.com/zhuchiheng/Brilliance-gfx1100`。
+- **仓库是 LF**。PS `WriteAllText` 易写 CRLF；改完查 `CRLF=0`。补丁用 `git diff --output`（PS 管道会 CRLF）。新增文档 UTF-8 无 BOM。
+- 构建：改 `.hip` 只编 kernel =
+  `cmd /c "call "<vcvars64>" >nul && E:\software\ninja-win\ninja.exe -j 4 -C E:\software\_brilliance_probe\build-win\hip radiance_home/kernels/libr3d.dll"`
+  （vcvars = `C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat`）。
+  编 `radiance.exe` 前先停引擎。
+- **验证三步**：① `rad-kbench --op gemm_nt_q` → 417/417（2.12.18-r2 起；362 是旧行数），worst rel_l2 < 2e-2；
+  ② 输出哈希 `E7E46DAD1DEA982B`（1516 字符，`det-check.ps1`）；③ 8K + 800 token + 唯一 nonce + 3–5 次取中位。
+  **64K/150token 协议方差 ±30%，不可信。**
+- 铁律二：实验用 git branch（`exp/<主题>-<日期>`），不 revert（两个 revert 陷阱：mtime 保留、ninja 不重编 hip）。
+- 脚本库 `E:\software\radiance-qwen4\`：`exp29-prod400k.ps1`（400K 五发）、`stop_ab.py`（stop 旋钮）、
+  `ttft_ladder.py`/`ttft_decomp.py`/`ttft_truecold2.py`（TTFT）、`sweep2.ps1`、`ple_check.py`、`rad-info`、`det-check.ps1`。
+  python = `C:\Users\X\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe`。
+
+## 4. docs 章节地图（查事用）
+
+§1–45 基础探针与基线 · §46/§133 证伪 kv_resolve 全量扫描 · §202 prefill 6 GB/s 读放大 ·
+§254–266 断崖根因与 KV 全驻留 · §277 仓库扫描 · §291/§318 anyorder case-4 · §305 四路扫描 ·
+§306 接受率/草稿质量 audit · §310–312 a935 fork 与生产配置 · §313 adaptive 塌缩 · §315 lcz DFlash2 社区 ·
+§316 TTFT 分解 · §319 8K–400K ladder · §320 QSA exact-score 线程核探针（分头平面+有序归约逐位等价，decode M=4 1.44×）·
+§321 Strata/hipfire/vLLM/sglang 怎么做同一个 QSA 核 · §322 引擎调研第二轮（排序后的可搬杠杆）。
+定位：`Select-String -Pattern '^## 3\d\d\.'`。
+
+## 5. 开放队列（按 §322 排序）
+
+1. **IndexShare**：查 DFlash2 draft path 是否每步重打分 QSA（`core/engine_draft.cpp`）。若重打，跨 draft step
+   共享 top-k = 长文 draft-step −1.9×（sglang #29959）。**本轮最大的白捡杠杆，先做这个。**
+2. **Indexer prologue fusion 12→4**（sglang #27705，bs=1 decode ~8%）= bkey_tail 融合（3→1）的放大版，要重排整个 prologue。
+3. **FWHT 旋转进 u2/u3 低 bit**（fcys `w8a8_fwht128` + hipfire `fwht4/3/2` 两家族同向）= 治 outlier 的**质量**杠杆。
+4. **radix / per-row invariant top-k**（Strata #10687 + vLLM + sglang #31115 三家同向）治 §21 tie 不确定性，便宜。
+5. **A/B**：mx1h+reduce M≤4 分形（已验证 +0.8% step）vs QSAQUAD 新核（潜力 +1.6–2.2%，未验证）——§320/§321；先给 QSAQUAD 做 micro-probe。
+6. **a935 `qsa_work_bkey_tail` 移植**（fork tip 0779d5d 的 355 行 .hip + shape + 约束 + row 注册 + 测试 ≈ 半天）；
+   staging 往返占比已测 = decode 0.02% / prefill 6% ⇒ 收益在 2 个 dispatch barrier 不在带宽 ⇒ 边际。
+旧账：docs §302 未写 · C8 `--draft-depth-load` 是否绕开 max-num-seqs=1 · `ngroup = 1` 移植后实测接受率 ·
+Strata-rdna3 两条 Windows 修复待推 origin。
+
+## 6. llama.cpp 侧（PR #35514）
+
+- **PR**：https://github.com/ggml-org/llama.cpp/pull/35514 「HIP: enable kv_rows flash attention on RDNA3 and RDNA4」，
+  head `f561c916a`，open，与 17 个开放 CUDA/HIP PR merge-tree 零冲突。分支 `exp/kvrows-rdna3-20261221`。
+- **q4_0 NaN 悬案 = PR 无责、上游本来就坏**：基线（HEAD~1）FLASH 全量 245 FAIL 全是指纹 `type_K=q4_0&type_V=q4_0`；
+  PR 树 246 FAIL 同指纹（+2 是 PR 新用例同根因）。MUL_MAT q4_0 全量 3663 PASS ⇒ 坏在 FLASH 路径不在 q4_0 内核。
+  失败 NaN 的 index 几乎全是 32 的倍数、无形状/长度相关 ⇒ 数值路径非寻址。静态分析到极限（dequantize_V_q4_0 @
+  `fattn-common.cuh:354-396`、vec 侧 `fattn-vec-quant.cuh:545`）⇒ 下一步单函数探针。
+- **AV 悬案（未定案）**：今天新构建的 exe+dll 跑 GELU 即 AV（-1073741819），伴随
+  `ggml_backend_cuda_device_get_memory: cudaMemGetInfo failed (invalid argument), returning 0/0`；
+  **老 kvrows exe 同窗正常**（Device memory 24560/24410 free）⇒ 绑定在新构建产物或引擎占满显存的交互。
+  候选：先修 get_memory 返回 0 时的崩溃；或 `HIP_VISIBLE_DEVICES=1`（780M）跑 master exe；或停引擎再试。
+- **构建配方（无 vcvars，ROCm clang）**：`-DCMAKE_C(XX)_COMPILER=<ROCm64>/bin/clang(.++)` +
+  `-DCMAKE_LINKER=lld-link -DCMAKE_AR=llvm-ar` + rc.exe `10.0.26100` + `-DGGML_HIP=ON -DGGML_HIP_GRAPHS=ON
+  -DGGML_HIP_NO_VMM=ON "-DGPU_TARGETS=gfx1100;gfx1103"`；**构建前把 SDK bin 加 PATH（mt.exe）**，否则链接失败。
+- 工作树：`llamacpp-main`(build-kvrows) · `llamacpp-baseline`(build-base2) · `llamacpp-master-wt`(build-master, HEAD 7a7142b20) ·
+  `llamacpp-probes`(探针草稿 q40-nan/probe.c 是废稿需重写)。
+- 待发：q4_0 独立上游 issue · PR #35400 归因评论（§318 已做部分）。
+
+## 7. 模型选型（已答，关闭）
+
+- **35B-A3B 已在 Qwen3.8-Flash-Next 的 98.6% 位置**（atlas capability 157.1 vs 159.3；AA 25 vs 28）。(35B,125B) 能力窗口
+  **基本是空的**；唯一例外 Kimi Linear 48B-A3B（同 3B 激活、总参 +37%、48B@4bit=24 GiB 单卡装下、1M ctx、libr3d 已有
+  MLA kernel `r3d_mla_project/attn_paged`、KDA 无 kernel），代价 = 13 个月代际 + KDA 移植 + **无 MTP 头**（无 spec 则 ~60 tok/s）。
+- **FN 没有 MX2.8**（全站只有 davetha 35B 版）；FN 现成低 bit = alphamason IQ3（96.4 GiB，本机驻留差 6–15 GiB → 流式 25–50 tok/s）
+  与 StillDeadcode IQR-V4 4bit（113.3 GiB，装不下）。**不加内存，现役 35B-IQ4R@225 无替代理由。**
+- T14p 线：21RUA00JCD（2025，285H/RTX5050 8G/64G DDR5 双插槽/2TB Gen5/双雷电4）= hqbsh ¥23,250 / JD ¥25,699–26,299；
+  1047946（285H **核显**/64G/1TB 2242 Gen4）= ¥21,199–23,499。**对 LLM 两者同 64G ⇒ 同容量账；RTX5050 对 decode 零贡献。**
+  T14p 2026 Gen4 = LPCAMM2 内存 + 2242 硬盘；Gen3 双插槽可上 96GB。
+- 联想百应 AI 主机 300（AI Max+ 395，128GB 统一内存）= 桌面迷你主机，GPT-OSS-120B 34.31 tok/s。
+- 1.8T 参数 @ 48G 显存 + 2TB 内存：能跑但 ~4–6 tok/s（权重全在 RAM，PCIe/内存带宽限）。
+
+## 8. 外部参照
+
+- **lcz.me** 缓存 `E:\software\lcz-cache\topics\*.txt`（452+ 帖）。抓法 = HTML 页 `https://lcz.me/topic/{id}` + 正则切
+  `<li component="post"`（正文 API `api/topic/{tid}` 返回 404）；索引 API `api/recent?start=N` 需代理。
+- **HF 容器**：`davetha/Qwen4-35B-A3B-Uncensored-Radiance-IQ4R-V4`（sha256 4fd31bc8…，与生产容器逐字节一致）；
+  alphamason FN IQ3；StillDeadcode FN IQR-V4；gated 仓 API 401 但 model card 页公开可 curl。
+- **记忆索引**（agenthub-memory）：bca4c59c439f 早扫 · ea91db4d9d0d 移植决策 · d11116196332 晚扫 · 0e9e4eb8d8ea KFC ·
+  766929568024 DS41 三层墙 · ed82be606e76 1214 部署方案 · de76838029b8 rad 容器生态 · 2cc503178ae8 u2/1bit benchmark ·
+  20261222 三条（PR35514 全案 / retune_check 修复 / TTFT 分解）。
+
+## 9. 坑清单（踩过的）
+
+- pwsh 一律绝对路径；单引号串含 `'s` 会断；docs 追加 = write 临时 md + `[IO.File]::AppendAllText`(UTF8 no BOM)。
+- 补丁必须 `git diff --output`（PS 管道 CRLF）；`Set-Content` 无 -NoNewline 会吞下一行。
+- 外网：`web_fetch` 对二进制/部分 URL 代理签名坏 → 本机 `curl.exe --ssl-no-revoke -sL` 直连；
+  **GitHub 必须挂代理** `http://127.0.0.1:7890` + UA（GitHub skill：System32 curl 唯一活、Git 自带 curl 报 43、
+  无 --ssl-no-revoke 卡 75s CRYPT_E_REVOCATION_OFFLINE、api.github.com 缺 UA 回 403）。
+- 京东/联想页：`item.jd.com/*.html` 桌面空壳、`item.m.jd.com` 模板、`lenovo.com.cn/product/*.html` 价格块是模板残留
+  ⇒ SKU↔配置只能官方页+校采镜像+ZOL/逛丢交叉核对。
+- GPU kernel 里 `printf` 在 400K prefill 死锁 ⇒ 写全局计数器再 host 读。
+- `RAD_KV_PROBE` 现 ON（与在役一致）；`rad-info --planes` 可定位容器内权重字节做字节级取证。
+- 引擎启动日志自带 `note cpu-governor: ... fix: powercfg /setactive SCHEME_MIN`。
+
+## 10. 接手第一小时
+
+1. 读 `AGENTS.md` + 本文件 + 你要动的那个 §。
+2. `Get-Process radiance` + `curl http://127.0.0.1:8099/health` 确认生产在跑；`powercfg /getactivescheme` 确认高性能。
+3. `git log --oneline -3` + `git status` 确认 main 干净。
+4. 从 §5 队列挑一项，走铁律一：**profile → 定位 op → probe → 定位阶段 → 才动手改**。
