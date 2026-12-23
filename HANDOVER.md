@@ -59,18 +59,22 @@
 §321 Strata/hipfire/vLLM/sglang 怎么做同一个 QSA 核 · §322 引擎调研第二轮（排序后的可搬杠杆）。
 定位：`Select-String -Pattern '^## 3\d\d\.'`。
 
-## 5. 开放队列（按 §322 排序）
+## 5. 开放队列（§323 逐条复核后的真实状态）
 
-1. **IndexShare**：查 DFlash2 draft path 是否每步重打分 QSA（`core/engine_draft.cpp`）。若重打，跨 draft step
-   共享 top-k = 长文 draft-step −1.9×（sglang #29959）。**本轮最大的白捡杠杆，先做这个。**
-2. **Indexer prologue fusion 12→4**（sglang #27705，bs=1 decode ~8%）= bkey_tail 融合（3→1）的放大版，要重排整个 prologue。
-3. **FWHT 旋转进 u2/u3 低 bit**（fcys `w8a8_fwht128` + hipfire `fwht4/3/2` 两家族同向）= 治 outlier 的**质量**杠杆。
-4. **radix / per-row invariant top-k**（Strata #10687 + vLLM + sglang #31115 三家同向）治 §21 tie 不确定性，便宜。
-5. **A/B**：mx1h+reduce M≤4 分形（已验证 +0.8% step）vs QSAQUAD 新核（潜力 +1.6–2.2%，未验证）——§320/§321；先给 QSAQUAD 做 micro-probe。
-6. **a935 `qsa_work_bkey_tail` 移植**（fork tip 0779d5d 的 355 行 .hip + shape + 约束 + row 注册 + 测试 ≈ 半天）；
-   staging 往返占比已测 = decode 0.02% / prefill 6% ⇒ 收益在 2 个 dispatch barrier 不在带宽 ⇒ 边际。
+§322 列的六项里**四项已在 HEAD 落地或本就存在**（2026-12-23 逐条最小验证，证据见 §323）：
+
+| # | 项 | 复核结论 |
+|---|---|---|
+| ① | IndexShare（draft step 共享 top-k） | **无对应物**：DFlash2 block drafter = 一个 query pass 覆盖整块（`engine_draft.cpp:183-184/:693`），draft head 自身无 QSA（`rad_block_dflash2.h` 只有 op_attn/op_qat），trunk+verify 行同一次 issue 打分（`rad_qsa.h:520-555`）。−1.9× 杠杆结构性已存在。 |
+| ② | prologue fusion 12→4 | **已落地** = wpt（work+bkey+tail 三件→1），`r3d_rows.cpp:3189` 注册 + `RAD_QSA_WPT` 门（`rad_qsa.h:293-296`）；§317 同二进制真 A/B = **+0.5%（噪声）**。 |
+| ③ | FWHT 低 bit | **基础设施已在**：`fwht128` encoding、had_quant_act_i8g/fp8、旋转 i4r/i6r KV、`v20_iqr.h:156` 旋转 signed quants B∈{2,3,4}。**开放的是采纳**：u2/u3 改旋转码 = 容器重转 + KLD（质量杠杆）。 |
+| ④ | radix/invariant top-k | **已确定**：qsa_select tie 按 block 序发射（`avx_qsa.cpp:441-474`）+ 每 block 一个 order key（:14）+ -INFINITY 填充（:211-214）。 |
+| ⑤ | A/B mx1h 分形 vs QSAQUAD | 探针产物在（`deploy/windows-launchers/probe/qsa_score_probe.{hip,exe}`）；§320 = thread-core 逐位等价、decode M=4 **1.44×**；§317 = wpt +0.5%。**开放的是决策**。 |
+| ⑥ | a935 bkey_tail 移植 | **已完成**（`7b2fafd`）+ 已测（§317 +0.5% 噪声）。 |
+
+⇒ **kernel 家族没有大杠杆了。** 真正开放：⑤ 的 A/B 决策、③ 的 FWHT 采纳（质量），以及下面旧账。
 旧账：docs §302 未写 · C8 `--draft-depth-load` 是否绕开 max-num-seqs=1 · `ngroup = 1` 移植后实测接受率 ·
-Strata-rdna3 两条 Windows 修复待推 origin。
+Strata-rdna3 两条 Windows 修复待推 origin · llama.cpp q4_0 issue + PR #35400 评论。
 
 ## 6. llama.cpp 侧（PR #35514）
 
