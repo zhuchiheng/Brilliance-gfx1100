@@ -20455,3 +20455,31 @@ qsa_score_mx spill（新队列项，唯一明确可修的）、phase-aware 旋�
 整倍禁用）、以及三条被证伪的旧假设（hc 2 launch、moe 双 kernel、barrier 2.4× 可拿）。
 「比肩前沿」的账最终落在：我们的手写 iqr/wave32 核本来就站在 Clifford 同层的预算意识上，
 他的 500 t/s 是 1-bit bag + Linux 裸机 + 缩水上下文的**口径**，不是可移植的差距。
+
+## 336. qsa_score_mx_kernel 去 spill：query 片段改逐头装载（2026-12-23，代码已改未编译）
+
+审计 B 的表外第一目标（`qsa_score_mx_kernel` 256 VGPR / 116 spill / 468 B private，§335）。
+**根因**（file:line 对账）：fused 形（HEADS=4，生产 qsa_score 3.8% 的在役核）把
+`qf[4][8]` = 32 片段 × 8 VGPR = **256 VGPR 整块 hoist 在 m/b0 循环外**（旧 :291-303），
+加 tile 内 `kf[8]` 64 + `acc[4][8]` 32 + 指针 ≈ 372 需求 vs 256 上限 ⇒ 116 spill。
+头注释「128 VGPRs at four heads」本就数错（v16bf = 16 bf16 = 8 VGPR/片段，非 4）。
+
+**修法**（libhalo/halo_qsa_score_bf16.hip，+24/−22）：query 片段改**逐头、tile 循环内**装载——
+`v16bf qfh[kMxKS]`（单头 64 VGPR）声明进 h 循环体，h-major mma（`acc[h] = mma(kf[ks], qfh[ks], acc[h])`），
+`acc[4][8]` 与 store 段（头序求和）原样不动。PLANE 形（mx1h，HEADS=1）走同一代码路径，
+每 tile 多读 4 KiB（L1/L2 喂），该形默认 OFF 无生产影响。
+
+**位等性论证**：每头 acc[h] 仍按 ks 0..7 升序累积（h-major 只改头间顺序不改头内 ks 序）；
+store 仍按 h 0..3 求和（未动的段）。⇒ 与 hoist 形逐位一致，det-check 哈希应不变。
+
+**预期**：峰值 ~180-240 VGPR ⇒ 0 spill，占用 6→8 waves/SIMD（1536/wave32 预算）。
+代价 = q 每 (tile, head) 重读：q 全体 = M·4·128·2 B（decode M=8 = 8 KiB；最宽 prefill chunk
+2 MiB，L2 4 MB 内）。keys 仍是 HBM 主流量，q 重读走 L1/L2。
+
+**未编译**（用户指令；且引擎在跑、DLL 被锁）。验证待下次引擎重启窗口：
+① `rad-kbench` qsa_score 行全过 + worst rel_l2；② det-check 哈希 `782BD37FD282D7C7`/3821；
+③ 8K+800tok×5 取中位（±1%）。**后备一手**：若 clang 跨头交错重填 spill，给 h 循环加
+`#pragma unroll 1` 强制顺序单头（64 VGPR 硬驻留）——一行改动，验证时看 .kd 再定。
+
+**顺带修正**（§335 审计 C 已证）：AGENTS.md 8K 基线表「hc_write_read … 2 个 launch」过时——
+实为 **3**（normdec/down/upmix，write 折进 normdec，`r3dh_hc_read.hip:2077` 注释自证），本次改正。
