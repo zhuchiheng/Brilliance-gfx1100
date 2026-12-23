@@ -1938,11 +1938,13 @@ static const RadConstraint cAttnBf16Prefill[] = { C_IN("q_dtype", "bf16"), C_IN(
                                                   C_EQ("head_dim", 128), C_GE("q_len", 17),
                                                   C_LE("gqa", 8) };
 static const RadConstraint cAttnFp8Decode[]   = { C_IN("q_dtype", "bf16"),
-                                                  C_IN("kv_dtype", "fp8_e4m3"),
-                                                  C_EQ("head_dim", 128), C_LE("q_len", 16) };
+                                                   C_IN("kv_dtype", "fp8_e4m3"),
+                                                   C_EQ("head_dim", 128), C_LE("q_len", 16),
+                                                   C_LE("gqa", 8) };
 static const RadConstraint cAttnFp8Prefill[]  = { C_IN("q_dtype", "bf16"),
-                                                  C_IN("kv_dtype", "fp8_e4m3"),
-                                                  C_EQ("head_dim", 128), C_GE("q_len", 17) };
+                                                   C_IN("kv_dtype", "fp8_e4m3"),
+                                                   C_EQ("head_dim", 128), C_GE("q_len", 17),
+                                                   C_LE("gqa", 8) };
 
 /* `row_topk` is banded on dtype, so it has two rows. The candidate stages are banded on `n_cand`,
  * capped at the kernel's ceiling: five f32 arrays of n_cand in LDS is 20 KiB of the 64 KiB, and the
@@ -4135,7 +4137,6 @@ ROW_DEV_NOTUNE("attn_qrow_decode_h256_gqa2_bf16kv", "attn_paged_qrow", "attn",
 R3D_WIN_ROW(128, 8, bf16kv, bf16, cWinH128G8Bf16, "bf16", r3d_shape_attn_paged)
 R3D_WIN_ROW(128, 8, i8kv, i8, cWinH128G8I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
 R3D_WIN_ROW(256, 2, bf16kv, bf16, cWinH256G2Bf16, "bf16", r3d_shape_attn_paged)
-R3D_WIN_ROW(128, 8, i8kv, i8, cWinH128G8I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
 R3D_WIN_ROW(256, 2, i8kv, i8, cWinH256G2I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
 R3D_WIN_ROW(512, 8, bf16kv, bf16, cWinH512G8Bf16, "bf16", r3d_shape_attn_paged)
 R3D_WIN_ROW(512, 8, i8kv, i8, cWinH512G8I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
