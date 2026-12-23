@@ -128,9 +128,19 @@ hipMalloc 就停）。全量 kbench 的判决全是**正确性/结构**量——
     非设备选择。**结论：context/allocator 可达但首次分配崩 = 裸 host 没复现引擎的 VMM/pool bootstrap；
     kernel 由 rad-kbench（引擎 loader + 完整 bootstrap）验证 ⇒ ② 不阻 drop-in 判决，只碍独立
     selftest/repro 工具**（那两件要在裸 host 里补一段最小 context/pool 初始化，属工具工程，非内核问题）。
-- **判决更新**：drop-in 资格成立且更硬——同卡同模型同引擎、四 DLL 编成载进、**kbench 2292 全过
-  / rmsnorm 60 case 修复后全过**、融合行休眠与预测一致。「编 .so + kbench」两腿落地；
-  「graph 改指融合 op」与「端到端速度」仍未测（后者要干净重启 + 生产引擎重载新 .so）。
+- **判决更新（repoint 探针已执行，终判）**：19 行逐一对账（grep 我们 arch 的 op 发射点）：
+  - librhc 9 行全部指向 **DS41（mhc_*，deepseek41.cpp:907）或 hyv4flash（ihc_*/gate_mul/
+    junction，hyv4flash_common.h:602-792）** 的 op——qwen4exp_fp8 一个字都不发（grep 零命中）。
+    §1.3「3→1 正对 hc_write_read 地盘」的猜测**作废**：mHC 是 DS41 的 multi-hyper-connection，
+    我们的 hc 链（hc_read/hc_write/hc_write_read）是另一族 op。
+  - libr3dmoe 4 行：moe_scatter_inv/moe_gather_inv 只有 inkling2.cpp:771 用；gemm_nt_q_multi 只有
+    deepseek41 的 qkv_multi 用 ⇒ 全 miss。
+  - libr3dx 5 行：唯一命中是 rmsnorm（同 op 替换行，无融合收益，且被 libr3d shadow）；
+    dflash_conv_* / attn_paged_gate_quant / gate_quant_fp8 在我们的图里无同名 op。
+  - libr3ahead 1 行 gemm_nt_q_w2a8_gemv：约束 `C_IN("dtype","w2a8")`（2-bit 码 + f16 组 scale），
+    我们的 IQ4R-V4 容器 gemm 是 i8a8 ⇒ 不竞争。
+  - **终判：drop-in 对 qwen4exp-IQ4R 的 repoint 收益 = 0；端到端不用测（图行选择不变）。**
+    该库的价值回到「同卡 kernel 写法参考」而非「拿来即用」；LLP64 修复本身仍入库（留本地 commit）。
 
 ---
 
