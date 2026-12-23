@@ -20256,3 +20256,57 @@ o.head_w 路径上。合并时两处都活着，语义就断了。
 ### 判决
 - §329 的两个「值得」项（② pin、③ unroll）都收口为**无改动**：② 工具链已在 bug 之外（clang 24，探针四格全 OK）；③ 缓解已在代码里（StaticFor）。① virtual slot 条件不存在（0 缺专家）。
 - 本轮净产出 = 一个探针（wsum_pin_probe.hip）+ 一条工具链更正（clang 20→24 的过时记录）。**没有可落地的 kernel 改动**——与 §322/§323「kernel 家族没有大杠杆」一致。
+## 331. GitHub 全域 Qwen4-35B-A3B 引擎普查（2026-12-23 13:32 用户令：「不光是我们有clone的几个引擎哦，github上支持qwen4 35b a3b的引擎都看看」）
+
+§329 只看了本机 clone 的树。这轮用 GitHub repo search（`Qwen4-35B-A3B` 按 star 排，30 条 + `qwen4 35b inference engine` 20 条）扫全域，对可迁移价值高的 9 个抓了 README。**结论先行：所有高星引擎都收敛到同一套栈（DFlash2/MTP drafter + MoE 专家驻留/分层 + KV 量化 + prefix cache + OpenAI/Anthropic API），差异化在 arch（NVIDIA/AMD/Metal/裸机）与模型广度，不在缺某个 kernel 技巧。** 真正值得二次看的有 3 件（见末）。
+
+### 一、同卡/同约束（最相关）
+
+**catonooka/nefon（45★，MIT）—— RX 7900 XTX（HIP）+ RTX 3090 Ti（CUDA），单张 24 GB，零 Python，C++20。Qwen4-35B-A3B 是 primary。最接近我们的全 Analog。**
+- RX 7900 XTX（HIP）实测：**PHOTON 长上下文 prefill 19,845 tok/s @142.6K（6/6 Needle）**；**无损冷 prefill 6,895.5 tok/s @255K（36.4 s，100% Needle，kvarn-k4v2 v0.4.13）**；**单流投机 decode 265.8 tok/s（HIP，含 LoRA，MTP k=3）**；**连续批 `--max-batch 8` 555.2 tok/s GPU（403.9 SSE）**；**多 agent 热上下文切换 0.31 ms 恢复 250K（122/122 VRAM skip，PrefixRingCache + KVarN + tail snapshots）**。
+- Qwen4 形态：EXL3 4.0bpw（~30 GB）+ Hybrid GDN + QSA + 256 专家 MoE + PLE；PHOTON-DSA v3、KVarN KV（k4v2/k4v4）、DFly2/DFlash-2/Native MTP + NanoSpec、PEFT QSA + Shared-Expert LoRA、Vision/Video、`--max-batch 1..8`；176B MoE 单卡 24 GB 靠 3 层 VRAM/RAM/NVMe offload（`--moe-ram-gib`）。
+- 对我们的映射：**prefill 是我们 §316 说的 headroom（真冷 5,005 tok/s），PHOTON 是 prefill 杠杆**；但 decode 才是瓶颈，prefill 杠杆优先级低。PrefixRingCache 0.31 ms 热恢复比我们 prefix-cache 热 TTFT 0.42-0.54 s 快（口径不同：VRAM-skip restore vs 前缀命中）。
+
+**sfumato-ai/seppia（1039★，BUSL-1.1）—— 裸机 C++20/CUDA，单张 RTX 4090（24 GiB）。**
+- **Qwen4-35B-A3B UD-IQ4_XS + DFlash2 + W4A8 Vision，20.6 GiB VRAM，804.2 tok/s，41 ms TTFT，1M ctx，1x real-time**。0 register spills、0.00 MiB VRAM leak。支持 NVFP4/FP8/GGUF/Safetensors/EXL3/Vision/MTP/Hybrid DFlash2+Suffix。推荐 3090/4090 = UD-IQ4_XS + kv=int8，drafter = DFlash2（RadixArk）。
+- 对我们的映射：**证明 1M ctx + DFlash2 + vision 塞得进 20.6 GiB / 24 GiB 卡**（我们跑 400K）；裸机零依赖纪律（同我们「无 Python in server」）。NVIDIA only。
+
+### 二、AMD 系（kernel 思路可迁移）
+
+**G0ldd1/ruby-gfx906（78★，MIT）—— AMD gfx906（MI50/MI60/Radeon VII），ROCm 7.14。**
+- 自有 GPU kernel：native-quant matvec、int8 prefill GEMM、**fused Gated DeltaNet**、split-K attention、MTP 投机。加载时无损重打包权重。Qwen4-35B-A3B 单张 MI50 32 GB @150 W：读 512-token prompt **1,727 tok/s**、写 **159 tok/s（MTP 1）**。
+- 对我们的映射：老 arch（Vega）但 kernel 集与我们同构（fused GDN = 我们 gdn_conv_recur 7.1%；split-K attn；MTP）。印证我们的 kernel 选型是当代主流。
+
+**raspy135/SmallTide（121★）—— NVIDIA CUDA + AMD RDNA 4（gfx1201/gfx1200），Win+Linux。**
+- **核心招：边生成边还 VRAM**——盯 OS free VRAM（Windows DXGI / Linux amdgpu sysfs），被浏览器/游戏/别的模型抢内存时**就地缩专家池（mid-decode）**，内存空了再长回：不重启不重载。RTX PRO 6000 上 **0.44 s 释放 ~4 GiB、0 NVMe 读、token 间无 >0.5 s 停顿**。`SMALLTIDE_VRAM_PRESSURE=0` 关。
+- **TideLM 自适应驻留**：装得下的专家留 VRAM，其余 RAM→NVMe；Qwen4 在 16 GB 卡 skip 0.00% routed experts 且**逐位等于全驻留输出**。原生权重（NVFP4/MXFP8/MXFP4，无 GGUF 重量化）。DFlash2 drafter。phase-aware sampling（`<think>` 内 temp 0.93、`</think>` 后 0.6）。live expert map（`/expert-map`）。
+- 对我们的映射：**「边生成边还 VRAM」正是我们 400K OOM 边缘（§327/§328，FreePhys ~10 GB）的同一问题**；我们上游已有 `--adaptive-vram-mib`（§278，desktop_expert_target、250 ms DXGI 轮询、recall 后 5 s 静默、128 MiB/check 恢复）= 同款，只是生产独占模式没用上。RDNA4 非 RDNA3，但机制 arch-agnostic。
+
+### 三、NVIDIA 多模型 / 分层
+
+**Indras-Mirror/Xolotl（637★，MIT）—— 由 Strata 长出 +150K 行。NVIDIA/Linux。**
+- Qwen4-35B-A3B **214-264 tok/s 满 1M ctx 单张 4090**；DS41-Flash-1214 42-45 tok/s（4090+3060，DSpark）。**专家分层 VRAM/RAM/NVMe**、XQ/XQ-EXL3 量化、Kintsugi healing、run-time LoRA。**第二张卡持专家而非切层**（`--remote-device 1`；`--layer-split` 能跑但草稿接受率低得多，#210 在修）。「Xolotl Direct」：盘直写专家进 VRAM、两卡互访对方内存（stock NVIDIA driver）。
+- 对我们的映射：专家分层（我们全驻留，用不上）；**第二卡持专家而非 TP** = 我们 USB4 eGPU 的同款思路；「盘直写 VRAM」。
+
+**satellitedown/qwengine（280★，Apache-2.0）—— C++20/CUDA NVFP4，Blackwell/Ada/Ampere/DGX Spark。**
+- Qwen4-35B-A3B NVFP4：**1,618 tok/s decode、32K pp/s prefill、2.1 s load**，DFlash2 自动启用。一条命令装私有 CUDA 13.4 工具链 + 自动探测 GPU + 构建 + 下载钉版 checkpoint。
+- 对我们的映射：2.1 s load（快速加载纪律）；NVFP4。NVIDIA only。
+
+**yasakani-dev/yasakani（213★）—— RTX 5090（NVIDIA，开发者只在 5090 测），但有 Linux/HIP/Vulkan 源码构建。**
+- Qwen4-35B-A3B Max-Quality v2 17.92 GiB / High-Quality v2 16.59 GiB（**Asym LNORD MoE 3.73 bpw + Q8_32 Core + BF16 Idx/PLE，1M ctx**）。RotG4 KV、CUDA Dynamic VMM KV（VMM 页映射保 CUDA Graph 虚址不变）、GDN prefill tail alignment、VRAM-aware vision 自动路由。附「Compare eight engines」文档。
+- 对我们的映射：LNORD 非对称 MoE 量化（3.73 bpw）；RotG4 KV；八引擎对照文档可借。
+
+### 四、其余（广度高星，无独有 kernel 杠杆）
+- **mw00/project-maya（4416★）**：GLM-5.3 744B / DS41-Flash-1214 748B / … / Qwen4-35B-A3B 35B / Inkling-2-Mini 26B，8 GB VRAM 起，NVIDIA/AMD/Intel Arc，一 dashboard，OpenAI+Anthropic API。多模型广度型。
+- **youssofal/MTPLX（3056★）**：Metal/Mac，把 MTP 带上 Mac，Qwen4 274 tok/s lossless / 300 S-Mode（M5 Ultra）。Apple 线。
+- **alesha-pro/llm.asm（9413★）**：裸机 UEFI Ring-0 自演化 AI OS，RTX 3090 纯 x86-64 NASM + SM86 SASS 跑 Qwen4，150 tok/s、64K ctx 22 GB。极客向。
+- **nicedreamzapp/claude-code-local（3728★）**：MLX/llama.cpp，Mac+Linux+Win，Qwen4 35B-A3B「race winner」。
+- **Megla123/Scream-P100（158★）**：两张 Tesla P100，自写引擎，Qwen4 q4e 156 tok/s 写 / 1,857 读。
+- 其余小引擎：bpx03/QEngine（282★，C++/CUDA 七模型）、ahtx/kindi（256★，N/AMD/Intel/Arm/CPU）、wiseaser/qwen4-35b-on-8gb-vram-80toks（548★，Strata 0.1.74 单 RTX 3060 8 GB 87 tok/s）、ThinkOffApp/tensorfold（iPhone/Android Vulkan）、Ninnix/q36 + Trecto34/PreonStar（AMD BC-250 Vulkan）、ddalcu/mote（Zig+Metal）、tyrchen/tensa（Rust Metal/CUDA）、fashffffffff/flact（Rust+CUDA+AVX-VNNI，8 GB 45W 笔记本 117.5 tok/s）、c4pt0r/jade（RTX 5090 单用户）、loopai-hq/pulsar（Mac 698 tok/s）、Miracleofwinds/macflash、sergqwer/strata-nvfp4、hiruhiru2005/sync-strata、chenwainuo/qwen4_fast、MiaAI-Lab 系、AEON-7/vllm-ultimate-dgx-spark、Nesbesss/rhyolite（Basalt fork）、mikan-919/qwenling、filliptm/…-metal、MrOplus/hexqwen（骁龙手机）等——均为 arch/平台变体或打包器，无独有 kernel 杠杆。
+
+### 判决（三件值得二次看，其余收口）
+1. **PHOTON-DSA v3 prefill（nefon，RX 7900 XTX 19,845 tok/s @142.6K）**——prefill 杠杆。我们真冷 prefill 5,005 tok/s（§316），nefon 同卡无损冷 6,895 @255K / PHOTON 19,845 @142.6K。**但 decode 是瓶颈、prefill 非瓶颈**，且 PHOTON 是 DSA/prefill 形态，与我们 QSA headroom（§316/§320）是否同一回事未证。⇒ 观察项，除非 prefill 成为靶。
+2. **「边生成边还 VRAM」（SmallTide）+ 上游 `--adaptive-vram-mib`（§278）**——我们 400K OOM 边缘（§327/§328 FreePhys ~10 GB）的同一问题，**上游已有同款旗标**（desktop_expert_target，250 ms DXGI 轮询，recall 后 5 s 静默，128 MiB/check 恢复），生产独占模式没用上。⇒ 若 400K OOM 复发，这是现成答案，不必新写。
+3. **PrefixRingCache 热恢复（nefon 0.31 ms）+ KVarN KV（k4v2/k4v4）**——更细的上下文切换/KV 方案。我们 prefix-cache 热 TTFT 0.42-0.54 s、KV 菜单 bf16|i8|i6r|i4r|fp8。⇒ 记录，非靶。
+
+**净结论**：全域普查没有翻出「我们缺的大 kernel」。nefon（同卡 HIP）与 ruby-gfx906/SmallTide（AMD）反而**印证**我们的 kernel 集（fused GDN、split-K attn、MTP/DFlash2、专家驻留、prefix cache）是当代主流形态。与 §322/§323/§329/§330 一致：**kernel 家族没有大杠杆，剩下的都是配置/采纳/质量杠杆。**
