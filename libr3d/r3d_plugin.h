@@ -392,6 +392,7 @@ int r3d_rad_hc_write(const RadArgs* a, RadStream s);
 int r3d_rad_hc_project(const RadArgs* a, RadStream s);
 /* --- r3dh_qsa_score_bf16.hip (libhalo's kernel, r3dh_ renamed): the QSA indexer's block score. */
 int halo_rad_qsa_score(const RadArgs* a, RadStream s);
+int64_t halo_qsa_score_scratch(const RadArgs*);
 
 /* --- r3d_qsa_work_bkey_tail_bf16.hip: fused QSA indexer key side (work list, block key, tail). */
 int r3d_rad_qsa_work_bkey_tail(const RadArgs* a, RadStream s);

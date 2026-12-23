@@ -4605,7 +4605,7 @@ ROW_DEV_NOTUNE("qsa_score_bf16", "qsa_score", "attn",
     "the QSA indexer's block score: relu per (block, head), summed over heads, over 1/sqrt(n)",
     "n a multiple of 32 up to 256, at most 8 heads, any block count and any M",
     "bf16 queries and block keys, an i32 page-id table, f32 scores; a negative table entry scores -inf and not zero",
-    R3D_PRIO_ONLY, cQsaScore, halo_rad_qsa_score, nullptr, nullptr, nullptr, r3d_shape_qsa_score),
+    R3D_PRIO_ONLY, cQsaScore, halo_rad_qsa_score, halo_qsa_score_scratch, nullptr, nullptr, r3d_shape_qsa_score),
 /* ---- The 4-token-page lattice (bs4): gqa 6 and 4, plain, ghq and gate_quant; the gate_quant
  * companions of #870's gqa8 bs4 pair and #860's gqa12 bs4 pair; and the gate_quant companion of
  * the block-16 gqa8 int8 pair. ---- */
