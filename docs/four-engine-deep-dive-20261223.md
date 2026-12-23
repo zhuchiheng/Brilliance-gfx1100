@@ -83,6 +83,45 @@ raspy135/SmallTide（121★，AMD RDNA4）= 『边生成边还 VRAM』，catonoo
   ③ 查我们的 graph 行能不能改指融合 op（先查 `mhc_post_collapse_rmsnorm` 与 hc_write_read 的形状）。
   探针成本 ≈ 半天；若 kbench 全过且 graph 改指可行，再谈端到端。
 
+### 1.6 Windows 实测探针（2026-12-23 —— §1.5 的「廉价探针」已执行）
+
+`E:\software\rdna3-fusions`，HEAD `6f3ca46`。**探针姿势**（用户点：本机有在跑的引擎 PID 56420，
+不能另起很耗资源的实验）：跑的是仓库自带的 **rad-kbench 全量门槛**（他们的 2088/2088 可复现性
+就是全量套件，天生不迷你）+ 一个**秒级最小复现**（`test_r3dx_rmsnorm.cpp`，崩在第一次
+hipMalloc 就停）。全量 kbench 的判决全是**正确性/结构**量——pass/fail、rel_l2（逐 case 位定）、
+行休眠——**与引擎占不占 GPU 无关**；探针**没有宣称任何速度**，端到端 tok/s 要等引擎带插件
+干净重启再测（刻意 deferred，不与活引擎抢）。
+
+- **编成 = 四插件，不是三**：HEAD `6f3ca46`（「kernels/head: measured slice complete」）加了第四个
+  `kernels/head` → `libr3ahead.dll`（W2A8 head GEMM/GEMV：`r3dh_gemm_w2a8_nt_fragW2.hip` +
+  `rdh_gemv_w2a8.hip`）。Windows 构建配方 = `win\env.ps1` + `win\cmake\windows-rocm.cmake` +
+  手工 prefix（`build-win\prefix\{include\radiance, lib\cmake\radiance\*, brl_compat.lib,
+  brilliance_host.lib}`）+ 把 `rad_delayload_hook.cpp` 拷到 `RadWindowsPlugin.cmake` 旁。产物
+  librhc.dll 2,597,888 B / libr3ahead.dll 419,840 B / libr3dmoe.dll 649,216 B / libr3dx.dll
+  367,104 B，已拷进引擎 home `kernels/`（引擎不重载，安全）。
+- **`rad_plugin_open` 的 _WIN32 门**（4 文件各 +7 行，未提交）：Linux-only 的 KFD 拓扑测试
+  （`opendir /sys/class/kfd/kfd/topology/nodes`）在 Windows 无 ⇒ 加 `#ifdef _WIN32 return RAD_OK;`
+  （与 `libr3d/r3d_rows.cpp` 同款；loader 的 target_covers 代码对象检查接管）。
+- **rad-kbench（Windows，双 fixture = kernels.rkb 724 + kernels_moe.rkb 621 case）**：
+  **4225 pass / 60 fail / 0 diverged，worst rel_l2 4.360e-03**。60 fail 全部 =
+  `libr3dx/rmsnorm_bf16 refused a geometry its constraints accept: device error`
+  （n=128/256/2048/5120 × wadd=0/1 × M=1..512）。**融合行全休眠**（与 §1.3 graph-confirmed 一致）：
+  libr3ahead 1 行/0 跑、libr3dmoe 4/0、libr3dx 5/0、librhc 9/0、spechub 8/0——graph 不点名。
+  对照：libr3d 27 行/520 跑 759 case 全过、libgeneric 36/350 跑 776 全过、libavx 46/386 跑 1345 全过。
+- **两个 Windows 专属问题（未结）**：① rmsnorm_bf16 的 60 case 全 device-error（launcher
+  `hipGetLastError() != hipSuccess` → -4 → shim `RAD_E_DEVICE`）；② `r3dx_selftest.exe` segfault
+  （0xC0000005，无输出）。最小复现（裸 host + GetProcAddress，绕开 kbench/shim）：**连第一次
+  `hipMalloc` 都 segfault**，且 **noplug 模式（不装插件）同样崩**，而 hipInit / hipGetDeviceCount
+  （nd=2：dev0=RX 7900 XTX、dev1=780M iGPU）/ hipGetDeviceProperties 全过。⇒ 崩在裸 host 的 HIP
+  内存分配路径，**不是内核数学**（同一份 .hip 在他们 Linux ROCm 7.17 上 60/60 过、rel_l2 达标）。
+  两层失败模式不同：kbench 里 hipMalloc 能过（case 到了 launcher 才 device-error），复现里
+  hipMalloc 直接崩 ⇒ kbench 的 60 是 **launch 级**、复现的崩是 **host 级**，都要钉。下一步的
+  **最小实验** = 只跑 rmsnorm 那一行（或让复现走引擎 loader/工具链）以分离「launch 错」与
+  「host 初始化缺口」——不必再动全量套件。
+- **判决更新**：drop-in 资格成立（同卡同模型同引擎、四 DLL 编成载进、kbench 4225 过、融合行休眠
+  与预测一致），但 **Windows 上 rmsnorm/selftest 两个 plumbing 问题未清** before 谈端到端。
+  「编 .so + kbench」两腿已落地；「graph 改指融合 op」与「端到端速度」仍未测（后者要干净重启）。
+
 ---
 
 ## 2. Clifford-Swartz/qwen4-radeon-500-tok-sec — 裸机 ISA 级，技术层全可搬
@@ -297,9 +336,13 @@ raspy135/SmallTide（121★，AMD RDNA4）= 『边生成边还 VRAM』，catonoo
 | **nefon** | 同卡 | Qwen4 EXL3 4.0bpw（~30 GB 分层） | 265.8（MTP k=3）/ 220.0（DF2 tree）/ 135.8（M=1） | **PHOTON 19,845 @142.6K；无损 6,895.5 @255K** | PHOTON-DSA v3 8× 压缩；KVarN；PrefixRing 0.31 ms |
 
 ### 5.2 判决（按可动性排序）
-1. **rdna3-fusions = 唯一 drop-in，先做廉价探针**（半天）：Windows 编 3 个 .so → rad-kbench
-   对 2088/2088 → 查 graph 行能否改指融合 op（`mhc_post_collapse_rmsnorm` 3→1 对 hc_write_read
-   12.3%、倒排索引 MoE 对对 moe_gemm_q 24.0%）。端到端增益他们没测，我们测了才有发言权。
+1. **rdna3-fusions = 唯一 drop-in；廉价探针已执行（§1.6）**：Windows 编成四 DLL（HEAD 加第四个
+   head/libr3ahead）、rad-kbench 4225 pass / 60 rmsnorm device-error / worst 4.360e-03、融合行休眠
+   与 graph-confirmed 一致（这些都是正确性/结构量，与引擎占不占 GPU 无关）。**未结**：rmsnorm
+   60 case + selftest segfault（裸 host hipMalloc 即崩 ⇒ host plumbing 非内核数学），最小实验 =
+   只跑 rmsnorm 那一行。剩余动作 = 钉 Windows 两层（launch/host）+ 查 graph 行能否改指融合 op
+   （`mhc_post_collapse_rmsnorm` 3→1 对 hc_write_read 12.3%、倒排索引 MoE 对对 moe_gemm_q 24.0%）
+   + **端到端速度要带插件干净重启再测**（他们没测，我们测了才有发言权）。
 2. **Clifford 技术移植 = 三个审计**：① 我们解包路径有无软件符号扩展（SWAR 2.27× 的同类）；
    ② MoE/HC 最热内核的 VGPR/spill 审计（unroll-1 换占用，他们 234→120 VGPR 的先例）；
    ③ 多 launch 归约链的 last-block 原子退休模板（对 hc_write_read / moe_gemm_q）。
