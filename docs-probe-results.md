@@ -20232,3 +20232,27 @@ o.head_w 路径上。合并时两处都活着，语义就断了。
 3. **值得查（kernel 级）**：**9c0811ee 的 8 列 unroll 教训** —— 我们的 r3dh_moe_gemv.hip 是「128 输出列、一波一 16 列 tile」形态，与 Strata 的 8 列 GEMV 不同源；但「编译器丢掉 unroll 2 ⇒ 2.5x 慢」这条教训适用面宽：**任何 unroll 2 的热点都该看 ISA 有没有被丢**。Q6_K head 1975→813 us 是 2.4x，量级大。
 4. **观察项（不追）**：llama.cpp 66 提交里 #33149（F8_E4M3 decode fp32 化）对 NVFP4/F8 线有用，我们生产是 IQ4R-V4 i8a8 线，不直接吃；Strata 主线在 1214/nemochonk，与我们 35B 线正交；Nibbler/hipfire 无 gfx1100 项；bigcherry = 我们自己的打包镜像。
 5. **Avalon 是「另一台机器」的答案**：它优化的是 PCIe 3.0 + DDR4 33-35 GB/s 的老桌面（专家全在 RAM、CPU 算缺失专家）；我们 7900 XTX + USB4 + 24GB 全驻留，瓶颈形态不同（我们的 887 GB/s HBM vs 它 14 GB/s PCIe）。**它的 route tail skip 与 RAM arena 两招在「专家装不下」时才值钱**，我们装得下 ⇒ 不搬。
+
+## 330. ②③ 收口 + ① 判决（2026-12-23，用户 m32563「继续②，顺便看看③」；§329 判决表的 1/2/3 三项）
+
+### ① Strata-rdna3 352ec7f2 virtual slots（+11%）—— 不搬，条件不存在
+- Strata 的 +11% 来自「专家缓存 10236/10240，缺的那几个让 verifier 每窗都跑 doorbell graph（100% hit 仍 +7% ms/window）」；virtual slot = 给缺的 ≤64 个专家补 host blob（走 PCIe，exact），把 doorbell 消掉。
+- **我们缺的专家 = 0**：专家 16.40 GiB 全驻留（§266 全驻留画像）；decode 步内零 SSD 权重读（container on disk = 0 B，rad-info --planes）；`kv_stream_misses_total 0` / `kv_resident_blocks 0`（§266 `/metrics`）。⇒ 「缺专家 ⇒ 每窗 doorbell」这个形态我们没有，virtual slot 是「缺」的补丁，我们不缺。
+- 旁证：§200 已澄清「专家池满」与「零 miss」不矛盾（一个说 VRAM 空间、一个说命中率）；我们两者都是正向。
+
+### ② permlanex16 pin（e728fa47）—— 本机工具链已在 bug 之外，不 pin
+- **工具链更正**：`.toolchain\toolchain.json`（written 2026-12-10）= ROCm **10.2.0** / **clang 24.0.0git** / gfx1100；`win\env.ps1` 打印「Brilliance build shell: ROCm 10.2.0, AMD clang version 24.0.0git」；生产 `build-win\hip\radiance_home\kernels\libr3d.dll`（mtime 12-23 12:56）导入 **amdhip64_7**（ROCm 10.2 的 HIP）。⇒ 旧记「本机 clang 20.0.0git / ROCm 6.4」是**过时**的（ROCm 6.4 是另一套系统安装，libr3d 不走它）。
+- Strata #45（e728fa47）：ROCm **7.1.1 的 clang 20** 把 `v_permlanex16`（rdna_gr wsum 的**最后一步**）连同 add 沉进随后的 `if (lane == 0)` 块，只有 lane 0 活跃 ⇒ 交换读到 lane 16 未加 row-mirror 伙伴的寄存器 ⇒ 错（max rel err **0.559 → 1.3e-7** 加 pin 后）。修法 = 交换后紧跟空 `asm volatile("" : "+v"(x))`（永不进分支）；7ae7d59a 再把它限定到**非 clang 22**（clang 22 已验证不受影响，pin 反吃 TP decode 0.7%）。
+- **新探针** `deploy/windows-launchers/probe/wsum_pin_probe.hip`（编译 `hipcc --offload-arch=gfx1100 -O2`，跑 < 1 s）：同一 harness 两种几何 —— (a) **last-step**（DPP 8/4/2/1 后 permlanex16，= Strata 的 bug 几何）、(b) **first-step**（permlanex16 先，= 我们的形态），各 unpinned/pinned 两版，对标量 CPU 参考比，512 block × 8 wave × 32 lane = 每格 4096 输出。
+- **clang 24 实测**：`last unpinned / last pinned / first unpinned / first pinned` 四格全部 `max_rel=0.000e+00 bad=0/4096 OK`。⇒ 即使最坏的 last-step 几何，clang 24 也把 permlanex16 放在 lane-0 分支之外（与 clang 22 同结论）。
+- **结构性双保险**：我们所有归约站点都是 **first-step**——`halo_wave_sum`（halo_common.h:199 `v += swap16(v)` 在先）、`halo_xor_sum<W>`（:218）、`halo_xor_max<W>`（:229）、`halo_archk_wave_sum`（halo_ar_seq.h:138）全是 xor16 打头、DPP 8/4/2/1 收尾。Strata 自己的 qsa_decode_attn 注释（e728fa47）正说这种「first step + 喂 DPP」**沉不进后面的 lane-conditional 块**。非归约站点（halo_gemm_mxfp4a8_gated/nt_m64.hip:106/102、halo_moe_gemv.hip:84、r3dh_moe_gemv.hip:89）是 GEMM 的 per-lane 半区交换，不落 lane-0 store。
+- ⇒ **不 pin**。#45 是 clang 20 / ROCm 7.1.1 的产物；我们是 clang 24，且站点本就沉不动。
+
+### ③ 9c0811ee 的 8 列 unroll（编译器丢 unroll 2 → 2.5x 慢）—— 我们已有同款缓解
+- Strata 的教训：mmvq 8 列内核的 unroll 2 被编译器丢掉 ⇒ Q6_K head 1975→813 µs（2.4x）、IQ4_XS 1521→857 µs。
+- **我们代码里已编码同一教训**：`libr3d/r3dh_attn_window.hip:137-148` 的 `StaticFor<I,N>` 模板 = 编译期常量下标的模板递归，注释原文「`#pragma unroll` is dropped past a size threshold (the fp8 row loop crosses it), and a register array indexed by a surviving loop variable is demoted to scratch. **This guarantees the unroll.**」。即：凡 unroll 要命的热点，我们用模板递归强制展开，不依赖可能被丢的 `#pragma unroll`。
+- libr3d 现有 250 处 `#pragma unroll` + 关键处 `StaticFor` 保证；`r3dh_gdn_step.h:662` 还有显式 `#pragma unroll 1`（故意不展开）。⇒ 监控项，无改动。若要追，动作是给 moe_gemm_q / gemm_nt_q 的 K-内循环 dump ISA 核对展开因子（当前无具体嫌疑核）。
+
+### 判决
+- §329 的两个「值得」项（② pin、③ unroll）都收口为**无改动**：② 工具链已在 bug 之外（clang 24，探针四格全 OK）；③ 缓解已在代码里（StaticFor）。① virtual slot 条件不存在（0 缺专家）。
+- 本轮净产出 = 一个探针（wsum_pin_probe.hip）+ 一条工具链更正（clang 20→24 的过时记录）。**没有可落地的 kernel 改动**——与 §322/§323「kernel 家族没有大杠杆」一致。
