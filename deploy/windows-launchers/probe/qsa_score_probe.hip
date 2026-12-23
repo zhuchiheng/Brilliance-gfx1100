@@ -636,6 +636,8 @@ int main() {
     /* ---- timing table ---------------------------------------------------------- */
     struct Shape { const char* tag; int M, nb; };
     Shape shapes[] = {
+        {"decode  M=1    nb=100355",    1, 100355},
+        {"decode  M=2    nb=100355",    2, 100355},
         {"decode  M=4    nb=100355",    4, 100355},
         {"verify  M=8    nb=100355",    8, 100355},
         {"prefill M=64   nb=32768",    64,  32768},

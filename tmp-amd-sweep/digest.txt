@@ -1,0 +1,1435 @@
+
+### 1587284369/Qwen4-6700XT-12GB-ROCm  (11274 ch)
+  | **结论：38 tok/s 峰值，512K 上下文上限。**
+  | 网上说的 "8G 显存 100+ tok/s" 不适用于这张卡 —— 那是 NVIDIA + 定制引擎的数字。
+  | RDNA2 + 官方 llama.cpp 的实际上限在 35-39 tok/s，而且**必须自己编译 ROCm 后端**（官方预编译包会崩）。
+  | > **2026-12-19 更新**：补测了官方 Strata 引擎作为对照（见文末「附：Strata 官方引擎对照实测」）。
+  | > 结论是它在本机 decode 只有 28–31 tok/s、512K 掉到 4 tok/s，且显存锁死整卡、AMD 上无法运行时让出。
+  | > **本仓库的自编译方案仍是 12GB RDNA2 上的更好选择。**
+  | [**llama-rocm-gfx1031-win64.zip**] — 94.4 MB
+  | 含 llama.cpp + 完整 ROCm 10.2 运行时 + gfx1031 内核。**不需要装 MSVC、ROCm SDK，不用编译。**
+  | Expand-Archive llama-rocm-gfx1031-win64.zip -DestinationPath C:\llama-rocm
+  | 从 [魔搭]（国内快，67 MB/s）或 [HuggingFace] 下 `UD-IQ2_XXS`：
+  | UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf   11.06 GB
+  | UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf   10.73 GB
+  | -m "Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf" `
+  | **这是唯一的生死线。不加这个参数，速度只有 5 tok/s。**
+
+### 765pro72/qwen4-16g-win-agent-deploy  (10000 ch)
+  | > **拒绝“空载跑分 / 纸面 1M 上下文”的假大空套路**——这是一套针对 **Windows 11 + 单张 16GB AMD 显卡（RX 9070 XT）+ 带核显 CPU（i5-14600K / UHD 770）+ 32GB 内存（48GB 就绪）** 打磨的全自动实战部署套件。
+  | > **v2.0 核心进化**：在 **零降智（`IQ4R-V4 + i8 KV`）**、**`0 hipError`** 前提下，达成 **稳态 `263 tok/s` / 长代码 `290.88 tok/s`**、**`qwen4-worker` + `qwen4-chat` 双核 ~9s 热切**、**`Hy-MT3-1.8B` 翻译 `184.65 tok/s`（0.28s 秒出）** 以
+  | - **GPU**：AMD Radeon RX 9070 XT 16GB（`gfx1201`，PCIe 5.0 x16 实测 **`48.8 / 53.0 GB/s`**）
+  | - 稳定 WattMan 超频：显存 `2720 MHz` / 电压 `-20 mV` / 功耗 `+10%`
+  | - **RAM / SSD**：31.72 GiB DDR4-4000 Gear 1 / NVMe SSD（48GB 升级就绪）
+  | - **引擎**：[Brilliance v2026.12.14]（`61ef505`）+ 本仓库 [`patches/01-upstream-3-bugfixes.patch`]
+  | | **v1.0 早期重度桌面**（无核显 + 软件占用） | `~3,400–4,068` | 有溢出 | `100–150 tok/s` | 基准起点 |
+  | | **V6 软件终版 + 稳定超频**（同桌面条件） | `~4,068` | `0 B` | **`~215 tok/s`** | `BRILLIANCE_COPY_KERNELS=1` + `checkpoint-slots: 4` + `prefix-resume: nearest` + `draft-depth: adaptive` + `draft-depth-stop: 0.65` 
+  | | **清桌面显存 / 核显分流（12600KF V6）** | `4,649` | **`0 B / 0 B`** | 均值 **`263.03`** / 长代码 **`290.88 tok/s`** | 清掉抢显存程序后多塞 ~600 个热专家（命中率 `94.6%`） |
+  | | **14600K + UHD 770（不换线、清桌面）** | **`5,503–5,917`** | **`0 B / 0 B`** | 热身后均值 **`255–262`** / 长代码 **`263–277 tok/s`** | PCIe 5.0 冲到 `48.8/53.0 GB/s`；**已达不换线物理天花板（95%+）** |
+  | | **14600K + UHD 770（边刷图文网页）** | `~4,500–5,500` | **`0 B / 0 B`** | **`210–250 tok/s`** | Chrome 独显占用直降 **80%**（`1,130 → 227 MiB`），对比无核显 `130–160` 提升 `+70~90 tok/s` |
+  | | **14600K + UHD 770（边播动态视频）** | `~4,500–4,743` | **`0 B / 0 B`** | **`155–190 tok/s`** | 解码已迁核显、0 爆显存；剩余损失来自视频帧跨 PCIe 回传主卡输出 |
+  | | **热切预填充（`qwen4-chat`, ~6K tokens）** | `4,589` | **`0 B / 0 B`** | **`5,589.7 tok/s`**（`TTFT 1.07s`） | 修复 `acquire_profile()` 探测顺序后消除 SSD 溢出（修复前 `472 tok/s`） |
+  | > - **不换线（显示器直插 RX 9070 XT）**：保原生 4K 165Hz + VRR/FreeSync 零损耗；静态桌面/写代码/图文浏览已经摸到单卡物理天花板，**完全没必要折腾换线**。
+
+### 765pro72/rx9070xt-qwen4-brilliance-48gb  (14788 ch)
+  | ﻿# RX 9070 XT 16GB + 48GB RAM + Brilliance `v2026.12.20` (Qwen4-35B-A3B)
+  | > **Windows 11 Local LLM Engineering Showcase** — Pushing a single **AMD Radeon RX 9070 XT 16GB (`gfx1201`)** + **48GB DDR4-3600** + **i5-14600K** running **Qwen4-35B-A3B Unbound v1.4 (`IQ4R-V4` + `DF
+  | | **GPU** | AMD Radeon RX 9070 XT 16GB (`gfx1201`, Adrenalin `26.12.1`) |
+  | | **Engine** | [Brilliance] `v2026.12.20` (Radiance `2.11.0`, ABI `52`, FFmpeg `libavformat 62.12.103`, + our Issue #46 C++ patch, `libr4d_qwen4`, `BRILLIANCE_COPY_KERNELS=1`, `BRILLIANCE_EVENT_SPIN=1
+  | | **Models** | `Qwen4-35B-A3B` Unbound v1.4 (`IQ4R-V4` + `DFlash2`) & OpenUncensored (`qwen4-chat`) |
+  | ## Verified Benchmark Progression (`qwen4-256k-fast`, Pure-VRAM 256K `i8` KV)
+  | | Before | 32GB-era `host-pool=10G`, `RAM store 2.03 GiB`, VRAM contention | `47.9 tok/s` | `87.03 s` | `2,360` (`3.50 GiB`) | `0` |
+  | | + 48GB zero-copy | `weights-disk-tier: false`, `host-pool=13G` (background headless Chrome using `3.85 GiB`) | `113.8 tok/s` | `36.63 s` | `1,496` (`2.22 GiB`) | `0` |
+  | | + VRAM reclaimed | Background headless test exited, `AboveNormal` priority | `195.5 tok/s` | `21.79 s` | `3,769` (`5.60 GiB`) | `2,266` |
+  | | **Final (`0` warnings)** | **`gpu-headroom=896 MiB`, `prefix-cache=3072 MiB`, `BRILLIANCE_EVENT_SPIN=1`, clean `I link=48.7 GB/s`** | **`272.7 tok/s`** | **`14.09 s`** | **`3,792` (`5.63 GiB`)** | *
+  | - **Live Mid-Decode REST API Framework (`8,192 tok` in `25s`)**: **`392 tok/s` live mid-decode (`>400 tok/s` curve peak!)**, **`~328 tok/s` sustained**, `11.94 ms/step`, `78.0%` acceptance, `KV 3,432 
+  | - **Warm Expert Residency (`I mover` KV + arena loan)**: **`6,330 / 10,230` experts in VRAM (`9.40 GiB`)**, `3,900` pinned (`5.79 GiB`), **`0 B` RAM store**, **`0 B` disk**
+  | - **Pure code (2048 tok, high repeat)**: **`360.98 eng / 335.93 wall tok/s`** (`75.4%` draft accept, `13.76 ms/step`)
+  | - **Pure code (HTTP server w/ tests, 2048 tok)**: **`242.1 tok/s`** (`TTFT 0.42s`, `8.88s`)
+
+### Anothers/qwen4-gufo-strix-halo  (12343 ch)
+  | # Qwen4-35B-A3B on AMD Strix Halo (`gfx1151`, Pure GPU) — Custom Gufo
+  | High-throughput **pure-GPU (no NPU)** ROCm/HIP kernel, scheduler, and LoRA optimizations for **Qwen4-35B-A3B** on **AMD Strix Halo** (`Ryzen AI Max+ 395` / `Radeon 8060S`, `gfx1151`, 128 GB LPDDR5X un
+  | - **Hardware**: AMD Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`, **Pure GPU — XDNA2 NPU unused**) / 128 GB LPDDR5X / ROCm 10.0
+  | - **Stack**: `Qwen4-35B-A3B` (`Q4_K_parity`) + Full LoRA (`220/220` pairs, `scale=1.0`, F16 pre-merged cache `200/200`) + `MTP v2` (`Q8D_Q4E`) + `BF16 Vision` + **Unquantized FP16 KV Cache** + `524K` 
+  | ### 1. Prefill & Standard `gufo bench` (`tok/s`)
+  | | **`gufo bench` (4K fixed chunk)** | `4,149` / `4,182` | **`4,206`** | `4,142` | Peak **`4,257`**; `tg128` **`185.9`** (peak `187.6`; base w/o MTP `77.7`) |
+  | | **Pure-GPU 16K Wide Prefill** *(standalone `serve`, no MTP/cache)* | `4,223` *(8K)* | **`4,365`** *(16K)* | `4,339` | Pure GPU kernel body peak **`4,480 tok/s`** (`16K`, `3.36 s`) |
+  | | **Full-Stack Production API** *(LoRA + MTP + Vision + 524K + Cache)* | **`4,127`** *(8K)* | `4,088` *(18K)* | `4,095` | `8K` cold TTFT **`1.98 s`** (uncached) |
+  | ### 2. Multi-Stream Serving Decode (`1–4` Concurrent, Production API, `T = 0`, Uncached)
+  | | Workload | Streams | Engine Decode Agg (`tok/s`) | Per-Stream Avg (`tok/s`) | End-to-End E2E (`tok/s`) |
+  | | **Structured JSON** *(official Gufo `json_records`)* | 1 / 2 / 3 / 4 | `184.9` / `234.5` / `275.3` / **`334.7`** | `184.9` / `117.3` / `91.8` / `83.7` | `169.5` / `201.5` / `231.5` / **`288.6`** |
+  | > **Verification**: Pure GPU (0 NPU) · FP16 KV Cache · `T=0` 21-prompt suite **`0/42` bit-exact** (1x & 4x) · 34K Needle-in-a-Haystack (10%/50%/90%) **`3/3 PASS`** · BF16 Vision **`PASS`** · Zero regi
+  | ### 3. `W8` (`v1.1.0`) Highlights — Upstream High-Value Lossless Ports
+  | - **Numbered-line Prompt Lookup (`#2140`)**: Automatically strips line-number prefixes (`12: `, `cat -n`, `12→`) during speculative suffix matching for coding agents; live surgical edit verified with 
+
+### Azcar15/Arcan  (45412 ch)
+  | # Arcan — Native AMD RDNA3 HIP Inference Engine for Inkling-2-Mini
+  | **Arcan** is a custom native **AMD HIP (RDNA3 / `gfx1100`)** inference engine written from scratch in HIP C++ for the **`Inkling-2-Mini`** (`inkling2_loop`) model family, engineered to push memory-ban
+  | - **Up to `410–425 tok/s` (`2.33×`)** on Python code & **`270–295 tok/s`** on C++20 code (**`256–265 tok/s`** at `T=0.6` exact sampling) via **100% lossless speculative decoding (DFlash2 MTP + paralle
+  | - **`186.2 tok/s`** (`5.37 ms/tok`, `P=16`, `kv=q4` & `kv=q8`) **100% lossless batch-1 decode** (`NVFP4-All`, no MTP) via a 4-launch `216`-block persistent megakernel (`V=94..95, 16w/SIMD`) + exact 2-
+  | - **`140.2 tok/s`** (`q4`) / **`127.9 tok/s`** (`q8`) at `64k`, **`126.4 tok/s`** (`q4`) / **`106.5 tok/s`** (`q8`) at `128k`, & **`105.05 tok/s`** at **`256k` 100% resident** in 20 GB VRAM (full dens
+  | - **Lossless DFlash2 MTP across long context:** **`176.2 tok/s`** (`1.21×`, `q4`) / **`160.7 tok/s`** (`1.17×`, `q8`) at `60k`, **`175.4 tok/s`** (`q4`) / **`155.3 tok/s`** (`q8`) at `128k`, and **`12
+  | - **`76.5 tok/s`** at **`512k` resident** *(exact uncompressed KV4, `1,211 MiB` free on 20 GB w/ `INKLING_HOST_EMBED=1`)* & **`48.9 tok/s`** at **`1M`** *(experimental KV4 scan, `85.8%` of raw VRAM ce
+  | - **Experimental PHOTON KV compression (temporarily disabled):** prototype `B=4/8` KV compression kernels remain in the codebase strictly as an **experimental format** (`INKLING_PHOTON_EXPERIMENTAL=1`
+  | - **`6,359 tok/s`** WMMA prefill at `4k` (`batch=2048`; `6,627 t/s` w/ `batch=4096`), **`5,618 t/s` (`q4`) / `5,666 t/s` (`q8`)** at `32k`, **`4,937 t/s`** at `64k` (`+16%` on Windows WDDM, `0 TDR`), 
+  | - **100% standalone** — pure-Python GGUF tokenizer + multi-protocol HTTP API server (**OpenAI**, **Anthropic**, **Ollama**, **llama.cpp**), zero `llama.cpp` / `ggml` / PyTorch / rocBLAS runtime depend
+  | - **Multi-quantization first-class parity** — native GPU repacking, fused decode/prefill tails, `MaxB=4` verify, and **universal hybrid INT8 WMMA verify (`B=8..64`)** for **`NVFP4`**, **`IQ4_NL`**, **
+  | Arcan's inference stack is **handwritten RDNA3 HIP C++**:
+  | - **Native HIP runtime (`build/inkling_decode.dll`, `inkling_experts.dll`, `inkling_loop_controls.dll`, `inkling_dflash2.dll`)** calls only `amdhip64_6.dll` and custom Wave32 kernels — **no `llama.cpp
+  | - **Native DFlash2 + UBTree Speculative Engine (`kernels/inkling_dflash2.hip.cpp`, `kernels/inkling_verify.hip.hpp`, `scripts/dflash2_spec.py`):** custom RDNA3 block-parallel draft model (`q4`/`q8` we
+
+### Cedriceuh/freetoken-rdna3  (16690 ch)
+  | # freetoken-rdna3
+  | It is a tuned build of the [FreeToken] MoE engine for RDNA3 (ROCm). These
+  | | | | [EXL3 3.05 bpw] | 85 GB | the same model in less RAM, and faster |
+  | | Mistral 5 Nano | 95B parameters, ~7B used per token | [NemoChonk-Nano-95B-A7B-Preview] | 59 GiB | the 95B MoE from Mistral; two cards, 262k with CUDA-graph decode; speed and memory measured |
+  | EXL3 3.05 bpw (one run): too few runs to rank the two. The other models were not run on it.
+  | | Qwen4-35B-A3B, NVFP4 | 32 GiB | 181-281 tok/s | 6000-7000 tok/s | 0.20-0.24 s |
+  | | Qwen3.8-Flash-Next, EXL3 3.05 bpw | 63 GiB | 135-172 tok/s | 3490-3770 tok/s | 0.45-0.46 s |
+  | | Qwen3.8-Flash-Next, NVFP4 | 85 GiB | 115-142 tok/s | 3160-4030 tok/s | 0.55-0.65 s |
+  | | Mistral 5 Nano, MXFP4 experts | 51 GiB | 18.0-18.3 tok/s | 1300-1400 tok/s | 1.2-3.0 s |
+  | the decode figure is a 512-token answer (greedy 128-token prompts 18.45 tok/s), the read is a cold 8.3k-token prompt
+  | **One RX 7900 XTX** (profile `xtx`: 1 request, 131k tokens of context; 262k with `--ctx 262144`, at a lower decode speed)
+  | | Qwen4-35B-A3B, NVFP4 | 26 GiB | 156-179 tok/s | 4800-5200 tok/s | 0.26-0.28 s |
+  | | Qwen3.8-Flash-Next, EXL3 3.05 bpw | 53 GiB | 68-75 tok/s | 2380-2680 tok/s | 0.79-0.91 s |
+  | | Qwen3.8-Flash-Next, NVFP4 | 74 GiB | 46-55 tok/s | 2350-2900 tok/s | 1.18-1.28 s |
+
+### Chromadera/ember  (11912 ch)
+  | **A C++20/HIP inference engine for `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next` (`qwen4exp`) on AMD RDNA 3, RDNA 3.5, and RDNA 4 GPUs.**
+  | Ember is **not** an official release of Qwen or RadixArk. Model weights used for benchmarking (`Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`) are Apache-2.0; see [docs/QUANTIZATION.md] for quantization format
+  | - **Multi-generation AMD RDNA fat binary:** Compiles in one build for RDNA 3 (`gfx1100`, `gfx1101`, `gfx1102`), RDNA 3.5 (`gfx1150`, `gfx1151`), and RDNA 4 (`gfx1200`, `gfx1201`), with generation-nati
+  | - **Weight formats (`GGUF` & `FITQ v1.0`):** Supports the full 19-type GPU dispatch set (`F32`, `BF16`, `F16`, `Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`
+  | - **One shared KV pool** (`--max-ctx`, default `0 = auto: min(262144, ctx_train)`) with elastic per-slot span leases and up to 4 concurrent resident slots (`--slots 1..4`).
+  | - Automatic GPU+CPU hybridization for larger models or 16 GB cards: VRAM LFU expert cache, an **anonymous un-pinned host cold store** governed by `--host-budget` (`--no-host-anon-cold` for legacy file
+  | - **Multimodal Vision (Elastic VRAM by default):** Probes embedded FITQ vision first, then sibling/parent `mmproj*.gguf` ranked `FP8 > Q8 > BF16/F16` (supporting FP8 SideScale projectors generated via
+  | - **Lossless Speculative Decoding:** Choose **embedded MTP** (`--mtp`), **standalone MTP** (`--mtp-model `), or **DFlash2** block diffusion (`--dflash2 `, with automatic RAM codebooks when free VRAM <
+  | - **Production Serving & Embedded Web UI (`ember-server`):** Continuous batching scheduler with strict FIFO admission, zero-copy shared-prefix KV forks (`--no-prefix-fork` to disable), RAM + async SSD
+  | - **GPU:** AMD Radeon RX 7000 series (RDNA 3), RX 9000 series (RDNA 4), or Ryzen AI Max / Strix Point / Strix Halo (RDNA 3.5)
+  | # 7-arch RDNA 3 / 3.5 / 4 fat binary (or pass -DEMBER_GPU_TARGETS=gfx1100 for a single GPU)
+  | ### 1. Plan VRAM & RAM placement (`ember-inspect`)
+  | --vram-gib 24 --ram-gib 64 --ctx 262144 --kv-type nvfp4
+  | Note: `ember-cli` defaults to `--kv-type bf16`, whereas `ember-server` defaults to `--kv-type nvfp4`.
+
+### Code000-211/RadianceQwen4  (16556 ch)
+  | # RadianceQwen4 (RDNA4 `gfx1201` Superoptimized Fork)
+  | Optimized fork of [Radiance 2.9.0] (`acd9098`) for serving **Qwen4-35B-A3B (`qwen4-35b-a3b-iq4r-v4-df2.rad` / `qwen4-35b-a3b-iq4r-v4-incoai-df2.rad`, 40.5 GiB: hybrid Gated DeltaNet / GQA8 + 4-stream 
+  | ## Measured Performance on `1×` & `2×` AMD Radeon AI PRO R9700 (`gfx1201`, `210 W`, `32k` Context)
+  | | Metric | `TP=1` Stock | `TP=1` Optimal (`BF16` KV) | **`TP=1` Max (`i8` KV + RadixArk DF2)** | **`TP=1` Ultra (`i8` KV + `incoai` DF2)** | `TP=2` Stock | **`TP=2` Optimal (`i8` KV)** |
+  | | **Prefill `2,048`** (`tok/s`) | 8,532.5 | 8,294.9 | **10,322.6** (`+21.0%`) | **10,130.5** (BB **10,298.6**) | 11,763.8 | **11,812.2** (`+0.4%`) |
+  | | **Prefill `4,096`** (`tok/s`) | 8,374.6 | 8,287.8 | **10,134.2** (QSA **10,345.7**) | **10,322.3** (`+23.3%`) | 12,018.4 | **12,727.0** (`+5.9%`) |
+  | | **Prefill `8,192`** (`tok/s`) | 7,998.1 | 7,745.2 | **10,116.1** (`+26.5%`) | **10,206.3** (`+27.6%`) | 11,605.0 | **12,323.4** (`+6.2%`) |
+  | | **Det Decode Median** (`temp=0`, `tok/s`) | 170.68 | 200.76 | **252.61** (`+48.0%`) | **235.99** (Peak **291.78**) | 289.53 | 283.44 |
+  | | **Det Decode Weighted** (`temp=0`, `tok/s`) | 193.65 | 226.38 | **260.66** (`+34.6%`) | **249.15** (`+28.7%`) | 288.42 | **319.06** (`+10.6%`) |
+  | | **Prod Decode Median** (`temp=1.0`, `tok/s`) | 157.79 | 208.77 | **233.84** (`+48.2%`) | **260.51** (`+65.1%`, Peak **295.3**) | 212.81 | **308.82** (`+45.1%`) |
+  | | **Prod Decode Weighted** (`temp=1.0`, `tok/s`) | 174.21 | 226.75 | **231.69** (`+33.0%`) | **251.00** (`+44.1%`) | 229.60 | **327.18** (`+42.5%`) |
+  | | **DFlash2 Draft Acceptance** | 0.232 | 0.378 | **0.469** (`0.546` greedy) | **0.423** (`0.511` greedy) | 0.215 | **0.384** |
+  | ## BetterBench (`26.12.1.1`) on `1×` R9700 (`TP=1`, `210 W`, `i8` KV + `incoai` DFlash2, `73.7k` Context)
+  | ### 1. Single-Stream Decode (`batch = 1`, `40` runs across `8` categories)
+
+### CyberZenSec/Qwen4-35B-A3B-Strata-1x-R9700  (12774 ch)
+  | # Qwen4-35B-A3B on 1× AMD Radeon AI PRO R9700 32 GB — `309 tok/s` Solo · `8,769 tok/s` Prefill · `414 tok/s` @ `c=8` · `8×128K` All-VRAM (Prebuilt Strata `v0.2.34`)
+  | Reproducible, zero-compile recipe for serving **Qwen4-35B-A3B (`UD-IQ4_XS`)** on a **single AMD Radeon AI PRO R9700 32 GB (`gfx1201`, RDNA4, Linux ROCm HIP)** while keeping **100% of MoE experts (`10,
+  | > **Huge leap in prebuilt Strata `v0.2.34` (`0.1.84` HIP `rx9070`, zero custom patches):**
+  | > - **Prebuilt `W=64` out of the box:** No Docker/ROCm source compile required — `strata-q4-lite-0.1.84-linux-x86_64-hip-rx9070.tar.gz` now defaults to `STRATA_WINDOW_MAX_T=64` for `gfx1200;gfx1201`.
+  | > - **`8×128K` ALL-VRAM (`1.05M` slot ctx, `5,018 MiB` free VRAM) + `40/41` quality:** Enabling `STRATA_SHARED_KV_POOL=1 STRATA_PREFIX_COW=1` with `STRATA_R9700_Q4=1` (mitigated) hits **`217.7 / 308.5
+  | > - **Faster stock `BATCH_DF2=1` (`MAXX=3`):** Jumps to **`237.2 tok/s @ c=2`** (`+37%` vs `v0.2.33` stock DF2), **`288.5 tok/s @ c=4`** (`+39%`), **`355.0 tok/s @ c=8`** (`+25%`), and **`8,769 tok/s`
+  | > - **Critical `v0.2.34` R9700 Workarounds (auto-applied by `serve.sh`):**
+  | >   - **[Issue #10026] *(still reproduces in `v0.2.34`)*:** Unmitigated `STRATA_R9700_Q4=1` + `--batch 8` still drops to **`8/16`** on fast-probe (`json=1/6, tools=3/6`). Setting **both** `STRATA_R970
+  | >   - **[Issue #10027]:** Keep `STRATA_SELECT_WMMA=0` to prevent `GCVM_L2_PROTECTION_FAULT_STATUS: 0x00801031` at token `28,672` under `--kv-resident`.
+  | >   - **[Issue #10247] *(new in `v0.2.34`)*:** **Do NOT combine `STRATA_KQP_R9700=1` with `STRATA_R9700_Q4=1`** — doing so deadlocks the GPU on the first 4-token verify window (`flags A/B/M raised` → 
+  | ## Verified Results — Strata `v0.2.34` (`0.1.84` Prebuilt `W=64` HIP `rx9070`, `1× R9700 32 GB`)
+  | Engine: **Official `strata-q4-lite-0.1.84-linux-x86_64-hip-rx9070.tar.gz` (`W=64`) + Control `0.1.84`** (self-contained ROCm 7 libs + `strata-vision-hip`)
+  | Quants: **`UD-IQ4_XS`** (`10,240/10,240` GPU experts) · **`Q8_0`** Engram/PLE (`--ple-io mmap`/`direct`) · **`int8`** all-VRAM KV · **`DFlash2 Q4_0` + `Q4_0` selector** (`213 MiB`, R9700 `44.5 MiB` Q4
+  | | Configuration (`1× R9700 32 GB`, `Qwen4-35B-A3B UD-IQ4_XS`, `temp=0`, `seed=42`) | Solo (code / json / prose) | `c=2` | `c=4` | `c=6` | `c=8` | 27K Prefill | All-VRAM KV & Free VRAM | Deterministic 
+
+### DocPang/k100ai-sglang-qwen4-35b  (11290 ch)
+  | # 海光 K100AI (`gfx928`) 部署 Qwen4-35B-A3B — SGLang R37 + HiCache
+  | > **面向海光 K100AI（64 GB HBM，`gfx928`）的 `Qwen4-35B-A3B-EXPERTS-INT8` + `DFlash2` 无损生产级推理方案：基于 DTK 26.10 与 SGLang 0.5.22，集成 27 个原生 `gfx928` HIP 核函数、DFlash2 `bs=6` + `BF16` Draft KV、三级 HiCache KV 卸载与原生多模态视
+  | - **27 个原生 `gfx928` 无损 HIP 核函数（不引入 4-bit 量化）**：R37 在 R35（24 核）基础上新增 `gfx928_gdn_verify_r37`（多步无锁 GDN Verify）、`gfx928_hc_sw16_r37`（Sub-warp 16 HyperConnection）与 `gfx928_int8_linear_r37`（Split-K INT8 线性
+  | - **DFlash2 `block_size=6` + `BF16` Draft KV 精度无损提速**：A/B 消融验证将 `--speculative-draft-kv-cache-dtype` 由 `fp8_e4m3` 切换为 `bf16` 后，平均接受长度（`spec_accept_length`）由 `3.126` 提升至 **`3.825`（`+22.4%`）**，单流 6 任务均值
+  | - **三级 HiCache KV 卸载与跨进程共享 INT8 PLE**：GPU L1 `474,176` tokens（`FP8 E4M3` Target + `BF16` Draft，`post-graph` 剩余显存 `8.48 GB`）+ Host RAM L2 `948,416` Target / `948,480` Draft tokens（`16.19 GB` 主机内存，`hica
+  | - **完整多模态视觉（VL）、思考解析与受限解码**：采用 `--mm-attention-backend triton_attn`（`VisionTritonAttention`，$O(N)$ 显存，避免 `sdpa` 大图 OOM，已通过 4K 单图与 2K+4K 双图端到端压测）；集成 `--reasoning-parser qwen4`（修复 SGLang `#56330`）、`prot
+  | ### 1. R37 + 三级 HiCache 单流解码速率分布（DFlash2 `bs=6`，`draft-kv=bf16`，`temperature=0.0`，生成 `384 tokens`）
+  | 以下数据在单卡 K100AI 上运行 `scripts/launch_r37_fast_hicache.sh`（`mem=0.76`，`hicache-ratio=2.0`，`L3=20 GiB`）实测获得，并与 R35（`bs=4`，`draft-kv=fp8_e4m3`）基线对比：
+  | | **固定 JSON 数组模板（15 城市）** | `think=False` | 96.1 tok/s | **139.0 tok/s** | **+44.6%** | 高可预测模板右尾极值 |
+  | | **数学推理（竞赛证明）** | `think=True` | 83.2 tok/s | **133.3 tok/s** | **+60.2%** | 主分布区（深度思考推理） |
+  | | **代码生成（Python 红黑树）** | `think=False` | 76.6 tok/s | **94.0 tok/s** | **+22.7%** | 主分布区（算法编程） |
+  | | **代码模板补全（10 个 dataclass）** | `think=False` | 86.8 tok/s | **88.4 tok/s** | **+1.8%** | 结构化代码生成 |
+  | | **技术问答（GPU/DCU 架构）** | `think=False` | 73.1 tok/s | **78.3 tok/s** | **+7.1%** | 主分布区（技术问答） |
+  | | **中文散文创作（低可预测性）** | `think=False` | 40.9 tok/s | **42.1 tok/s** | **+2.9%** | 开放写作（高熵输出） |
+
+### FeliksMaks/Qwen4-Vulkan-AMD  (11364 ch)
+  | ﻿# Qwen4-35B-A3B on AMD RDNA 3 & RDNA 3.5 (Windows + Linux)
+  | > Almost all of the underlying inference engine and kernel code here is **upstream community work**. This repository documents **our Windows ports, loader glue, small targeted kernel patches, and veri
+  | > | **1. Carnelian `q4_lite` + DFlash2 Q8 (HIP)** | **~99.98%** [Strata] (`Niko1221`) + [Carnelian] (`android-imdad`) — **808,819 lines** in `engine/src/` | **`+149 / -13` lines** in 2 loader files (*
+  | > | **3. `qwen4-amd` (HIP WP5)** | Project Maya / Strata HIP base engine | **`+318 / -3` lines of original HIP kernels**: `native_q6_k_rpt2_kernel` (`native_mmvq.cu`, `+72/-1`), `native_down_iq3s_wp5_
+  | > Quantizations & models: **ISTA-DASLab** (`GSQ-RCO-IQ3_S` + MTP), **Unsloth** (PLE / GGUF packaging), **RadixArk** (`Qwen4-35B-A3B-Dflash2`), **Qwen**.
+  | ## Best Verified Numbers (`Qwen4-35B-A3B-GSQ-RCO-IQ3_S`, Windows 11, RX 7900 XT `gfx1100` & Strix Halo 8060S `gfx1151`)
+  | | **1. Carnelian `q4_lite` + DFlash2 Q8** *(10,240/10,240 experts in VRAM)* | **RX 7900 XT** (`gfx1100`, 20 GB) | `code` (256 tok, `--spec 6`, `STRATA_VERIFY_ASYNC_LAUNCH=0`) | **`354.74 tok/s`** | — 
+  | | **1. Carnelian `q4_lite` + DFlash2 Q8** | **RX 7900 XT** (`gfx1100`, 20 GB) | `fact` (256 tok, `--spec 6`, sync / `conf 0.40 + lc 3`) | **`193.71`** / **`208.96 tok/s`** | — | `64/64` exact (`26/64`
+  | | **1. Carnelian `q4_lite` + `MTP4`** | **RX 7900 XT** (`gfx1100`, 20 GB) | `code` / `fact` / `story` (256 tok, no suffix) | `260.81` / `189.31` / `138.75 tok/s` | **`2,438.0 tok/s`** *(4K cold, `GDN_
+  | | **1. Carnelian `q4_lite` + DFlash2 Q8** | **Strix Halo 8060S** (`gfx1151`, 43.7 GB UMA) | `code` (256 tok, `--spec 6`, `HC_Q8=1`, `ASYNC=0`) | **`159.01 tok/s`** *(vs `55.9–59.3` prev `maya.exe`)* |
+  | | **1. Carnelian `q4_lite` + `MTP4`** | **Strix Halo 8060S** (`gfx1151`, 43.7 GB UMA) | `code` / `fact` (256 tok, `HC_Q8=1`, no suffix) | `111.83` / `82.70 tok/s` | `33.79` / `36.83 tok/s` | **`64/64`
+  | | **2. `qwen4-vk` (Rust + Vulkan)** | **RX 7900 XT** (`gfx1100`, 20 GB) | Plain / `--spec 2` (`g1` + `RPG_2048=16` + `HC_DOWN_RPG=5`) | **`159.4`** / **`216.3–218.8 tok/s`** *(short burst pk 228)* | *
+  | | **2. `qwen4-vk` (Rust + Vulkan)** | **Strix Halo 8060S** (`gfx1151`, 40 CUs) | `128K` ctx (`q8` KV, Wave64, `RPG=16/64`) | **`92.8 tok/s`** | **`836.4 tok/s`** | — |
+  | | **3. `qwen4-amd` (HIP WP5)** | **RX 7900 XT** (`gfx1100`, 20 GB) | `--spec 2`, `p=512`, `n=128` (`Q6K_RPT2` + `IQ3S_WP5`) | **`112.9 med / 115.6 pk tok/s`** *(vs `107.7` off)* | — | **`187/192 (97.4
+
+### Foxfire1st/qwen4-35b-a3b-amd-9700-xtx-recipe  (34154 ch)
+  | # Qwen4-35B-A3B on AMD Radeon RX 7900 XTX (24 GiB, RDNA 3, `gfx1100`) — Strata HIP Recipe
+  | > **GPU naming note:** The repository slug (`qwen4-35b-a3b-amd-9700-xtx-recipe`) is preserved as created; every patch, tuning row, and benchmark in this repository targets **one AMD Radeon RX 7900 XTX
+  | > **Quantization branches:** **`main`** ships the primary **`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` (`IQ3_XXS`, Apache-2.0) + Dec-7 `Q4_0` MTP** recipe (`patches/hip/0001..0022`, **`~2.3 GiB`** extra
+  | | **GPU** | AMD Radeon RX 7900 XTX (`24 GiB GDDR6`, RDNA 3, `gfx1100`, 96 CUs / 48 WGPs, 96 MB Infinity Cache) |
+  | | **Upstream Engine** | [`Niko1221/Strata`] tag **`v0.2.27`** (`117c554a849ee34b46be7055de552d32fb1aa2b1`, base tree `b2a6d32e...`) |
+  | | **Primary Model & Quant** | [`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`] **`IQ3_XXS`** (Apache-2.0, `15.54 GB` shard1 + `40.96 GB` `ngram/Qwen4-35B-A3B-ngram-BF16.gguf`, packed w/ `iq_pack.py --compat
+  | | **Alternative Quant Branch** | Branch **`unsloth-ud-iq3-xxs`** (Unsloth `UD-IQ3_XXS` archive; `Patches 0001..0022` are `bit_diff = 0` compatible) |
+  | | **Drafter (Default)** | Embedded Dec-7 Apache-2.0 MTP repacked `Q4_K -> Q4_0` via [`scripts/repack_mtp_q4_0.py`] (`--spec 7 --spec-min-p 0.50 --lookup-chain 4`) + default-ON MIT `JsonCopyDrafter` |
+  | | **Recommended Profile** | **`LT75` + `STRATA_RDNA_KQ_ALL=1` + `--prefill 8192`** (`configs/profile_gsq_lt75_128k.json`, `tuning/gfx1100-hipblaslt-100500-qwen4-2048-75row.txt`; Unsloth uses `1`-env `
+  | | **Power Limit** | `+15%` AMD Adrenalin Power Limit (`~370–410 W` sustained / `441–449 W` peak; identical across interleaved arms) |
+  | Active `STRATA_RDNA_KQ_ALL=1` cold `N = 3` interleaved numbers come directly from [`runs/20261210_kq_all_determinism/`]. Earlier `KQ_ALL=0` (superseded for GSQ-RCO) `Patches 0001..0022` attribution ru
+  | ### 0. Upgrade Ladder at a Glance (Stock Strata → Active GSQ-RCO Stack)
+  | If you only read one table, read these two — they show **where the real speed and VRAM gains actually came from** versus what was a modest polish or a determinism trade-off (every row is an `N = 3` me
+  | | Stage | What Changed | Prefill (`pp45k`) | Decode (`cur_mean`) | Decode (`p18k`) | Free VRAM min (`kv=20K`) |
+
+### G0ldd1/ruby-gfx906  (28058 ch)
+  | Ruby: an LLM inference engine for AMD MI50, MI60, Radeon VII and Radeon Pro VII (gfx906)
+  | **Ruby 2.2.1** runs Qwen and Inkling GGUF files and includes experimental Flint and Clef support on AMD gfx906 cards. It ships as a Docker image with an
+  | In the 2.2.0 tests on one MI50 32 GB at 150 W, Qwen4-35B-A3B read a 512-token prompt at **1,727 tok/s** and wrote at
+  | **159 tok/s** with MTP 1. Qwen3.5 9B wrote at **105 tok/s** and 4B at **163 tok/s** without MTP.
+  | Ruby runs GGUF models on gfx906 with its own GPU kernels: native-quant matvecs, int8 prefill GEMMs, fused Gated
+  | **Qwen4-35B-A3B on Ruby 2.1.3**, one MI50 32 GB, UD-Q4_K_XL, through the server with MTP ([mtp-head.md]), tok/s:
+  | | llama.cpp | 67.4 | 67.6 | 67.0 | 1150 |
+  | Same card and GGUF file, 190 W cap, cool card. Ruby 2.1.3 and 2.1.2: the same session on 17 December, medians of 3 runs
+  | each, alternated. The llama.cpp 15dd330 numbers are recorded ones, from 5 and 9 December at 190 W, measured
+  | 340 tok/s in total with 8 slots in 2.1 (306 in 2.0). Seven Qwen4 quants are tested, UD-IQ2_M to UD-Q5_K_XL, and context goes up to 1M
+  | tokens with the KV cache in host RAM. Details: [Qwen4-35B-A3B].
+  | ## Speed on the MI50
+  | One Instinct MI50 32 GB, both engines on the same card and GGUF file, cool GPU, 190 W cap. Qwen4 rows: Ruby 2.1.3 through the server with MTP; the original three quant tables use earlier g9-gen runs.
+  | Click a model for its quants. The first three tables show the speed-up over llama.cpp in brackets. The Qwen3.5 tables use the 150 W release checks. Flint and Clef were tested separately. Size excludes
+
+### JayYun98/Draftfit  (9282 ch)
+  | **DSpark · DFlash · DFlash2 · EAGLE3 · EAGLE4 · PEagle · Domino**
+  | https://github.com/user-attachments/assets/ba787371-e71f-4413-aa03-d697090ccbb1
+  | | DFlash2 | Yes | Full vocabulary, convolution training, and selector training |
+  | | EAGLE3 | Yes | One draft layer and vocabulary mapping for online training |
+  | | [EAGLE4] | Yes | Official checkpoint loading, full-draft training, and candidate distillation; separate serving engine |
+  | Joint training shares one backbone and target features across compatible DSpark, DFlash, and DFlash2 models.
+  | | PyTorch | Draft trainer | Core | Training, same-world resume and export; FSDP1 default, FSDP2 opt-in |
+  | | Hugging Face Transformers | Offline / online teacher | Native, bounded GPU validation | Qwen3-0.6B BF16 feature parity; DSpark/DFlash2 train/resume/export |
+  | | vLLM | Offline / online teacher | Native, experimental | Qwen3-0.6B FP32 parity and train/resume/export; **BF16 parity failed** |
+  | DFlash2 has passed limited serving checks; full serving correctness remains open.
+  | | Dense + KV | [Qwen3-8B], [Llama3-8B] | Config recipes; separate Qwen3-0.6B real-weight DSpark/DFlash2 train/resume/export checks |
+  | | MoE + KV | [Qwen3-30B-A3B] | Config recipe; prior TP2 MoE capture used dummy weights |
+  | | Linear + KV hybrid | [Qwen3.5-4B] | Config recipe; full target workflow not certified |
+  | | Conv + KV | [LFM2.5-1.2B-Instruct] | Real-weight load/chat smoke only; draft workflow pending |
+
+### KK-SUPERstar/q4main  (5086 ch)
+  | 面向海光 DCU 的 BF16 TP2 推理研发工程，覆盖 vLLM/FlagOS 生产调用链、HIP 算子、运行时控制、图捕获、数值验证、性能建模与部署验收。不是模型权重仓库，也不是通用开箱即用推理镜像。
+  | - 主目标：gfx936 双卡、单请求生成 ≥100 tok/s（2026-12-20 实测 111.472 tok/s，见下节）；挑战 200 tok/s（目标而非承诺）。
+  | - gfx906/gfx928/gfx936 的源码与编译产物按架构区分，不能把某一架构的验证结论直接迁移到另一架构。
+  | ## 实测结果（2026-12-20，gfx936 ×2）
+  | 环境：2×HCU gfx936（各 65520 MiB）、128 核、BF16、TP2、MTP 投机解码 K=2、8192 上下文、单并发、权重 105.84 GiB（33 个 safetensors）。
+  | 口径：`n=256`、`ignore_eos`、固定 seed、单并发热态、四轮取中位、只计 decode 阶段（不含 TTFT）；每个候选须 `reference_exact=true` 且 `repeat_exact=true` 才计入基线，插桩轮只用于归因。
+  | 单步 31.9 → **19.1 ms**，per-token p50 6.36 ms / p95 19.0 ms，平均 2.1 token/步（MTP K=2）。
+  | | 原生算子接线 | 35.2 | 无 MTP |
+  | | MTP-1 | 48.1 | 草稿接受率 81.1% |
+  | | hcfg1 | 111.32 | lm_head 直调 Triton（563→419 µs）+ draft GEMV split-K |
+  | ### NUMA 绑核与 TP rank 偏斜（runI：64.86 → 67.13 tok/s）
+  | | decode tok/s | 64.86 | **67.13**（+3.5%，同口径 A/B） |
+  | - MTP 深度：K=3 为 103.197 tok/s（每步 ~23.8 ms）、K=1 为 75.495，均劣于 K=2 的 111.472。
+  | - 否决并回退：追加点算子黑名单（107.112，无收益）、`NCCL_PROTO=LL/ALGO=Ring`（110.699，无收益）、QSA 短上下文直通（`reference_exact=false`）、HC HIP 候选（`reference_exact=false` 且 47 tps）、自写 Triton argmax（166 µs vs torch.max 65 µs）。
+
+### Krishna-Das20/hipep-server  (8933 ch)
+  | An OpenAI- and Anthropic-compatible API server for **Qwen4-35B-A3B on AMD's HIP execution provider** (ONNX Runtime GenAI), on Linux, with **MTP speculative decoding** and a **512k-token context**.
+  | These numbers come from a Ryzen 7 8840HS laptop: Radeon 780M iGPU (gfx1103), 64 GB DDR5, a 512k window, AC power and the `performance` power profile.
+  | | 4.8k tokens | 642 tok/s | **37.4 tok/s** | 0.4 s, then 36.6 tok/s |
+  | | 35k | 635 tok/s | **36.7 tok/s** | 0.5 s, then 35.0 tok/s |
+  | | 154k | 641 tok/s | **30.0 tok/s** | 0.5 s, then 28.7 tok/s |
+  | | 307k | 585 tok/s | **24.5 tok/s** | 0.5 s, then 23.4 tok/s |
+  | On the same laptop, the fastest llama.cpp setup found (Vulkan b13171 with MTP) does 273 / 28.2 tok/s at 35k and 162 / 20.7 at 307k. Strata does 220 / 22.6 at 35k. Reading a 307k-token prompt takes abo
+  | - **GPU:** an AMD GPU that hip-ep 0.5.5 supports. Tested only on the 780M (gfx1103), through hip-ep's `gfx11-generic` kernels.
+  | - **GPU memory:** about 42 GiB at a 512k window. On an iGPU this is GTT, which is system RAM, so you need 64 GB of RAM and a raised GTT limit. A 48 GiB limit, for example, is the kernel parameter `ttm
+  | - **Disk:** about 50 GB for the model, the drafter, the hip-ep package and AMD's TheRock runtime.
+  | git clone https://github.com/Krishna-Das20/hipep-server && cd hipep-server
+  | 2. Downloads AMD's TheRock ROCm runtime 10.1. The default build is `gfx110X-all`; set `THEROCK_FAMILY` for other GPUs.
+  | 5. Downloads the MTP drafter and spec graph from [`amd/Qwen4-35B-A3B-MTP-Quark-hip-ep`].
+  | scripts/run.sh                          # http://127.0.0.1:8091, model id "qwen4-35b-a3b", MTP engine
+
+### LUOseu/VelaDraft  (16257 ch)
+  | - **Zero-KV adaptive serving** — borrow target visual KV in-place (**0 B** drafter visual KV) with Post-Attention Value Bridge (`PAVB`), isomorphic page-summary routing (`VelaRoute`), and CUDA-Graph a
+  | - **[2026-12]** 🚀 **VelaDraft V2 Train–Serve Co-Design** — Landed `VelaAttn`, stationary-KV multi-GPU `Query-Exchange`, zero-KV `PAVB`, `VelaRoute`, and mixed-batch CUDA-Graph guards for `VelaServe`. 
+  | - **[2026-10]** 🤗 **14 Community Checkpoints on Hugging Face** — Thanks to [@khazic] for training and releasing all seven drafters for **Qwen3.6-35B-A3B** (400K) and **Qwen3-VL-8B** (200K) (see [Pretr
+  | - **[2026-10]** ⚡ **Ascend NPU Training Support** — All seven drafter families validated on Huawei Ascend 910B for BF16 offline training, token-exact evaluation, and export ([NPU Guide]).
+  | - **[2026-10]** 🔥 **Qwen3.6-35B-A3B MoE Adapter** — Added partial-rotary `qwen3_5_moe` adapter for regeneration, feature capture, and dense drafter training ([#18]).
+  | - **Long-Context Distributed Engine:** `VelaAttn` and stationary-KV `Query-Exchange` shard frozen visual prefixes across GPUs without all-gathering visual KV, paired with Top-K compacted teacher cache
+  | - **Zero-KV Borrowed Serving (`SGLang` / `vLLM`):** Reuses target visual KV pages in-place (`0 B` drafter visual KV) with `PAVB` value-space alignment, page-summary visual routing, bounded text-only r
+  | vlm-dflash train --config configs/qwen3_vl_8b_2k.yaml --run-dir runs/qwen3vl_dflash
+  | | **[DFlash]** | Anchored block-parallel diffusion drafting | [Qwen2.5-VL-3B] / [Qwen3-VL-8B] | `VelaAttn`, `Query-Exchange`, `PAVB`, [SpecOPD], [EDR] |
+  | | **[DSpark]** | Confidence-scheduled semi-AR Markov drafting | [Qwen2.5-VL-3B] / [Recipe] / [Qwen3-VL-8B] | Verifier-KL + analytic confidence |
+  | | **[Domino]** | DFlash with causal GRU logit correction | [Qwen2.5-VL-3B] / [Qwen3-VL-8B] | Curriculum schedule |
+  | | **[DFlare]** | Per-layer target feature fusion + separate context KV | [Qwen2.5-VL-3B] / [Qwen3-VL-8B] | Row compaction, full-vocab EDR/TV |
+  | | **[DFlash2]** | Grouped dynamic causal conv + candidate selector *(exp.)* | [Qwen2.5-VL-3B] / [Qwen3-VL-8B] | Conditional candidate selector |
+  | | **Qwen3-VL-8B** | `qwen3_vl` | Image, multi-turn & long-context video (V2). P-EAGLE supports single-image, single-turn only | Token-exact + SGLang / vLLM | CUDA · Ascend NPU |
+
+### Luke458/exl3-vllm-rdna4  (4852 ch)
+  | # EXL3 models on 16 GB RDNA4 cards (vLLM)
+  | Run capable quantized models, with long context and images, on a single **16 GB AMD RDNA4 card** such as the
+  | **Radeon RX 9070 XT** (gfx1201), while the same card drives your desktop.
+  | **The focus is VRAM efficiency.** The models here are EXL3 quants (about 3 bits per weight) chosen to fit in 16 GB, and
+  | the work goes into making the rest fit beside the weights: 256k-token context, a vision tower and a speculative-decoding
+  | | [**Qwen4-35B-A3B**] (MoE) | [2.99 bpw] | 229–295 tok/s *(12.0–12.4 ms/step)* | 256k | yes | 14,449 MiB | `./serve-qwen4.sh` |
+  | | [**Muse Glimmer 1.5 30B**] (dense) | [3.0 bpw] | 122 tok/s *(29.0 ms/step)* | 256k | yes | 14,199 MiB | `./serve-muse.sh` |
+  | *The server's own memory in short test runs with images and a DFlash2 drafter; long prompts can add to it, and the
+  | server, the same for both models: `python3 vllm_plugin/tools/serve_bench.py` against a running server. Each model page has
+  | - **Weights:** EXL3 trellis quantization, with decode, multi-row verify and prefill kernels written for RDNA4.
+  | - **KV cache:** 3–4 bit (Octave) or int4 formats. Qwen4 keeps its attention KV in host RAM; Muse can move idle
+  | - **Drafters:** quantized to INT4 on load, so speculative decoding fits next to the model.
+  | The repository holds a vLLM plugin ([`vllm_plugin/`]) with custom gfx1201 kernels on a ROCm port
+  | of ExLlamaV3, a script that builds vLLM main for gfx1201, and one launcher per model. It ships no weights or binaries.
+
+### Maaarcocr/qwen4-engine  (7366 ch)
+  | An inference engine for one model on one machine: Qwen 4 35B-A3B (3-bit file) on a Radeon RX 9070 XT with 32 GB of RAM, on Windows.
+  | - A Radeon RX 9070 XT with a recent Radeon driver on Windows 11. The engine uses `amdhip64_7.dll` and `amd_comgr_3.dll`, which come with the driver; no HIP SDK is needed. It picks the card by its name
+  | | [Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf] | 15.5 GB | `6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033` |
+  | curl.exe -L -C - -o models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/5b8788d17dd22efd7ba0b78c05ac2d02ce35a121/Qwen4-35B-A3
+  | curl.exe -L -C - -o models/Qwen4-35B-A3B-ngram-Q8_0.gguf https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/5b8788d17dd22efd7ba0b78c05ac2d02ce35a121/ngram/Qwen4-35B-A3B-ngram-Q8_0.g
+  | Other quantizations of the model may use weight formats this engine does not have. The first name says "00001-of-00002", but the second part is the n-gram file above.
+  | Options: `--port 9932 --ctx 262144 --vram GIB --draft 4 --shelf 10 --model FILE --ngram FILE`. Without `--vram` the engine takes what other programs leave free on the card. `--ctx` is the most tokens 
+  | - **Weights stay in the file's own format** and are decoded inside the matrix kernels, 16 rows by 16 tokens at a time.
+  | - **Experts**: the 5.5 GiB used most stay in VRAM. The others live in page-locked RAM, where the GPU can read them directly. The rest of the card is cut into blocks that hold either a page of a chat o
+  | The engine holds about 7 GB of RAM after starting. That grows with use (15.5 GB after a long test), which I put down to the n-gram file being mapped; Windows can take such pages back. Resuming after a
+
+### MegaBlackLabel/enpitsu-ja-gfx1103-64gb  (8144 ch)
+  | # enpitsu-ja-gfx1103-64gb
+  | Radeon 780M（`gfx1103`）＋64GB RAM の Omarchy/Arch 環境で、日本語特化モデル
+  | **Qwen4-35B-A3B-Enpitsu-JA v2.1** を HIP 最適化版 llama.cpp で動かすための再現プロジェクト。
+  | - 専用フォーク: [`AaronWangTT/llama.cpp`] ブランチ `Qwen4-35B-A3B`
+  | - 64GB環境で GTT（GPU共有メモリ上限）を52GiBへ拡張し、全層GPU＋内蔵MTP＋日本語/コード向けショートリストで運用
+  | - 実測（この端末）: コード生成 **48.3 tok/s**、日本語生成 **36.9 tok/s**、2921トークン長文の総処理 **4.22秒**（コード検証 6/6、日本語応答 OK）
+  | | GPU | Radeon 780M（`gfx1103`、RADV Vulkan / ROCm HIP） |
+  | | llama.cpp | 上記フォーク、Release、`GGML_HIP=ON`、`GPU_TARGETS=gfx1103`、`GGML_HIP_GRAPHS=ON` |
+  | - RAM 64GB と 52GiB 以上の GTT（Q4_K_M を全層GPU＋MTPで動かすため）
+  | - `gfx1103` 以外のAMD GPUではこのビルドは動作しない（`GPU_TARGETS` を変更すればビルドは可能）
+  | BIOSのUMA Frame Buffer Sizeは専用VRAM、AMD Variable Graphics MemoryはRyzen AI 300系以降向けで別物。
+  | scripts/build-hip-gfx1103.sh
+  | 1. フォークを固定コミットで取得（`.build-gfx1103/src`）
+  | `.build-gfx1103/sdk` に `bsdtar` で隔離展開（**システムの `/opt/rocm` は変更しない**）
+
+### Mikifrfr/qwengine-linux  (9393 ch)
+  | Native Linux C++20/HIP inference engine for **Qwen4-35B-A3B** on AMD RDNA3 (`gfx1101`).
+  | It loads native **EXL3 v2** checkpoints (including the 16 GB 2.5 bpw release) and legacy GGUF
+  | weights, keeps the ~9.8 GiB PLE n-gram Engram table host-mapped, runs a Q4_0 paged KV cache, and
+  | exact lossless temperature-1.0 tree verification with PLE; DFlash2 and prompt-lookup drafting are
+  | Reference machine: CachyOS Linux (`6.18.67-1-cachyos-lts`), AMD Radeon RX 7800 XT 16 GB
+  | (`gfx1101`, 60 CUs), ROCm 7.17 / AMD clang 24, Ninja Release build.
+  | Model: `Mia-AiLab/Qwen4-35B-A3B-EXL3-v2-16GB` (EXL3 v2: `mul1` CB=2 dense weights, 2.5 bpw
+  | `tools/linux_env.sh`; the plain bench and prefill rows use the v2 baseline path (`QWR_EXL3_V2=1`).
+  | | **Temperature-1.0 multilingual chat, exact MTP tree4 (32K ctx, 5 English/Polish chats, 5 runs)** | **145.75 tok/s median** (σ 0.66, range 144.47–146.25), **144.40 tok/s strict decode**, **44.1%** ac
+  | | Fresh exact control, same host/config | 139.21 tok/s median (σ 0.27), 137.92 strict decode (**+4.70%** for optimized stack) |
+  | | Plain decode benchmark (`-p 512 -n 32 --ctx 32768`, no speculation) | **73.33 tok/s** median (σ 0.22, 585 rounds, 1.009 tok/round) |
+  | | Prefill, 512-token chunks | **2,135.5 tok/s** (512) / **1,092.7** (8K) / **1,667.5** (64K) / **1,195.2** (256K) |
+  | (541), seeds/finish reasons and speculative counters (303/687 accepted/offered)** are identical
+  | `tools/linux_env.sh` enables the verified exact RDNA3 stack (unset `QWR_*` variables to return to
+
+### NemoNobody/seppia-hip  (44604 ch)
+  | AMD HIP/ROCm fork — experimental, verified on RDNA3 (gfx1100)
+  | | Why seppia | 1M Context Quickstart | How 1M Fits in 24 GiB | Benchmarks | Build | HIP/ROCm | References | Enterprise &amp; License |
+  | > backend for **RDNA3** (`gfx1100`, e.g. RX 7900 XTX), verified end to end on ROCm 7.2.4.
+  | > **RDNA4** (`gfx1200`/`gfx1201`) is nominally supported by the arch-generic backend but
+  | > untested (no hardware). On `gfx1100`, 512k
+  | > context and loop T=2 run; native MTP speculative decode reaches ~93 tok/s on short
+  | > contexts vs ~61 plain, and ~75 tok/s at a 36k prompt vs ~52 (see [docs/HIP.md]).
+  | > Not ported on HIP: Inkling-2, SealKV,
+  | > non-MTP drafters, GPU vision, and IQ1/IQ2/IQ3 quantization (`q3_k` included). Upstream
+  | - **Tested:** RDNA3 `gfx1100` (Radeon RX 7900 XTX, 24 GiB), ROCm 7.2.4, Linux,
+  | - **Expected to work, untested:** RDNA4 `gfx1200`/`gfx1201` and other RDNA3 SKUs
+  | (`gfx1101`/`gfx1102`). The kernels use the same wave32 WMMA intrinsics, but the WMMA
+  | oracle was not re-run on gfx12, `hip_facts`/SMEM sizing are calibrated for gfx1100, and
+  | no such hardware was available here. Build with the `gfx1200`/`gfx1201` presets (see
+
+### Ninnix/q36  (16928 ch)
+  | Q36-specific loading, prompt rendering, tool calls, KV state, HTTP server,
+  | AMD BC-250 with RADV. The generic backend is untested on other GPUs; use a
+  | A 16 GB Mac can run it resident. Use SSD streaming on an 8 GB Mac.
+  | the BC-250. Even if you don't have enough RAM, with SSD streaming, you can still
+  | * **AMD BC-250** (Cyan Skillfish, 24 CUs, 16 GB unified GDDR6) is the primary
+  | * BC-250 is the perfect machine for that: cheap, a powerful GPU, fast memory and unified memory.
+  | * Qwen4-35B-A3B and Qwen3.8-27B tolerate aggressive quantization. With
+  | UD-IQ2_XXS, the Qwen4 transformer and all its experts fit on one BC-250.
+  | for Qwen3.6, including the routed IQ2_XXS/Q2_K expert path.
+  | git clone https://github.com/Ninnix/q36.git
+  | | [BC-250] | `make` |
+  | For a first run on the BC-250, download **Qwen4-35B-A3B UD-IQ2_XXS**.
+  | ./q36-server --ctx 32768
+  | Vulkan and CPU builds default to `gguf/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf`.
+
+### Oskis-Poskis/mad-chonk  (11796 ch)
+  | *Explain code workload · 5-seed median · cold prompt · 512 output tokens · same model, context, KV precision and sampling for both engines*
+  | | | | Decode | 54.6 | **179.2** | 3.28× |
+  | | | | Decode | 145.3 | **363.9** | 2.50× |
+  | - **llama.cpp:** stock master `a1798ca`, HIP, same GGUF, context, KV precision and per-request sampling as each mad-chonk pair.
+  | - **Nano flags:** `-c 131072 -ngl 999 -fa on -ctk q8_0 -ctv q8_0 -ncmoe 10` (no MTP).
+  | - **Qwen4 flags:** `-c 262144 -ngl 999 -fa on -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 3 -ctkd q8_0 -ctvd q8_0` — MTP3 with Q8_0 draft KV, no adaptive depth cap; mad-chonk uses ada
+  | *Median of 5 seeds · 512 output tokens · cold prompt · Prefill/Decode in tok/s · TTFT = time to first token*
+  | **mad-chonk-nano** · no MTP · launch defaults: temp 1.0 / top_p 1.0 / top_k 0 (off) / min_p 0.005
+  | | Workload | 128K Input | 128K Prefill | 128K TTFT | 128K Decode | 256K Input | 256K Prefill | 256K TTFT | 256K Decode |
+  | **mad-chonk-qwen4** · adaptive MTP3 · temp 1.0 / top_p 0.95 / top_k 20 (launch defaults)
+  | **Nano MTP:** not enabled. At 128K a draft step costs about 0.9 ms; with current verify costs, 2–3 drafts are at best ~0–10% faster and become slower when host-expert cache misses grow. Making it pay 
+  | | Model | Mistral 5 Nano (NemoChonk 95B-A7B) · `UD-IQ2_XXS` | Qwen4-35B-A3B Swift Heretic · `IQ3_XXS` |
+  | | Defaults | `--ctx 131072 --kv q8 --host-expert-layers 10` | `--ctx 262144 --kv q8 --spec 3` |
+  | | VRAM used | 23.7 GiB @128K, 23.7 GiB @256K | 17.2 GiB @128K, 18.8 GiB @256K |
+
+### Quackster/tessera  (34000 ch)
+  | > Status: Heavy development. The API changes without notice. Greedy text generation is stable on the 27B targets. DFlash2 and MTP speculation run end to end. The code is usable for development and for
+  | First class targets are Qwen 3.8 27B in GGUF and Qwen 3.8 in MXFP4, with and without DFlash2 speculative decoding.
+  | The project author tests with a 7900 XTX and two R9700 cards. There is no recent NVIDIA GPU in the lab. The last NVIDIA GPU used here was a 1080 Ti. Backend support follows hardware available for test
+  | | `~/models/Qwen3.8-27B-GGUF/` | `Qwen3.8-27B-UD-Q4_K_M.gguf`, `mmproj-BF16.gguf`, `MTP/mtp-Qwen3.8-27B-Q4_0.gguf`, `config.json` | Main GGUF target. | [unsloth/Qwen3.8-27B-GGUF] |
+  | | `~/models/Qwen3.8-27B-MXFP4-MTPFP8/` | MXFP4 weights with FP8 MTP, converted output, see below | Main MXFP4 target. | [amd/Qwen3.8-27B-Quark-AWQ-MXFP4] |
+  | | `~/models/Qwen3.8-27B-DFlash2-FP8/` | DFlash2 draft checkpoint | Draft layout tests. | [tcclaviger/Qwen3.8-27B-DFlash2-FP8] |
+  | | `~/models/Ornith-1.5-35B-A3B-MXFP4-GGUF/` | MoE MXFP4 GGUF weights | Not yet supported. | [tsaipifong/Ornith-1.5-35B-A3B-MXFP4-GGUF] |
+  | | `~/models/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/` | `IQ3_S/*-00001-of-00002.gguf` (compute shard plus n-gram shard), `mmproj-Qwen3.8-Flash-Next-BF16.gguf` | Flash-Next decode target. The expert cache is s
+  | | MXFP4 loader | Done | Tensor map, weight upload. FP8 and MXFP4 GEMM verified. |
+  | | DFlash2 | Done | Draft forward built and running. 4.4 tokens/step on 27B MXFP4. |
+  | | KV cache | Done | fp32/fp16/int8/4-bit/FP8 E4M3 on both backends. Row-parallel quant kernel. Prefill appends a whole row range with one cast or quantize pass per buffer. |
+  | | Sampling | Done | Seeded sampling with Qwen 27B defaults. `serve` starts from the launcher flags, prints the effective values at boot, and each request overrides temperature, top_p, top_k, min_p, th
+  | | GEMM | Done | Q4_K to IQ, FP8/MXFP4, bf16, fp32. Tensor core paths for decode and verify. ROCm prefill runs fp16 WMMA tiles for the block formats (Q4_K to Q8_0); other backends fall through to the t
+  | | Activation quant | Done | Per-token FP8 E4M3 quant-dequant. W4A8 opt-in. |
+
+### RaffaeleSpezia/qwen4-amd-instinct-mi50  (9615 ch)
+  | # Qwen4-35B-A3B on an AMD Instinct MI50
+  | 1,048,576-token context on a 32 GiB Vega 20 card — including the Vulkan bug that
+  | > ⚠️ **Update, 10 December 2026 — it was the driver.** The IQ4_XS
+  | > miscomputation is a bug of **Mesa RADV 24.2.8** on gfx906, fixed in **Mesa
+  | > 25.2.8 and later** (verified on 25.2.8 and 26.3.1, same llama.cpp build:
+  | > **0.66 tok/s on ROCm → 3.36 on Vulkan → 37.59 with the KV cache mapped into
+  | > system RAM → a wrong answer in Friulian → two IQ4_XS multiplications wrong by
+  | > 68% → one environment variable → correct answer at 36.65 tok/s.**
+  | ### 1. An 11.2× speedup by choosing what leaves VRAM
+  | KV cache (25 GiB, of which 5 GiB is Qwen4's sparse-attention index), recurrent
+  | (`GGML_VK_ALLOW_SYSMEM_FALLBACK=1`) gives **3.36 tokens/s**: VRAM saturates at
+  | 31.43 GiB while the PCIe link carries just 35 MB/s. The GPU is waiting, because the
+  | A ~50-line patch to `ggml-vulkan-buffers.cpp` moves that decision into llama.cpp:
+  | | Driver fallback | 31.43 GiB | 18.16 GiB | 0.035 GB/s | 3.36 tok/s |
+
+### SaedestOne/qwen4-7900xtx-benchmarks  (8254 ch)
+  | the Strata standard benchmark suite (`standard-v1`, protocol
+  | `strata-qwen38-thinking-v1-draft.1`), across the two serving configurations I
+  | - **Engine:** `strata-q4-lite` component **0.1.49.1** (prebuilt HIP, gfx1100)
+  | - **Runner:** `strata bench run` 0.2.29, commit `d0974216`
+  | - **Arms:** `strataai` (UD-Q4_K_XL, thinking on) and `test` (UD-IQ4_XS)
+  | - **Runs:** 10 per arm (2 batches of 5), 2.0?2.3 minutes each, 0 failed requests in the 20 published runs
+  | | `short` (~80 tok prompt) | `strataai` UD-Q4_K_XL | **209.4** | 181.3?246.2 | n/a | 0.12 s | 30/30 |
+  | | `short` | `test` UD-IQ4_XS | **256.9** | 235.5?268.6 | n/a | 0.14 s | 30/30 |
+  | | `prompt-4k` | `strataai` UD-Q4_K_XL | **189.2** | 158.5?226.8 | 6,165 | 0.68 s | 30/30 |
+  | | `prompt-4k` | `test` UD-IQ4_XS | **216.9** | 205.6?259.8 | 6,166 | 0.67 s | 30/30 |
+  | | `prompt-16k` | `strataai` UD-Q4_K_XL | **191.5** | 147.1?228.2 | 6,941 | 2.35 s | 30/30 |
+  | | `prompt-16k` | `test` UD-IQ4_XS | **230.8** | 199.9?240.6 | 7,092 | 2.33 s | 30/30 |
+  | Four requests released at once (server capacity 1): **213.1** tok/s aggregate for
+  | `strataai`, **240.7** tok/s for `test`, median of 30 rounds each, 0 failed. Each
+
+### Signalistics/swift-qwen4-35b-hipfire  (8540 ch)
+  | Reproducible build recipe, serving configuration, provenance manifest, and engine patches for running [`ukisai/Swift-Qwen4-35B-A3B`] on [`warpfront/hipfire`] (AMD RDNA GPUs), with **DFlash2**, **192K 
+  | > **Prebuilt weights on Hugging Face:** Ready-to-run quantized weights (`swift-qwen4-35b-a3b.mq4-xts-rtn-sym`, `39.46 GiB`), the F16 vision sidecar, and the DFlash2 draft are published at [`Signalisti
+  | >   qwen4-35b-a3b-dflash2.mq4v2.hfq \
+  | | `scripts/diff_qwen4_tensors.py` | Pure-Python stdlib tensor-by-tensor SHA-256 diff verifying that only the 130 attention projections differ from `Qwen/Qwen4-35B-A3B` (0 routed experts, vision, MTP, 
+  | | `config/models.toml` | Ready-to-use Hipfire generation, reasoning (`effort = "xhigh"`), `max_seq = 196608`, and DFlash2 overrides. |
+  | | `config/dflash-drafts.conf` | DFlash2 draft pairing entry (`qwen4-35b-a3b-dflash2.mq4v2.hfq`). |
+  | | `swift-qwen4-35b-a3b.mq4-xts-rtn-sym` | `ukisai/Swift-Qwen4-35B-A3B` trunk + 128 embedded Q8 PLE shards (`21.76 GB`) + shipped `1207` MTP head (`1,133` entries) | `42,370,588,696` B (`39.46 GiB`) | 
+  | | `qwen4-35b-a3b-dflash2.mq4v2.hfq` | DFlash2 speculative draft (from [`hipfire-models/qwen4-35b-a3b`]) | `396,882,944` B (`378.5 MiB`) | `1f23d7b608b4b684271511449b120624a23c42aace11d0314f8367be44f41
+  | Verified result across all `1,338` non-ngram tensors: `130` changed attention projections (`30×` `linear_attn.{in_proj_qkv,in_proj_z,out_proj}`, `10×` `self_attn.{q,k,v,o}_proj`) and `1,208` bit-ident
+  | ### 3. Quantize with Hipfire (`mq4-xts-rtn-sym`)
+  | Matches the official `hipfire-models/qwen4-35b-a3b` symmetric-RTN recipe (`20,992` symmetric-RTN routed expert matrices, Q8F16 attention/GDN/embeddings, MQ6G256V2 `lm_head`, BF16 HC/MTP connectors, 12
+  | hipfire-quantize --qwen4-flash-next --qwen4-expert-grid symmetric \
+  | hipfire-quantize --qwen4-flash-next --vision-only \
+  | Both patches have zero GPU kernel impact (`1,815` kernels, `10,607` WMMAs, `7,381` DPP bit-for-bit identical).
+
+### Sikianri/qwen4-35b-a3b-rdna3  (1865 ch)
+  | A reproducible Strata HIP/DFlash2 case study on a single 24 GB RDNA3 GPU, using the OpenUncensored Q4_K_M target and a Q8_0 DFlash2 draft. The benchmark used OpenCode 2.4.4, one active stream, xhigh r
+  | | Width 3 → 6, greedy | **172.28 → 210.18 token/s (+22.0%)** | 13/13 → 13/13 | 7/13 → 8/13 |
+  | | Width 3 → 6, default sampling | **163.70 → 189.64 token/s (+15.8%)** | 12/13 → 13/13 | 7/13 → 5/13 |
+  | | Width 3 → 4, later deployment configuration, default sampling | **183.59 → 205.03 token/s** | 99/124 → 95/124 | 65/124 → 61/124 |
+  | The short-task number is the geometric mean of first-request server decode rates for arrays, SQLite and Chinese scheduling. It includes reasoning tokens. Prefill, first-visible-text latency and end-to
+  | Run `python3 replay.py verify` to recompute both headline values from the published records. The repository contains MIT-licensed code and benchmark artifacts. Model and draft weights come from their 
+
+### Spizzerp/qwen4-35b-a3b-r9700-radiance  (13527 ch)
+  | # Qwen4-35B-A3B on a Radeon AI PRO R9700, through radiance
+  | text and image input, Apache-2.0) on one AMD Radeon AI PRO R9700 (32 GB, gfx1201) with the
+  | [radiance] engine, release 2.5.0, plus six patches that make it
+  | radiance 2.5.0 serves this model as released. What this repository adds:
+  | - **Three patches to drafting** (`0004` to `0006`): the DFlash2 drafter keeps its trained block under a
+  | radiance project or AMD. The patches have not been submitted to radiance. Version 0.1.0, 5 December 2026.
+  | Source and issues: https://github.com/Spizzerp/qwen4-35b-a3b-r9700-radiance ·
+  | mirror: https://huggingface.co/spizzerp/qwen4-35b-a3b-r9700-radiance
+  | Measured on one R9700 that drives no display (the monitor is on the CPU's integrated graphics), with
+  | davetha's four-bit file and its DFlash2 drafter (see "Model file" below), 200K tokens of context, four
+  | conversations. "Stock" is the unmodified `stilldeadcode/radiance:2.5.0` image with the same file and the
+  | | Writing new code (40 prompts) | 365 tok/s (373 with the plain preset) | 344 |
+  | | File edits | 625 tok/s | 458 |
+  | | Tool-call turns | 353 tok/s | 325 |
+
+### Svevo985/engine_inference_rust_radeon_mi50_qwen4  (17900 ch)
+  | # Qwen4 Rust Inference Engine for AMD Radeon Instinct MI50
+  | High-performance, zero-framework inference engine written in **Rust** with custom **ROCm / HIP** kernels (`gfx906`), designed specifically for **AMD Radeon Instinct MI50 (32 GB HBM2)** GPUs (60 CU, me
+  | The engine targets hybrid **Qwen4-35B-A3B** architectures (**30 Gated DeltaNet SSM $O(1)$ layers** + **10 QSA Sparse Attention Top-2048 layers**, **256 Routed Experts Top-8 + 1 Shared Expert**, **4-st
+  | ## Verified Performance (AMD Radeon Instinct MI50 32GB)
+  | All numbers below are measured directly on MI50 silicon (`gfx906`, `VmSwap = 0 kB`, 0 kernel register/scratch spills):
+  | | Milestone / Configuration | Decode (`batch = 1`) | Multi-Agent (`--parallel 4`) | Prefill | Notes |
+  | | Initial Rust Baseline | `23.40 tok/s` | — | `22 tok/s` | Unoptimized initial kernels |
+  | | `llama.cpp` reference on MI50 | `~39.0 tok/s` (`< 8–12 tok/s` @ 200K) | — | `717 tok/s` | Dense KV / framework overhead |
+  | | `u1-final` (HIP kernel fixes + clock lock) | `70.85 tok/s` | — | `73.04 tok/s` | `sdot4` Q4SoA + clock stabilization |
+  | | `u3-hipgraph` (HIP Graph Capture) | `77.13 tok/s` | — | `79.00 tok/s` | ~680 kernels/token in single `hipGraphExec_t` |
+  | | `x2-madvise` / `check-s2` | `89.12` $\rightarrow$ `110.96 tok/s` | — | `84` $\rightarrow$ `113 tok/s` | `PLE Layer 1` + `Advice::Random` + FP16 SSM state (`30 MiB`) |
+  | | **`v4` Q4 (`batch = 1` + Tiled Prefill + 200K)** | **`132.2 – 134.0 tok/s`** (`ctx **`112.76 tok/s` @ `200,000` ctx** | — | **`1,001.0 tok/s`** (`4096 tok`) | `qwen4-v4.mi50q`, `24.54 GiB` VRAM @ 20
+  | | **`T07E` Q5SoA Multi-Agente** | `121.76 tok/s` (`:8085`)`119.07 tok/s` (`--profile`) | `195.30 agg` (`--multi-slot`)`142.80 agg` (`np3`) | `1,004.1 tok/s` (`4K`) | Superseded by `T08–T11` |
+  | | **`T11` Paged KV 256K CoW + Prefill GQA-8 + `HC60` (Production `:8085`)** | **`120.28 tok/s`** HTTP SSE `:8085` (`TTFT=118.0 ms`)**`122.25 tok/s`** (`T09` `B=1` record) / **`121.40 tok/s`** (`T11+T0
+
+### TONYBTK/brilliance-qwen4-35b-rx9060xt-256k  (7788 ch)
+  | # AMD RX 9060 XT 16GB 部署 Brilliance + Qwen4-35B-A3B（256K）
+  | 单卡 **AMD Radeon RX 9060 XT 16GB（RDNA4 `gfx1200`）+ 32 GB 内存 Windows 11** 环境下，使用 [Brilliance] `v2026.12.18-r2` 部署 `Qwen4-35B-A3B-Uncensored`（`IQ4R-V4` + `DFlash2`）跑满 **256K（`262,144`）上下文** 的开箱配置、部署步骤与完整
+  | - **短文本生成（`T=1.0`，thinking off）**：`117.3` – **`213.1 tok/s`**（`2K` 热启动 **`135.7 tok/s`**、代码 **`162.5 tok/s`**、数学 **`175.7 tok/s`**、JSON **`213.1 tok/s`**）
+  | - **长文冷启动（大海捞针全部 `3/3` 命中）**：`33K` **`98.6`** / `81K` **`94.8`** / `170K` **`84.1`** / `240K` 短答 **`74.4 tok/s`** / `240K` 连写 200 tokens **`63.2 tok/s`**
+  | | **硬件环境** | Windows 11 专业版 · i5-13600KF（无核显）· `31.84 GiB` 内存 · RX 9060 XT 16 GB（PCI `bus: 3`，PCIe `H2D 26.5 GB/s` / `D2H 26.3 GB/s`） |
+  | | **推理引擎** | [Brilliance `v2026.12.18-r2`]（`radiance v2.10.1` / `ROCm 10.2.0`） |
+  | | **模型文件** | [davetha/Qwen4-35B-A3B-Uncensored-Radiance-IQ4R-V4-DFlash2] · `qwen4-35b-a3b-uncensored-iq4r-v4-df2.rad`（`39.85 GiB` / `42,790,420,480 B`） |
+  | | **主力配置** | [`profiles/qwen4-uncensored-256k-turbo.yaml`]（`i8` + `kv-streaming: 49152` + 视觉塔常驻 RAM + `checkpoint-slots: 4` + `host-pool-mib: 7680`） |
+  | | **启动脚本** | [`scripts/start-brilliance-256k-i8.bat`]（联启 `8082` API + `8338` 仪表盘，不自启浏览器） |
+  | 1. 下载 [Brilliance-2026.12.18-r2-39bbdcf-win64.zip]，解压至 ``。
+  | 2. 下载 `qwen4-35b-a3b-uncensored-iq4r-v4-df2.rad` 至 ``。
+  | 使用 **Windows PowerShell 5.1（`powershell.exe`）** 运行规划器检查（若多卡或总线号不同，请按 `radiance.exe --list-cards` 结果修改 `-Bus`）：
+  | powershell.exe -NoProfile -ExecutionPolicy Bypass -File \serve.ps1 qwen4-uncensored-256k-turbo -Advise -Bus 3
+  | 1. 编辑 [`scripts/start-brilliance-256k-i8.bat`]，将 `` 替换为实际目录（如需调整显卡总线，同步修改 `-Bus 3`），**保存为 UTF-8 无 BOM + Windows `CRLF` 换行**。
+
+### Terrydaktal/qwen4-r9700  (1557 ch)
+  | This repository owns the native Radiance patches, experiments and qualification records for Qwen4 on the R9700. The [engine guide] covers inference, scheduling, chat snapshots and the Pi protocol.
+
+### Theblackcat98/rdna3-qwen4-opt  (11770 ch)
+  | # rdna3-qwen4-opt
+  | RDNA3 (`gfx1100`, AMD Radeon RX 7900 XT 20 GiB) optimization suite for **`Qwen4-35B-A3B`** (`qwen4exp`, `UD-IQ4_XS`):
+  | 1. **Phases 0–3 (`patches/0001`–`0006`)**: Mesa RADV Vulkan kernel fusions, multi-token MTP verify fusions, and `llama_moe_cache` / `fit.cpp` patches for `llama.cpp`.
+  | 2. **Phase 4 (`engine/`)**: Standalone **bespoke C++20/HIP (`gfx1100`) inference engine** reading **any** local `Qwen4-35B-A3B` multi-shard GGUF quant (`IQ3_XXS`, `IQ3_S`, `Q3_K`, `Q2_K`, `IQ4_XS`, `I
+  | ## Results Summary (`Qwen4-35B-A3B UD-IQ4_XS` on RX 7900 XT 20 GiB Display GPU)
+  | | Stage / Engine / Profile | Code (`t=0` / `t=0.6`) | Prose (`t=0` / `t=0.6`) | Peak VRAM | vs Stock HIP |
+  | | Phase 0 Stock `llama.cpp` HIP (`ROCm0`, `64K q8_0`) | — / `59.69` | — / `55.76` | 19,395 MiB | `1.00×` |
+  | | Phase 0 Stock `llama.cpp` Vulkan (`64K q4_0`) | — / `76.04` | — / `74.82` | 19,111 MiB | `+27.4% / +34.2%` |
+  | | Pre-Phase-3 Vulkan MTP3 (`64K q4_0`, `mc=1024`) | `28.39` / — | `24.31` / — | 18,547 MiB | `-52.4% / -56.4%` |
+  | | Phase 3 Patched `llama.cpp` Vulkan `64K q4_0` Non-MTP | `99.42` / `97.01` | `100.19` / `92.34` | 18,922 MiB | `+66.6% / +79.7%` |
+  | | Phase 3 Patched `llama.cpp` Vulkan `64K q4_0` MTP2 | `142.48` / `136.08` | `108.88` / `95.90` | 19,120 MiB | `+138.7% / +95.3%` |
+  | | Phase 3 Patched `llama.cpp` Vulkan `256K q8_0` MTP3 (`ctx=0`) | `113.99` / `113.26` | `92.02` / `92.03` | 19,127 MiB | `+91.0% / +65.0%` |
+  | | Phase 4 Bespoke HIP Engine `64K Q4_0` MTP2 (`1792 MiB` free) | `159.19` / — | `146.61` / — | 18,687 MiB | `+166.7% / +162.9%` (`2.67×`) |
+  | | **Phase 4 Bespoke HIP Engine `64K Q4_0` + DFlash2 (`DF2-4 / DF2-5`)** | **`169.13 / 180.04`** | `94.61` (`DF2-3`) | **18,696 MiB** | **`+201.6%` (`3.02×`!) — `+25–33%` vs MTP-2 same-VRAM (`mean=3.74
+
+### Trecto34/PreonStar  (35321 ch)
+  | mixture-of-experts model on a $150 AMD BC-250 mini-PC (16 GB unified memory,
+  | 24 GB consumer card. PreonStar runs one on a $150 AMD BC-250 with 16 GB of
+  | - [Speed on one BC-250]
+  | | **Qwen4-35B-A3B** (BCQ & GGUF) | Hybrid GatedDeltaNet + QSA sparse-attention MoE (3B active, 1M ctx, MTP + vision) |
+  | | **Inkling-2-Mini** (BCQ & GGUF) | Thinking Machines' `inkling2_loop` model, not based on Qwen |
+  | ## Speed on one BC-250
+  | Measured on one AMD BC-250 (16 GB UMA, RADV, GPU governor active) with
+  | `p36-bench` (2048-token prefill, greedy decode). Qwen4-35B-A3B BCQ v3.0 decode
+  | `Q4_1` KV. `chunk=2048` uses `P36_VK_PREFILL_CHUNK_UNSAFE=1`.
+  | | Model | Prefill (`chunk=1024` / `2048`) | Decode (1-slot) | Decode (MTP / 4× concurrent) |
+  | | **Qwen4-35B-A3B, BCQ-M** *(2026-12-21, SealKV K4V2 64K)* | **957–1,045 t/s** *(974–1,191 MTP off)* | **105.3 t/s** | **194.2–197.6 t/s** *(greedy)* / **149.0 med, 152.6 mean** *(chat)* |
+  | | **Qwen4-35B-A3B, BCQ v3.0** *(2026-12-10)* | **1,222 t/s** *(961 @ 31K)* | **94.2 t/s** | **143.6 t/s** *(MTP 1-slot, 2K. 117–134 @ 24K–31K on v1.0)* |
+  | | Sage-A1.5 (Qwen3.6-35B-A3B finetune), APEX-I-NanoPlus | ~1,000 t/s | 118 t/s | — |
+  | | Inkling-2-Mini, APEX-I-NanoPlus | 799 / **827 t/s** | **85.4 t/s** | **126–127 t/s** *(4× concurrent)* |
+
+### WalidOA27/qwen4-9070xt  (7998 ch)
+  | # Qwen4 en una Radeon RX 9070 XT de 16 GB
+  | ## Perfil principal · Unbound 1.4 con Radiance
+  | **Qwen4-35B-A3B · IQ4R-V4 · DFlash2 · tabla PLE BF16 en NVMe · 212.992 tokens**
+  | En la RX 9070 XT de 16 GB con 32 GB de RAM, esta conversión local alcanzó **258,69 tok/s en Python** y **161,29 tok/s en prosa**. En una petición de 200.611 tokens el primer token llegó a los 23,53 s 
+  | | **Radiance · Unbound 1.4** | **258,69** | **295,43** | **161,29** | **12/12** |
+  | | Radiance · Qwen4 base | 221,48 | 258,19 | 156,16 | 11/12 |
+  | | TabbyAPI · EXL3 | 105,75 | 104,56 | 84,14 | 11/12 |
+  | Medias de generación del cliente en tok/s, tres repeticiones por columna, sin incluir la espera del primer token. [Guía de Radiance] con procedencia de los pesos, límites de memoria, configuración par
+  | ## Alternativa instalable · EXL3 con TabbyAPI
+  | **Qwen4-35B-A3B · EXL3 3.65 bpw · DFlash2 · 128K · Linux · 32 GB de RAM**
+  | En un Ryzen 7 9800X3D con el escritorio activo, el perfil equilibrado generó **5.064 tokens en 55,09 s** frente a 68,47 s con la configuración de partida. Son **91,92 tok/s de extremo a extremo**, un 
+  | ### Rendimiento de los perfiles EXL3
+  | Las cuatro columnas centrales son medianas de generación de TabbyAPI en tok/s. La última columna mide todos los tokens divididos por el tiempo total de las 12 peticiones desde el cliente, incluida la 
+  | ¿Por qué a veces veo menos de 100 tok/s? En `balanced`, la mediana de aceptación de las propuestas de DFlash2 fue del 24 % en conversación y del 75 % en Python LRU. Cuando se aceptan menos propuestas,
+
+### abddba1313-art/qwen4-7900xt-strata-tuning  (50378 ch)
+  | # Qwen4-35B-A3B 在 RX 7900 XT（gfx1100）上的 Strata 提速配方
+  | > **Strata 0.1.73 on AMD RX 7900 XT (gfx1100, Windows HIP)** — **4,700 tok/s @ 47K prefill**（`--kv int8`，generate 口径）、**157 tok/s decode**（47K 合成 prompt）/ **178.9 tok/s**（真实 prompt，MTP spec 4）；fused F
+  | 本机实测（Windows 11 + ROCm 10.2 wheel + Strata 0.1.73 q4_lite / PR #7774 树）：
+  | > 从上游 issue [Niko1221/Strata#9571]（RX 7900 XTX 跑 Balanced 只有 5–7 tok/s）过来的话，直接看文末「别人的 7900 XTX 跑 Balanced 只有 5–7 tok/s」那节：机制在 `q4_kv_elastic.cu`、解药是 `--vram-reserve 3000`。
+  | ## 按长度分档的现役数字（本机 2026-12-11，`--kv int8` + DOWN_IQ + MTP spec 4 + clang 24）
+  | | prompt 长度 | prefill | decode（MTP spec 4） | 口径 |
+  | | 16K | 4,733 tok/s | 175.7 tok/s | generate，4 轮 |
+  | | 47K | **4,670–4,708 tok/s** | 157.2 tok/s（合成）/ 178.9（真实） | generate，多轮 |
+  | | 503K | 3,839 tok/s | 145.4 tok/s | generate，2 轮 |
+  | | 5K / 24K / 115K | 见下表旧值 | — | 未用 int8 KV 重测 |
+  | > **2026-12-11 起口径变了**：`--kv k8v4` 已换 `--kv int8`（prefill +5.4%、decode 持平、KLD 0.0203→0.00135 好 15 倍），
+  | > `STRATA_PF_DOWN_IQ` 默认开（+10.2%，KLD 0.0011），编译器固定 clang 24（clang 21 慢 27.3%）。
+  | | prompt 长度 | prefill（k8v4，旧） | decode（旧） |
+  | | 5K | 4,126 tok/s | 195.0 tok/s |
+
+### awidor/VegaRT  (53810 ch)
+  | A Rust + HIP (`gfx906`) LLM inference engine for dual AMD Radeon Instinct MI50 32GB (64 GiB HBM2) GPUs. Text weights stay resident in HBM2 across a 2-stage pipeline (`PP=2`).
+  | VegaRT runs **[Qwen/Qwen3.8-Flash-Next]** with **`IQ3_S`** GSQ-RCO GGUF weights and a `k8v4` KV cache.
+  | - **Quantized weights & vision:** [ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF] (`IQ3_S/` shard 1 + shard 2 PLE, and `mmproj-Qwen3.8-Flash-Next-BF16.gguf`).
+  | - **Speculative drafter (optional):** [incoai/Qwen3.8-Flash-Next-DFlash2] (packed as a `Q4_0` `DF2P` v1 `.pack` for `--dflash2-pack`, paired with `--draft-vocab`).
+  | The `IQ3_S` split fits all model weights into 64 GiB HBM2 across 2× MI50 32GB with room for up to 262K physical L1 KV tokens and on-demand vision.
+  | vegart serve --nemo-pack /models/nano/nemo.pack --bind 127.0.0.1:11435
+  | Keep the generated `tokenizer.json` beside the pack. In TOML, set `model.nemo_path` instead of GGUF, PLE, DFlash2 and vision paths. The pack includes the MXFP4 experts, Q8 matrices, native three-step 
+  | `/health` reports the usable token limit after both GPUs are sized, up to 1,048,576 tokens **shared across slots**, including the requested output budget. Set `cache.l1_blocks_override = 16384` to req
+  | - **Wave64 `gfx906` HIP kernels:** Custom HIP C++20 kernels with `0 B` scratch spill, tuned `rocBLAS` GEMMs, and per-stage HIP graphs behind a C ABI.
+  | - **2-stage pipeline (`PP=2`):** Splits layers across 2× MI50 over pinned host bounce buffers, with prefill/decode interleaving and batch-invariant coalesced burst prefill.
+  | - **Speculative decoding:** Native MTP for Nano. Qwen uses a DFlash2 block-diffusion drafter (solo `pw=2` and batched multi-slot drafting) with GPU-resident ReplaySSM GDN rollback and fused GPU sampli
+  | - **3-tier prefix cache:** 64-cell Copy-on-Write paged `k8v4` KV and paged sparse indexer in L1 VRAM (up to 262K physical tokens on Qwen), idle-slot state parking, pinned host RAM in L2, and async `bl
+  | - `kernels/` — Wave64 `gfx906` HIP kernels (`libvegart_kernels.a`), zero-spill auditor, CTest suites, and ROCm Dockerfile (`kernels/docker/Dockerfile.rocm-gfx906`).
+  | - `crates/vegart-core` — Config, model geometry, VRAM budgeting, GGUF/PLE/DFlash2/vision loaders, and sampling.
+
+### bigbrid2023/rx7900xtx-qwen4-strata-tuning  (7876 ch)
+  | # RX 7900 XTX (`gfx1100`) Tuning Kit & Field Guide for Qwen4-35B-A3B
+  | A practical, reproducible tuning kit, troubleshooting playbook, and same-methodology benchmark suite for running **`Qwen4-35B-A3B`** on **AMD Radeon RX 7900 XTX (24 GiB, `gfx1100`)** across:
+  | - **Linux (ROCm 7.1, single RX 7900 XTX over OCuLink eGPU)** using Strata (`v0.2.33` & `r13rpw2`),
+  | - **Windows 11 (No-P2P dual RX 7900 XTX 48 GiB)** using Strata `r13rpw2`,
+  | 1. **Always audit your full PCIe chain (`Root Port -> Switch -> GPU`) before tuning kernels.**
+  | An OCuLink eGPU can report `16.0 GT/s x16` on the GPU endpoint while the upstream root port silently downgrades to **`PCIe 1.0 x4 (2.5 GT/s)`** (`0.9 GB/s` H2D). Fixing the physical link (cleaning oxi
+  | 2. **Applying the `r13rpw2` patches on Linux ROCm 7.1 (`gfx1100`) adds another +21%–25% Decode and fixes `v0.2.33`'s `--kv-grow` arithmetic regression.**
+  | - `R13_A_safe` (`reserve=1500`, `PF auto:32768`, `S4/P50`, no `--kv-grow`): **Conv `154.60` / Struct `174.90` / Prose `150.70` tok/s (Pred)**, PF 4K `2,860` / 16K `3,177 tok/s`, **5/5 Arith + 6/6 NIAH
+  | - `R13_B_fast` (`--kv-grow`, `reserve=512`, `PF auto:32768`, `S5/P45`): **Conv `155.55` / Struct `183.85` / Prose `150.15` tok/s (Pred)**, Hit **`99.5%`**, **5/5 Arith PASS**, zero OOM.
+  | The RTX 5060 Ti 16G does **not** fit Qwen4 entirely in VRAM—its `Qwen4-35B-A3B-NVFP4.basalt` file is **`32.02 GiB`** on disk (`40.5 GiB` total loaded), holding only **`63.1%`** of routed experts in VR
+  | - **Recoverable physical / OS layer**: OCuLink Gen1 x4 link downgrade (`0.9 → 7.1 GB/s`), `iommu=pt`, and Windows WDDM VRAM eviction discipline (reserve `~4,500 MiB` on display GPU / `~3,072 MiB` on h
+  | - **Tunable software / engine layer**: The `r13rpw2` patches (`STRATA_GR_DOWN_RPW=2`, `STRATA_COMMIT_ASYNC_MGPU=1`, `STRATA_RDNA_Q6K=1`, `STRATA_MTP_QFUSE=1`, `STRATA_VERIFY_COHERENT=1`) and Linux fus
+  | - **Hard hardware boundaries**: RDNA3 lacks native FP4/FP8 Tensor Cores, creating a ~3× Prefill compute gap vs. Blackwell (`3,177` vs. `9,705 tok/s` at 16K). Because single-op RDNA3 Decode GEMV bandwi
+  | Measured with [`benchmarks/bench_qwen4_matrix.py`] (`temperature=0`, 1 warmup + 2 measured runs, 256K `int8` KV unless noted). See [`benchmarks/results_summary.md`] for full details.
+
+### busterwood/shifter-780m  (17309 ch)
+  | A fast, self-contained **pure-Vulkan** LLM + vision engine and OpenAI-compatible server built for **Linux on AMD Zen 4 APUs (Radeon 780M / `gfx1103`, Mesa RADV)** — with automatic non-WMMA Wave32 fall
+  | Headlined by **[Qwen4-35B-A3B]** (text + vision + SSD n-gram engram + built-in speculative decoding), alongside **[Inkling-2-Mini]** and **[Qwen3.6-35B-A3B]**. Ready-to-run GGUF weights are on Hugging
+  | - **Qwen4-35B-A3B (`EXL3`, direct safetensors):** [`turboderp/Qwen4-35B-A3B-exl3`] *(native pure-Vulkan `mul1` trellis engine for `4.17bpw_h5_ng8` and `3.17bpw_h4_ng8`)*
+  | - **Qwen3.6-35B-A3B (`SQ4 + MTP`):** [`hif1000/Qwen3.6-35B-A3B-SQ4-GGUF`]
+  | > The [`chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF`] and [`chrisjaustin/Inkling-2-Mini-SHI4-GGUF`] checkpoints use Shifter's RDNA3-native integer packing (`SHI4` / `SQ6` / `int8-channel`) and run with **`sh
+  | `shifter-780m` combines **Shifter integer quantization** and **native EXL3 trellis quantization** with hand-tuned **RDNA3 cooperative-matrix Vulkan shaders** (including FA3/FA4-style pipelined transpo
+  | | Model | Hugging Face Repo | Prefill (`4K–8K`) | Decode (1-tok) | Decode (Speculative) | Memory | Details |
+  | | **Qwen4-35B-A3B (`EXL3 4.17bpw`)** *(Text + Vision)* | [`turboderp/Qwen4-35B-A3B-exl3`] | **995–1,036 tok/s** *(warm)* | **25.0 tok/s** *(29.5 w/ `DENSE_SQ=4`)* | **43.6–47.1 tok/s** *(MTP `K=3`, 1K
+  | | **Qwen4-35B-A3B (`SHI4`)** *(Text + Vision)* | [`chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF`] | **1,017–1,026 tok/s** *(warm)* / **807 tok/s** *(cold)* | **22.1–22.5 tok/s** | **39.3–40.4 tok/s** *(MTP `K
+  | | **Inkling-2-Mini** *(Looped MoE + DSpark)* | [`chrisjaustin/Inkling-2-Mini-SHI4-GGUF`] | **702–715 tok/s** | **18.9 tok/s** | **41.7 tok/s** *(coding, `DSpark K=7`)* | `16.70 GiB` + `406 MiB` | [`do
+  | | **Qwen3.6-35B-A3B** *(Fastest Baseline)* | [`hif1000/Qwen3.6-35B-A3B-SQ4-GGUF`] | **1,168–1,205 tok/s** *(`2.8–3.4× llama.cpp`)* | **27.4 tok/s** | **49.7–54.9 tok/s** *(coding, MTP `K=3`)* | `~21.8
+  | *Measured on an AMD Ryzen 7 8745HS (Zen 4 / Radeon 780M, DDR5-5600, Mesa RADV). See [`PERFORMANCE.md`] for full `llama.cpp` Vulkan comparisons. On **RDNA2 / Radeon 680M (`gfx1033`)** (Ryzen 7 7735HS, 
+  | - **Memory:** ~32 GiB+ system RAM / UMA aperture is recommended for Qwen4 or Qwen3.6 (`~22–23 GiB` resident, plus `21.76 GB` fast NVMe SSD space for Qwen4's engram table). Systems with 24 GiB RAM can 
+  | git clone https://github.com/busterwood/shifter-780m.git
+
+### drwolfen/qwen4-35b-a3b-r9700-radiance  (28505 ch)
+  | # qwen4-35b-a3b-r9700-radiance (v3.0.0)
+  | Custom fork of [StillDeadcode/radiance] (`v2.6.0`) tuned for **Qwen4-35B-A3B Uncensored** ([`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF` (`bf16/`)]) on **dual AMD Radeon AI PRO R9700 (`gfx1201`, 64 GiB 
+  | - **Pre-built model weights (Hugging Face):** [`Muoniolalusta/Qwen4-35B-A3B-Uncensored-Radiance-IQ8R-HQ`] ([`qwen4-35b-a3b-uncensored-iq8r-df2.rad`] DFlash2 & [`qwen4-35b-a3b-uncensored-iq8r-mtp.rad`]
+  | - **Pre-built Docker image (GHCR):** `ghcr.io/drwolfen/qwen4-35b-a3b-r9700-radiance:v3.0.0` (`:latest`)
+  | - **Quantization recipe:** [`data/recipes/qwen4-35b-a3b-uncensored-iq8r-hq.recipe`] (`54.22 GiB` with DFlash2 drafter; PLE n-gram `0x3ba8` pinned in NUMA-0 host RAM `19.07 GiB`; trunk + experts 100% V
+  | - Radiance contains ~`10.3 MB` of HIP GPU kernels (`libr4d/`, `libr3d/`, `libhalo/`, `libgeneric/`), ~`27 MB` of C++ emulation/unit tests (`tests/`) and generated UCD/dashboard tables, plus `arch/*.cp
+  | - **Measured non-generated codebase shares (`git ls-files` + `crates/rad-tools`):** Rust = **`2,942,570` B (`90,925` LOC)** (`5.4%` repo-wide incl. HIP/tests, **`6.7%`** excl. `.hip` kernels, **`25.5%
+  | > **Reading direction across charts:** Throughput curves and speedups (**`tok/s`** and relative **`x`**) are **higher is better (`↑`)**. Latency and build times (**warm TTFT `s`** and **GBNF vocab ind
+  | ### `gfx1201` (RDNA4 / Infinity Cache / Wave32) Kernel Optimizations (`v3.0.0`)
+  | 1. **L2 / 64 MB Infinity Cache retention locked (`libr4d/r4d_moe.hip`, `libr4d/r4d_logits_gemm_i8.hip`, `libr4d/r4d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip`):** Locked `RADIANCE_MOE_NT_LOAD=
+  | 2. **Dead HC quantize allocation & store elimination (`arch/common/rad_block_hc.h`, `libr4d/r4d_hc_bf16.hip`, `libhalo/halo_hc_read.hip`):** Dropped dead `.plain.q8`/`.plain.s8` buffer allocations and
+  | 3. **Wave32 coalesced RoPE/norm & attention decode/prefill (`libgeneric/gen_qk_norm_rope_gate.hip`, `libr4d/r4d_attn_{decode,prefill}_h256_gqa6.hip`):** Replaced barrier patterns with `gen_lds_barrier
+  | - **Bit-exact TP wire:** `tp-wire: exact` (removes lossy `wht6` quantization on prefill / large-batch all-reduces).
+  | ### Verified Benchmarks (`v3.0.0` vs `v2.0.0` vs `v1.2.0`, Dual R9700 `gfx1201`, 235 W cap)
+
+### faf-net/strata-xtx  (21682 ch)
+  | Strata for one Radeon RX 7900 XTX under Linux: reads prompts 1.2 to 1.8 times as fast as the official release, without a single switch in the run configuration.
+  | | Against the 0.2.37 release, measured on the same card | Release | strata-xtx `0.2.37-xtx3` |
+  | | Decode in chat | 74.0 tokens/s | 74.1 tokens/s |
+  | | Decode in the agent run | 80.6 tokens/s | 76.4 tokens/s |
+  | **As of 22 Dec 2026:** The newest build is `0.2.37-xtx3` on Strata v0.2.37 (branch `xtx-0.2.37`). The patch applies unchanged. For this card 0.2.37 brings no new package of the main engine; the releas
+  | There is nothing to configure: the engine recognises the card and turns the speed-up on by itself. One switch turns it off, and if the engine reports non-finite values the server restarts it by itself
+  | This is an unofficial fork of [Strata] (MIT). It is not a Strata release, and questions about it belong here, not upstream. The change is 215 lines in five files and comes as a patch and as a ready br
+  | - Linux, exactly one visible GPU, that GPU a discrete `gfx1100` card (RX 7900 XTX or XT).
+  | - In that case a table of 28 of the engine's switches applies. The engine newly sets 27 of them, one (`PF_FUSED`) is already on in the release. In addition a bare `--prefill auto` may take chunks of u
+  | - The table belongs to Strata's main engine only. The separate engines for Tencent Hy4-Flash (`strata-hy4`, since 0.2.18, [measured]) and Inkling 2 Mini (`strata-inkling`, since 0.2.19) read none of t
+  | - **Turning it off.** `STRATA_GFX1100_DEFAULTS=0` turns the whole table off, and the chunk rule with it.
+  | - **Restart on bad values (self-rescue).** If the engine reports non-finite values and Strata's own retry does not help, the server starts the engine once more without the table (and, from 0.2.19 on, 
+  | The engine prints one line at its start that names the build (`0.2.37-xtx3`) and one line that lists the switches it set, so a log always says what ran. `strata --version` is unchanged.
+  | Hardware: RX 7900 XTX in an OCuLink x4 dock on a UGREEN iDX6011 Pro (62 GiB RAM), card at full power (I measure this way since 0.2.35; in use it runs in my quiet setting). Model: Qwen3.8-Flash-Next IQ
+
+### ffexy/vega-forge  (4903 ch)
+  | ## **121+ TG tok/s on 2 × AMD Instinct MI50**
+  | **Qwen4-35B-A3B + DFlash2 on Vega 20 / gfx906.** A dual-GPU Furnace build with an authenticated OpenAI-compatible server, Web UI, and measured performance through 128K.
+  | | TG tok/s at 8K | repetitive-code TG tok/s | production smoke TG tok/s | TG tok/s at 128K, F16 KV |
+  | **[Quickstart] · [Current settings] · [Benchmark evidence] · [DFlash2 report]**
+  | This repository contains `sixvolts/llamacpp-gfx906-furnace` at upstream commit `9e48825174260fe90190fbfeb80db46e024bcfe9`, the VEGA FORGE PLE pipeline patch, the Qwen4 DFlash2 ATTN_MIX capture, reprod
+  | ## Deploy Qwen4 on 2x AMD MI50
+  | - [DFlash2 depth matrix and KV comparison]
+  | - 2 × AMD Instinct MI50 / Radeon Pro VII, gfx906, 16 GiB VRAM each.
+  | - DFlash2 Q8_0 draft, `n_max=3`, `p_min=0`, pinned to `ROCm1`.
+  | - Qwen4 DFlash2 ATTN_MIX target-layer capture based on upstream PR #33695.
+  | - Layer split, both ROCm devices, Flash Attention, F16 KV, one slot.
+  | - Batch 2048, microbatch 1024, context window 139392 tokens.
+  | The production smoke request reached **104.69 TG tok/s**. The measured depth matrix reaches **121.42 TG tok/s at 8K**, **89.88 at 64K**, and **72.98 at 128K with F16 KV**. These are single-run measure
+  | The Dockerfile uses the public ROCm gfx906 image pinned by digest and builds `llama-server`, `llama-cli`, `llama-bench`, and `llama-perplexity` from this source tree. No compiled binaries are committe
+
+### fgroo/NoTensorStrata  (5249 ch)
+  | Strata tuned for consumer AMD RDNA2 — very fast and fun, but still not very simple.
+  | [Qwen3.8-Flash-Next] (`q38`) and [Inkling-2-Mini] (`notstrata setup ink`,
+  | On one RX 6800 16 GB + Ryzen 7 5800X3D + 64 GB DDR4 — three consecutive clean runs of the gate per
+  | | model (quant) | prefill 8K | prefill 32K | decode short | decode 16K | decode 72K | VRAM peak |
+  | | **Qwen4-35B-A3B** (UD-IQ3_XXS) | 2,097–2,098 | 2,080–2,081 | 113.3–114.7 | 94.7–106.5 | 81.4–89.9 | 15.57 GiB |
+  | Real agent traffic (thinking text) reads 72–113 tok/s on Qwen4 35B A3B, 48–57 tok/s on
+  | Qwen3.8-Flash-Next. The KV cache is nvfp4 on every context - the format comparison run (fp16 / int8 /
+  | q4_0 / nvfp4, same config): nvfp4 the fastest on every decode row, all formats PASS every gate. The Flash-Next row is its validated 2026-12-03 posture (140K context) — the engine
+  | unchanged since; Qwen4-35B-A3B is this cut's gate (256K context, the DFlash2 drafter).
+  | - **RDNA2 kernels** — EXPDEC expert kernels, the IQ1/IQ2 expert family, the Wave32 DFlash2 Q4 GEMM; every change
+  | - **Recommended defaults (`q40`)** — **NVFP4 KV cache** (`--kv nvfp4`: fastest on decode and ~3.5× smaller host KV RAM than `fp16`), **RAM KV streaming** (`--kv-resident 32768` on discrete GPUs with >
+  | - **Hermetic TheRock 10.4.0 stack** — self-contained RDNA1+2 runtime bundles (`gfx1010..1012;gfx1030..1032`) with `DT_RPATH` / side-by-side DLLs (no `/opt/rocm` or `rocm-7.2.4` fallback needed), V2 co
+  | - **DFlash2 speculative decoding** (lossless by construction: the verifier decides every token) and **256K
+  | context by default** for q40 (`q40-512k` / `q40-1m` presets) — `--kv fp16` restores the exact cache
+
+### fischerf/tokenkessel  (33756 ch)
+  | # Tokenkessel - local LLM server for Windows (fast Qwen4 HIP engine + llama.cpp)
+  | - **Qwen4 Engine** (default): a bespoke HIP engine for **Qwen4-35B-A3B** (unsloth `UD-IQ4_XS`) on AMD RDNA3 (`gfx1100`,
+  | RX 7900 XTX), running natively on Windows. Based on [rdna3-qwen4-opt]
+  | The Qwen4 Engine in short: **~150–195 tok/s output**, still ~157 tok/s at 124K context, roughly **twice as fast as
+  | llama.cpp/Ollama** on the same card, OpenAI-compatible API at `http://127.0.0.1:8085/v1`.
+  | This section and the measurements below are about the Qwen4 Engine; the llama.cpp backend has [its own section].
+  | The engine is compiled for **`gfx1100`** only.
+  | | **Radeon RX 7900 XTX** (24 GB) | **tested**: all measurements below; all 40 MoE layers in VRAM, 128K context |
+  | | Radeon RX 7900 XT (20 GB) | run by the upstream author on **Linux** (12 of 40 MoE layers offloaded, ~150 tok/s); not tested on Windows |
+  | | RX 7900 GRE (16 GB), Radeon PRO W7800/W7900 | also `gfx1100`, but untested (GRE: much more offloading → slower) |
+  | | RX 7800 XT / 7700 XT (`gfx1101`), RX 7600 (`gfx1102`), RDNA2/RDNA4, NVIDIA, Intel | **no** |
+  | | Ryzen integrated graphics (e.g. 9950X3D `gfx1036`) | **no** – but it may coexist: the tray picks the discrete card (setting "GPU") |
+  | Tested both as an internal PCIe card (desktop) and as a Thunderbolt 3 eGPU (laptop). Ideally the monitor is
+  | Only **unsloth's Qwen4-35B-A3B-GGUF, quantisation `UD-IQ4_XS`** (two shards, 29.8 GiB, MTP draft head
+
+### gemmt/radiance-fork-RDNA3  (14351 ch)
+  | > **This branch is the RDNA3 (gfx1100) port.** The tree is upstream Radiance 2.6.0 with the
+  | > RDNA3 kernels filled in — everything outside `libr3d/` and `docs/port/` is unchanged.
+  | > **Cloned from** [codeberg.org/StillDeadcode/radiance] at commit `9daa52a9` — upstream **v2.6.0** (tag commit `63965a4e`, 2026-12-05), Apache-2.0, (c) Deadcode and the radiance contributors. `main` i
+  | > Upstream (RDNA4 default) is the `main` branch; the original README follows below.
+  | > *Qwen4-35B-A3B on one RX 7900 XTX: 300K prefill 5 636 tok/s, 300K decode 136–139 tok/s, 20.0 GiB VRAM, 320K context.*
+  | Its HTTP and WebSocket API speaks OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/images/*`, `/v1/audio/*`, `/v1/videos`, `/v1/realtime`), Anthropic (`/v1/me
+  | - **AMD RDNA4** (`gfx1200`, `gfx1201`, `gfx12-generic`): `libr4d` and `plugin/glm` (EXL3-V3 plugins are maintained out of tree).
+  | - **AMD RDNA3** (`gfx110x`, `gfx11-generic`): `libr3d`.
+  | - **AMD RDNA3.5** (Strix Halo `gfx1151`, `gfx1152`): `libhalo` (WMMA), with `libr3d` behind it.
+  | - **AMD Vega 20** (`gfx906`, Instinct MI50/MI60, Radeon VII): `libv20`, built with `-DRAD_GPU_TARGETS=gfx906`.
+  | - **AMD CDNA1** (`gfx908`, Instinct MI100): `libcdna`, built with `-DRAD_GPU_TARGETS=gfx908`.
+  | The [`stilldeadcode/radiance`] image bundles kernels for `gfx1201`, `gfx12-generic`, `gfx11-generic` and `gfx1151`:
+  | cmake -S . -B build -G Ninja -DRAD_GPU_TARGETS='gfx1201'   # cross-compile for specific targets
+  | > Migrating from pre-2.0 CLI flags? Run `rad-yaml --model x.rad --tp 2 > radiance.yaml` to convert them.
+
+### gsalucci/llama-cpp-rdna2-vulkan  (5849 ch)
+  | # llama.cpp for the AMD Radeon RX 6600 — Qwen4-35B-A3B over Vulkan
+  | A fork of [llama.cpp] (upstream tag `b13083`, MIT license) that runs the
+  | card (RDNA 2, gfx1032, 8 GB) through the Vulkan backend, packaged as a Nix flake and proven by a gate harness
+  | flake: the optional ROCm package variant was removed entirely (rdna2/EVIDENCE.md E36).
+  | lavapipe (the llvmpipe software renderer), with only 7 known test artifacts tolerated (rdna2/EVIDENCE.md
+  | E15). RDNA 2 compilation: 79 pipelines compile without error through a navi21 (gfx1030, same RDNA 2
+  | hardware/physics finding, recorded in `rdna2/BLOCKED.md` (EVIDENCE.md E32, E33); the owner will measure on
+  | no separate draft model); measured acceptance 0.62-0.75 depending on the prompt, a modest net gain, and
+  | E30). Per-commit detail is in `rdna2/REPORT.md` section 1.
+  | 1. **Pre-flight check** — verifies the device is RDNA 2 through RADV and that system memory meets the plan,
+  | printing what it found. On a non-RDNA2 machine it says so plainly and fails:
+  | 2. **Get the model** (GGUF files, the format llama.cpp reads) from Hugging Face:
+  | `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`. The IQ3_XXS main file is required; the vision projector (mmproj,
+  | nix run .#default -- /path/to/Qwen4-35B-A3B-IQ3_XXS.gguf
+
+### hfan95091-coder/Aether  (11477 ch)
+  | # Aether — Qwen4-35B-A3B 双卡异构推理（Radeon 8060S + RX 7800 XT）
+  | 把一块 **Ryzen AI Max+ 395 核显（Radeon 8060S，`gfx1151`，107.65 GiB UMA）** 和一块 **外接 RX 7800 XT（`gfx1101`，16 GiB GDDR6，USB4）** 拼成一台能跑 **Qwen4-35B-A3B（UD-Q4_K_M）** 的双卡推理机：按层切分（layer split）流水线并行，全部 10,240 个 MoE
+  | | **Aether-Hetero**（推荐） | 本仓库自研的干净室 C++/HIP 引擎（7 个源文件，零 Strata、零 llama.cpp 运行时，仅链接 `amdhip64` / `rocblas` / `hipblaslt` / `ws2_32`） | 只需 ROCm + 模型；`aether.exe` 可自动下载 Release 或自行编译 |
+  | | **Strata 预设**（可选） | 通过配置驱动已有的 HFengine v3 / Strata 引擎包，提供视觉与 4/8 路并发预设 | 需要你本机另有一份 Strata 引擎包（本仓库不附带其二进制） |
+  | ## 一、实测性能（本机 8060S + RX 7800 XT，供参考）
+  | | 指标（Aether-Hetero，K=18，128K INT8 KV） | 结果 |
+  | | Chat-ZH Decode（256 tok，中位数） | **97.27 tok/s**（峰值 109.95） |
+  | | Code-PY Decode（384 tok，中位数） | **103.67 tok/s**（峰值 104.54） |
+  | | Reasoning Decode（512 tok，中位数） | **107.39 tok/s** |
+  | | 长上下文 Decode（2.9K–23K） | **86.35–97.94 tok/s** |
+  | | 2.9K / 5.7K / 11.4K / 23.1K Cold Prefill | **2218 / 2756 / 2956 / 3052 tok/s** |
+  | | RX 7800 XT 显存 | 14.98 / 15.98 GiB（余量 **1.00 GiB**） |
+  | | 场景 | 单卡 8060S（Strata） | 双卡 Strata K=19 | **Aether-Hetero K=18** |
+  | | Chat-ZH Decode | 68.8 | 83.1 | **97.27 tok/s** |
+
+### hibobmaster/9070XT-Qwen4-35B-A3B-EXL3  (19170 ch)
+  | # Qwen4-HIP Inference Engine (`gfx1201`)
+  | A **C++20 and HIP** inference engine and HTTP server for the **AMD Radeon RX 9070 XT 16 GB** (RDNA 4). It supports a 327,680-token context and vision with [Qwen4 EXL3 v3] and [Cyber-Frost EXL3 v2]. Th
+  | ## Performance Highlights (`gfx1201`, 320K Context)
+  | Measured on an **AMD Radeon RX 9070 XT 16 GB** (`ROCm 10.2`, Core Ultra 5 230F, 22 GiB RAM, 100% RAM-resident Trellis Engram). See **[benchmarks/README.md]** for the full methodology, context scaling,
+  | | Qwen4 v3 live decode, sampled / greedy (`--eval`, 320K) | 344.1 / 343.6 tok/s | **351.4 / 346.3 tok/s** | **+2.1% / +0.8%** |
+  | | Cyber-Frost v2 live decode, sampled / greedy (`--eval`, 320K) | 344.0 / 346.6 tok/s | **345.0 / 349.7 tok/s** | **+0.3% / +0.9%** |
+  | | 33,738-token cold HTTP prefill (`Vision`, 8 slots) | 7.66 s (4,403 tok/s) | **6.29 s (5,360 tok/s)** | **+21.7%** |
+  | | 327,440-token cold HTTP prefill (320K limit, `Vision`) | 69.19 s (ROCm 10.1) | **62.86 s (5,209 tok/s)** | **+10.1% (−6.33 s)** |
+  | | 128K shared-repo new question TTFT (warm prefix cache) | 27.9 s | **0.55–0.59 s** | **47–51× faster** |
+  | | Concurrent serving, 4 short streams (`--continuous-batch 4`) | 226.7 tok/s · 1,680 ms TTFT | **322.5 tok/s · 72.9 ms TTFT** | **+42.3% · 23× TTFT** |
+  | | Interleaved agent branches, alternating turns | 831.9 ms TTFT | **40.4 ms TTFT** | **21× faster** |
+  | | Vision ViT `256×256` / `2048×1536` Baseline JPEG decode | 44.69 ms / 120.21 ms | **31.84 ms / 5.31 ms** | **1.40× / 22.6×** |
+  | | Free VRAM at 320K (`Vision`, `batch=1` / `batch=4`) | 1.42 GiB / — | **1.28 GiB / 1.03 GiB** | fits 16 GiB |
+  | Upstream BF16 fidelity for `Qwen4-35B-A3B-EXL3-v3-16GB` (`2.5 bpw`, `12.03 GiB` GPU weights) measures **0.03576 KL**, **94.49% Top-1 agreement**, and **1.9850 vs. 1.9880 BF16 PPL** across 128,946 held
+
+### jaedync/crucible-strix-halo  (7728 ch)
+  | A native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`), serving Mistral 5 Nano and four other MoE families.
+  | | Model | Pack (bold = measured and default) | 16K prefill | 1 stream (T=0 / Normal T)real-world use (tok/s) | Copy (T=0)\*benchmaxxed to compare (tok/s) | Multi-stream (T=0 / Normal T)aggregate tok/s
+  | | **[NemoChonk Nano (Mistral 5 Nano)]**MTP-5/3 · `v0.53.0` | **`4.41 bpw`** (`MXFP4` + `Q4/Q5/Q6`) (vision)96 to 128 GB · 1M ctx | **2,529** | **97.5 / 93.4** | **133.0**`--lookup 7` | **221.0 / 218.5
+  | | **[Qwen 4 35B]**MTP-7 · `v0.53.0` | EXL3 **`4.08 HQ`**, `4.5`, `5.05 bpw`64 to 128 GB · 1M ctx | **4,629** | **126.0 / 117.5** | **298.0**`--lookup 7` | **509.5 / 464.7**16 streams |
+  | | **[Qwen 3.8 Flash Next]**MTP-7 · `v0.53.0` | EXL3 `3.05`, **`4.05`**, `4.18 bpw`96 to 128 GB · 524K ctx | **2,352** | **81.1 / 77.5** | **155.8**`--lookup 7` | **173.2 / 164.6**8 streams |
+  | | **[GLM 5.3 Flash]**MTP-3 · `v0.53.0` | EXL3 **`91 GB` (`2.32 bpw`)** (vision)128 GB · 1M ctx | **689** | **30.4 / 28.4** | **62.4**`--lookup 7` | **47.9 / 46.7**4 streams |
+  | | **[DeepSeek V4.1 Flash]**DSpark 5 · `v0.53.0` | EXL3 `1.68`, **`1.60`**, `1.55 bpw` (vision)128 GB + 189 GiB NVMe · 1M ctx | **1,102** | **33.7 / 27.0** | **53.7**`--lookup 7` | **83.4 / 73.5**8 str
+  | git clone --branch v0.55.0 https://github.com/jaedync/crucible-strix-halo.git
+  | - **Hardware:** AMD Ryzen AI Max+ 395 (Radeon 8060S, `gfx1151`). Use 64 to 128 GB as shown above.
+  | - **Disk:** 16 to 125 GB per model or 305 GiB for DeepSeek on NVMe. Reserve up to 200 GiB for KV cache.
+  | - Rust `crucible` server loads C++20 ROCm/HIP EXL3 and native MXFP4 plugins (`libcrucible_*.so`) in-process.
+  | - Exact speculative decoding (MTP, DSpark, and DFlash2) verified by the target model ([Qwen4 limits]).
+  | - Unified dynamic GPU KV pool with prefix sharing, LIFO pause and resume, SSD spill, and `/v1/crucible/kv-pool`.
+
+### jarojarojaro-jaro/7900-xtx  (2262 ch)
+  | Our best setup for each model on one stock **RX 7900 XTX · 24 GB · Linux**. No overclock, no power tuning. Each folder has the build, the weight download, the launcher and the raw measurements.
+  | | Model | Code, tok/s | Prose, tok/s | Reading a 30K prompt, tok/s | Context | Peak VRAM |
+  | * **[Qwen4 35B]**, SC117 uncensored, GSQ-RCO IQ3_XXS. The fastest one, for code and agents. For Polish and other languages use its [MTP setup].
+  | Custom inference setups by **enigmalabz**, built on [Citri] by Kazuho Oku (Qwen4, Glimmer), [llama.cpp] (Qwen3.8) and [Project Maya] (Inkling).
+
+### jordan01236/strata-qwen4  (8763 ch)
+  | # Strata + Qwen4-35B-A3B (community fork patch)
+  | Qwen4-35B-A3B GGUFs with the model's own MTP draft head, plus the tuning that made it fast on AMD
+  | RDNA3/RDNA4 cards. It is not an official Strata release.
+  | | Card | Quant | This fork: write / 38K read (tok/s) | llama.cpp + MTP | Official Strata Qwen4 |
+  | | RX 7900 XT 20 GB (all experts in VRAM) | UD-IQ3_XXS | 140-176 / ~3,400 | 109-128 / ~1,250 | 88-91 / ~1,040 |
+  | | RX 9070 XT 16 GB (half the experts in RAM) | UD-Q4_K_XL | 110-125 / ~4,400 | 51-54 / 380 (8K) | 28-36 / ~1,080 |
+  | | RX 9070 XT 16 GB (2/3 of experts in RAM) | Q8_0 | 81-90 / ~4,400 | 40 / 201 (8K) | - |
+  | | RX 9070 XT 16 GB (3/4 of experts in RAM) | UD-Q8_K_XL | 71-83 / ~4,200 (68-73 / ~3,800 with BF16 hyper-connections) | - | - |
+  | The 9070 XT box has 64 GB DDR5; the 7900 XT box only has 16 GB, so it maps the experts instead of pinning them.
+  | ### Long context (RX 9070 XT, 256K max context, int8 KV, 32K of KV kept in VRAM)
+  | KL divergence measured with llama.cpp `llama-perplexity` (context 1024), wikitext-2 (60 chunks) and C++/Python source (40 chunks),
+  | Strata's `q4_lite` geometry. The GGUF reader hides the MTP block (layer 40), treats the fused `attn_qkv_gate`
+  | hyper-connection and beta/alpha tensors, and splits a BF16 `attn_qkv_gate` (UD-Q8_K_XL) into two BF16 tensors. The tokenizer gets Qwen4's pre-tokenizer rule
+  | 2. **Uses Qwen4's built-in MTP head for drafting.** `terminal/tools/mtp_rt_qwen4.py` turns the in-file MTP layer
+
+### jraw95/r9700-fitq2  (10642 ch)
+  | # R9700 FitQ 2.0 — Native Int8 WMMA LLM Inference for AMD RDNA4 (`gfx1201`) in ExLlamaV3
+  | Native **FitQ 2.0 (`FITQ2`)** inference, ROCm HIP **Int8 WMMA (`v_wmma_i32_16x16x16_iu8`)** kernels, **DFlash2** speculative decoding acceleration, and reproducible benchmarks for the **AMD Radeon AI 
+  | Instead of dequantizing compressed weights to FP16 in global memory, our `gfx1201` kernels decode packed FitQ 2.0 trellis weights straight into registers and multiply directly through RDNA4's **Int8 m
+  | ## Headline R9700 Benchmarks (`Qwen4-35B-A3B-FITQ2-4bpw`)
+  | Measured on `mint-k12` (AMD Radeon AI PRO R9700 32 GB, ECC-on measured roof `551 GB/s` VRAM read / `335 Int8 TOPS`, `EXL3_EXPANDABLE_SEGMENTS=0`, `EXL3_GRAPHS=0`, `EXL3_FITQ2_STRICT_INT8=1`, `0` A16 f
+  | | Engine & Quantization (R9700 ECC-on) | VRAM | `copy_edit` | `code_nothink` | `code_think` | `reasoning` | `prefill 2048` | `bsz=16` batched |
+  | | **FitQ 2.0 4bpw + DFlash2 (ours, Stage E)** | **19.48 GiB** | **353.2 tok/s** | **240.6 tok/s** | **183.1 tok/s** | **150.6 tok/s** | **7,081 tok/s** | **919.9 tok/s** |
+  | | RedShift 6bpw Turbo + DFlash2 | 28.2 GiB | — | 224.2 tok/s | 173.0 tok/s | 140.9 tok/s | 4,053 tok/s | — |
+  | | Patched `llama.cpp` Vulkan `UD-Q3_K_XL` + DFlash2 | 19.0–24.3 GiB | — | 197.0 tok/s | 145.2 tok/s | — | 2,726–2,972 tok/s | — |
+  | | `EXL3-HIP` 3bpw C++20 + MTP | 14.8 GiB | — | 175.9 tok/s | 164.1 tok/s | 139.3 tok/s | — | — |
+  | - **Base single-token decode (no draft):** `82.1–83.3 tok/s` (`lm_head` `248320×2048 fq6` runs at `521.8 GB/s` = **94.7%** of the measured `551 GB/s` R9700 VRAM roof).
+  | - **Batched decode scaling:** `296.0–307.4 tok/s` (`bsz=4`), `519.9–535.8 tok/s` (`bsz=8`), and **`919.9–934.8 tok/s`** (`bsz=16`, **2.5×** Stage D).
+  | - **Full numbers, hardware floor derivation, and profiling breakdown:** [docs/qwen4-fitq2-benchmarks.md].
+  | - [x] **Phase 1 — FitQ 2.0 Format Audit & Architecture Plan:** Audited `2.0-dev` trellis codebooks, shard manifests, and ExLlamaV3 integration surface ([docs/phase1-audit-and-plan.md]).
+
+### jstamagal/Strata-gfx1030  (16201 ch)
+  | > **This is a fork of [Niko1221/Strata] for AMD's RDNA2 cards** (Radeon RX 6000 series,
+  | > Radeon PRO V620: gfx1030 / gfx1031 / gfx1032). RDNA2 has no matrix cores, so upstream's fast paths for NVIDIA and for
+  | > on by itself when it finds a gfx103x card: proven ones and, labelled as such, experimental ones.
+  | > RDNA2 switches set: prompts **1.7x to 2.2x** as fast (IQ3_S 16K-token prompt 1,472 -> 2,487 tokens/s; Q4_0 1,150 ->
+  | > about 2,440), answers **about 1.5x** (IQ3_S 78 -> 121 tokens/s), copy-heavy answers such as file edits **2.6x**
+  | > **[docs/RDNA2.md]**. Upstream pull requests carried here: [docs/UPSTREAM_PRS.md].
+  | | **Strata Compact** | 11.49 GB | 12 GiB graphics card |
+  | | **Strata Balanced** | 22.64 GB | 24 GiB graphics card |
+  | | **Strata Ultra** | 28.08 GB | 32 GiB graphics card |
+  | **Unsloth:** UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS.
+  | | **ISTA-DASLab · recommended** | Q2\_0, IQ2\_XS, IQ3\_XXS, IQ3\_S. [Coder: IQ1\_M] for coding. |
+  | | **Unsloth** | UD-IQ4\_XS, UD-Q4\_K\_XL, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0 |
+  | | **Strata** | SQ-20 (19.37 GB), SQ-15 (14.35 GB), SQ-10 (10.47 GB) |
+  | | **GSQ-RCO** | IQ3\_S (11.43 GB) |
+
+### kaze985/qwen4-35b-strata-tuning  (13876 ch)
+  | # Qwen4-35B-A3B on a 16 GB Radeon: Strata tuning notes
+  | Running a 35B MoE model on a **Radeon RX 9070 XT (16 GB)** under Strata's HIP backend on Windows:
+  | **~151 tok/s engine decode**, **~4.3k tok/s prefill**, **262K context**, **vision on**, **MTP drafting**.
+  | throughput on this box swings a lot with machine state (68–263 tok/s for the same config), so
+  | | GPU | AMD Radeon RX 9070 XT, 15.9 GiB (gfx1201), Windows 11 |
+  | | Engine | **Strata 0.1.85** (from v0.2.35; package `strata-q4-lite-0.1.85-windows-x86_64-hip-rx9070.tar.gz`; measured equal to 0.1.84 on this card — see §5) |
+  | | Model | Qwen4-35B-A3B abliterated, Unsloth **UD-IQ4_XS** (GGUF) |
+  | | Served by | `terminal/serve/server.py` from Strata v0.2.34 (the engine binary alone has no HTTP) |
+  | | Context | 262,144; `--kv int8 --kv-grow` |
+  | | Drafter | MTP, `--mtp mtp-rt-iq4xs` (Qwen 2026-12-07 head), `--spec 4` |
+  | | Vision | on: `mmproj-BF16.gguf` + `strata-vision.exe` (CPU reader, ~7 s per image) |
+  | | env | `STRATA_HIPBLASLT_TUNING=/gfx1201-hipblaslt-100500.txt`, `STRATA_ARENA_PIN_GIB=13` |
+  | | Decode (engine) | **151.0 tok/s** (150.4 / 151.6) |
+  | | Prefill (14.7K prompt) | **4381 / 4269 tok/s** |
+
+### kazuho/citri-qwen4-rx7900xtx  (7029 ch)
+  | **Citron has become [Citri]: a runtime, and engines that each run one model on one kind of hardware, distributed as RubyGems. This repository, Citron's original home, now maintains the engine for Qwen
+  | # Citri for Qwen4 on RX 7900 XTX
+  | This engine is designed for long contexts and agentic work on a single Radeon RX 7900 XTX. It targets Qwen4-35B-A3B in the GSQ-RCO-IQ3_XXS quantization and defaults to a **256K-token context** (262,14
+  | At commit `595609a`, Citri achieved the following throughput (tokens/s) with 65,024-token prompts in its default 256K window.
+  | | Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) |
+  | This repository is the `Qwen4/RX7900XTX` engine of Citri. The `citri` command, its OpenAI-compatible server and the chat UI come from the [citri core repository].
+  | gem install citri-qwen4-rx7900xtx
+  | citri --engine Qwen4/RX7900XTX --listen
+  | The gem brings in the `citri` gem and fetches the llama.cpp and LangFix commits it pins. `citri` then serves the OpenAI-compatible endpoint at `http://127.0.0.1:8080/v1` and the chat UI at `http://127
+  | | GSQ-RCO IQ3_XXS model (15.5 GB) and its shared Q8_0 n-gram table (21.8 GB) | [ISTA-DASLab] |
+  | | DFlash2 drafter (BF16, 0.8 GB), gufo-org's conversion of [RadixArk's] | [gufo-org] |
+  | - `-m ista:iq3xxs` names this default and `-m ista:q4ks` selects the Q4_K_S model (20.9 GB). The engine links the n-gram table next to the first shard under the second shard's name, which the loaders 
+  | - DFlash2 speculative decoding and image input are on by default. `--disable-draft` and `--disable-vision` turn them off; `--draft FILE` and `--mmproj FILE` use local files.
+  | - `--listen 9000` or `--listen HOST:PORT` choose another address; a port alone binds to loopback. The API accepts requests without authentication. Without `--listen`, the prompt on stdin is sent as on
+
+### kiiiyooo666/Qwen4-7900XTX-Strata-Patch  (4638 ch)
+  | # Qwen4-35B-A3B 7900 XTX 320K Windows HIP Optimization Patch (`Strata`)
+  | 本仓库整理自 **RX 7900 XTX (24GB, gfx1100) Windows HIP** 环境下对 **Qwen4-35B-A3B (`GSQ-RCO-IQ3_XXS`)** 进行 84 轮调优的轻量源码补丁与复现配置，基于开源项目 [Niko1221/Strata]（基准提交 `7f7dda380`，MIT 协议）。
+  | > 1. **仅发补丁源码（`strata-qwen4-gfx1100.patch` ≈ 241 KiB）**：包含对 23 个引擎/内核文件的改造（`+2784 / -302` 行）。所有 AMD HIP 显卡（RDNA3 / RDNA4 等）均可根据自身 `gfx*` 架构重新编译受益；有 `#if defined(STRATA_USE_HIP)` 宏保护，不破坏 CUDA 分支，但 N 卡用
+  | > 2. **启动参数强绑定 24G 显存 + 32G 内存**：文末 `--max-context 327680`、`--expert-cache 10240`、`--vram-reserve-mib 448`、`--ple-io ram` 是按 **23,748 MiB WDDM 显存预算** 极限压榨的参数。如果你的显卡低于 24G、系统内存不足 32G 或桌面占用了较多显存，请不要硬抄极值
+  | > 3. **模型权重需自行下载**：本仓库不含任何模型权重或控制向量，请自行准备 `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`、`DFlash2 (q4_0-selq4)` 与可选去审查控制向量（12..29 层）。
+  | 1. **构建去分支与排雷（`0.1.76-nofp8`）**
+  | - 编译关闭 `-DSTRATA_KV_FP8=OFF`，消除 INT8 KV 解码热路径里的 FP8 判断分支；
+  | - 修复 RDNA3 Wave32 下 `__permlanex16` 导致的乱码问题（改为 `__shfl_xor_sync`），补齐 `h11p` 单行内核精度缺陷。
+  | 2. **PreFill 吞吐突破 5000+ tok/s（Patch 7A/7B）**
+  | - 补齐 40 层 `IQ3/IQ2` MoE 的 `MOE_SH9` 与 fused prefill（`moe_fused_iq.cu` / `moe_p1a.cu`），避免预填充退回 FP16；配合 `--prefill 10240` 预填充暴涨约 40%。
+  | - **QSA 索引复用与 110K 双图分流**（`QSA_INDEX_SHARE=1`、`STRATA_SELECT_LONG=1`）：消除超长上下文注意力延迟衰减；
+  | - **SWAR 半波解包 & 算子全融合**：`IQ3_XXS` 半波解包 + 半波 Down、`GDN_FUSE_QKVZ=1`、`QSA_FUSE_KV=1`、`FUSE_CONVAB=1`、`FUSE_HEAD_GR=1`；
+  | - **单波无原子锁归约 + DFlash2 特化**：`rdna_gr.cu`（`STRATA_GR_RDNA_V3=3`）去掉全局原子锁，`DF2_Q4_FAST=1` 去冗余归约；
+  | ## 实测成绩（`Q-084` 冠军，锁定 `--kv int8` + `STRATA_HC_Q8=0`）
+
+### kisentech/qwen4-35b-hip  (11163 ch)
+  | > **Scope & Positioning**: This repository is a **research / reference implementation** demonstrating heterogeneous AMD RDNA3/4 tensor parallelism on a specific 2-GPU setup (`RX 7800 XT` + `RX 9060 XT
+  | - **RDNA3/4 Wave32 Native Weight Tiles (`include/qwen4/wtile.hpp`)**: Repacks GGUF `Q8_0` / `Q6_K` / `Q5_K` matrices into `16×32` tiles (`WTileQ8` / `WTileQ6` / `WTileQ5`) mapped directly to Wave32 la
+  | - **Full-Duplex SDMA + Coherent Host-Memory Broadcast**: Exchanges activations between GPUs via double-buffered full-duplex SDMA (`hipMemcpyPeerAsync`) for AllReduce and coherent mapped host memory (`
+  | - **Static Dual-GPU HIP Graphs & 4-Slot MTP Rollback**: Captures decode, MTP draft, and catch-up paths into static dual-GPU HIP Graphs to eliminate host launch overhead, backed by a 4-slot state ring 
+  | - **RAM**: DDR4 48 GB (3200 MT/s)
+  | - **GPU 1**: AMD Radeon RX 9060 XT (16 GiB, `gfx1200`, PCIe Gen4 x16)
+  | - **GPU 2**: AMD Radeon RX 7800 XT (16 GiB, `gfx1101`, PCIe Gen3 x4, junk/faulty card that does not work on Gen4 x16)
+  | - **llama.cpp (baseline)**: `e07f2c6c`
+  | > **Comparison Premise**: `llama.cpp` is measured with `-sm layer` (pipeline/layer split where one GPU idles while the other computes) and `GGML_CUDA_DISABLE_GRAPHS=1` as the stable general-purpose ba
+  | # UD-Q5_K_XL (100% VRAM resident, adaptive MTP max 3)
+  | --ctx 131072 --host 127.0.0.1 --port 8080
+  | --ctx 131072 --mtp 2 --host-moe-layers 4 --host 127.0.0.1 --port 8080
+  | -DAMDGPU_TARGETS="gfx1200;gfx1101" -DGPU_TARGETS="gfx1200;gfx1101" \
+  | -DGGML_CUDA_FA_QUANTS="q8_0-q8_0;f16-f16;bf16-bf16"
+
+### kkomia/rx7900xt-qwen4-35b-a3b  (10153 ch)
+  | RX 7900 XT 20 GB（gfx1100 / RDNA3 wave32）· Ryzen 7 9800X3D · 48 GB DDR5 · Windows
+  | Qwen4-35B-A3B（IQ3_XXS 系量化）· 单槽 · 524,288 token 上下文 · int8 KV
+  | | 引擎 | 自编译 [AlligatorDan/Strata-7900XTX] `b9369a90`（wave32）+ 官方 0.1.76 运行库 |
+  | | KV | int8，锁页 5.16 GiB |
+  | | 投机 | `--spec 4` + MTP |
+  | | 环境开关 | 56 个（decode / verify / MTP / 内存 / hipBLASLt / FUSION-001 草稿词表 / FUSION-008 设备端hit规划），列表在配置文件的 `env` |
+  | **2026-12-15 FUSION-001 已晋升**：`env.STRATA_MTP_DRAFT_VOCAB` 指向独立融合项目的通用草稿词表
+  | （106,299 ids，覆盖全部 CJK/Latin；冻结在 `strata-fusion/assets/qwen4-draft-vocab-general.bin`）。
+  | 与全草稿头同卡同模型交叉 A/B：四块新 prompt 配对 decode **+5.27%**（bootstrap95% CI +4.67–5.89%），
+  | `_verify_service.py` exit0，decode190.5/194.3 tok/s、草稿243/336与243/347、视觉四色正确。
+  | **2026-12-15 FUSION-008 已晋升**：`env.STRATA_VERIFY_DEVICE_HITS=1`。顺着 FUSION-002a
+  | 捕获图发现，现役高命中率缓存虽约99%命中，partial-residency 路径仍每层发射空 PCIe
+  | expert kernel并等待；Strata 已有的设备端 hit 规划开关令 `pcie_frac=0`、miss全走CPU，
+  | 去掉空发射和 plan/PCIe flag waits。A为FUSION-001后现役配置，D只加此env；四块新
+
+### koskenai/kosken-rdna4-hip  (6070 ch)
+  | # kosken-rdna4-hip
+  | HIP decode kernels for [`BarraHome/Qwen4-35B-A3B-W4A16-Kosken`] on vLLM ROCm, for AMD RDNA4 (gfx1201, tested on a Radeon AI PRO R9700).
+  | One R9700, MTP with 4 speculative tokens, `tools/spec_bench.py` (5 prompts, 512 output tokens, decode tokens per second):
+  | | vLLM ROCm `v0.35.0.post5002` | 82.4 | 84.7 |
+  | The image is on GHCR: `ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5007` (the tag `experimental` points to the newest build). To build it yourself: `docker build -t ghcr.io/koskenai/vllm-op
+  | post5007 is built on the vLLM ROCm nightly of 2026-12-19 (vLLM 0.36.0rc1.dev409, commit 9192bb2) plus `patches/qsa-rdna4-tiles.diff` (the RDNA4 QSA launch profile of vllm-project/vllm#72068). The earl
+  | ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5007 \
+  | vllm serve BarraHome/Qwen4-35B-A3B-W4A16-Kosken --trust-remote-code \
+  | --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
+  | The MoE kernels also run `BarraHome/Mellum2.1-12B-A2.5B-Thinking-W4A16-Kosken` (hidden 2304, expert intermediate 896, 64 experts, top-8, no shared expert, int4 groups of 128), served by the Transforme
+  | One MoE layer on the R9700 (`tools/check_ops.py --mellum --bench`, layer 0), HIP vs vLLM's stock Triton WNA16 path, in microseconds:
+  | | vLLM stock | 144 | 196 | 285 | 421 | 592 | 737 | 993 |
+  | Served with `--speculative-config '{"method":"mtp","num_speculative_tokens":1}' --gpu-memory-utilization 0.9 --max-model-len 131072 --enable-chunked-prefill --enable-prefix-caching`, `vllm bench serve
+  | The nightly base runs `thinkingmachines/Inkling-2-Mini` (NVFP4 experts as W4A16 on RDNA4, vllm-project/vllm#70848). The kernels of this repo do not touch it. On one R9700 (32 GB) it needs `--max-num-s
+
+### lifeidle/qwen4-35b-a3b-benchmarks  (101061 ch)
+  | # Qwen4-35B-A3B Benchmark Matrix: Quantization × Hardware × Engine
+  | ### 1. Pick a model: estimated score after quantization (shared first image)
+  | ### 2. Choose the engine & quant tier: match your VRAM
+  | ### 3. Read the speed: device x quant model x engine
+  | > 137 runs (107 community/author first-hand, 30 official/institutional); each carries three tags L1 hardware/VRAM x L2 quantization x L3 engine; ⚠ = derivative weights / short-prompt peaks / SSD strea
+  | **Keywords:** Qwen4-35B-A3B benchmark, quantization matrix, speed and quality comparison, GGUF, Unsloth, llama.cpp, Basalt, Strata, vLLM, SGLang, TokenSpeed, FreeToken, RTX 3090, RTX 5090, RTX 5060 Ti
+  | | **≤12GB** | UD-IQ2_XXS + llama.cpp, Engram on SSD | 24–104 tok/s; 8GB+big RAM 95; Magnitude 77 ⚠ | 2-bit quality loss; most experts on CPU/RAM |
+  | | **16GB** | UD-Q4_K_XL + llama.cpp / Basalt Ada; seppia short prompt | 43–120 tok/s; Hybrid MTP 114.3 | Ada build is community-only; sensitive to KV / pinned memory |
+  | | **24GB** | UD-IQ4_XS + llama.cpp/MTP; Strata; Basalt NVFP4; FreeToken | 109–344 tok/s; Basalt 344 / Strata 265 (5090 Laptop, same box) | Use llama.cpp for long prefill; 8-stream aggregates are not s
+  | | **32GB+** | NVFP4 + MTP (Basalt); UD-Q4_K_XL + MTP | 224–351 tok/s | Chat vs structured prompt differ; do not mix with short-prompt peaks |
+  | | **Unified RAM** | Strata Metal / oMLX / Splash / Emerald / HIP EP; Magnitude ⚠ | 36–230 tok/s; Emerald solo 208–213 | SSD session / mmap depends on host memory |
+  | | **Server / multi-GPU** | TokenSpeed MXFP4, SGLang+EAGLE, vLLM FP8 TP2; 2×5060 Ti Strata | 153–673 tok/s | Concurrency and ISL/OSL differ; not a single-stream race |
+  | > Tier order: 8GB → 10GB → 12GB → 16GB → 24GB → 32GB → 48GB+ → Unified → Server → Multi-GPU; ⚠ = derivative weights / short-prompt peaks / SSD streaming etc.; aggregate noted but never counted as sing
+  | | 8GB | RTX 3070 Ti 8GB +​ 32GB RAM | Atomic Engine r3（​strata-​poly… | Q4_​K_​M（​同 UD-​Q4_​K_​M 文件换引擎） | Atomic 70.4（​HTTP）​/​ 79.85–​82（​直接）​vs Strata plain 51.22；​1.4× | MTP 接受率 ~98%（​代码任务 251/​257
+
+### luochenyi2025/AMD-Engine-7900XTX  (11120 ch)
+  | I've been working on an open-source project focused on improving local LLM inference performance on the AMD Radeon RX 7900 XTX (24GB, RDNA3).
+  | **Project:** https://github.com/luochenyi2025/AMD-Engine-7900XTX
+  | - Long-context inference under a 24GB VRAM constraint
+  | 4. Kernel optimization and RDNA3-specific contributions.
+  | **GitHub:** https://github.com/luochenyi2025/AMD-Engine-7900XTX
+  | 1. **Engine**: AMD-Engine (**not llama.cpp**), commit `1b1182e` (branch `fix/mtp-hnorm-fullwidth`), including the **MTP hnorm full-width RMSNorm kernel fix** (v1 rollback point: `33151a4`). Upstream r
+  | 3. **Decoding**: **MTP speculative decoding `--spec 2`** is enabled — this is **not** plain autoregressive decoding. All decode numbers below **include the speculative gain**. Draft acceptance rates: 
+  | 4. **Hardware**: RX 7900 XTX 24GB (gfx1100), CPU i7-6700K (**older CPU — a potential bottleneck**), 32GB DDR4.
+  | 5. **Model**: Qwen4-35B-A3B-UD-IQ4_XS dual-shard GGUF, **mmproj-BF16 vision tower loaded**; KV-cache **q8**.
+  | 6. **Context limits**: `n_ctx = 262144`; the engine requires `prompt_n < ctx`, so the **max usable prompt is 262143 — a 262144-token prompt returns HTTP 400 `exceed_context_size_error`**. Measured ful
+  | 8. **VRAM**: USED = 22738 MB / FREE = 1822 MB (**92.6%**). llama.cpp baseline: **99.7% used, only 74 MB free** — 256K context was OOM-infeasible there.
+  | - **v2**: MTP hnorm kernel fix → prefill **+16.5%** (on a 6040-token workload, originally mislabeled "20K"; the previously claimed "−23% wall time" has been **retracted** — see [docs/BENCHMARKS.md] §4
+  | - **v3**: Mesa 26.3.2 SO replacement only, **no engine source changes** → decode **+5.3–8.1%**, ISA evidence: `global_load_b32` **−24.2%**.
+  | 10. **Boundaries**: the `PF_GEMM_AHEAD=4` experiment **regressed** decode (occupancy halved); production stays at **AHEAD=0**. The MTP weights are still the 2026-12-04 build — **updating them may brin
+
+### machddev/radiance-r9700-qwen4  (16470 ch)
+  | # Radiance 2.5.0 — Dual AMD R9700 (gfx1201) Qwen4-35B-A3B Fork
+  | A performance-tuned fork of [Radiance 2.5.0] (Apache-2.0) built to push **Qwen/Qwen4-35B-A3B** up to its full native **1M (`1,048,576`) context window** on **dual AMD Radeon AI PRO R9700 (`gfx1201`, 6
+  | - **`./run.sh --0ulp`** *(aliases `--strict-0ulp`, `--lossless`)* — **Strict bit-exact `0.000e+00 ULP` lossless mode**: zero register spills across all active hot kernels (`priv=0, spv=0`), `hc_read` 
+  | - **`./run.sh --fast`** *(default, alias `--vllm-mode`)* — **Production fast mode** (`tp-wire: wht6 >= 384 KB`, lossless BF16 KV cache, FP32 GDN state, lossless BF16 HC mixing): **`15.6K tok/s`** peak
+  | - **`./run.sh --dflash2`** — **Peak single-stream chat & 1M verified recall** via native Radiance 2.5.0 `RadixArk/Qwen4-35B-A3B-Dflash2` + adaptive block sizing (`RAD_DF2_SHORT_CTX=8192`) + `qkv_norm_
+  | - **Opt-in Turbo Flag (`RADIANCE_HC_QUANT_E4M3=1`):** Load-time BF16 → FP8 E4M3 quantization of the 80 HyperConn mixing matrices (`-320 MiB VRAM/GPU`, unlocks RDNA 4 WMMA Form G + Kernel B3): pushes `
+  | ## Headline Comparison (Radiance 2.5.0 · Dual R9700 · `1385 MHz` MCLK · 1M Config · Zero Prefix Cache)
+  | | Metric | Stock Baseline | No-Spec *(0ULP)* | `./run.sh --0ulp` *(Strict 0ULP)* | `./run.sh --fast` *(WHT6 >= 384KB)* | `./run.sh --dflash2` *(DFlash2)* |
+  | | **Decode Short (TG)** | 157.8 tok/s | 172.1 tok/s | 274.7 tok/s *(peak 285)* | 273.6 tok/s *(peak 282)* | **318.8 tok/s** *(peak **359.8**, **381.2** w/ `HC_E4M3`)* |
+  | | **5-Domain Decode Mean** | — | 170.3 tok/s | 251.5 tok/s *(1.48×)* | **256.7 tok/s** *(JSON: **281**)* | 256.0 tok/s *(Math: **306**, JSON: **290**, Code: **274**)* |
+  | | **Decode @ 128K Context** | — | 143.9 tok/s | 188.6 tok/s | **199.2 tok/s** | 154.1 tok/s |
+  | | **Decode @ 256K Context** | — | 132.7 tok/s | 178.9 tok/s | **182.7 tok/s** | 142.5 tok/s |
+  | | **Decode @ 512K Context** | — | 125.0 tok/s | **168.9 tok/s** | 167.1 tok/s | 138.1 tok/s |
+  | | **Decode @ 1M Context (`1,039,862` tok)** | — | **107.1 tok/s** *(+31% vs 2.4.1)* | **128.6 tok/s** *(+46% vs 2.4.1)* | **143.7 tok/s** *(6.96 ms/tok)* | **114.4 tok/s** *(+94% vs 2.4.1)* |
+
+### mainlobelabs/mainlobe-rdna  (6491 ch)
+  | A fast inference server for large mixture-of-experts models on two AMD Radeon AI PRO R9700 cards (RDNA 4,
+  | gfx1201), with tensor parallelism across both.
+  | mainlobe-rdna is an unofficial fork of [Radiance] 1.10.0 by Deadcode
+  | six-bit trunk format and Qwen4 support. It is not affiliated with or endorsed by the Radiance project; please report
+  | re-measured on it. Everything Radiance 1.10.0 serves still works; see
+  | Each production container on 2x R9700 at a 210 W power cap, tensor parallel 2, temperature 1.0, 1,024-token
+  | - **Qwen4-35B-A3B, long context:** 57 s to the first token at 510K tokens of prompt, then about 200 tok/s decode;
+  | - **Qwen3.8-Flash-Next at 240 W:** 171 / 434 / 655 (prose) and 243 / 581 / 870 (code). Against stock Radiance 1.10.0
+  | - **Qwen3.8-Flash-Next, prompt reading:** 5,670 tok/s for one 17K-token prompt; 5,482 tok/s for eight 58K-token
+  | ## What is different from Radiance 1.10.0
+  | docker buildx build --build-arg GPU_TARGETS=gfx1201 -t mainlobe-rdna .
+  | -e RADIANCE_ML_HIST_MASK=1 -e RADIANCE_ML_NO_XPREFETCH=1 -e RADIANCE_DRAFT_SELECT=1 -e RADIANCE_VERIFY_FAST=1 \
+  | -e RADIANCE_TUNE=sample_topk:sel=1 -e RADIANCE_MOE_FUSED=1 -e RADIANCE_MOE_PERSIST=2 -e RADIANCE_MOE_PROT=1 \
+  | -e RADIANCE_HC_AUTO=1 -e RADIANCE_HC_LATE_NORM=1 -e RADIANCE_AR_ONEREAD=1 \
+
+### midas-llm-research/dynadflash  (3872 ch)
+  | DFlash takes hidden states from layers 2, 10, 18, 26, and 34 of the target model, concatenates them, and projects them into the draft model.
+  | Our modification keeps the same projection as DFlash but adds a linear gate before it. The gate takes the hidden state from layer 34 and computes five weights, one for each of the selected target laye
+  | We train both models using a frozen Qwen3-8B target and the same 792,000 training examples in the same order. Both use DFlash's original training methodology with a block size of 16.
+  | Training runs for one epoch, consisting of 24,750 updates with a global batch size of 32 on two H100 GPUs. We use 990 warmup steps, a peak learning rate of $6\times10^{-4}$, and cosine learning rate d
+  | For each prompt, we provide the question without its answer. The target model generates the first token, and the draft model predicts the next 15 tokens. We then measure how many tokens match the targ
+  | We also measure decoding throughput using SGLang 0.5.18 on one A100 GPU. We select 24 fixed MetaMathQA prompts and generate 64 tokens per request using greedy decoding.
+  | Mean accepted tokens on 700 math prompts.
+  | | DFlash | 2.98 | -- |
+  | | DynaDFlash | **3.13** | **+5.0%** |
+  | On the 700 math prompts, the dynamic model achieves a mean accepted length of 3.13 tokens, compared to 2.98 for the original DFlash model. This is an improvement of about 5%, or 0.15 additional tokens
+  | Most of this improvement comes from the 647 MetaMathQA prompts, where the dynamic model accepts an additional 0.16 tokens on average. We do not observe an improvement on the smaller set of 53 Orca-Mat
+  | | DFlash | 965.0 | -- |
+  | | DynaDFlash | 1004.5 | +4.1% |
+
+### milkorder/qwen4-35b-prefer-mi50  (4228 ch)
+  | # Qwen4-35B Prefer MI50
+  | **A from-scratch C++/HIP engine for one cheap 2018 AMD card (MI50 32 GB) that beat llama.cpp by nearly 3 minutes on a real coding job.**
+  | No llama.cpp fork. No accuracy hacks. Built in 4 days for **Qwen4-35B-A3B (`UD-Q4_K_XL`)** on a single **`gfx906` MI50 at 180 W**.
+  | - **1.42× faster on a real multi-turn OpenCode Rust job:** Finished in **424 s** vs llama.cpp's **601 s** (`-177 s`, `-29.5%` wall time). Both passed **77/77** `cargo test` checks in one pass. **0** t
+  | - **76.3 tok/s decode at 82,446 tokens of context:** Averaged **77.5 tok/s** over the whole 36-turn job (vs llama.cpp's 71.6 tok/s) and barely slowed down past 82k tokens.
+  | - **1,263 tok/s prefill on a 180 W Vega 20 card:** Beats llama.cpp (`build-906`, HIP + MTP `n=2`) by **+21.7%** at 512 tokens (`1,263` vs `1,038`) and **+11.0%** at 4k (`1,180` vs `1,063`). Cold 4k de
+  | - **Zero-VRAM prefix cache that reused 97.3% of prompt tokens:** 35/35 follow-up turns hit CPU-RAM checkpoints (`~5.8 ms` average restore, `0 B` GPU VRAM).
+  | - **MTP speculative decoding that stays on during sampling:** At `temp=1.0, top_p=0.95, top_k=20`, decode jumped from `57.7 → 75.8 tok/s` at 4k and `43.9 → 72.5 tok/s` at 48k.
+  | - **5.53× faster long-context decode past 32k:** Parallel GPU radix top-k (`k_topk_radix`, 23 VGPRs, 0 extra VRAM) took 48k decode from `14.2 → 78.5 tok/s` (64k runs at `846.6` pp / `71.5` dec).
+  | - **Same accuracy as llama.cpp — proved, not guessed:** Within `±1σ` on PPL and KL divergence (prose + Rust, 16,376 tokens), **324/324** bit-exact decode checks, and **77/77** real Rust tests.
+  | ## Scoreboard vs llama.cpp (`build-906`, HIP + MTP `n=2`, MI50 180 W)
+  | | Metric | llama.cpp | **Qwen4-35B Prefer MI50** |
+  | | OpenCode avg decode / Turn 36 @ 82k ctx | 71.6 tok/s / – | **77.5 / 76.3 tok/s** |
+  | | Cold 512 prefill (greedy, MTP `n=2`) | 1,038 tok/s | **1,263 tok/s (+21.7%)** |
+
+### mxft/lookatmyquant-rdna4  (62638 ch)
+  | # LookAtMyQuant — AMD RDNA 4 (ROCm / HIP) Fork
+  | > **What this is:** A community fork of [ShinMegamiBoson/lookatmyquant] with native **AMD RDNA 4 (`gfx1201`) Wave32 HIP, WMMA, and OCP FP8** kernels for running **`Qwen4-35B-A3B`** (11.8 GB quant + 35
+  | - **RX 9070 / RX 9070 XT (`gfx1201`, 16 GB VRAM) owners** on Linux or Windows + WSL2 who want to run a near-full-precision 35B MoE model locally instead of hitting stock ROCm's ~30–58 tok/s decode, 8-
+  | - **Local coding-agent users** (OpenCode, Claude Code, Codex CLI, etc.) who want a drop-in OpenAI/Anthropic-compatible local server (`lamq serve`) with fast 100k–200k prompt prefill (20–53 s), native 
+  | - **ROCm / HIP kernel developers** looking for practical `gfx1201` reference code: modular Wave32 HIP kernels, `gfx12` hardware WMMA sparse attention, direct `hipBLASLt` strided-batched OCP FP8 E4M3 G
+  | ### RDNA 4 highlights (`RX 9070 XT`, `Qwen4-35B-A3B-11.8GB` + native 3-bit MTP)
+  | - **Decode:** **123–137 tok/s** greedy MTP · **104–113 tok/s** sampled MTP (`temp=1.0, pp=0.8`) · **81–84 tok/s** plain · **78–85 tok/s** at 100k–202k context
+  | - **Prefill:** **20.1 s (4,974 tok/s)** at 100k ctx · **53.3 s (3,790 tok/s)** at 202k ctx (**9.3×** faster than stock ROCm)
+  | - **Memory & load:** **12.35 GB** resident VRAM with MTP loaded (**0.00 MB/turn** leak), **~10 GB** host RSS, **3.6–4.5 s** warm load (**11–13×** faster)
+  | Jump straight to **[AMD RDNA 4 setup, benchmarks & architecture]**, or read the original upstream documentation below.
+  | LookAtMyQuant is a quantization compiler and multi-platform runtime for Apple Silicon (MLX), NVIDIA GPUs (CUDA), AMD RDNA 4 GPUs (ROCm/HIP), and iOS/macOS (Swift). The compiler measures how much compr
+  | The papers, methods, and full results live at [lookatmyquant.com]: [LookAtMyQuant compiler], [LookAtMyQuant 2], [Encyclopedia of LLM homologies], [Sovereign], and [Sentinel]. All published checkpoints
+  | Five quantization tiers of [`Qwen/Qwen4-35B-A3B`] (69.06 GB of transformer weights; 111.04 GB total including the 1.02 GB 16-bit input token embedding and the 40.96 GB 160-million-row Layer-1 n-gram f
+  | - **FullTable edition (`-FullTable` repos or `--full-table` on any Compact repo in `lookatmyquant >= 0.6.2`):** references one shared untouched 40.96 GB 16-bit BF16 n-gram table repo ([`Qwen4-35B-A3B-
+
+### nerdrx/NeuraliX  (9146 ch)
+  | A standalone C++20 inference + serving engine for **Qwen4-35B-A3B** (GGUF), built for **AMD RX 7900 XTX** (`gfx1100`, RDNA3). No llama.cpp dependency at runtime — every kernel is transcribed or design
+  | > **Status**: M1–M5 complete (parser, memory tier, kernel library, CPU graph executor, real-weight forward, full serving layer — 25 test suites, first real chat completion in flight). **M6 integration
+  | - **Correctness first**: every quantization path is bit-exact against llama.cpp's dequantizers (9/9 types verified); every kernel has hand-computed golden tests plus brute-force cross-checks.
+  | │  kernels (M3)     dequant · Gated DeltaNet · QSA/FSA    │
+  | - Quant mix: IQ4_NL embeddings, IQ4_XS/Q4_K/Q8_0/Q6_K/BF16/F32 weights
+  | token → embedding (IQ4_NL) → hc_init (broadcast to 4 streams)
+  | Verified end-to-end: **full 41-block forward on real dequantized weights** produces finite, non-degenerate logits on CPU (`tests/test_real_forward`, ~90 s cold).
+  | ### GPU execution (M6, gfx1100)
+  | - **hip_gemv** — fused GEMV over dequantized weights; bitwise-exact vs an explicit-`fmaf` CPU reference, **4.8–44×** over the CPU twin. Routes the 248K×2048 logits head through a device-resident weigh
+  | - **Fused MoE FFN on the native interleaved-quant layout** — the key finding: `E == QK_K == 256`, so one 256-weight quant block covers **all** experts of one `(i,f)` position, turning routed-expert GE
+  | - Verified live on the real model: `moe_calls=1458, moe_failures=0` — one 435 MB device upload per layer, every call on GPU. End-to-end wall time is still host-bound (KV-cache recompute is the remaini
+  | Requires: C++20 compiler, CMake ≥ 3.20. GPU features (`--gpu-gb`, `--gpu-moe-gb`) need ROCm ≥ 7 and a gfx1100 GPU; the CMake build stays CPU-only and the GPU path is built by a split hipcc/g++ recipe 
+  | | Dequantization (IQ4_NL, IQ4_XS, Q4_K, Q5_K, Q6_K, Q8_0, BF16/F16/F32) | `ggml/src/ggml-quants.c` — bit-exact, 9/9 types |
+  | | BPE tokenizer | Qwen3.5 pre-tokenizer + GPT-2 byte_to_unicode + ignore_merges (llama.cpp transcription; 10/10 golden id-exact vs llama-server `/tokenize`) |
+
+### nerdrx/rdna3-fusions  (4052 ch)
+  | # rdna3-fusions
+  | **Drop-in fused HIP kernels that close the RDNA3 ↔ RDNA4 kernel-library gap for Radiance.**
+  | Radiance's RDNA4 kernel library (`libr4d`) ships **178 op families**; the RDNA3 library
+  | (`libr3d`, the only device lib on gfx110x) ships **69** — and per `docs/KERNELS.md`, libr3d is
+  | *"libhalo's [RDNA3.5 WMMA lib], ported."* That port is thinner: **116 op families exist for RDNA4
+  | but not RDNA3**, and they are not exotic extras — they are single-launch *fusions* written for
+  | The result: a **weaker RDNA4 card outruns a 7900 XTX** on these models — not because of silicon
+  | ops *are* issued on RDNA3, just at RDNA3-grade fusion depth (more launches, less fusion) where
+  | RDNA4 fuses harder.
+  | `qwen4-35b-a3b-uncensored-iq4r-v4` — 35B MoE (256 routed experts, top-8, 3B active), 40 layers,
+  | n-gram table, and an MTP draft head. Served by the `qwen4exp_fp8` architecture plugin. IQ4R =
+  | 4-bit trellis/UTN weights. Measured decode: **~311 tok/s** sustained.
+  | Port the highest-value RDNA4-only fusions to RDNA3 as **drop-in `.so` kernel plugins** that
+  | Radiance loads on gfx1100 without rebuilding the engine (stable C ABI, `docs/PLUGIN.md`). Later,
+
+### nsbradley88/talus-public  (22816 ch)
+  | Talus runs large open-weight language models on one AMD Strix Halo machine (Ryzen AI Max+ 395 with the Radeon 8060S,
+  | gfx1151) with 128 GB of unified memory. It is a Rust host over a library of HIP kernels tuned for that GPU, and it
+  | The current release is **2.0**: a sixth model, Qwen4-35B-A3B, with the DFlash2 drafter by default; images on
+  | 125 to 148 W sustained), end to end through the HTTP server, each model in its shipped configuration.
+  | greedy output with drafts on and off, a 45-minute soak test) ran on both machines: the soaks on the desktop, the others
+  | mostly on our 70 W laptop (HP ZBook Ultra G1a); [docs/RESULTS.md] says where each ran. The two
+  | (not re-measured since). KL and top-1 against Talus's BF16; the `UD-IQ4_XS` row is the shipped default, with the 4-bit
+  | | `UD-IQ4_XS` (shipped default) | 14.3 GB (+2.2 GB W4A4 prompt sidecar) | 0.1187 | 92.2 % | 67.8 | 546 | 13.2 |
+  | Lower KL and higher top-1 = closer to BF16. With the exact int8 prompt path (`TALUS_Q27_W4I=0`, slower prompts)
+  | `UD-IQ4_XS` measures KL 0.0815 on code. `code` is served with speculative decoding as above; `tg32k` here is plain
+  | the same HTTP client and prompts; package power about 117-120 W for every engine):
+  | | | **Talus v0.1.3** on `UD-Q4_K_XL` (the file gufo and tubo use) | 57.5 | 101 | 481 | 36.3 |
+  | | | llama.cpp (our patched build) | 45.5 | 69.2 ¹ | 329 | 32.8 |
+  | | | gufo (`82c62b4`, `UD-Q4_K_XL`) | 48.9 | 72.5 | 572 | 30.2 |
+
+### parth-thakre/exl3-rdna4-recipes  (11060 ch)
+  | # exl3-rdna4-recipes
+  | **The fastest way to run NemoChonk-Nano-95B, Qwen4, Muse-Glimmer-1.5, Qwen3.8, and Inkling locally on a 16 GB AMD RX 9070 XT.**
+  | Native **1M context**, **DFlash2** & adaptive **MTP** speculative decoding, vision, and tool calling — up to **4.82×** faster decode and **3.60×** faster prefill than stock ExLlamaV3.
+  | # Default: Qwen4-35B-A3B (256k, requires 32 GB RAM + SSD)
+  | curl -fL https://raw.githubusercontent.com/parth-thakre/exl3-rdna4-recipes/main/install.sh | bash
+  | Presets: `CTX=1m` (Qwen4 1M) · `MODEL=nemochonk` (95B MoE, 256k) · `MODEL=glimmer` (3.0 bpw, 256k) · `MODEL=glimmer35` (3.5 bpw, 128k) · `MODEL=qwen38` (96k) · `MODEL=inkling` (128k).
+  | Supports **Qwen3.8-27B**, **Muse-Glimmer-1.5** (`3.0 bpw`), and **Inkling 2 Mini** via `/dev/dxg` + `librocdxg`. Run from Windows PowerShell ([WSL2 guide]):
+  | irm https://raw.githubusercontent.com/parth-thakre/exl3-rdna4-recipes/main/install.ps1 | iex
+  | $env:MODEL = "glimmer"; irm https://raw.githubusercontent.com/parth-thakre/exl3-rdna4-recipes/main/install.ps1 | iex
+  | git clone https://github.com/parth-thakre/exl3-rdna4-recipes && cd exl3-rdna4-recipes
+  | setup/build_exllamav3.sh && setup/install_tabby.sh
+  | For NemoChonk-Nano-95B: `setup/download_models.sh nemochonk && serve/run_tabby_nemochonk.sh`. For Muse-Glimmer-1.5: `setup/download_models.sh glimmer && serve/run_tabby_glimmer.sh` (or `glimmer35` + `
+  | Set up https://github.com/parth-thakre/exl3-rdna4-recipes on this machine.
+  | 2. Inspect this machine read-only: OS, GPU/driver, physical RAM (and Windows commit/page file if on Windows), free disk space, and current desktop VRAM usage.
+
+### pedrohrqe/qwen4-local-rx9060xt  (21262 ch)
+  | # Qwen4-35B-A3B local numa RX 9060 XT 16 GB (Radiance)
+  | Scripts e configuração para rodar o **Qwen4-35B-A3B** localmente numa **AMD Radeon RX 9060 XT de 16 GB**, com o motor [Radiance] em Docker.
+  | O resultado é **~145 tok/s com 256K de contexto** numa placa de entrada, com API compatível com a OpenAI e a Anthropic.
+  | | Linux + AMD RDNA4 (RX 9060/9070, R9700) | Radiance em Docker | raiz deste repositório | Testado: ~145 tok/s |
+  | | Windows 11 + AMD RDNA4 | [Brilliance] (Radiance nativo para Windows) | [seção Windows] | Não testado por mim |
+  | | macOS (Apple Silicon), Windows ou Linux com NVIDIA, Intel ou outra AMD | llama.cpp | [`llamacpp/`] | Testado só no Linux (Vulkan): ~35–44 tok/s |
+  | O Radiance é muito mais rápido nesta placa: tem kernels próprios para RDNA4, a quantização IQ4R e o drafter DFlash2. Se você tem uma placa RDNA4, use o Radiance (Linux) ou o Brilliance (Windows).
+  | Velocidade de geração (decode) nesta máquina, por script e opção de início. Medição de 2026-12-14.
+  | ### Radiance (Linux + AMD RDNA4)
+  | | `./start.sh --api --no-images` | IQ4R | não | 256K | 144 |
+  | | `./start.sh --api --no-images 128k` | IQ4R | não | 128K | 143 |
+  | | `./start.sh --api --no-images 64k` | IQ4R | não | 64K | 146 |
+  | | `./start.sh --api --no-images 32k` | IQ4R | não | 32K | 143 |
+  | | `./start.sh --api --no-images 16k` | IQ4R | não | 16K | 149 |
+
+### philemon1977/radiance-gfx906-mi50  (9280 ch)
+  | # Radiance on AMD gfx906 (MI50 / Radeon VII / Radeon Pro VII) — patches, DFlash2 & MTP speculative decoding, Qwen4-35B-A3B recipes
+  | on AMD **gfx906 / Vega 20** GPUs (wave64): **Instinct MI50 / MI60, Radeon VII, and
+  | **DFlash2** speculative decoding, and **MTP** speculative decoding, using
+  | **TheRock ROCm pip wheels** (no `/opt/rocm` install, no Docker gfx906 build).
+  | Search keywords: `Radiance`, `StillDeadcode Radiance`, `AMD MI50`, `MI50 16GB`,
+  | `MI60`, `gfx906`, `Vega 20`, `Radeon VII`, `Radeon Pro VII`, `ROCm`, `TheRock`,
+  | `HIP`, `v20`, `libv20`, `Qwen4-35B-A3B`, `DFlash2`, `MTP`, `speculative decoding`,
+  | Upstream Radiance 2.11.0 does not run cleanly on gfx906 out of the box for this stack.
+  | | [`01-qwen4-mtp-enter-gfx906.patch`] | Adds the missing **gfx906 wave64 `mtp_enter` kernel** to `libv20`, so the Qwen4 MTP head can run (`num-speculative-tokens: 2`). |
+  | | [`02-dflash2-replace-draft-fixes.patch`] | Fixes `rad-convert --replace-draft` on gfx906: skips optional ops that decline on this GPU, and supplies `dflash.draft_head.weight` from `mtp.draft_head.we
+  | | [`patches/`] | The three patches (cleanly apply to Radiance `127f164`) + notes |
+  | | [`scripts/build-gfx906.sh`] | Build with TheRock ROCm pip wheels (`RAD_GPU_TARGETS=gfx906`, tests off) |
+  | | [`scripts/merge-dflash2.sh`] | Merge a DFlash2 safetensors draft into a `.rad` base container |
+  | | [`scripts/radiance-qwen4`] | Start/stop/status/logs helper for the `iq4r`, `iq8r`, `mtp` arms |
+
+### phoenixhaxor/exllamav3-rocm  (31330 ch)
+  | # exllamav3 on AMD RDNA3 (ROCm port)
+  | A ROCm/HIP port of [exllamav3] for RDNA3 GPUs (tested on a
+  | Radeon RX 7900 XTX, gfx1100), with RDNA3-specific kernels for the EXL3 matmul and for decode attention.
+  | It runs Qwen3.8-27B EXL3 with **DFlash2** or **MTP** speculative decoding, **vision**, reasoning and an
+  | **8-bit KV cache at 192K-256K context** on a single 24 GB card, served through a lightly patched
+  | Upstream exllamav3 is CUDA-only: its EXL3 kernels are built on `mma.sync`, `ldmatrix`, `cp.async` and
+  | format unchanged and replaces the pieces that do not map to RDNA3.
+  | The original upstream README is kept as [README.exllamav3.md].
+  | Decode speed, greedy, code-style prompt, 8-bit KV cache (DFlash2 draft KV 4-bit), measured with
+  | | Context | DFlash2 (default) | MTP | No draft |
+  | | 2K | **157 tok/s** | 108 tok/s | 38.5 tok/s |
+  | | 32K | **147 tok/s** | 92 tok/s | 36.3 tok/s |
+  | | 99K | **107 tok/s** | 66-68 tok/s | - |
+  | (No-draft and MTP columns measured before the latest rounds; DFlash2 re-measured with direct tile-word loads.)
+
+### quark-stack/amd-v620-power-limit-llm  (19407 ch)
+  | # Power-capping the AMD Radeon PRO V620 for LLM inference
+  | The Radeon PRO V620 ships with its power limit locked at 250 W: the card's PowerPlay table sets the minimum
+  | and the maximum to the same value, so `power1_cap` can't be lowered. This repository documents:
+  | - a 17-line patch to AMD's ROCm kernel driver (amdgpu-dkms 7.2.3) that lets the limit go down to 120 W on
+  | - power sweeps from 250 W down to 120 W with two models, Qwen4-35B-A3B and Gemma 4 26B-A4B, measuring
+  | - why the daily cap is 180 W rather than 150 W.
+  | - **Generation (decode) is limited by memory bandwidth, not power.** Qwen4 draws only about 195–203 W while
+  | generating, so caps down to 200 W don't slow it at all. At 180 W it loses 1.3%.
+  | - **Prompt processing (prefill) uses the full 250 W** and slows with the cap: about −12% at 180 W and −19% at
+  | 150 W, with the same pattern for both models.
+  | - **Gemma 4 generates at 229–247 W,** so every cap below 250 W slows it, by about 2–3 times as much as
+  | Qwen4: −3.6% at 180 W and −7.5% at 150 W.
+  | - **Energy per generated token** drops by 7% (Qwen4) and 19% (Gemma 4) at 180 W, and by 20% and 29% at 150 W.
+  | - **The cap is accurate:** whenever the card was at its limit, its measured power stayed within 1 W of the cap,
+
+### skyne98/ruquant  (19820 ch)
+  | Quantization research on ggml kernels. Rust host on our llama.cpp fork: W4A4 (int4 weights x int4
+  | Qwen3.8-27B in pure W4A4 with DFlash2 speculative decoding on AMD MI50s (120 t/s on 4×, 93 on one, ROCm 7.12), published at
+  | [raspbfox/Qwen3.8-27B-W4A4-GGUF]. It runs on the mx-llama.cpp
+  | fork at [skyne98/mx-llama.cpp], which is
+  | `patches/mx-llama.cpp-ruquant.patch` on c4d12e2. The long logs are [REPORT-2026-11-02.md]
+  | - **NVIDIA:** the W4A4 matmuls and the 4-bit KV cache's attention run on INT4 tensor cores (Turing, Ampere, Ada),
+  | bit-exact. On an RTX 3090, prefill goes from 329 to 1493 t/s and DFlash2 decode from 81 to 137 t/s.
+  | - **64k context (2026-11-07):** the 4-bit cache's attention on gfx906 runs 4 waves per SIMD and two channels per lane,
+  | and prepares K once per workgroup. On one MI50 a DFlash2 step after a 64k document takes 66-67 ms instead of 72
+  | (f16 cache: 80), decode 28.4 t/s instead of 25.8. At TP4, decode at 64k runs at 54 t/s.
+  | mat-vec at verify width (`ssm_out`, the lm_head) with its activations staged in LDS. DFlash2 on 1 / 2 / 4 MI50s:
+  | 93.3 / 107.4 / 120.5 t/s, against 84.2 / 98.4 / 113.3 in the 2026-11-05 table. A megakernel would not pay on
+  | gfx906: a HIP-graph kernel boundary costs ~1.3 us, a grid barrier no less.
+  | CPU         0.078 ms   107.6 GFLOP/s    30.2 GB/s  reference
+
+### snailbrainx/qwen4-35b-strix-halo  (9868 ch)
+  | # Qwen4-35B-A3B on Strix Halo (gfx1151)
+  | Patched [gufo] build and scripts for [Qwen/Qwen4-35B-A3B] on AMD Strix Halo (`UD-Q4_K_XL-I4R128` + RadixArk DFlash2). At ~135 W: **213 tok/s** lists, **140** code, **84** prose (1 user; stock gufo 0.4
+  | Tested on Ryzen AI Max+ 395 / Radeon 8060S (128 GB LPDDR5X, 16 GB BIOS carve-out), Ubuntu 26.04 (kernel 7.0, `amdgpu.cwsr_enable=0 amdgpu.gttsize=131072 ttm.pages_limit=33554432`), in both `balanced` 
+  | 5 Dec 2026, thinking off, temp 0 (`gufo eval` runs with thinking on). Raw JSON in `results/` (`tools/bench_conc.py`, `tools/bench_ctx.py`, `tools/eval_quality.py`).
+  | **Summary (85 W vs ~135 W vs stock gufo 0.40.0)**
+  | | Metric | Stock gufo 0.40.0 (85 W) | Patched (85 W) | **Patched (~135 W)** |
+  | | `gufo bench` `pp2048` / `pp8192` (tok/s) | - | 2,802 / 2,998 | **3,163 / 3,310** |
+  | | `gufo bench` `tg128` prose (tok/s) | - | 79.1 | **83.8** |
+  | | 1 user decode: lists / code / prose (tok/s) | 53 / 54 / 54 | 213 / 136 / 77 | **213 / 140 / 84** |
+  | | 4 users total: lists / code / prose (tok/s) | - / 114 / 114 | 293 / 187 / 135 | **329 / 200 / 148** |
+  | | Real-world prefill 16k / 64k / 128k (tok/s) | 2,635 / 2,524 / - | 2,630 / 2,703 / 2,623 | **2,937 / 3,005 / 2,866** |
+  | | Decode after 64k context (tok/s) | 48 | 84-199 | **77-201** |
+  | | `gufo eval` 30-Q reasoning median (score) | - | - | **146.1 tok/s (25/30)** |
+  | **Concurrency** (`SESSIONS=4`, 384 tok/user; end-to-end total tok/s with per-user decode in parentheses)
+
+### srgtuszy/ai-rig  (30128 ch)
+  | A from-scratch local AI inference engine and multi-agent server built in pure Rust, custom AMD RDNA 4 GPU kernels, and AMD Zen 4 CPU SIMD. No `llama.cpp`. No Python in the inference path.
+  | General-purpose local engines still hit a wall on a **32 GB GPU + 64 GB RAM** desktop when running models this large. Moving whole layers to CPU is slow, and once a model is bigger than system RAM, re
+  | - **Uses your whole machine in parallel** — Your GPU runs the core model and most frequently used experts, your CPU simultaneously computes medium-traffic experts pinned in DDR5 RAM, and dual NVMe SSD
+  | - **Flips 748B generation from SSD-bound to GPU-compute bound** — Pretraining load-balancing biases (`exp_probs_b`) normally drag low-weight cold SSD experts into every decode step. A fused 1-block GP
+  | - **Preserves precision where quality lives** — Every always-active layer (attention, shared reasoning blocks, vision, and the hottest experts) stays at crisp 8-bit or native RDNA 4 FP8-WMMA 4-bit pre
+  | - **Remembers long contexts across restarts** — Processed conversation history is saved in content-addressed blocks on SSD, so resuming a 16,000+ token coding session takes ~1.5 seconds instead of re-
+  | > **Security & Passkey Auth:** `airig-serve` supports **Passkey-only (WebAuthn / FIDO2)** authentication (`auth_passkey_enabled = true`) and **native SSL/TLS** (`tls_listen = "0.0.0.0:8443"` or HTTPS 
+  | | **Largest frontier model (`748B` MoE, zero pruned experts)** | **`37.7 tokens/s`** (`12/18` lossless parity) &bull; **`47.1 tokens/s`** (`turbo`, `33.6` ``) &bull; **`485 tokens/s`** cold `20.7K` pr
+  | **AMD Radeon AI PRO R9700 (32 GB VRAM)** &bull; **AMD Ryzen 7 7700 (8 cores / 16 threads)** &bull; **64 GB DDR5-6000 RAM** &bull; **2× PCIe 4.0 NVMe SSDs**.
+  | | **Qwen4-35B-A3B** | `35B` (`3B` active) | **`4,020 – 8,919 tok/s`** | **`180.6 – 181.9 tok/s`** solo (`251.3 tok/s` 4-agent swarm) | Instant daily coding & parallel agent swarms |
+  | | **Qwen3.8-Flash-Next** | `~80B+` sparse MoE | **`1,475 tok/s`** | **`72.6 tok/s`** solo (`114.0 tok/s` swarm) | Mid-size MoE exceeding 32 GB VRAM |
+  | | **DeepSeek-V4.1-Flash** *(hardware-tuned + PSR)* | **`748B`** (`552B` MoE + `196B` memory) | **`485 tok/s`** cold `20.7K` (`10,642 eff tok/s` cached) | **`37.7 tok/s`** solo (`12/18` parity) &bull; 
+  | #### Breaking the Single-GPU `748B` NVMe/RAM Wall (`DeepSeek-V4.1-Flash-1214`, All `15,360` Experts Intact)
+  | Even workstations with **503 GiB of 8-channel server RAM and 24 CPU cores** top out around **`~19 tok/s`** single-stream on DeepSeek-V4.1 under exact routing. On a **32 GB R9700 + 64 GB DDR5 + Dual NV
+
+### syhu-cell/radiance  (15499 ch)
+  | # ⚠️ Superseded by upstream Radiance 2.7.0 — use that instead
+  | **Radiance 2.7.0 (2026-12-08) supports RDNA3 natively.** Its `libr3d` now declares what this
+  | (16-row WMMA tiles), `mtp_enter`, plus 28 bf16-KV attention rows that cover the h256 / gqa 8 /
+  | git clone https://codeberg.org/StillDeadcode/radiance   # or download tag v2.7.0
+  | to 5 715 tok/s prefill and 139–165 tok/s decode at 320K. If you are running 2.6.0 and cannot
+  | > **Historical note.** This branch is the RDNA3 (gfx1100) port of Radiance 2.6.0: the tree is upstream 2.6.0 with the
+  | > RDNA3 kernels filled in — everything outside `libr3d/` and `docs/port/` is unchanged.
+  | > **Cloned from** [codeberg.org/StillDeadcode/radiance] at commit `9daa52a9` — upstream **v2.6.0** (tag commit `63965a4e`, 2026-12-05), Apache-2.0, (c) Deadcode and the radiance contributors. `main` n
+  | > *Qwen4-35B-A3B on one RX 7900 XTX: 305K cold prefill 5 715 tok/s, 300K decode 139–165 tok/s, 20.0 GiB VRAM, 327 680 context.*
+  | Its HTTP and WebSocket API speaks OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/images/*`, `/v1/audio/*`, `/v1/videos`, `/v1/realtime`), Anthropic (`/v1/me
+  | - **AMD RDNA4** (`gfx1200`, `gfx1201`, `gfx12-generic`): `libr4d` and `plugin/glm` (EXL3-V3 plugins are maintained out of tree).
+  | - **AMD RDNA3** (`gfx110x`, `gfx11-generic`): `libr3d`.
+  | - **AMD RDNA3.5** (Strix Halo `gfx1151`, `gfx1152`): `libhalo` (WMMA), with `libr3d` behind it.
+  | - **AMD Vega 20** (`gfx906`, Instinct MI50/MI60, Radeon VII): `libv20`, built with `-DRAD_GPU_TARGETS=gfx906`.
+
+### tfagnart/inference-engine-gfx900  (5648 ch)
+  | # inference-engine-gfx900
+  | Moteur d’inférence dédié à Qwen4-35B-A3B sur Debian, pour un Ryzen 5 5600X et une Radeon RX Vega 56 (`gfx900`, 8 Gio). Cible : une requête à la fois, texte ou texte + image.
+  | - `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` — poids ISTA.
+  | - `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf` — table n-gram ISTA Q8_0.
+  | G++ et CMake pour le code C++, SDK HIP compatible `gfx900` pour les kernels de la Vega. Vulkan/RADV sert de référence pour les mesures sur la même carte.
+  | ./build/gfx900-inspect models
+  | cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGFX900_LLAMA_CPP="$HOME/llama.cpp"
+  | cmake --build build --target gfx900-generate
+  | ./build/gfx900-generate -- 'Quelle est la capitale de la France ?'
+  | ./build/gfx900-generate --image document.png -- 'Transcris le texte visible.'
+  | Pour activer les projections IQ3_XXS, la tête Q6_K et la vision Q8_0
+  | sur la Vega, utiliser ggml CPU compilé avec AVX2/FMA et un SDK ROCm
+  | compatible `gfx900`, puis passer `--hip` :
+  | -DGFX900_LLAMA_CPP="$HOME/llama.cpp" -DGFX900_ROCM_SDK="$sdk"
+
+### thefahien/elpis-on-7900xtx  (5714 ch)
+  | This repo runs the "elpis" model pair on an AMD RX 7900 XTX. The pair is Qwen3.8-27B as EXL3 4.00bpw plus a
+  | DFlash2 speculative draft, both by [r0b0tlab]. It uses
+  | [phoenixhaxor/exllamav3-rocm] and its patched TabbyAPI.
+  | - Against llama.cpp on the same card, in one session, with 1024-token greedy replies: about 2.1x on code and 1.8x on
+  | math with thinking off, about 1.5x on code and math with thinking on, and 1.1-1.2x on prose. llama.cpp ran a
+  | Raw data: [`results/7900xtx-exl3rocm_sampled.jsonl`],
+  | about 8% lower (76 -> 70). At T=1.0, thinking-on code and math lose about 10-13%. llama.cpp moves 1-3 tok/s.
+  | - **30-minute soak:** 198 requests, 191k tokens, 0 errors. Peaks: junction 81 °C, memory 95 °C, 334 W. Memory at
+  | - **Context:** 131072 tokens with Q8 KV. Peak VRAM 22.45 GiB at a 122k-token prompt. One needle-in-a-haystack
+  | - **Prefill:** 1100 tok/s on a 51,491-token prompt (1100.9 server-side, 1097 whole-request). Decode after that
+  | prompt: 71.6 tok/s server-side (68.3 whole-request).
+  | - llama.cpp ran `Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf` by ukisai: IQ3_S, about 3.55 bits/weight, MTP draft,
+  | 1 slot. elpis runs 4.00 bpw EXL3. Different weights, different size.
+  | - No 3-bit KV cache on ROCm yet.
+
+### thiefyzheng/scoria  (13590 ch)
+  | A C++/HIP inference engine written from scratch for running **Qwen4-35B-A3B** (`qwen4exp`) on a single **AMD RX 7900 XTX** (`gfx1100`, 24 GiB, Linux + ROCm — no CUDA required).
+  | Inspired by [Basalt], built specifically for RDNA 3 — no FP8/FP4 hardware, just `v_wmma_f32_16x16x16_f16`, 96 MiB Infinity Cache (MALL), and hand-tuned HIP kernels.
+  | | Plain decode (`iq5` stock clock / `g4u5d5` OC) | **~163** / ~174 tok/s | ~94 tok/s (`UD-Q4_K_XL`) |
+  | | Speculative decode (MTP 3, 24-prompt bench) | **~209 tok/s** (190–290 tok/s range) | **~114 tok/s** (91–140 tok/s, `--spec-type draft-mtp`) |
+  | | Prefill — 512 / 2K / 8K / 32K (`--profile iq5`, 262K ctx) | **3,394 / 5,334 / 5,760 / 5,542** tok/s | 2,791 / 3,514 / 3,455 / — tok/s |
+  | | Long-context KV-stream prefill (61K / 131K / 250K) | **5,221 / 4,597 / 3,782** tok/s (MTP 3: 3,126 @ 250K) | — |
+  | | 1M context decode (Host-RAM KV stream) | **74.8 tok/s** (22.3 GiB VRAM, bit-exact) | — |
+  | Key kernel microbenchmarks on `gfx1100` (see [docs/PREFILL-RESULTS.md] for the full breakdown):
+  | | Decode `lm_head` GEMV (`q6g32` default / `i8g64`) | `248320 × 2048` (`M=1`) | **0.427 ms (967 GB/s)** / 0.575 ms (913 GB/s) |
+  | | Prefill dense WMMA (`gemm_i8g64`) | `M=1024, 12288 × 2048` | 714.9 µs (**72.1 TFLOPS**) |
+  | | Prefill Flash-QSA WMMA (`qsa_attn_pf`) | `M=1024, sel=2048` (FP16 / INT8 KV) | 2.60 ms / 2.06 ms per layer |
+  | - **Tuned 5.31 bpw quantization (`--profile iq5`):** `i8g64` dense layers, `q6g32` `lm_head`, f16 hyper-connection `up` weights in layers 0–9, `Q4_K` MTP draft experts, and routed experts in ik_llama.
+  | - **Up to 1M context on 24 GiB + 8K macro-batch prefill:** 64K–128K fits in VRAM with INT8 KV. Above 128K (or with `--kv-stream` / `--profile iq5` / `--profile desktop`), QSA's sparse KV cache streams
+  | - **OpenAI-compatible server, think budgets & SSD prefix cache:** `scoria-serve` + `tools/serve.py` support streaming chat completions, thinking tags, `--think-budget` (and per-request `think_budget`)
+
+### tomatoespotatoes/xvi  (5422 ch)
+  | **xvi** is a native Windows inference engine for **Qwen4 35B A3B** and **Muse Glimmer 1.5 30B** on the Radeon RX 9070 / RX 9070 XT (16 GiB, `gfx1201`). One C11 launcher, one C11 server and hand-tuned 
+  | - **Full 256K context** (270,336-token Q8 KV) on both models, verified to recall exact facts near the start of a 264K-token prompt.
+  | Measured on one RX 9070 XT 16 GiB, Windows 11, Ryzen 7 5700G, 32 GiB RAM, at launcher defaults (256K Q8 context, `mmproj`, vision, DFlash on, chunk 4096 Qwen / 1024 Muse):
+  | | Model | Prefill (16K prompt) | Decode, code (256 tok) | Decode, prose (256 tok) |
+  | | **Qwen4 35B A3B** | **~6,500 t/s** (6,393-6,808 across 6 warm runs; median 6,517 t/s, 2.51 s) | **245-258 t/s** (DFlash) | **113-139 t/s** (DFlash) |
+  | | **Muse Glimmer 1.5 30B** | **~1,950 t/s** (1,945-1,966; 8.42 s) | **145-154 t/s** (DFlash) | **77-87 t/s** (DFlash) |
+  | - Decode without DFlash: Qwen **~152 t/s**, Muse **~50 t/s**.
+  | - 256K Q8 recall (264,670 / 266,198-token prompts): exact `LARCH-7815` on both models. Qwen prefill **4,913 t/s**, Muse same-path run previously **882 t/s** (~5 min prompt at full 256K).
+  | Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf
+  | Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00002-of-00002.gguf
+  | dflash2/qwen4-dflash2-q8_0.gguf
+  | Muse-Glimmer-1.5-30B-IQ3_XXS.gguf
+  | dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+  | 2. Double-click one of the launchers, or from PowerShell:
+
+### twystycz/llama.cpp-beta-wave32  (13220 ch)
+  | Custom AMD RDNA 3 (`gfx1100`) Wave32 ROCm/HIP fork of [llama.cpp] (`756aea7`), tuned for **Qwen4-35B-A3B** (MoE + Gated DeltaNet + QSA) and **Muse Glimmer 1.5 (30B)** + **DFlash-2** on a single **RX 7
+  | ## Baseline vs `v0.7-beta-wave32`
+  | ### Qwen4-35B-A3B (`Q3_K_M`, `PLE` on CPU, `q8_0/q8_0` KV)
+  | *Verified flat vs `v0.6` (`40e6106`) — warm `ABBA` `-ub 512 -r 3`: `pp2048` `3,127.9` vs `3,112.8 tok/s` (`-0.5%`), `tg128` `147.4` vs `146.9 tok/s` (`-0.3%`). Fresh `v0.7` (`2e4016f`) `-b 2048 -ub 20
+  | | Workload | Stock `llama.cpp` (`756aea7`) | `v0.6` (`40e6106`) | `v0.7` (`2e4016f`) | vs Stock |
+  | | **Prefill `pp2048` (`d=0`, `-ub 2048`)** | `2,356.9 tok/s` | `4,498.3 tok/s` | **`4,564.2 tok/s`** *(peak: `4,621.7`)* | **`+93.7%`** (`+96.1%` peak) |
+  | | **Prefill `pp2048` (`64K`, `-ub 2048`)** | `1,034.7 tok/s` | `3,582.2 tok/s` | **`3,582.2 tok/s`** *(flat)* | **`+246.2%`** |
+  | | **Raw Decode `tg128` (`d=0`)** | `113.6 tok/s` | `147.6 tok/s` | **`147.6 tok/s`** *(flat)* | **`+29.9%`** |
+  | | **Long-Context Decode (`64K`)** | — | `116.3 tok/s` | **`116.3 tok/s`** *(flat)* | exact tie |
+  | | **Speculative `draft-mtp` (`n_max=1`, `-n 300`, SPSC)** | `142.5 tok/s` | `183.5 tok/s` (`v0.5` peak: `207.2`) | **`183.5 tok/s`** *(flat)* | **`+28.8%`** (`+45.4%` peak) |
+  | ### Muse Glimmer 1.5 (`30B UD-Q4_K_XL`, `q8_0/q8_0` KV)
+  | *Stock `756aea7` predates Muse Glimmer 1.5. Same-session `v0.6` (`40e6106`) vs `v0.7` (`2e4016f`) A/B below; DFlash-2 headlines always report **`ms/cycle`** alongside `tok/s` so acceptance drift is se
+  | | **Raw Decode `tg128`** *(base `78ef025`: `42.7`)* | `51.5 tok/s` | **`51.5 tok/s`** (`+20.5%` vs base) | flat |
+  | | **Verify Batch `pp8 @ d=32K`** (`-ub 512`, `-r 3`) | `238.34 ± 10.12 tok/s` (`33.57 ms`) | **`243.94 ± 9.27 tok/s`** (`32.79 ms`) | **`+2.4%` (`-0.77 ms`)** |
+
+### victoralcazardev/rx7900xtx-local-llm  (8106 ch)
+  | **360K-context local LLMs on one AMD Radeon RX 7900 XTX (24 GB, gfx1100).** Validated configs, a
+  | **Qwen4-35B-A3B abliterated** (SC117 GSQ-RCO `IQ3_XXS` + MTP, 15.54 GB) on
+  | patches + Spanish/EN/Code draft shortlist, Rust + Vulkan RADV), **360,448 context**, `q8` KV,
+  | | Metric (272 W) | 33K | 259K | 337K |
+  | | Decode, prose / code (tok/s) | **178.9** / 259.5 | **188.4** / 211.1 | **190.3** / 257.8 |
+  | | Prefill, prose / code (tok/s) | **4,119** / 4,274 | **4,349** / 4,342 | **4,221** / 4,247 |
+  | | Coding suite · Spanish RULER (32K–330K) | **6/6** (191 s, 1.64× vs. Avalon) · **80/80** (326 tok/s @ 330K) |
+  | | RAM-protected vision · warm load · free VRAM | **0.75 s** (206 ms encode) · **5.5 s** · **2.52 GiB** |
+  | `draft_vocab_es_q4x.u32`, which the default profile needs beside the binary), or build
+  | and generate the shortlist with `draft_vocab --q4x --size 40960 --prior 24000`
+  | 2. **Model**: the SC117 GGUF, the ISTA `Q8_0` n-gram table and the BF16 `mmproj`, on NVMe (files and
+  | For a ready coding agent with loop breakers, see [`harness/pi/`]. Keep the 272 W cap ([power-cap.md]); more in
+  | - **A bespoke RDNA3 Vulkan engine wins on Qwen4**: hand-tuned Rust + GLSL/SPIR-V kernels deliver
+  | +52–87% decode speed over Avalon ROCm (179–260 tok/s flat to 337K) and ~8× faster load (5.5 s),
+
+### vramcalculator/strata-gfx803  (38350 ch)
+  | # strata-gfx803: Multi-Model Strata + Official Web UI on AMD Polaris (RX 470 / 480 / 570 / 580 / 590)
+  | Run [Strata], the hot-expert MoE inference engine **and its official `0.2.37` web UI**, on an **AMD Radeon RX 580 8 GB**:
+  | a card that Ubuntu's ROCm 7.1 refuses and that Strata does not list. Live-verified with **Qwen 4 35B-A3B**,
+  | **Inkling 2 Mini**, and **Qwen 3.8 Flash-Next** (community verified by `@lazyprogrammerio`), plus an experimental `gfx803` binary for **Qwen 3.6 35B-A3B**.
+  | Sapphire Nitro+ RX 580 8 GB (GDDR5, PCIe 3.0 x16), Ubuntu 26.04. Write-up:
+  | [Strata on RX 580] and
+  | `--kv int8 --prefill 4096`, `STRATA_ARENA_PIN_GIB=none`. Raw logs: `results/0237-native/` (v0.5.0 Strata 0.2.37 + UI),
+  | `results/0230-native/` (v0.2.30 native), `results/gsq-rco-iq3s/` (v0.2.29) and `results/v2-bench/` (v0.2.28).
+  | ## What is new in `v0.5.0`: Strata `v0.2.37` (`strata 0.1.89` + Control `0.1.89` + Official Web UI)
+  | Release `v0.5.0` rebases `strata-gfx803` onto **Strata `v0.2.37`** (Qwen 4 engine `0.1.89`, `strata-q36 0.1.89`, Control `0.1.89`, App `0.2.37`; `strata-inkling 0.1.83`, `strata-flash-next 0.1.85`, an
+  | Same machine, same `GSQ-RCO-IQ3_S` + `blk.40` MTP pack, same CLI flags, **0 SSD reads during decode**, **64/64 exact token parity** at both 32K and 256K (`results/0237-native/SUMMARY.md`):
+  | | Benchmark | Context | `v0.2.35` Slots | `v0.2.37` Slots | `v0.2.35` Decode | `v0.2.37` Decode | `v0.2.35` Prefill | `v0.2.37` Prefill |
+  | | `pel32k_def` (4,096 tok) | 32K | 2,798 | **2,982 (+184)** | 31.53 tok/s | **34.26 tok/s (+8.7%)** | 25.89 | 8.43 (short) |
+  | | `prose1k_98k` (256 tok) | 98K | 2,119 | **3,039 (+920)** | 20.78 tok/s | 16.92 tok/s | 56.90 tok/s | **164.49 tok/s (2.89x)** |
+
+### wiersbitzki/qwen4-35b-loom-rx7900xtx  (21440 ch)
+  | # Qwen4-35B-A3B on AMD Loom (RX 7900 XTX): GSQ IQ3_S with MTP + 700k context
+  | Ready-to-run [Loom] (`hrx-loom` 0.3.0, `loom-serve`) packages for
+  | Qwen4-35B-A3B on one 24 GB Radeon RX 7900 XTX (gfx1100): an OpenAI-compatible chat server with optional image
+  | One bundle, [`bundles/qwen4-35b-loom`], serves either quant (`QUANT=` in `server.conf`):
+  | | `QUANT` | Weights | Context | Decode (thinking on / off) | Prefill (1k–2k / 32k) | Image input |
+  | | `gsq` (default) | ISTA-DASLab GSQ-RCO IQ3_S (16.6 GB, ~3.5 bits/weight) + n-gram table | **700k with MTP**, crash-tested (with images in the chat: ~560k) | 236 / 263 tok/s | 4,160–4,500 / 2,930 tok/
+  | | `iq4xs` | unsloth UD-IQ4_XS (20.5 GB) + n-gram table | 256k with MTP (one crash in testing, see [Limits]); without MTP 512k (text only, crash-tested) | 229 / 248 tok/s | 4,450–4,820 tok/s / – | yes,
+  | Decode speeds use the default sampling (model card values, see [step 6]): median of 24 answers
+  | (6 prompts × 4 seeds, up to 800 tokens). MTP speed depends on the text: 80 % of the answers were between about
+  | 180 and 365 tok/s with thinking off and between about 210 and 270 tok/s with thinking on.
+  | A 4-bit KV cache (~7–8 KB per token) and 8-bit sparse-attention keys make the long context fit. Both quants share
+  | the model's n-gram embedding table: part 2 of unsloth's GGUF (IQ4_NL, 11.5 GB). It is not loaded into VRAM; the
+  | Time: about 30 minutes, most of it the download (16.6 GB + 11.5 GB + 0.9 GB for `QUANT=gsq`).
+  | - AMD Radeon RX 7900 XTX (gfx1100, 24 GB). The model takes almost all of its memory, so nothing else may use
+
+### xxDoman/strata-gfx906  (23663 ch)
+  | # Strata engine for AMD gfx906 — MI50 / MI60 / Radeon VII
+  | **gfx906** cards, with a browser configurator. Published as
+  | [`xxdoman/strata-mi50`]:
+  | `docker pull xxdoman/strata-mi50:latest`.
+  | One image = engine + server + configurator (**:8090**). No model is baked in — models, packs and the MTP
+  | draft live on the host and are mounted. The base is ROCm 7.2.1 with the host's **gfx906 libraries and
+  | rocBLAS kernels** packed in: official ROCm images ship rocBLAS only from gfx1010, so without them these
+  | **Cards:** AMD Instinct **MI50 / MI60** and **Radeon VII** (Vega 20, `gfx906`). The engine binary and its
+  | kernels target gfx906 — for gfx11/gfx12 you need a binary built for that architecture.
+  | `milpster/gfx906-llama-cpp` / `mixa3607/ML-gfx906` are unrelated llama.cpp work. Plain facts for
+  | | Image tag | `xxdoman/strata-mi50:0.2.18.1`, alias `:latest` (7.8 GB) |
+  | | Built from | `xxdoman/strata-mi50:0.2.18` + one file: `/opt/strata/strata-launcher.py` |
+  | Upstream moved prompt processing onto its own kernels: 0.2.14 dropped llama.cpp's prompt path on AMD and
+  | NVIDIA, 0.2.16 removed the ggml MMQ (`mmq::Context::run` is a stub now, `strata_pf_own` does the work),
+
+### yasakani-dev/yasakani  (47042 ch)
+  | * **Opt-In Qwen4 CUDA Dynamic VMM KV & GPU Logit Readout ([#122], `@audreyt`, [python/DYNAMIC_KV.md]; [#137], `@eliask`)**: Adds opt-in `YSKN_Q4_DYNAMIC_KV=1` on-demand CUDA VMM page mapping for RotG4
+  | * **Opt-In VRAM-Aware Vision Auto-Routing & Per-Request HTTP Telemetry ([#127], `@xxPetrouchkaxx`; [#135], `@Uriel6`, resolves [#134])**: Adds opt-in `--vision-fallback-file` (`YSKN_Q4_VISION_FALLBACK
+  | **[Download for Windows (v0.7.8)]** · [Release files & SHA-256] · [Discussions (Q&A & GPU chat)] · [Compare eight engines] · [Quantization & converters (Apache-2.0)] · [Watch an uncut code edit]
+  | All speed figures above were measured on one RTX 5090, one request at a time, thinking off, `--max-ctx 32768`, median of 3 runs (generation tok/s, prompt reading excluded). JSONL edit changes one reco
+  | | **4** | **Qwen3.8-27B Lightweight** | 8.42 GB | 12 GB+ | Mixed 2/3/4-bit quantization built for 12 GB+ RTX cards ([details] · [Hugging Face]) |
+  | | **6** | **Gemma 4 31B (exp.)** | 12.64 GB | 24 GB+ | Google 31B Dense model (3-bit + 1.65 GB draft model, Apache-2.0); text only, one request at a time ([details] · [Hugging Face]) |
+  | | **7** | **Qwen4-35B-A3B Max-Quality v2** | 17.92 GiB | 32 GB | `LNORD K=8` MoE + `Q8_32` Core + `BF16` Idx/PLE, `1M` ctx target ([Hugging Face]) |
+  | | **8** | **Qwen4-35B-A3B High-Quality v2** | 16.59 GiB | 24 GB | Asym `LNORD` MoE (`3.73 bpw`) + `Q8_32` Core + `BF16` Idx/PLE, `1M` ctx target ([Hugging Face]) |
+  | | **9** | **Qwen4-35B-A3B Quality v2 [Rec.]** | 14.59 GiB | 16 GB | Asym `LNORD` MoE (`3.20 bpw`) + `Q8_32` Core + `BF16` Idx/PLE, `64K` ctx target ([Hugging Face]) |
+  | | **10** | **Qwen4-35B-A3B Speed-Light v2** | 10.84 GiB | 12 GB | Asym `LNORD` MoE (`2.20 bpw`) + `Q8_32` Core + `BF16` Idx/PLE, `32K` ctx target ([Hugging Face]) |
+  | Qwen4-35B-A3B v2 tiers share host-RAM PLE sidecars (`qwen4.ple4` `9.84 GiB` or `qwen4.ple8` `19.07 GiB`, or `--ple-mode mmap` on lower-RAM PCs), `q4_dflash2_q8.yskn` (`0.43 GiB`), and on-demand `qwen4
+  | | **Community-reported on physical hardware** | AMD Radeon AI PRO R9700 (`gfx1201`, ROCm 7.14) · RX 9070 XT (`gfx1201`) · RX 9060 XT (`gfx1200`) · Radeon 8060S (`gfx1151`) · NVIDIA RTX 3090 / 3090 Ti 
+  | | **Developer cross-build / ISA / ASan audited only** | WSL Linux CUDA ASan/LSan (all 4 engines + `src/mistral5/tests/test_window.cpp` ASan/UBSan) · ROCm 6.4.1 HIP (`gfx1201` / `gfx1100`, Wave32 & LDS
+  | | **Not yet physically verified by developer** | RTX 30 / 40 series · physical 2-GPU `TP=2` rigs · V100 (`sm_70`) · AMD Radeon / APU · Vulkan GPUs (incl. `--vision-backend vk-mtmd`) · RTX / DGX Spark 
+
+### yoboyong/qwen4-7900xtx  (5462 ch)
+  | 在 **Windows 11 · Radeon RX 7900 XTX 24 GB · 32 GB 内存** 上，用 AMD HIP 跑 Unsloth UD-IQ4_XS 量化版。网页可以直接聊天、发图片、看输出 token 数和显存。DeepSeek Harness（DSH）通过同一个本机 API 调用千问。无需安装 Ollama。
+  | > **源码包不含千问模型。** 安装脚本会从上游下载约 33.31 GB 文件。两个分片、投影层、转换权重和推理引擎只保存在安装电脑上。准备一块至少有 65 GiB 空余空间的 SSD。
+  | | 预热后 8 次短请求，中文与 Python | 中位数 **131.8 token/s** | 0.220–0.275 秒 |
+  | | 130,926 token 长文，输出 320 token | **106.7 token/s** | 68.24 秒 |
+  | 短请求速度为 112.7–157.5 token/s。这里统计单路生成，不含加载和读取输入耗时。长文要先读完输入，显存压力、思考模式和任务类型也会影响速度。**无法保证每次都有 100 token/s。** [查看全部测试题、参数和结果]。
+  | - **显卡**　RX 7900 XTX 24 GB，架构 RDNA 3，设备代号 `gfx1100`。本项目的显卡识别和显存监控针对这张卡。安装 [AMD Adrenalin 驱动]，无需另装 ROCm SDK。
+  | - **系统**　Windows 11 x64，实测 Ryzen 7 9700X、32 GB 内存、NVMe SSD。保持系统管理的分页文件。首次运行前关闭大型游戏和其他本地模型，给显存留出空间。
+  | - **工具**　安装 [Python 3.13 x64]，让 `python --version` 能显示版本。控制台和安装脚本只用标准库，转换工具使用 Strata 自带的 Python。浏览器可用 Edge。
+  | 把 ZIP 解压到一个新目录，确保 `D:\ai\qwen4-7900xtx\app.py` 存在。不要覆盖已有部署。打开 PowerShell，运行以下命令。各步骤可以分开执行。
+  | | 千问分片 1/2 | 20.52 GB | [ModelScope] · [Hugging Face] | `models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` |
+  | | 千问分片 2/2 | 11.52 GB | [ModelScope] · [Hugging Face] | `models/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf` |
+  | | Strata 控制包 | 0.064 GB | [GitHub] | `.downloads/strata-control-0.1.83-windows-x86_64.zip` |
+  | | AMD HIP · RDNA3 | 0.277 GB | [GitHub] | `.downloads/strata-q4-lite-0.1.83-windows-x86_64-hip-rdna3.tar.gz` |
+  | | llama.cpp Vulkan | 0.031 GB | [GitHub] | `.downloads/llama-b13368-bin-win-vulkan-x64.zip` |
+
+### yoruraven/rx7900xtx-qwen4-strata-rdna3-recipe  (12813 ch)
+  | # rx7900xtx-qwen4-strata-rdna3-recipe
+  | Measured local LLM inference on a single RX 7900 XTX 24GB (RDNA3) running Qwen4-35B-A3B: Strata-rdna3 + UD-IQ4_XS + DFlash2 speculative decoding, 262K context.
+  | **Prefill ~5,400 tok/s · Decode ~267 tok/s (EN/CODE mean) · 262K ctx** (800-token decode, mean of two runs, ±10% single-run variance)
+  | Prefill is the standout number here: a ~9.4K-token prompt is ingested in about 1.7 seconds. That is ~1.45× Carnelian's 3,726 tok/s and ahead of Citron's 4,101 on the same card — and with speculation o
+  | > **TL;DR:** A measured setup for [`Qwen4-35B-A3B`] (abliterated `UD-IQ4_XS` + [`DFlash2`] `zh60k` draft) on a single RX 7900 XTX 24GB using [`Strata-rdna3`]. Prefill runs at ~5,400 tok/s (~9.4K promp
+  | An ordinary desktop with one RX 7900 XTX in it, keeping this 35B MoE model (about 3B active per token) resident in VRAM as a local inference service.
+  | This repo is the record of one evening of engine selection, parameter sweeping, and settling on a final config (2026-12-20): why `UD-IQ4_XS` over `Q4_K_S`, which speculative-decoding knobs actually ma
+  | To be clear, **this is not the inference engine itself**. The engine is [`nicejunjie/Strata-rdna3`] (an RDNA3 fork of [`Niko1221/Strata`]; measured on commit `7f59195`). What's here is the tuned confi
+  | Conditions: single RX 7900 XTX 24GB, context set to `262144`. EN / ZH / CODE prompts each decode 800 tokens; prefill uses a ~9.4K-token prompt. Final numbers are the mean of two runs — speculative acc
+  | | **Strata-rdna3 final** (UD-IQ4_XS + DFlash2 zh60k, spec8 / conf 0.65) | **~206** | **~168** | **~328** | **~5,400** |
+  | | Strata-rdna3, no speculation | 134.7 | 132.9 | 138.8 | 6,361 |
+  | | Citron Q4_K_S + DFlash2 | 178 | 146 | 288 | 4,101 |
+  | | Carnelian MTP | 148.5 | 113.7 | 210.4 | 3,726 |
+  | All units are `tok/s`. The ~267 in the header is the mean of EN (~206) and CODE (~328) only — ZH is not in it; all three raw numbers are in the table above.
+
+### znwang-gpu/hip-rdna  (17347 ch)
+  | High-bandwidth Wave32 HIP operators specifically engineered for consumer & workstation **AMD RDNA GPUs** (RDNA3 `gfx1100`, RDNA3.5 `gfx1151`, RDNA4 `gfx1201`).
+  | Official ROCm operator libraries (`AITER`, Composable Kernel, `hipBLASLt` tuning tables) are heavily optimized for datacenter CDNA GPUs (MI300X/MI350X), leaving consumer RDNA GPUs severely under-utili
+  | ## Highlights (AMD Radeon RX 7900 XTX, 960 GB/s GDDR6)
+  | - **Consumer Dual-GPU Zero-Copy Southbridge PCIe AllReduce (`hip_rdna.comm`, No P2P / PCIe 3.0 x4)**:
+  | - Cuts 4 KB Decode AllReduce across a `3.3 GB/s` non-P2P Southbridge PCIe Gen3 x4 link from **`295.1 us → 10.0 us` (`29.4x` faster)** — all 80 AllReduces across 40 layers take just **`0.80 ms/tok`**.
+  | - Sustains **`1,575 GB/s` (`1.78x`)** on 32B BF16 FFN and **`1,312 GB/s` (`1.74x`)** on 70B W4A16 FFN across dual RX 7900 XTXs (with GPU 1 on the Southbridge!).
+  | - **`Qwen4-35B-A3B` (56B Total: 35B MoE + 38.15 GiB PLE) in Pure PyTorch (`10.01 → 121.41 tok/s`, `12.13x`)**:
+  | - **Single 24 GB RX 7900 XTX**: streams official BF16 safetensors into **19.3 GiB VRAM** (+ 38.15 GiB PLE in host RAM) and reaches **`67.57 tok/s`** (`14.80 ms/tok`) via W4A16 MoE + Wave32 GatedDeltaN
+  | - **Dual RX 7900 XTX TP=2 + Native 1-Layer MTP (`K=2`, 77.3% accept rate, O(1) state rollback)**: reaches **`121.41 tok/s`** (`8.24 ms/tok`, **100% bit-identical greedy output**), with zero `llama.cpp
+  | - **Fused Top-8 W4A16 MoE**: **60.6x** (`M=1`, 40 layers in **1.99 ms**) to **153.2x** (`M=8`, **807 GB/s**) faster than HuggingFace's BF16 loop.
+  | - **Wave32 GatedDeltaNet**: `DeltaRule` **15.9x** (`450.5 → 28.3 us`, `max_err=0.0`), `Conv1dUpdate` **6.7x** (`180.7 → 26.8 us`), plus fused single-pass multi-step `gated_delta_rule_verify` & `causal
+  | - **16-bit Fused**: `31.9 → 52.8 tok/s` (**1.66x**, lossless 16-bit)
+  | - **W4A16 Fused**: `31.9 → 109.5 tok/s` (**3.44x** speedup, VRAM `14.27 → 5.47 GiB`, quantized on GPU in `0.85s`)
+  | - **Pure Eager `model.generate()`** (no HIP Graph): `31.0 → 67.5 tok/s` (**2.18x**)
