@@ -252,8 +252,9 @@ __global__ __launch_bounds__(kThreads) void qsa_score_kernel(
  * One form for all batch sizes also keeps a score a function of its query: the two forms sum in
  * different orders and differ in the last bit (rel_l2 ~4e-8), which could flip an exact tie.
  *
- * One wave owns 16 query rows (in registers: HEADS x 8 fragments, 128 VGPRs at four heads) and a
- * range of `tpw` block tiles, each one page-id read and eight fragment loads. A workgroup is four
+ * One wave owns 16 query rows (re-read per head per tile from cache -- eight fragments = 64 VGPRs
+ * resident at a time, never all four heads) and a range of `tpw` block tiles, each one page-id
+ * read and eight fragment loads. A workgroup is four
  * waves on consecutive block ranges of the same query rows, sharing them through the WGP cache.
  * No LDS, no barrier. A tile with rows of two sequences is scored per sequence, as in the scalar
  * form (decode rows next to a prefill chunk). */
@@ -261,7 +262,7 @@ constexpr int kMxWaves = 4;     // waves a workgroup, each on its own block rang
 constexpr int kMxQ     = 16;    // query rows a wave: the WMMA tile's N
 constexpr int kMxKS    = 8;     // 16-wide K steps: n = 128, the only width this form is built for
 /* Target grid size in waves for sizing a wave's block range: a couple of rounds of resident
- * capacity (64 CUs x 4 SIMDs x ~6 waves at this form's register count) ... */
+ * capacity (64 CUs x 4 SIMDs x ~6-8 waves at this form's register count) ... */
 constexpr long long kMxWavesTarget = 4096;
 /* ... and at least this many tiles per wave, since loading the 16 query rows (16 KiB at four
  * heads) would otherwise dominate. */
@@ -286,21 +287,16 @@ __device__ __forceinline__ void qsa_score_mx_kernel_body(
     if (m0 >= M || wb0 >= nb) return;       /* wave-uniform, and nothing below synchronises */
     const float inv = rsqrtf((float)(kMxKS * 16));
 
-    /* B operand: query row `col` of the tile, every head and K step. A row past the batch reads
-     * the last row and is never stored. */
-    v16bf qf[PLANE ? 1 : HEADS][kMxKS];
-    {
-        const int qr = m0 + col < M ? m0 + col : M - 1;
-        /* gfx1151: the lane holds the whole 16-wide k run, so there is no half-wave k term
-         * (libhalo/halo_wmma.h). */
-        const int hq = PLANE ? (int)blockIdx.z : 0;
-        const unsigned short* qp = q + (size_t)qr * q_ld
-                                 + (PLANE ? (size_t)hq * kMxKS * 16 : 0);
-#pragma unroll
-        for (int h = 0; h < (PLANE ? 1 : HEADS); ++h)
-#pragma unroll
-            for (int ks = 0; ks < kMxKS; ++ks) qf[h][ks] = fragP(qp + h * kMxKS * 16 + ks * 16);
-    }
+    /* Query row `col` of this wave's tile. A row past the batch reads the last row and is never
+     * stored. The query fragments themselves load per head INSIDE the tile loop (qfh below):
+     * hoisting all four heads is 32 fragments = 256 VGPRs live across every tile, which is what
+     * spills this kernel (audit B, 2026-12-23: 256 VGPR / 116 spill / 468 B private segment --
+     * demand qf 256 + kf 64 + acc 32 + pointers ~ 372 against a 256 cap). Per-head residency
+     * peaks near 180-240 VGPR (8 waves/SIMD instead of 6) and the reload is cache-fed: the whole
+     * q is M * HEADS * 128 * 2 bytes -- 8 KiB at decode M=8, 2 MiB at the widest prefill chunk,
+     * both inside L2. Bit-identical to the hoisted form: each acc[h] still accumulates its eight
+     * ks steps in order and the store still sums the heads 0..3 in order. */
+    const int qr = m0 + col < M ? m0 + col : M - 1;
 
     if (nseq <= 0) return;
     const int mlim = m0 + kMxQ < M ? m0 + kMxQ : M;
@@ -339,13 +335,19 @@ __device__ __forceinline__ void qsa_score_mx_kernel_body(
 
             v8f acc[PLANE ? 1 : HEADS];
 #pragma unroll
-            for (int h = 0; h < (PLANE ? 1 : HEADS); ++h)
+            for (int h = 0; h < (PLANE ? 1 : HEADS); ++h) {
+                /* gfx1151: the lane holds the whole 16-wide k run, so there is no half-wave k
+                 * term (libhalo/halo_wmma.h). One head's eight fragments (64 VGPRs) at a time. */
+                const unsigned short* qp = q + (size_t)qr * q_ld
+                                         + (size_t)(PLANE ? (int)blockIdx.z : h) * kMxKS * 16;
+                v16bf qfh[kMxKS];
+#pragma unroll
+                for (int ks = 0; ks < kMxKS; ++ks) qfh[ks] = fragP(qp + ks * 16);
 #pragma unroll
                 for (int e = 0; e < 8; ++e) acc[h][e] = 0.0f;
 #pragma unroll
-            for (int ks = 0; ks < kMxKS; ++ks)
-#pragma unroll
-                for (int h = 0; h < (PLANE ? 1 : HEADS); ++h) acc[h] = mma(kf[ks], qf[h][ks], acc[h]);
+                for (int ks = 0; ks < kMxKS; ++ks) acc[h] = mma(kf[ks], qfh[ks], acc[h]);
+            }
 
             /* D[block][query]: this lane holds query `col` against blocks b0 + 2*e + half on
              * gfx1151 (D[2*e + (lane>>4)][lane & 15], halo_wmma.h) -- the even (or odd) blocks

@@ -220,7 +220,8 @@ decode GEMM 访问模式 435 GB/s（one-lane-row），合并后 827 GB/s
 8K decode 总时长     6185 ms / 374 步
   moe_gemm_q        23.1%   M 不进成本函数
   gemm_nt_q         21.9%   decode 是 barrier 等待 2.4x，prefill 是带宽 527 GB/s
-  hc_write_read     10.4%   2 个 launch，主体是 4.2 M MAC
+  hc_write_read     10.4%   3 个 launch（normdec/down/upmix，write 折进 normdec，
+                            r3dh_hc_read.hip:2077），主体是 4.2 M MAC
 ```
 
 ## 编码与格式
