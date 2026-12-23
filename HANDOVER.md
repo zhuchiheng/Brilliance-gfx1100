@@ -69,10 +69,11 @@
 | ② | prologue fusion 12→4 | **已落地** = wpt（work+bkey+tail 三件→1），`r3d_rows.cpp:3189` 注册 + `RAD_QSA_WPT` 门（`rad_qsa.h:293-296`）；§317 同二进制真 A/B = **+0.5%（噪声）**。 |
 | ③ | FWHT 低 bit | **基础设施已在**：`fwht128` encoding、had_quant_act_i8g/fp8、旋转 i4r/i6r KV、`v20_iqr.h:156` 旋转 signed quants B∈{2,3,4}。**开放的是采纳**：u2/u3 改旋转码 = 容器重转 + KLD（质量杠杆）。 |
 | ④ | radix/invariant top-k | **已确定**：qsa_select tie 按 block 序发射（`avx_qsa.cpp:441-474`）+ 每 block 一个 order key（:14）+ -INFINITY 填充（:211-214）。 |
-| ⑤ | A/B mx1h 分形 vs QSAQUAD | 探针产物在（`deploy/windows-launchers/probe/qsa_score_probe.{hip,exe}`）；§320 = thread-core 逐位等价、decode M=4 **1.44×**；§317 = wpt +0.5%。**开放的是决策**。 |
+| ⑤ | A/B mx1h 分形 vs QSAQUAD | **已判决（§324）**：QSAQUAD（scalar reduce-SCATTER）decode M=4 比 mx1h 慢 4.3×、比 mx 慢 3.3×，**出局**（它的 +1.6–2.2% 是相对 Strata 自家 baseline，不是相对 WMMA）。mx1h+reduce = M≤4 赢家（1.30× vs mx，0/256 bitwise 等价），M=8/prefill 输 ⇒ land 规则 = M≤4&&n==128&&heads==4。**mx1h 尚未 land**（生产 mx = HEADS=4，无 head-split）；land 需 HEADS=1 写 plane + reduce kernel + plane scratch + 停引擎重编，边际 +0.8~1.1% 但 bitwise 安全。 |
 | ⑥ | a935 bkey_tail 移植 | **已完成**（`7b2fafd`）+ 已测（§317 +0.5% 噪声）。 |
 
-⇒ **kernel 家族没有大杠杆了。** 真正开放：⑤ 的 A/B 决策、③ 的 FWHT 采纳（质量），以及下面旧账。
+⇒ **kernel 家族没有大杠杆了。** ⑤ 已判决（§324：QSAQUAD 出局、mx1h = M≤4 赢家、尚未 land）。
+真正开放：**③ 的 FWHT 采纳（质量）**、mx1h 是否 land（边际 +0.8~1.1%，bitwise 安全）、以及下面旧账。
 旧账：docs §302 未写 · C8 `--draft-depth-load` 是否绕开 max-num-seqs=1 · `ngroup = 1` 移植后实测接受率 ·
 Strata-rdna3 两条 Windows 修复待推 origin · llama.cpp q4_0 issue + PR #35400 评论。
 
