@@ -4609,7 +4609,7 @@ ROW_DEV_NOTUNE("qsa_score_bf16", "qsa_score", "attn",
     "the QSA indexer's block score: relu per (block, head), summed over heads, over 1/sqrt(n)",
     "n a multiple of 32 up to 256, at most 8 heads, any block count and any M",
     "bf16 queries and block keys, an i32 page-id table, f32 scores; a negative table entry scores -inf and not zero",
-    HALO_PRIO_ONLY, cQsaScore, halo_rad_qsa_score, nullptr, nullptr, nullptr, halo_shape_qsa_score),
+    HALO_PRIO_ONLY, cQsaScore, halo_rad_qsa_score, halo_qsa_score_scratch, nullptr, nullptr, halo_shape_qsa_score),
 
 /* The only query-independent piece of QSA, hence a kernel of its own: a block key is fixed once
  * its tokens exist, so it is built when the last arrives and read by every later query. */
