@@ -1888,7 +1888,9 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
         }
     }
     if (o.on_wire) RAD_ARCH_TRY(o.on_wire(b, dg, qr, sr, *df, dw, o.on_wire_ctx));
-    dw.dlog    = decl_b(b, nm.f("df_dlog"), df->w_thead ? RAD_F32 : dg.act_dtype,
+    /* df->w_thead only lands inside declare() below; with head_w set (our wiring reuses the
+     * target head) dlog must be f32 here already -- logits_gemm's entry refuses bf16 out. */
+    dw.dlog    = decl_b(b, nm.f("df_dlog"), (df->w_thead || o.head_w) ? RAD_F32 : dg.act_dtype,
                         {sr, Dflash2::head_rows(dg)});
 
     const int64_t tw = df->w_lm ? df->top_w : dc.sel_topk;
