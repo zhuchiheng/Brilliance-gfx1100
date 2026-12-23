@@ -288,14 +288,15 @@ __device__ __forceinline__ void qsa_score_mx_kernel_body(
     const float inv = rsqrtf((float)(kMxKS * 16));
 
     /* Query row `col` of this wave's tile. A row past the batch reads the last row and is never
-     * stored. The query fragments themselves load per head INSIDE the tile loop (qfh below):
-     * hoisting all four heads is 32 fragments = 256 VGPRs live across every tile, which is what
-     * spills this kernel (audit B, 2026-12-23: 256 VGPR / 116 spill / 468 B private segment --
-     * demand qf 256 + kf 64 + acc 32 + pointers ~ 372 against a 256 cap). Per-head residency
-     * peaks near 180-240 VGPR (8 waves/SIMD instead of 6) and the reload is cache-fed: the whole
-     * q is M * HEADS * 128 * 2 bytes -- 8 KiB at decode M=8, 2 MiB at the widest prefill chunk,
-     * both inside L2. Bit-identical to the hoisted form: each acc[h] still accumulates its eight
-     * ks steps in order and the store still sums the heads 0..3 in order. */
+     * stored. The query fragments load one head at a time INSIDE the tile loop (qfh below), and
+     * the head loop runs #pragma unroll 1: with the loop unrolled clang lifted every head's
+     * fragments in front of the tile loop anyway -- 32 fragments = 256 VGPRs, which is what
+     * spilled this kernel (audit B, 2026-12-23: 256 VGPR / 116 spill / 468 B private segment).
+     * Same fix and lesson as r3d_mhc.hip:304. Residency peaks near 180-200 VGPR (8+ waves/SIMD
+     * instead of 6) and the reload is cache-fed: the whole q is M * HEADS * 128 * 2 bytes --
+     * 8 KiB at decode M=8, 2 MiB at the widest prefill chunk, both inside L2. Bit-identical to
+     * the hoisted form: each head still accumulates its eight ks steps in order, and tot keeps
+     * the store's own head order (0.0f start, heads 0..3 -- relu output is never -0). */
     const int qr = m0 + col < M ? m0 + col : M - 1;
 
     if (nseq <= 0) return;
@@ -333,20 +334,25 @@ __device__ __forceinline__ void qsa_score_mx_kernel_body(
             /* Which of the tile's sixteen blocks have no page: lanes 0-15 each read one. */
             const unsigned absent = (unsigned)__ballot(pg < 0) & 0xFFFFu;
 
-            v8f acc[PLANE ? 1 : HEADS];
+            v8f tot;
 #pragma unroll
+            for (int e = 0; e < 8; ++e) tot[e] = 0.0f;
+#pragma unroll 1   /* keeps the spill away: unrolled, all four heads' fragments go resident */
             for (int h = 0; h < (PLANE ? 1 : HEADS); ++h) {
                 /* gfx1151: the lane holds the whole 16-wide k run, so there is no half-wave k
-                 * term (libhalo/halo_wmma.h). One head's eight fragments (64 VGPRs) at a time. */
+                 * term (libhalo/halo_wmma.h). One head's eight fragments (64 VGPRs) live here. */
                 const unsigned short* qp = q + (size_t)qr * q_ld
                                          + (size_t)(PLANE ? (int)blockIdx.z : h) * kMxKS * 16;
                 v16bf qfh[kMxKS];
 #pragma unroll
                 for (int ks = 0; ks < kMxKS; ++ks) qfh[ks] = fragP(qp + ks * 16);
+                v8f acc;
 #pragma unroll
-                for (int e = 0; e < 8; ++e) acc[h][e] = 0.0f;
+                for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
 #pragma unroll
-                for (int ks = 0; ks < kMxKS; ++ks) acc[h] = mma(kf[ks], qfh[ks], acc[h]);
+                for (int ks = 0; ks < kMxKS; ++ks) acc = mma(kf[ks], qfh[ks], acc);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) tot[e] = tot[e] + fmaxf(acc[e], 0.0f);
             }
 
             /* D[block][query]: this lane holds query `col` against blocks b0 + 2*e + half on
@@ -364,12 +370,9 @@ __device__ __forceinline__ void qsa_score_mx_kernel_body(
                 if (PLANE) {
                     /* relu only: the head sum and the scale happen in the reduce, in head order,
                      * so the bits equal the fused form's. */
-                    op[bb] = ((absent >> bb) & 1u) ? -INFINITY : fmaxf(acc[0][e], 0.0f);
+                    op[bb] = ((absent >> bb) & 1u) ? -INFINITY : tot[e];
                 } else {
-                    float s = 0.0f;
-#pragma unroll
-                    for (int h = 0; h < HEADS; ++h) s += fmaxf(acc[h][e], 0.0f);
-                    op[bb] = ((absent >> bb) & 1u) ? -INFINITY : s * inv;
+                    op[bb] = ((absent >> bb) & 1u) ? -INFINITY : tot[e] * inv;
                 }
             }
         }
