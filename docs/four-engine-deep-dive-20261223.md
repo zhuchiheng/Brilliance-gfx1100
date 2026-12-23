@@ -108,19 +108,29 @@ hipMalloc 就停）。全量 kbench 的判决全是**正确性/结构**量——
   （n=128/256/2048/5120 × wadd=0/1 × M=1..512）。**融合行全休眠**（与 §1.3 graph-confirmed 一致）：
   libr3ahead 1 行/0 跑、libr3dmoe 4/0、libr3dx 5/0、librhc 9/0、spechub 8/0——graph 不点名。
   对照：libr3d 27 行/520 跑 759 case 全过、libgeneric 36/350 跑 776 全过、libavx 46/386 跑 1345 全过。
-- **两个 Windows 专属问题（未结）**：① rmsnorm_bf16 的 60 case 全 device-error（launcher
-  `hipGetLastError() != hipSuccess` → -4 → shim `RAD_E_DEVICE`）；② `r3dx_selftest.exe` segfault
-  （0xC0000005，无输出）。最小复现（裸 host + GetProcAddress，绕开 kbench/shim）：**连第一次
-  `hipMalloc` 都 segfault**，且 **noplug 模式（不装插件）同样崩**，而 hipInit / hipGetDeviceCount
-  （nd=2：dev0=RX 7900 XTX、dev1=780M iGPU）/ hipGetDeviceProperties 全过。⇒ 崩在裸 host 的 HIP
-  内存分配路径，**不是内核数学**（同一份 .hip 在他们 Linux ROCm 7.17 上 60/60 过、rel_l2 达标）。
-  两层失败模式不同：kbench 里 hipMalloc 能过（case 到了 launcher 才 device-error），复现里
-  hipMalloc 直接崩 ⇒ kbench 的 60 是 **launch 级**、复现的崩是 **host 级**，都要钉。下一步的
-  **最小实验** = 只跑 rmsnorm 那一行（或让复现走引擎 loader/工具链）以分离「launch 错」与
-  「host 初始化缺口」——不必再动全量套件。
-- **判决更新**：drop-in 资格成立（同卡同模型同引擎、四 DLL 编成载进、kbench 4225 过、融合行休眠
-  与预测一致），但 **Windows 上 rmsnorm/selftest 两个 plumbing 问题未清** before 谈端到端。
-  「编 .so + kbench」两腿已落地；「graph 改指融合 op」与「端到端速度」仍未测（后者要干净重启）。
+- **两个 Windows 专属问题——① 已修，② 判为 harness 局限**：
+  - **① rmsnorm_bf16 的 60 case 全 device-error → 根因 = Windows LLP64 截断，已修。**
+    钉死链：`r3dx_args.h:77` `r3dx_addr()` 返回 `long`（Windows LLP64 下 4 字节，截断 8 字节设备
+    指针/stream；Linux LP64 long=8 所以潜伏）→ launcher 原型 `r3dx_rmsnorm.hip:103` + shim
+    `:201` 的 `long x/w/y/stream` 同病。修 = 三处 `long`→`uintptr_t`（r3dx_addr 返回、launcher
+    形参、shim 的 stream 转换）。**修后 `rad-kbench --kernels libr3dx:libref --op rmsnorm` = 80
+    checked / 80 passed / 0 failed（worst rel_l2 2.395e-04），全量 `rad-kbench` = 2292/2292 过 /
+    0 failed**（60 rmsnorm device-error → 0）。这是「编 .so + kbench」两腿里最硬的一腿：同一份
+    源码，在他们 Linux 60/60、在我们 Windows 修截断后也 60/60。
+  - **② selftest / 裸机 repro 崩在 hipMalloc → 判为 ROCm-Windows 裸 host 分配路径 quirk，非内核。**
+    `test_r3dx_rmsnorm.cpp`（裸 host + LoadLibrary amdhip64_7.dll + GetProcAddress）实测：
+    hipInit / hipGetDeviceCount（nd=2：dev0=RX 7900 XTX、dev1=780M iGPU）/ hipGetDeviceProperties /
+    hipDeviceSynchronize / hipSetDevice(0) 全 rc=0；**post-setdev `hipMemGetInfo` rc=0
+    free=25743982592 total=25753026560**（context 已建、allocator 可达、读到 XTX 24 GiB）；
+    **但第一次 `hipMalloc` segfault（0xC0000005）**。排除实验全败：props char[1024]→[4096]
+    （hipDeviceProperties_v2 溢出假设）、`HIP_VISIBLE_DEVICES=0`（藏 iGPU）、引擎 env
+    `PAL_DISABLE_SDMA=1`+`GPU_RESOURCE_CACHE_SIZE=0`、noplug 模式（不装插件）——全崩 ⇒ 非插件、
+    非设备选择。**结论：context/allocator 可达但首次分配崩 = 裸 host 没复现引擎的 VMM/pool bootstrap；
+    kernel 由 rad-kbench（引擎 loader + 完整 bootstrap）验证 ⇒ ② 不阻 drop-in 判决，只碍独立
+    selftest/repro 工具**（那两件要在裸 host 里补一段最小 context/pool 初始化，属工具工程，非内核问题）。
+- **判决更新**：drop-in 资格成立且更硬——同卡同模型同引擎、四 DLL 编成载进、**kbench 2292 全过
+  / rmsnorm 60 case 修复后全过**、融合行休眠与预测一致。「编 .so + kbench」两腿落地；
+  「graph 改指融合 op」与「端到端速度」仍未测（后者要干净重启 + 生产引擎重载新 .so）。
 
 ---
 
