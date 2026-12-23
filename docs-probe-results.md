@@ -20042,3 +20042,32 @@ draft-step 共享 top-k、和 prefill 的 WMMA 专家路径**。QSA 三件融合
 5. **TopK+page-table transform 融合**（sglang TopK V2）——省一个 launch，小。
 6. hipEngine warp/V-loop、llama.cpp localai patch 0041（RDNA3.5 无 GQA masked FA 走 WMMA）——形状技巧，我们靶不在此。
 **判语：QSA 三件融合在这个谱系里是最小档（≤2%）；真正值得动的是 1 和 2，以及把 FWHT 当低 bit 的质量杠杆。**
+
+## 323. §322 队列逐条最小验证（2026-12-23，用户：「逐个检查以及最小验证」）
+
+六项里**四项已在 HEAD 落地或本就存在**；kernel 家族没有大杠杆。逐条证据：
+
+① **IndexShare = 无对应物**。DFlash2 block drafter 一个 query pass 覆盖整块：
+   `core/engine_draft.cpp:183-184`「the block is one pass」、`:693`「A block drafter's step runs one
+   query pass whatever its rows verify: one 'round'」；draft head 自身无 QSA
+   （`arch/common/rad_block_dflash2.h` 只声明 op_attn/op_qat，:627-632/:1412-1426）；trunk+verify 行
+   同一次 issue 打分（`arch/qwen4exp_fp8/rad_qsa.h:520-555`，「each row is scored and selected as in
+   one pass over the step」）。⇒ sglang 的 −1.9×（draft step 间共享 top-k）在我们这里结构性已存在。
+② **prologue fusion = wpt，已注册+门控**：`libr3d/r3d_rows.cpp:1768` cQsaWorkBkeyTail、`:3189`
+   ROW_DEV_NOTUNE、`r3d_plugin.h:336/:345`、CMakeLists 列单元；门 = `RAD_QSA_WPT`（`rad_qsa.h:293-296`）。
+   §317 同二进制真 A/B = **+0.5%（噪声）** ⇒ §320/§321 的 ≤2% 判决被实证。
+③ **FWHT 基础设施已在**：`abi/rad_encoding.h:64`「fwhtN」transform；had_quant_act_i8g/fp8
+   （`rad_op_schemas.h:996-998`）；旋转 i4r/i6r KV（`abi/rad_kv_i4r.h`，y = H D x / sqrt(HD)）；
+   `libv20/v20_iqr.h:156`「Signed rotated integer quants (kSigned) across B in {2,3,4}」⇒ u2/u3 旋转码
+   能力已在。**开放的是采纳**：u2/u3 档改旋转码 = 容器重转 + KLD，质量杠杆非 kernel。
+④ **tie 已确定**：`libavx/avx_qsa.cpp:14` 每 block 一个 order key（max(score,0) bits+1）；:441-474 tie
+   按 block 序（b 升序）发射；:211-214 absent page 填 -INFINITY。vLLM/sglang 的 tie 不确定性源自
+   smem-atomics top-k，我们不采用该路径。
+⑤ **探针产物在**：`deploy/windows-launchers/probe/qsa_score_probe.{hip,exe}`（重跑可出 prefill 阶梯）。
+   §320 = thread-core 分头平面+有序归约逐位等价、decode M=4 **1.44×**；§317 = wpt +0.5%。开放 = 决策
+   （mx1h 分形 +0.8% vs QSAQUAD 未验证）。
+⑥ **a935 移植已完成**：`7b2fafd`「register RDNA3 fused qsa_work_bkey_tail row + RAD_QSA_WPT A/B gate;
+   317 shows +0.5 pct (noise)」。fork tip 0779d5d 的 .hip（35,046 B）vs HEAD 版（17,129 B）= 移植时重写。
+
+⇒ **修正 §322 第 6 条**「移植 ≈ 半天、死 kernel」：那是 fork（fork-a935 ref）的状态；HEAD 已注册+门控+实测。
+⇒ 真正开放：⑤ 的 A/B 决策、③ 的 FWHT 采纳（质量）、旧账（§302/C8/ngroup=1/Strata-rdna3 推送/llama.cpp issue）。
