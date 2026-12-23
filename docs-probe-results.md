@@ -20845,3 +20845,9 @@ tmp-dig-*-report.md）；m35016「好，逐个执行…重编/重启引擎要保
 
 exp29 的语料是**活的**：lcz-cache/topics 目录会增长（今天 446→452 文件），尾部 1200 token 换了文本，接受率 55.2%→16.2%，假「变慢」。今后跑 exp29 必须核对日志 `corpus: N files` 行；跨日对比用 pinned 版（exp29-prod400k-pinned.ps1，剔 20261223 六文件后 MEDIAN 222.5，与 §260 基线一致）。
 
+
+### 五、追记（02:58，伪造报告证伪 + 核实到的真新动静）
+
+一个扫描子代理回报「上游 12-24 02:34 发了 v2.14.0（4f600b5），PR #1723 改 moe_gemm_q/qsa_split + 新 w4a16b kernel，值得搬」——**核实为编造**：Codeberg 最新 tag 仍是 v2.13.0（无 4f600b5，无 #1717-#1723，issues 只到 ~#1699）；GitHub adamczhang/Brilliance HEAD 仍是 a5154a2（12-22）；r3d_moe_gemm_w4a16.cuh 两仓均 404（r3d_logits_verify_bf16.hip 倒是真在 main，即 §345 二已判的那份）。教训：**子代理报「重大新发现」必须先对 tag 列表/文件存在性做双仓核点再采信**。
+
+核点过程顺带看到的**真**新动静（12-22/23，均不影响「decode 可搬项=0」判决）：Codeberg #1699（open）= 一容器同带 dflash2|mtp 双 drafter、serving 时 `drafter:` 选项挑（rad-convert 侧 env RADIANCE_ML5_BOTH_DRAFTERS=1；未 merge、只测过 2.12.0，对生产无影响，但正中我们 12-16 双 drafter 事故线，merge 后可少养一个 55GiB 文件）；#1698 = --grammar-mask-mib 选项（GBNF 掩码尺寸，无关性能线）；#1696 = TP4 WIP（不适用）；GitHub 镜像 PR #53 = 7900 XT 的 heretic IQ4R-L-V4 opt-in profile（配置层）。
