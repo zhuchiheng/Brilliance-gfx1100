@@ -267,7 +267,12 @@ constexpr long long kMxWavesTarget = 4096;
  * heads) would otherwise dominate. */
 constexpr long long kMxMinTiles    = 4;
 
-template <int HEADS>
+/* PLANE = the mx1h form (docs sec 324): one head per launch (blockIdx.z), writing that head's
+ * relu plane WITHOUT the head sum and WITHOUT the 1/sqrt(n) scale -- `out` is then the plane
+ * slab [4][M][nb] with pitch nb -- and qsa_score_reduce_kernel does the ordered reduce. Bit-
+ * identical to the fused form: the per-head WMMA accumulators are head-private and both forms
+ * add the heads in order 0,1,2,3 (probe memcmp 0/256, probe/qsa_score_probe.hip). */
+template <int HEADS, bool PLANE = false>
 __device__ __forceinline__ void qsa_score_mx_kernel_body(
     const unsigned short* __restrict__ q, const unsigned short* __restrict__ bk,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,
@@ -283,14 +288,16 @@ __device__ __forceinline__ void qsa_score_mx_kernel_body(
 
     /* B operand: query row `col` of the tile, every head and K step. A row past the batch reads
      * the last row and is never stored. */
-    v16bf qf[HEADS][kMxKS];
+    v16bf qf[PLANE ? 1 : HEADS][kMxKS];
     {
         const int qr = m0 + col < M ? m0 + col : M - 1;
         /* gfx1151: the lane holds the whole 16-wide k run, so there is no half-wave k term
          * (libhalo/halo_wmma.h). */
-        const unsigned short* qp = q + (size_t)qr * q_ld;
+        const int hq = PLANE ? (int)blockIdx.z : 0;
+        const unsigned short* qp = q + (size_t)qr * q_ld
+                                 + (PLANE ? (size_t)hq * kMxKS * 16 : 0);
 #pragma unroll
-        for (int h = 0; h < HEADS; ++h)
+        for (int h = 0; h < (PLANE ? 1 : HEADS); ++h)
 #pragma unroll
             for (int ks = 0; ks < kMxKS; ++ks) qf[h][ks] = fragP(qp + h * kMxKS * 16 + ks * 16);
     }
@@ -330,15 +337,15 @@ __device__ __forceinline__ void qsa_score_mx_kernel_body(
             /* Which of the tile's sixteen blocks have no page: lanes 0-15 each read one. */
             const unsigned absent = (unsigned)__ballot(pg < 0) & 0xFFFFu;
 
-            v8f acc[HEADS];
+            v8f acc[PLANE ? 1 : HEADS];
 #pragma unroll
-            for (int h = 0; h < HEADS; ++h)
+            for (int h = 0; h < (PLANE ? 1 : HEADS); ++h)
 #pragma unroll
                 for (int e = 0; e < 8; ++e) acc[h][e] = 0.0f;
 #pragma unroll
             for (int ks = 0; ks < kMxKS; ++ks)
 #pragma unroll
-                for (int h = 0; h < HEADS; ++h) acc[h] = mma(kf[ks], qf[h][ks], acc[h]);
+                for (int h = 0; h < (PLANE ? 1 : HEADS); ++h) acc[h] = mma(kf[ks], qf[h][ks], acc[h]);
 
             /* D[block][query]: this lane holds query `col` against blocks b0 + 2*e + half on
              * gfx1151 (D[2*e + (lane>>4)][lane & 15], halo_wmma.h) -- the even (or odd) blocks
@@ -347,15 +354,21 @@ __device__ __forceinline__ void qsa_score_mx_kernel_body(
              * (out_ld apart), so the vector width buys nothing here. */
             (void)vec;
             if (!live) continue;
-            float* op = out + (size_t)row * out_ld + b0;
+            float* op = out + (PLANE ? ((size_t)(int)blockIdx.z * M + row) : (size_t)row) * out_ld + b0;
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const int bb = 2 * e + half;                 /* the block within the tile */
                 if (b0 + bb >= bend) continue;
-                float s = 0.0f;
+                if (PLANE) {
+                    /* relu only: the head sum and the scale happen in the reduce, in head order,
+                     * so the bits equal the fused form's. */
+                    op[bb] = ((absent >> bb) & 1u) ? -INFINITY : fmaxf(acc[0][e], 0.0f);
+                } else {
+                    float s = 0.0f;
 #pragma unroll
-                for (int h = 0; h < HEADS; ++h) s += fmaxf(acc[h][e], 0.0f);
-                op[bb] = ((absent >> bb) & 1u) ? -INFINITY : s * inv;
+                    for (int h = 0; h < HEADS; ++h) s += fmaxf(acc[h][e], 0.0f);
+                    op[bb] = ((absent >> bb) & 1u) ? -INFINITY : s * inv;
+                }
             }
         }
         m = mend;
@@ -363,7 +376,7 @@ __device__ __forceinline__ void qsa_score_mx_kernel_body(
 }
 
 /* qsa_score_mx_kernel's chained form (halo_chain.h): the body above, bracketed so every block waits once and adds once. */
-template <int HEADS, class CH = HaloUnchained>
+template <int HEADS, class CH = HaloUnchained, bool PLANE = false>
 __global__ __launch_bounds__(kMxWaves * kWave)
 void qsa_score_mx_kernel(
     const unsigned short* __restrict__ q, const unsigned short* __restrict__ bk,
@@ -371,7 +384,33 @@ void qsa_score_mx_kernel(
     const int32_t* __restrict__ nc, float* __restrict__ out,
     int M, int nb, int nseq, int tpw, int q_ld, int bk_ld, int bt_ld, int out_ld, int vec) {
     if (CH::on) halo_chain_wait();
-    qsa_score_mx_kernel_body<HEADS>(q, bk, bt, cu, nc, out, M, nb, nseq, tpw, q_ld, bk_ld, bt_ld, out_ld, vec);
+    qsa_score_mx_kernel_body<HEADS, PLANE>(q, bk, bt, cu, nc, out, M, nb, nseq, tpw, q_ld, bk_ld, bt_ld, out_ld, vec);
+    if (CH::on) halo_chain_done();
+}
+
+/* The mx1h reduce (docs sec 324): out = (((0 + r0) + r1) + r2) + r3) * rsqrtf(n), with the
+ * rsqrtf computed here on the device so the constant bits equal the fused kernel's own; any
+ * plane entry -inf makes the output -inf, as the fused kernel's absent mask does. The planes
+ * hold the per-head relu sums unscaled; the head order is the fused kernel's (probe memcmp
+ * 0/256). grid = (ceil(nb/256), M); the plane head stride is M * nb. */
+template <class CH = HaloUnchained>
+__global__ __launch_bounds__(kThreads)
+void qsa_score_reduce_kernel(
+    const float* __restrict__ plane, float* __restrict__ out,
+    int nb, int out_ld, int n, size_t hstride) {
+    if (CH::on) halo_chain_wait();
+    const int row = (int)blockIdx.y;
+    const int b   = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    if (b < nb) {
+        const float inv = rsqrtf((float)n);
+        const size_t i = (size_t)row * nb + b;
+        const float a = plane[i], c = plane[hstride + i],
+                    d = plane[2 * hstride + i], e = plane[3 * hstride + i];
+        float s;
+        if (a == -INFINITY || c == -INFINITY || d == -INFINITY || e == -INFINITY) s = -INFINITY;
+        else { s = 0.0f; s += a; s += c; s += d; s += e; s *= inv; }
+        out[(size_t)row * out_ld + b] = s;
+    }
     if (CH::on) halo_chain_done();
 }
 
@@ -395,6 +434,16 @@ static int qsa_form_from_env() {
     return cached;
 }
 
+/* Set 0 to keep the fused matrix form at M <= 4: the mx1h split is the default there, and the
+ * switch exists to A/B the two forms on the running engine (docs sec 324). */
+static int qsa_mx1h_from_env() {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    const char* s = getenv("HALO_QSA_MX1H");
+    cached = s ? atoi(s) : 1;
+    return cached;
+}
+
 //   q    [M][heads*n]    bf16, `q_ld` elements a row (0 = heads*n); M is query rows
 //   bk   [pages][n]      bf16, `bk_ld` elements a row (0 = n)
 //   bt   [nseq][nb]      i32, `bt_ld` elements a row (0 = nb); negative = no block
@@ -403,7 +452,8 @@ static int qsa_form_from_env() {
 //   out  [M][nb]         f32, `out_ld` elements a row (0 = nb)
 static int halo_qsa_score_bf16_emit(long long q, long long bk, long long bt, long long cu, long long nc, long long out,
                                   int M, int n, int heads, int nb, int nseq,
-                                  int q_ld, int bk_ld, int bt_ld, int out_ld, RadStream stream) {
+                                  int q_ld, int bk_ld, int bt_ld, int out_ld, RadStream stream,
+                                  void* plane, long long plane_cap) {
     int emit_rc = RAD_OK;
     if (!q || !bk || !bt || !cu || !nc || !out) return HALO_NO(RAD_E_INVAL);
     if (M <= 0 || n <= 0 || heads <= 0 || nb <= 0 || nseq <= 0) return HALO_NO(RAD_E_SHAPE);
@@ -427,6 +477,28 @@ static int halo_qsa_score_bf16_emit(long long q, long long bk, long long bt, lon
         if (tpw < kMxMinTiles) tpw = kMxMinTiles;
         const unsigned gx = (unsigned)((tiles + tpw * kMxWaves - 1) / (tpw * kMxWaves));
         const int vec = (out_ld % 4 == 0) && ((out & 15) == 0);
+        /* The mx1h form (docs sec 324): at M <= 4 with exactly four heads and n = 128, run the
+         * matrix kernel once per head into four packed planes (grid.z = head), then reduce them
+         * in head order -- bit-identical to the fused kernel, 1.30-1.44x at decode M=4, so
+         * qsa_select's exact ties do not flip. M = 8 and prefill keep the fused form: there the
+         * planes' extra write traffic loses. The planes are the row's scratch; without one (a
+         * cold tool call) or over HALO_QSA_MX1H=0, this is the fused form. */
+        const bool mx1h = plane && qsa_mx1h_from_env() && M <= 4 && n == kMxKS * 16 && heads == 4
+                       && plane_cap >= (long long)4 * M * nb * 4;
+        if (mx1h) {
+            const unsigned rb = (unsigned)((nb + kThreads - 1) / kThreads);
+            emit_rc = HALO_EMIT(stream, (halo_chain_flag() ? qsa_score_mx_kernel<1, r4dchain, true>
+                                                           : qsa_score_mx_kernel<1, HaloUnchained, true>),
+                                dim3(gx, (unsigned)qt, 4), dim3(kMxWaves * kWave), 0,
+                                (const unsigned short*)q, (const unsigned short*)bk,
+                                (const int32_t*)bt, (const int32_t*)cu, (const int32_t*)nc,
+                                (float*)plane, M, nb, nseq, (int)tpw, q_ld, bk_ld, bt_ld, nb, 0);
+            emit_rc = HALO_EMIT(stream, (halo_chain_flag() ? qsa_score_reduce_kernel<r4dchain>
+                                                           : qsa_score_reduce_kernel<HaloUnchained>),
+                                dim3(rb, (unsigned)M), dim3(kThreads), 0,
+                                (const float*)plane, (float*)out, nb, out_ld, n, (size_t)M * nb);
+            return emit_rc;
+        }
 #define RAD_QSA_MX(H)                                                                             \
         emit_rc = HALO_EMIT(stream, (halo_chain_flag() ? qsa_score_mx_kernel<H, r4dchain> : qsa_score_mx_kernel<H, HaloUnchained>), dim3(gx, (unsigned)qt),          \
                            dim3(kMxWaves * kWave), 0, (const unsigned short*)q,                   \
@@ -483,6 +555,20 @@ static int halo_qsa_score_bf16_emit(long long q, long long bk, long long bt, lon
 
 // ============================================================== the plugin ABI entry point
 
+/* The mx1h path's scratch: four head planes [4][M][nb] f32, packed (pitch nb). Called at
+ * declare with the band's upper bound, so the M range is capped at the form's M <= 4 rule and
+ * the arena fits every mx1h launch; a launch whose live shape does not fit, or whose params
+ * say the form does not apply, takes the fused matrix form instead (the emit checks both). */
+extern "C" int64_t halo_qsa_score_scratch(const RadArgs* a) {
+    const long long n      = halo_geti_or(a, "n", 0);
+    const long long heads  = halo_geti_or(a, "heads", 0);
+    const long long m      = halo_geti_or(a, "M", 0);
+    const long long blocks = halo_geti_or(a, "blocks", 0);
+    if (n != kMxKS * 16 || heads != 4 || m < 1 || blocks < 1) return 0;
+    const long long mc = m < 4 ? m : 4;
+    return 4 * mc * blocks * (long long)sizeof(float);
+}
+
 enum { QS_Q = 0, QS_BK = 1, QS_BT = 2, QS_CU = 3, QS_NC = 4, QS_OUT = 5 };
 
 extern "C" int halo_rad_qsa_score(const RadArgs* a, RadStream stream) {
@@ -519,6 +605,6 @@ extern "C" int halo_rad_qsa_score(const RadArgs* a, RadStream stream) {
     return halo_qsa_score_bf16_emit(halo_addr(q), halo_addr(bk), halo_addr(bt), halo_addr(cu),
                                    halo_addr(nc), halo_addr(o),
                                    (int)M, (int)n, (int)heads, (int)nb, (int)nseq,
-                                   (int)qp, (int)kp, (int)tp, (int)op, stream);
+                                   (int)qp, (int)kp, (int)tp, (int)op, stream,
+                                   a->scratch, a->scratch_bytes);
 }
-
