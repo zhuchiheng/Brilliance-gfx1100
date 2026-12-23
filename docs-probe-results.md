@@ -20896,3 +20896,41 @@ verbatim 文件编辑）本机画像里不存在；且其增益构成里 P5 占�
 qwen4-unc.dflash2.yaml。若以后接 verbatim-编辑型 agent 画像：先补独立短 conv 缓存（P5 正解），再测。
 教训入档：**容器 meta 缺字段会让 declare 的新逻辑静默 no-op——移植前先看 rad-info --meta**；
 **折叠类内核的 band 检查可能从缓冲区尺寸反推，改窗口深度前先看它的 unsupported 条件**。
+
+## §347 第三轮 GitHub 扫荡（radiance 血统 / Strata rdna3 / Brilliance 上游及衍生，2026-12-24 07:45）
+
+**用户指令**（m36296）：「一晚上过去了，再去扫荡 github 看看，这次主要看 radiance、strata rdna3 和 brilliance 上游及衍生项目」。
+窗口 = 基线 12-23T19:00Z（昨晚 03:00 +08）之后。三轴各一路子代理 + 主代理直查上游。
+完整报告：`tmp-scan3/scan-report-20261224.md`（+ lineage.md / strata.md / upstream.md 三份子报告）。
+
+### 总判决
+**三条轴全部指向同一结论：kernel 层采完了，剩接受率（C8）。** 本轮所有新动作（Codeberg #1702-1707、Strata v0.2.41 发布窗、Brilliance 12-18-r2/12-20/12-22 三 release）**无一处动 drafter 或接受率**；Brilliance 上游的 Qwen4 改动**我们早已合并**（Radiance 2.12.0 = upstream 934612a6，merge 677fc38，12-23 10:01）。唯一贴我们杠杆的新候选在 Strata 侧（#11262 wide 阈值、#11268 verify-graph query），全是机制级改搬。
+
+### 轴一：Brilliance 上游 + 我们 fork
+- 上游自 fork 基线 f7844c1（12-17）后连发三 release（各 ~300 文件）：39bbdcf9（12-18-r2，DS1214/NemoChonk Nano/ChatY2K/9060-7900）、0b507148（12-20）、934612a6（12-22）；head = a5154a25（12-22T10:25Z，README）。cutoff 后零新提交。
+- **934612a6 已在我们 fork 里**（`merge-base --is-ancestor` = 0；merge 677fc38「Radiance 2.12.0」12-23 10:01）。唯一缺的上游 commit = a5154a25（README，trivial）。
+- Qwen4 改动逐项核对（全已在 fork）：① 12-20 `mtp-draft-head-q2` enum（§345 已判移植收益为零）；② 12-22 `rad_block_mtp_hc.h` ngroup 1→hc（issue #1469：flat norm 降 MTP 接受率，qwen3.8-next-flash 63.6→55.2%、JSON 61.1→38.1%、decode -21..27%）——**我们 fork rad_block_mtp_hc.h:209 已是 ngroup=hc**，但修在 MTP-HC 路径，我们走 DFlash2（MtpHcBlock 不在容器里）故不直接适用；③ 12-22 `rad_block_dflash2.h` +192（mixed sliding/full KV、i8h/Trellis FC shard、uneven FFN slice、dlog dtype 修、层数校验）——dlog dtype 修我们独立已有（66d77f6，§331，上下游 converged），mixed-KV/i8h-shard 面向混合 drafter 与 TP，我们单卡定死 7 行 head 不直接适用；④ 新 `configs/qwen4_35b_a3b_tp1_r9700{,_i8kv}.yaml` + `qwen4-35b-a3b-swift-iqr-v4.recipe` **确认我们生产格式**（experts u4-mad trellis、attn_qg u5、k/v/output i8、MTP head u3、draft head u2、10 protected experts bf16）。
+- **fork vs 上游 libr3d 分歧**（实测）：`git diff --stat 934612a6..HEAD -- libr3d/` = 20 文件 / +1927 / -120 全是我们；反向 = 0。分歧全 = 我们 perf 工作（r3d_gemm_i8a8.hip +328 SB=256 chunk barrier §337、r3d_qsa_work_bkey_tail_bf16.hip +393 §317、r3dh_hsimd* +979 §323/§327、r3dh_moe_gemm_q.hip +26 mx1h+reduce §327）。**双仓关系 = 上游是源、我们是下游 + perf 层，无分叉风险，无需 rebase**（下次上游发版直接 merge，冲突面 = 那 20 个文件）。
+- **判决：上游轴无新可搬件**，Qwen4 路径已 current。其余 300 文件/release 是别的模型 + TP/多卡，与 gfx1100 单卡 DFlash2 正交。
+
+### 轴二：radiance 血统树
+- Codeberg cutoff 后 17 条全 kernel/格式/平台修复，**零个动 drafter/接受率**。#1702（MXFP4 expert down-projection decode 专用 kernel，lane 持整 K 段、wave 持整行、免 LDS/barrier、免 LUT，R9700 -21~-30% kernel）——我们 IQR u4 非 MXFP4 不直接适用，切分思想是 moe_gemm_q 24% 闭死后第一个新杠杆，**半可搬记账**；#1706（MLA 4-wave split-K + fragT，gfx1201 1.24-1.70×，我们非纯 MLA 知道即可）；#1703/#1693（QSA 2D 网格 flatten + pages 守卫，信号=上游也在动 QSA）；#1674/#1669（libhalo stride-交织 aliasing，gfx1151 APU，独显无搬运价值、失效模式记账）。
+- GitHub：**enigma-labz Citri 引擎 Qwen4-35B IQ3_XXS code 386 / prose 234 tok/s、450K ctx、19.1 GiB——同卡（单 XTX）同模型最高纪录，比我们 260 高 48%**，但非 .rad/HIP 路线。strix-halo-llm（M5+双 XTX）、kth8106/radiance-lora-sidecar（GGUF LoRA→RAD2 合并工具）。
+- HF cutoff 后新容器：nerkyor Muse-Glimmer-Coder393（dl=1001）、rkcth Radiance-Omni 三件套、frank8465 Nemochonk-Flash-422B-tp2。全权重上传无新格式。
+- 确认静默：adamczhang/Brilliance、我们 fork、wsl-rdna3/Cheshire/gemmt/nerdrx/syhu/elestril/Terry/Rilore/pedro/Marcinp2000、Strata 上游、nicejunjie Strata-rdna3。GitHub 侧无新引擎级 repo。
+
+### 轴三：Strata rdna3 家族
+- 上游 Niko1221/Strata：36 提交全落 19:04-19:05Z = 一次 v0.2.41/engine 0.1.93 发布窗。**窗口内无新 Qwen4 q4_lite 内核、无新 KV 量化档、无 gfx1100 修复**。
+- nicejunjie/Strata-rdna3 窗口后 0 新提交；cennac/Strata-rdna3 3 条纯文档/基准（双卡副本「队列7无增益」= 弱负信号）。
+- 候选（全改搬，无直接搬）：**#11268**（#9144）Windows HIP verify-graph launch 后补 cudaStreamQuery → 9070XT/Qwen4 MTP 每轮 +9-17%、逐位同，**最通用**；**#11262** SuffixDrafter wide32/64 阈值 14/20→18/22（省掉 14-15 tok 续写付的 T=32 代价）→ **最贴我们 drafter 接受率杠杆**；**#11277** glimmer(hip) WMMA split-KV decode/verify（T=2..16）→ 可借到我们 M≤8 verify，比 f1efdb10 更贴；**AlligatorDan/Strata-7900XTX**（q4-turbo-gfx1100）= 与我们最接近的活样本（6-slot 256K elastic INT8 KV 全驻留 + layer-major prefill，与 §260 同形）+ 零 D2H 批 GPU sampler。
+- 衍生：issue#11257（7900XTX 294W 功耗墙，与我们电源计划 2.47× 同源）、rdna3-moe-tuning（单卡 7900XTX Qwen4 200+tok/s，与我们 249-260 同量级=独立旁证）、nerdrx/rdna3-fusions（直接给 Radiance 补 fused HIP 内核）。判不搬：#11276 prefill 128×128 WMMA（全驻留 decode 主导）。
+
+### 建议（半天内能验证，按价值排序）
+1. **#11268 verify-graph query 移植**（最通用）：我们 host_graph_launch 的 verify launch 后插一次 stream query。Windows HIP 把已 launch 的 graph 尾端扣住直到有 query/sync——与我们 7900XTX over USB4 + MTP verify 路径同形。
+2. **#11262 wide-verify 阈值 A/B**（最贴杠杆）：查我们 verify 是否有「14-15 tok 小续写触发 T=32 大 verify」同形坑；A/B 阈值，逐位同哈希。
+3. **ngroup/DFlash2 核实**（零成本→半天）：上游 #1469 修了 MTP-HC flat-norm 接受率退化（+8pp）。我们走 DFlash2，但值得核实 DFlash2 的 pre-fc/wide-stream norm 是否同形退化——若有，是我们唯一杠杆上的现成 +8pp。读 rad_block_dflash2.h norm 路径即可判。
+4. **#1702 diff 对照我们 dot_run**（零成本记账）。
+5. **enigma-labz Citri 386 复核**（半天，可选）：钉死语料（§264）跑同卡天花板对照。
+
+### 基础设施（下次复用）
+raw.githubusercontent.com 直连 exit 35 / WinError 10054 → `HTTPS_PROXY=http://127.0.0.1:7890` + `C:\Windows\System32\curl.exe --ssl-no-revoke`，或走 api /readme（base64）。GitHub core API 60/h 限额耗尽 → atom feed + HTML + raw 绕开。Codeberg commits API 504 → issues API（since 可用）。HF `library_name=radiance` 失效 → `filter=radiance`。
