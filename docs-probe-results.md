@@ -19918,3 +19918,53 @@ Windows 修复待推 origin」——实际已在 `mine/main`（zhuchiheng fork�
 
 **下一步（待批）**：把 mx1h+reduce 按 M≤4 分形落进 `libhalo/halo_qsa_score_bf16.hip` 的 emit
 （需要 plane 临时板 + reduce launch；改 emit 规则），走验证三步（rad-kbench / det 哈希 / 8K 中位）。
+
+## 321. 其他引擎和上游怎么做 QSA exact-score（2026-12-23，§320 探针后的横向挖掘）
+
+**问题**（m31428）：探针给出 mx1h 分头方案后，看 Strata / hipfire / vLLM+sglang 各自怎么解同一个 kernel，
+有没有比「分头平面」更好的现成答案。源码全在盘上：`E:\software\Strata-rdna3\src\kernels\cuda\qsa_select.cu`
+（4,097 行）、`E:\software\hipfire\kernels\src\qsa_bf16_scores.hip`、`eco-research\fuse_overlap_catalog.md`。
+
+### 一、Strata：四代核，全部「同树序 ⇒ 逐位」设计
+| 代 | kernel | 机制 | 实测 |
+|---|---|---|---|
+| 1 | `block_scores_kernel` | 一 warp 一 (query,block)，每分数 20 shuffle + 5×512B load | 基线 |
+| 2 | `block_scores_multi_kernel` | 每 key block 对所有 query 只读一次 | — |
+| 3 | `block_scores_rows_kernel`（QSAROWS） | NQ≤4，查询进寄存器 | **我们的 halo scalar L183 注释已抄它的 reduce-scatter** |
+| 4a | **`block_scores_quad_kernel`**（QSAQUAD，`STRATA_QSA_QUAD` 默认开，2026-12-11） | **decode 侧**：一个 wave 同时打 8 个 key block；lane (slot,j) 持 block 8g+slot 的第 j 段（float4 切片 j+{0,16,8,24,4,20,12,28} = warp xor-shuffle 树 lane j 的最后两级之前的分组）；查询放 LDS；每 (block,query,head) 按同树序加 quarter partial 再两个 quad shuffle（xor 2, xor 1）⇒ 同 bits。**诊断：multi 核 bound 在 20 shuffle + 4 LDS.128/(block,query)，不是 key 读**（256K/5q 一次 104 µs，而 32 MiB keys 满带宽只要 ~3× 更少）。tail = CTA0 首 wave。grid 384（256/384/512/1024 实测最优） | **5 queries：104→50 µs @256K、457→217 µs @1M（2.1×）**；1K-4K 与 multi 差 ≤0.5 µs |
+| 4b | **`block_scores_thread_kernel`**（PR #1825 by xrip + HIP port，**prefill 侧**） | TS_Q=64 queries/CTA（8/wave，**4 lanes/query**），4 头全进寄存器（`qv[4][8]` float4），**key tile 进 LDS（32 blocks×128d）喂 64 个 query ⇒ 一次 key load 喂 4 头，LDS load/FMA 降 4×**（动机 = MIO pipe，ncu mio_throttle first）。2-shuffle 树（xor 2, xor 1）= 与 warp scorer 逐位。TS_BR=512 blocks/CTA，256 threads。dispatch：prompt 路径、nq≥64、live bound≥16385 | **逐位门：223,664,777 分数 + 11,895,800 id 全等（35 cases）**；R9700 scorer stage 3.6-4.4×、prompt read +8%(131K)~+16%(240K)；**同卡 XTX e2e fresh prompt -10.5%/-22.6% 耗时；但 coding pilot 慢 3.3% ⇒ gfx1100 opt-in、gfx12 默认开** |
+
+### 二、hipfire（Flash-Next 引擎，**同为 7900 XTX gfx1100**）
+- **split selector 在 gfx1100 默认开**（`HIPFIRE_QWEN4_QSA_SPLIT_GFX1100`）：`qsa_bf16_scores` + `qsa_filter_threshold/compact/finish` 替代 fused selector。交叉表（fused vs filter @1/8/16 rows）：2048 blocks 61.8 vs 42.1 µs；8192(32K) 106.6 vs 50.6；**32768(131K) 326.0/330.1/345.3 vs 77.5/83.8/126.2 µs ⇒ 1 row 时 4.2×**。实测 **AR decode +10.9% @131K、+2.8% @32K**；逐位门 27,648 launches（255/257/2048/8192/32768/65536 blocks）。
+- `qsa_bf16_scores.hip`：rows32 宽验证 tile，grid [ceil(bound/256), ceil(rows/R)]，block 256；每 (row,head) 点积 = 升序 d 的单链 `dot += a*p`（无显式 fma）、`/sqrtf` 字面除、relu、**头序 0..3 从 0.0f 求和**——与我们的位策略同款。
+- EP2 序列并行（gfx1201）：每 rank 选自己的连续行段 + compact id all-gather；score+select 26.3→13.5 ms（ctx0）、89→45 ms（~28k）。
+- QSA lanes fuse（gfx1201）：5 launches→2/层，层时间线 73.6→59.2 µs。
+- **QSA tie-screened seeds** oracle：topk margin 规则（required_margin/observed_margin）——与 §21 的 tie 关切同源。
+- 坑：gfx1201 `qsa_bf16_scores` 跨构建有三种代码变体（hipcc post-RA scheduler）⇒ 逐位稳定性要钉版本。
+
+### 三、vLLM / sglang（上游目录 `eco-research\fuse_overlap_catalog.md`）
+- 共同方向 = **两级 indexer**：先便宜地 score 候选 block，再只在入选者上算 exact logits（DSA DSV4.1 `_block_scores_kernel` → `sparse_mqa_logits`）。
+- **FP8/int8 scoring** + **split-K topk**（SM12.0，grid 48，`_topk_index_partial_kernel`+`merge`）；gfx950 上 AITER FP8 block score + topk + **fused page-table emit**（替掉 Triton 链）。
+- GLM-5.3：topk 转换按层组共享（78→21 次/forward）。
+
+### 四、对我们的映射
+1. **decode（M=4，nb=100355，qsa_score 3.8%）**：QSAQUAD 是**同形状先例**（少查询、巨块数、同诊断=shuffle/LDS bound），
+   他们 2.1×。**但注意**：他们的 104 µs 基线是 multi 核（shuffle bound）；我们的 165.5 µs 是 WMMA mx 核
+   （occupancy bound，234 VGPR）。把 QSAQUAD 映射搬过来 = 换一条纯 VALU 路线（查询进 LDS、8 blocks/wave、
+   2-shuffle 树），M=4 时 FLOP 只有 ~10 MFLOP、全是延迟项，理论可到 ~50-80 µs ⇒ **step +1.6~2.2%**，
+   比探针 mx1h 的 +0.8% 大一倍但**未在我们核上验证**。
+2. **prefill（7.3%，§202 的 6 GB/s）**：thread kernel 的 LDS key-tile 复用（1 次 key load 喂 64 query×4 头）
+   正对我们「每 query 读到自己 n_bid 为止」的读放大；我们 prefill chunk=2048 query，nq≥64 门天然过。
+   **这是 prefill 端更大的杠杆**，但它是 Strata 的 prompt 专用件，要配 LDS tile 流水。
+3. **hipfire split selector**：我们**本来就是 split 架构**（qsa_score 写、qsa_select 读），所以 C 类已就位；
+   它的价值在确认「score 核越简单越快」——filter 版 326→77.5 µs 的前提是 scores 核没有 select 机器。
+4. **逐位纪律四家收敛**：Strata 同树序、hipfire 单链位策略、我们 plane+有序归约——都靠「加法顺序固定」
+   换逐位；tie 处理两家不同（他们 margin 筛种子 / 我们 -INFINITY 填充+有序和）。
+
+### 五、决策框架（A vs B，待用户点头）
+- **A（已验证）**：mx1h+reduce 按 M≤4 分形落地 = decode +0.8% step，半天，探针背书。
+- **B（Strata 先例）**：把 QSAQUAD 映射写成新 halo 核（查询 LDS + 8 blocks/wave + 2-shuffle 树），
+  decode 目标 +1.6~2.2% step，要新核 + 逐位门 + 验证三步，≈ 一天。
+- **B 可以叠在 A 上**：A 治 occupancy（VGPR），B 治 shuffle/LDS——机制互补，但先做哪个看实测。
+- 我的倾向：**先做 B 的 micro-probe**（把 QSAQUAD 逐字搬进现有探针加一行计时，零风险），
+  若在我们形状上 ≥1.5× 就落 B，否则落 A。
