@@ -57,6 +57,14 @@ constexpr int kWaves        = 8;
 #ifndef R3D_INTERLEAVE_K
 #define R3D_INTERLEAVE_K 1
 #endif
+/* RB_CHUNK: how many row tiles R3D_INTERLEAVE_K keeps in flight. 8 (the whole tile) is 64
+ * VGPRs of sub-sums on top of acc's 64 -- over the 4-waves-a-SIMD floor's budget, and the object
+ * spills 198 VGPRs (measured 2026-12-23, .kd). At 4 the floor's budget holds; the k loop runs
+ * twice instead of once, re-reading the staged LDS group a second time -- the LDS reads are the
+ * cheap side here, the HBM weight traffic does not change. */
+#ifndef R3D_RB_CHUNK
+#define R3D_RB_CHUNK 4
+#endif
 constexpr int kBlockThreads = kWaves * kWave;
 
 /* BRILLIANCE (R3D_WWAVES): libr4d's narrow tile launches one wave a block over N/16 blocks
@@ -375,7 +383,9 @@ __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(4) void gemm_i8a8_tile_ker
              * and a serial chain of 8, i.e. 256 cycles of a 32-cycle instruction with nothing
              * to overlap. Swapping the loops keeps all kTM/16 sub-sums live and interleaves
              * them, so consecutive WMMAs write different registers and the issue can overlap.
-             * Costs kTM/16 * 8 more VGPRs; that is the trade this switch exists to measure. */
+             * Costs kTM/16 * 8 more VGPRs; that is the trade this switch exists to measure.
+             * (This branch measured 163 VGPR / no spill at R3D_WAVES(4) -- it fits, so it keeps
+             * the full interleave. The SB=256 branch below is the one that spilled.) */
             if constexpr (R3D_INTERLEAVE_K) {
                 v8int sub[kTM / 16];
                 #pragma unroll
@@ -418,60 +428,64 @@ __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(4) void gemm_i8a8_tile_ker
         }
     } else {
         /* Group 256 at a 128-K LDS tile: the two halves' int32 sub-sums are added (exactly, in
-         * int32) before the group's one fold, because the scales are per 256 of K. The eight
-         * sub-sums stay live across the second half's stage, 64 registers the tile kernel's
-         * 163 already leave room for under R3D_WAVES(4). */
-        v8int sub[kTM / 16];
+         * int32) before the group's one fold, because the scales are per 256 of K. The sub-sums
+         * stay live across the second half's stage -- but R3D_RB_CHUNK of them at a time: all 8
+         * (64 VGPRs) on top of acc's 64 spilled 198 VGPRs past the four-waves floor (measured
+         * 2026-12-23, .kd). Chunking re-runs the stage per chunk (the A rows are re-read; the B
+         * rows are already in s_b for the whole group), and every sub-sum still accumulates its
+         * own 256 of K in order before the one fold, so the bits do not move. */
+        v8int sub[R3D_RB_CHUNK];
         const uint32_t* bp = s_b + bo;
         for (int g = 0; g < K / SB; ++g) {
-            #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int kt = g * SB + h * 128;
-
-                /* Stage one 128-K half: as above. */
-                for (int i = (int)tid; i < kTM * (kGD / 4); i += kBlockThreads) {
-                    const int row = i / (kGD / 4), q = i % (kGD / 4);
-                    const int rr = m0 + row;
-                    const r3d_u32x4 v = *(const r3d_u32x4_a4*)(a + (size_t)(rr < M ? rr : M - 1) * a_ld + kt + 16 * q);
-                    uint32_t* d = s_a + (size_t)row * kPitch + 4 * q;
-                    d[0] = v.x; d[1] = v.y; d[2] = v.z; d[3] = v.w;
-                }
-                for (int i = (int)tid; i < kTN * (kGD / 4); i += kBlockThreads) {
-                    const int col = i / (kGD / 4), q = i % (kGD / 4);
-                    const int nn = nb + col;
-                    const r3d_u32x4 v = ldw<NT>(B + (size_t)(nn < N ? nn : N - 1) * b_rb + kt + 16 * q);
-                    uint32_t* d = s_b + (size_t)col * kPitch + 4 * q;
-                    d[0] = v.x; d[1] = v.y; d[2] = v.z; d[3] = v.w;
-                }
-                if (h == 0 && tid < (uint32_t)kTM) {
-                    const int rr = m0 + (int)tid;
-                    s_sa[tid] = ldg_f32(sa + (size_t)(rr < M ? rr : M - 1) * sa_rb + g);
-                }
-                group_barrier();
-
-                #pragma unroll
-                for (int rb = 0; rb < kTM / 16; ++rb) {
-                    if (h == 0) sub[rb] = v8int{ 0, 0, 0, 0, 0, 0, 0, 0 };
-                    const uint32_t* ap = s_a + ao[rb];
-                    #pragma unroll
-                    for (int k = 0; k < kGD; k += 4)
-                        sub[rb] = wmma_i8(v4int{ (int)ap[k], (int)ap[k + 1], (int)ap[k + 2], (int)ap[k + 3] },
-                                          v4int{ (int)bp[k], (int)bp[k + 1], (int)bp[k + 2], (int)bp[k + 3] }, sub[rb]);
-                }
-                group_barrier();              // the next half's stage must not race these reads
-            }
-
             const float sbv = bf16_to_f32((uint16_t)ldg_u16(sb + (size_t)n_real * sb_rb + g));
             const float* sp = s_sa + so;
-            #pragma unroll
-            for (int rb = 0; rb < kTM / 16; ++rb) {
-                #pragma unroll
-                for (int g2 = 0; g2 < 8; ++g2) {
-                    const float t = (float)sub[rb][g2] * sp[rb * 16 + g2 * 2];
-                    acc[rb][g2] = acc[rb][g2] + t * sbv;
+            for (int c0 = 0; c0 < kTM; c0 += 16 * R3D_RB_CHUNK) {
+                for (int h = 0; h < 2; ++h) {
+                    const int kt = g * SB + h * 128;
+
+                    /* Stage one 128-K half: as above. */
+                    for (int i = (int)tid; i < kTM * (kGD / 4); i += kBlockThreads) {
+                        const int row = i / (kGD / 4), q = i % (kGD / 4);
+                        const int rr = m0 + row;
+                        const r3d_u32x4 v = *(const r3d_u32x4_a4*)(a + (size_t)(rr < M ? rr : M - 1) * a_ld + kt + 16 * q);
+                        uint32_t* d = s_a + (size_t)row * kPitch + 4 * q;
+                        d[0] = v.x; d[1] = v.y; d[2] = v.z; d[3] = v.w;
+                    }
+                    for (int i = (int)tid; i < kTN * (kGD / 4); i += kBlockThreads) {
+                        const int col = i / (kGD / 4), q = i % (kGD / 4);
+                        const int nn = nb + col;
+                        const r3d_u32x4 v = ldw<NT>(B + (size_t)(nn < N ? nn : N - 1) * b_rb + kt + 16 * q);
+                        uint32_t* d = s_b + (size_t)col * kPitch + 4 * q;
+                        d[0] = v.x; d[1] = v.y; d[2] = v.z; d[3] = v.w;
+                    }
+                    if (h == 0 && tid < (uint32_t)kTM) {
+                        const int rr = m0 + (int)tid;
+                        s_sa[tid] = ldg_f32(sa + (size_t)(rr < M ? rr : M - 1) * sa_rb + g);
+                    }
+                    group_barrier();
+
+                    #pragma unroll
+                    for (int rb = 0; rb < R3D_RB_CHUNK; ++rb) {
+                        if (h == 0) sub[rb] = v8int{ 0, 0, 0, 0, 0, 0, 0, 0 };
+                        const uint32_t* ap = s_a + ao[c0 / 16 + rb];
+                        #pragma unroll
+                        for (int k = 0; k < kGD; k += 4)
+                            sub[rb] = wmma_i8(v4int{ (int)ap[k], (int)ap[k + 1], (int)ap[k + 2], (int)ap[k + 3] },
+                                              v4int{ (int)bp[k], (int)bp[k + 1], (int)bp[k + 2], (int)bp[k + 3] }, sub[rb]);
+                    }
+                    group_barrier();              // the next half's stage must not race these reads
                 }
+
+                #pragma unroll
+                for (int rb = 0; rb < R3D_RB_CHUNK; ++rb) {
+                    #pragma unroll
+                    for (int g2 = 0; g2 < 8; ++g2) {
+                        const float t = (float)sub[rb][g2] * sp[(c0 / 16 + rb) * 16 + g2 * 2];
+                        acc[c0 / 16 + rb][g2] = acc[c0 / 16 + rb][g2] + t * sbv;
+                    }
+                }
+                group_barrier();              // the next chunk's s_sa store must not race this fold
             }
-            group_barrier();                  // the next group's s_sa store must not race this fold
         }
     }
 
