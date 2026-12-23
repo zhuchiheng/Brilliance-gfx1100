@@ -796,6 +796,7 @@ int halo_rad_gram_accum      (const RadArgs*, RadStream);
 int halo_rad_gram_accum_bf16 (const RadArgs*, RadStream);
 int halo_rad_qsa_block_key   (const RadArgs*, RadStream);
 int halo_rad_qsa_score       (const RadArgs*, RadStream);
+int64_t halo_qsa_score_scratch(const RadArgs*);
 int halo_rad_qsa_select      (const RadArgs*, RadStream);
 int64_t halo_rad_qsa_select_scratch(const RadArgs*);
 int halo_rad_kv_resolve      (const RadArgs*, RadStream);

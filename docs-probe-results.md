@@ -20191,3 +20191,11 @@ o.head_w 路径上。合并时两处都活着，语义就断了。
   序列运气带内；与 400K 臂合并判断：**无回归签名**（步时、tok/步结构、8K 全同，编号短 run2
   与 §313 中位发逐字段重合）。若要把 400K 散文线钉死，需要旧 exe 在同一天语料上重跑——
   今天 RAM（available 7.6-10.7 GiB）撑不起 c12 的 400K，此路留待内存宽裕的日子。
+## 327. mx1h+reduce 落地（libhalo qsa_score 拆头融合，bitwise 等价，端到端今日未测出增益）
+
+- 分支 exp/mx1h-reduce-20261223 commit ebbab52：§324 探针赢家的引擎化。body 加 PLANE 模板参（单头 grid.z=4、plane=(h*M+row)*nb+b 只 relu 不乘 inv）；新增 qsa_score_reduce_kernel（有序 (((0+a)+c)+d)+e)*rsqrtf(n)、-INF 传播、chained 包装）；halo_qsa_score_scratch 按 band 上界报 4*min(M,4)*nb*4 字节；r3d/halo 两侧 rows 的 scratch 槽接上（先例 halo_rad_qsa_select_scratch）；emit 门 = plane && M<=4 && n==128 && heads==4 && cap 够；HALO_QSA_MX1H=0 可关（默认开）。
+- 验收（新 libr3d.dll 12:18:14）：kbench gemm_nt_q 417/417 worst 3.442e-03；det-check 双臂 6 发全同 782BD37FD282D7C7/3821（bitwise 等价成立，QSA 平局不翻转）、8K 中位 522.2/523.2。
+- 400K A/B：12:21 mx1h 臂 exp29 MEDIAN 142.0（16.39 ms/步）vs 11:25 融合臂（pre-mx1h 构建）142.4 ⇒ 差 -0.3%，噪声带内。150K 编号臂成对：ON 401.8 vs OFF 400.7（run2 两臂同为 477.1/16.44），ms/步逐对无差——预期内：编号任务 acc 高、verify 行 M≈7 不过 M<=4 门，150K 处 qsa_score 占比本就 ~1.4%。
+- 环境事故记录：约 12:24 起本机 400K warm 连坏（OFF×3、ON×1、以及 11:17 旧构建 c12 也 OOM），radiance.stderr 为 step loop out of memory；空机 FreePhys 只有 ~10.1 GB（进程合计 WS 11 GB，差额疑似驱动/驻留侧，反复 taskkill 重启后恶化）。12:19 那次成功说明 mx1h 构建本身能跑满 400K。⇒ 400K 精确 A/B 留给重启机器后的干净态；若仍无增益，把默认 env 改 0（保留 row+kernel，零显存代价）。
+- 65 MB scratch（6.55 MB×10 层）是从 elastic 池切的，400K 边缘态下值得警惕；若重启后 A/B 无增益，关默认即可全量回收。
+- 教训：env 变量只在进程启动注入（计划任务路径要写 _mx0.bat 包装：set HALO_QSA_MX1H=0 + call start-radiance-qwen4.bat）；taskkill 后必须等 >=20 s 再起新引擎，否则新引擎 plan 缩水（本次实测 n_ctx 从 409688 掉到 391556，warm 400K 直接 400/500）。
