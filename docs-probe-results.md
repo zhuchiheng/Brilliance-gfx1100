@@ -20706,3 +20706,61 @@ rebuild-verify.log。用户指令原话：停+编+起应全在一个脚本。踩
 ### 八、收口含义
 
 三条 kernel 线（moe/launch/prefill）+ drafter + 四引擎生态 = **软件面到头**。生产 2.12+66d77f6 无回退。剩余杠杆全在硬件（第二张卡 TP2 / +32GB RAM 的 u2·u3 档 / 认 225）与选料（§264 语料带、ngram 任务侧）。
+---
+
+## 343. fragW2 fix 落地 + 三门验证 + Tier-0 三探针定案（2026-12-23 晚）
+
+用户 m34939「最值钱的三个我都想挖一下」→ 三仓深挖（rdna3-fusions / Strata-Patch / Loom，见
+tmp-dig-*-report.md）；m35016「好，逐个执行…重编/重启引擎要保证最后都能重新拉起引擎。七份报告一并 commit」。
+
+### 一、rdna3-fusions 的 fragW2 fix（2 行 correctness）
+
+- 站点 `libr3d/r3dh_gemm_w2a8_nt.hip:61-73` fragW2()；修版交换中间两条：
+  `r4[1] = w0>>(s+2)`（原 `w1>>s`）、`r4[2] = w1>>s`（原 `w0>>(s+2)`）。出处：
+  tmp-amd-sweep/tmp-amd-sweep-clones/rdna3-fusions/kernels/head/r3dh_gemm_w2a8_nt_fragW2.hip:69-81。
+- 原因（修版注释）：寄存器序是 {0-3, 8-11, 4-7, 12-15}（frag_step / r3d_gemm_w8a8_nt_m64 的
+  staged-read 序）；中间两条反了会把 A 的 k{8-11} 乘 W 的 k{4-7}，128 个 one-hot 探针位 64 个
+  misread（first at k0=4）。
+- 我们的 kbench 417/417 + det 哈希门禁在 pre-fix 下都过 ⇒ rel_l2 容忍了 latent wrong-product。
+
+**验证三门（fragment 后实跑）：**
+
+1. `rad-kbench --op gemm_nt_q`（默认 kernels.rkb）→ **417 checked, 417 passed, 0 failed,
+   worst rel_l2 = 3.442e-03**（exit 0）。注意：`--op gemm_nt_q_w2a8` 无该 op 名（kbench op 名是
+   通用的 gemm_nt_q，417 行里含 halo/m16/tiled 各行）。
+2. det-check（8000 prompt / 800 gen / 3 runs）→ fixed 与 nonce **各 1 个 distinct hash
+   = 782BD37FD282D7C7（len 3821）**；与补丁前 det-out-fixed/nonce.txt（sha A38106D7B087981D，
+   3826B，UTF-8 BOM 差 4B）内容 **sameBytes=True** ⇒ 补丁对生产输出零影响。
+3. 速度（8K prompt + 800 token + 唯一 nonce × 3，即 det-check nonce 臂）：
+   501.8 / 507.0 / 506.8 → **median 507.0 tok/s**（编号档带内）。tok/s 变化 ≈ 0，符合预期。
+
+**是否在生产路径上？** 解析 `/graph`（1803 ops）用 PowerShell 逐 band 查：`kernel` 像 `*w2a8*`
+的 band **0 个**（schema 声明有 gemm_nt_q_w2a8_gemv/halo/m16/tiled 4 行，但生产 qwen4exp 图
+不点名）。⇒ fragW2 是**off-path kernel 的 correctness 修复**，对 400K/8K 生产速度无影响；
+这也解释了为什么补丁前后 det 文本逐字节相同。
+
+**重启纪律**：22:31 停引擎 → 重编 libr3d（exit 0，56,576,512B，22:31:27）→ 用计划任务
+（Register-ScheduledTask，cmd /c "start bat 8099 low detach"）拉起 → 22:42:35 PID 67460 起，
+13.9 s load，/v1/models 答上，400K ctx。中途第一次用 `schtasks /tr` 引号被 cmd 吃掉失败，
+第二次用 PowerShell 原生 Register-ScheduledTask 成功；注意 start bat 的 pid 文件写入滞后，
+轮询要以 Get-Process + /v1/models 为准，不能只看 pid 文件（假阴性陷阱）。
+
+### 二、Tier-0 三探针（全判负/已覆盖 ⇒ kernel 层无免费午餐）
+
+1. **/graph census gemm_nt_q_multi**：图里真实 24 节点（index 1427/1457…），geometry
+   `K=2048 group=128 dtype=i8a8h N0=256/2048`，band `M≤16` → kernel `gemm_i8a8_multi_m16`
+   @ libr3d priority 50，computes「up to five gemm_nt_q_i8a8_halo_m16 K-parallel tiles in one
+   launch」⇒ dflash2 draft 的 gemm 早已融合在烧；plugin 装载序 libr3d(3) 先于
+   libr3dmoe/libr3dx/librhc(4/5/6) 证 shadow。判负（已有）。
+2. **QSA_INDEX_SHARE M=1 探针**（qsa_score_probe.hip 加 M=1/M=2 重编，探针与引擎共驻）：
+   mx M=1 0.198ms / M=2 0.111 / M=4 0.074 / M=8 0.067；mx1h M=1 0.138 / M=2 0.083 / M=4 0.068 /
+   M=8 0.071。qsa_score 成本由 key-stream 读主导（ceiling 616MB，M 无关）⇒ 行削减省不下
+   key 读，上限 ~1-2%。判负。附带钉死 mx1h 赢 M≤2、M=4 平、M=8 输（§341 规则正确）。
+3. **hc grid 尾波普查**：/graph hc_write_read 真几何 `n=2048 hc=4 lowrank=256 ... ranged M 1..16`；
+   hcf_write_kernel grid=dim3(M, ceil(n/256)=8) ⇒ decode M=1→8 blocks / M=8→64（96 CU 以下 =
+   欠订阅，非尾波），prefill M=2048→16384 blocks 尾波 ~0.2%。rdna_gr 的波量子无靶。判负。
+
+### 三、收口
+- 七份报告 + 探针改动 + scratch 已 commit 964ceb6 并推 origin（166 文件）；
+- 本 §343 + fragW2 补丁另 commit。
+- 元结论不变：kernel 层不欠；剩余真杠杆只有 C8 接受率 + 已落的 fragW2 correctness。
