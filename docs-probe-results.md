@@ -19881,3 +19881,40 @@ Windows 修复待推 origin」——实际已在 `mine/main`（zhuchiheng fork�
 07:13:34 脚本结束即把引擎停掉，08:06 才经计划任务 bat 重启（PID 38336）。脚本末尾
 `Add-Content` 报「流不可读」导致 job exit 1，`.log` 只留下前两行阶梯，完整数据在
 `.log.console`。教训：凡自起引擎的脚本 finally 必须把生产引擎拉回来；或起停全部走计划任务。
+## 320. QSA exact-score 线程核探针：分头平面 + 有序归约 = 逐位等价，decode M=4 提速 1.44×（2026-12-23）
+
+**问题**（§305 丁表唯一未测项，web F11「+10-22%@131K+」的设计灵感）：把生产 `qsa_score_mx_kernel<4>`
+（一 wave 16 查询行 × 4 头全载 VGPR=234 → 2 waves/SIMD）拆成 **HEADS=1、grid.z=头** 的线程核，
+四个头写**独立 plane**，再来一个**固定顺序归约核** `out = (((0+r0)+r1)+r2)+r3)*rsqrtf(n)`——
+能不能比生产快、且不破 §21 担心的逐位确定性？
+
+**答案（探针 `deploy/windows-launchers/probe/qsa_score_probe.hip`，与生产引擎共存实测）**：
+
+1. **逐位等价成立**：小形状 (M=4, NB=64) 上 mx1h+reduce 与 mx **memcmp 全等 0/256**。
+   机理：生产核的 acc[h] 是头私有 WMMA 累加器，求和顺序 0,1,2,3 两边一致；reduce 用设备侧
+   `rsqrtf(128.0f)` 保证 inv 常量位相同。⇒ **§21 的"覆盖写破确定性"障碍解除，且分形规则（M≤4
+   用 mx1h，否则 mx）可以安全混用**。
+2. **形状依赖的胜负**（decode 真实宽度 nb=100355，25.7 MB key 流，ceiling ~700 GB/s）：
+
+   | 形状 | mx（生产） | mx1h（线程核） | 判 |
+   |---|---|---|---|
+   | **decode M=4** | 0.137 ms | **0.095 ms** | **1.44× 赢** |
+   | **verify M=8** | **0.100 ms** | 0.136 ms | **0.74× 输** |
+   | prefill M=64 | 0.108 | 0.158 | 输（plane 写流量） |
+   | prefill M=256 | 0.283 | 0.810 | 输 |
+   | scalar（参考） | M=4: 0.446 / M=8: 0.826 | — | decode 端不可用 |
+
+   mx1h 只在 **M=4 且大 nb** 赢；M≥8 全输。引擎 tok/step 3.71 ⇒ 大部分行 M∈{4..8}，
+   混用规则的理论收益 = qsa_score 份额 3.8% × 0.31 × (M=4 行占比) ≈ **decode +1% 上下**，
+   值得落地但非大菜。
+3. **prefill 端 mx 的 probe 数字不可外推**：probe 固定 out=256 MB 大板，M=2048 档 1.25 ms 主要是
+   128 MB 写流量；引擎真实 out 是 topk 工作板，形状不同。
+
+**踩坑记录（吃掉半轮调试，必须留）**：`hip_bf16.h` 的 `__float2bfloat16/__bfloat162float`
+在 **hipcc 独立编译的 host 路径**（MSVC CRT）下退化：`float_as_uint` 变成值转——1.75f→1.0、
+-3.25f→0.0，喂进 H2D 的输入几乎全 0，三个 CHECK 全灭（"mx vs CPU maxrel=1、out 全零"）。
+**device 侧正常**。修法 = host 自带 `bf16_host/bf16_val`（memcpy 位转 + RNE）。
+教训：**探针 host 端永远不要用 hip 头文件的位转 intrinsic**。
+
+**下一步（待批）**：把 mx1h+reduce 按 M≤4 分形落进 `libhalo/halo_qsa_score_bf16.hip` 的 emit
+（需要 plane 临时板 + reduce launch；改 emit 规则），走验证三步（rad-kbench / det 哈希 / 8K 中位）。
