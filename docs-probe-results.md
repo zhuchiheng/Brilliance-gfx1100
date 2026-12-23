@@ -20405,3 +20405,53 @@ GPQA 型任务级评测，成本在语料搭建不在引擎**。
 
 **教训（记档）**：别拿「别人的映射表」当「自己的机会清单」——19 行里 14 行指向我们根本不发射的
 arch op。对账发射点只要 grep 十分钟，能省一次无意义的端到端实验。
+
+## 335. Clifford 三审计回收：SWAR/VGPR/退休全判负，捡到表外 spill 目标（2026-12-23 下午）
+
+用户令「四引擎深入分析形成报告」的最后一环 = 三个只读子代理审计（任务出处 §2.5、判决入
+`docs/four-engine-deep-dive-20261223.md` §2.6/§5.2）。全部回收，结论比预期更干净：**没有可搬的
+kernel 收益，但审计过程本身证伪了三条旧假设、捡到三个真目标**。
+
+**审计 A（SWAR 解包符号扩展）→ 无对应物**。ISA 直方图实证（SDK clang++ `--cuda-device-only -S`
+编 r3dh_moe_gemm_iqr.hip，48 个模板体）：`v_dot4_i32_iu8:10092 / v_mad_u32_u24:7680 / v_perm:3376 /
+v_bfe:6640 / v_ashr*:0`。trellis 解包 = `rad_gpu_iqr_dec.h:315-326` 的 `sudot4(…, -126)`（偏置折进
+dot 第 5 操作数），无符号恢复步骤；全仓 `__vcmpeq4` 系反模式 0 命中；Clifford magic `0x00204081`
+我们已在 wa16/pa8i8 四处在用。真替换点全在热路径外（iqr_gate fallback、GGUF 插件系——跑 GGUF
+iq 容器才有意义）。**asm_forge 静态法本机跑通**（借法成功；坑：Windows mangled 名含 `?`，他的
+标签正则 0 命中需扩）。
+
+**审计 B（VGPR/spill）→ 三热点全瘦，unroll-1 零 delta**。双路互验（现役 libr3d.dll 出厂 .kd +
+原始 flags 复编）完全一致。先修正任务书尺子：热点 kernel 全是 **wave32**，预算 1536 VGPR/SIMD
+（`r3dh_gemm_iqr.hip:83` 注释自证按 wave 档位设计）——「168 VGPR=≤3 waves」是 wave64 老尺子，
+wave32 换算 168 VGPR = 9 waves。实测：moe_iqr 162-186 VGPR→8-9 waves、iqr_tile(M=2-8) 113-118→9、
+GEMV 105-110→12、hc 三连发 47-129→10-16，**全部 0 spill / 0 scratch**。unroll-1 实验（E1/E2 打在
+moe K-block 外循环 + tile 循环，E4 打在 hc upmix kk 循环）**VGPR 一字不变**——压力在活值集
+（bq[2][8]/w[16]/out[NT]）不在展开复制；E4 的 `<…,true,32,…>` 变体降到 94 VGPR 但换 528 B/lane
+溢出（Clifford 配方直移植在我们代码上会 spill）。**234→120 在这里没有对应物**（他的场景 = clang
+默认全展开大静态循环，我们的手写核已按预算控制）。事实更正：hc decode 形态是 **3 launch**
+（normdec/down/upmix，`r3dh_hc_read.hip:2077`），AGENTS.md「只有 2 个」过时。
+**表外真目标**（下轮 kernel 队列，判据「>128 且有 spill」命中者）：
+1. **`qsa_score_mx_kernel`：256 VGPR / 116 spill / 468 B/lane**——§266 里 3.8% 的生产核（mx =
+   HEADS=4 在役形态），首个明确可修的 spill；
+2. `libr3d/r3d_gemm_i8a8.hip` 老行 `gemm_i8a8_tile_kernel<*,256>`：256 VGPR / 198 spill / 564B；
+3. `vsa_attn_kernel` 436 spill、`halo_attn_dense_kernel` 家族 100-134 spill。
+产物 `E:\software\qwen4-vgpr-audit\`（carve.py + shipped_meta.yaml 14876 条 + resp_common.rsp 可复现）。
+
+**审计 C（last-block 原子退休）→ 整族不够 §1ms 线，判负**。链清单逐条 file:line（详见报告 §2.6）。
+三处前提被证伪/修正：moe_gemm_q decode **单 launch**（r3dh_moe_gemm_iqr.hip:737-744，双 launch 只在
+prefill band）；gemm_nt_q 生产行单 launch kernel 内屏障（§43：barrier 2.2× 是探针数，进引擎后与
+8× 冗余激活读相抵，M=8 数学拿不到）；我们自己**早已有 retire**——`rg_kernel`
+（r3d_router_gemm_scatter.hip:421-430，fence+ACQ_REL+last-block 自清零，38 call/step），hc upmix
+的 wcnt 到达计数器也是同族（缺自清零，不可 graph 重放，但我们 §286 已关 graph 路线）。
+全族可退休链 ≈210-220 launch/step ≈ 715 的 30%，按 b2b=1.30 µs 实测口径总账 **0.28-0.51 ms/step**；
+§286/§279 的真相适用：间隙池主体是依赖等待不是提交成本，retire 省不了等待。同形先例 §317
+（qsa_work 3→1 = 17.6 launch/step）端到端 +0.3-0.7% 噪声。唯一小候选 hc down→upmix（74/step，
+机制现成）上限 0.17 ms——8K±1% 验收协议量不出，**不做，除非打包**。Clifford 侧新纪律一条：
+**block 数 ≈ CU 整倍时禁 retire**（moe_sum.cu:120-122，不让位退化成串行），将来若上 pack_tail
+占位打包再解禁。
+
+**四引擎深挖至此全线闭环**。净收获清单：LLP64 修复（已修已入库）、asm_forge 静态法（跑通可复用）、
+qsa_score_mx spill（新队列项，唯一明确可修的）、phase-aware 旋钮（原生已有）、退休纪律（block≈CU
+整倍禁用）、以及三条被证伪的旧假设（hc 2 launch、moe 双 kernel、barrier 2.4× 可拿）。
+「比肩前沿」的账最终落在：我们的手写 iqr/wave32 核本来就站在 Clifford 同层的预算意识上，
+他的 500 t/s 是 1-bit bag + Linux 裸机 + 缩水上下文的**口径**，不是可移植的差距。

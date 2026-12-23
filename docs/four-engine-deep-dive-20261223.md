@@ -232,6 +232,43 @@ hipMalloc 就停）。全量 kbench 的判决全是**正确性/结构**量——
 5. **PLE 预 fault**：我们 n-gram 19.07 GiB 在 SSD（warm cache 17 µs/64 KiB）；他们的
    WILLNEED 预 fault 是启动期胜利，我们已有 read-ahead 线程，等价。
 
+### 2.6 三个审计已执行（2026-12-23 下午，只读子代理，终判）
+
+**审计 A（SWAR 解包）→ 无收益**。生产 trellis 解包（kernelcommon/rad_gpu_iqr_dec.h:315-326）
+= `__umul24` + `__builtin_amdgcn_sudot4(…, -126)` + alignbit/v_perm，**零 v_ashr**（ISA 直方图实证：
+48 个 moe_iqr_kernel 模板体 v_dot4 10092 / mad_u24 7680 / perm 3376 / bfe 6640 / ashr **0**）；
+全仓 `__vcmpeq4/__vsub4` 反模式 0 命中；Clifford 的 magic `0x00204081` 我们已在 wa16/pa8i8 unpack
+4 处在用（halo_gemm_wa16_nt_m64.hip:45 等）。真替换点全在热路径外（iqr_gate fallback 自认慢 20-25×、
+GGUF 插件系——跑 GGUF iq2/iq3 容器才有意义）。**他的 2.27× 在我们这里没有对应物。**
+附带：asm_forge 静态法跑通（SDK clang++ --cuda-device-only -S + -Rpass-analysis，Windows mangled
+名含 `?` 需改正则）；产物 C:\Users\X\AppData\Local\Temp\iqr_audit_moe.s。
+
+**审计 B（VGPR/spill）→ 三热点不值得动，但捡到表外目标**。出厂值（现役 libr3d.dll 切 109 个
+code object 读 .kd）+ 复编值双路互验完全一致。热点 decode 实例**全部 0 spill / 0 scratch**：
+moe_iqr 162-186 VGPR→8-9 waves（wave32 尺子，预算 1536/SIMD，r3dh_gemm_iqr.hip:83 注释自证
+设计时就按这个档位）、gemm_tile 113-118→9、GEMV 105-110→12、hc 三连发 47-129→10-16。
+unroll-1 实验 E1/E2/E4 **全部 0 delta**（循环是 runtime-bound，压力在活值集不在展开）——
+**他的 234→120 我们没有「编译器偷偷展开」状态**。强移植他的配方反砸 spill（E4 的 true,32 变体
+94 VGPR 换 528 B/lane）。**表外新目标**（下轮 kernel 队列）：`qsa_score_mx_kernel`
+**256 VGPR / 116 spill / 468 B/lane scratch**（§266 里占 3.8% 的那个）、老行 `gemm_i8a8_tile_kernel<*,256>`
+256 VGPR + 198 spill、`vsa_attn_kernel` 436 spill。产物 E:\software\qwen4-vgpr-audit\（可复现）。
+
+**审计 C（原子退休）→ 整族不够 §1ms 线，判负**。三处前提修正：moe_gemm_q decode 本就单 launch
+（r3dh_moe_gemm_iqr.hip:737-744）、gemm_nt_q 生产行单 launch kernel 内屏障（§43 已证 barrier
+收益在 M=8 数学拿不到）、hc_write_read 是 **3** launch 不是 2（r3dh_hc_read.hip:2077 注释自证，
+AGENTS.md 过时）。我们早已自带 retire（rg_kernel，r3d_router_gemm_scatter.hip:421-430，38 call/step，
+last-block 自清零，hipGraph 友好）。全族可退休链合计 0.28-0.51 ms/step（探针空 kernel 上界也只 0.98），
+§286/§279 已证间隙池主体是**依赖等待不是提交成本**——retire 省提交点不省等待。
+同形先例 §317（qsa_work 3→1，17.6 launch/step）端到端 +0.3-0.7% 噪声，外推全族 220 launch ≈ 2-3%
+但被 §286 戳破。**唯一小候选**：hc down→upmix（74/step，机制现成，wcnt 预清零改自清零 + n16 补
+到达逻辑），上限 0.17 ms/step，8K 验收协议（±1%）量不出来——**不做，除非与别的链打包**。
+Clifford 侧还学到一条纪律：**block 数 ≈ CU 整倍时禁用 retire**（moe_sum.cu:120-122，block 不互相
+让位退化成串行）——若将来上 pack_tail 式占位打包再解禁。
+
+**三审计总判**：Clifford 的数字属于 1-bit bag + 裸机无 OS + Linux，技术层我们本就有等价物或已按
+同预算设计；**没有直接可搬的 kernel 收益**。真正捡到的 = 表外 spill 名单（qsa_score_mx 116 spill
+为首，3.8% 占比，改起来是明确的局部活）。
+
 ---
 
 ## 3. raspy135/SmallTide（121★）— 「边生成边还 VRAM」，政策层可搬
@@ -356,17 +393,17 @@ hipMalloc 就停）。全量 kbench 的判决全是**正确性/结构**量——
 | **nefon** | 同卡 | Qwen4 EXL3 4.0bpw（~30 GB 分层） | 265.8（MTP k=3）/ 220.0（DF2 tree）/ 135.8（M=1） | **PHOTON 19,845 @142.6K；无损 6,895.5 @255K** | PHOTON-DSA v3 8× 压缩；KVarN；PrefixRing 0.31 ms |
 
 ### 5.2 判决（按可动性排序）
-1. **rdna3-fusions = 唯一 drop-in；廉价探针已执行（§1.6）**：Windows 编成四 DLL（HEAD 加第四个
-   head/libr3ahead）、rad-kbench 4225 pass / 60 rmsnorm device-error / worst 4.360e-03、融合行休眠
-   与 graph-confirmed 一致（这些都是正确性/结构量，与引擎占不占 GPU 无关）。**未结**：rmsnorm
-   60 case + selftest segfault（裸 host hipMalloc 即崩 ⇒ host plumbing 非内核数学），最小实验 =
-   只跑 rmsnorm 那一行。剩余动作 = 钉 Windows 两层（launch/host）+ 查 graph 行能否改指融合 op
-   （`mhc_post_collapse_rmsnorm` 3→1 对 hc_write_read 12.3%、倒排索引 MoE 对对 moe_gemm_q 24.0%）
-   + **端到端速度要带插件干净重启再测**（他们没测，我们测了才有发言权）。
-2. **Clifford 技术移植 = 三个审计**：① 我们解包路径有无软件符号扩展（SWAR 2.27× 的同类）；
-   ② MoE/HC 最热内核的 VGPR/spill 审计（unroll-1 换占用，他们 234→120 VGPR 的先例）；
-   ③ 多 launch 归约链的 last-block 原子退休模板（对 hc_write_read / moe_gemm_q）。
-   数字不搬（不同权重/OS/引擎），技术全搬。
+1. **rdna3-fusions：终判 = 参考库非拿来即用（§1.6 + repoint 对账）**。①LLP64 `long`→`uintptr_t`
+   已修（fork 4e08631），rmsnorm 修复后 kbench 全过 + 2292 全绿；②裸 repro 首分配崩定性 =
+   ROCm-Windows quirk 非内核；③**repoint 收益 = 0**（19 行全对账：librhc→DS41/hyv4flash、
+   libr3dmoe→inkling2/DS41、libr3ahead→w2a8 2-bit、libr3dx→仅 rmsnorm 同 op 替换——
+   qwen4exp 一个都不竞争）。端到端不用测（图行选择不变）。价值 = 同卡 kernel 写法参考 +
+   libloader 集成已入库（缺库仅 log）。
+2. **Clifford：终判 = 无直接可搬收益（三审计，§2.6）**。SWAR：生产 trellis 零 v_ashr，
+   magic 已在用；VGPR：三热点 0 spill、unroll-1 零 delta（本就按 1536/wave32 预算手写）；
+   retire：整族 0.28-0.51 ms/step 不够 §1ms 线，且三前提（moe 双 kernel / hc 2 launch /
+   gemm_nt barrier 2.4×）两处证伪。**捡到表外真目标**：qsa_score_mx_kernel 256 VGPR/116 spill
+   （3.8% 占比，局部可修）、老 gemm_i8a8_tile<*,256> 198 spill、vsa_attn 436 spill——进 kernel 队列。
 3. **nefon PHOTON = prefill 侧学习对象**：我们冷 prefill 5,005 vs 他们无损 6,895.5 @255K
    同量级；PHOTON 19,845 是有损压缩档。读 `photon/` 设计 + `NEFON_HIP_FUSE_EPILOGUE`
    （−40 launches/step，与我们 M=1 同形状）评估移植。
@@ -385,5 +422,8 @@ hipMalloc 就停）。全量 kbench 的判决全是**正确性/结构**量——
   git trees API。
 - raspy135/SmallTide：README.md、LIMITATIONS.md、docs/qwen4-benchmarks.md、git trees API。
 - catonooka/nefon：README.md（PHOTON 行、贡献者表、硬件矩阵）。
+- 三审计（§2.6）子代理产物：E:\software\qwen4-vgpr-audit\（carve.py / shipped_meta.yaml 14876 条 /
+  resp_common.rsp 复现 flags / exp_moe_e1·e2 / exp_hc_e4）；C:\Users\X\AppData\Local\Temp\iqr_audit_moe.s
+  （ISA 直方图源）；退休审计的链清单全带 file:line（rg_kernel r3d_router_gemm_scatter.hip:421-430 等）。
 - 我们：docs-probe-results.md §260（KV 全驻留）、§264（语料切片纪律）、§266（400K 画像）、
   §316（TTFT/prefill）、§326-§328（mx1h）、§330（pin 探针/工具链）、§331-§332（普查/同卡筛选）。
