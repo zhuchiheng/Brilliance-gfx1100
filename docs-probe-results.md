@@ -20355,3 +20355,53 @@ nefon PHOTON prefill 深入分析。**独立报告 = `docs/four-engine-deep-dive
 - **SmallTide（121★）= 政策层可搬、代码不可**（LIMITATIONS：gfx1100 编不过，RDNA4 WMMA only）：边生成边还 VRAM（DXGI/amdgpu sysfs 盯空闲 → mid-decode 缩/长专家池，0.44 s 还 ~4 GiB、0 NVMe 读）治我们 400K 边缘态 OOM；phase-aware 采样（think 0.9 / answer 0.6）= 零成本 serving A/B（GPQA +3.53%、停摆 −21%）。Qwen4 16 GB 卡 0.00% skipped 逐位=全驻留。
 - **nefon（45★）= prefill 侧学习对象**（同卡同模型，EXL3 4.0bpw ~30 GB 分层）：**PHOTON-DSA v3 = 层级 8× prefill 压缩**（精确前端/系统锚定 + Tri-Signal indexer + 自适应预算 72..120），实测 19,845 tok/s @142.6K（有损 6/6 Needle）；**无损冷 prefill 6,895.5 @255K vs 我们 5,005（§316）同量级**；`NEFON_HIP_FUSE_EPILOGUE` M=1 router+top8 & WHT128+gate_up 融合 −40 launches/step（与我们 M=1 同形状）；PrefixRingCache 0.31 ms 250K 热恢复。
 - **总判决**：现役 225-260 tok/s @400K 无替代理由；四家 = 下一批候选（①fusions 探针 ②Clifford 三审计 ③PHOTON 学习 ④SmallTide 政策笔记），全落既有队列纪律。
+## 334. 干净态 mx1h 复测结案 + repoint 终判 + phase-aware 旋钮发现（2026-12-23 下午）
+
+**背景**：四引擎深挖报告（`docs/four-engine-deep-dive-20261223.md`）落盘后，收两个尾巴：
+mx1h 在干净态下的端到端 A/B（§327 事故态数据不可信），以及 rdna3-fusions 19 行 graph 映射的逐条对账。
+
+**一、mx1h 干净态 A/B：判负，维持默认 OFF**
+
+停生产（PID 56420）→ 计划任务起 OFF 臂（20 s ready）→ exp29 tail-slice 协议（400K、128 gen、5 runs）：
+
+| 臂 | PID | MEDIAN tok/s | ms/step | acc |
+|---|---|---|---|---|
+| OFF（HALO_QSA_MX1H 未设） | 53316 | 131.0 | **16.28** | 16.2% |
+| ON（wrapper bat 里 set） | 16656 | 130.7 | **16.32** | 16.2% |
+
+差 +0.25%，噪声带内。acc 16.2% 是 tail-slice 语料的固有值（与生产 256-gen 协议的 42.5% 不同源，
+arm 之间同协议可比即可）。**结论：§327 事故态下的 142.0/142.4 无差不变，干净态同样无差 ⇒ 维持默认 OFF。**
+机制解释：编号任务 M≈7 不过 §324 定的 land 门（M≤4 && n==128 && heads==4），且拆头平面省的
+qsa_score 3.8% 里可拆部分太小，端到端吃不出来。
+
+**二、rdna3-fusions repoint 终判：收益 = 0**
+
+19 行 op 映射逐一对账（grep 我们 arch 的发射点）：
+- librhc 9 行全指 **DS41 mhc_***（deepseek41.cpp:907）或 **hyv4flash ihc_***/gate_mul/junction
+  （hyv4flash_common.h:602-792）——qwen4exp_fp8 一个字都不发。§1.3「3→1 正对 hc_write_read 地盘」
+  猜测作废：mHC 是 DS41 的 multi-hyper-connection，我们的 hc_read/hc_write/hc_write_read 是另一族 op。
+- libr3dmoe 4 行：moe_scatter_inv/gather_inv 只有 inkling2.cpp:771；gemm_nt_q_multi 只有 deepseek41
+  qkv_multi ⇒ 全 miss。
+- libr3dx 5 行：唯一命中 rmsnorm = 同 op 替换（无融合收益，且被 libr3d shadow）；
+  dflash_conv_*/attn_paged_gate_quant/gate_quant_fp8 在我们图里无同名 op。
+- libr3ahead 1 行 gemm_nt_q_w2a8_gemv：约束 `C_IN("dtype","w2a8")` = 2-bit 码，我们 IQ4R-V4 是 i8a8 ⇒ 不竞争。
+
+⇒ **drop-in 对 qwen4exp-IQ4R 的 repoint 收益 = 0，端到端不用测（图行选择不变）。**
+该库价值回到「同卡 kernel 写法参考」。LLP64 修复（long→uintptr_t，r3dx_args.h:77 / r3dx.h:41 /
+r3dx_rmsnorm.hip）仍留本地 fork commit 4e08631；集成进引擎的 libloader（R3DX_LIB 缺失仅 log）
+已随 2.12+ 在 HEAD，rad-kbench 2292 全过 + rmsnorm 60 case 全绿。
+裸 repro 的首次 hipMalloc 0xC0000005 定性 = ROCm-Windows 裸 host 无 VMM/pool bootstrap 的 quirk
+（post-setdev hipMemGetInfo rc=0 free=25743982592 证明 24 GiB 可见），非内核问题，不阻判决。
+
+**三、SmallTide phase-aware 采样 = 引擎原生已有，零工程**
+
+报告写「phase-aware 是零成本可借旋钮」后核了代码：**我们早就有**——
+`--thinking-temperature`（config.cpp:1640，"temperature inside reasoning only"），
+sampler.cpp:966 `phased = sp.uses_thinking_temp()`、:1036 per-token 选 `thinking_temp : temp`、
+:741 think 状态机 `st.think.start(...)` 识别边界。实测带 `temperature=0.6, thinking_temperature=1.5`
+的请求正常执行（48 reasoning tokens）。SmallTide 的配方（think 内 0.9 / 出 think 0.6，top_p 0.95、
+top_k 20）报的收益是质量向（GPQA +3.53%、长度停摆 −21%）——**做不做 A/B 取决于用户要不要跑
+GPQA 型任务级评测，成本在语料搭建不在引擎**。
+
+**教训（记档）**：别拿「别人的映射表」当「自己的机会清单」——19 行里 14 行指向我们根本不发射的
+arch op。对账发射点只要 grep 十分钟，能省一次无意义的端到端实验。
