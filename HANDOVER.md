@@ -67,13 +67,13 @@
 |---|---|---|
 | ① | IndexShare（draft step 共享 top-k） | **无对应物**：DFlash2 block drafter = 一个 query pass 覆盖整块（`engine_draft.cpp:183-184/:693`），draft head 自身无 QSA（`rad_block_dflash2.h` 只有 op_attn/op_qat），trunk+verify 行同一次 issue 打分（`rad_qsa.h:520-555`）。−1.9× 杠杆结构性已存在。 |
 | ② | prologue fusion 12→4 | **已落地** = wpt（work+bkey+tail 三件→1），`r3d_rows.cpp:3189` 注册 + `RAD_QSA_WPT` 门（`rad_qsa.h:293-296`）；§317 同二进制真 A/B = **+0.5%（噪声）**。 |
-| ③ | FWHT 低 bit | **基础设施已在**：`fwht128` encoding、had_quant_act_i8g/fp8、旋转 i4r/i6r KV、`v20_iqr.h:156` 旋转 signed quants B∈{2,3,4}。**开放的是采纳**：u2/u3 改旋转码 = 容器重转 + KLD（质量杠杆）。 |
+| ③ | FWHT 低 bit | **已核验（§325）**：旋转形态族 `kSigned` B∈{2,3,4} + `kTable` B∈{3,4} 已覆盖 u2/u3（`v20_iqr.h:158-171`，`Form.rot` per-form）；生产 u4 = trellis 族 `kTrellisMad`（非旋转）。旋转 vs trellis @ u2/u3 = **质量对照（KLD）非能力缺口**；磁盘无 u2/u3 容器 ⇒ 采纳 = convert-spec 决策，**推迟到真要 u2/u3 容量档**。 |
 | ④ | radix/invariant top-k | **已确定**：qsa_select tie 按 block 序发射（`avx_qsa.cpp:441-474`）+ 每 block 一个 order key（:14）+ -INFINITY 填充（:211-214）。 |
 | ⑤ | A/B mx1h 分形 vs QSAQUAD | **已判决（§324）**：QSAQUAD（scalar reduce-SCATTER）decode M=4 比 mx1h 慢 4.3×、比 mx 慢 3.3×，**出局**（它的 +1.6–2.2% 是相对 Strata 自家 baseline，不是相对 WMMA）。mx1h+reduce = M≤4 赢家（1.30× vs mx，0/256 bitwise 等价），M=8/prefill 输 ⇒ land 规则 = M≤4&&n==128&&heads==4。**mx1h 尚未 land**（生产 mx = HEADS=4，无 head-split）；land 需 HEADS=1 写 plane + reduce kernel + plane scratch + 停引擎重编，边际 +0.8~1.1% 但 bitwise 安全。 |
 | ⑥ | a935 bkey_tail 移植 | **已完成**（`7b2fafd`）+ 已测（§317 +0.5% 噪声）。 |
 
-⇒ **kernel 家族没有大杠杆了。** ⑤ 已判决（§324：QSAQUAD 出局、mx1h = M≤4 赢家、尚未 land）。
-真正开放：**③ 的 FWHT 采纳（质量）**、mx1h 是否 land（边际 +0.8~1.1%，bitwise 安全）、以及下面旧账。
+⇒ **kernel 家族没有大杠杆了。** ⑤ 已判决（§324）、③ 已核验并推迟（§325）。
+真正开放：**mx1h 是否 land**（边际 +0.8~1.1%，bitwise 安全，需 plane scratch + 停引擎重编）+ 下面旧账。
 旧账：docs §302 未写 · C8 `--draft-depth-load` 是否绕开 max-num-seqs=1 · `ngroup = 1` 移植后实测接受率 ·
 Strata-rdna3 两条 Windows 修复待推 origin · llama.cpp q4_0 issue + PR #35400 评论。
 
