@@ -20652,3 +20652,57 @@ rebuild-verify.log。用户指令原话：停+编+起应全在一个脚本。踩
 **QSA 这条线（①②）整体收口**：② decode 占用率已被 §337 以更低代价解决并部署（生产 PID 56420，16.01 ms/步）；① prefill 线程核移植进探针、实测全形状输给 WMMA mx。**§322 的「QSA 是最小的一档」「真正的大杠杆不在 QSA kernel 里」坐实**——连 LDS key-tile 线程核都翻不过 WMMA。剩余 headroom 在别处：接受率（36-66% 随语料摆）、moe_gemm_q 24.0%、launch 融合族（§322）、TTFT/prefill 88.8s 的新 kernel 活、u2/u3 容量档（需 +32GB RAM）。
 
 **产物**：`deploy/windows-launchers/probe/qsa_score_probe.hip`（+`qsa_score_thread_kernel` + CHECK 4d + header RESULT 块，721 行，LF，hipcc 编译 exit 0）。无引擎重建、PID 56420 未动、未 commit 引擎侧。两个只读调研子代理报告归口于本节。
+
+## 342. 三方向探查全负收口 + RedStrata 深潜 + 「今天变慢」一枪钉死（2026-12-23 晚）
+
+三只读子代理并行 + lead 代码核实，全落 §337 新画像基线（16.29 ms/step、8K 编号 505-525）之上。报告落盘未提交：`tmp-moe-gemm-q-report.md` / `tmp-launch-fusion-report.md` / `tmp-prefill-kernel-report.md` / `tmp-redstrata-report.md`。归口 `docs/four-engine-deep-dive-20261223.md`（commit 4cf7b9f）。
+
+### 一、moe_gemm_q 方向：格式闭死（moe-gemm-q-probe）
+
+- **Q1 普查**（obj107.elf，内核自 §337 0451bd6 后未变）：NR=1 dot 环 327/352 条指令/unit；§49 的「208 条」指核心语义（64 state+64 umul24+64 dot4+16 fma）仍成立，×1.6 是窗口抽取/激活/流水机器；解码占 ~60%；tile 路 450 条**同样付满解码税**。
+- **Q2 指令不是墙**：实测 ~52G instr/s = 发射屋顶 12%；字节 118-309 GB/s = 峰值 13-35% ⇒ **延迟/gather 受限**（与 §287「mad dot 不是指令墙」互证）。24% 占比里只剩 C6 式 M-band 调参（个位数%），没有 8-13% 结构杠杆。
+- **Q4 位宽扫描**：unit 数 ∝ N·K/2048 **与码宽无关**——u2/u3 不减指令不减时间（M=1 实测 u3≈u4≈u5 平，u4 最快 = CB=64 对齐甜点）；u 档是容量杠杆非速度杠杆，而 VRAM 非当前约束。
+- **Q5 账闭合**：38 层 × 115.4 µs（S1+S2@M=4）= 4.39 ms ≈ 24% ✓；µs/tok 随 M 单调降 27.3→23.1→17.9→15.8——**moe 的均摊杠杆在接受率不在 kernel**。
+- 残留开口：moe_w4nl_probe 扩 iqr 臂扫描（dot/tile 强制路 × M∈{1,2,4,8}，判据 M=2-4 dot 路赢 ≥5% 才进引擎 A/B）。
+- 代码核实纠 docs 债：moe_gemm_q row 表实挂**八条 row**（iqr/mxfp4a8/w4a8/w4a4/i8a8/ag256/w4nl/e4m3/bf16，r3d_rows.cpp:3555-3680）；**iqr 已带 FWHT-128**（:3558）；**w4a8/w4a4 prefill 掉 libavx**（:3598/:3678）。
+
+### 二、launch 融合族方向：采完，不值（launch-fusion-probe）
+
+- 每步全提交 **715-803 launch**（715=§296 dump 差值；802=§216；差=adaptive spec 深度），op 窗口口径 ~460/步；~166-217 launch/token，已是融合形态（对照 llama.cpp W7900 ~1600/token）。
+- 开销分解：host 提交地板 1.30 µs×802≈1.0 ms=6%；rank 实测 2.08-2.27 ms=12.7%；**GPU 侧每-launch 固定池 3.9-4.2 ms=25%**（graph 碰不到——机制在且已修好，ctx.cpp:1659-1806 golden 393 ✓，但每 pass 只省 4.2 µs，提交层贴底）。
+- 候选全落地或判负：bkey_tail（§317 +0.5% 噪声）、hc_write_read（§310）、router ONE launch、dflash2 gug（§304 +3.9pp）、C4 1.36%、C11 上界 4.13%、prefill 0.09%。唯一没逐条判过的静态候选：qsa score+select+tail 链（sglang TopK V2 对应物，预期 ≤1 ms）——**判负归档，不追**。
+
+### 三、TTFT/prefill 方向：kernel 级闭死（prefill-kernel-probe）
+
+- 88.8s 是 **KV 流式时代的死账**（§305），§260 全驻留后已消；冷 69.7s=5005 tok/s 的构成（专家 15-16.5s@827 GB/s、QSA 29s@roofline、其余 23s@43% 效率）post-2.12 无新 profile（标静态分析）。
+- 唯一「新 kernel」候选 nefon PHOTON：无损档 6895.5 tok/s（同卡）但 **100% 有损设计** + 自定义注意力 ~230 MiB 适配器（非 .so 即插）+ CPU 兜底陷阱；prefill 非当前痛点 ⇒ 不搬。
+- RedStrata 的 Layer-First prefill 同判（见四）。
+
+### 四、RedStrata 深潜：机制独立、可搬性低，捡零件不搬仓（redstrata-dig）
+
+- dai8647/RedStrata f1efdb10（17 文件 +4192，NemoChonk 道）：Wave32 WMMA MoE（**入口 T≥9，纯 prefill 机制**）+ Layer-First Macro Chunking（每层 ≤16384 token 一次宏观 pass，冷专家每层只流一遍，「amortizes PCIe 3.0 H2D 4-16×」）+ GDP 三件套（fused decode T≤8 4→1 launch、zero-WY prefill 慢 21% 换 74.8 MiB、zero-hist verify +2 QTIP3 槽/层）。
+- 数字（7800 XT 16GB+PCIe3.0+DDR4-2666）：prefill 6.8×（160→1012 tok/s）；**decode 51.8-69.8 与我们 XTX 47.7-65.3 几乎相同** ⇒ 他们 decode 主机受限，我们全驻留没这个形态。
+- 可搬性判决：**layer-first 的 PCIe 摊薄没有分母、zero-hist/QTIP3 槽没有靶**；WMMA 核与我们 libr3d 同层（r3d_gemm_i8a8.hip:118、r3dh_moe_gemm_iqr.hip:145/:482、r3dh_moe_gemm_q.hip 全是同条 wave32 wmma_i32_16x16x16_iu8/bf16）——**新意在调度不在核**。自证「数字不搬」：他们的 INT8 WMMA dense GEMM 输 rocBLAS Tensile BF16（477.6 vs 658.7 tok/s@pp4096）自己 opt-in 关掉。
+- 三件便宜探针留档（一次 profile 定生死）：① NT_M 分桶思想——prefill M=2048 每专家 pair 分布 ≥90% 判负；② MTP kv_only 早退——drafter prefill 占比 ≥2% 才搬；③ fused GDP——gdn_conv_recur 若 split 则 k_hip_gdp_fused 是模板。
+- 定性：wave32 WMMA 下放 RDNA3 的**第三实例**（§322 #10687、§338-339 Clifford 之后），编排机制各家独立。
+
+### 五、drafter 线：双重关死
+
+- 我们的 = RadixArk DFlash2 唯一官方 pack（395M、block8=1 anchor+7 proposals、depth 6.5/7 已打满）；生态每个 Qwen4 容器都这同一个包。
+- 研究里更好的（DFlare/DBloom/AMD ceiling-clipped/CS-DISA）全部**无 Qwen4-35B B16/B24 容器**，Radiance 也无不支持头类型插件；用户无训练条件 ⇒ drop-in 关 + train 关。
+- 本体上限：双峰 36-66% 是 dflash_select 内容依赖 walk（§九十二）；draft_ceiling 实测 2-3 ⇒ **接受率受限非块受限**，扩块多半不值。一条未兑现顺风：moe_gemm_q M-无关 ⇒ 更大块 verify 在这台机器上更便宜（等容器）。
+
+### 六、全量扫描（用户 m34664 令）：速度带无新离群点
+
+- 上游 Brilliance 已 caught-up（12-22 Radiance 2.12.0 今天已并 677fc38；唯一没并 a5154a25=README 链接）。
+- ~35 只同卡同模型仓库全扫：真正新动静=nefon v0.5.12（Glimmer 档非 Qwen4）、RedStrata f1efdb10（已深潜）、SmallTide pager fix、Clifford license→MITNC-1.0；**大半停更**（rdna3-fusions 停在我们分析过的 HEAD、NeuraliX 12-11、scoria 12-07…）。decode 带 140-340 我们 225-260（400K）/505-525（8K 编号）落带内。
+
+### 七、「今天变慢」一枪钉死：ms/step 是尺，语料在摆
+
+- 现象：今天 475 请求 median 186 tok/s，用户记的 276 是 8K 编号档（今天照样 507-526）+ 高接受档。
+- 判决实验（当前构建 + 修好的 _kvall.yaml 重跑阶梯 400K）：**ms/step 16.06 vs 今早 16.50（-2.7%，kernel 无回退）**；acc 45.4%→19.7%——差异全在语料 tail（lcz 下午又落 32 帖，tail=语料最后 1200 token 被换）。§264 老纪律第三次实证。
+- 附带修：**2.12 YAML schema 改名 `kv-resident`→`kv-streaming`**（CLI alias 保留，config.cpp:865-889；YAML 层旧拼写直接拒「is not a key」）。_kvall.yaml:56 已修；**README-gfx1100.md:300 / README-gfx1100.zh-CN.md:266 仍挂旧拼写 kv-resident: 65536，文档债待修**。生产 dflash2.yaml 今早已改对。
+
+### 八、收口含义
+
+三条 kernel 线（moe/launch/prefill）+ drafter + 四引擎生态 = **软件面到头**。生产 2.12+66d77f6 无回退。剩余杠杆全在硬件（第二张卡 TP2 / +32GB RAM 的 u2·u3 档 / 认 225）与选料（§264 语料带、ngram 任务侧）。
