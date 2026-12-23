@@ -1,8 +1,10 @@
 # HANDOVER — Radiance/Brilliance gfx1100 + Qwen4-35B-A3B
 
-截至 2026-12-23。git main `31f7248`（已推 origin）。docs-probe-results.md 到 §322（1,178,907 B）。
+截至 2026-12-23 下午。git main `d6605e3`（已推 origin，含四引擎深挖报告）。docs-probe-results.md 到 §333。
 本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs-probe-results.md`（§1–§322）
 与 `AGENTS.md`（工作约定/铁律）。先读 AGENTS.md，再读本文件，再按需跳 §。
+**四引擎深挖报告** = `docs/four-engine-deep-dive-20261223.md`（rdna3-fusions / Clifford qwen4-radeon-500 /
+SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusions,qwen4-radeon-500-tok-sec,SmallTide,PHOTON}）。
 
 ---
 
@@ -10,7 +12,10 @@
 
 - **卡**：RX 7900 XTX 24 GiB over **USB4**（实测有效带宽 3.86 GB/s，墙在 dock 的 ASM246x 桥）。
   Host RAM 28 GB（生产引擎 RSS ~26.9 GiB）。CPU 侧 2129 个 op 走 `libavx`（host 串行，吃电源计划）。
-- **生产引擎**：PID **38336**（2026-12-23 08:06 起），端口 **8099**，`/health` = `{"qwen4-unc":"resident"}`。
+- **生产引擎**：端口 **8099**，`/health` = `{"qwen4-unc":"resident"}`。
+  **注意 2026-12-23 下午状态**：当前跑的是 mx1h ON 实验臂（计划任务起的 bat 带 HALO_QSA_MX1H=1），
+  实验已结束——恢复生产 = stop 后用 `start-radiance-qwen4.bat 8099 low detach`（不带 env）重启。
+  引擎现 build = 2.12+adde1ca（libloader + mx1h land，默认 OFF）。
   yaml = `E:\software\radiance-qwen4\qwen4-unc.dflash2.yaml`（DFlash2 drafter、i8 KV、kv 全驻留）。
   **引擎被停的代价**：重编 `radiance.exe` 要先停它（exe 被锁）；§319 的 ladder 脚本就误杀过生产引擎且无重启步。
 - **起服务两条安全路径**（铁律负一）：计划任务 `schtasks` 跑 `start-radiance-qwen4.bat`，或用户自己终端。
@@ -57,6 +62,9 @@
 §306 接受率/草稿质量 audit · §310–312 a935 fork 与生产配置 · §313 adaptive 塌缩 · §315 lcz DFlash2 社区 ·
 §316 TTFT 分解 · §319 8K–400K ladder · §320 QSA exact-score 线程核探针（分头平面+有序归约逐位等价，decode M=4 1.44×）·
 §321 Strata/hipfire/vLLM/sglang 怎么做同一个 QSA 核 · §322 引擎调研第二轮（排序后的可搬杠杆）。
+§323 队列逐条最小验证 · §324 QSAQUAD 出局 · §325 FWHT 采纳=convert-spec 决策 · §326 2.12 合入 ·
+§327 mx1h land 落地 · §328 默认关 · §329 两天复扫（Strata-rdna3 唯一有货）· §330 virtual slot 不搬+permlanex16 探针 ·
+§331-333 四引擎深挖（libr3dx 集成/LLP64 修复/repoint 终判）。
 定位：`Select-String -Pattern '^## 3\d\d\.'`。
 
 ## 5. 开放队列（§323 逐条复核后的真实状态）
@@ -73,9 +81,21 @@
 | ⑥ | a935 bkey_tail 移植 | **已完成**（`7b2fafd`）+ 已测（§317 +0.5% 噪声）。 |
 
 ⇒ **kernel 家族没有大杠杆了。** ⑤ 已判决（§324）、③ 已核验并推迟（§325）。
-真正开放：**mx1h 是否 land**（边际 +0.8~1.1%，bitwise 安全，需 plane scratch + 停引擎重编）+ 下面旧账。
-旧账：docs §302 未写 · C8 `--draft-depth-load` 是否绕开 max-num-seqs=1 · `ngroup = 1` 移植后实测接受率 ·
-Strata-rdna3 两条 Windows 修复待推 origin · llama.cpp q4_0 issue + PR #35400 评论。
+
+**下午更新（12-23 15:40）**：
+- **mx1h 已 land 且复测结案**：§327/§328 落地（默认关），干净态 400K A/B（同协议 exp29 tail-slice）
+  OFF 16.28 ms/step vs ON 16.32 ms/step ⇒ **无差，维持默认 OFF**。旧账里「是否 land」闭环。
+- **C8 --draft-depth-load：已判负闭环**（docs L19027：170.1/170.4/166.5 vs 172.6，压深度净亏）。
+- **ngroup=1：已判死闭环**（L18620/§303：launch 164 µs > 单条 GEMM 128.6 µs，且 wkt 与生产不符）。
+- **docs §302**：内容并入相邻节，不再单写（低价值）。
+- **四引擎深挖判决**（详见报告）：rdna3-fusions = ①LLP64 已修+kbench 2292 全过、②裸 repro quirk 非内核、
+  ③**repoint 终判收益=0**（19 行全对账不竞争）、剩 drop-in 端到端 A/B 与原子退休评估；
+  Clifford = 356 t/s 是 **1-bit bag+缩水上下文**非同量化档，技术层（unpack 符号链/VGPR 驻留/退休）可搬=三审计进行中；
+  SmallTide = RDNA3 编不过搬政策，**phase-aware 采样引擎原生已有**（`--thinking-temperature` config.cpp:1640 +
+  sampler.cpp:966/1036，质量 A/B 成本在人）；PHOTON = **判负不追**（无 L0/L1 路由、作者自述投机禁用）。
+- 新开放：**三审计回收**（SWAR unpack / VGPR·spill / 退休盘点，subagent 运行中）+ rdna3-fusions
+  drop-in 端到端 A/B（先查 mhc_post_collapse_rmsnorm 是否在 qwen4exp 发射——repoint 判负后此实验降级为可选）。
+- 仍悬（需用户授权/外部动作）：llama.cpp q4_0 issue + PR #35400 评论 · Strata-rdna3 两修推 origin。
 
 ## 6. llama.cpp 侧（PR #35514）
 
