@@ -20516,3 +20516,38 @@ LICM 会撤销。要么 unroll 1 阻断提升，要么 amdgpu_waves_per_eu 钉�
 （r3dh_gemm_iqr.hip:81 先例：allocator 把 floor 读作 target）。验证必须看 .kd 本身，
 kbench 全过 ≠ spill 修好了。**剩余表外目标**（审计 B）：gemm_i8a8_tile_kernel<*,256>
 198 spill、vsa_attn 436 spill、halo_attn_dense 100-134 spill——同款手法可复用。
+
+## 337. gemm_i8a8 SB=256 chunking 收尾 + rebuild-and-restart 一条脚本落地（2026-12-23 下午）
+
+§336 表外目标第二项（gemm_i8a8_tile_kernel<*,256> 198 spill）处置完毕，并把「停引擎+编译+起引擎」
+收成一条 bat。
+
+**改动（libr3d/r3d_gemm_i8a8.hip，两处）**：
+1. SB=256 分支保留 R3D_RB_CHUNK=4 分块，但 `group_barrier()` 从 post-loop 挪进每个 chunk 的
+   fold 之后——旧位置下最后一个 chunk 的 fold 读 sub[]/acc[] 与下一 group 的 s_sa stage 写之间
+   没有屏障，chunking 引入的是真竞态（不只是调度问题）。
+2. SB=128 分支 revert 回完整 interleave（sub[kTM/16]）：该分支实测 163→176 VGPR 本来就无 spill，
+   chunk 它只把 kTM/16=8 的 ILP 砍到 4，纯亏。
+
+**.kd 实测（新 dll，109 code object carve + llvm-readobj --notes）**：
+`gemm_i8a8_tile_kernel<1,256>` / `<0,256>` = **219 VGPR / 0 spill / 0 private**；
+`<*,128>` = 176 / 0 / 0；`r3dh_gemm_i8a8_tiled_kernel` 各形 196-212 / 0 / 0。
+wave32 尺子（1536/SIMD）下 219 = 7 waves/SIMD，占用不受限。
+
+**三门**：rad-kbench --op gemm_nt_q **417/417**，worst rel_l2 3.442e-03；
+det-check **782BD37FD282D7C7 / 3821** 六发全同（fixed+nonce）；
+exp29 400K×5 = **MEDIAN 133.2 tok/s | 16.02 ms/step | acc 16.2%**，与 §336 修复后 16.01 齐平
+（同语料噪声带内，无回归；kv_resident 0 / misses 0）。8K decode 523-526 tok/s。
+
+**rebuild-and-restart.bat（E:\software\radiance-qwen4\）**：stop（幂等）→ 8s 等 VRAM 沉淀 →
+ninja 编译 → **编译失败不起引擎直接 exit 1** → start 8099 low detach → 日志
+rebuild-verify.log。用户指令原话：停+编+起应全在一个脚本。踩的两个坑：
+① `libr4d` 在 build-win\hip 的 Windows 图里没有这个 target（gfx12 参考实现不参与本机构建）——
+   nija 报 unknown target，脚本 fail-safe 正确拦住起引擎；
+② 裸 `ninja -j 4`（不带 target）在 glob re-check 后重编 **1189 个**（把 tests 全家拖进来）——
+   钉死 `radiance radiance_home/kernels/libr3d.dll` 两个真目标。
+调用方式不变：agent 侧走计划任务包一层 run-rebuild-verify.bat（带重定向，schtasks /tr 里
+嵌 `cmd /c "... > log"` 的引号会被 PS→schtasks 链吃掉报「找不到文件」）；用户直接双击 bat 也行。
+
+**表外目标剩余**：vsa_attn 436 spill、halo_attn_dense 100-134 spill（§336 手法同款可复用，
+生产是否在路径上待查——两者都不在 400K 画像前十）。
