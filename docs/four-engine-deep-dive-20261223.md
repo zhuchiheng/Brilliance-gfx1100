@@ -427,3 +427,48 @@ Clifford 侧还学到一条纪律：**block 数 ≈ CU 整倍时禁用 retire**�
   （ISA 直方图源）；退休审计的链清单全带 file:line（rg_kernel r3d_router_gemm_scatter.hip:421-430 等）。
 - 我们：docs-probe-results.md §260（KV 全驻留）、§264（语料切片纪律）、§266（400K 画像）、
   §316（TTFT/prefill）、§326-§328（mx1h）、§330（pin 探针/工具链）、§331-§332（普查/同卡筛选）。
+
+
+---
+
+## 7. 补遗：RedStrata（dai8647/RedStrata f1efdb10，用户 m34664 追加扫描发现）
+
+12-22 `feat(nemochonk): RDNA3 Wave32 WMMA + Layer-First 16K Prefill`（17 文件 +4192，NemoChonk 道非 Qwen4）。
+完整取证 `tmp-redstrata-report.md`（未提交）；docs §342 四。
+
+### 7.1 机制（三件套）
+- **Wave32 WMMA MoE**（nc_hip_wmma_moe.cuh +833）：非新 ISA——host 侧按专家分桶 NT_M∈{1,2,4,8}
+  =16/32/64/128 pairs/CTA 的分组调度 + 零原子 CSR scatter + pinned meta ring；
+  MXFP4→INT8 WMMA、QTIP3 trellis 解码→BF16 WMMA（cos 0.999993，b_frag 跨 tile 复用 16-64×）；
+  **入口 T≥9 ⇒ prefill 侧机制，decode 不走**。
+- **Layer-First Macro Chunking**（nc_engine.cu +899）：residual/latent/topk 卸 pinned host，每 MoE 层
+  对 ≤16384 token 一次宏观 WMMA pass（冷专家每层只流一遍，双缓冲 slab 预取重叠），每层一次 sync；
+  头注 amortizes PCIe 3.0 H2D 4-16×。
+- **GDP 三件套**：fused decode T≤8（4→1 launch/层）、zero-WY prompt prefill（慢 21%：424.5 vs
+  336.2 ms/层@T=4096，换 74.8 MiB，opt-in）、zero-hist verify + 单 launch commit（消 106.5 MiB
+  → +2 QTIP3 槽/层，默认开）。另有 MTP kv_only 早退（−90% MTP prefill，~2.3 s@4K）。
+
+### 7.2 数字与可搬性判决
+- 硬件：7800 XT 16GB + **PCIe 3.0** + DDR4-2666（非我们的卡）。prefill ~160→1,012-1,107 tok/s
+  （6.8×）；**decode 51.8-69.8 ≈ 我们 XTX 47.7-65.3** ⇒ 他们 decode 主机受限。
+- **不搬**：他们治的正是我们不缺的——512 专家 top-10 / 768 latent / QTIP3 混合驻留 / PCIe 摊薄
+  （我们全驻留，layer-first 没有分母；prefill 算力受限 §83；zero-hist/QTIP3 槽没有靶）。
+- WMMA 核与我们 libr3d **同层**（r3d_gemm_i8a8.hip:118、r3dh_moe_gemm_iqr.hip:145/:482、
+  r3dh_moe_gemm_q.hip = 同条 wave32 wmma_i32_16x16x16_iu8/bf16）——**新意在调度不在核**。
+- 自证「数字不搬」：他们的 Q6_B32 直读 INT8 WMMA dense GEMM **输 rocBLAS Tensile BF16**
+  （pp4096 477.6 vs 658.7 tok/s）→ 自己 opt-in 关掉。
+- 定性：RDNA4/SM86→RDNA3 wave32 WMMA 下放的**第三实例**（§322 Strata #10687、§338-339
+  Clifford 之后），编排机制各家独立。
+
+### 7.3 留档探针（一次 profile 定生死，全便宜）
+1. NT_M 分桶借思想：profile prefill M=2048 的 moe_gemm_q 每专家 pair 分布，≥90% 判负
+   （大 M 平均 64 pair/专家，预期如此）。
+2. MTP kv_only：drafter prefill 占比 ≥2% 且走全 pass 才搬。
+3. fused GDP：gdn_conv_recur 若 split，k_hip_gdp_fused 是现成模板（打 7.1% 那项）。
+
+### 7.4 全量扫描带（m34664 令，~35 仓）
+- 真正新动静仅：nefon v0.5.12（Glimmer 档，非 Qwen4）、RedStrata f1efdb10（本节）、SmallTide
+  pager fix、Clifford license→MITNC-1.0；大半停更（rdna3-fusions 停在我们分析过的 HEAD 6f3ca46、
+  NeuraliX 12-11、scoria 12-07…）。上游 Brilliance 已 caught-up（2.12.0 已并 677fc38）。
+- 速度带 140-340（同卡同模型+DFlash2/MTP）：我们 225-260 @400K、505-525 @8K 编号，落带内，
+  **无新离群点**。
