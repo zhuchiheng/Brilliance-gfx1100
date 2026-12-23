@@ -20851,3 +20851,48 @@ exp29 的语料是**活的**：lcz-cache/topics 目录会增长（今天 446→4
 一个扫描子代理回报「上游 12-24 02:34 发了 v2.14.0（4f600b5），PR #1723 改 moe_gemm_q/qsa_split + 新 w4a16b kernel，值得搬」——**核实为编造**：Codeberg 最新 tag 仍是 v2.13.0（无 4f600b5，无 #1717-#1723，issues 只到 ~#1699）；GitHub adamczhang/Brilliance HEAD 仍是 a5154a2（12-22）；r3d_moe_gemm_w4a16.cuh 两仓均 404（r3d_logits_verify_bf16.hip 倒是真在 main，即 §345 二已判的那份）。教训：**子代理报「重大新发现」必须先对 tag 列表/文件存在性做双仓核点再采信**。
 
 核点过程顺带看到的**真**新动静（12-22/23，均不影响「decode 可搬项=0」判决）：Codeberg #1699（open）= 一容器同带 dflash2|mtp 双 drafter、serving 时 `drafter:` 选项挑（rad-convert 侧 env RADIANCE_ML5_BOTH_DRAFTERS=1；未 merge、只测过 2.12.0，对生产无影响，但正中我们 12-16 双 drafter 事故线，merge 后可少养一个 55GiB 文件）；#1698 = --grammar-mask-mib 选项（GBNF 掩码尺寸，无关性能线）；#1696 = TP4 WIP（不适用）；GitHub 镜像 PR #53 = 7900 XT 的 heretic IQ4R-L-V4 opt-in profile（配置层）。
+
+## 346. spizzerp 六补丁移植 A/B（2026-12-24，分支 exp/draft-wide-20261224 @18db62f，判负不并主）
+
+**目的**：验证 spizzerp（R9700 六补丁）里引擎侧三件——P4 trained 块作 short block（--draft-short-from 1）、
+P5 gdn fold_deep（>8 行窗口仍走单发 had）、P6 --draft-hybrid-agree 1——在 7900 XTX + 本仓 2.12.18 上能否
+复制其「file edits +37%」。P1-3 属 libr4d（RDNA4）HC 核，与本机 libr3d 不同文件，不在移植范围。
+
+**移植中发现（三个，全部实测背书）**：
+
+1. **容器 meta 没有 draft.dflash_config.block_size**（rad-info --meta 全文核对，df2-container.rad 只有
+   draft.* 几何 23 键）。⇒ 共同 declare 的 trained 读 0 ⇒ P4 静默失效 ⇒ 第一次 B 臂实为「裸宽窗」
+   （spizzerp 自己实测该形态负收益）。qwen4exp 深度探针处（qwen4exp_fp8.cpp:3079）作者本就按
+   「缺 key 默认 8」处理——照抄：declare_dflash2 里 `o.trained_blk = rad_meta_geti(meta,
+   "draft.dflash_config.block_size", 8)`（18db62f）。修后 stderr 注记齐全：
+   `from 1 decoding sequences on, 'dflash2' runs its short block of 8 row(s), 7 token(s)` +
+   `--draft-hybrid-agree 1: ...`。
+2. **P5 fold_deep 在 libr3d 上不可移植**：had 折叠核的预载深度从 conv 缓存本身推出——
+   `mql = cstate_depth - (conv_width - 2)` 且要求 `mql <= RU_CVT = 8`（r3dh_gdn_recurrent_update.hip:518-520，
+   RU_CVT 定义在 r3dh_gdn_step.h:235）。spec15 时窗口缓存深 4-2+1+15=18 ⇒ mql=16 ⇒ **每次折叠签发都
+   unsupported**，且 qd=8 的短块 pass 一样拒（拒的是缓存宽度不是 q_len）⇒ 引擎在第一个编辑 warm 请求
+   step 3 直接停服（500 + "the engine stopped on an serving"）。生产 spec7 深 10 ⇒ mql 8 ✓ 这就是它
+   从没暴露的原因。spizzerp 在 2.5.0/libr4d 侧内核容量不同。**真要做深窗折叠需要给短块配独立 conv
+   缓存（引擎级管线），不是 band 覆盖**——已记 gc.fold_deep=false + 注释（18db62f）。
+3. 上游树本来就带全套 short block 机制（dc.short_block/short_rows/kShortBlock、rad_drafter_short_block、
+   --draft-short-from opt_auto），qwen4exp 只是没喂 trained_blk——P4 实际是「接线」不是「新造」。
+
+**A/B（同 04:19 二进制，A2=生产 yaml，B=wide yaml + short-from 1 + agree 1）**：
+
+| 量 | A2 | B′ | 差 |
+|---|---|---|---|
+| exp29-pinned 400K MEDIAN | 184.4 (177.2-185.2) | 183.8 (181.9-185.2) | -0.3% |
+| 400K ms/step / tok/step / acc | 16.14 / 2.98 / 31.0% | 16.19 / 2.98 / 31.0% | 逐发 draft_n=281 acc_n=87 全同 |
+| editprobe code-rewrite 中位 | 89.2 | 88.3 | -1.0% |
+| editprobe prose-rework 中位 | 378.2 | 374.3 | -1.0% |
+| 两任务 tok/step | 1.33 / 5.80 | 1.33 / 5.80 | 接受结构完全没变 |
+
+**判负理由**：宽窗的账本收益全在「后缀复制命中」，而本机 editprobe 两任务（整文件重发、口语化改写）
+没有长段逐字复用——tok/step 与 draft 统计逐字不变即证据：P4/P6 在该画像下不改任何一步；400K 中性、
+edit 画像 -1%（短块 pass 丢折叠 3 发 gdn，即 P5 缺位的直接代价）。spizzerp 的 +37% 场景（大量
+verbatim 文件编辑）本机画像里不存在；且其增益构成里 P5 占一份，我们带不动。
+
+**处置**：三补丁留在 exp/draft-wide-20261224（18db62f，含两处修正的干净史），不合 main。生产回到
+qwen4-unc.dflash2.yaml。若以后接 verbatim-编辑型 agent 画像：先补独立短 conv 缓存（P5 正解），再测。
+教训入档：**容器 meta 缺字段会让 declare 的新逻辑静默 no-op——移植前先看 rad-info --meta**；
+**折叠类内核的 band 检查可能从缓冲区尺寸反推，改窗口深度前先看它的 unsupported 条件**。
