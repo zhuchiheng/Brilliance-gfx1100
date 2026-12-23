@@ -28,6 +28,16 @@
 //   distorted by the 128-256 MB out slab writes, not representative of the engine's small out.
 //   => land as: mx1h+reduce only when M <= 4 (and n==128, heads==4), else mx. Bitwise equality
 //   makes the mixed rule safe.
+//
+// THREAD variant, RESULT 2026-12-23 (Strata qsa_select.cu block_scores_thread_kernel ported to
+//   this layout; compute tree verbatim, bf16 page-gathered keys/queries, score*inv applied):
+//   CHECK thread vs mx: max rel 1.9e-06, differing lanes 117/256 -- same last-bit tie count as
+//   scalar, so det-check would need re-baselining if the thread form ever landed.
+//   thread LOSES to mx at every shape: decode M=4 0.664 ms vs mx 0.145 (4.6x slower), and at
+//   prefill thread/mx = 2.11 (M=64), 2.20 (M=256), 1.47 (M=2048 nb=16384), 1.99 (M=2048
+//   nb=32768) -- none reaches the 1.5x-faster gate. It does beat scalar ~8-13x at prefill
+//   (2.0 vs 25.5 ms at M=2048 nb=16384), i.e. the LDS key-tile + 4-lane split works, but the
+//   scalar FMA roofline (~29.9 TFLOP f32) is simply below WMMA here. => close the line.
 //   HOST PITFALL (cost half a session): hip_bf16.h's __float2bfloat16 / __bfloat162float are
 //   broken on the host side under hipcc+MSVC here (float_as_uint degrades to a value cast:
 //   1.75 -> 1.0, -3.25 -> 0.0). Device use is fine. Host fill/reference must use bf16_host /
@@ -249,6 +259,102 @@ __global__ void qsa_score_reduce_kernel(
     if (a == -INFINITY || b == -INFINITY || c == -INFINITY || d == -INFINITY) s = -INFINITY;
     else { s = 0.0f; s += a; s += b; s += c; s += d; s *= inv; }
     out[i] = s;
+}
+
+/* ---- the thread-core: Strata's block_scores_thread_kernel (Strata-rdna3
+ *      src/kernels/cuda/qsa_select.cu L1345-1422), ported to the probe's layout. Compute tree
+ *      VERBATIM (ts_part, QG[8], 4-lanes-per-query, 2-shuffle tree, relu+sum over heads); only
+ *      the address math and dtype change: q/bk are bf16 page-gathered (bt[] picks the page),
+ *      keys are converted to float4s in the LDS tile (bf16_quad reads 4 bf16 per float4 slot,
+ *      slot m of block j = dims [4m, 4m+4)), and single-sequence probes set s_nbid = nb for all
+ *      live queries (reach = nb, no steps array). Output gets score*inv (rsqrtf(128)) so the
+ *      tie check vs mx isolates ONLY the reduction-tree difference. ------------------------- */
+constexpr int TS_Q  = 64;    // queries per CTA (8 per wave, four lanes per query)
+constexpr int TS_KB = 32;    // key blocks per shared-memory tile
+constexpr int TS_BR = 512;   // key blocks per CTA
+constexpr int TS_ID = 128, TS_ID4 = TS_ID / 4, TS_HD = 4;
+
+__device__ __forceinline__ float ts_part(const float4 k4, const float4 q4) {
+    return k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;   // block_scores_kernel's per-lane expression
+}
+
+__device__ __forceinline__ float4 bf16_quad(const __hip_bfloat16* __restrict__ p) {
+    return make_float4(__bfloat162float(p[0]), __bfloat162float(p[1]),
+                       __bfloat162float(p[2]), __bfloat162float(p[3]));
+}
+
+__global__ __launch_bounds__(kThreads, 1) void qsa_score_thread_kernel(
+    const unsigned short* __restrict__ q, const unsigned short* __restrict__ bk,
+    const int32_t* __restrict__ bt, float* __restrict__ out,
+    int M, int nb, int q_ld, int bk_ld, int out_ld) {
+
+    __shared__ __align__(16) float4 ks[TS_KB][TS_ID4];
+    __shared__ float so[TS_Q][TS_KB + 1];
+    __shared__ int s_nbid[TS_Q];
+    constexpr int QG[8] = {0, 16, 8, 24, 4, 20, 12, 28};
+    const int t = threadIdx.x, lane = t & 31;
+    const int ql = (t >> 5) * 8 + (lane >> 2), j4 = lane & 3;   // this lane's query (in the CTA) and quarter
+    const int q0 = (int)blockIdx.y * TS_Q, qi = q0 + ql;
+    if (t < TS_Q) s_nbid[t] = q0 + t < M ? nb : -1;   // single sequence: every live query reaches all nb blocks
+    const float inv = rsqrtf((float)TS_ID);
+    float4 qv[TS_HD][8];
+    {
+        const __hip_bfloat16* src = (const __hip_bfloat16*)q + (qi < M ? qi : 0) * q_ld;
+#pragma unroll
+        for (int h = 0; h < TS_HD; ++h)
+#pragma unroll
+            for (int m = 0; m < 8; ++m) qv[h][m] = bf16_quad(src + h * TS_ID + (j4 + QG[m]) * 4);
+    }
+    __syncthreads();
+    int top = -1;   // the largest n_bid of the CTA's queries: blocks at or past it are never written here
+    for (int i = 0; i < TS_Q; ++i) top = s_nbid[i] > top ? s_nbid[i] : top;
+    const int b_lo = (int)blockIdx.x * TS_BR;
+    int b_hi = b_lo + TS_BR;
+    if (b_hi > nb) b_hi = nb;
+    if (b_hi > top) b_hi = top;
+    if (b_hi > nb) b_hi = nb;
+    for (int b0 = b_lo; b0 < b_hi; b0 += TS_KB) {
+        const int ntb = b_hi - b0 < TS_KB ? b_hi - b0 : TS_KB;
+        __syncthreads();   // the previous tile's reads of ks and so are done
+        for (int i = t; i < ntb * TS_ID4; i += blockDim.x)
+            ks[i / TS_ID4][i % TS_ID4] =
+                bf16_quad((const __hip_bfloat16*)bk + (size_t)bt[b0 + i / TS_ID4] * bk_ld + (i % TS_ID4) * 4);
+        __syncthreads();
+        for (int j = 0; j < ntb; ++j) {
+            float4 kk[8];
+#pragma unroll
+            for (int m = 0; m < 8; ++m) kk[m] = ks[j][j4 + QG[m]];
+            float e[TS_HD];
+#pragma unroll
+            for (int h = 0; h < TS_HD; ++h) {
+                const float c = ((ts_part(kk[0], qv[h][0]) + ts_part(kk[1], qv[h][1])) +
+                                 (ts_part(kk[2], qv[h][2]) + ts_part(kk[3], qv[h][3]))) +
+                                ((ts_part(kk[4], qv[h][4]) + ts_part(kk[5], qv[h][5])) +
+                                 (ts_part(kk[6], qv[h][6]) + ts_part(kk[7], qv[h][7])));
+                /* Strata writes __shfl_xor_sync(0xffffffffu, ...); this ROCm 6.4 only exposes
+                 * *_sync behind HIP_ENABLE_WARP_SYNC_BUILTINS with a 64-bit mask, and every lane
+                 * of every warp here is live (no early return in the CTA), so the plain wave
+                 * shuffle is the same tree. */
+                const float d = c + __shfl_xor(c, 2);                    // lane 0: c0 + c2, lane 1: c1 + c3
+                e[h] = d + __shfl_xor(d, 1);                             // lane 0: (c0 + c2) + (c1 + c3)
+            }
+            if (j4 == 0) {
+                float score = 0.0f;
+                if (bt[b0 + j] < 0) score = -INFINITY;   // absent page guard (bt is a permutation in the probe: never taken)
+                else {
+#pragma unroll
+                    for (int h = 0; h < TS_HD; ++h) score += e[h] > 0.0f ? e[h] : 0.0f;
+                    score *= inv;
+                }
+                so[ql][j] = score;
+            }
+        }
+        __syncthreads();
+        for (int i = t; i < TS_Q * ntb; i += blockDim.x) {
+            const int q = i / ntb, j = i % ntb;
+            if (b0 + j < s_nbid[q]) out[(q0 + q) * out_ld + b0 + j] = so[q][j];
+        }
+    }
 }
 
 /* ---- the file's scalar form, verbatim (reference) ----------------------------- */
@@ -509,6 +615,22 @@ int main() {
             if (memcmp(&ho2[i], &ho[i], 4) != 0) ++tiefl;
         }
         std::printf("CHECK scalar vs mx: max rel %.3g, differing lanes %d/%zu\n", srel, tiefl, ho.size());
+
+        /* ---- 4d: thread-core vs mx: last-bit ties expected (different tree) ---- */
+        CK(hipMemset(out, 0, (size_t)M * NB * 4));
+        qsa_score_thread_kernel<<<dim3((NB + TS_BR - 1) / TS_BR, (M + TS_Q - 1) / TS_Q), kThreads>>>(
+            q, bk, bt, out, M, NB, q_ld, bk_ld, NB);
+        CK(hipDeviceSynchronize());
+        std::vector<float> ho3(ho.size());
+        CK(hipMemcpy(ho3.data(), out, ho3.size() * 4, hipMemcpyDeviceToHost));
+        double trem = 0; int tie3 = 0;
+        for (size_t i = 0; i < ho.size(); ++i) {
+            double den = fabs(ho[i]) > 1e-3 ? fabs(ho[i]) : 1e-3;
+            double e = fabs(ho3[i] - ho[i]) / den;
+            if (e > trem) trem = e;
+            if (memcmp(&ho3[i], &ho[i], 4) != 0) ++tie3;
+        }
+        std::printf("CHECK thread vs mx: max rel %.3g, differing lanes %d/%zu\n", trem, tie3, ho.size());
     }
 
     /* ---- timing table ---------------------------------------------------------- */
@@ -566,6 +688,16 @@ int main() {
             std::printf("RESULT   mx1h     %s -- skipped (plane slab %.0f MB > %.0f MB)\n",
                         sh.tag + 8, (double)(4 * sh.M * sh.nb * 4) / 1e6,
                         (double)(4 * PL_ROWS * PL_NB * 4) / 1e6);
+        }
+
+        /* thread-core (Strata port) */
+        {
+            dim3 ng((sh.nb + TS_BR - 1) / TS_BR, (sh.M + TS_Q - 1) / TS_Q);
+            probe::Timing t = probe::time_gpu([&] {
+                qsa_score_thread_kernel<<<ng, kThreads>>>(
+                    q, bk, bt, out, sh.M, sh.nb, q_ld, bk_ld, sh.nb);
+            }, 10);
+            probe::report((std::string("  thread  ") + sh.tag).c_str(), key_bytes, t);
         }
 
         /* scalar (reference) */
