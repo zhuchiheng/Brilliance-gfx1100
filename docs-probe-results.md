@@ -20115,3 +20115,79 @@ prefill M=64/256/2048: mx 赢（mx1h 输在 plane 写流量；scalar 最差）
 - ⇒ **③ 收口为「infra 已在、采纳=convert-spec、推迟到真要 u2/u3 容量档」**。生产是 u4，u2/u3 不是当下瓶颈；质量对照（rotated vs trellis @ u2）可做但非必需，待用户点头。
 
 ⇒ **队列 ①-⑥ 全部收口。** 剩旧账：docs §302 未写 · C8 `--draft-depth-load` · `ngroup = 1` 移植后实测接受率 · Strata-rdna3 两条 Windows 修复待推 origin · llama.cpp q4_0 issue + PR #35400 评论 · mx1h 是否 land（§324，边际 +0.8~1.1%）。
+
+## 326. 上游 2.12 合并进生产树：一次 dtype 语义冲突的完整解剖（2026-12-23）
+
+### 合并与 ABI 断层
+
+上游 Brilliance 2.12.0（`677fc38`）merge 进 main。第一次带病启动的直接表象不是模型报错，而是
+rad-kbench 起不来：**72 个 2.11 时代的预编架构 DLL 被新引擎拒载**——
+
+    another layout (fingerprint 93378f09242847a1, this engine's 22b3adddab06a1cf);
+    need Brilliance SDK ABI 2 (Radiance 52)
+
+fingerprint 随引擎源码变，2.12 的 header 动过 ⇒ 旧 DLL 全数作废。处理：整批移入
+`build-win\hip\radiance_home\architectures--abi51-2.11` 隔离目录（可整体还原），只留本次重建的
+`qwen4exp_fp8.dll`。**教训：ABI 变更后 architectures/ 目录必须整体重建，不能只换自己关心的那一个。**
+
+### logits_gemm_i8 拒载 bf16 输出（请求 500，引擎停摆）
+
+引擎起来后第一发 det-check 直接 500：
+
+    E kernel logits_gemm_i8 ... refused op 'logits_gemm' at M=7 [band M<=7]
+      geometry {n_vocab=248320 n_embd=2048 dtype=bf16 M=7}
+      operands {bf16[7,2048] i8[248320,2048] bf16[7,248320]}
+    E drafter 'dflash2': query pass of step 3 failed
+
+三个事实交叉之后定位：
+
+1. 旧引擎（2.11，正常）同样的 band 表：`M<=7 -> logits_gemm_i8`——**行的选择没变**；
+2. 内核的 f32-only 门 `Y->dtype != RAD_F32 -> RAD_E_DTYPE` **新旧逐字相同**（含上游 934612a）；
+3. 变的是 `arch/common/rad_block_dflash2.h` 里 df_dlog 平面的声明条件。旧树我们写
+   `o.head_w ? RAD_F32 : act_dtype`；上游 2.12 改成 `df->w_thead ? RAD_F32 : act_dtype`，
+   且把声明挪到了 `df->declare(...)` **之前**——而 `w_thead` 要等 declare 内部
+   L428 `if (head_w) w_thead = head_w;` 才被赋值。qwen4exp 插件走 `o.head_w` 传头
+   （inkling2/mistrallarge5 才是直接 `df.w_thead = ...` 的插件），于是声明时 w_thead 恒 0
+   ⇒ dlog 声明成 bf16 ⇒ step 时 op 按 f32 发 ⇒ i8 内核拒 bf16 Y。
+
+这不是上游 bug——是上游把「直接设 df->w_thead」定为新契约，而我们的树把旧接线
+（docs §12922 记录过同款事故：「dlt 只改了 op 的 dtype 参数，buffer 没跟着改」）恢复在
+o.head_w 路径上。合并时两处都活着，语义就断了。
+
+**修复**（一行，`arch/common/rad_block_dflash2.h` L1891）：
+
+    dw.dlog = decl_b(b, nm.f("df_dlog"), (df->w_thead || o.head_w) ? RAD_F32 : dg.act_dtype, ...)
+
+声明条件并上 o.head_w，与 declare 内部的赋值来源对齐；注释写明原因，防下次合并再被单侧改写。
+
+### 三门结果
+
+1. `rad-kbench --op gemm_nt_q`：**417/417，worst rel_l2 = 3.442e-03**（kbench-212b.log）。
+2. det-check 双臂 6 发：全同哈希 **782BD37FD282D7C7（len 3821）**——即 §312 之后的现行验收哈希，
+   合并前后逐字一致；8K decode 中位 fixed 523.4 / nonce 525.4 tok/s，与 §312 记录的 523 持平。
+3. exp29 400K：**142.4 中位（gen256）/ ~141（gen128）**，16.35 ms/步、2.33 tok/步、acc 18.7%。
+   对照线不是 12-18 的 225.0/42.5%（那是 12-21 语料刷新前的旧尾巴，§313 已结案），而是
+   §313 同日实测 149.4（同 yaml、旧 exe、438 文件语料）。今天语料 452 文件（09:00 同步，
+   尾部再换），差 4.7% 属语料摆动带（§312 定过"同一配置换语料切片摆 20 个百分点"）。
+   为排除合并回归做了两件事：
+   - c12（2.10.1 旧 exe）今天重跑 400K 两次都在 prefill ~72-96 s 处 OOM（当日 RAM available
+     只剩 7.6-10.7 GiB，比 12-22 低），拿不到同日对照 ⇒ 换下条证据；
+   - **编号任务直接命中**：`number-task-bench -FillTokens 200` run2 = **507.2 tok/s、
+     7.55 tok/步、acc 94.6%、draft 371/351** —— 与 §313 旧 exe 的 505.6/7.55/94.6%/371/351
+     **逐字段一致**（同一确定性题序）。run1/run3 是引擎刚起动的 warm-up 摆动（421/431）。
+     编号 150K 臂见下（补数字）。
+   ⇒ 草稿机构在 2.12 上与 2.11+77e02be 行为等同；400K 散文差值是语料尾巴，不是回归。
+
+引擎：PID 51332，12-23 10:59:10，计划任务路径起，负载 14.63 s，VRAM 23,877,448,796 B。
+
+### 教训
+
+- 合并大版本后，**头文件里"声明顺序敏感的字段引用"是隐形语义冲突区**：git 看是干净的
+  行位移，语义上引用变量换了（o.head_w -> df->w_thead）+ 位置换了（declare 前），单看
+  diff 两侧都"正确"。这类冲突只有跑通一条真实请求才会现形，**门禁必须包含端到端一发**。
+- 隔离旧 ABI DLL 用改名目录而不是删除，回滚 = 改回目录名。
+- 编号 150K（2.12，warm，3 发）：**373.9 中位（349.3-385.8）**，15.97 ms/步、5.97 tok/步、acc 70.8%。
+  §313 旧 exe 同日 414.1（399.6-416.6）。编号题序列每发随机（acc 在 67-95% 摆动），该差值落在
+  序列运气带内；与 400K 臂合并判断：**无回归签名**（步时、tok/步结构、8K 全同，编号短 run2
+  与 §313 中位发逐字段重合）。若要把 400K 散文线钉死，需要旧 exe 在同一天语料上重跑——
+  今天 RAM（available 7.6-10.7 GiB）撑不起 c12 的 400K，此路留待内存宽裕的日子。
