@@ -54,10 +54,18 @@ __device__ __forceinline__ void loadW2(const unsigned* __restrict__ Wq, int t, i
 
 /* One k step's weight fragment: the lane's two dwords at d = u/2, sixteen 2-bit fields
  * unpacked and zero-corrected into the fragment's bytes. Fragment dword d takes fields
- * 4q + h (+1 for d >= 2) of w0 (d even) or w1 (d odd) into byte q, h = 2 (u & 1): the four codes
- * of a dword sit at one shift, so it is a shift and a mask. The zero comes off every byte at once
- * through a bias: `zb` is 0x80 - zero in each byte (zero is 0..15), so 0x80 + code - zero neither
- * carries nor borrows, and the xor leaves code - zero as the int8 the byte loop wrote. */
+ * 4q + h (+1 for the upper pair) of w0 (d < 2) or w1 (d >= 2) into byte q, h = 2 (u & 1): the
+ * four codes of a dword sit at one shift, so it is a shift and a mask. The zero comes off every
+ * byte at once through a bias: `zb` is 0x80 - zero in each byte (zero is 0..15), so 0x80 + code - zero neither
+ * carries nor borrows, and the xor leaves code - zero as the int8 the byte loop wrote.
+ *
+ * Register order: the four registers hold the window's k as {0-3, 8-11, 4-7, 12-15} -- frag_step's
+ * order, which is r3d_gemm_w8a8_nt_m64's staged-read order (its dword_pos swaps dwords 1 and 2 of
+ * every 16-k window) -- because the wmma pairs afrag[j] with bfrag[j] by register index. w0
+ * therefore carries registers 0 and 1 (its s and s+2 field pairs) and w1 registers 2 and 3. With
+ * the two middle assignments the other way round the kernel multiplies A's k{8-11} by W's k{4-7}
+ * for half of every window: measured, 64 of the 128 one-hot probe positions misread, first at
+ * k0 = 4, while the GEMV arm over the same plane reads all 128. */
 __device__ __forceinline__ v4i fragW2(const uint4& lo, const uint4& hi, int u, unsigned zb) {
   const int dsel = u >> 1;
   const unsigned w0 = dsel == 0 ? lo.x : dsel == 1 ? lo.y : dsel == 2 ? lo.z : lo.w;
@@ -66,8 +74,8 @@ __device__ __forceinline__ v4i fragW2(const uint4& lo, const uint4& hi, int u, u
   constexpr unsigned M = 0x03030303u, B = 0x80808080u;
   v4i r4;
   r4[0] = (int)((((w0 >> s) & M) + zb) ^ B);
-  r4[1] = (int)((((w1 >> s) & M) + zb) ^ B);
-  r4[2] = (int)((((w0 >> (s + 2)) & M) + zb) ^ B);
+  r4[1] = (int)((((w0 >> (s + 2)) & M) + zb) ^ B);
+  r4[2] = (int)((((w1 >> s) & M) + zb) ^ B);
   r4[3] = (int)((((w1 >> (s + 2)) & M) + zb) ^ B);
   return r4;
 }
