@@ -21221,4 +21221,64 @@ merge-base→5920b99 = 709 文件 +71,380/−9,758（HEAD→5920b99 含 fork 侧
 5. **kvdisk file-tier**：容量件，非速度件；留作多会话服务的备选（配 efa72cd37 的 spill beats 防 watchdog）。
 6. **Strata-rdna3 四件暂不搬**（全 --batch 特性，单流不触发，无实测数字）。
 
-**生产端零改动**：引擎 PID 19360（22:38 起，FreePhys 15.95 GB）、det-check 782BD37FD282D7C7/3821 六发全同、8K decode 526.8/527.5 tok/s。origin/main = a094e8d 与 HEAD 同步。
+**生产端零改动**：引擎 PID 19360（22:38 起，FreePhys 15.95 GB）、det-check 782BD37FD282D7C7/3821 六发全同、8K decode 526.8/527.5 tok/s。origin/main = a094e8d 与 HEAD 同步。## §353 skinny w4a8 + logits_verify 探针：上游 2026.12.24 两个新行在生产图里无靶，判回滚（2026-12-24 23:05–23:31）
+
+**触发**：用户批准跑 §352 的头号探针（skinny w4a8 GEMM，repo-dig 称直接打 gemm_nt_q 21.3%）。
+
+### 移植与正确性（全绿，但绿得没有意义）
+
+1. `git show 5920b99:libr3d/r3d_gemm_w4a8_skinny.hip`（474 行 / 21,969 B / CR=0）落 `libr3d/`；
+   三处登记照抄上游：CMakeLists 单元表 `r3d_gemm_w4a8_skinny`、r3d_plugin.h extern
+   `r3d_rad_gemm_nt_q_w4a8_skinny`、r3d_rows.cpp `cGemmQW4A8Skinny`（w4a8、M≤16、K%128）+
+   ROW_DEV_NOTUNE `gemm_nt_q_w4a8_skinny`，优先级 **R3D_PRIO_GEMM_FP8+5**。
+   依赖 `__builtin_amdgcn_sudot4` 是 kernel 自带的（:46），无缺件。libr3d.dll 编译通过（56,837,120 B）。
+2. `rad-kbench --op gemm_nt_q --all-rows --bench`（默认 27b fixture）→ **516/516**，worst rel_l2 3.442e-03。
+   **但报告行暴露假绿**：`6 of 1671 rows ran`——27b 是 IQ8R，fixture 里没有 w4a8 case，
+   skinny 行根本没跑到。换靶：`rad-kbench -m E:\software\models\df2\df2-container.rad --record tmp-q4iqr.rkb
+   --op gemm_nt_q --max-cases 2` 从生产容器录 209 case（seed 权重，59.6 s）；
+   重放 `--fixture tmp-q4iqr.rkb --all-rows --bench` → **980/980 全过**——**skinny 与 m16 行仍然在
+   not-reached 表里**。fixture 的 gemm_nt_q case 全是 `dtype=i8a8`。
+
+### 决定性证据：`rad-kbench -m df2-container.rad --graph`（生产图行解析 dump）
+
+```
+gemm_nt_q  N=12288 K=2048 group=128 dtype=i8a8h   ->  gemm_nt_q_iqr_m64   (libr3d, prio 60)
+gemm_nt_q  N=2048 K=4096 group=128 dtype=i8a8h   ->  gemm_nt_q_i8a8_halo_m16 (libr3d, prio 70)
+gemm_nt_q  N=1024 K=2048 group=128 dtype=i8a8h   ->  gemm_nt_q_i8a8_halo_m16 (libr3d, prio 70)
+logits_gemm n_vocab=248320 n_embd=2048 dtype=bf16 M<=8 ->  logits_gemm_i8 (libr3d, prio 60)
+```
+
+**生产 dense 投影的 dtype 是 `i8a8h`（int8 激活 × int8 权重 + bf16 head scale），不是 w4a8。
+I4 码只进 MoE 专家（moe_gemm_q 的 iqr trellis 行，§338 已封）。**
+repo-dig 的「IQ4R codes = RAD_I4 → w4a8 → 直接落 gemm_nt_q」（§352 转载）是错的：
+rad_linear.h:1914 的 RAD_I4→"w4a8" 说的是 MoE linear 的 dtype 词表，dense linear 在这个容器里是 8-bit。
+
+- `logits_gemm_bf16_verify`（二号新行）同理无靶：生产 head 走 `logits_gemm_i8`（i8 head plane），bf16 verify 行轮不上。
+- 上游 vs 我们 libr3d 行名集合差 = **恰好这两个新行**（342 vs 343；我们有 3 条上游没有的：
+  `gemm_nt_q_i8_bf16scale`、`qsa_work_bkey_tail_bf16`、`attn_decode_h128_gqa8w_bf16kv`——第一条正是 i8a8h 带的自家行）。
+  **除这两行外上游 709 文件大版本没有任何新 kernel 行。**
+- `handoff_valid`（stage.cpp，drafter pass n_out==0 保 trunk 答案）：**流式路径专属**，我们 400K
+  全驻留 `kv_stream_misses_total 0`（§266），该路径不走。记作「若回退流式 profile 再捡」。
+- `r3dh_hsimd`：启动期 trellis relayout，只快加载，不碰 decode。跳过。
+
+### 判决与回滚
+
+**上游 2026.12.24 = 对我们生产画像零加速。** 全部改动回滚
+（`git checkout -- libr3d/CMakeLists.txt libr3d/r3d_plugin.h libr3d/r3d_rows.cpp`，删 .hip，
+重编 libr3d.dll 基线，git status 干净）。
+
+**副产品（下次省一步）**：`rad-kbench -m <容器> --graph FILE` 是「某 op 在生产里到底走哪行、
+什么 dtype」的一锤定音工具——比读源码猜 dtype 快且不可骗。本轮之前我们从未 dump 过生产图的
+per-op 行解析，§285/§321 的 gemm_nt_q 分析都停在 op 名层。现在钉死了：
+**gemm_nt_q 21.3% = iqr_m64（N=12288 K=2048，即 attention 投影主块）+ i8a8_halo_m16（N=2048 K=4096）两行的总和。**
+
+### 教训（记进铁律三）
+
+「上游有同名 op 的新行」≠「新行有靶」。**移植判定顺序 = 先 --graph dump 生产解析，再对行约束，
+最后才 kbench/编译。** repo-dig 的 dtype 论断错在只查了 MoE linear 的码宽词表。本轮从下载到回滚
+全程 26 分钟，如果先跑 --graph 是 2 分钟——但 kbench 516/516 + 容器 graph 双证据也顺带钉死了
+「生产图行解析」这个我们一直缺的观测面，不亏。
+
+**队列更新**：§352 排序中 skinny/logits_verify 两件判死出队；handoff_valid 挂流式档；
+剩 pdep/BMI2 审计（lcz #2）见 §354 另记——本机 libavx 的 `_pdep_u64` 三站点无 `__BMI2__` 门
+（直接引用，-mavx2 蕴含 BMI2），不存在「源码有没编进」的形态。
