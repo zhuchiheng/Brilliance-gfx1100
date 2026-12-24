@@ -21435,4 +21435,43 @@ v1214 kernel 无增益（#41）、IQ6R≈IQ8R 质量打平（#17）、VRAM 驻�
 
 - `discussions/{n}` 单帖端点**被代理挡**（http 000），**直连可用**；list 端点（`discussions?per_page=N`）走代理可用。
 - Reddit（r/LocalLLaMA）挡代理：JSON/RSS 全 403/404，需开浏览器。
-- GitHub API 直连可用（凭据已存 git）；`--ssl-no-revoke` 必带（Schannel 吊销检查陷阱）。
+- GitHub API 直连可用（凭据已存 git）；`--ssl-no-revoke` 必带（Schannel 吊销检查陷阱）。## §358 各引擎 roofline 对照 + decode 延迟受限的解法（2026-12-25）
+
+用户两问：「各个引擎是如何预测 roofline 的」→「对于 decode 的延迟/串行受限，有解不？其他引擎怎么应对的？」
+两个子代理挖了 7 个引擎（报告 `tmp-roofline-report.md` = AMD-Engine+tela-rocm、`tmp-roofline-report-local.md` = Strata 家族+llama.cpp+Nibbler，均 UTF-8 无 BOM/LF，未单独 commit，随本节入库）。
+
+### 三种 roofline 姿态
+
+- **① 公式派（先算天花板再被实测打脸）**：AMD-Engine、Nibbler、RustingStrata——都算 `tok/s ≈ 带宽 ÷ 每 token 字节数`，再量化预测-实测差距。
+- **② 实测派（不算公式，直接测）**：Strata(C++)、llama.cpp、**我们**——Strata 主打框架「launch-bound not bandwidth-bound」（`engine\include\strata\core\session.hpp:132`，43 节点 graph replay 1.585ms vs 2.393ms = 1.51× 纯 launch 开销）；llama.cpp 无模型（GB/s 只在三个测试二进制里）。
+- **③ 逐核 SOL**：tela-rocm（`jaseyou/tela-rocm`，其实是 **diffusion 图像/视频引擎** MiniMax-H3/Qwen-Image，无 tok/s decode 路径；lcz 的「W4A8」是它的 `--quant dit=w4a8` 图像路；运行时从 device props 算理论带宽，PASS/FAIL 95% HBM / 90% TC，ncu MEM/COMPUTE/**STALL-BOUND** 分类）。
+
+### 逐引擎 roofline（file:line 锚点在两份 tmp 报告里）
+
+| 引擎 | roofline 公式 | 公式/方法 | 预测 vs 实测 |
+|---|---|---|---|
+| **AMD-Engine**（Maggus407，Rust+Vulkan） | **有，三层** | `research\00-context-and-targets.md:36-61` 权重字节账 → **2.66 GB/token**，节标题「Ceiling (computed, not measured)」：960÷2.66≈**361 tok/s**（spec-2 ≈440）；引擎内 Vulkan 逐 op trace `crates\gpu\src\roofline.rs`；离线分析器 `tools\roofline\work.py:43-57 roof()=min(peak, AI×BW)` | 361/440 预测 vs **285-323 实测**；逐核「routed-expert/mixer/GDN = 42-49% 带宽屋顶，instruction-bound」；「真引擎只用带宽界的 **25-37%**」；4090 差距归因「launch count, **router batching**」（`research\04:524`）。960 GB/s 是 docs 常数、非 Rust 硬编码（引擎实测 912 GB/s stream，`crates\gpu\tests\device.rs:350`） |
+| **Nibbler**（NVIDIA RTX Spark，CUDA） | **有** | `T_round(W) = (B_dense+B_experts(W)+B_draft+B_state)/280GB/s + t_fixed`，`tok/s = AL_eff/T_round`（`Nibbler\docs\design\00-architecture.md:58-65`）；字节由 `tools\weights_budget.py` 测（4.84 GiB/token，`per_token()` 规则 `:28-36`） | 字节 17.5ms vs 实测 24.4ms ⇒ **11-17%「不是权重字节」**（`decode-techniques.md:86`） |
+| **RustingStrata**（Rust，Strata 家族再实现） | **有，写进单元测试** | `tok/s = HBM_PEAK_GBS / bytes_per_token`，HBM_PEAK=**898.0**（=2×877MHz×4096bit/8），85%-of-peak 目标被 unit test 钉死（`src\tests\kernels.rs:230-284`）；1731.3 MB/token（81% dense/19% routed） | V100：518.7 @100% vs **119.9 实测 = 屋顶 23.1%**；expert 流量 42.7 GB/s=4.1-4.8% ⇒「decode 不是 expert-bandwidth bound」（用 roofline **反证**瓶颈）；**RX-7900-XTX TODO：460 GB/s effective ⇒ 270 tps 天花板，prefill 已在 800-900 GB/s 屋顶，「129 GB/s / HBM 14% 是整 token 均值不是核带宽」** |
+| **Strata**（C++） | **无全局 roofline** | 反向框架「launch-bound not bandwidth-bound」；用逐卡调参表（`tools\hip\gfx1100-hipblaslt-*.txt`）代替解析模型 | 仅一份 Tesla-P4 prefill 传输 roofline 研究（`docs\bench-results\2026-10-09-community-p4-prefill-roofline\`，vram_read 147.4 GB/s） |
+| **llama.cpp** | **无** | 只报 t/s；`moe-cache-tune.py` 拟 upload/CPU 速度 | — |
+| **tela-rocm** | 逐核 SOL | diffusion 引擎，无 decode 路径 | 无模型级预测 |
+| **我们**（Radiance/Brilliance） | **无公式，实测** | `probe/hbm_peak.hip` 887 GB/s、`probe/read_patterns.hip` 435/489 GB/s；判决 decode **延迟/串行受限**（HBM 峰值 13-35%）、prefill 算力受限（MoE 利用率 42.9%） | 实测即结论 |
+
+### 撞同一面墙：decode 都不在带宽屋顶上（最重要的收敛）
+
+凡真低头看过 decode 的引擎都发现它远低于带宽屋顶：AMD-Engine「42-49% 带宽屋顶 / 真引擎 25-37%」；RustingStrata V100 23.1%、RX-7900-XTX「129 GB/s / HBM 14%」；Nibbler「11-17% 不是权重字节」；我们「13-35% HBM 峰值，既不是带宽也不是算力」。**机制相同**：decode 的 M 极小（M≤8），GEMM 退化成 latency/gather/launch 受限，经典「tok/s = 带宽 ÷ 每 token 字节数」**高估 2-4 倍**。
+
+### decode 延迟/串行受限的解法（三杠杆，按有效性排）
+
+1. **摊销（接受率）= 全生态共同答案**。每步固定成本（launch/采样/状态搬运）压不下去，唯一真杠杆是每步多摊几个 token。AMD-Engine MTP 投机 depth 2 把 2.66 GB/token 的界推向 ~440；我们 DFlash2 接受率 42.5%（36-66% 随语料摆），µs/tok 随 M 单调降 27.3→15.8（M=1→8）；Nibbler 每 round 保 ~4.1 token。投机本质上就是「把 M 撑大」。
+2. **隐藏（graph/加宽 M）= 有人有效，我们基本无效**。Strata graph replay 1.51×；Nibbler CUDA graph 把 launch 18µs→0.44-0.75µs。**我们（§353 launch 探针）graph 每 pass 只省 4.2µs**——decode 参数每步变捕不住 + 3.9-4.2ms 的池是 GPU 侧 dispatch/drain（非 host 提交），graph 碰不到；host 提交地板 1.30µs×802≈1.0ms 只占 6%。
+3. **预取修延迟 = 理论存在，实测闭死**。§42 的 3000× 差距（0.16µs 理论 vs 480.6µs 实测）根因是 tile 循环只预取下一个 page id、不预取 key 本身；但 §338 已判 u4 trellis 是该容量最快形，24% 里只剩 C6 式 M-band 调参（个位数 %），**无 8-13% 结构杠杆**。
+
+### 判决
+
+- 我们已把能拉的都拉了：kernel 闭死（§338）、QSA 边际（§324 mx1h+reduce +0.8~1.1%）、graph 鸡肋（§353）、bkey_tail/hc_write_read 已融。**唯一剩下杠杆 = 接受率**，而 drafter 已饱和（深度 6.5/7 打满，`depth_cfg_.max = min(drafter_.depth, couple_planes_)`）。
+- **有解，但余量小且不在 kernel**——再快要么换更好 drafter（容器里定死的 7 行 block head 是天花板），要么吃语料红利（§264：换语料切片 tok/s 175→260，接受率摆 20 个百分点）。
+- 与 AMD-Engine 处境同构：它也停在「instruction-bound 25-37%」靠投机撑着。**这不是我们落后，是 gfx1100 上 decode 的物理形态如此。**
+- 交叉验证：RustingStrata RX-7900-XTX TODO「460 GB/s ⇒ 270 tps」是**唯一对我们这张卡的 roofline 预测**，与我们实测（400K 全驻留 225-260、最优语料 260.9）量级吻合。
+- 可借框架：AMD-Engine 的「逐核 % 带宽屋顶 + instruction-bound 标注」是最可借的诊断格式——我们已有等价 probe 数字，但没做成逐核 SOL 报表。
