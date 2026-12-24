@@ -21386,3 +21386,19 @@ draft_head.weight 0.481 GiB 是大头（49%），sel_pred/sel_succ 各 0.118，b
 ### 产物
 - 无文件改动（判决基于已落盘的 §352-§354 + 本轮 rad-info/grep 实测）。
 - 新测量：DFlash2 drafter plane 总和 0.982 GiB。
+## §356 lcz 复扫 12-25：三新帖全信息件，0 引擎 0 可搬（2026-12-25 00:05）
+
+**触发**：用户令「再去刷 lcz 论坛看看有没有奇技淫巧或者新引擎」。子代理 lcz-dig2 扫描（报告 tmp-lcz-1225-report.md）。
+**姿势更正**：列表页是 **lcz.me/recent**（lcz.cc/recent 404）；id > 4155 的新帖只有 3 个（最大 4158）。
+
+| 帖 | 内容 | 判决 |
+|---|---|---|
+| t4156 EarthDive MCP（Victor，12-24） | MCP 桥接：本地模型渲染图自动发网页版 Gemini 沙盒挑刺、自改自渲迭代，0 API 费，Apache-2.0；作者在 5070 12GB 跑 Qwen4-35B-A3B | **不搬**：agent 工作流层，不触引擎内部，对 decode 路径零影响；DSH agent 树本来干类似闭环 |
+| t4157 三模型 bender 对比（exllm，12-24） | Qwen4-35B-A3B Q8_K_XL / Glimmer UD-Q4_K_XL / NemoChonk-Nano-95B-A7B 各一个 .blend 链接，零数字 | **信息件**：无 tok/s 可判；NemoChonk-Nano-95B-A7B 无引擎信息，起不了对比 |
+| t4158 radiance 仓库 404？（杨乾基，12-24） | 作者自答：只是需要登录，不是删库 | **护栏一条**：404 ≠ 删除，判死前先复核。实测 adamczhang/Brilliance、zhuchiheng/Brilliance-gfx1100、davetha IQ4R-V4 容器仓都 200 活着 |
+
+**结论：0 新引擎、0 可搬奇技淫巧**——与 §355 同样空手。lcz 这条线连续两轮（12-24 八帖、12-25 三帖）零存活加速项；它的价值已从「发现源」降级为「护栏源」（404 复核、参数不迁移、drafter 预算规则）。下次复扫优先级排在 HF 容器仓与上游 commit 之后。
+
+### 产物
+- tmp-lcz-1225-report.md（未提交，子代理产物）。
+- 无仓库文件改动。
