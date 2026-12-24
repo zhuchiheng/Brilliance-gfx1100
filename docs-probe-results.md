@@ -21282,3 +21282,68 @@ per-op 行解析，§285/§321 的 gemm_nt_q 分析都停在 op 名层。现在�
 **队列更新**：§352 排序中 skinny/logits_verify 两件判死出队；handoff_valid 挂流式档；
 剩 pdep/BMI2 审计（lcz #2）见 §354 另记——本机 libavx 的 `_pdep_u64` 三站点无 `__BMI2__` 门
 （直接引用，-mavx2 蕴含 BMI2），不存在「源码有没编进」的形态。
+## §354 gemm_nt_q 全生态横评：上游/Strata/llama.cpp/Clifford/RedStrata 的处理方案（2026-12-24 23:36–23:50）
+
+**触发**：用户令「翻一下其他仓库和上游对 gemm_nt_q 的处理方案」。§353 刚钉死生产图解析
+（gemm_nt_q 21.3% = iqr_m64 @N12288K2048 + i8a8_halo_m16 @N2048K4096 两行，全 i8a8h/iqr 带），
+本节横评各家怎么处理同一个 op。素材：本地 11 个 sweep clone + 上游 5920b99 + GitHub API（代理 7890）。
+
+### 一、上游 Brilliance（5920b99）——和我们同构，新行打别人的带
+
+- 行集合差 = 恰好两条新行（§353）：`gemm_nt_q_w4a8_skinny`（w4a8 带）+ `logits_gemm_bf16_verify`。
+  我们生产带（i8a8h/iqr）**两行都不沾**。上游自己的 w4a8 部署 = `win/profiles/ling-sante-w4a8-*.yaml`
+  （2 卡/4 卡/R9700 系），与我们的 IQ4R-V4 容器配方不同：**他们的 dense 走 w4a8，我们的 dense 走 i8a8h**。
+- skinny 的机制（唯一新东西）：「a wave two weight columns, the weight read once for all M rows,
+  x staged in LDS 512 codes a step」= **M>1 时权重只读一遍**的摊销形。M=1 无摊销 ⇒ 与 GEMV 打平或输。
+- 他们的 iqr_m64/i8a8_halo_m16 两行约束与我们逐字相同（cGemmQW4A8M16 等）——**同构，无新解**。
+
+### 二、r3dh_gemm_iqr.hip 头注（我们自己的 libr3d，最权威）——GEMV/WMMA 两形 + 三个未移植件
+
+    M=1（2/3-bit 码为 2）：GEMV，libr4d 原样 —— 一个 block 16 行 tile、waves 跨 K、
+      每 lane 解码值一个 sudot4 打激活，**无矩阵指令**
+    M>1：16-token tile，libr4d 的 iqr_m16_kernel 搬 gfx11 fragments（r3dh_wmma.h）——
+      每 128-K unit 解码一次、写入 wave 的 LDS tile、读回 8 个 A fragment；
+      一个 block 服务至多 4 个 token tile（64 tokens）
+    **Not ported (yet)：① scratch-plane tile（2048-token chunk 只解码一次，32 decodes/unit → 1）
+    ② 16<M≤64 narrow tile ③ gated fold**
+
+⇒ 我们的 M≤8 decode/verify 全走 GEMV/WMMA 形；**三个未移植件全是 prefill 侧或 16<M≤64 带**，
+decode 带没有欠账。scratch-plane tile 打 prefill（我们 5005 tok/s，§83 算力受限，不缺）。
+
+### 三、Strata-rdna3（cennac fork，llama.cpp 血统）——核词表不同，思想同源
+
+- `iq_xtx_fused.cuh`（routed experts gate/up fused）：「a block owns a tile of 64 weight rows ×
+  BM=16 TM entries，**每 thread 每 tile 解码一个 32-value sub-block 进 shared memory
+  （once per tile, not once per 4 entries）**」= 解码一次、tile 内复用——与我们 moe 路径
+  （§338 iqr trellis「decode where read」）同思想。
+- `i8_expert.cuh`：无矩阵核卡（RDNA2/Pascal）的 dp4a int8 路径；v_dot4_i32_i8 三操作数省 v_mov。
+- dense 量化 GEMM = `q8_tc_exact`/`q6k_tc_exact`（WMMA exact i32 累加）——**exact 累加 vs 我们的
+  f32 fma 折叠**：同族不同价，他们为 bit-exact 付的税我们不付（我们的门禁是 rel_l2 < 2e-2 不是 bitwise）。
+- 无 `gemm_nt_q` 这个名字（op 词表不同：MUL_MAT/q4_lite），无可直接搬件。
+
+### 四、llama.cpp（生产不在它，但方向参考）
+
+- #35594（24dd489d8）：HIP NVFP4 MMVQ **跨 unrolled 列复用权重解码**（UE4M3 0x7F 重映射）——
+  与 skinny 同族「解码一次、多处复用」，NVIDIA 侧。
+- #32224 mul_mat_q_few_wmma（RDNA3.5 门控 WMMA backport）**已合并且我们 fork 已含**（§331 旧账）。
+- #17495 RDNA3 WMMA backport 关闭未合并。⇒ llama.cpp 的 AMD decode GEMM 答案 = WMMA backport +
+  MMVQ 复用，**都已在/等价于我们的形态**。
+
+### 五、Clifford / RedStrata（§346 四引擎报告的延续）
+
+- Clifford：Q6_B32 直读 INT8 WMMA dense GEMM **输 rocBLAS Tensile BF16**（pp4096 477.6 vs 658.7）
+  → 自己 opt-in 关掉。教训 =「数字不搬」：大 M 下 BF16 库赢，INT8 WMMA 直读只在窄带赢。
+- RedStrata：wave32 wmma_i32_16x16x16_iu8/bf16 **与我们 libr3d 同一条 ISA**（r3d_gemm_i8a8.hip:118、
+  r3dh_moe_gemm_iqr.hip:145 dot_run+:482 WMMA 臂）；新意在调度（layer-first macro chunking /
+  zero-hist / fused GDP），不在核。⇒ 全生态没有第二个「decode 核形」答案。
+
+### 六、判决
+
+**gemm_nt_q 21.3% 在全生态里没有第二个核形答案。** 各家收敛到同一结构：M=1 GEMV（无矩阵指令）、
+M>1 tile/WMMA 摊销解码权重；本周唯一的新机制（skinny 的 read-once-for-all-M）打 w4a8 带，
+我们无靶（§353）。IQR 部分的成本与 moe_gemm_q 同源（§51：208 instr/128-K unit；§338：延迟/gather
+受限、u4 mad-trellis 是地板）⇒ **gemm_nt_q 的 decode 段也在同一个地板上**，与 moe 线同结论：
+剩下的杠杆是接受率（C8）与 launch 族（已判 6-13% 地板），不是核形。
+
+**副产品**：GitHub API 对 Niko1221/Strata-rdna3 404（repo 改名或 gated），走本地 clone
+（cennac fork = Strata-rdna3 树 + 实测日志）完成调查；API 代理姿势照旧 7890 + --ssl-no-revoke。
