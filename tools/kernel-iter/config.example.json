@@ -1,0 +1,31 @@
+{
+  "_comment": [
+    "Engine Tuning Kit config -- points the screen at a probe in THIS repo's workflow.",
+    "Copy to config.json, fill in the probe + compile command, then run the three commands at the",
+    "bottom. The compile fields are the HIP/gfx1100 equivalents of the kit's CUDA case: TU-cached",
+    "parallel compile is a TODO (the case's 4.2x came from nvcc shard compile); today one probe is",
+    "one hipcc invocation, and the screening speedup comes from single-process multi-arm + the two",
+    "stage screen, not from compile sharding."
+  ],
+  "probe": {
+    "exe": "deploy/windows-launchers/probe/kernel_iter_probe.exe",
+    "src": "deploy/windows-launchers/probe/kernel_iter_probe.hip",
+    "compile": "hipcc --offload-arch=gfx1100 -O2 {src} -o {exe}",
+    "compile_env": "E:\\software\\_brilliance_probe\\win\\env.ps1",
+    "run_args": [],
+    "timeout_s": 600
+  },
+  "screen": {
+    "reps": 1,
+    "baseline_prefix": "base",
+    "regex": "VISIT\\s+arm=(?P<arm>\\S+)(?:\\s+visit=(?P<visit>\\d+))?\\s+us=(?P<us>[\\d.]+)\\s+base_us=(?P<base_us>[\\d.]+)\\s+cand_p10_us=(?P<cand_p10_us>[\\d.]+)\\s+base_p10_us=(?P<base_p10_us>[\\d.]+)\\s+cand_p90_us=(?P<cand_p90_us>[\\d.]+)\\s+base_p90_us=(?P<base_p90_us>[\\d.]+)\\s+exact=(?P<exact>[01])\\s+stall=(?P<stall>[\\d.]+)"
+  },
+  "commands": {
+    "build": "pwsh -File {probe.compile_env} ; hipcc --offload-arch=gfx1100 -O2 {probe.src} -o {probe.exe}",
+    "measure": "python tools/kernel-iter/measure.py --exe {probe.exe} --reps {screen.reps} --regex '{screen.regex}' {probe.run_args}",
+    "screen": "python tools/kernel-iter/screen.py visits.jsonl"
+  },
+  "ledger": {
+    "_comment": "One row per round, appended to tools/kernel-iter/ledger.jsonl: round, candidate space, n arms, n bitwise-pass, n robust-win, sign rate, stall frac, best arm + ratio. The kit's discipline: the champion goes back into the engine for a real-path + quality gate; a microbench bitwise pass is an entry ticket, not a shipping gate."
+  }
+}
