@@ -21155,3 +21155,70 @@ runL（每专家连续行数）S1 M4：1->64.3 / 2->69.8 / 4->92.1；生产 top_
 runL≈1，长 run 是 1214b 形态。u4 mad-trellis 行在 decode 域无对手，§337 Q1/Q3 至此无脏数据缺口。
 
 **待办**：重启后的 8099 引擎健康检查 + det-check（本段停了生产约 30 分钟做实验）。
+## §352 第五轮扫描收口：上游 2026.12.24 大版本 + Strata 双仓 + lcz 八帖 + HF 新容器（2026-12-24 22:50，两子代理+主代理直查）
+
+**触发**：用户令「继续调研 amd 卡 + qwen4 模型的引擎仓库，看看有没有新的加速点子；另外看看 lcz 的网友有没有新发现」。
+**方法**：repo-dig 子代理（上游/Strata 双仓 diff）+ lcz-dig 子代理（8 新帖）+ 主代理 HF 容器直查 + 本机树验证。
+**产物**：`tmp-repo-dig-report.md`（20.8 KB）、`tmp-lcz-report.md`（26.5 KB），均未提交；记忆 `mem_20261224_fba327591832`。
+
+### 一、上游 Brilliance 5920b99「Brilliance 2026.12.24」——本轮最大增量，未合并
+
+`upstream/main` tip = 5920b99（12-24 17:36），**不在我们 HEAD 里**（merge-base 验证 exit 1）。
+merge-base→5920b99 = 709 文件 +71,380/−9,758（HEAD→5920b99 含 fork 侧删除共 1078 文件 +72,391/−254,931）。
+
+**可搬件（按价值排序）**：
+
+| 件 | 内容 | 打在我们哪里 | 本机验证 |
+|---|---|---|---|
+| **(a) libr3d/r3d_gemm_w4a8_skinny.hip（474 行，新）** | decode GEMM，约束同 cGemmQW4A8M16（w4a8、M≤16、K%128==0）但优先级 R3D_PRIO_GEMM_FP8+5 **排在其上** | 我们 IQ4R codes = RAD_I4 → dtype "w4a8"（rad_linear.h:1914）⇒ 直接落 gemm_nt_q = **400K decode 21.3%** | 树内无 *skinny*.hip ✓ |
+| **(b) r3d_logits_verify_bf16.hip（新）** | DFlash2 verify lm_head 行，M 2..16 恰合我们 depth-7 block head | logits_gemm = **5.4%**（1,139 µs/call，60 步里 39 次） | 树内只有 r3dh_logits_gemm_bf16.hip，无 verify 形 ✓ |
+| (c) core/kvstream/stage.cpp handoff_valid 修 | drafter pass 带 n_out==0 时保留 trunk 答案（正确性） | DFlash2 接受路径 | — |
+| (d) r3dh_hsimd | load-time IQR trellis relayout + AVX dispatch，字节精确 | **仅启动**，不碰 decode | — |
+
+**Skip**：gfx12 grid flatten、MBSEC/PPC、clef4/mesh、placement knobs、MXFP8 quantiser、inta8 split-K。
+**配置参考**：gostar77 IQ6R+MTP profile（R9700）：KL 0.0189 vs 0.0303、239-242 tps。
+
+### 二、Strata 双仓
+
+**Strata main（Niko1221，+80 → v0.2.41 / engine 0.1.93）**：
+- **28e603d6e（最佳 ROI）**：Windows `sleep_for(30µs)` 被系统 tick 舍入成 10-15.6 ms ⇒ CPU-expert decode 停摆 ~2×；修 = pause<4096 再 yield。**本机对照**：我们 core/engine.cpp 的 sleep_for 站点全在 park/unpark 与启动路径（:475/:1105/:1496/:1884/:6758），**:1105 的 100µs 在 unpark 等待环（hold_ack_），每次恢复一次，不在 decode 热环**；decode 等待走 :2866 yield ⇒ tick 暴露面比我们的小，但 unpark 延迟可白捡同一修法。
+- efa72cd37：spill 进度 beats（16 MiB/block）⇒ 慢 SSD spill 不触发 60 s serve watchdog——可搬给 file-tier spill（见四、kvdisk）。
+- bcaf19b11：CPU experts 用 PCIe 实测校准代替硬 20 GB/s 阈值（他们 RDNA3 +38% decode）；原则可搬，池权衡不同（我们专家全驻留）。
+- 4b955cb4d：cross-device QSA staging——单卡 no-op（我们已有 QSA rows）。
+- 其余 6 个 skim 确认 NVIDIA/Metal/SYCL/build-only。
+
+**Strata-rdna3（+7 → a6c75bc）**：四个交互 commit（a6c75bcb STRATA_INTERACTIVE_CHUNK、e5cd3ce2 guarded HIP prefill + batch decode 分离 stream、b72abdc5 interactive 单卡 batch 读时限、e820396b bounded adaptive decode lead）**全是 --batch 多槽服务器特性**，单流 chat 一个都不触发，且 commit message 无实测数字 ⇒ **暂不搬**；留 e820396b 的 pacing 数学（EMA 0.75/0.25、125 ms 探针、min(4000, 0.5·tokens·ms/tok)）作将来加 batch 模式的模板。
+
+**llama.cpp（+26）**：24dd489d8 HIP NVFP4 MMVQ 跨 unrolled 列复用权重解码（#35594）、1d113fe07 DFlash target features 收集到目标设备（#35642）、19941f014 CUDA MoE shared expert 与 in-graph cache fills 重叠（#35512）。非生产路径，只看不搬。
+
+**RustingStrata（+194）**：Hy4.1-flash GGUF、PLE-free Qwen4 hc head、inkling2 25/50/75% prompt checkpoints、F64 YaRN sin/cos 预计算、**启动 warm decode kernels（首请求 46-100→~135 tok/s）**。Rust 血统，参考。
+
+### 三、lcz 八新帖（4142-4156，lcz-dig 报告全文在 tmp-lcz-report.md）
+
+1. **t4155（hunhun80，3060+DDR3）：drafter 权重计入驻留专家预算，悬崖全有全无**——DSpark 草稿权重 7.22 GB 挤进 CPU lane，专家总量 119.3 GB > 可用 118.7 GB ⇒ 15,335 个专家全退 NVMe 现场读；`--dspark off` 修复。**规则：开 drafter 的前提是专家能全驻 RAM。** 对我们的动作：量化 DFlash2 在 VRAM/RAM 预算里的切片（我们 225 tok/s 是驻留背书的，若 drafter 吃驻留余量就是在用接受率付账）。
+2. **t4144+t4155：死 `__BMI2__`/pdep 分支是白捡的速度**——`_pdep_u64` 分支源码里有，但 CMake 只给 `-mavx2 -mfma -mf16c` ⇒ 出厂二进制 pdep 指令数 = 0。t4155 微基准（4096 维行、同 checksum）：773/789/787 → 509/507/455 ns/行 = **+53~73% kernel、+12.4% e2e、3/3 字节相同**；t4144 `-mbmi2` 单开 = +20%。Strata 活门 `-DSTRATA_QUANT_AVX2_EXTRA=-mbmi2`。反例：手搓 IQ1_S x4 kernel 慢 5% 被回滚。**动作：审我们 libquant/libr3d 编译旗标里「源码有、编译器没编进来」的 ISA 分支。**
+3. **t4144/t4151：「一个解码 block 跨 NT token 共享」是投机友好核形**——`d2_::iq1s_rows<NT>`（无 pdep 预计算，单 block 解码供 NT token 共享）drafter off +10%、**on +24%（19.7→24.5）**；多卡组 `dot_run_u2_share` bit-exact u2 LDS tile 续算 ⇒ u2 专家 PCIe 读 −37.5%。都是**跨 token 复用**不是新 GEMM 形 ⇒ 不挑战 §338 的 iqr u4 结论，但提示 M≤8 decode 可跨 DFlash2 草稿窗复用 tile 工作。
+4. **t4151（Ontouch，3×R9700）旋钮词表与我们逐字相同**（prefill-staging/place-shadow-slots/host-pool-mib/prefix-cache-mib/draft-verify: traversal/RADIANCE_ENGRAM_CACHE_BITS=23/RADIANCE_ARENA_HOLD_MS=0）⇒ 数字直接可比。DS4.1-Flash-1214 u2fast.rad 2.08 bpw：decode 83.5 t/s 加权、TTFT p50 228 ms、prefill 2,180-2,263 t/s；**prefix hit 99.7% → TTFT p50 0.36 s vs 0% hit 2.30 s（6.4×）**，同时单槽 decode 64.3→27.4。基座 = Pearcenator/RadianceTP4-Lab v2.13.0（ABI 53）+ 19 PR + Profundus P1-P4（384 DSpark 草稿专家钉 VRAM）。
+5. **engram/n-gram 行缓存是一阶量**：DS4_ENGRAM_CACHE_MB=10240（40.67M 行）vs 默认 256 MB（1.01M 行）⇒ disk_mb 0-0.2 MB/token、engram_ms 0.02-0.3 ms。**PLE 在八帖里零提及**；"DFlash" 一名未出现（对应物 = DSpark/drafter）。
+6. **同核数参数不迁移**：同 18 物理核 Xeon 家族，t4144 最优 18 线程、t4155 最优 16（18 = 慢 46%）；reserve-mib 26 专家买 ~2%（噪声）而 headroom 236→30 MiB ⇒ 「256 不是提速手段，是防崩保险」。强化铁律零/一。
+7. **OS 驱逐税 + lossy 余量标定**：vm.swappiness=150 驱逐 5.6 GB ⇒ 20→16.2 tok/s（修 = swappiness 10 + memlock unlimited）；DS4_ROUTE_PRIOR 0.1/0.4/0.5 → 30.4/33.3/35.8 tok/s（+0.0047 KLD @0.1）、`--experts 5` → +14% ⇒ 无损地板 ~24 之上约 +50% 可用质量买；`--prefill-chunk 16384` = prefill +12%。
+8. **模型家族数据点**：Qwen4-35B-A3B @ 3060 12G + 125 GiB DDR3 = **88-105 tok/s**（我们 225 ≈ 2.2×，独立印证分层政策）；t4142 floor 14「deepseek harness+Qwen4.0 35b Radiance 4 分 29 秒」= 八路 3D bake-off 最快；t4151 1214@2.08bpw 在 96 题 harness 85/96 = 88.5% 且快过 Flash-Next Q6；t4147 Hy4.1-flash = 220B（155.5B trunk + 63.5B Engram + 0.43B ViT + **0.85B drafter**）⇒ trunk+engram+drafter 是行业标准 MoE 形，我们的 DFlash2/PLE 接缝即行业接缝。
+
+### 四、HF 新容器（12-18 之后）
+
+- **MichaelAnthony/radiance-qwen4-r9700-kvdisk（12-20）**：R9700 gfx1201，**完整 Radiance 2.5.0 源码树（core/arch/libr4d/lib*/plugin = 与我们同谱系）**。Spizzerp 六补丁（0001-0006：Qwen4 宽度 hc read 形、DFlash2 8 行块 + 宽 verify 窗、融合 GDN conv/recurrent、prompt-lookup 首 token 一致才用；R9700 实测写码 365 vs 344 / 改文件 625 vs 458 / 工具轮 353 vs 325 / 29K rework 582 vs 332 / TTFT 0.14 vs 0.35 s）+ **实验性 file-backed 容量层（0007/0009）：`prefix-cache-disk-mib`（完结会话 KV 稀疏文件溢出）+ `checkpoint-disk-slots`（linear-state 快照同层）**。验证：75,832-token 会话驱逐到剩 5/18,958 条目，恢复 18,952 条目 3.38 s；内存压力下 76,111-token 提示复用 75,776 tokens、读盘 913.9 MiB、**5.67 s vs 冷 12-14 s**。模型件 = rkcth/Qwen4-35B-A3B-Radiance-IQ4R-v4（sha 49b3919d…，非我们容器）。**对我们的意义 = 容量不是速度**：我们 400K 单会话全驻留用不上，但多会话常驻服务（lcz/DSH 形态）可用磁盘层换「免重 prefill」。
+- **Martin1255/Swift-Qwen4-35B-A3B-IQR-Radiance（12-23，1700 下载）**：IQ3R/IQ4R v4 Swift 容器（df2agent-rufix31-swift / titan-z-v3）+ 16 GB/32 GB-R9700/Titan-Z 配置样例 + `sampler-suppress-mask-cache.patch`；base 链含 StillDeadcode/iqr-v4、davetha IQ8R、RadixArk Dflash2、quant-mind agent 容器。
+
+### 五、排序与判决
+
+**repo-dig 合并清单**：wait_backoff 修 > skinny w4a8 GEMM > logits_verify_bf16 > handoff_valid > spill beats > CPU 校准 > hsimd trellis。
+
+**主代理判决**：
+1. **skinny w4a8 GEMM = 头号探针对象**（打 gemm_nt_q 21.3%）。但先想清楚再动：§337/§338 刚证 decode GEMM 是**延迟/gather 受限**（52G instr/s = 发射屋顶 12%、字节 13-35%），§285 又证 gemm_nt_q decode 是 **barrier 等待 2.4×** ⇒ 新核形若不减 launch/等待就不赢。**最小验证**：读 474 行核 + 对 M≤8 形状约束 + kbench A/B（gemm_nt_q 行），≥5% 才进引擎。
+2. **logits_verify_bf16 = 第二探针**（打 logits_gemm 5.4%、1,139 µs/call）；M 2..16 恰合 depth-7 block head，风险低。
+3. **wait_backoff 修法**：我们 sleep_for 全在 park/unpark 与启动路径（:475/:1105/:1496/:1884/:6758），decode 等待走 :2866 yield ⇒ 热环无暴露；可白捡给 unpark 延迟（每次恢复一次）。
+4. **lcz pdep/BMI2 旗标审计**：查 libquant/libr3d 编译旗标里死 ISA 分支（他们的 +12.4% e2e 是 CPU kernel；我们是 GPU，但「源码有、没编进来」的审计原则同用）。
+5. **kvdisk file-tier**：容量件，非速度件；留作多会话服务的备选（配 efa72cd37 的 spill beats 防 watchdog）。
+6. **Strata-rdna3 四件暂不搬**（全 --batch 特性，单流不触发，无实测数字）。
+
+**生产端零改动**：引擎 PID 19360（22:38 起，FreePhys 15.95 GB）、det-check 782BD37FD282D7C7/3821 六发全同、8K decode 526.8/527.5 tok/s。origin/main = a094e8d 与 HEAD 同步。
