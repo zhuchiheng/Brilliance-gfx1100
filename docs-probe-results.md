@@ -20988,3 +20988,68 @@ DFlash2，问：DFlash2 的 pre-fc/wide-stream norm 是否同形退化——若�
 
 **结论：③ 关闭——DFlash2 无 wide-stream norm 退化点，无现成收益；接受率杠杆仍只在 C8（drafter/语料），
 与 #1469 无关。**
+## §349 第四轮全网扫描（2026-12-24 19:25，主代理直扫）
+
+### 扫描范围与方法
+- 上一轮（§347/§348）基线：Codeberg HEAD = fdf733d9（v2.13.0, 12-23T09:15+01:00）；Strata v0.2.41；Strata-rdna3（nicejunjie）pushed 12-23T15:11Z；fork HEAD = c84ddb8（§348）。
+- 方法：`curl --ssl-no-revoke` + `HTTPS_PROXY=127.0.0.1:7890`；Codeberg API（issues/PRs/commits）+ GitHub API（Strata/Strata-rdna3/nicejunjie）+ 本机 yaml/log grep。
+- 落盘：`tmp-scan4\`（cb_issues.json / cb_main_commits.json / st_commits.json / st_prs.json / nj_commits.json / sr_commits.json / sr_prs.json）。
+
+### 1. Codeberg StillDeadcode/radiance（引擎本体）
+
+**HEAD = fdf733d9 = v2.13.0（12-23T09:15+01:00），tag 后零提交。**
+
+Tags 序列：v2.13.0 > v2.12.1 > v2.12.0 > v2.11.0 > v2.10.1 > v2.10.0 > v2.9.0 > v2.8.0 > v2.7.0 > v2.6.0。
+
+issues/PRs since 12-23T17Z = **50 条**，全部 open PR（无 merge）。与我们相关的：
+
+| # | 标题 | 相关性 |
+|---|------|--------|
+| 1731 | sched: cut chain draft to gdp anchor records | **高**：DFlash2 block 16 超 14 records 的 cut；scheduler 修复，`expect_draft()`/`set_draft()` 同 cut；record count 移入 `abi/rad_gdp_anchor.h`；libref/libavx 共用。DFlash2 drafter 直接相关。 |
+| 1730/1728 | moe_q: read bf16 sigmoid routers as bf16 | **中**：正确性修复（prefetch 按存储类型走），R9700 无加速。我们的 router 是 bf16（`qwen4exp_fp8.cpp:161`：router is 2.5 MB of bf16）。 |
+| 1736 | sched: --spec-ngram-cost + fixed row cost | **低**：ngram drafter 确定性修复；我们用 DFlash2。 |
+| 1726 | rad-convert: dense Qwen3.5/3.6/3.8 GGUF → stock containers | **低**：我们用 radiance 容器，不转 GGUF。 |
+| 1697 | 2.13.0 decode drops 1/3 speed while others prefill | **已闭**：根因 = `prefill-interleave` 默认 2.6.0 `auto:1` → 2.13.0 `auto:0.25`，非 kernel。4×R9700 TP4 Qwen4-35B。**我们生产 yaml 未显式设置，引擎默认即 auto:0.25**（`radiance.stderr.log` 12-24 19:26 实测）。 |
+| 1693 | HSA_STATUS_ERROR_MEMORY_FAULT qsa_score_mx_kernel ≥24k tokens | **低**：2.13.0 / TP4 / gfx1201（RDNA4）；我们是 gfx1100 单卡。 |
+| 1735 | crash report（2×R9700, Qwen Flash Next agents） | **低**：并发 crash，无 kernel 细节。 |
+| 1733 | startup hang tp-wire wht6 + p2p gfx1201 TP2 since 2.11.0 | **低**：双卡 TP2 hang。 |
+| 1732 | prefix cache dead sweep walks whole cache | **低**：并发长对话 prefix cache 扫描效率。 |
+| 1718 | museglimmer trellis run alignment TP2 | **无**：museglimmer 模型。 |
+| 1717 | 2-bit MTP draft head recipe nemochonk-flash-iq3r | **无**：nemochonk 模型。 |
+| 1705 | libgeneric r4dchain decode ops | **无**：gfx12 专用。 |
+| 1704 | gemma4 gelu_tanh fused gated quantizers | **无**：gemma4 模型。 |
+
+**结论**：Codeberg 50 条 open PR，无 merge。与我们直接相关的是 #1731（DFlash2 chain draft cut，scheduler）和 #1730（bf16 router 正确性）。两者都等 2.13+ 合并后才生效。#1697 已闭，prefill-interleave 默认改动已在我们生产生效。
+
+### 2. Strata（Niko1221）
+
+- **v0.2.41**（12-23T20:07Z），tag 后零提交。68,601 stars / 7,702 forks。
+- `Niko1221/Strata-rdna3` **404**（已删/并入主仓）。主仓无 rdna 分支。
+- 最近 15 commits 全是 v0.2.41 release 前的 integration（glimmer vision / nemochonk metal / sycl XMX / dflash2 cross-device QSA）。
+- **无新件对我们有用。**
+
+### 3. Strata-rdna3（nicejunjie）
+
+- 224 stars，pushed 12-23T15:11Z，**since 12-23T19Z = 0 commits**。
+- 4 open PRs：
+  - **#53**：gfx1100 Roofline optimization for Qwen4-35B-A3B UD-IQ4_XS & IQ3_S（+15-28% decode, +20% prefill, -26-44% TTFT）。**高相关**但针对 q4_lite 引擎（Strata-rdna3 的 `STRATA_GEOMETRY=q4_lite`），不是我们的 radiance fork。ROCm 10.2.0 / 339W stock / RX 7900 XTX。`lsb` overall decode 333.90→384.13（+15%），code decode 465.11→582.11（+25.2%）。
+  - **#57**：Pipeline HIP expert profile loading on single GPU（`STRATA_BOOT_BATCH=1`，opt-in，四 CPU task 填 32-expert pinned bank）。**中相关**：启动期专家加载流水线，但 opt-in 非默认。
+  - #38 / #9：docs / tool argument streaming，低相关。
+- **结论**：零新提交。PR #53 是 q4_lite 引擎的 roofline 优化，机制与我们 libr3d 同层（wave32 WMMA），但编排不同；#57 是启动流水线。两者都未 merge。
+
+### 4. 我们 fork 的状态
+
+- HEAD = c84ddb8（§348），docs 20,991 行 / 1,292,374 B。
+- 已含 upstream 934612a6（Radiance 2.12.0, merge 677fc38）。
+- 2.13.0 gap：§345/§347 已判「libr3d delta +2,186 行，gfx1100 decode 只有 logits_verify（r3d_logits_verify_bf16.hip），ABI 52→53 冲 fork 40+ 行 ⇒ 无新件」。
+- 生产 `prefill-interleave` = auto:0.25（引擎默认，yaml 未显式设置）。
+
+### 5. 判决
+
+**三轴全静。** Codeberg v2.13.0 tag 后零提交；Strata v0.2.41 后零提交；Strata-rdna3 零新提交。50 条 Codeberg open PR 无 merge。唯一值得跟踪的：
+
+1. **#1731**（DFlash2 chain draft cut）：scheduler 修复，DFlash2 block 16 超 14 records 的 cut。等 2.13+ 合并后生效。我们的 DFlash2 drafter 直接相关，但只是 scheduler 层，不是 kernel。
+2. **#1730**（bf16 router prefetch）：正确性修复，我们的 router 是 bf16。R9700 无加速。等合并。
+3. **nicejunjie PR #53**（gfx1100 roofline +15-28% decode）：q4_lite 引擎，不是我们的 radiance fork。机制同层（wave32 WMMA）但编排不同。若将来 Strata-rdna3 的优化思路反哺 libr3d，值得复查。
+
+**无新 kernel、无新容器、无新配置杠杆。** fork 保持 current。下一轮扫描触发条件：Codeberg 有新 tag（v2.14.0）或 #1731/#1730 被 merge。
