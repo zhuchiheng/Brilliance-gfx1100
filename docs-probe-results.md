@@ -21052,4 +21052,35 @@ issues/PRs since 12-23T17Z = **50 条**，全部 open PR（无 merge）。与我
 2. **#1730**（bf16 router prefetch）：正确性修复，我们的 router 是 bf16。R9700 无加速。等合并。
 3. **nicejunjie PR #53**（gfx1100 roofline +15-28% decode）：q4_lite 引擎，不是我们的 radiance fork。机制同层（wave32 WMMA）但编排不同。若将来 Strata-rdna3 的优化思路反哺 libr3d，值得复查。
 
-**无新 kernel、无新容器、无新配置杠杆。** fork 保持 current。下一轮扫描触发条件：Codeberg 有新 tag（v2.14.0）或 #1731/#1730 被 merge。
+**无新 kernel、无新容器、无新配置杠杆。** fork 保持 current。下一轮扫描触发条件：Codeberg 有新 tag（v2.14.0）或 #1731/#1730 被 merge。## 350. Engine Tuning Kit 移植 + 两个首轮探针（2026-12-24，提交 `b97c85f`；§330 的 pin 问题已闭，本节的「首轮」指 kit 的筛选循环）
+
+**来源**：Strata-rdna3 的 `1314521gjy/engine-tuning-kit`（#46）+ LPTune（Strata POC #11358）。用户先问「真正的新宝」，再令「直接开工做代码，但先别编译（引擎在用）」，最后令「review 代码，然后提交、推送」。
+**纪律**：本节是**源码审查 + 静态验证**，两个 `.hip` 探针**没有编译、没有跑数**——引擎在役占卡。README 的 Status 段按此写死，不许把它当测量读。
+
+### 交付（6 文件 +753 行，全部 LF 无 BOM，`git diff` 核对过）
+- `tools/kernel-iter/screen.py`（185 行）：两级筛，规则逐条搬不放宽。快筛**只淘汰不加冕**（任一 visit 非逐位一致 / 稳定 visit <3 / 中位比 >1.02 即丢）；慢筛硬门（逐位 + ≥3 稳定 + 中位比 <1.0）之后还要 **≥3 次稳健胜 + 配对符号胜率 ≥0.55**；stall >10% 标 NOISY、>20% 标 PAUSE 且 PAUSE 压过一切判决。
+- `tools/kernel-iter/measure.py`（85 行）：探针 stdout → JSONL 的桥。只解析、只打戳，不做计时也不做交错（那是探针的活）。
+- `tools/kernel-iter/config.example.json` / `README.md`：探针路径 + 编译命令 + 协议文档。
+- `deploy/windows-launchers/probe/kernel_iter_probe.hip`（191 行）：单进程多臂 ABBA，首轮载体 = §330 的 permlanex16 pin。
+- `deploy/windows-launchers/probe/lptune_edit_probe.hip`（192 行）：LPTune 的 recurrent-state edit，correctness（对标量 CPU 参考）+ cost（对 16.5 ms/step 的占比）。
+
+### Review 改掉的 5 处（前两条是硬伤）
+1. **`kernel_iter_probe.hip` 的基线臂当时不是 `halo_wave_sum` 的形状**。原稿 xor-16 写成 REPLACE（`h = swap16(u)`），DPP ctrl 用 `0x000F000F / 0x000F000C / 0x00000F03 / 0x00000001`；`libhalo/halo_common.h:198-205` 实际是 `v += swap16(v)`（**加**）且 ctrl 为 `0x168 / 0x164 / 0x162 / 0x161`（row_xmask）。基线错位时「pin 的代价」量的是一个我们没在跑的 kernel。已对齐。
+2. **`lptune_edit_probe.hip` 的 host reference 漏了 gain 的 `+ k`**，128 个 key 列共用一个 gain（`gain[l*kHeads+kDim]`）。correctness 闸门会给出无意义的 PASS/FAIL。已改为逐列取 gain。
+3. **p90 原来是 `median * 1.15` 编出来的**。kit 的稳健胜判据要真 p90；编出来的肩部等于自证。改为每 visit `kBurst = 9` 次独立 event pair 计时，median/p10/p90 与 stall（慢于 1.5× median 的 launch 占比）全部实测。
+4. **ABBA 相位写错**：`(v % 4) < 2` 是 AABB 不是 ABBA。改为 `phase == 0 || phase == 3` 取 base 先。
+5. **`screen.py` 两处**：稳健胜拿 `cand_p90` 比 `base_p90`，kit 定义是 **cand p90 < base p10**；配对用 `zip`，一边的 stalled visit 被滤掉就整列错位。新增 `pair_visits()` 按探针自带 visit 号配对。`measure.py` 同步：默认 `--reps 1`（探针自己循环 visit，跑 20 次会输出重复 visit 号），regex 补 `visit` 与 `p10` 组。
+
+### 与 §330 的关系（本节最大的实质发现）
+**§330 已经把 pin 问题闭掉了，而 README 的 Status 段没写这件事。**
+- `wsum_pin_probe.hip` 早已在库（提交 `225c3a3`，§330 ②），**已编译已跑**：`wsum_pin_probe.exe`（164864 B，12-23 13:24）四格全 `max_rel=0.000e+00 bad=0/4096 OK`，本次复核**重跑仍是四格全 OK**（DEVICE 行：RX 7900 XTX / 48 CUs / wave32 / 2431 MHz）。
+- 工具链事实：`.toolchain/toolchain.json` = ROCm **10.2.0** / **clang 24.0.0git** / gfx1100；#45 的受影响编译器是 ROCm 7.1.1 的 clang 20。**我们在 bug 之外**，且所有归约站点都是 first-step（xor16 打头、喂 DPP），沉不进 lane-0 分支。
+- ⇒ `kernel_iter_probe.hip` 的 pin 首轮**问题已答**（no-op），新载体的价值在**机制**（screen 循环本身可复用），不在 pin 结论。
+
+### 验证（只做了静态部分）
+- `json.load(config.example.json)` 通过；`py_compile screen.py measure.py` 通过。
+- 六个文件 `CR=0 BOM=False`（LF 纪律）；`docs-probe-results.md` 追加后仍 CR=0、无 BOM。
+- 暂存时只 `git add` 这三个路径，452 个未跟踪的 `tmp-scan*` / `tmp-amd-sweep*` 扫描产物**没有**混进提交。
+
+### 下一步（未做）
+编译两个探针并跑首轮。`probe_common_selftest.hip` 已证明 `hipcc --offload-arch=gfx1100 -O2 <probe> -o <exe>` 这条命令在本机可用；跑之前需要引擎让出卡（或接受与生产并发计时的噪声）。

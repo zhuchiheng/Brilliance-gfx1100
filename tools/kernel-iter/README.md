@@ -67,3 +67,11 @@ Written and reviewed 2026-12-24. The two first-round probes are
 `deploy/windows-launchers/probe/lptune_edit_probe.hip` (LPTune's recurrent-state edit: correctness and
 cost). Neither has been compiled or run yet (the engine held the card), so this is reviewed source,
 not a measurement; the first run is what turns a verdict into a number.
+
+The pin question itself is already closed, and `kernel_iter_probe.hip` does not reopen it: section 330
+ran `deploy/windows-launchers/probe/wsum_pin_probe.hip` (commit `225c3a3`, exe 2026-12-23 13:24) on
+this box's clang 24.0.0git / ROCm 10.2.0 and all four cells -- last/first step, pinned/unpinned -- came
+out `max_rel=0.000e+00 bad=0/4096 OK`. Strata #45's sinking was a clang 20 (ROCm 7.1.1) behaviour, and
+our reduction sites are all first-step anyway. What `kernel_iter_probe.hip` adds is the *mechanism*:
+the ABBA protocol and the screen loop, so the next candidate gets measured without a new harness.
+See section 350.
