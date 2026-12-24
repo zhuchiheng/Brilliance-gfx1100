@@ -21360,7 +21360,7 @@ M>1 tile/WMMA 摊销解码权重；本周唯一的新机制（skinny 的 read-on
 | 2 | t4144+t4155 死 __BMI2__/pdep 分支（CMake 只传 -mavx2 -mfma -mf16c → 源码有 _pdep_u64 分支但二进制 pdep=0；补 -mbmi2 → kernel +53~73% / e2e +12.4%） | libquant/libavx 全走 __builtin_cpu_supports **运行时 dispatch**（lq_grid.cpp:1218-1221、lq_hess.cpp:445-446、avx_attn.cpp:839、avx_dispatch.cpp:46-52、avx_gemm.cpp:620），非编译期门控；三处 _pdep_u64（avx_gemm.cpp / avx_gemm_tile.cpp / avx_planes.cpp）无 __BMI2__ 门直接引用，-mavx2 蕴含 BMI2 | **判死（无此形态）**：lcz 是编译期 #ifdef 死分支，我们是运行时 dispatch，结构上不存在「源码有分支但 flag 没开」 |
 | 3 | t4144/t4151 share-one-block-across-NT-tokens（iq1s_rows<NT> +24% w/drafter；dot_run_u2_share PCIe −37.5%） | iqr_m64 tile 已「每 128-K unit 解码一次进 LDS、读回 8 A fragment，一 block 服务至多 4 token tile/64 tokens」（r3dh_moe_gemm_iqr.hip 头注，§354 已引）；M=1 是 GEMV（无块可共享） | **判死（已在核内）**：共享机制就是我们 tile 核的现成形态；他们 +24% 打的是 u2 流式 PCIe 形状，我们 u4 全驻留无 PCIe 摊销分母 |
 | 4 | t4151 knob 词表相同（数字直接可比）+ prefix hit 99.7%→TTFT 0.36 vs 2.30s（6.4×） | prefix cache 在产（det-check 复跑 cache_n 4096，热 TTFT 0.42-0.54s） | **信息件，已在产**：无动作 |
-| 5 | engram 行缓存一阶量（DS4_ENGRAM_CACHE_MB=10240=40.67M 行 vs 默认 256MB=1.01M；PLE 八帖零提及） | core/arch 无 engram_cache/ple_cache 旋钮（命中皆 page/prefix/tune/VRAM cache）；我们 PLE 小（§276 overlap 校验），40M 行 engram 是 DS4.1-Flash 专属 | **判死（无靶）** |
+| 5 | engram 行缓存一阶量（DS4_ENGRAM_CACHE_MB=10240=40.67M 行 vs 默认 256MB=1.01M；PLE 八帖零提及） | **有靶，不是无靶**：ple_ngram 表 = **19.07 GiB**（n_vocab 160,003,584 × n_embd 128 bf16，256 B/行），容器里第二大结构，在**磁盘**（`ngram-placement: disk`，`ngram-warm: false`）。decode 每步读 1 行 = **~3% 步时**（§132：8K 831 µs/call、400K 2242 µs/call，400K 是 8K 的 2.7× = 磁盘延迟非数据量）。lcz 的「更大行缓存」对应我们的 `ngram-warm`/`ngram-placement: ram`——**都被 RAM 堵死**（表 19.07 GiB，warm 需 25 GiB，主机可用 11.42 GiB；tmpfs 也是 RAM）。Windows auto 规则「>RAM/4 走 disk」已选 disk = 当前即最优（§132）。prefill 的 embed_lookup 16.7% 是**冷读误读**（§163 纠正：calls=1、66.9 ms 是 OS 缓存未命中的第一次，热读 2.2 ms、cache 命中 prefill 0.75 s = 121×） | **判死在现机，杠杆是 RAM 不是旋钮**：3% 是这台机器的硬成本（§132「确定无法消除」）；加内存才能 warm 掉它 + 解锁 draft-hybrid/spec-ngram（查这张表、每次读盘所以收益有限）+ 解 400K n_tok 封顶 8。归入「+32GB RAM」候选线（同 FN-IQ3 线程） |
 | 6 | 同核数参数不迁移（18 物理核 t4144 最优 18 / t4155 最优 16；reserve-mib=防崩保险非提速） | 印证铁律一（先测再算，不迁移参数） | **信息件**：无动作 |
 | 7 | OS 驱逐税（swappiness 150→20→16.2 tok/s）+ lossy 余量（DS4_ROUTE_PRIOR 0.1/0.4/0.5→30.4/33.3/35.8；--experts 5→+14%；--prefill-chunk 16384→prefill +12%） | Windows 驱逐税=§264 方差数据已答（44% 离散全来自接受率、非内存驱逐；400K 中位方差 1.05×）；route prior/--experts=1214 DS4.1 旋钮非 35B；prefill-chunk=有 prefill_chunk_ms 统计/--prefill-span/kv.h chunk 池但属 prefill 侧（5005 tok/s 非瓶颈） | **判死（已有答案 / 无靶）** |
 | 8 | 3060+DDR3 跑 35B=88-105 tok/s；t4142 DSH+Qwen4 35B 4m29s 八最快；t4147 Hy4.1-flash=155.5B trunk+63.5B Engram+0.85B drafter | 我们 526-531 t/s = 他们 2.2×；Hy4.1 shape 不搬（Engram 大表我们无） | **信息件** |
@@ -21371,9 +21371,12 @@ M>1 tile/WMMA 摊销解码权重；本周唯一的新机制（skinny 的 read-on
 - Terry 判决 / EarthDive MCP → 信息件。
 
 ### 结论
-**lcz 八条全部判完，零存活加速项。** 三条「最可迁移」里 #1 量化后判「已满足」（0.982 GiB / 6%），
-#2 #3 判死（运行时 dispatch 无死分支 / tile 共享已在核内）。剩下五条是信息件或无靶。
-⇒ lcz 这批不贡献新 kernel 杠杆，只贡献两个确认：① drafter 预算规则我们满足 ② 全生态收敛 GEMV+WMMA-tile（§354）。
+**lcz 八条全部判完。** 三条「最可迁移」里 #1 量化后判「已满足」（0.982 GiB / 6%），#2 #3 判死
+（运行时 dispatch 无死分支 / tile 共享已在核内）。**#5 engram 初判「无靶」是错的**（前提「PLE 小」不成立）：
+ple_ngram 表 19.07 GiB 在磁盘、decode 占 ~3% 步时，lcz 的行缓存杠杆 = 我们的 ngram-warm，被 RAM 堵死，
+**现机判死但杠杆是「加内存」不是旋钮**（归 +32GB RAM 候选线）。其余三条（#4 #6 #8）信息件、#7 已有答案。
+⇒ lcz 这批不贡献新 kernel 杠杆，贡献两个确认 + 一个 RAM 候选：① drafter 预算规则我们满足 ② 全生态收敛
+GEMV+WMMA-tile（§354）③ engram 3% 硬成本需加内存消（§132/§163）。
 
 ### 新测量
 **DFlash2 drafter = 0.982 GiB**（rad-info --planes '*dflash*' 求和，109 plane / 1,053,936,128 B）。
