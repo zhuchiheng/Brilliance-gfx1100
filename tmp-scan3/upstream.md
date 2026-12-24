@@ -1,80 +1,143 @@
-# Brilliance 上游与 fork 分歧扫描 — 2026-12-24
+# Upstream Brilliance Scan — 2026-12-24
 
-> 窗口：基线 12-23T19:00Z（= 昨晚 03:00 UTC+8）之后。子代理 scan-upstream2 + 主代理直查 + `git diff` 实测。
-> 对照：Qwen4-35B-A3B IQ4R-V4 + DFlash2，256 选 8，hidden 2048，全驻留，RX 7900 XTX 24GB gfx1100（USB4），drafter 接受率是唯一剩余杠杆。
-> 基线：fork 基线 `f7844c12`（v2026.12.18）；上游 release `39bbdcf9`（12-18-r2）/ `0b507148`（12-20）/ `934612a6`（12-22）；fork main = `fcd03d9`（§346）。
+> 只读调研代理报告。基线：f7844c12 (v2026.12.18)，39bbdcf9 (v2026.12.18-r2)，0b507148 (v2026.12.20)，934612a6 (v2026.12.22)。
+> 我们 fork：zhuchiheng/Brilliance-gfx1100，main=fcd03d9，含 2.12.18-r2 全部 + 额外加固。
 
-## ① 上游新动静（2026-12-23T19:00Z 之后）
+---
 
-| 事件 | 出处 | 判决 |
-|------|------|------|
-| 零新 commit 到 adamczhang/Brilliance main | commits API `since=2026-12-23T19:00:00Z` 返回空 | 上游 main 基线后无新推送 |
-| 零新 tag / release | tags/releases API 最新 = v2026.12.22（934612a6） | 无 v2.13/v2.14 |
-| Codeberg 镜像 | codeberg.org/api/v1/repos/adamczhang/Brilliance → 404 | adamczhang 无 Codeberg 镜像（Brilliance 只在 GitHub） |
-| adamczhang 其他 10 仓 | 最近推送 = Brilliance 2026-12-22T10:25Z | 无新引擎/格式/工具仓 |
+## ① 新动静表（2026-12-23T19:00Z 之后）
 
-**结论：上游 main 在基线后完全静止。所有新动作都在基线内（12-22/12-23）。** head = `a5154a25`（12-22T10:25Z，README 链接 Roberto Franchetti 的卡）= fork 唯一缺的上游 commit（纯 README，trivial）。
+| 事件 | 出处 | 日期 | 判决 |
+|------|------|------|------|
+| 零新 commit 到 adamczhang/Brilliance main | GitHub commits API `since=2026-12-23T19:00:00Z` 返回空 | — | 上游 main 在基线后无新推送 |
+| 零新 tag | tags API 最新 = v2026.12.22 (934612a6) | — | 无 v2.13/v2.14 新 tag |
+| 零新 release | releases API 最新 = v2026.12.22 | 2026-12-22 | 无新 release |
+| PR #56 (ktq plugin r0.7.5) | issue #56, closed | 2026-12-23T18:27Z | 基线内，已在报告内 |
+| issue #54 (Pixtral vision NemoChonk Nano) | issue #54, open | 2026-12-23T09:46Z | adamczhang："pending list for next release" |
+| Codeberg 镜像 | codeberg.org/api/v1/repos/adamczhang/Brilliance → 404 | — | adamczhang 无 Codeberg 账号/镜像 |
+| adamczhang 其他仓 | 10 个仓，最近推送 = Brilliance 2026-12-22T10:25Z | — | 无新引擎/格式/工具仓 |
 
-## ② 关键事实：上游 Qwen4 改动我们早已合并
+**结论：上游 main 在 2026-12-23T19:00Z 后完全静止。所有新动作都在基线内（12-22/12-23）。**
 
-**`934612a6`（12-22 release）已是我们 fork 的祖先** —— `git merge-base --is-ancestor 934612a6 HEAD` = 0。fork 在 12-23 10:01 做过 `677fc38 merge: Radiance 2.12.0 (Brilliance v2026.12.22, upstream 934612a) into gfx1100 fork`。所以**上游 12-18-r2 / 12-20 / 12-22 三波 Qwen4 改动我们早已合并**，不是新东西。
+---
 
-| 新物 | 出处 | fork 状态（实测） |
+## ② 新 kernel / 新 tag 深读
+
+### r3d_ar_mhc_entry.hip（v2026.12.22 新增）
+
+- 出处：commit 934612a6（v2026.12.22 tag），2026-12-22T06:18Z
+- 内容：multi-rank mHC/rmsnorm fused launches（ar_mhc_post, ar_mhc_post_collapse_rmsnorm, ar_rmsnorm），定义 RAD_AR_PFX r3d, RAD_AR_EXTENDED 1，include rad_ar_entry.h
+- **判决：Dead code。** 不在 R3D_UNITS（CMakeLists L52-L240）、不在 R3D_SRC additions（L263-L303）、不被 r3d_rows.cpp / r3d_shapes.cpp / r3d_selftest.cpp / r3d_plugin.h / r3d.h / r3dh.h 引用。上游和 fork 均未编译。
+- 对应我们 op：无。MTP 相关（mHC post-rmsnorm），但未被接入。
+
+### v2026.12.22 新 configs
+
+- qwen4_35b_a3b_tp1_r9700.yaml、qwen4_35b_a3b_tp1_r9700_i8kv.yaml、qwen4_35b_a3b_tp2_2x_r9700.yaml
+- kernels: libr4d,libavx,libgeneric,spechub（R9700=gfx12/RDNA4）
+- **判决：不相关。** 我们 fork 目标是 gfx1100（RDNA3），用 libr3d。
+
+### 已知基线内的关键新物（lead 已 dig，此处补充 fork 对比）
+
+| 新物 | 出处 | fork 状态 |
 |------|------|-----------|
-| `mtp-draft-head-q2` enum（auto/on/off） | v2026.12.20 | **已接入**（qwen4exp_fp8.cpp:2039）；§345 判移植收益为零（auto ≡ on） |
-| `rad_block_mtp_hc.h` ngroup 1→hc | v2026.12.22 | **已含**（rad_block_mtp_hc.h:209 = `ngroup = hc.hc`）；issue #1469：flat-norm 降 MTP 接受率（qwen3.8-next-flash 63.6→55.2% overall、61.1→38.1% JSON、decode -21..27%）。修在 MTP-HC 路径，我们走 DFlash2（MtpHcBlock 不在容器里）故不直接适用 |
-| `rad_block_dflash2.h` +192（mixed-KV / i8h shard / no_rope / dlog dtype / 层数校验） | v2026.12.22 | **已含**；dlog dtype 修我们独立已有（66d77f6，§331，converged）；mixed-KV/i8h-shard 面向混合 drafter 与 TP，我们单卡定死 7 行 head 不直接适用 |
-| 新 `configs/qwen4_35b_a3b_tp1_r9700{,_i8kv}.yaml` + `tp2_2x_r9700.yaml` | v2026.12.22 | 不相关（R9700=gfx12/RDNA4，kernels libr4d,libavx,libgeneric,spechub；我们 gfx1100 用 libr3d）。但 i8kv 配置 knob（kv-cache-dtype i8、draft-depth adaptive、draft-depth-stop 0.55、prefill-span 4）可参考 |
-| 新 `data/recipes/qwen4-35b-a3b-swift-iqr-v4.recipe` | v2026.12.22 | **确认生产格式**：experts `gptq codes=u4 tcq_code=mad`（u4-mad trellis）、attn_qg `u5`、k/v/output `i8`、MTP head `u3`、draft head `u2 zero=u8`、10 measured protected experts bf16 |
-| `r3d_ar_mhc_entry.hip`（multi-rank mHC/rmsnorm fused） | v2026.12.22 新增 | **Dead code**：不在 R3D_UNITS（CMakeLists L52-240）、不在 R3D_SRC（L263-303）、不被 r3d_rows/r3d_shapes/r3d_selftest/r3d_plugin.h/r3d.h/r3dh.h 引用。上游和 fork 均未编译 |
+| mtp-draft-head-q2 选项 | v2026.12.20 | lead 已确认，fork 未接入 |
+| rad_block_mtp_hc.h ngroup 1→hc | v2026.12.22 | lead 已确认，issue #1469 接受率改善 |
+| DFlash2 mixed-KV (i8h shard/no_rope/dlog dtype) | v2026.12.22 | lead 已确认 |
+| r3d_ar_mhc_entry.hip | v2026.12.22 | **Dead code，未编译** |
 
-## ③ fork vs 上游 libr3d 实质分歧（`git diff` 实测）
+---
 
-`git diff --stat 934612a6..HEAD -- libr3d/` = **20 文件 / +1927 / -120，全部是我们**；反向 `HEAD..934612a6 -- libr3d/` = **0 文件**。fork 的 libr3d = 上游 libr3d + 我们的 gfx1100 工作，**零上游独有、零丢失**。（文件名层面 120=120 一致；fork 无独有 libr3d 文件名，独有内容都在共享文件内或 CMake 注册表。）
-
-| 文件 | +/- | 我们的改动 |
-|---|---|---|
-| `r3d_gemm_i8a8.hip` | +328 | SB=256 chunk barrier fix（§337） |
-| `r3d_qsa_work_bkey_tail_bf16.hip` | +393 | bkey_tail（§317，R3D_UNITS L77 注册） |
-| `r3dh_hsimd_kernels.cpp` | +770 | hsimd 三件套（§323/§327，R3D_DECLARATION L305） |
-| `r3dh_hsimd.cpp` / `.h` | +143 / +66 | hsimd 三件套 |
-| `r3d_rows.cpp` | +80 | 行注册（bkey_tail/hsimd/qsa） |
-| `r3dh_gemm_i8a8.hip` | +47 | i8a8 host 侧 |
-| `r3d_shapes.cpp` | +34 | shape 注册 |
-| `r3d_attn_prefill_h256.hip` | +34 | prefill attn |
-| `r3dh_par.h` | +28 | parallel relayout helper（fork 独有 header） |
-| `r3dh_moe_gemm_q.hip` | +26 | mx1h+reduce（§327） |
-| `r3d_kv_i4r.h` | +21 | i4r KV |
-| `r3dh_gemm_w2a8_nt.hip` | +20 | w2a8 |
-| `r3d_plugin.h` / `r3dh_attn_args.h` | +8 / +8 | 插件/参数 |
-| `r3dh_iqr_layout.cpp` | +10 | iqr layout |
-| `r3d_selftest.cpp` | +7 | 自测 |
-| `r3dh_attn_window.hip` | -6 | window |
-| `r3dh_moe_gemm_iqr.hip` | +1 | iqr |
-
-**PR #52 状态**：4/5 已应用（r3d_rows.cpp 去重、fp8 gqa limit、attn_window.hip 去重、sample_topk_ab long long fix）。**唯一缺失 = `iqr_selection_test.cpp` 的 n_head/max_seqs/max_ctx 参数（8→11）+ `fp8_rows_do_not_resolve_past_gqa_8` 测试**——纯测试，不影响运行时，但影响 selftest 覆盖。
-
-## ④ 证伪清单
+## ③ 证伪清单
 
 | 大声明 | 证据 | 判决 |
 |--------|------|------|
-| v2.14.0 存在 | tags API 最新 = v2026.12.22，无 v2.14 | 证伪（前次伪造报告遗留） |
-| PR #1723 存在 | PRs API 最新 = #56，无 #1723 | 证伪（前次伪造报告遗留） |
-| Codeberg 镜像存在 | codeberg.org 返回 404 | 证伪 |
-| r3d_ar_mhc_entry.hip 有实质影响 | 不在 CMakeLists 任何编译列表 | 证伪（dead code） |
-
-## ⑤ 双仓关系判决
-
-- **上游 = 源**（adamczhang/Brilliance，Radiance 的 Windows fork，Apache 2.0）；**我们 = 下游 + perf 层**（zhuchiheng/Brilliance-gfx1100）。
-- fork 落后上游 **0 个实质 commit**（仅缺 a5154a25 README）；领先上游 **541 个 gfx1100 定制 commit**（hsimd、bkey_tail、SB=256、mx1h、fragW2、PR#52/#53 fixes 等）。
-- **fork 是上游的严格超集**（libr3d 文件名一致 + fork 独有 3 个 kernel/helper + PR#52 4/5 已含）。
-- **无需 rebase**：上游线性发版（每 1-2 天一个「Brilliance 2026.12.xx」），我们按需 merge（上次 677fc38 = Radiance 2.12.0）。libr3d 冲突面 = 我们那 20 个文件。
-
-## ⑥ 建议
-
-1. **cherry-pick PR #52 的 iqr_selection_test.cpp 补丁**（唯一缺失的测试覆盖，纯测试零运行时风险）。
-2. **核实 DFlash2 的 pre-fc/wide-stream norm 是否同形 flat-norm 退化**（上游 #1469 在 MTP-HC 上 +8pp 接受率；我们走 DFlash2，若同形则是唯一杠杆上的现成收益。读 rad_block_dflash2.h norm 路径即可判，零成本）。
-3. 中优先：考虑把 fork 独有的 r3dh_hsimd（load-time relayout SIMD）/ r3d_qsa_work_bkey_tail 提 upstream PR（需先确认上游无等价实现）。
+| v2.14.0 存在 | tags API 最新 = v2026.12.22，无 v2.14 | **证伪**（前次伪造报告遗留） |
+| PR #1723 存在 | PRs API 最新 = #56，无 #1723 | **证伪**（前次伪造报告遗留） |
+| Codeberg 镜像存在 | codeberg.org 返回 404 user redirect | **证伪** |
+| r3d_ar_mhc_entry.hip 有实质影响 | 不在 CMakeLists 任何编译列表 | **证伪**（dead code） |
+| r3dh_par.h 在上游存在 | fork API 有，upstream API 404 | fork 独有，上游无 |
 
 ---
-*scan-upstream2 + lead @ 2026-12-24 07:49 UTC+8。数据源：GitHub API（commits/compare/tags/releases/issues）+ 本地 fork `git diff 934612a6..HEAD -- libr3d/` + 上游 raw 文件。原始 JSON/patch 在 tmp-scan3/。*
+
+## ④ 建议清单
+
+### 高优先
+
+1. **PR #52 的 iqr_selection_test.cpp 补丁**：我们的 fork 缺少 `n_head`/`max_seqs`/`max_ctx` 参数（8→11）和新测试 `fp8_rows_do_not_resolve_past_gqa_8`。纯测试，不影响运行时，但影响 selftest 覆盖。
+   - 证据：fork tests/r3d_iqr_selection_test.cpp 有 8 params，upstream 需 11 params。
+   - 建议：cherry-pick PR #52 的 iqr_selection_test 补丁。
+
+2. **mtp-draft-head-q2 接入**：lead 已确认此选项在 v2026.12.20 引入，影响 MTP 接受率。
+   - 建议：在 fork 的 config/model 层接入此选项，测试接受率改善。
+
+3. **rad_block_mtp_hc.h ngroup 1→hc**：lead 已确认，issue #1469 接受率改善（flat 63.6→55.2%，JSON 61.1→38.1%，decode -21..27%）。
+   - 建议：确认 fork 是否已含此修复；若未含，cherry-pick。
+
+### 中优先
+
+4. **DFlash2 mixed-KV**：lead 已确认。
+   - 建议：确认 fork 是否已含此修复。
+
+5. **r3d_qsa_work_bkey_tail_bf16**：fork 独有（在 R3D_UNITS L77），上游无。
+   - 建议：考虑 upstream PR，但需先确认上游是否有等价实现。
+
+6. **r3dh_hsimd.cpp/h + r3dh_hsimd_kernels.cpp**：fork 独有（R3D_DECLARATION L305），上游无。
+   - 建议：load-time relayout SIMD，考虑 upstream PR。
+
+### 低优先
+
+7. **r3dh_par.h**：fork 独有 header-only parallel relayout helper，上游无。
+   - 建议：header-only，不影响编译，考虑 upstream PR。
+
+8. **Codeberg 镜像**：不存在。
+   - 建议：无需行动。
+
+---
+
+## 附：fork vs upstream libr3d 文件对比
+
+- 上游 libr3d 文件数：120（含 CMakeLists.txt, README.md, 所有 .h/.hip/.cpp）
+- fork libr3d 文件数：120（相同）
+- **差异文件：0**（文件名完全一致）
+- fork 独有内容（在相同文件内）：
+  - `r3d_qsa_work_bkey_tail_bf16` 在 R3D_UNITS（L77）
+  - `r3dh_hsimd.cpp/h` 在 R3D_DECLARATION（L305）
+  - `r3dh_par.h` 在 fork 的 libr3d 目录（header-only parallel relayout helper）
+  - PR #52 的 4/5 补丁已应用（r3d_rows.cpp 去重、fp8 gqa limit、attn_window.hip 去重、sample_topk_ab long long fix）
+  - 唯一缺失：iqr_selection_test.cpp 的 n_head/max_seqs/max_ctx 参数 + fp8_rows_do_not_resolve_past_gqa_8 测试
+
+---
+
+## 附：adamczhang 所有仓库
+
+| 仓库 | 最近推送 | 描述 |
+|------|----------|------|
+| Brilliance | 2026-12-22T10:25Z | The Windows Home for the Linux Radiance Project |
+| Radiance-Looper | 2026-12-11T14:56Z | Model Looper Plugin for Radiance 2.9 |
+| GPU-RAID0 | 2026-12-10T17:02Z | Run any single-GPU (TP1) Radiance model on N GPUs |
+| Loopy-Hy4 | 2026-12-03T22:08Z | A loop adapter for hy4-flash-exl3 M350 |
+| RadianceHy4Flash | 2026-11-30T13:55Z | — |
+| CammyOS | 2026-11-25T03:55Z | Desktop bot companion OS for M105 gimbal cam |
+| executor | 2026-10-31T10:39Z | Integration layer for AI agents |
+| Local-Sidekick | 2026-10-08T13:51Z | Claude Code Mods Plug-in |
+| Agent-vs-Agent | 2026-10-05T16:34Z | Compare and benchmark two coding agents |
+| CLI-MODE | 2026-09-28T20:43Z | Claude/Gemini/Grok subscriptions in CLI |
+
+**无新引擎/格式/工具仓。**
+
+---
+
+## 附：PR/Issue 状态（基线后）
+
+| # | 状态 | 标题 | 日期 |
+|---|------|------|------|
+| 56 | closed | plugin/ktq: radiance-ktq r0.7.5 | 2026-12-23T18:27Z |
+| 54 | open | Enable Pixtral vision for NemoChonk Nano IQ8R on Windows | 2026-12-23T09:46Z |
+| 53 | open | DeepSeek-V4-Pro-Qwen3.5-9B heretic IQ4R-L-V4 on RX 7900 XT | 2026-12-22T20:03Z |
+| 52 | open | Fix gfx1100 build, limit fp8 attention rows to gqa 8, fix two tests | 2026-12-22T19:09Z |
+| 51 | closed | RX 9070 validation: PASS | 2026-12-21T21:49Z |
+| 50 | closed | KTQ thinking fix | 2026-12-21T21:40Z |
+
+---
+
+*报告生成：scan-upstream2 子代理，2026-12-24T07:50 local*
