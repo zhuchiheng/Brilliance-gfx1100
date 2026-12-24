@@ -21084,3 +21084,41 @@ issues/PRs since 12-23T17Z = **50 条**，全部 open PR（无 merge）。与我
 
 ### 下一步（未做）
 编译两个探针并跑首轮。`probe_common_selftest.hip` 已证明 `hipcc --offload-arch=gfx1100 -O2 <probe> -o <exe>` 这条命令在本机可用；跑之前需要引擎让出卡（或接受与生产并发计时的噪声）。
+
+## 351. engine-tuning-kit 原件替换 + 两探针首跑：闸门 null 验证通过，lptune edit 1.94%/步（2026-12-24）
+
+**背景**：§350 的 review 判定移植只核了「像」没核「是」。本轮按 kit 原件逐字节重做，并把 R1-R6 逐条钉死。
+
+**原件替换**：`tools/kernel-iter/{screen.py,measure.py,loop.py,selftest.py,LICENSE}` 现为
+`1314521gjy/engine-tuning-kit` verbatim（GitHub API 下载；PR#46 的 404 原因是 kit 本就是独立 repo）。
+`selftest.py` 5/5 ok。我此前自造的 `VISIT ...` 行协议全部作废——原件协议是
+`KI v= L= P= arm= us= lo= hi= p10= p90= exact= role=base1|base2|cand` + `KI_PAIR b= c=` + `#KISUM preempt=`。
+R4（`--baseline base` 空格 landmine）随替换消失（原件 argparse）。
+
+**原件语义更正了我搬错的三处**（R1/R2 的根因）：
+1. 「稳定 visit」= 同 visit 内 base1/base2 两行 p10 相对漂移 ≤2%（ABBA 三明治），不是 burst 内 spike 占比；
+2. NOISY(0.10)/PAUSE(0.20) 作用在探针自报 `preempt=` 上；
+3. 慢筛三态 passed/**leaning**/failed——robust_wins<3 是 leaning（待复测）不是 fail。
+
+**probe 端两个坑（实测踩出）**：
+- **单 launch event 对在引擎共驻下测 2µs kernel 返回负值**（lo=-43.7µs；且原件 row regex `[\d.]+` 不吃负号，
+  48 行只解析 1 行、noise=NOISY 假象）。修法：1 rep = 16 连发夹一对 event、按 launch 归一、非正 burst 计入 preempt。
+- **同 arm 两行基线必须写 role=base1/base2**：`aggregate()` 按 role 字段分组，两行都写 base1 整个 visit 被静默丢弃。
+
+**null 验证（R2，本节的正题）**：给探针加第三臂 `twin`——与 base 同分布的重复臂，若慢筛敢判它 pass，闸门就是坏的。
+首跑（引擎在役 PID 61568，reps 7/5，warmup 2，12 visits×2 轮）：fast 双臂 keep（twin 0.995 / pinned 0.9995）；
+slow `pinned failed median_not_better(1.0032)`、`twin leaning robust_wins(0<3) suspect`；noise ok（preempt 3.3%）。
+**同分布臂造不出赢面，闸门可信**。pin 计时中性、exact=1 全过——与 §330 已闭结论一致，此臂保留为 null 控制载体。
+
+**lptune_edit_probe 首跑**：`CORRECTNESS max|dev-host|=5.960e-08，0/15,728,640 >1e-4，PASS`（host 侧逐列 gain 修复同步验证）。
+cost best 0.229 / median 0.319 ms ⇒ **16.5ms（§266 400K 全驻留口径；8K=15.08）的 1.94%**，与 L40S 公布 0.255ms 同量级。
+含义：edit 的**速度税很小，质量账在 L40S 侧**（输出 token -37%、时间 -42.1%、分数 64/63）——是否值得在 7900XTX+IQ4R-V4+DFlash2
+上起 POC 由用户决定，成本结论已备好。
+
+**遗留**（诚实记录）：loop.py 直跑参数是 `--visit-fast/--visit-slow/--round`（无 --reps 裸参、无 visit-file 实参需求，
+本机 visit 文件是占位）；R5 的已声明未验证队列（C11 L16507、PLE L10937、三档 KV L12586）是 backlog，未在本轮处理；
+计时在引擎共驻下 p10≈p90≈6µs 地板=launch 提交成本而非核时，真要分辨 ≤0.5µs 的臂间差需引擎空闲档。
+
+文件：`tools/kernel-iter/`（7 文件）、`deploy/windows-launchers/probe/kernel_iter_probe.{hip,exe}`、`lptune_edit_probe.{hip,exe}`。
+提交：见 git log 本轮 commit。
+

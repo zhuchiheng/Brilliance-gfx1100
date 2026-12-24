@@ -1,31 +1,41 @@
 {
   "_comment": [
-    "Engine Tuning Kit config -- points the screen at a probe in THIS repo's workflow.",
-    "Copy to config.json, fill in the probe + compile command, then run the three commands at the",
-    "bottom. The compile fields are the HIP/gfx1100 equivalents of the kit's CUDA case: TU-cached",
-    "parallel compile is a TODO (the case's 4.2x came from nvcc shard compile); today one probe is",
-    "one hipcc invocation, and the screening speedup comes from single-process multi-arm + the two",
-    "stage screen, not from compile sharding."
+    "Engine Tuning Kit config -- THIS repo's shape (paths, HIP/gfx1100 build). Schema and thresholds",
+    "are the kit originals (1314521gjy/engine-tuning-kit, Apache-2.0): tools/kernel-iter/{measure,screen,loop,selftest}.py",
+    "are verbatim; this file points them at deploy/windows-launchers/probe/kernel_iter_probe.exe.",
+    "The probe ignores --visit-file/--flush (it self-generates one synthetic wsum input); a real",
+    "candidate round feeds real shapes by extending the probe, and loop.py stays unchanged.",
+    "Copy to config.json (untracked) to run. Build first: . win/env.ps1; hipcc --offload-arch=gfx1100 -O2",
+    "  deploy/windows-launchers/probe/kernel_iter_probe.hip -o deploy/windows-launchers/probe/kernel_iter_probe.exe"
   ],
-  "probe": {
-    "exe": "deploy/windows-launchers/probe/kernel_iter_probe.exe",
-    "src": "deploy/windows-launchers/probe/kernel_iter_probe.hip",
-    "compile": "hipcc --offload-arch=gfx1100 -O2 {src} -o {exe}",
-    "compile_env": "E:\\software\\_brilliance_probe\\win\\env.ps1",
-    "run_args": [],
-    "timeout_s": 600
+  "probe_exe": "deploy/windows-launchers/probe/kernel_iter_probe.exe",
+  "probe_args": [
+    "--proj", "{proj}",
+    "--base", "{base}",
+    "--cands", "{cands}",
+    "--reps", "{reps}",
+    "--warmup", "{warmup}"
+  ],
+  "base_arm": "base",
+  "candidate_arms": ["pinned", "twin"],
+  "projects": ["wsum"],
+  "visit_sets": {
+    "fast": "unused (probe self-generates)",
+    "slow": "unused (probe self-generates)"
   },
-  "screen": {
-    "reps": 1,
-    "baseline_prefix": "base",
-    "regex": "VISIT\\s+arm=(?P<arm>\\S+)(?:\\s+visit=(?P<visit>\\d+))?\\s+us=(?P<us>[\\d.]+)\\s+base_us=(?P<base_us>[\\d.]+)\\s+cand_p10_us=(?P<cand_p10_us>[\\d.]+)\\s+base_p10_us=(?P<base_p10_us>[\\d.]+)\\s+cand_p90_us=(?P<cand_p90_us>[\\d.]+)\\s+base_p90_us=(?P<base_p90_us>[\\d.]+)\\s+exact=(?P<exact>[01])\\s+stall=(?P<stall>[\\d.]+)"
+  "protocol": {
+    "row_regex": "KI v=(?P<visit>\\d+) L=(?P<layer>\\d+) P=(?P<proj>\\S+) arm=(?P<arm>\\S+) us=(?P<us>[\\d.]+) lo=(?P<lo>[\\d.]+) hi=(?P<hi>[\\d.]+) p10=(?P<p10>[\\d.]+) p90=(?P<p90>[\\d.]+) exact=(?P<exact>-?\\d+) role=(?P<role>\\S+)",
+    "pair_regex": "KI_PAIR v=(?P<visit>\\d+) L=(?P<layer>\\d+) P=(?P<proj>\\S+) arm=(?P<arm>\\S+) b=(?P<b>[\\d.]+) c=(?P<c>[\\d.]+)",
+    "summary_regex": "#KISUM visits=(?P<visits>\\d+) measured=(?P<measured>\\d+) total_ms=(?P<total_ms>[\\d.]+)(?: preempt=(?P<preempt>[\\d.]+))?"
   },
-  "commands": {
-    "build": "pwsh -File {probe.compile_env} ; hipcc --offload-arch=gfx1100 -O2 {probe.src} -o {probe.exe}",
-    "measure": "python tools/kernel-iter/measure.py --exe {probe.exe} --reps {screen.reps} --regex '{screen.regex}' {probe.run_args}",
-    "screen": "python tools/kernel-iter/screen.py visits.jsonl"
-  },
-  "ledger": {
-    "_comment": "One row per round, appended to tools/kernel-iter/ledger.jsonl: round, candidate space, n arms, n bitwise-pass, n robust-win, sign rate, stall frac, best arm + ratio. The kit's discipline: the champion goes back into the engine for a real-path + quality gate; a microbench bitwise pass is an entry ticket, not a shipping gate."
+  "thresholds": {
+    "fast_max_ratio": 1.02,
+    "slow_min_robust_wins": 3,
+    "min_stable_visits": 3,
+    "stable_tol_p10": 0.02,
+    "sign_suspect": 0.55,
+    "preempt_noisy": 0.10,
+    "preempt_pause": 0.20,
+    "timeout_s": 900
   }
 }

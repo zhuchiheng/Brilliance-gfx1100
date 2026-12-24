@@ -1,0 +1,41 @@
+{
+  "_comment": [
+    "Engine Tuning Kit config -- THIS repo's shape (paths, HIP/gfx1100 build). Schema and thresholds",
+    "are the kit originals (1314521gjy/engine-tuning-kit, Apache-2.0): tools/kernel-iter/{measure,screen,loop,selftest}.py",
+    "are verbatim; this file points them at deploy/windows-launchers/probe/kernel_iter_probe.exe.",
+    "The probe ignores --visit-file/--flush (it self-generates one synthetic wsum input); a real",
+    "candidate round feeds real shapes by extending the probe, and loop.py stays unchanged.",
+    "Copy to config.json (untracked) to run. Build first: . win/env.ps1; hipcc --offload-arch=gfx1100 -O2",
+    "  deploy/windows-launchers/probe/kernel_iter_probe.hip -o deploy/windows-launchers/probe/kernel_iter_probe.exe"
+  ],
+  "probe_exe": "deploy/windows-launchers/probe/kernel_iter_probe.exe",
+  "probe_args": [
+    "--proj", "{proj}",
+    "--base", "{base}",
+    "--cands", "{cands}",
+    "--reps", "{reps}",
+    "--warmup", "{warmup}"
+  ],
+  "base_arm": "base",
+  "candidate_arms": ["pinned", "twin"],
+  "projects": ["wsum"],
+  "visit_sets": {
+    "fast": "unused (probe self-generates)",
+    "slow": "unused (probe self-generates)"
+  },
+  "protocol": {
+    "row_regex": "KI v=(?P<visit>\\d+) L=(?P<layer>\\d+) P=(?P<proj>\\S+) arm=(?P<arm>\\S+) us=(?P<us>[\\d.]+) lo=(?P<lo>[\\d.]+) hi=(?P<hi>[\\d.]+) p10=(?P<p10>[\\d.]+) p90=(?P<p90>[\\d.]+) exact=(?P<exact>-?\\d+) role=(?P<role>\\S+)",
+    "pair_regex": "KI_PAIR v=(?P<visit>\\d+) L=(?P<layer>\\d+) P=(?P<proj>\\S+) arm=(?P<arm>\\S+) b=(?P<b>[\\d.]+) c=(?P<c>[\\d.]+)",
+    "summary_regex": "#KISUM visits=(?P<visits>\\d+) measured=(?P<measured>\\d+) total_ms=(?P<total_ms>[\\d.]+)(?: preempt=(?P<preempt>[\\d.]+))?"
+  },
+  "thresholds": {
+    "fast_max_ratio": 1.02,
+    "slow_min_robust_wins": 3,
+    "min_stable_visits": 3,
+    "stable_tol_p10": 0.02,
+    "sign_suspect": 0.55,
+    "preempt_noisy": 0.10,
+    "preempt_pause": 0.20,
+    "timeout_s": 900
+  }
+}

@@ -183,7 +183,8 @@ int main() {
     probe::Timing t = probe::time_gpu(launch, 20);
     probe::report("lptune edit (30L x 32H x 128)", 0.0, t);
     std::printf("NOTE  L40S published edit median = 0.255 ms; ours = %.3f ms median. "
-                "Decode step is ~16.5 ms, so the edit is %.2f%% of a step.\n",
+                "Decode step = 16.5 ms at 400K full residency (section 266; 8K is 15.08 ms), so the "
+                "edit is %.2f%% of a 400K step.\n",
                 t.median_ms, 100.0 * t.median_ms / 16.5);
 
     CK(hipFree(d_bias)); CK(hipFree(d_gain));
