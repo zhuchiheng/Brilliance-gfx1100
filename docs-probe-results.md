@@ -21347,3 +21347,39 @@ M>1 tile/WMMA 摊销解码权重；本周唯一的新机制（skinny 的 read-on
 
 **副产品**：GitHub API 对 Niko1221/Strata-rdna3 404（repo 改名或 gated），走本地 clone
 （cennac fork = Strata-rdna3 树 + 实测日志）完成调查；API 代理姿势照旧 7890 + --ssl-no-revoke。
+## §355 lcz 八帖逐条判决（2026-12-24，用户令「逐个判死」）
+
+§352 收口时只把 lcz TOP8 里 pdep 一条「同步判完」就写了报告，其余靠 §353/§354 间接覆盖、
+没有逐条落判。用户追问后补齐。**三条「最可迁移」（drafter 预算 / pdep / NT 共享）全部判死或已满足。**
+
+### 判决表
+
+| # | lcz 帖 | 我们的形态 | 判决 |
+|---|---|---|---|
+| 1 | t4155 drafter 权重计入驻留预算（DSpark 7.22GB 挤爆→专家全退 NVMe，--dspark off 修复） | DFlash2 drafter 实测 **0.982 GiB**（109 plane，1,053,936,128 B：draft_head 0.481 + sel_pred/succ 0.236 + blk.0-4 0.235 + fc 0.020 + 其余）；专家 16.40 GiB 全驻留（§260，kv_stream_misses 0），drafter 占预算 **6.0%** | **已满足，无动作**：规则「开 drafter ⟸ 专家全驻留」成立。他们 7.22GB = 我们专家预算的 44%（挤爆），我们 0.98GB = 6%（装得下）。det-check 530.9/531.9 tps 证无断崖 |
+| 2 | t4144+t4155 死 __BMI2__/pdep 分支（CMake 只传 -mavx2 -mfma -mf16c → 源码有 _pdep_u64 分支但二进制 pdep=0；补 -mbmi2 → kernel +53~73% / e2e +12.4%） | libquant/libavx 全走 __builtin_cpu_supports **运行时 dispatch**（lq_grid.cpp:1218-1221、lq_hess.cpp:445-446、avx_attn.cpp:839、avx_dispatch.cpp:46-52、avx_gemm.cpp:620），非编译期门控；三处 _pdep_u64（avx_gemm.cpp / avx_gemm_tile.cpp / avx_planes.cpp）无 __BMI2__ 门直接引用，-mavx2 蕴含 BMI2 | **判死（无此形态）**：lcz 是编译期 #ifdef 死分支，我们是运行时 dispatch，结构上不存在「源码有分支但 flag 没开」 |
+| 3 | t4144/t4151 share-one-block-across-NT-tokens（iq1s_rows<NT> +24% w/drafter；dot_run_u2_share PCIe −37.5%） | iqr_m64 tile 已「每 128-K unit 解码一次进 LDS、读回 8 A fragment，一 block 服务至多 4 token tile/64 tokens」（r3dh_moe_gemm_iqr.hip 头注，§354 已引）；M=1 是 GEMV（无块可共享） | **判死（已在核内）**：共享机制就是我们 tile 核的现成形态；他们 +24% 打的是 u2 流式 PCIe 形状，我们 u4 全驻留无 PCIe 摊销分母 |
+| 4 | t4151 knob 词表相同（数字直接可比）+ prefix hit 99.7%→TTFT 0.36 vs 2.30s（6.4×） | prefix cache 在产（det-check 复跑 cache_n 4096，热 TTFT 0.42-0.54s） | **信息件，已在产**：无动作 |
+| 5 | engram 行缓存一阶量（DS4_ENGRAM_CACHE_MB=10240=40.67M 行 vs 默认 256MB=1.01M；PLE 八帖零提及） | core/arch 无 engram_cache/ple_cache 旋钮（命中皆 page/prefix/tune/VRAM cache）；我们 PLE 小（§276 overlap 校验），40M 行 engram 是 DS4.1-Flash 专属 | **判死（无靶）** |
+| 6 | 同核数参数不迁移（18 物理核 t4144 最优 18 / t4155 最优 16；reserve-mib=防崩保险非提速） | 印证铁律一（先测再算，不迁移参数） | **信息件**：无动作 |
+| 7 | OS 驱逐税（swappiness 150→20→16.2 tok/s）+ lossy 余量（DS4_ROUTE_PRIOR 0.1/0.4/0.5→30.4/33.3/35.8；--experts 5→+14%；--prefill-chunk 16384→prefill +12%） | Windows 驱逐税=§264 方差数据已答（44% 离散全来自接受率、非内存驱逐；400K 中位方差 1.05×）；route prior/--experts=1214 DS4.1 旋钮非 35B；prefill-chunk=有 prefill_chunk_ms 统计/--prefill-span/kv.h chunk 池但属 prefill 侧（5005 tok/s 非瓶颈） | **判死（已有答案 / 无靶）** |
+| 8 | 3060+DDR3 跑 35B=88-105 tok/s；t4142 DSH+Qwen4 35B 4m29s 八最快；t4147 Hy4.1-flash=155.5B trunk+63.5B Engram+0.85B drafter | 我们 526-531 t/s = 他们 2.2×；Hy4.1 shape 不搬（Engram 大表我们无） | **信息件** |
+
+### 另记（lcz 低优先项）
+- 量化地板 2bpw「忘了怎么停思考」/ 冷热专家分裂再均匀量化（u3 6%/u2 94%）→ 1214 DS4.1 专属。
+- packed 驻留（slot size 必须等于真实 blob size，--mmap-experts 自动 vs --ssd-cache 32% 浪费）→ 延伸「全驻留胜流式」的打包规则；我们专家是容器 packed。
+- Terry 判决 / EarthDive MCP → 信息件。
+
+### 结论
+**lcz 八条全部判完，零存活加速项。** 三条「最可迁移」里 #1 量化后判「已满足」（0.982 GiB / 6%），
+#2 #3 判死（运行时 dispatch 无死分支 / tile 共享已在核内）。剩下五条是信息件或无靶。
+⇒ lcz 这批不贡献新 kernel 杠杆，只贡献两个确认：① drafter 预算规则我们满足 ② 全生态收敛 GEMV+WMMA-tile（§354）。
+
+### 新测量
+**DFlash2 drafter = 0.982 GiB**（rad-info --planes '*dflash*' 求和，109 plane / 1,053,936,128 B）。
+draft_head.weight 0.481 GiB 是大头（49%），sel_pred/sel_succ 各 0.118，blk.0-4 每块 ~0.047，fc 0.020。
+这是 lcz #1「drafter 权重计入驻留预算」的量化答案：占 16.40 GiB 专家预算的 6.0%。
+
+### 产物
+- 无文件改动（判决基于已落盘的 §352-§354 + 本轮 rad-info/grep 实测）。
+- 新测量：DFlash2 drafter plane 总和 0.982 GiB。
