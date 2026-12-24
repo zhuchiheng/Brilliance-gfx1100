@@ -14,11 +14,14 @@
 //   moe_gemm_w4nl : codebook int4 (w4nl64a8i8h) through halo_rad_layout_moe_w4.
 //   moe_gemm_i8a8 : int8 experts (i8a8h) -- the transcode candidate's comparison arm.
 //
-// Geometry (docs sec 266 profile):
+// Geometry (docs sec 266 profile) and routing (sec 352):
 //   S1 gate_up_shexp : N=1024 K=2048, token a,   a_group 256, parts 2
 //   S2 down_shexp    : N=2048 K=512,  sorted a,  a_group 128, parts 1
-// n_expert=256, top_k=8. Routing emulates a decode step: M*8 experts, ONE sorted row each,
-// consecutive from expert 100 (the rows walk short runs; padding rows read the run's first).
+//   S2 short-K arms  : same, K=256 / K=128 (nkb 2 / 1): per-run fixed overhead ablation.
+// n_expert=256, top_k=8. Routing: T = M*8 rows spread as runs of L consecutive rows over T/L
+// experts from expert 100. L=1 is production decode (single-row runs, the dot path at runs <=
+// kDotRows=2); L>=3 forces the WMMA tile path through the real row layout. L is capped by M for
+// the token-order shape (a run holds distinct tokens) and by T otherwise.
 //
 // Timing-only: numerics are proven by r3d_selftest (build_w4nl_case, check_moe_iqr_numerics);
 // the bytes here are pseudo-random so no read is skipped and nothing denormals away.
@@ -68,11 +71,11 @@ struct Pool {
         else (void)hipMemset(d, 0, n ? n : 4);
         return d;
     }
-    void* ptrs(const std::vector<void*>& v) {   // mapped host array of device pointers
+    void* ptrs(const std::vector<void*>& v) {   // device array of device pointers (matches the official test upload)
         void* d = nullptr;
-        if (hipHostMalloc(&d, v.size() * sizeof(void*), 0) != hipSuccess) return nullptr;
-        std::memcpy(d, v.data(), v.size() * sizeof(void*));
-        host.push_back(d);
+        if (hipMalloc(&d, v.size() * sizeof(void*)) != hipSuccess) return nullptr;
+        dev.push_back(d);
+        if (hipMemcpy(d, v.data(), v.size() * sizeof(void*), hipMemcpyHostToDevice) != hipSuccess) return nullptr;
         return d;
     }
     void free_all() {
@@ -102,10 +105,13 @@ int main(int argc, char** argv) {
     if (!kcnt || !kat) { std::printf("plugin registry symbols missing\n"); return 1; }
     if (kin) (void)kin();
     const RadKernelInfo *ri = nullptr, *rw = nullptr, *r8 = nullptr;
+    const bool use_model = std::strcmp(arm, "imodel") == 0;
+    if (use_model) arm = "iqr";
     for (int i = 0; i < kcnt(); ++i) {
         const RadKernelInfo* k = kat(i);
         if (!k || !k->name) continue;
-        if (!std::strcmp(k->name, "moe_gemm_iqr")) ri = k;
+        if (use_model ? !std::strcmp(k->name, "model_moe_iqr_512_768_strict")
+                     : !std::strcmp(k->name, "moe_gemm_iqr")) ri = k;
         else if (!std::strcmp(k->name, "moe_gemm_w4nl")) rw = k;
         else if (!std::strcmp(k->name, "moe_gemm_i8a8")) r8 = k;
     }
@@ -116,10 +122,13 @@ int main(int argc, char** argv) {
     CHECK(hipStreamCreateWithFlags(&st, hipStreamNonBlocking));
 
     const long long NE = 256, TK = 8;
-    struct Geom { const char* name; int N, K, AG; int order; };   // 0 token, 1 sorted
+    struct Geom { const char* name; int N, K, AG; int order; int ne, tk; };   // 0 token, 1 sorted
     const Geom geoms[] = {
-        { "S1 N1024 K2048 token AG256", 1024, 2048, 256, 0 },
-        { "S2 N2048 K512  sorted AG128", 2048, 512, 128, 1 },
+        { "S0 fixture 512/2560 t",   512, 2560, 128, 0, 512, 10 },   // = tests/r3d_moe_iqr_fixture.h params
+        { "S1 N1024 K2048 token AG256", 1024, 2048, 256, 0, 256, 8 },
+        { "S2 N2048 K512  sorted AG128", 2048, 512, 128, 1, 256, 8 },
+        { "S2 N2048 K256  sorted AG128", 2048, 256, 128, 1, 256, 8 },
+        { "S2 N2048 K128  sorted AG128", 2048, 128, 128, 1, 256, 8 },
     };
 
     struct Arm { const RadKernelInfo* k; const char* tag; int kind; };  // 0 iqr 1 w4nl 2 i8a8
@@ -131,21 +140,26 @@ int main(int argc, char** argv) {
         const char* nm = A.kind == 0 ? "iqr" : A.kind == 1 ? "w4nl" : "i8a8";
         if (std::strcmp(arm, "all") && std::strcmp(arm, nm)) continue;
         std::printf("\n--- moe_gemm_q / %s ---\n", A.tag);
-        std::printf("%-30s %2s %10s %8s %9s %8s\n",
-                    "geometry", "M", "MiB wt/call", "us/call", "host us", "GB/s eff");
+        std::printf("%-30s %2s %3s %10s %8s %9s %8s\n",
+                    "geometry", "M", "runL", "MiB wt/call", "us/call", "host us", "GB/s eff");
         double tot = 0.0;
 
         for (const Geom& g : geoms) {
             const int N = g.N, K = g.K, AG = g.AG;
+            const long long NE = g.ne, TK = g.tk;
             const bool sorted_a = g.order == 1;
             const int G = A.kind == 1 ? 64 : 128;          // scale group
             const int NG = K / G;
             const int sct = A.kind == 0 ? K / 128 : NG;   // scale tensor columns
 
             for (int M : { 1, 2, 4, 8 }) {
+              for (int L : { 1, 2, 4, 8 }) {
+                const int T0 = M * (int)TK;
+                if (L > T0 || T0 % L != 0) continue;
+                if (g.order == 0 && L > M) continue;
                 const int T = M * (int)TK;
                 const int AR = sorted_a ? T : M;
-                const int nrun = T;
+                const int nrun = T / L;      // hot experts = runs; rows per run = L
                 const int hot0 = 100;
 
                 Pool P;
@@ -154,6 +168,7 @@ int main(int argc, char** argv) {
                 double mbRead = 0.0;
                 bool bad = false;
                 const char* why = "";
+                char whybuf[64];
 
                 // hook params (no tensors needed by layout): the iqr hook takes the bare list
                 std::vector<RadParam> lp = {
@@ -331,7 +346,7 @@ int main(int argc, char** argv) {
                     std::vector<int32_t> sorted(T), off((size_t)NE + 1, 0);
                     for (int i = 0; i < T; ++i) sorted[i] = sorted_a ? i : (i % M);
                     for (int e = 0; e <= (int)NE; ++e)
-                        off[e] = (e <= hot0) ? 0 : (e < hot0 + nrun ? e - hot0 : nrun);
+                        off[e] = (e <= hot0) ? 0 : (e < hot0 + nrun ? (e - hot0) * L : T);
                     std::vector<uint16_t> hy((size_t)T * N, 0x7fc0u);
 
                     auto dense2 = [&](const void* src, size_t n, uint32_t dt,
@@ -389,9 +404,14 @@ int main(int argc, char** argv) {
                     }
 
                     if (!bad) {
+                        const hipError_t pre = hipGetLastError();   // stale-error probe (b460 lesson)
                         int rc = A.k->launch(&args, (RadStream)st);
+                        const hipError_t post = hipGetLastError();  // what the row's CHK saw
+                        (void)hipGetLastError();
                         CHECK(hipDeviceSynchronize());
-                        if (rc != RAD_OK) { bad = true; why = "launch refused"; }
+                        if (rc != RAD_OK) { bad = true; std::snprintf((char*)whybuf, sizeof whybuf,
+                                                                      "launch refused rc=%d pre=%d post=%d",
+                                                                      rc, (int)pre, (int)post); why = whybuf; }
                         else {
                             for (int i = 0; i < 8; ++i) (void)A.k->launch(&args, (RadStream)st);
                             CHECK(hipDeviceSynchronize());
@@ -422,15 +442,16 @@ int main(int argc, char** argv) {
                                     host = std::chrono::duration<double, std::micro>(t1 - t0).count() / 64.0;
                                 }
                                 const double gbs = us > 0 ? mbRead / (us * 1e-6) / 1024.0 : 0.0;
-                                std::printf("%-30s %2d %10.2f %8.1f %9.2f %8.1f\n",
-                                            g.name, M, mbRead, us, host, gbs);
+                                std::printf("%-30s %2d %3d %10.2f %8.1f %9.2f %8.1f\n",
+                                            g.name, M, L, mbRead, us, host, gbs);
                                 tot += us;
                             }
                         }
                     }
                 }
-                if (bad) std::printf("%-30s %2d  FAIL: %s\n", g.name, M, why);
+                if (bad) std::printf("%-30s %2d L%d  FAIL: %s\n", g.name, M, L, why);
                 P.free_all();
+            }
             }
         }
         std::printf("  arm sum over both shapes x M(1,2,4,8): %.1f us\n", tot);

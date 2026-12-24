@@ -21122,3 +21122,36 @@ cost best 0.229 / median 0.319 ms ⇒ **16.5ms（§266 400K 全驻留口径；8K
 文件：`tools/kernel-iter/`（7 文件）、`deploy/windows-launchers/probe/kernel_iter_probe.{hip,exe}`、`lptune_edit_probe.{hip,exe}`。
 提交：见 git log 本轮 commit。
 
+## §338 moe 通用行外部 launch 修复：表指针数组必须在设备内存 + 三臂干净对照（2026-12-24）
+
+**悬案终结。** b470 起的 moe_w4nl_probe 对通用行 moe_gemm_iqr 一律 RAD_E_DEVICE(-15)：
+根因 = 探针把 rank3 RAD_OPD_WTAB 表的 `data` 指针数组（void*[256]）用 hipHostMalloc
+钉在 host 直接递进 kernel。stride0=0 的表在设备端按
+`reinterpret_cast<const uint8_t* const*>(base)[index]` 解引用（r3dh_moe_iqr.hip:13，
+r3dh_moe_gemm_iqr 同构），USB4 外挂 gfx1100 解引用 host pinned 页 = page fault -> trap ->
+launch 同步拒（AMD_LOG 每次的 "Failed to setup the trap handler" 同源）。
+官方 tests/r3d_moe_iqr_gpu.cpp 的 Buffers.upload = hipMalloc+copy，故绿。
+修：probe 的 ptrs() 改 hipMalloc+hipMemcpy —— **立即全表跑通**，
+tmp-moe-sweep-fixed.txt 286 行（三臂全量）。教训：**仿 RadArgs 必须连数据的内存域一起仿**。
+
+**行族确认**：生产 35B 的 moe_gemm_q 走通用行 r3d_rows.cpp:3557 "moe_gemm_iqr"
+（ROW_DEV_NOTUNE，opd_shape=nullptr —— :3561 宏展开序的第 7 个 variadic 位）；
+model_moe_iqr_*_strict（:3554-3556）约束钉死 N/N_odd∈{512,768,1280}×n_expert=512×K=2560，
+官方 fixture 测的就是它；RESEARCH_lanes.md「model 行 nothing ran」与本机一致。
+r3d_moe_iqr_gpu.exe 加 --generic-row 只到选行断言（compare 需 opd_shape 不可用），
+通用行外部工具 = moe_w4nl_probe 本体。
+
+**三臂对照（同构造同 run，µs/call，M=token 数）**：
+
+    S1 N1024 K2048 token AG256:  iqr M1 23.2 / M2 39.4 / M4 64.3 / M8 118.0 GB/s 532
+                                w4nl M1 32.1 / M2 48.0 / M4 104.8
+                                i8a8 M4 479.0（132 GB/s，整表扫）
+    S2 N2048 K512  sorted AG128: iqr M1 15.1 / M4 41.5 / M8 72.7
+    S0 fixture 512/2560:         iqr M1 19.7
+
+iqr/w4nl M=4 = **1.63x**；iqr/i8a8 = **7.45x**。35B 一步 gate_up+down ≈ 64.3+41.5 =
+105.8µs @M4，与 400K profile us/call 130（M≈7、含 barrier 等待）同量级 —— 探针-引擎账闭合。
+runL（每专家连续行数）S1 M4：1->64.3 / 2->69.8 / 4->92.1；生产 top_k=10、512 专家下
+runL≈1，长 run 是 1214b 形态。u4 mad-trellis 行在 decode 域无对手，§337 Q1/Q3 至此无脏数据缺口。
+
+**待办**：重启后的 8099 引擎健康检查 + det-check（本段停了生产约 30 分钟做实验）。

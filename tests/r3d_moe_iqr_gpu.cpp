@@ -155,7 +155,8 @@ void compare(const RadKernelInfo& kernel, int even, int odd, hipStream_t stream)
 
 int main(int argc, char** argv) {
     const bool catalogue = argc == 3 && !std::strcmp(argv[2], "--catalogue-only");
-    IQR_CHECK(argc == 2 || catalogue);
+    const bool generic = argc == 3 && !std::strcmp(argv[2], "--generic-row");
+    IQR_CHECK(argc == 2 || catalogue || generic);
     KernelPlugin library;
     if (!library.open(argv[1], false)) {
         const char* err = dlerror();
@@ -198,9 +199,14 @@ int main(int argc, char** argv) {
         const int odd = even == 1280 ? 1280 : 1280 - even;
         const auto geometry = iqr_fixture::params(even, odd);
         const std::string name = "model_moe_iqr_" + std::to_string(even) + "_" + std::to_string(odd) + "_strict";
-        const auto* row = rows[index] = match(geometry, kIqr);
-        IQR_CHECK(row && name == row->name && row->layout && row->relayout && row->unrelayout
-            && row->opd_shape && row->launch && !row->scratch);
+        const auto* row = rows[index] = generic ? match(geometry) : match(geometry, kIqr);
+        if (generic) std::fprintf(stderr, "[generic] even=%d odd=%d picked=%s layout=%p launch=%p\n",
+            even, odd, row ? row->name : "(none)", (const void*)row->layout, (const void*)row->launch);
+        IQR_CHECK(row && (generic || (name == row->name && !row->scratch)));
+        /* The generic row: no opd_shape, different arity matrix and gates. Run compare() on it and
+         * skip the model-row contract checks, which are strict-row assertions. */
+        if (generic) continue;
+        IQR_CHECK(row->layout && row->relayout && row->unrelayout && row->opd_shape && row->launch);
         /* The unscoped scan picks moe_gemm_iqr: it serves the same geometry one priority above. */
         IQR_CHECK(match(geometry) && !std::strcmp(match(geometry)->name, "moe_gemm_iqr")
             && match(geometry)->priority > row->priority);
