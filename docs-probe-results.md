@@ -21402,3 +21402,37 @@ draft_head.weight 0.481 GiB 是大头（49%），sel_pred/sel_succ 各 0.118，b
 ### 产物
 - tmp-lcz-1225-report.md（未提交，子代理产物）。
 - 无仓库文件改动。
+
+## §357 Brilliance Discussions 扫描（2026-12-25）—— 我们 niche 的「西方 lcz」，印证源
+
+用户令「先去 Brilliance Discussions 扫一圈」+「好，记」。源 = adamczhang/Brilliance GitHub Discussions，
+11 条帖（12-07~12-24），**maintainer adamczhang 本人每条都回**，101★/15 fork。这是最贴 gfx1100/Qwen4
+niche 的西方社区（r/LocalLLaMA 是最大盘但 Reddit 挡代理、帖子流水化；Discord 爬不动；HF 按模型分散）。
+
+### 逐条判过（五条相关）
+
+| # | 帖 | 实测 | 对我们的意义 |
+|---|---|---|---|
+| **#41** | v1214 kernel test（huytrang90，2×R9700） | `libr4d_qwen4` kernel **零增益**（BetterBench 全判 noise）；code ms/step 11.3/11.4 vs 对照 12.0/11.4；128K prefill 反而更慢 | **印证我们的 1214 结论**——v1214 那批 kernel 在他机上也白做。adamczhang 收档（VRAM cap 与 host pool 同变，无法归因；free RAM 跌到 1.8GiB 即停） |
+| **#17** | 2×R9700 IQ8R vs IQ6R（huytrang90，12-09） | **IQ8R 与 IQ6R 质量无可测差异**（next-token 命中率打平），IQ8R-v4 同；prompt cache 必开（重复 128K 命中） | **印证我们的 IQ4R 选择**——Qwen4-35B 上往高档量化买不到质量，IQ4R 是甜点，不必升档 |
+| **#15** | 2×R9700 日常 coding（huytrang90，96G RAM，Ryzen 9950X） | **VRAM cap 拉到 27G → prefill 9k/s vs 1460/s**（6×）；draft=3 对 coding 无改善；Optane 16G 缓存；RTN+auto drafting = adamczhang 的交互 coding 推荐 | **prefill 杠杆 = VRAM 驻留**，与我们 §260 全驻留同构；「auto > 固定 depth」与 §325 drafter 深度饱和同向 |
+| **#21** | Call for testers（RX 9070/9060/7900） | **murillojndem 用 RX 7900 XT 20GB（gfx1100 = 我们的卡族）跑上游 v2026.12.18-r2 原生**；PS7 的 HIP_VISIBLE_DEVICES 空值 bug 已修（#45）；Windows converter 把 working set 从 3.5GB 涨到 35.7GB（private ~2GB）——逐权重转换后靠 Windows 裁页 | **我们的卡族跑上游原生**；converter 裁页 = 我们 §331 RAM 压力的同款机制 |
+| **#55** | RX 9070 XT 16GB Qwen4 IQ8R benchmark（satorill，12-20） | 16GB RDNA4 卡跑 Qwen4 IQ8R 完整报告（launch profile + 每卡显存 + 装不下的 starts） | 生态广度（16GB 卡也能跑），非可搬件 |
+
+### 判决
+
+**零新件可搬。** Brilliance Discussions 的价值不是新 kernel，是**印证**——四条全部与我们已测结论同向：
+v1214 kernel 无增益（#41）、IQ6R≈IQ8R 质量打平（#17）、VRAM 驻留是 prefill 杠杆（#15）、gfx1100 卡族跑上游原生（#21）。
+
+**两个可记的新事实**：
+1. #17「Qwen4-35B 上 IQ6R/IQ8R 买不到质量」直接 support 我们 IQ4R 不升档的决定。
+2. #21 Windows converter 裁页（working set 3.5→35.7GB、private ~2GB）= 我们 §331 RAM 压力的同一机制。
+
+**社区定位**：maintainer-driven 小社区（adamczhang 每条都回），是**印证源不是发现源**——新东西仍先出现在
+上游 commit 与 HF 容器仓。常刷价值 = 跟踪上游作者口径 + 拿他机印证，不指望出新 kernel。
+
+### 访问姿势（踩坑）
+
+- `discussions/{n}` 单帖端点**被代理挡**（http 000），**直连可用**；list 端点（`discussions?per_page=N`）走代理可用。
+- Reddit（r/LocalLLaMA）挡代理：JSON/RSS 全 403/404，需开浏览器。
+- GitHub API 直连可用（凭据已存 git）；`--ssl-no-revoke` 必带（Schannel 吊销检查陷阱）。
