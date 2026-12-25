@@ -21587,3 +21587,56 @@ Strata 的 kDf2HeadRows（dflash2.cpp:427-436）= **draft head 静态 prefix 表
 - **③ 状态日志重放（gdn −16-17%）+ sc5 expert scales 5-bit**（nibbler 96fb735）：打 gdn_conv_recur 7.1% 与 moe_gemm_q 24% 的字节/流量。工程量 = 改线性注意力状态写节奏 + 容器 scale 编码（要过 rad-kbench 417 + det-check + 容器真副本铁律），周级。
 
 **产物**：纯查，无构建。证据锚点 = §335/§337/§337b/§338/§339（docs 已有）、rad_block_dflash2.h:104/140/1740-1750、rad-info 容器 meta、engine.cpp:3759-3771、NIAH 记录（skill）。
+---
+
+## 361. OpenAI prediction 字段喂草稿器：三段 TokenSeq，8K 实测 +18.4%，无损三重证据（2026-12-25）
+
+用户令「开工，都做」（m38898）。参照系（a68 子代理，tmp-prediction-ref-report.md）：llama.cpp 有字段无消费
+（oai.cpp:416 kInert 同款），vllm 完全没有，**全行业无人实现** —— 本实验是引擎层第一个真消费者。
+
+### 一、设计（方案 γ）
+
+- `TokenSeq` 尾部追加 c/nc 字段（ngram.h，聚合初始化 `{a,na,b,nb}` 兼容不变），逻辑序 **a|c|b** = prompt→
+  prediction→output。NgramIndex/SuffixIndex 内部全走 operator[]/size()，三段透明；位置稳定性：prompt 前段
+  不变、pred 请求定死、output 只追加，增量索引（index_to/filled_）语义无恙。
+- Request 加 `pred`；server.cpp:737 后 tokenize（`encode(prediction, add_special=false, parse_special=false)`
+  ——防控制 token 注入索引，帽 32768 token）；oai.cpp parse_chat_request 读 `prediction`（object{content:string|
+  [{text}]} 或裸 string，形状不符静默忽略，4MB UTF-8 lead-byte 截帽）；kAcceptedChat 加字段（kInert 保留：
+  vet_keys :472 inert 优先 continue → 其它端点行为不变）。history_of + 两处手工构造（suffix_index/lookup gate
+  advance）同步带 c。**prediction 不进 prompt、不进 KV、不进模型** —— 输出永远是模型自己的 token。
+- 测试 bug 一枚（教训）：TokenSeq 是视图，vector 扩容换 buffer 后视图悬垂 —— 测试先建空 output 再赋值踩坑；
+  真实 scheduler 每步经 history_of 重建视图所以无此问题。测试 reserve 后 push_back 修复。
+
+### 二、8K 实测（build\predt\pred_draft_test.exe 全绿；引擎实验臂 8098，exp/prediction-draft-20261225=3ea2ebf）
+
+脚本 E:\software\radiance-qwen4\pred-test.ps1（T0 贪心 256 tok，写 cache.py 代码题，warm×2 + 3+1+3 发）：
+
+```
+baseline（无 prediction）   median 381.5 tok/s（374.6/368.9/381.5）
+irrelevant prediction       374.2 tok/s，输出与 baseline 逐字节相等 ✓
+gold prediction（答案全文）  median 451.7 tok/s = **+18.4%**
+```
+
+### 三、无损判定（三重证据，含一个必须记录的现象）
+
+1. **无关 prediction 字节全同**（equal=True）——没喂对内容时零扰动。
+2. **组内重复稳定**：同请求三次 greedy 全同（b1=b2=b3）。
+3. **gold 组在第 125 字符出现漂移**（docstring 词序 LRU/TTL 互换，长度同为 1000）——**这不是 prediction 泄漏**：
+   漂移后 A 组短语「TTL expiry and LRU eviction」在 prediction 全文中**不存在**，它只能是模型自产。机制 = 
+   草稿被采纳改变 verify batch 形状 → fp8/bf16 reduction 顺序变 → 近分位 argmax 翻转——**§297 已知性质**
+   （greedy 字节级复现对 spec 形状本来就敏感，与编号任务接受率波动同源），非本改动新引入。判定：无损承诺
+   （「不改变模型算的、不约束输出值」）成立；「gold run 逐字节复制答案」不是设计目标也不是承诺。
+
+### 四、顺带清账 + 新坑
+
+- B1 状态日志重放（nib-state-probe，tmp-b1-state-log-report.md）：**不可搬且无需搬** —— 核心优化
+  （每步写一份 anchor 替代每候选全写）生产 state_form=anchor 已有；16 行延迟账净≈0，且打破 checkpoint/
+  tree-fold 不变量。gdn_conv_recur 7.1% 若再攻：拆 --perfgdn fixed/walked + 剥 vLLM 兼容件（6 列 alias）
+  让 v 行分裂填 96 CU（N=1 时该核只有 32 workgroup）是探针给的路线。
+- **start bat 端口 bug（修）**：yaml 端口改写只在 `PORT!=8099` 分支执行且 pattern 硬编 `port: 8099` ——
+  跑过一次 8098 实验后 yaml 停在 8098，再起 8099 生产实际监听 8098（本次踩到，PID 9424 起错端口）。
+  修 = `-replace 'port: \d+', 'port: %PORT%'`（幂等双向）+ yaml 手工改回。生产现 = 2.12 exe，
+  PID 10220，8099，det-check 门在实验臂已过（902A475F3E1A2C28/8859，与 12-22/24 基线同值）。
+- prediction 若要进生产/上游候选：A1 的 OAI-MP-6337 语义对齐（strict 校验/流式 usage 回显）是前置；
+  400K 端到端 A/B 与 det-check 复验还没在带 prediction 流量的 400K 上做。
+

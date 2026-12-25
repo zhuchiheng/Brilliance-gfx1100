@@ -13,9 +13,10 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 - **卡**：RX 7900 XTX 24 GiB over **USB4**（实测有效带宽 3.86 GB/s，墙在 dock 的 ASM246x 桥）。
   Host RAM 28 GB（生产引擎 RSS ~26.9 GiB）。CPU 侧 2129 个 op 走 `libavx`（host 串行，吃电源计划）。
 - **生产引擎**：端口 **8099**，`/health` = `{"qwen4-unc":"resident"}`。
-  **注意 2026-12-23 下午状态**：当前跑的是 mx1h ON 实验臂（计划任务起的 bat 带 HALO_QSA_MX1H=1），
-  实验已结束——恢复生产 = stop 后用 `start-radiance-qwen4.bat 8099 low detach`（不带 env）重启。
-  引擎现 build = 2.12+adde1ca（libloader + mx1h land，默认 OFF）。
+  截至 2026-12-25 晚 = **2.12（337a2e4）+ kbench 417 门**，det-check `902A475F3E1A2C28`/8859；
+  mx1h 实验臂已于 §328 定案默认 OFF（旧「正在跑 ON 臂」一句作废）。
+  **在途实验**：`exp/prediction-draft-20261225`（3ea2ebf）——OpenAI `prediction` 字段喂
+  suffix/ngram 草稿器，8K 实测 **+18.4%** 且模型路径零接触（详见 docs §361 与本文 §7b）。
   yaml = `E:\software\radiance-qwen4\qwen4-unc.dflash2.yaml`（DFlash2 drafter、i8 KV、kv 全驻留）。
   **引擎被停的代价**：重编 `radiance.exe` 要先停它（exe 被锁）；§319 的 ladder 脚本就误杀过生产引擎且无重启步。
 - **起服务两条安全路径**（铁律负一）：计划任务 `schtasks` 跑 `start-radiance-qwen4.bat`，或用户自己终端。
