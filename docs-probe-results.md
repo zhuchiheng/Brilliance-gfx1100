@@ -21817,3 +21817,84 @@ generic 参考（春天散文，n=6）：A 58.6/168.8、B 55.9/151.8、C 57.3/16
 - 四臂 frontier（同任务同参考，n=8 中位）：A（ref 在 prompt，无 pred）62.5%/182 ✅文风；B（prompt+pred 冗余）53.8%/167 ✅但重复伤；C（纯带外 pred，无指令）67.4%/193 ❌默认腔；D（带外+风格指令）53%/150 ✅文风。
 - ⇒ **文风转移不需要模型看见参考**（cadence 指令 + 带外参考即可）；**但指令与提速抢同一份注意力**：指令让输出偏离参考 token，接受率必掉。最快速度 = 纯 prediction 无指令（C）。
 - ⇒ 插件维持 0.1.0（用户定）：两种源已覆盖带内/带外；「strip ref from prompt」选项与「默认源切换」仍 open——D 臂证明「带外+指令」是文风+半提速的折中，但不改变冗余检测的根本结论（冗余就跳过）。
+
+## §366 寻宝扫描（第五轮 treasure hunt，2026-12-25 夜）：五线收敛到同一个杠杆
+
+**方法**：五个只读探针并行挖五条线（上游 Brilliance / Strata-rdna3+主线 / llama.cpp / lcz 社区 / HF 容器），各写 `tmp-treasure-*.md`，主代理抽查锚点后归口。全部判决 = **unconfirmed static analysis**（读码未跑），除标注「实测」者。
+
+**一句话结论**：五条线互不知情，却全部收敛到**同一个杠杆——接受率 + decode 前两大 op（`moe_gemm_q` + `gemm_nt_q` = 45.3%）**。没有任何一条线推翻 225-260 tok/s / 400K / IQ4R-V4+DFlash2 单卡 XTX 的现役判决；寻宝挖到的是**三个可动手的宝石 + 一个校准基准**。
+
+### A. 上游 Brilliance — Radiance 2.13.0 已发布（大事件，但非 gfx1100 验证）
+
+- `934612a6`（v2026.12.22，我们的 merge base）之后上游有 **2 个新提交**：`a5154a2`（README，装饰）+ **`5920b99` "Brilliance 2026.12.24"**（tag `v2026.12.24`，release "Radiance 2.13.0 and Memory Management Upgrade"）。`compare 934612a…5920b99` = ahead_by 2、**300 文件**。上游把整个 fork **rebase 到 Radiance 2.13.0**（ABI `RAD_ABI_VERSION` 52u→53u，新 `abi/rad_abi_layout_rows.h` 1144 行），在 **R9700/gfx12 上验证，无一 gfx1100 验证**。
+- **决定性门事实**：我们 400K 生产 decode 是 **`gemm_nt_q` + `moe_gemm_q` dtype=i8a8h parts=2** + `logits_gemm_i8`（M≤8 选中）。这一个事实分拣所有发现：
+  - **off-path → ignore/record**：两个抢眼新核 `r3d_gemm_w4a8_skinny.hip`（474 行，dtype=w4a8 decode-heights）、`r3d_logits_verify_bf16.hip`（147 行，bf16-head verify）不匹配我们 i8a8h/i8-head 路径（**再次确认 §353**）；`r3dh_moe_gemm_iqr.hip` 的 `moe_parts_fit` 改动靶 shape 4608×5120，我们 moe 是 `r3dh_moe_gemm_q.hip` 1024×2048。
+  - **on-path → 移植候选**：① `core/engine_draft.cpp` +35/-14（prefill event **pool** + per-seam couple draws——正是我们 42-54% 接受率背后的 DFlash2 verify/couple 环）；② `plain_bf16_view`→`rotated_plain_i8_enc` 清理（attn_gated_q/dflash2/moe_q，匹配我们 `transform=fwht128` trunk，修 #587）；③ `core/config.cpp` 新 VRAM 预算旗标 `--place-turnover-floor`/`--place-shadow-slots`/`--per-card-budget`（400K 紧度的廉价 config-only 实验，免重编）。
+  - **已有 → ignore**：`r3dh_par.h`（差 1 行注释）、`r3dh_hsimd.h`（本地 6 函数 vs 上游 1）、w4a8 m16/tiled 核。
+- **建议移植序**：config 旗标试 → `engine_draft` → rotated_plain 清理 → 动 router 前先确认 MoE router 类型。
+- **判决**：2.13.0 全量 merge = 大动作（同 2.12 那次，带 dlog dtype / eol 风险）；**cherry-pick 三个 on-path 候选**更划算，不必整 merge。
+
+### B. Strata-rdna3 — PR #53 gfx1100 roofline（最大移植发现）
+
+- **PR #53**（TheRainstorm，`perf/gfx11-roofline-opt`，head `1929a629`，open 非 draft，27 commits，+2932/-562，54 文件，mergeable_state=unstable，updated 12-25T07:39Z）：**"[Engine] gfx1100 Roofline optimization for Qwen4-35B-A3B UD-IQ4_XS & IQ3_S (+15–28% decode, +20% prefill, −26–44% TTFT)"**。
+- **选择性移植四件**（全打 `moe_gemm_q`/`gemm_nt_q` = 我们前两大 decode op，45.3%）：persistent single-launch `q4f_iq_kernel`（`c4648184`）、lossless FP16 WMMA route-down（`61b4cbd0`）、adaptive RG per T（`d1c99fc2`）、hipBLASLt tuned solution table（`88703e4e` + `tools/hip/gfx1100-hipblaslt-100500.txt`）。
+- **警告**：不同 codebase（`src/kernels/cuda/*.cu` vs 我们 `libr3d/*.hip`）⇒ **concept port + 重测**，不是直接 cherry-pick。
+- **校准基准 — issue #47**（yoruraven，open）：**在我们这张卡的同款配置** benchmark——7900 XTX (gfx1100, 24GB) / Qwen4-35B-A3B UD-IQ4_XS + DFlash2 zh60k (`7f59195`)、262K ctx：**prefill ~5.4K tok/s、decode ~267 tok/s**（EN/CODE mean ±10%）。**RECORD**：与我们 225-260 @400K 同量级；**他们的 prefill ~5.4K 是要beat的数**。
+- **brief 纠正**：PR #61/#62/#65/#66/#67 在 nicejunjie/Strata-rdna3 **不存在**（max PR = #58，issues/61-67 = 404）；draft-own-queue `4c423f7a` 与 interactive-chunk `a6c75bcb` **都已 merge 进 rdna3 main**（merge-base --is-ancestor 确认），interactive 家族也作为 PR #54/#55/#56（12-23）merge；mtp_kv_only = 主线 ncx feature（issue #10476 race fix），"early exit −90%" 两仓都没重新锚定 → record unconfirmed；fused GDP 锚 = 主线 `25e8ab62`/`7b770577`（ncx/hip，12-20，pre-window）。
+- **主线移植候选**：`1080bd06` draft_policy cold-start repricing（#11211）——首轮 lookup 价格最贵（graph capture/冷专家）且在 EMA 下永远存活；fix = unsettled(t<16 rounds) retry with doubling interval，<0.85× 则 reprice。我们 `--draft-window` adaptive + online calib 有同一 failure class。**PORT（idea 级）**——接受率是我们 400K 唯一剩余杠杆。
+- **RECORD**：`b9ed8d21` Windows HIP launch_and_submit+cudaStreamQuery（#11268——我们 ctx.cpp:1776/1789 inline launch+sync 已覆盖）；`4b705b6b` DFlash rollback vs prefix-cache safety（#11186/#10996——查我们 dflash ring 会不会 clobber prefix cache）；issue #44 Windows clang sys/mman.h build break；issue #46 four-project eval（T0-GPU gfx1100 ISA）。
+- **IGNORE**：PR #58（dual-GPU peer init）、`0193e793`（gfx103x-only Q4_K down）、SuffixDrafter wide32/64（我们跑 DFlash2）。rdna3 还 open：#57（pipelined expert profile load——仅 startup）、#52（single-GPU --batch non-finite logits）、#34/#43 closed。
+
+### C. llama.cpp — DFlash2 graph 复用 + VRAM 泄漏
+
+- **brief 纠正**：#35400 = **我们的 kv_rows FA PR**（clarkbox，head `66e8758`，open；16 runs 仍全 action_required since 12-23T08:03Z，CI 批准从未给；zhuchiheng 12-22 留言记 q4_0 NaN = baseline bug + #33992 duplicate flag）。**#35514 = ex25 的 LIGHTNING_INDEXER CPU PR**（head `283a83a`，非 f561c916a）——ignore。
+- **DFlash2 pair 双双 MERGED**：#35371（12-21）、#35642（12-24，`1d113fe`，现发 "DFlash target features via device buffer"）。无事可做；只在下次 rebase  matters。
+- **★ #35740**（dave-andersen，open）：DFlash2 inject/draft 共享一个 `gf_res_prev` arena → graph 每步重建；split arenas + lazy child scheduler = **3.07× CUDA-graph 复用、+3.2-3.6% decode、~3.7 ms/step host 削减、bit-exact、+0 VRAM、Metal 中性**。与我们 host-serial 瓶颈同机制类。**值得 fork 上 backport 评估**（unconfirmed static analysis；HIP 上游未测）。
+- **★ #35807/#35805**（holden093，open）：HIP `hipGraphExecUpdate` 泄漏 kernel-arg 内存 → VRAM **+20 MB/min per conversation**；**在 RX 7900 XTX + Qwen4-35B-A3B + MTP 上测**；fix = re-instantiate，VRAM 平、速度中性。**Watch/backport 给长会话稳定性**（我们 256 MiB headroom 纪律）。
+- #35817（Pascal kv_rows FA，P40 decode 42.7→73.4 t/s @200k）确认 "AMD/HIP kv_rows 仍 BEST_FATTN_KERNEL_NONE" on master——我们 #35400 仍是唯一 HIP 路径。Record。
+- #35869（QSA pinned-row LRU cache，134→177 tok/s on KV-offloaded RTX PRO 6000）——ignore：我们 KV 全驻留（0 miss），没东西可 cache。
+- #35501/#35503（DFlash2 full-block geometry，+16% ROCm on gfx1152/Muse at d64K）——**唯一 seen 的新接受率杠杆**；需我们自己的 A/B 才信（不同 drafter/config）。
+- 无回归、无超越 225-260。唯一 actionable = #35400 CI-approval nudge（用户已裁不做，维持）+ 可选 #35740 backport 评估。
+
+### D. HF — incoai DFlash2 drafter head（最可动手的宝石）
+
+- **★ incoai/Qwen4-35B-A3B-DFlash2**（rev `c5a9152`，53.6k dl，57 likes，`base_model:finetune:RadixArk/Qwen4-35B-A3B-Dflash2`，drafter-only safetensors）：RadixArk DFlash2 drafter 的**长上下文 finetune**。**dbstraffin/Swift-Qwen4-35B-A3B-Radiance**（12-25，16k dl）把全部 IQ2R-V4→IQ8R-V4 rung 用 `rad-convert 2.13.0 --replace-draft` 重 pack 到这个 head（**76 drafter 权重替换、trunk + draft_head byte-identical**）。
+- **IQ4R-V4 A/B（bench_api --canonical，median 5×2）**：4k ctx **254.4 → 269.5 tok/s (+5.9%)、acceptance 37.7% → 45.2%**；16k 244.0→252.4 (+3.4%)；64k 257.2→252.3 (−1.9%、acc +7.3pp）。「Equal or better everywhere」（其宣称；**R9700 硬件，gfx1100 未验证**）。
+- **可动手**：把 incoai head 用 `rad-convert --replace-draft` 换到我们 davetha IQ4R-V4-DFlash2 容器 + 重跑 400K bench。**工具我们 fork 已有**（`tools/rad_convert.cpp:570` `--replace-draft`、`rad_replace_draft` at :71；`Code000-211__RadianceQwen4.md:101` 正是拿 incoai 当 canonical 例子）。drafter 与 trunk 解耦（runtime 读 trunk hidden），换 head 到 davetha Uncensored 容器有效。**这正是 AGENTS.md 说的「再往上要换 drafter」那个选项**——我们剩余杠杆是接受率（drafter 是容器定死 7 行 block、depth 6.5/7 打满）。
+- **运维注**（765pro72 rx9070xt）：`--replace-draft` "+5 ms/step 谜案" = 新文件 20.48 GiB `ple_ngram` 冷盘缺页（profile-ops 证 swap 本身 **0 ms GPU 开销**，热缓存后暴降 **400×**）。
+- jasyuiop/Qwen4-35B-A3B-Unbound-v2.0-Radiance-IQ4R-V4-DFlash2（12-22，3.6k dl）：同 recipe + incoai drafter；E4M3-PLE 40.52 GiB / BF16-PLE 59.60 GiB；stock-hessian 校准；**无 t/s**。
+- quant-mind/…-Dflash2-GSQ-Uncensored-KL-QAT-v2（12-25）：QAT'd DFlash2 drafter，acceptance 2.435→3.214，但 Granite/NVFP4-only 非 Radiance。
+- F1nderr2 Fable-5-Coding-Radiance + UNCENSORED-Radiance-IQ8R（12-25）：coding finetune + Dealign IQ8R 54.4 GiB，native-MTP，**RX 9070 XT 16 GB 实测**（short-ctx 255-266 tok/s、long mixes 170-178）。确认 IQ4R-class ~250-270 短上下文；无 DFlash2。
+- amd/…-DFlash2-MTP-Router-Quark-hip-ep（12-21）：官方 Strix Halo 数据——**DFlash2 赢 MTP（thinking on，141 vs 119 tok/s）**；routing 不划算。
+- **负结果**：12-22 后**无 IQ4R-V5/更好 quant**；**无容器带 7900 XTX 实测数**（全 RDNA4/Strix Halo）；davetha 12-25 Swift-* mirrors 是 README-only staging（无 .rad）；生产容器 12-05 起未变（sha ff20563d）。
+
+### E. lcz 社区 — 安静（护栏源，维持降级）
+
+- max tid = 4177。t4172 之后新帖：t4174（ASI essay，ignore）、t4175（Intel/AMD survey，record）、t4176（strata-mxfp4-rdna，record）、t4177（radiance 404，record）。另拉 3 条未缓存相关：t4170/t4158/t4146。
+- **t4176**：新引擎 **strata-mxfp4-rdna v0.8.1**（MXFP4-on-RDNA via INT8 WMMA）on RX 9070 16G：Qwen4-35B TG single 121.7-181.5、c4 185.3、PP peak 5,600 @32K；同事未验证宣称 RX9070XT+Gen5+9850X3D >200 TPS single-session。低于我们 225-260 但同模型参照；RDNA3 compat 宣称未测。
+- **t4170/fcys**：RDNA3 TP=2（2 卡，Mistral 5 Nano A7B——非我们模型）IQ8R+MXFP4+FP8KV：prefill 10.1-10.9K tok/s、single-stream p50 227.98 @c=1 spec=3、c32 aggregate 1,323.1；long-ctx decode 218.99@256K / 176.64@1M。宣称「Radiance 速度比这慢不少」——硬件/引擎未注明，thread 内问 config 未答。Unverified。
+- **t4158+t4177**：codeberg radiance repo 登出时 404（login 修复）；**新镜像 `git.radiance.stilldeadco.de/radiance/radiance-ro`**——docs 指针候选。
+- **t4175 护栏**：Strata 给 AMD 打包 MTP+`--calibrate`（7900 XTX maintainer-tested）而 Intel 缺打包 MTP；Hyperloom auto-spec median 1.63× @c=15 印证我们 DFlash2 方向；无推翻判决。
+- **t4146**：7900 XTX 赢 MiniMax H3 video vs B70（33-36 min vs 42-51）；B70 llama.cpp SYCL MTP2 gain 仅 +2.7%——spec-decode payoff 是 engine-gated。
+- **底线**：无物 beating/overturning 225-260 / 400K / IQ4R-V4+DFlash2 单 XTX。两个数据集 worth ledger（t4176、t4170）；repo 指针更新候选（镜像 URL）。
+
+### 寻宝图（归口）
+
+**五线收敛到一个杠杆：接受率 + decode 前两大 op（moe_gemm_q + gemm_nt_q = 45.3%）。** 三个可动手宝石，按「成本/收益」排：
+
+| # | 宝石 | 来源 | 攻击点 | 成本 | 收益（其硬件实测，gfx1100 未验证） |
+|---|---|---|---|---|---|
+| 1 | **incoai DFlash2 drafter head** + `rad-convert --replace-draft` | HF（工具我们已有） | 接受率（换 drafter） | **最低**：换 head + 重跑 bench，免重编 | +5.9% @4k、acc 37.7→45.2（R9700） |
+| 2 | **Strata-rdna3 PR #53** gfx1100 roofline | nicejunjie/Strata-rdna3 | moe_gemm_q/gemm_nt_q（前两大 op） | 中：concept port + 重测（不同 codebase） | +15-28% decode、+20% prefill、−26-44% TTFT |
+| 3 | **llama.cpp #35740** DFlash2 graph 复用 | ggml-org/llama.cpp | host-serial 瓶颈（同机制类） | 中：backport 评估（HIP 未测） | +3.2-3.6% decode、3.07× graph 复用 |
+
+加：Brilliance 2.13.0 三个 cherry-pick（`engine_draft` 接受率环 / `rotated_plain` #587 / config VRAM 旗标）。**校准**：rdna3 issue #47 = 我们这张卡同款（7900 XTX UD-IQ4_XS + DFlash2 zh60k 262K：decode ~267、prefill ~5.4K）——同量级，**他们 prefill ~5.4K 是要 beat 的数**。
+
+### Open（寻宝留下的动手项，按性价比）
+
+1. **incoai drafter head swap**（宝石 1，最便宜）：下载 incoai/Qwen4-35B-A3B-DFlash2 → `rad-convert --replace-draft` 换到 davetha IQ4R-V4-DFlash2 容器 → 重跑 400K bench（钉死同语料后缀，§264 纪律）。判据：接受率 ≥45% 且 400K decode ≥225 才采纳。注意 ple_ngram 冷盘缺页（先 warm）。
+2. **config VRAM 旗标试**（宝石 A-③，免重编）：`--place-turnover-floor`/`--place-shadow-slots`/`--per-card-budget` 在 400K 紧度上 A/B。
+3. **Strata PR #53 concept port**（宝石 2，最大收益）：先 port persistent single-launch q4f_iq_kernel + adaptive RG，走三门 + corpus-suffix A/B。
+4. **#35740 backport 评估**（宝石 3）：查我们 graph 行能否 split arena（先查 ctx.cpp graph 构造）。
+5. **2.13.0 cherry-pick 序**：config 旗标 → engine_draft → rotated_plain（动 router 前确认 MoE router 类型）。
+6. **docs 指针**：codeberg 镜像 `git.radiance.stilldeadco.de/radiance/radiance-ro`（t4177）。
