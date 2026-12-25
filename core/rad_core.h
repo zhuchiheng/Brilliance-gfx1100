@@ -1172,6 +1172,10 @@ struct Request {
     bool                 has_tools = false;
     std::vector<int32_t> prompt;
     std::vector<int32_t> output;
+    /* OpenAI's `prediction` field: expected completion text. It joins the drafter's suffix and
+     * ngram indexes so a matching tail can continue from it; it is never sent to the model and
+     * cannot change the output, only how many tokens a step lands. */
+    std::vector<int32_t> pred;
     SamplingParams       sp;
     /* Brilliance (the Radiance Looper's HC-Cascade, abi/rad_reasoning_rows.h): the generated-
      * token interval inside the reasoning span, for a program that reads rows' reasoning phase.

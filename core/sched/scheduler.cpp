@@ -1806,10 +1806,11 @@ int Scheduler::requests_locked(ReqStat* out, int max) const {
 }
 
 /* ------------------------------------------------------------------ drafting */
-/* The request's committed history: prompt, then output. */
+/* The request's committed history: prompt, then prediction text (drafting material only,
+ * suffix.h/ngram.h), then output. */
 static TokenSeq history_of(const Request& r) {
     return TokenSeq{ r.prompt.data(), (int64_t)r.prompt.size(), r.output.data(),
-                     (int64_t)r.output.size() };
+                     (int64_t)r.output.size(), r.pred.data(), (int64_t)r.pred.size() };
 }
 
 /* Prompt-lookup drafting: find where the last few committed tokens last occurred in the same
@@ -1905,6 +1906,8 @@ void Scheduler::suffix_index(SchedReq& s, const Request& r) {
     seq.na = (int64_t)r.prompt.size();
     seq.b = r.output.data();
     seq.nb = (int64_t)r.output.size();
+    seq.c = r.pred.data();
+    seq.nc = (int64_t)r.pred.size();
     s.suffix_ix.index(seq, r.id, cfg_.draft_suffix_min_match, r.n_computed);
 }
 
@@ -5599,6 +5602,8 @@ int Scheduler::commit(StepResult& res) {
                 ts.na = (int64_t)r.prompt.size();
                 ts.b = r.output.data();
                 ts.nb = (int64_t)r.output.size();
+                ts.c = r.pred.data();
+                ts.nc = (int64_t)r.pred.size();
                 lookup_.advance(s.look, ts);
             }
             step_decode_tok_ += 1 + a;
