@@ -21554,3 +21554,36 @@ v1214 kernel 无增益（#41）、IQ6R≈IQ8R 质量打平（#17）、VRAM 驻�
 7. **冻存观察**：q4f Q4_K down / 融合 prefill 覆盖（strata ③④，探针定 down 类型）；NemoChonk NCX 重叠技巧（异模型异引擎）；MultilingualFix-v3.2（若中文质量是诉求，等 .rad 上传）。
 
 **一句话**：33 小时增量的实质内容，三个引擎不约而同指向同一处——**decode 不在带宽屋顶，余量在 drafter 接受率与字节/轮**；我们 §338/§353 已把 kernel 侧闭死，剩下的杠杆全在 drafter 侧与服务端 copy-draft 机制，外加 strata 的 MMQ roll 这一个 prefill 单件。
+## §360 §359 行动清单前三探针收口：MMQ roll / DF2 prefix / 正确性三件，全部无靶（2026-12-25 下午，纯查零构建）
+
+用户 m38853 裁定：「35400这项不做」（#35400 CI 留言划掉）。行动清单剩余三件纯探针当场做完，**全部判无靶**：
+
+### ① MMQ dot k01 roll 探针 → 无靶，已闭
+
+Strata 的 roll（8608ca0a，IQ4_XS J=128 MMQ dot 256VGPR+213spill → roll 后 237/0，19.5K prefill +39%）治的是 **llama.cpp MMQ 模板**——他们引擎建在 llama.cpp 上。我们树没有该模板（自研 kernel）。且**同款病我们 §335-§337 早已踩过并立法**：
+- `r3d_mhc.hip:304` 库内先例注释原话：「unrolled, the loads of every step went up front and spilled」——与 Strata 的发现同一句话。
+- §337 修法 = `#pragma unroll 1` + 头求和折进 tot[8]：qsa_score_mx 256VGPR/116spill → **10 个实例全 171-174/0**。
+- §337b：gemm_i8a8_tile_kernel<*,256> 198 spill → chunk barrier 修 → 219/0/0。
+- §338：生产 moe 真点 = **moe_iqr_kernel**（trellis u4-mad），decode 形 233-241 / prefill 形（Lb0）158-182，**全实例 0 vspill/0 sspill/0 private**；会溢出的 moe_gemm_q_kernel 是 W4A8 形，本容器 dtype 不触发。
+- §339：vsa_attn 436 / halo_attn_dense 100-134 = off-path（kandinsky6/minimaxh3/anima/breeze/cohere 专属，qwen4exp 全文 0 处引用）。
+
+⇒ **生产在路径上没有带 spill 的 kernel**（spill 普查 §337-§339 已彻底收口）。Strata 靠 roll 拿的 +39% prefill，我们已在 12-23 用同族手法拿过（qsa_score_mx 占用 6→8 waves + gemm_i8a8 修复）。无剩余靶。
+
+### ④ DFlash2 head prefix 131,072 核查 → 形态不同，无靶
+
+Strata 的 kDf2HeadRows（dflash2.cpp:427-436）= **draft head 静态 prefix 表分配**（200,000 行→131,072 行，draft 1.60→1.40 ms/轮）——GGUF/llama.cpp 式独立 draft KV 缓存的行数预算。
+我们容器 meta 实读（rad-info E:\software\models\df2\df2-container.rad）：`draft.sliding_window 2048` + `draft.use_sliding_window 1` + `draft.max_window_layers 5`；rad_block_dflash2.h:140 `window` = sliding attention width，:104 注释「The attention window is 2048 tokens」。
+⇒ 我们的 drafter 看 KV 走 **attn_paged 滑窗（2048 token，随生产 KV 池）**，不存在「head prefix 行数预算」这种静态分配——**没有可裁的对象**。他们 200K 行预算换 400K 覆盖的问题在我们树不发生（滑窗天然覆盖任意长度）。
+
+### ⑥ Strata 正确性三探针 → 全部无载体
+
+1. **批窗 top-k 位置**（42ef0c23，kTopkSmallCells=135000，135,168 格外槽位丢上下文）：该 bug 绑他们 --batch 槽位共享捕获窗（9..16 行批窗）。我们 `max-num-seqs:1` 单会话无共享窗；且 QSA 正确性已被 **NIAH 27/27 实测**覆盖（32K-256K×三位置，radiance-long-doc skill 记录）。无载体。
+2. **K/V 切换 park**（cdd3b97a，65,536 格外崩溃）：绑多会话 K/V 切换。我们单会话全驻留（kv-resident 409600），714 条真实请求 + exp29 五发无此形态。无载体。
+3. **队列槽开满 hang**（6b614ec9，verify 窗在 host flag 上自旋、排在同队列工作后面）：我们引擎的 host↔device 同步形态 = **host 侧 non-blocking poll pinned 记录**（engine.cpp:3771 原话「the records are pinned host memory, so the read costs no synchronisation」），设备端**没有等待 host 的自旋 kernel**；host mailbox（:3759 FaultLook/C1）是 TP2 rank↔rank 路径，单卡不触发。§305 DFlash2 队列已在生产验证。无载体。
+
+### 剩余 = 两件真开发项（非探针，待用户点单）
+
+- **② prediction 字段→copy drafts + diff/JSON copy views**（nibbler b0b1ba5/a9314a3）：服务端机制，客户端回传期望文件当 draft（他们 edit +204%、JSON 28.1 vs 12.7 tokens/轮）。工程量 = API 字段 + drafter 注入路径，天级。直接打接受率 42.5% 短板——但注意：**这是改客户端协议+生产服务的活**，非 kernel 侧。
+- **③ 状态日志重放（gdn −16-17%）+ sc5 expert scales 5-bit**（nibbler 96fb735）：打 gdn_conv_recur 7.1% 与 moe_gemm_q 24% 的字节/流量。工程量 = 改线性注意力状态写节奏 + 容器 scale 编码（要过 rad-kbench 417 + det-check + 容器真副本铁律），周级。
+
+**产物**：纯查，无构建。证据锚点 = §335/§337/§337b/§338/§339（docs 已有）、rad_block_dflash2.h:104/140/1740-1750、rad-info 容器 meta、engine.cpp:3759-3771、NIAH 记录（skill）。
