@@ -734,6 +734,15 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.cvec_add2 = cvec2.hold && cvec2.mode == CvecMode::Add;
             rq.cvec_hold2 = cvec2.hold;
             rq.reasoning_effort = r.reasoning_effort;
+            /* OpenAI's `prediction`: tokenized draft material for the suffix/ngram indexes only.
+             * parse_special=false so a prediction cannot inject control tokens into the index;
+             * the cap bounds the host-side index build it costs. */
+            if (!r.prediction.empty()) {
+                const std::vector<int32_t> pt = deps_.tok->encode(r.prediction, /*add_special=*/
+                                                                  false, /*parse_special=*/false);
+                rq.pred.assign(pt.begin(), pt.end());
+                if (rq.pred.size() > 32768) rq.pred.resize(32768);
+            }
             rq.has_tools = r.tools_present;
             /* Distinct seeds per choice, or `n` identical completions. An offset suffices: the
              * sampler's stream is seeded, not chained. */
