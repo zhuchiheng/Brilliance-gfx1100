@@ -21475,3 +21475,82 @@ v1214 kernel 无增益（#41）、IQ6R≈IQ8R 质量打平（#17）、VRAM 驻�
 - 与 AMD-Engine 处境同构：它也停在「instruction-bound 25-37%」靠投机撑着。**这不是我们落后，是 gfx1100 上 decode 的物理形态如此。**
 - 交叉验证：RustingStrata RX-7900-XTX TODO「460 GB/s ⇒ 270 tps」是**唯一对我们这张卡的 roofline 预测**，与我们实测（400K 全驻留 225-260、最优语料 260.9）量级吻合。
 - 可借框架：AMD-Engine 的「逐核 % 带宽屋顶 + instruction-bound 标注」是最可借的诊断格式——我们已有等价 probe 数字，但没做成逐核 SOL 报表。
+## §359 2026-12-25 全仓重扫（第三十七轮）：生态收敛到同一根杠杆——drafter 接受率 / 字节每轮
+
+**触发**：用户 m38652「一夜过去了，再看看各引擎仓库更新」→ m38727「一天过去了，重扫所有仓库，挖掘有价值的信息」。
+**范围**：9 仓 HEAD 扫（33 小时增量）+ 三子代理（llamacpp-dig / nibbler-dig / strata-rdna3-dig）+ 外围自扫（lcz / HF / Discussions）。
+**方法**：git fetch + log/show 全量；判决框架 =「机制是否与硬件/形态无关」分层。三份报告落盘 tmp-{llamacpp,nibbler,strata-rdna3}-dig-report.md。
+
+### 一、llamacpp-dig（f561c916a..origin/master，~150 commits，上游默认分支 master）
+
+- **唯一值得搬 = DFlash2 两连**（与我们 drafter 同构，graph 级零 kernel 新代码）：
+  - `58b4833a3`（#35371，12-21）dflash2.cpp 删冗余 contiguous copy（coeffs_side/weight 的 ggml_cont→ggml_view 跨步视图）+ repeat 改 broadcasting（gate_bcast/unary_bcast 直接进 ggml_mul/add）。省临时分配、内存流量、kernel launch。**上游自注 validation pending** ⇒ 搬后跑 greedy 对齐。
+  - `1d113fe07`（#35642，12-24）DFlash target features 改 target device 侧 gather（llama-context.cpp +20、dflash.cpp +14）。**对我们 no-op**——单 GPU，draft 与 target 同 device，「整 buffer 拷贝」只发生在 draft-on-another-GPU。
+- **冻存**：`e4b54f391`（#26468 soft_max fusion，用户点名项）= 纯 CPU ggml-cpu/ops.cpp 六遍折两遍，HIP 侧无对应物（halo_attn_* 已把 softmax 折进 FA kernel）；`2cd6e67b0`（#35431 dp4a MMQ，rdna3 config 里 Q4_K 行未动）；`5c9cd370b`（#33149 fp8 decode，RDNA 走 bit-construct 不变）。
+- **不搬**：上传路径（#35322）、NVFP4（#35594）、argsort（#35468）。
+- **观察**：#35769（RDNA3.5 F16 KV 行 +128B padding，长上下文 decode −20~38%，gfx1100 不在目标但「行对齐换 decode」对 i4r KV 留档）、#35807/#35805（HIP graph 重实例化 + VRAM 增长）、#35127（hipExtAnyOrderLaunch decode，与 barrier 2.4× 同题）。
+- **两处纠偏**：① #35514 **不是我们的单**——是 ex25 的 LIGHTNING_INDEXER PR；我们的 kv_rows PR = **#35400**。② **#35400 CI 从未真正跑过**：head 66e8758 上 14 个主 workflow 全部 `completed/action_required`，自 12-23T08:03Z 排队等维护者批准首次 contributor run；combined status = pending，mergeable_state=unstable 由此而来。旧记录「三 job 全绿」是过期记忆。**行动项：去 #35400 留言请维护者 approve workflows**（ex25 在 #35514 同款操作 kick off CI）。q4_0 FLASH NaN 悬案无独立 issue，讨论只在 #35400 我方 12-22 评论。
+
+### 二、nibbler-dig（0.4.4→0.4.14+HEAD，63 commits；RTX Spark N1X sm_121a / DGX Spark GB10）
+
+**两类变更**：CUDA/硬件专属 kernel 工艺（TMA tiles、短 prompt 合读、共享验证轮 33-128 行、VMM --kv-on-demand、partitioned top-k——**搬不动**）vs **硬件无关的机制纪律**（可搬清单，全部指向我们仅剩的杠杆：**drafter 接受率 42.5% 与字节/轮**）。
+
+- **可搬（方法论/机制）**：
+  - **质量门禁 tests/gate**：每个 lossy 变更过重放 35 文档/34,860 位置（chat/code/copy/agent），对照无捷径 checkpoint 本体，KL ≤0.005/变更、≤0.02 合计（95% 界）、top choice 一致率达标；全模型 KL 0.0275（llama.cpp 0.0299）、GPQA Diamond 86.7（BF16 86.5）。48 个测试 run 每 merge 前跑。**直接对应我们的接受率/KL 回归纪律。**
+  - **prediction 字段→copy drafts**（b0b1ba5，0.4.9）：客户端回传期望文件当 draft，行号文件 edit **+204% greedy / +186% sampled**（同 tokens）。硬件无关的服务端机制；我们 drafter 深度 6.5/7 打满、接受率是最后杠杆——这是直接抬接受率的招。
+  - **diff/JSON copy views**（a9314a3，0.4.14）：prompt lookup 按 +/-/空格或 JSON-escape 复制行，diff 5.9 vs 4.1、apply_patch 7.8 vs 4.7、JSON **28.1 vs 12.7 tokens/轮**。正打我们接受率短板。
+  - **copy matching 跨行号视图 + rename 重放 + 非 draft 轮学习**（96fb735，0.4.12）：轮数 1.5-8.7× 少 = 同 tokens 更少轮。
+  - **exact repeats + read ahead**（a9314a3）：重复 prompt 首 token 570→18-20 ms；空闲时按客户端形态预读上一答案（45-57 vs 129-360 ms）。我们 400K 全驻留下重复前缀是常态。
+  - **线性注意力状态日志重放**（96fb735）：每 slot 16 位置小 log，下轮先重放再写自己的行，状态每 16 位置写一次而非每轮，scan+prep **−16-17%**（1 和 8 slots 同）。直接打我们 gdn_conv_recur 7.1%。
+  - **sc5：expert scales 5-bit 相对码**（96fb735，本 checkpoint 无损）：「bytes decide speed」纪律的无损版；moe_gemm_q 24% 带宽绑定，少读字节=快。
+  - **branched-first LRU + /metrics cache counters**（6d07670 cache.cpp:165-186、1619b62 cache.h:80-110）：已分支旧版会话先逐出；6 个计数器白拿做观测。
+  - **wide copy rounds 128**（b0b1ba5）：确认拷贝后单轮最多验 128 行，rewrite/edit +8-61%。若 Radiance 有确认拷贝路径则同构（需实测）。
+  - **pinned 多线程 fault + cudaHostRegister + pin/读重叠**（9b0d2e1 arena.cpp）：HIP 同构（hipHostRegister），只影响启动/载入。
+- **冻存**：Key16（qsa_score 仅 3.8% 收益面小）、kv8（容量杠杆非瓶颈）、快照池 8/slot、--prompt-slice-ms/--agent-slice-ms（多写者混排）、Ultra mode（loose gate 观察）、partitioned top-k（>256K 才触发）。
+- **不搬**：统一内存 KV cap（DGX Spark 专属）、--kv-disk-dir/--kv-on-demand（全驻留零 SSD 读同款判决）、短 prompt 合读/共享验证轮（多 slot 专属）、TMA/hc bulk/prompt_sel8（CUDA 工艺）。
+
+### 三、strata-rdna3-dig（127 commits，81 实质；同卡 7900 XTX、同模型尺寸 n_embd 2048/n_ff 512）
+
+**新内容大半绑他们的 --batch/TP/流式/多量化形态（冻存约 60 提交）**。真正对我们有杠杆的是四件同模型尺寸的事 + 正确性探针：
+
+- **搬/探针·高优先**：
+  - **① MMQ dot k01 roll**（8608ca0a + 39f2e5d4）：clang 全展开把 4 次迭代的 load 提升 → gfx1100 溢出（IQ4_XS J=128：256 VGPR + 213 spill、856 B scratch/lane）；roll 后 237 VGPR 无溢出，1 卡 IQ4 19.5K prefill **4452→6184 tok/s（+39%）**；39f2e5d4 把所有 MMQ 实例从 overlay 编译（IQ3_XXS/IQ3_S 也得 roll，+36-49%）。**我们 prefill 算力受限 ⇒ 新内容里最大的单件杠杆。先探针：我们专家 GEMM dot 在 clang 下的 VGPR/spill 是否同病。** 锚 CMakeLists.txt:1968/2017/2211。
+  - **② DFlash2 head prefix 200000→131072**（8565bdd2，dflash2.cpp:427-436 kDf2HeadRows）：draft 1.60→1.40 ms/轮（EN/code），zh 1.60→1.56，10 语言无回退。我们跑 DFlash2；但 400K vs 他们 128K，**需核 131,072 是否覆盖我们的 draft 窗**。
+  - **③ q4f Q4_K down 单发射**（c0f404ab，iq_kernels.cu:4747-4756 同模型门）：IQ4_XS gate/up + Q4_K down，IQ4 1 卡 solo 347→372，TP solo 508→545。探针：我们 IQR u4 的 down 是否 Q4_K 族。
+  - **④ 融合 prefill 吃 IQ4_XS/IQ3_XXS down**（443409bd，moe_fused_iq.cu:131/1482）：IQ4 1 卡 prefill +11-48%、IQ3 +25-94%，KL vs BF16 噪声内。探针：我们 down 类型是否 iq_sb_down 族。
+  - **⑤ 正确性探针**：批窗 top-k 位置（42ef0c23，kTopkSmallCells=135000，qsa_select.hpp:95——135,168 格外窗口丢上下文，我们 400K 若用主会话 reach 有同类 bug）；K/V 切换 park 出站会话（cdd3b97a，65,536 格外崩溃，tuning LOG 注「256K 默认仍有风险」，我们 400K 有险）；DF2 捕获重试（61fbd4a6，懒捕获失效清掉重取）；队列槽开满 + 流命名（6b614ec9 cuda_runtime.h:263 XTX=8 硬件队列 + 6c2f3f45 kfdq.cpp:11——**§353 判的是 graph 发射成本，这是死锁规避另一轴**，查我们 stream↔queue 映射）。
+- **冻存**：批读调度 PR54/55/56+a6c75bc（绑 --batch+PCIe 流式，PR56 还 !_WIN32；可提取 a6c75bc 确定性原则 + PR54「decode 优先于长 prefill」思想备用）、批槽/9-16 行窗/槽 drafter、TP 双卡、Q8/Q6/IQ3 量化、MTP（16f51007 多块 argmax 13.1→5.4 µs 思想可借）、NUMA/mlock（Linux）、ds4 视觉、已判 7 件（352ec7f2/9c0811ee/e728fa47/7ae7d59a/263b5ba9/4c423f7a/a6c75bcb 不重判）、1ee01857（与我们 HEAD 4e9c6a8a Windows unistd.h 修复等价）。
+- **rdna3-moe-tuning 同卡新实测**：12-22 合并 A/B（90 提交）CLI 代码 **+7.6%**/散文 +4.0%，服务器仅 +0.3-0.8%（24/24 更快）——**印证增益集中在 CLI/solo 形态，virtual slots「不是我们的情况」**（两构建都 10,240/10,240 全驻留）。NemoChonk 95B MoE：ours 128/120/134/126 vs Strata 成品 106/97/113/104（**+18-28%**），逐步采纳 NCX_OVERLAP/SH_EARLY/HOST_WRITE/GDP_IN6/X2_UNROLL，窗 13.6→10.6 ms；未采纳 8-bit KV(+1%)/更多专家(+1%)。视觉 gpu reader 把文本速度减半（挤 ~1000 专家到 RAM）→ **全驻留纪律反证**。
+- **在议**：**open PR53**（TheRainstorm，同模型同卡 roofline 优化，29 提交未并）：decode +15-38%、prefill +20%、TTFT −26~−34%、T=8 窗 −19.7%。**逐 op 表显示 routed decode 已到 ~98% SOL（900 GB/s）⇒ 余量在窗/延迟不在带宽**——与我们 225 tok/s@400K 形态对话：若我们也到 SOL，下一步是 T 窗/TTFT 而非带宽。
+
+### 四、外围（lcz / HF / Discussions）
+
+- **lcz**（7 新帖）：t4168 koala Mac mini M5 Pro Qwen4-35B MLX（TG 峰 117，200K 衰减 70.5，batch 8× 219）；t4166 R9700+Strata QFN 80 tok/s 换卡求助（=别折腾）；t4172 QEngine 2.7.0 2×3090 Muse Glimmer 1.75× 写字/1.8× prefill、478K 首字 179s、准确率 478K 掉到 15/20；t4163 双 2080ti Strata prefill 翻倍。
+- **HF**（davetha 12-25 新件，全 staging 未传 .rad）：**MultilingualFix-v3.2 系列**（IQ4R-V4 / Swift / DFlash2 三仓）= LPFchan 的 **Multilingual-Fix LoRA v3.2（rank 37）** 并入 + **内置 MTP drafter**，README 原话「MTP version for GPUs where DFlash2 doesn't work yet, such as **RDNA3 on Radiance 2.9.0**」——即上游 2.9.0 在 RDNA3 上 DFlash2 不工作，davetha 用 MTP 版兜底（我们 fork 基于 2.8.0，DFlash2 在工作）。**Flux-35B-A3B-CyberAgent IQ4R-V4**（IQ6R-DFlash2 的小兄弟）。**Launch80 Discord**（消费级 GPU + CDNA2 社区）。
+- **Discussions**：同 11 帖无新增（12-23 已扫）。
+
+### 五、横断综合：全生态收敛到同一根杠杆
+
+**凡是真的低头看过 decode 的引擎，都发现它远低于带宽屋顶，且余量在 drafter/接受率/字节每轮，不在 kernel 带宽**：
+
+| 引擎 | decode 在屋顶的位置 | 他们的杠杆 |
+|---|---|---|
+| 我们 | HBM 峰值的 13-35%（§42/§287） | 接受率 42.5%（drafter 6.5/7 饱和）|
+| Strata-rdna3 PR53 | routed decode **~98% SOL**（900 GB/s） | 窗/延迟（T=8 −19.7%）、TTFT −26% |
+| Nibbler | 字节 17.5 ms vs 实测 24.4 ms = 11-17%「不是权重字节」 | prediction/copy drafts +204%、状态日志重放 −16-17%、sc5 无损字节 |
+| AMD-Engine | routed-expert/mixer/GDN 42-49% 带宽屋顶，instruction-bound | MTP spec depth 2 → 440 tok/s 预测 |
+| RustingStrata | V100 实测屋顶 23.1%；RX-7900-XTX「129 GB/s / HBM 14%」 | 460 GB/s ⇒ 270 tps 天花板（唯一对我们卡的 roofline 预测，与我们 225-260 吻合）|
+
+**机制相同**：decode 的 M 极小（M≤8），GEMM 退化成 latency/gather/launch 受限，经典「tok/s = 带宽 ÷ 每 token 字节数」高估 2-4 倍。出路两条：**摊销**（投机/接受率把带宽界往高推）与**隐藏/预取**（graph、加宽 M、修延迟）。我们的 §353 已判 graph 只省 4.2 µs（发射层贴底）、§338 判 moe 格式闭死（u4 trellis 是该容量最快形）——**所以我们的剩余杠杆与全生态重合：drafter 接受率，其次是字节/轮（sc5/状态日志）与 prefill 侧的 MMQ roll**。
+
+### 六、行动清单（按杠杆排序）
+
+1. **MMQ dot k01 roll 探针**（strata ①）——新内容最大单件（prefill +39%），先查我们专家 GEMM dot 的 clang VGPR/spill 是否同病。半天探针。
+2. **prediction/copy drafts + diff/JSON copy views**（nibbler 可搬#2/#3）——直接抬接受率（他们 edit +204%、JSON 28.1 vs 12.7 tokens/轮），打我们 42.5% 短板。服务端机制，硬件无关。
+3. **状态日志重放 + sc5**（nibbler #6/#7）——打 gdn_conv_recur 7.1% 与 moe_gemm_q 24%；sc5 是无损字节缩减。
+4. **DFlash2 head prefix 131,072 核查**（strata ②）——draft −0.2 ms/轮，但需核 400K draft 窗覆盖。
+5. **#35400 CI 留言**（llamacpp）——请维护者 approve workflows，kick off 首次 contributor run（ex25 在 #35514 同款）。
+6. **正确性探针**（strata ⑤）——批窗 top-k 位置（kTopkSmallCells=135000 vs 我们 400K reach）、K/V 切换 park（65,536 格外崩溃）、队列槽开满（死锁规避，非发射成本）。
+7. **冻存观察**：q4f Q4_K down / 融合 prefill 覆盖（strata ③④，探针定 down 类型）；NemoChonk NCX 重叠技巧（异模型异引擎）；MultilingualFix-v3.2（若中文质量是诉求，等 .rad 上传）。
+
+**一句话**：33 小时增量的实质内容，三个引擎不约而同指向同一处——**decode 不在带宽屋顶，余量在 drafter 接受率与字节/轮**；我们 §338/§353 已把 kernel 侧闭死，剩下的杠杆全在 drafter 侧与服务端 copy-draft 机制，外加 strata 的 MMQ roll 这一个 prefill 单件。
