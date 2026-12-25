@@ -372,6 +372,9 @@ const char* kAcceptedChat[] = {
     "functions", "function_call",
     /* Unlimited-OCR's picture modes: which of the checkpoint's two a request's pictures get. */
     "images_config",
+    /* OpenAI's expected-completion hint, served as draft material (Request::pred). Read in
+     * parse_chat_request; it stays in kInert so other endpoints ignore it as before. */
+    "prediction",
 };
 
 /* `preserved_tokens` is llama-server's: control tokens a raw completion's text keeps. On chat the
@@ -2864,6 +2867,30 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     begin_request(out, Endpoint::Chat, "chatcmpl-", lim);
     if (!lim.version.empty()) out->system_fingerprint = "radiance-" + lim.version;
     if (!read_model(b, lim, out, err)) return RAD_E_INVAL;
+    /* OpenAI's `prediction`: {"type":"content","content":...} (or a bare string), whose content is
+     * a string or a list of text parts. Anything else shape-wise reads as no prediction. It only
+     * feeds the drafter's indexes (server.cpp, Request::pred); the model never sees it. */
+    if (auto pit = b.find("prediction"); pit != b.end()) {
+        const json* content = &*pit;
+        if (pit->is_object()) {
+            auto cit = pit->find("content");
+            content = cit == pit->end() ? nullptr : &cit.value();
+        } else if (!pit->is_string()) {
+            content = nullptr;
+        }
+        if (content && content->is_string()) out->prediction = content->get<std::string>();
+        else if (content && content->is_array()) {
+            for (const json& part : *content)
+                if (part.is_object() && part.contains("text") && part["text"].is_string())
+                    out->prediction += part["text"].get<std::string>();
+        }
+        /* Bound it before tokenization, cutting on a UTF-8 lead byte. */
+        if (out->prediction.size() > (4u << 20)) {
+            size_t i = 4u << 20;
+            while (i > 0 && ((unsigned char)out->prediction[i] & 0xC0) == 0x80) --i;
+            out->prediction.resize(i);
+        }
+    }
 
     RAD_TRY(parse_sampling(b, lim, out, err));
     std::string schema_json;

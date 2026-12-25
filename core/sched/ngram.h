@@ -28,8 +28,18 @@ struct TokenSeq {
     int64_t        na = 0;
     const int32_t* b = nullptr;
     int64_t        nb = 0;
-    int64_t size() const { return na + nb; }
-    int32_t operator[](int64_t i) const { return i < na ? a[i] : b[i - na]; }
+    /* A third span, indexed between the prompt and the output: a request's prediction text
+     * (OpenAI's `prediction`). The logical order is a | c | b; the output (`b`) still only
+     * grows, and `c` is fixed before the first index, so incremental positions stay valid.
+     * Drafting material only: nothing here reaches the model. */
+    const int32_t* c = nullptr;
+    int64_t        nc = 0;
+    int64_t size() const { return na + nc + nb; }
+    int32_t operator[](int64_t i) const {
+        if (i < na) return a[i];
+        if (i >= na + nc) return b[i - na - nc];
+        return c[i - na];
+    }
 };
 
 class NgramIndex {
