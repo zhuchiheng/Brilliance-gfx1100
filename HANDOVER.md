@@ -15,8 +15,9 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 - **生产引擎**：端口 **8099**，`/health` = `{"qwen4-unc":"resident"}`。
   截至 2026-12-25 晚 = **2.12（337a2e4）+ kbench 417 门**，det-check `902A475F3E1A2C28`/8859；
   mx1h 实验臂已于 §328 定案默认 OFF（旧「正在跑 ON 臂」一句作废）。
-  **在途实验**：`exp/prediction-draft-20261225`（3ea2ebf）——OpenAI `prediction` 字段喂
-  suffix/ngram 草稿器，8K 实测 **+18.4%** 且模型路径零接触（详见 docs §361 与本文 §7b）。
+  **prediction 已上生产**（main merge 9a03d41，12-25 18:50 起 PID 10476）——OpenAI `prediction` 字段喂
+  suffix/ngram 草稿器：无 prediction 请求逐字节无损（det-check 双臂 782BD37FD282D7C7/3821 = §326 官方门禁，
+  与 2.12 合并当日逐字同）；带 gold prediction 8K **+20.6%**（378→456），irrelevant 输出 = baseline（docs §361/§362）。
   yaml = `E:\software\radiance-qwen4\qwen4-unc.dflash2.yaml`（DFlash2 drafter、i8 KV、kv 全驻留）。
   **引擎被停的代价**：重编 `radiance.exe` 要先停它（exe 被锁）；§319 的 ladder 脚本就误杀过生产引擎且无重启步。
 - **起服务两条安全路径**（铁律负一）：计划任务 `schtasks` 跑 `start-radiance-qwen4.bat`，或用户自己终端。
