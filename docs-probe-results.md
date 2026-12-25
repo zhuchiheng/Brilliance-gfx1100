@@ -21749,3 +21749,25 @@ rad-info --planes 全量 104,103 plane 逐 tensor 聚合（非估算）：
 
 **推荐顺序**：② Continue 直连实测（最便宜的真 ③ 流）→ ⑤ DSH 插件探针（passthrough + 计量）
 → 按需求出现逐客户端缝。
+
+## §364 ③ prediction 传输落地：globalThis.fetch 自含包装器，DSH 路径端到端打通（2026-12-25 晚）
+
+**问题**：§363 定案「DSH = llm/stream 插件」后落地，发现 `options.prediction` 到不了引擎——两处断点：
+① 适配器 `dsh-llm-pi-ai/lib/index.js:881-888` 调 `streamSimple(model, context, {...profileOptions, temperature, maxTokens, sessionId, signal, headers})`，**不展开进来的 options**，options.prediction 在此丢；
+② pi-ai `buildParams`（`openai-completions.js:512-613`）是纯白名单（model/messages/stream/max_tokens/temperature/tools/tool_choice/reasoning*/thinking/chat_template_kwargs），无 `...options`/extraBody 透传。
+DSH 钩子目录（agent/*、llm/*、request/header*、body-parser、fetch-blob）无 buildParams 之后的 body 级钩子。改 pi-ai dist 又不随插件发布、升级即失。
+
+**解法（插件完全自含，零核心改动、可发布）**：插件内包 `globalThis.fetch`。
+- 依据：OpenAI SDK v6.26.0 `client.js:149` `this.fetch = options.fetch ?? Shims.getDefaultFetch()`，`shims.js:9-13` getDefaultFetch 返回 globalThis.fetch；pi-ai new OpenAI 不传 fetch → 每请求重读全局 fetch。**单一全局包装器 = 身份免疫**（无 openai 双拷贝问题：`.dsh/profiles/node_modules/openai` 与 npm 全局各一份）**+ 时序免疫**。
+- `installPredictionFetch()`（guarded by `TP.wrapped`；状态存 `globalThis.__dshPredictProbe` → cache-busting 重载复用同一槽不叠 wrapper）：仅当 `TP.pending && body.includes('"messages"')` 时 JSON.parse → `{...parsed, prediction: TP.pending}` → re-stringify；插件自己的 /metrics（无 body）直通。
+- llm/stream 内 `TP.pending = pred ? {type:'content', content:pred} : null`（无 pred 置 null 防复用陈旧值）；`options.prediction` 保留（兼容未来 pi-ai 透传）。
+- 单测 `test-fetch-patch.mjs`（mock 引擎捕获 body，走真 apply+handler+fetch 路径）：PASS，engine 收到 `{type:'content', content:'PREV_REPLY_TEXT'}`。
+
+**配置**：desktop profile `cordis.patch.yml` 的 dsh-predict-probe 覆写行 `source: last-assistant`（分工：包内 cordis.patch.yml 管插入行，profile 只管 config 覆写——§363 既定）。默认 `session-last-reply` 在 agent 前向流（每轮消息集增长、`hashMessages` 必新）恒 `src='none'`；`last-assistant` 才每发必中（resolvePrediction 反向扫到最近 assistant 消息）。
+
+**端到端实证（生产 8099，agent 自身请求）**：
+- 账本 `{"src":"last-assistant","carrier":"fetch","predChars":161,"nMessages":22920,"draftProposed":337,"draftAccepted":268}` —— **carrier='fetch' = prediction 经 fetch 包装器到引擎**。agent 上下文里请求对象被 loop deepFreeze，`options.prediction=` 赋值抛 → `injected=false`，故 carrier 记 fetch 而非 options（这正是 fetch 包装器作为主动载体的设计动机）。
+- `inject.log` 5 条注入记录；引擎日志 `msgs=341+ tools=56 prompt=215508+ gen=327/261/4718` 168–221 tok/s；/metrics `draft_tokens_total=396981 / draft_accepted_total=256385`（~64.6%）。
+- 重启机制：WMI `Win32_Process.Create` 拉 detached cmd（svchost 下、DSH Windows Job 外）→ `taskkill /fi imagename` 全树 → `start` exe；harness 重启不杀它（铁律负一的第三条安全路径）。
+
+**收尾**：旧 `src='frozen'` 单标记拆成 `src`（来源 last-assistant/session-last-reply/none）+ `carrier`（options/fetch/none）两字段，账本自解释；debug.log 诊断件移除（roleCounts 已证消息含 10718 条 assistant）。**结论：③ prediction 的 DSH 客户端通路闭环——插件自含、可发布、零核心改动；c 段在真实 DSH 路径上确证到达引擎。**
