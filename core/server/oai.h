@@ -160,6 +160,9 @@ struct OaiRequest {
     bool tools_present = false;
     /* Resolved per-request reasoning_effort (e.g. "low", "medium", "high"), empty if unset. */
     std::string reasoning_effort;
+    /* OpenAI's `prediction` content as one string: expected completion text. The server tokenizes
+     * it and hands it to the drafter's indexes (Request::pred); the model never sees it. */
+    std::string prediction;
     /* OpenAI's deprecated functions API: the request sent `functions`, so the reply carries its
      * call as `function_call` (one at most) and ends in finish_reason "function_call". */
     bool legacy_functions = false;
