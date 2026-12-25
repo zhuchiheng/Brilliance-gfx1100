@@ -21675,3 +21675,77 @@ rad-info --planes 全量 104,103 plane 逐 tensor 聚合（非估算）：
 > （merge 9a03d41，PID 10476）det-check 双臂再出 782BD37F/3821，**与 2.12 基线逐字相同 = prediction
 > 代码对无 prediction 请求零影响实锤**。8K median 527、400K exp29 MEDIAN 166.0（≥161-162 基线，
 > kv_stream_misses 0）。
+## §363 ③（prediction 字段）客户端生效调研（2026-12-25）
+
+问题：A2 已上生产（c 段进 ngram/suffix 索引，+18.4%），但 `prediction` 字段**谁送**？
+③ = 客户端侧的活。本节 = 引擎侧 ergonomics + DSH 侧钩子 + 外部客户端普查 + 接线菜单。
+
+### 一、引擎侧 ergonomics（已核实，锚点）
+
+- 读入：`core/server/oai.cpp:2870-2891` parse_chat_request —— `prediction` =
+  `{"type":"content","content": string|text-parts-list}` 或裸字符串；content 为 string 直接收，
+  为 parts 列表则拼接 `part["text"]`；>4 MiB 按 UTF-8 lead-byte 回退截帽；其余形状读作无 prediction。
+  kInert 表 :394 含 "prediction"（**仅 chat 端点读**，completions/embeddings 等 inert）。
+- 编码：`core/server/server.cpp:737-744` —— `encode(r.prediction, add_special=false, parse_special=false)`
+  （prediction 不能往索引里注入控制 token）→ `rq.pred`；>32768 token 截帽。
+- 用途：`core/sched/scheduler.cpp:1809-1813` history_of = prompt(a) | prediction(c) | output(b)；
+  :1909-1910 `seq.c = r.pred.data()`；:5605-5606 lookup-gate 的 ts.c。oai.cpp:2872 注释原文：
+  「It only feeds the drafter's indexes (server.cpp, Request::pred); the model never sees it.」
+- **观测点（探针不用猜）**：`TimingsOut`（server.cpp:1252-1287）带 `draft_steps` / `draft_n` /
+  `draft_n_accepted`（:1261-1263），进每个响应的 timings（oai.cpp:4102-4106 predicted_n/ms 同族）。
+  ⇒ ③ 的效果 = 同 prompt 带/不带 prediction 的 `draft_n_accepted/draft_n` 差，响应里直接读。
+
+### 二、DSH 侧（已核实）
+
+- 模型调用钩子 = **`'llm/stream'` waterfall**：`(this: LlmRuntime, options: GenerateOptions,
+  next: () => AsyncIterable<StreamChunk>)` —— host 插件可在此往 options/body 注入 prediction。
+- 其它钩子都不够：`'agent/pre-step'` 只换 messages；`'llm-pi-ai/request-headers'` 只 headers；
+  `'system-prompt/assemble'` 只 prompt。
+- web profile bundles（dsh-base / dsh-web-app / @linxin666/dsh-remote-web-ui / modlens /
+  stratagate-dsh）都不是请求体层 ⇒ **extra key 能否穿过 pi-ai 序列化到 HTTP body 未验证**。
+  探针 = ~10 行插件：llm/stream 里给 options 加 prediction，观测 = timings.draft_n* 差值。
+- DSH 的 ③ 源候选：retry/steering 时上一条被打断的回复（harness 手里有 = 期望文本）；
+  用户 hint UI 字段；tool-result 变换类。**纯 chat/agent 新内容的 ③ 份额薄**。
+
+### 三、外部客户端普查（client-survey，tmp-client-survey-report.md，72 行，URL 全引）
+
+- **origin 坐实**：prediction 是真实 OpenAI Chat Completions 参数（openai-python
+  ChatCompletionPredictionContentParam，type:"content"，content: str|parts；docstring「content
+  that should be matched… returned much more quickly」）；create/stream/beta 全收。
+  Codex CLI = Responses-only（wire_api 只 "responses"）⇒ 不送；Azure 文档页未确认（JS 壳）。
+- **Continue = 唯一端到端一等公民**：Prediction type（core/index.d.ts:1101）；
+  streamDiffLines.ts:154 设 content = 高亮区；openaiTypeConverters.ts:233 转发；
+  supportsPrediction 门（OpenAI.ts:300-313/:437-466）；accepted/rejected prediction-token 账
+  （index.d.ts:417-419）。接线便宜且已完成；缺的是更多 caller。
+- **每家主栈都有 body-rewrite 缝**：Cline transformRequestBody + config.headers
+  （openai-compatible.ts:250）；Roo thinking/parallel_tool_calls
+  （base-openai-compatible-provider.ts:98-103）；Aider extra_params/extra_headers → litellm
+  （base_coder.py:1369）；OpenHands SDK litellm_extra_body（S02-llm-core.md）；Zed typed Rust
+  structs（贵）；Cursor/Copilot 闭源或自有协议。
+- **已有 predicted-output 概念**：Continue prediction；Zed edit prediction（/v1/completions +
+  prompt_format markers）；Cursor Tab/jump-in-file/cross-file；Copilot NES + inline ghost text；
+  Aider repo map（lookup only）。
+- **source-3 排名**：inline/tab 流（Cursor Tab、Copilot NES、Zed edit prediction、Continue
+  autocomplete）>> Continue edit 流（重写区在 prompt 外）> JSON-repair/retry > Aider 整文件 edit
+  （source 1 主导）> agent-loop echo（source 1，prefix cache 已覆盖）。
+  注意：tab 流跑 /v1/completions FIM ⇒ prediction 需要 FIM→chat 映射。
+- **shim 先例**：ericc-ch/copilot-api（4.2k★，Copilot→OpenAI server）；Vercel AI Gateway
+  Routing Middleware（Cline 自带 @ai-sdk/gateway）；LiteLLM proxy litellm_params/drop_params。
+  **没有一家从 history 填 prediction —— 那部分是新活。**
+- **负结论**：Aider/Codex echo 流不需要 prediction（lookup/prefix-cache 已覆盖 source 1）；
+  ③ 的价值集中在 edit/rewrite + 已知目标 repair 流。
+
+### 四、接线菜单（结论）
+
+1. **零接线零损失**：agent/CLI 流（DSH/Codex/Aider echo）—— source 1 已被 lookup+prefix cache
+   覆盖；+18.4% 是 gold=source 3 的上界，这些流的 source 1/2 边际 ≈ 0。
+2. **最便宜的实收益 = Continue**：唯一一等公民客户端，endpoint 指 8099 即通；edit 流 = source 3。
+3. **每客户端一条缝**：Cline transformRequestBody / Roo / Aider extra_params / OpenHands
+   litellm_extra_body —— 各 ~1 文件胶水，从客户端自己的 edit region 填 prediction。
+4. **proxy shim 从 history 填**（新活）：LiteLLM / copilot-api / AI Gateway middleware 层 ——
+   服务无缝客户端（Cursor / Copilot / Zed-tab 经 FIM 映射）。
+5. **DSH = llm/stream 插件**（先做 passthrough 探针）：源 = retry/steering 被打断回复 + 用户
+   hint；份额薄，但探针同时是 ③ 效果计量器（timings.draft_n*）。
+
+**推荐顺序**：② Continue 直连实测（最便宜的真 ③ 流）→ ⑤ DSH 插件探针（passthrough + 计量）
+→ 按需求出现逐客户端缝。
