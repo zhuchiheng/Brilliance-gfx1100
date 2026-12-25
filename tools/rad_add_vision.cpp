@@ -590,6 +590,9 @@ int rad_replace_draft(const std::string& base_path, const std::string& draft_dir
     RAD_TRY(rad_tools_declare(plugins, meta.m, ctx, &prog, {}, nullptr, provide, false));
     for (size_t i = 1; i < prog.ops.size(); ++i) {
         const OpInfo& op = prog.ops[i];
+        /* An optional op that did not resolve is not a hole: the engine runs its unfused
+         * fallback. Only a required op without a kernel refuses the conversion. */
+        if (op.lora_declined || op.optional_declined) continue;
         if (std::none_of(op.bands.begin(), op.bands.end(), [](const Band& b) {
                 return b.dom[RAD_DOMAIN_HOST] || b.dom[RAD_DOMAIN_DEVICE];
             })) {
