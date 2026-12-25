@@ -21221,7 +21221,8 @@ merge-base→5920b99 = 709 文件 +71,380/−9,758（HEAD→5920b99 含 fork 侧
 5. **kvdisk file-tier**：容量件，非速度件；留作多会话服务的备选（配 efa72cd37 的 spill beats 防 watchdog）。
 6. **Strata-rdna3 四件暂不搬**（全 --batch 特性，单流不触发，无实测数字）。
 
-**生产端零改动**：引擎 PID 19360（22:38 起，FreePhys 15.95 GB）、det-check 782BD37FD282D7C7/3821 六发全同、8K decode 526.8/527.5 tok/s。origin/main = a094e8d 与 HEAD 同步。## §353 skinny w4a8 + logits_verify 探针：上游 2026.12.24 两个新行在生产图里无靶，判回滚（2026-12-24 23:05–23:31）
+**生产端零改动**：引擎 PID 19360（22:38 起，FreePhys 15.95 GB）、det-check 782BD37FD282D7C7/3821 六发全同、8K decode 526.8/527.5 tok/s。origin/main = a094e8d 与 HEAD 同步。
+## §353 skinny w4a8 + logits_verify 探针：上游 2026.12.24 两个新行在生产图里无靶，判回滚（2026-12-24 23:05–23:31）
 
 **触发**：用户批准跑 §352 的头号探针（skinny w4a8 GEMM，repo-dig 称直接打 gemm_nt_q 21.3%）。
 
@@ -21435,7 +21436,8 @@ v1214 kernel 无增益（#41）、IQ6R≈IQ8R 质量打平（#17）、VRAM 驻�
 
 - `discussions/{n}` 单帖端点**被代理挡**（http 000），**直连可用**；list 端点（`discussions?per_page=N`）走代理可用。
 - Reddit（r/LocalLLaMA）挡代理：JSON/RSS 全 403/404，需开浏览器。
-- GitHub API 直连可用（凭据已存 git）；`--ssl-no-revoke` 必带（Schannel 吊销检查陷阱）。## §358 各引擎 roofline 对照 + decode 延迟受限的解法（2026-12-25）
+- GitHub API 直连可用（凭据已存 git）；`--ssl-no-revoke` 必带（Schannel 吊销检查陷阱）。
+## §358 各引擎 roofline 对照 + decode 延迟受限的解法（2026-12-25）
 
 用户两问：「各个引擎是如何预测 roofline 的」→「对于 decode 的延迟/串行受限，有解不？其他引擎怎么应对的？」
 两个子代理挖了 7 个引擎（报告 `tmp-roofline-report.md` = AMD-Engine+tela-rocm、`tmp-roofline-report-local.md` = Strata 家族+llama.cpp+Nibbler，均 UTF-8 无 BOM/LF，未单独 commit，随本节入库）。
@@ -21771,3 +21773,40 @@ DSH 钩子目录（agent/*、llm/*、request/header*、body-parser、fetch-blob�
 - 重启机制：WMI `Win32_Process.Create` 拉 detached cmd（svchost 下、DSH Windows Job 外）→ `taskkill /fi imagename` 全树 → `start` exe；harness 重启不杀它（铁律负一的第三条安全路径）。
 
 **收尾**：旧 `src='frozen'` 单标记拆成 `src`（来源 last-assistant/session-last-reply/none）+ `carrier`（options/fetch/none）两字段，账本自解释；debug.log 诊断件移除（roleCounts 已证消息含 10718 条 assistant）。**结论：③ prediction 的 DSH 客户端通路闭环——插件自含、可发布、零核心改动；c 段在真实 DSH 路径上确证到达引擎。**
+## §365 ③ prediction 的增益条件：非冗余才赢、冗余反输；文风靠模型「看见」参考、提速靠 prediction 带参考（2026-12-25 夜）
+
+**背景**：§363/§364 把 ③（prediction 字段）接进 DSH（globalThis.fetch 自含包装器，端到端打通；ledger 已 192 条、源=last-assistant、在跑会话接受率 ~65%）。本节回答「③ 到底什么时候有增益」，并给插件加 prompt-reference 源。
+
+### 插件改动（dsh-predict-probe `38afce9`，已推 origin）
+- `resolvePromptReference(messages, cfg)`：扫**最后一条 user 消息**的 `<ref>…</ref>` 块，trim + maxChars 截帽。
+- `apply()` 加 `source='prompt-reference'` 分支：`resolvePromptReference || resolvePrediction`（无 marker 回退 last-assistant）。
+- test.mjs：8 条 resolvePromptReference 断言（提取/多行/parts/无marker/未闭合/空/assistant消息/自定义marker）+ apply() 集成测试（ledger src='prompt-reference' + 回退），全绿。
+
+### 引擎侧增益条件（8099，qwen4-unc，median，n=8；distinctive 参考 = terse 雨夜文）
+| 臂 | 形状 | acc | pred/s |
+|---|---|---|---|
+| A | ref 在 prompt，无 prediction | 62.5% | 182.2 |
+| B | ref 在 prompt **+** prediction（冗余） | 53.8% | 166.8 |
+| C | prediction-only（ref **不在** prompt，非冗余） | **67.4%** | **193.4** |
+
+generic 参考（春天散文，n=6）：A 58.6/168.8、B 55.9/151.8、C 57.3/161.7 —— 三臂收进噪声。
+更早两案同向：CASE 1（FRESH+matching-ref，非冗余）no-pred 51.6%/153 vs +pred 63.2%/199 = **+11.6pp / +30%**；CASE 2（IN-MSG，冗余）48% vs 61.1% = 反输。
+
+### 结论
+1. **③ 的增益只在非冗余 prediction 上出现**（C > A：+4.9pp，pred/s 193.4 vs 182.2）。**冗余**（ref 同时在 prompt 与 prediction，B）反而**输**（53.8% < 62.5%）——ngram 索引把参考收两遍，drafter 提案反而变差。
+2. **参考越 distinctive 增益越大**（terse 雨夜文 +4.9pp；generic 春天散文 ≈0）。机制：参考的 token cadence 越独特，ngram 越有信号可学。
+3. **文风 vs 提速是两件事**（输出对跑，同一任务同一参考）：
+   - A（ref 在 prompt，模型**看见**参考）输出 adopting 参考的 terse cadence：「日头正毒。墙是白的，发烫。蝉在树里叫，一声接一声，密。…这就是午后。慢，也长。」
+   - C（prediction-only，模型**没看**参考）输出是默认抒情腔：「夏日的午后，时间像被晒化了的东西，黏在窗棂上，慢慢地淌。…」
+   ⇒ **参考的文风靠模型「看见」参考才生效；prediction 只提速、不带文风**（drafter 提案只是少数 token，文风主体仍由模型生成）。
+4. ⇒ **冲突**：想要参考的文风，ref 必须在 prompt（模型看）⇒ prediction 冗余 ⇒ 提速被吃掉。想要提速，prediction 非冗余（ref 不在 prompt）⇒ 模型没看参考 ⇒ 文风不生效。**二者不可兼得**，除非客户端把参考同时塞进 prompt（文风）+ 走带外字段（prediction 提速）——但那又是冗余。
+
+### 对 DSH 的含义
+- last-assistant 源（现状）= 冗余（last-assistant 本就在消息里）⇒ 增益被吃。
+- prompt-reference 源 = 也冗余（ref 在 prompt）⇒ 同样被吃。
+- **非冗余增益需要带外参考**：客户端把参考走 prediction 字段、**不进 prompt**（即 C 形状）。
+- 插件已就位两种源；要拿满 ③ 提速，得约定「参考走带外、prompt 只留任务」。
+
+### Open
+- 是否给插件加「strip ref from prompt」选项（强制 C 形状：提速但丢文风）；或客户端带外传参考的约定（prediction 字段直供）。
+- DSH 默认源是否从 last-assistant 换成 prompt-reference（对写作任务更贴，但同样冗余，增益仍被吃——非根本解）。
