@@ -21898,3 +21898,41 @@ generic 参考（春天散文，n=6）：A 58.6/168.8、B 55.9/151.8、C 57.3/16
 4. **#35740 backport 评估**（宝石 3）：查我们 graph 行能否 split arena（先查 ctx.cpp graph 构造）。
 5. **2.13.0 cherry-pick 序**：config 旗标 → engine_draft → rotated_plain（动 router 前确认 MoE router 类型）。
 6. **docs 指针**：codeberg 镜像 `git.radiance.stilldeadco.de/radiance/radiance-ro`（t4177）。
+
+## §367 incoai DFlash2 换 head A/B：接受率 −2.7pp、decode −6.6% —— 宝石① 否决（2026-12-26 凌晨）
+
+**判决：把 incoai/Qwen4-35B-A3B-DFlash2 的 drafter head 接到我们的 davetha Uncensored IQ4R-V4 容器上，更慢。步耗几乎不变（甚至略快），全部损失在接受率。§366 的宝石① 排除。**
+
+### 做了什么
+
+- 下载 incoai/Qwen4-35B-A3B-DFlash2（`model.safetensors` 753.7 MB，81 个 BF16 tensor）到 `E:\software\radiance-qwen4\incoai-dflash2`。
+- `rad-convert --replace-draft` 从 base 容器 `df2-container.rad` 生成 `df2-incoai.rad`（40.2 GB，103.8 s）：
+  - `keeping 21609 base weights (preserving draft_head), replacing 76 DFlash2 weights`。76 = 容器里 77 个 `dflash.*` 名字减去 `dflash.draft_head.weight`（原 head 保留，符合工具语义）。
+  - `draft.*` 元数据全表逐项与旧容器相同（diff 为空）；`dflash.draft_head.weight` 两个 plane 的字节数（508559360 + 7946240）与旧容器一致，未被替换。
+- A/B 各 5 发，**同一语料切片**（`E:\software\lcz-cache\topics` 固定后缀，400K prompt / 128 token / temp 0 / ignore_eos / reasoning none），400K 全驻留，高性能电源，同一 `libr3d.dll` 与 `qwen4exp_fp8.dll`。
+
+| 臂 | 容器 | tok/s（中位） | 接受率 | tok/step | ms/step |
+|---|---|---|---|---|---|
+| A | `df2-container.rad`（davetha 原配 head） | **204.1** | **34.1%** | **3.28** | 16.08 |
+| B | `df2-incoai.rad`（incoai head） | 190.7 | 31.4% | 3.05 | **15.98** |
+
+- B/A = **−6.6% tok/s**、**−2.7 pp 接受率**、−7.0% tok/step、ms/step **−0.6%（B 反而略快）**。
+- 归因闭合：`3.28 / 16.08 × 1000 = 204.0`，`3.05 / 15.98 × 1000 = 190.9` —— **tok/s 的差值 100% 由 tok/step 解释，步内速度没有损失**。
+- 确定性：两臂各自 5 次运行内 `draft_n`/`acc_n` 逐次恒定（A 258/88，B 271/85），是确定性差异不是噪声。
+
+### 机制（推测，未验证）
+
+incoai 的 model card 写明：它从 `RadixArk/Qwen4-35B-A3B-Dflash2` 出发、**用长上下文数据微调**。我们的 trunk 是 davetha 的 Uncensored IQ4R-V4（另一血统的微调继承体）。drafter 与 trunk 的输入分布不匹配 → 起草出的 token 更难被 trunk 接受。若成立，则「DFlash2 head 可互换」在本容器上不成立：**换 drafter 必须换与 trunk 配套的那一份**。
+
+保留一个未测分支：本次切片上 A 臂接受率只有 34.1%（§264 纪律：同配置换切片接受率摆 20 个百分点）。incoai 的 SFT 方向正是长上下文，**在 prose 或长文后缀上是否反超没有测**。若日后重试，判据不变（acc ≥45% 且 400K decode ≥225）。
+
+### 顺带修掉一个真 bug：`--replace-draft` 把可选融合当成硬失败
+
+- 症状：`E --replace-draft: no kernel resolved for 'gemm_nt_q_gated'` → `unsupported`，工具完全走不通（`--plan-only` 也一样）。
+- 根因：drafter 的 FFN 用 `decl_gated_fold_i8`（`rad_linear.h:2617`，`RAD_OP_OPT`）声明 SwiGLU+量化折叠。该 op 在 gfx1100 上未解析时引擎会走未融合的 fallback（`OpInfo::optional_declined`，`core/rad_core.h:326`），主转换路径 `tools/rad_convert.cpp:1417` 早就会跳过它；只有 `--replace-draft` 的检查循环漏了这一条，于是把「可选未解析」当成「必需 op 没有 kernel」。
+- 修法：`tools/rad_add_vision.cpp` 的 `rad_replace_draft` 检查循环加 `if (op.lora_declined || op.optional_declined) continue;`（现 591-602 行），与主路径同一判据。
+
+### 遗留
+
+- `df2-incoai.rad`（40.2 GB）按用户指示删除；B 臂的 yaml / 启动 bat / pid / err log 一并清理。
+- `incoai-dflash2\`（753.7 MB safetensors）保留，重测不必再下。
