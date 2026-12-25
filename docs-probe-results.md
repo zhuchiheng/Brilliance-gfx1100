@@ -21640,3 +21640,32 @@ gold prediction（答案全文）  median 451.7 tok/s = **+18.4%**
 - prediction 若要进生产/上游候选：A1 的 OAI-MP-6337 语义对齐（strict 校验/流式 usage 回显）是前置；
   400K 端到端 A/B 与 det-check 复验还没在带 prediction 流量的 400K 上做。
 
+
+---
+
+## 362. A3 diff/JSON copy views 判决 = 被 A2 吸收，不单独移植；B2 sc5 容器实测判负（2026-12-25）
+
+### A3：Nibbler a9314a3 的「diff/JSON copy views」在我们架构下收敛为 prediction 用法
+
+Nibbler 的机制 = 模型回声文件内容时，对 prompt 里被 JSON 转义（\" \n）或 diff(+/-) 变形的行做文本级
+copy matching（他们 4.1→5.9 tok/轮）。它存在的原因是 **Nibbler 没有 prediction 字段，只能从 prompt 里挖**。
+我们的 token 索引做同样的「变形视图」在机制上是错的：视图（unescape 文本）与模型真实输出 token 序列
+不同，按视图匹配再按视图拷贝会产出没转义的 JSON——**token 级索引里视图源不能直接当拷贝源**。
+而 §361 的 c 段（prediction，客户端传纯文本预期答案）**正是那个「已解 escaped 的纯文本视图」**：
+IDE 客户端把新版文件全文放 prediction 字段，转义内容在 prompt 里根本不用管。判决：**A3 = A2 的
+子集，无独立工程；启用方式 = 客户端在编辑/重写类请求里带 prediction**（OpenAI 官方字段语义）。
+
+### B2：sc5（expert scales 5-bit 相对码）容器实测判负（nib-sc5-probe，tmp-b2-sc5-report.md）
+
+rad-info --planes 全量 104,103 plane 逐 tensor 聚合（非估算）：
+- 容器里唯一巨型边带 = **blk.1.ple_ngram.weight plane1 = 19.07 GiB**（占容器 47.5%），其 scale plane = 
+  **2 字节**（fp8_e4m3 全局标量 8.728e-3）——且该表 **CPU 侧 libavx 读**（avx_ngram.cpp:1800，驻 RAM），
+  decode 画像（§266 二十步差分）里没有 ple_ngram op ⇒ 不进 decode HBM 账，sc5 无靶。
+- decode 每 token 真实 scale 边带 = expert row scale 3.84 MiB + 其它 ≈1.0 MiB = **~4.9 MiB ≈ 0.14% of
+  ~3.6 GB/token** → sc5 化上限 <3% 门槛一个量级，**不可搬**。
+- 修正一条本人中途口误：「状态面 0.27 GB/token」错——运行时 GDN recurrent state 是 VRAM 分配，
+  每步几十 MiB 级，gdn 7.1% 是延迟/占用率问题不是字节问题（与 B1 判决互洽，§361 四）。
+
+至此「开工，都做」（m38898）的四项全部闭环：A1 调研（全生态无人实现 prediction 消费）、A2 实现
+（+18.4%，§361）、A3 判决吸收、B1 判负、B2 判负。
+
