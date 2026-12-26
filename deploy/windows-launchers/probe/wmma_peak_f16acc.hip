@@ -2,7 +2,7 @@
 //
 // Measured today on this card, same method: bf16/f32-acc = 136.7 TFLOPS, int8 = 131.6 TOPS --
 // the two fp32-acc/i32 tiles run at the SAME rate, which kills the W8A8 prefill plan
-// (docs-probe-results.md 214). The remaining 2x candidate is the half-precision accumulator:
+// (docs/probe-results.md 214). The remaining 2x candidate is the half-precision accumulator:
 // on CDNA the f16-acc tiles issue at double the f32-acc rate; nobody has measured it here.
 // r3d_common.h declares wmma_f16acc (L247) but no kernel uses it.
 //

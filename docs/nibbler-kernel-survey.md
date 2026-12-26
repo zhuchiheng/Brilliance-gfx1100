@@ -30,7 +30,7 @@
 
 ### 候选 1 ★：Graph-per-round 重放（手动 hipGraph + mapped-memory 参数 + spin done word）
 
-- **出处**：Nibbler README.md:419,426-428（one decode round = one CUDA graph；graph node 0.44-0.75 µs vs plain launch 18 µs；host spin mapped done word）；lab/graph/README.md:5-12（400-kernel pass：graph+PDL overlap 6.573 ms = -0.33 µs/kernel 赢过单一大 kernel；plain graph +0.94 µs/kernel；stream launch +4.6-7.5 µs/kernel + host 6-10 ms）、:30-60（gap 分解：plain graph 0.54 µs / PDL wait-first 0.29 µs / PDL overlap -20.6 µs）、:62-78（per-step 值当数据 0 µs vs node update 0.26-0.46 µs/node 且 launch call 变慢）、:80-111（spin hi + done word：end→host 0.1 µs；BlockingSync 155 µs）、:155-163（推荐方案全文）。我们对照：win/brt/hip_device.cpp:1790-1860（「Windows HIP does implement hipGraph -- verified」，封装已在）；docs/phase2-plan.md:151-263 §9.1（WDDM 下 capture 不可用，手动构建/实例化全 0；参数化重放 = hipGraphExecKernelNodeSetParams ~1-2 µs/节点或指针双缓冲，「工程按周计」）；libr4d/r4d_gemm_i8a8.hip:415（dependent dispatches ~2.8 µs，in hipGraph 2.3 µs）；docs-probe-results.md §213:11935-11999（chain 血统 = Strata kacq.cuh ← 我们 core/device/chain_kernel.h；aql.cpp:186 只链 r4dchain* 名字）。
+- **出处**：Nibbler README.md:419,426-428（one decode round = one CUDA graph；graph node 0.44-0.75 µs vs plain launch 18 µs；host spin mapped done word）；lab/graph/README.md:5-12（400-kernel pass：graph+PDL overlap 6.573 ms = -0.33 µs/kernel 赢过单一大 kernel；plain graph +0.94 µs/kernel；stream launch +4.6-7.5 µs/kernel + host 6-10 ms）、:30-60（gap 分解：plain graph 0.54 µs / PDL wait-first 0.29 µs / PDL overlap -20.6 µs）、:62-78（per-step 值当数据 0 µs vs node update 0.26-0.46 µs/node 且 launch call 变慢）、:80-111（spin hi + done word：end→host 0.1 µs；BlockingSync 155 µs）、:155-163（推荐方案全文）。我们对照：win/brt/hip_device.cpp:1790-1860（「Windows HIP does implement hipGraph -- verified」，封装已在）；docs/phase2-plan.md:151-263 §9.1（WDDM 下 capture 不可用，手动构建/实例化全 0；参数化重放 = hipGraphExecKernelNodeSetParams ~1-2 µs/节点或指针双缓冲，「工程按周计」）；libr4d/r4d_gemm_i8a8.hip:415（dependent dispatches ~2.8 µs，in hipGraph 2.3 µs）；docs/probe-results.md §213:11935-11999（chain 血统 = Strata kacq.cuh ← 我们 core/device/chain_kernel.h；aql.cpp:186 只链 r4dchain* 名字）。
 - **机制**：整轮 decode（全部 kernel，~400 个）build 成一张 hipGraphExec；每步变化值（token id、position、plan 计数）写 mapped pinned buffer 当数据；kernel 内不依赖前驱的 load 尽量提前（我们的等价物：persistent kernel 内先 issuing weight loads）；高优先级线程 spin done word 收 pass。
 - **移植 gfx1100**：Windows HIP 无 capture → 手动构建（或接 rad_device.h 的 graph replay）；**指针双缓冲/设备侧 plan buffer 避开 node update**（update 会把 launch call 拖慢，lab/graph:78）；RDNA3 无 griddepcontrol → overlap 不从 PDL 来，从 graph 调度 + 候选 3 的 persistent kernel 来；grid 留 room（96-192 CTA/SM 规则，lab/graph:59-60）。
 - **攻击 op**：gemm_nt_q（launch 固定开销）+ 间隙/sampler。
@@ -86,7 +86,7 @@
 
 - **cp.async / TMA / cp.async.bulk**：gfx1100 没有；且 Nibbler 自己的 lab 说 plain loads 已 98% 屋顶、「没东西给它们赢」（stream/README.md:269-271）——重叠的真正来源是 wait-前发-load 规则与 graph/PDL，不是异步拷贝指令。
 - **FP4/FP8 tensor core（mma.m16n8k64.kind::mxf4nvf4）**：gfx1100 无 fp8/fp4 matrix 指令（v16hf WMMA 是替代）；且 K3 exact decode 已证明同速（stream/README.md:11-12）。
-- **AQL chain（r4dchain*）**：Windows 构建排除（UPSTREAM.md:36；aql.cpp:186 命名规则，docs-probe-results.md:11978-11983）——候选 1 走 hipGraph 不走 chain。
+- **AQL chain（r4dchain*）**：Windows 构建排除（UPSTREAM.md:36；aql.cpp:186 命名规则，docs/probe-results.md:11978-11983）——候选 1 走 hipGraph 不走 chain。
 - **WHILE node / 设备侧循环**：可用但不省（lab/graph/README.md:133-153）。
 - **flat 单发射**：不优于 PDL（93-100%，stream/README.md:229-230）。
 - **量化折进生产者**：我们已有（rmsnorm_had_quant_i8g_bf16 等，README.md:2258）。

@@ -1112,7 +1112,7 @@ int Engine::table_file_map(const uint8_t* src, int64_t n, int64_t foff, void** o
     /* BRILLIANCE (NGRAM_CACHE): say whether the table's pages are in the OS file cache right now, so
      * a timing run carries its own context. Measured twice in this project that the first prefill of
      * a process is 1330 ms where a warm one is 1111 ms, and that the difference was the 19 GiB table
-     * being cold (docs-probe-results.md sections 163-165, 190). Nothing else says which of the two a
+     * being cold (docs/probe-results.md sections 163-165, 190). Nothing else says which of the two a
      * given run is, so a cold number silently reads as a regression.
      *
      * The probe is four 64 KiB reads spread across the file, timed: a cached page returns in

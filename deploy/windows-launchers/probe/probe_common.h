@@ -1,7 +1,7 @@
 // probe_common.h -- the few things every probe in this directory needs: error checks, timing GPU
 // work with HIP events, one line of output per measurement in a fixed format, and a raw read-speed
 // baseline printed next to every streaming benchmark. Ported in shape from Nibbler's
-// lab/common/lab.h (docs-probe-results.md sec 301/304): the format is the point, so that results
+// lab/common/lab.h (docs/probe-results.md sec 301/304): the format is the point, so that results
 // from different programs and different days can be compared. The existing 34 probes keep their own
 // code; new probes include this header.
 #pragma once
