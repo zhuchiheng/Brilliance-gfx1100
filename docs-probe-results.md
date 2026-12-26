@@ -22274,3 +22274,22 @@ C8 原判（§293/§294）把 draft 深度自适应规则的阈值（stop 0.85 �
 
 ### 净判定 + 下一步
 crimson §7 残余项 1/2/3 全部收口：项 1 靶=无、项 2 caveat 确认、项 3 机制全有（真差距 = 服务路径 launch 结构）。**下一步 = 候选 A+D 零代码 A/B 会话**（RADIANCE_HC_G=0/1 × WPE (9,9)/(8,16) × M=1..16，--perfhc 钩子 r4d_selftest.cpp:51181），这是 fused2h 问题在我们 kernel 上的直接回答；不先跑它任何移植都是估。数字备注：12.3%×16.47 ms÷54.6 call ≈ 37 µs/call 与 docs:22115 的 68 µs/call 不自洽，取 12.3% 份额为准，µs/call 待 kbench 重测。
+
+## §376 2026-12-26 hc 线判负归档：候选 A = 死开关 / µs/call 三口径无一权威 / 3→1 launch 上界倒挂 → 转 moe/gemm 线（45.3%）
+
+### 触发
+用户 m02624「同意A」+ m02628「试试A」：hc 线判负归档（理由写进 docs），转 moe_gemm_q 24.0% + gemm_nt_q 21.3%（前两大热点）。§375「下一步 = 候选 A+D 零代码 A/B 会话」被本轮代码考古证伪——它依赖的实验在本机不存在。
+
+### 判负依据（三条，任一条独立成立）
+1. **候选 A（零代码 A/B）= 死开关。** `RADIANCE_HC_G` 仅 libr4d/r4d_hc_bf16.hip:7803 读（env）+ r4d_selftest.cpp:7843（默认 G=1）；gfx1100 生产构建不编 libr4d（CMakeLists `^gfx12` 无匹配，§375 核实 1 同源）；`--perfhc` 钩子同在 r4d_selftest.cpp:51181，同样不在构建里。「单 grid vs 3 launch」的免费 A/B 在本机没有落点——候选 A 与搭它的 D 全死。
+2. **µs/call 三口径无一权威**（解 :22276 数字备注）。① **68.4 µs/call**（docs:15056 §266 原表）= 1482 calls / 101.42 ms，**profiled run 累计快照**——profile-ops 把 step 从 16.47 撑到 72.69 ms（4.4×，docs 自注「restores synchronisations」），绝对值膨胀；② **37 µs/call**（docs:22115 注释）= 12.3% × 16.47 ms ÷ 54.6 calls/step，**份额取 profiled、时间取生产，两口径混算**；③ **12.3% 份额** = 唯一跨口径自洽的数。真值需停引擎 + profile 臂实测，未测（kbench 也测不到——它无此几何，服务路径 n=2048 hc=4 lowrank=256 M=1..16 只有引擎能发）。
+3. **上界倒挂。** 唯一结构杠杆 = 3 launch → 单 grid（省 2 边界），AQL dispatch 固定成本 ~0.53 µs/launch（§373 C1 实测）→ 上界 ≈ 2 × 0.53 µs × 54.6 calls/step ≈ **0.06 ms/step ≈ 0.3%**；争用效应（§375 核实 1：12.3% = 每-launch 固定成本 + 争用延迟）不实测估不出，即便全争用兑现期望也只有 0.1-0.3 ms/step（0.6-1.8%，§375 评估 3）。唯一真移植件 = hc_read_gw_fused_kernel E4M3 实例化（r4d_hc_bf16.hip:7635-7670，132 blk，~1 天 + kbench 417/哈希门禁/8K·800tok A/B），但：其 A/B 前提（候选 A）死、生产落点要映射 r3d（§375 分层备注）、12.3% 本身 latency-bound 离带宽 floor 15-18×——**测量/移植成本 ≥ 上界，倒挂**。
+
+### 判决
+**hc 线（crimson 残余 = fused2h launch 结构）判负归档。** 三轴全闭：算术/分片轴（§375 核实 1，B v2 机制已存在、跨行重读因子 = 1）、并排 load 轴（r3d WR prologue r3dh_hc_read.hip:1794-1810 已全 load 齐发，邻域变体 :1791-1793 实测平）、launch 轴（上界 0.3% 保守 ~ 1.8% 含争用，低于或贴近噪声底；§374 判决线 3%）。
+
+### 重开条件
+若日后更大杠杆枯干、且愿花 1-2 天：在 **r3d 做单 grid hc kernel 原型**（normdec+down+upmix 融进一个 grid；MR 模板 + live 掩码素材已在 r3dh_hc_read.hip:2077-2163），8K/800tok A/B，≥3% 移植 / <3% 终判负。
+
+### 转线
+→ **moe_gemm_q 24.0% + gemm_nt_q 21.3% = 45.3%**（前两大热点）。开放杠杆归口中（moe-gemm-probe 子代理，产物 tmp-moe-gemm-levers.md）：NT loads（web F1 carnelian，re-measure）/ Strata PR #53 四件 concept port（gem 2，宣称收益最大）/ #35740 graph 复用（gem 3，host-serial 同机制类）/ Q4_K down 单发射（gh F4）。判决结果见 §377。

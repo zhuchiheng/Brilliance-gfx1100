@@ -180,3 +180,17 @@ Crimson 的短板：上下文/并发不够（只能 262144 ctx / 2 并发，达�
 两者一致：hc 的优化空间在 **launch 结构**（单 grid 融合 + 满占用 + 并排 load），不在算术/分片。评估 3 的候选 A（RADIANCE_HC_G=0/1 A/B）恰好就是量「单 grid vs 3 launch」差多少的免费实验——这跟核实 1 的「存活杠杆」和评估 3 的「真差距」是同一个问题。
 
 **净判定**：crimson §7 残余项 1/2/3 全部收口。项 1（B v2 K 分片）靶=无；项 2（mHC caveat）确认；项 3（fused2h 移植）机制全有，真差距 = 服务路径 launch 结构，零代码 A/B（候选 A+D）先行量清，字节保持移植件（候选 B）条件做。**下一步 = 候选 A+D 的零代码 A/B 会话**（RADIANCE_HC_G=0/1 × WPE × M=1..16），这是 fused2h 问题在我们 kernel 上的直接回答。
+
+## §10 hc 线判负归档（2026-12-26，归口 = docs-probe-results.md §376）
+
+> §9.3/§9.4 的「下一步 = 候选 A+D 零代码 A/B 会话」被本轮代码考古证伪。用户 m02624「同意A」+ m02628「试试A」：hc 线判负归档，转 moe/gemm 线（45.3%）。
+
+**判负三依据（任一条独立成立，全文见 §376）**：
+
+1. **候选 A = 死开关**：`RADIANCE_HC_G` 仅 libr4d/r4d_hc_bf16.hip:7803 + r4d_selftest.cpp:7843 读取；gfx1100 生产构建不编 libr4d（CMakeLists `^gfx12` 无匹配）；`--perfhc` 钩子同在 r4d_selftest.cpp:51181。免费 A/B 在本机无落点，候选 A 与搭它的 D 全死。
+2. **µs/call 三口径无一权威**：68.4 µs（§266 profiled 快照，step 被 profile-ops 撑 4.4×）/ 37 µs（12.3%×16.47 ms÷54.6，份额 profiled + 时间生产混算）/ 12.3% 份额（唯一自洽）。真值需停引擎 + profile 臂，kbench 无此几何也测不到。
+3. **上界倒挂**：3→1 launch 只省 2 边界 × ~0.53 µs（§373 C1 AQL dispatch 实测）≈ 0.06 ms/step ≈ 0.3%；含争用全兑现也只有 0.1-0.3 ms/step（0.6-1.8%）。唯一真移植件（gw_fused E4M3 实例化，~1 天 + 哈希门禁）的 A/B 前提死、生产落点要映射 r3d——测量/移植成本 ≥ 上界。
+
+**判决**：hc 线三轴全闭（算术/分片 §9.1、并排 load r3d WR prologue 已消费、launch 轴上界 ≤1.8% 贴近噪声底）。**重开条件**：更大杠杆枯干且愿花 1-2 天 → r3d 单 grid hc kernel 原型（normdec+down+upmix 一 grid，素材 r3dh_hc_read.hip:2077-2163），8K/800tok A/B，≥3% 移植 / <3% 终判负。
+
+**转线**：moe_gemm_q 24.0% + gemm_nt_q 21.3% = 45.3%。开放杠杆归口中（moe-gemm-probe 子代理 → tmp-moe-gemm-levers.md）：NT loads / Strata PR #53 四件 / #35740 graph 复用 / Q4_K down 单发射。判决见 §377。
