@@ -1,7 +1,7 @@
 # HANDOVER — Radiance/Brilliance gfx1100 + Qwen4-35B-A3B
 
-截至 2026-12-26 晚。git main `49a68e0b`（已推 origin）。docs/probe-results.md 到 **§380**。
-本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs/probe-results.md`（§1–§380）
+截至 2026-12-26 晚。git main `fea2e064`（已推 origin）。docs/probe-results.md 到 **§381**。
+本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs/probe-results.md`（§1–§381）
 与 `AGENTS.md`（工作约定/铁律）。先读 AGENTS.md，再读本文件，再按需跳 §。
 **四引擎深挖报告** = `docs/four-engine-deep-dive-20261223.md`（rdna3-fusions / Clifford qwen4-radeon-500 /
 SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusions,qwen4-radeon-500-tok-sec,SmallTide,PHOTON}）。
@@ -10,9 +10,9 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2026-12-26 晚，§380 moe/gemm 线收口后）
+## 0. 当前接手点（2026-12-26 晚，§381 router 本体判负后）
 
-**§371 补三探针全部收口**（甲 §372 低优先 / 乙 §374 判负 / 丙 §373 判负）→ **§375/§376 hc 线判负归档** → **§377 转 moe/gemm 线（45.3%）+ census**（ssm_inz trellis 55% > halo_m16 批 plain i8 45%）→ **§378 L2 判负**（Strata #53-1 五件机制全对平，−42% 大头 = 他们 down 也 trellis + 全 fused，我们 down 是 i8 迁不动）→ **§379 L3 判负**（route-down 融合折损后 ~2-2.5% < 3%；P1 他们 −42% 不含融合本身、P2 我们 4 launch/层）→ **§380 P2 折叠行收口**（格式错配非 bug：IQR 专用行 vs 生产纯 int8 共享专家；真折 = 新 kernel，上界 1-2% 贴门槛下沿）。**moe/gemm 线四候选全收口**（L1 closed×2 / L2 判负 / L3 判负 / P2 收口）。**用户选 B 收工**（2026-12-26 21:16）——parked 清单留档（§380），下一步新方向待用户定。
+**§371 补三探针全部收口**（甲 §372 低优先 / 乙 §374 判负 / 丙 §373 判负）→ **§375/§376 hc 线判负归档** → **§377 转 moe/gemm 线（45.3%）+ census**（ssm_inz trellis 55% > halo_m16 批 plain i8 45%）→ **§378 L2 判负**（Strata #53-1 五件机制全对平，−42% 大头 = 他们 down 也 trellis + 全 fused，我们 down 是 i8 迁不动）→ **§379 L3 判负**（route-down 融合折损后 ~2-2.5% < 3%；P1 他们 −42% 不含融合本身、P2 我们 4 launch/层）→ **§380 P2 折叠行收口**（格式错配非 bug：IQR 专用行 vs 生产纯 int8 共享专家；真折 = 新 kernel，上界 1-2% 贴门槛下沿）。**moe/gemm 线四候选全收口**（L1 closed×2 / L2 判负 / L3 判负 / P2 收口）。**用户选 B 收工**（2026-12-26 21:16）→ 补做 parked#1 **router 本体**（§381）：r3d_selftest 加 `--perfrtp`（生产几何 ne=256/K=2048/tk=8），三段分测 fused / GEMM-alone / topk-alone。**fused ≈ GEMM-alone**（都 ~1.3 µs，M 不变），topk/sort/scatter 折进融合核只 +0.1-0.4 µs；GEMM cold 平于 M = 1 MB 权重读带宽地板（1 MB / 887 GB/s = 1.13 µs ≈ 实测）。对账 docs:22369 生产 b2b 1.30 µs/launch ✓，38 calls/step → 纯 kernel 49 µs/step = 0.30% of 16.47 ms/step；2.6%/1.075ms/2.53ms = profiled 族份额（含等待 + 4.4× 膨胀）非可攻 kernel 时间。**router 本体判负**——§380 parked#1 清账，**moe/gemm + router 家族全收口**。下一步新方向待用户定。
 
 ### §371 补三探针已收口（docs §372/§373/§374，commit `106dd353` + `9b271ad7` + `a8c5adaf` 已推 origin）
 - **(a) Nibbler ngram-ssd 读池 → 低优先**（§372）。靶 `embed_lookup_q(ple_ngram)` 稳态只占 **0.4%**、PLE 整条 1.8%——权威测量是 **§269**（L15022-15080，用的就是 exp39 数据），§269 早已判「不值得动那张 160M 行的表，队列② 维持关闭」。§371 补引的 §132「3%」是**流式时代**的数（表每读打盘），mapped + 全驻留后被 §269 证伪成 0.4% = **引错节**。exp39 复测（profiled 冷表）看到的「embed_lookup_q #1 host op、12.4→1.2 ms/call 冷→暖」是 profiling 假象（72.69 vs 16.47 ms/step = 4.4×，profile-ops「restores synchronisations」）+ 冷表（脚本停旧引擎全新起 → page cache 冷）。**教训（铁律一镜像）：引旧账前先查最近一节的权威测量——又一处「拿旧数当现役数」。**
@@ -20,8 +20,8 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 - **(b) DFlash2 prefix head → 负**（§374）。代码分析确认 drafter head 是**独立 GEMM**（`rad_block_dflash2_ktq.h:1792` 的 `dhead.step_logits` 调用 `w.dlog`/`w.dlog_pre`，非共享主模型 `logits_gemm`）。patch 机制：`RAD_DF2_HEAD_ROWS` 环境变量控制 prefix plane 行数（cap），`dflash_cap_lo()` (scheduler.cpp:37) static init；emit gate (scheduler.cpp:5600) 跟踪 `df2_last_high`；block query seed (scheduler.cpp:6545-6557) 判 `head_full`。cap=131072 时 N 维度从 248320 降到 131072（省约 47%）。**A/B 实测**（400K context, 256 gen, 3 runs/arm, temp=0）：Arm A (cap=0, 功能关闭) median 15.91 ms/step, 196.3 tok/s；Arm B (cap=131072) median 15.94 ms/step, 195.9 tok/s。**|delta|=0.2% < 3% → 判负。** drafter head GEMM 在 decode step 总耗时中占比太小，不是瓶颈。实验脚本 = `E:\software\radiance-qwen4\tmp-df2-head-ab.ps1`，日志 = `E:\software\radiance-qwen4\df2-head-ab.log`。
 
 ### 下一步方向
-**moe/gemm 线已收口，用户选 B 收工**（§377-§380：census → L2 判负 → L3 判负 → P2 收口）。**parked 清单留档**（§380）：
-1. **router 本体**（L3 探针点名「若找 ≥3% 的活它比 route-down 更值得先看」）：`router_gemm_topk_scatter` = GEMM+topk+counting-sort+scatter 单 launch（r3d_rows.cpp:2330/:2344；2.6% 族份额 / 1.075 ms/step；消融 2.53 ms 含串行等待），**从未被任何探针攻过**。攻击面 = 非 GEMM 部分（sort/scatter/同步点）。
+**moe/gemm + router 家族全收口**（§377-§381：census → L2 判负 → L3 判负 → P2 收口 → router 本体判负）。**parked 清单**（§380，router 已清账）：
+1. ~~**router 本体**~~ → **§381 判负**（--perfrtp 探针：fused ≈ GEMM-alone，非 GEMM 攻击面 ≤0.09%，GEMM 已到 1 MB 权重读带宽地板；2.6% 族份额是 profiled 口径非可攻 kernel 时间）。
 2. halo_m16 批逐 op ablate（需重编；census 显示 idx=18 占批 43.8%，plain i8 高效，预期有限）。
 3. gated 双发射融合（1-2% 级，与 P2 同一刀）。
 4. L8 共享专家流重叠核查（rad_buf_concurrent = buffer 别名非第二 stream；Windows any-order 实质不可用 §283 L15956）。
@@ -31,8 +31,8 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 ### 生产现状速查
 - 引擎 **PID 44324**（§374 A/B 后恢复；§375–§377 本轮纯文档/探针，无重编无重启），端口 **8099**，`/health` = `{"qwen4-unc":"resident"}`，**v2.12.0**，max_model_len 409600，`max_num_seqs=1`，yaml = `E:\software\radiance-qwen4\qwen4-unc.dflash2.yaml`，`RAD_DF2_HEAD_ROWS=0`（patch 功能关闭，生产基线）。
 - **注意**：本轮因 df2 patch 修改了 `rad_runtime.h`（RadBatch 576→584 bytes），全量重建了 kernel DLL（`build.ps1 -Flavor hip`）。旧的 libr3dmoe/librhc/libr3ahead/libr3dx 四个 DLL 不在当前 CMakeLists 中，已删除（它们是 12/23 的旧产物，保留会导致 ABI mismatch）。`pred_draft_test.cpp` 编译失败（`suffix.h` not found）是预先存在的问题，不影响引擎运行。
-- git main `49a68e0b` 已推 origin（`github.com/zhuchiheng/Brilliance-gfx1100`）。
-- 本轮新 commit：`cabaf5f1`（§375）+ `6e8bce07`（§376）+ `6127358b`（§377 census + 杠杆报告）+ `6d7ffd63`（HANDOVER §0）+ `37db4140`（§378 L2 判负）+ `280c913d`（§379 L3 判负）+ `b0fa5b9d`（§380 P2 收口）+ `49a68e0b`（HANDOVER 收口更新）。
+- git main `fea2e064` 已推 origin（`github.com/zhuchiheng/Brilliance-gfx1100`）。
+- 本轮新 commit：`cabaf5f1`（§375）+ `6e8bce07`（§376）+ `6127358b`（§377 census + 杠杆报告）+ `6d7ffd63`（HANDOVER §0）+ `37db4140`（§378 L2 判负）+ `280c913d`（§379 L3 判负）+ `b0fa5b9d`（§380 P2 收口）+ `49a68e0b`（HANDOVER 收口更新）+ `18957424`（docs 搬移）+ `38162424`（§377-380 干净重写）+ `fea2e064`（§381 router 判负 + --perfrtp）。
 
 ---
 
