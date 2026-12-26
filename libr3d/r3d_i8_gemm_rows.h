@@ -115,6 +115,42 @@ inline constexpr RadKernelInfo halo_i8a8_m16{
     RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_FP8 + 10, halo_i8a8_m16_constraints, std::size(halo_i8a8_m16_constraints), nullptr, 0, nullptr,
     nullptr, nullptr, r3dh_rad_gemm_i8a8_m16, r3dh_rad_gemm_i8a8_m16_scratch, halo_rad_layout_i8_block, halo_rad_relayout_i8_block};
 
+/* ---- the lossless-activation twin (w8a16h) ------------------------------------------------------
+ *
+ * gemm_nt_q at dtype w8a16h: libhalo's f16 wave-matrix kernel (its halo_gemm_wa16_nt_m64.hip,
+ * compiled from libhalo's own source through the shared-unit list, the W8Policy arm) over the
+ * weight in the stored w8a16 form -- codes as offset binary in the same 64-byte fragment order,
+ * one dword per (16 rows, group) packing the f16 scale and the f16 -(1024+128) correction -- built
+ * from the container's rotated i8 encoding by halo_rad_relayout_w8a16h. The activation is the
+ * rotated trunk kept in f16 (the gated quantiser's rot_f16 out), never int8-quantised, so the
+ * activation's outlier loss is gone and the product stays basis-correct: (W*H)^T (H*x). The dtype
+ * axis selects it: only a declaration of w8a16h reaches this row, and the layout hook's
+ * bf16-scale-at-fwht128 check is what a w8a16 declaration refuses this container for, so the two
+ * rows cannot claim one weight. Checked by value through rad-kbench, as the i8a8 rows. */
+extern "C" int halo_rad_gemm_w8a16_m64(const RadArgs*, RadStream);
+extern "C" int halo_rad_layout_w8a16h(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+extern "C" int halo_rad_relayout_w8a16h(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+inline constexpr RadConstraint halo_w8a16h_m64_constraints[]{
+    {"dtype", RAD_C_IN, 0, "w8a16h"}, {"group", RAD_C_EQ, 128}, {"M", RAD_C_GE, 1}, {"M", RAD_C_LE, 2048},
+    {"K", RAD_C_GE, 128}, {"K", RAD_C_DIV, 128}, {"N", RAD_C_GE, 16}, {"N", RAD_C_DIV, 16}};
+inline constexpr RadKernelInfo halo_w8a16h_m64{
+    "gemm_nt_q_w8a16h_m64", "gemm_nt_q", "gemm",
+    "libhalo's gemm_w8a16 kernel: a wave a 16-column tile over up to four 16-row tiles, the f16 wave "
+    "matrix accumulating in f32 per 128-K group with the weight's group term folded in the "
+    "epilogue, split-K tiles reduced through LDS; at one row tile a GEMV with its own split law. "
+    "Above 64 rows the entry walks M in slices of the kernel's cap, so one stored weight form "
+    "serves the whole row band and no second (i8a8h) form is ever required for the same weight. "
+    "Named m64 for its tile, as gemm_nt_q_w5a16_m64 is: the cap is the tile's, not the row's.",
+    "group 128, dtype w8a16h, M <= 2048, K a multiple of 128, N a multiple of 16; the weight in the "
+    "same stored w8a16 form gemm_w8a16_nt_m64 uses, relaid from the rotated i8 container form",
+    "F16 a row-major, the rotated trunk plane with no activation scale; the rotated I8 weight as "
+    "offset-binary frag codes with one dword per (16 rows, group) packing bf16-scale-as-f16 and the "
+    "-1152 zero correction, bf16 y; the f16 products are within rounding of the exact rotated "
+    "dot -- the activation carries the f16 narrowing (exact for the integer-domain codes and the "
+    "rotated plane below 65504), the stored scale narrows bf16 to f16 once at relayout",
+    RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_FP8 + 10, halo_w8a16h_m64_constraints, std::size(halo_w8a16h_m64_constraints), nullptr, 0, nullptr,
+    nullptr, nullptr, halo_rad_gemm_w8a16_m64, nullptr, halo_rad_layout_w8a16h, halo_rad_relayout_w8a16h};
+
 inline constexpr RadConstraint halo_i8a8_tiled_constraints[]{
     {"dtype", RAD_C_IN, 0, "i8a8 i8a8h"}, {"group", RAD_C_EQ, 128}, {"M", RAD_C_GE, 1},
     {"K", RAD_C_GE, 128}, {"K", RAD_C_DIV, 128}, {"N", RAD_C_GE, 128}, {"N", RAD_C_DIV, 128}};

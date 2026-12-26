@@ -829,6 +829,7 @@ AVX_KERNEL(gated_had_quant_i8g) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const RadTensor *gu = &a->t[0], *q = &a->t[1], *s = &a->t[2];
     const RadTensor* ob = rad_arg_in(a, 3);
+    const RadTensor* rf = rad_arg_in(a, 4);      /* the rotated f16 plane (optional) */
     const int64_t n = p_int(a, "n", 0);
     const int64_t g = p_int(a, "group", 0);
     static const char* kActs[] = { "silu", "sigmoid", "situ" };
@@ -844,6 +845,7 @@ AVX_KERNEL(gated_had_quant_i8g) {
     const int64_t rows = numel(gu) / (2 * n);
     if (rows <= 0 || numel(q) < rows * n || numel(s) < rows * ngrp) return RAD_E_SHAPE;
     if (ob && numel(ob) < rows * n) return RAD_E_SHAPE;
+    if (rf && numel(rf) < rows * n) return RAD_E_SHAPE;
 
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
@@ -865,6 +867,9 @@ AVX_KERNEL(gated_had_quant_i8g) {
         }
         if (ob) out_row(ob, rowoff(ob, r, n), n, out);
         fwht_row(out, n, rw);
+        /* rot_f16: the rotated values, narrowed f32->f16 by the generic element store (RTNE,
+         * the same rounding the device kernel's r3d_codecs path applies). */
+        if (rf) out_row(rf, rowoff(rf, r, n), n, out);
         for (int64_t gi = 0; gi < ngrp; ++gi) {
             float sc;
             fp8_group(out, tmp, gi * g, gi * g + g, &sc, 127.0f);
