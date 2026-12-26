@@ -22169,3 +22169,13 @@ C8 原判（§293/§294）把 draft 深度自适应规则的阈值（stop 0.85 �
 4. **housekeeping**：tidy（4f00575a）把 tmp/ 移 tmp-scratch/，引用 tmp/ 路径的旧探针脚本要改；r3d 系头文件无 long 承载指针（rdna3-fusions 4e08631 LLP64 教训镜像，未查，非行动项）。
 
 **产物**：`tmp-scratch/tmp-scan-20261226-{upstream,engine,community}.md`（三份子报告，只读扫描未改仓库文件）+ `tmp-scan-releases-20261226.txt`（上游 release notes 全文存盘）。扫描期间未改任何仓库文件（fetch 除外）。
+
+### §371 补：① 三探针判决（无重启，读运行中引擎 PID 10476 + 源码定位）
+
+用户 m43533「① 不需要重启引擎吧？现在你就跑在上面哦」→ m43556「好，开始」。判决全部**不重启 8099**（移植才需重编 + 重启，exe 被锁）。运行中引擎现成计数器（/stats + /metrics，2026-12-26 15:32 读）：draft accept **68.26%**（434531/636626）、decode **14.30 ms/step**（step_ns_decode 3600376534200 / steps_decode 251783，best 12.48 ms）、experts **16.25 GiB 全驻留**（n_units 10240、movable 0、tiered False）、kv 247004/409688、prefix hit **82.4%**、server_info `ngram_placement: disk`、vram_free 仅 864 MB。
+
+- **(a) ngram 读池——判值得，移植最自足。** §132 旧账 ple_ngram 2242 µs/call ≈ 3% 是 **host 侧 disk 读**（server_info 确认 `ngram_placement: disk`），与之后所有 kernel 改动无关，仍有效；我们表在 disk 不在 pinned 档 → Nibbler 读池**纯赚**（他们机上写慢 9% 换的，我们无此代价）。源码定位：**我们已有 read-ahead 骨架**（libavx/avx_ngram.cpp:1320-1379 AheadReader：urgent+q 双队列、AheadStream、RowCache、ReadRing、Gather），增量 = 把映射视图串行路径换成 **unbuffered 多读线程 + 页缓存**；参照 Nibbler src/engine/ngram_ssd.cpp（4f403e0/cc41290/9113d6b）：kReaders=32、FILE_FLAG_NO_BUFFERING|FILE_FLAG_RANDOM_ACCESS（Win）/ O_DIRECT（Linux）、4 KiB 页、PageTable 开放寻址页缓存、kStageRow=16×128=2048 B、kMaxBatch=16384。我们 :1338-1340 旧注「有映射视图时不用 unbuffered，串行化 ~16k vs 122-151k reads/s」正是要解的结。验证 = 400K embed_lookup p50/p99 + 读线程宽 1/8/32 A/B（需重编）。
+- **(b) DFlash2 prefix head——判值得（第一性上界已踩线），精确 µs 才需重启。** vocab_head_rows = n_vocab_all 全词表 248320 无上限（arch/common/rad_arch.h:1622-1624）已确认；dhead 读 248320×n_embd 2048×u4 ≈ **0.29 GB/draft**，HBM ~800 GB/s → 0.36 ms，按每步一个 draft block = **≥2.5% 步时**（按 round 摊更高）——下界已踩 3% 线。移植 = 156ac50f 模型（kDf2HeadRows 上限 + kHighWindow=512 窗升级门，常态只读 head 前 n_dvocab_ 行）。生产 yaml 无 profile-ops → 运行中给不了 per-op µs；坐实精确值须 8098 profile 臂（两全驻留容器各 ~17 GiB 装不进同一张 24 GB 卡，得停一个 = 绕不开一次重启）。
+- **(c) KACQ/OwnDispatch——判值得探，host 侧。** 血统 = 我们 chain_kernel.h §213（docs:11935-11999）；我们 chained 派发关着（aql.cpp:186 只链 r4dchain*）；docs:19431 第 11 项 host 侧便宜收益仍 open。每步 2129 libavx op 就是电源计划 2.47× 量的东西，dispatch 打点现成，不重启就能判。
+
+**排序与落地**：①(a) ngram 读池（最自足、判据已足）→ ①(b) prefix head（先坐实 µs）→ ①(c) KACQ。三件皆 host 侧、可同一 dispatch 打点测清；**移植批量等下次重启一起做**（重启断我自己 ~30-60 s，故攒批）。
