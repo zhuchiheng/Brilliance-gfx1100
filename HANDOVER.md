@@ -1,6 +1,6 @@
 # HANDOVER — Radiance/Brilliance gfx1100 + Qwen4-35B-A3B
 
-截至 2026-12-27 凌晨。git main `1361ca58`（已推 origin）。docs/probe-results.md 到 **§384**（含 F 收口实测）。
+截至 2026-12-27 凌晨。git main `1361ca58`+（已推 origin；HANDOVER 收口 = `ae1bd935`，文档同步另计）。docs/probe-results.md 到 **§384**（含 F 收口实测）。
 本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs/probe-results.md`（§1–§384）
 与 `AGENTS.md`（工作约定/铁律）。先读 AGENTS.md，再读本文件，再按需跳 §。
 **四引擎深挖报告** = `docs/four-engine-deep-dive-20261223.md`（rdna3-fusions / Clifford qwen4-radeon-500 /
@@ -32,8 +32,8 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 ### 生产现状速查
 - 引擎 **PID 25216**（12-27 00:52 由用户的 e2e 对比脚本在 Crimson 测毕后自动重拉；此前 12-26 深夜曾按用户指令为 e2e 让卡停过一次），端口 **8099**，`/health` = `{"qwen4-unc":"resident"}`，**v2.12.0**，max_model_len 409600，`max_num_seqs=1`，yaml = `E:\software\radiance-qwen4\qwen4-unc.dflash2.yaml`，`RAD_DF2_HEAD_ROWS=0`（patch 功能关闭，生产基线）。
 - **注意**：本轮因 df2 patch 修改了 `rad_runtime.h`（RadBatch 576→584 bytes），全量重建了 kernel DLL（`build.ps1 -Flavor hip`）。旧的 libr3dmoe/librhc/libr3ahead/libr3dx 四个 DLL 不在当前 CMakeLists 中，已删除（它们是 12/23 的旧产物，保留会导致 ABI mismatch）。`pred_draft_test.cpp` 编译失败（`suffix.h` not found）是预先存在的问题，不影响引擎运行。
-- git main `1361ca58` 已推 origin（`github.com/zhuchiheng/Brilliance-gfx1100`；§383 = `c0007201`、§384 = `6f4b5ba8`、§384-F = `1361ca58`）。
-- 本轮新 commit：`cabaf5f1`（§375）+ `6e8bce07`（§376）+ `6127358b`（§377 census + 杠杆报告）+ `6d7ffd63`（HANDOVER §0）+ `37db4140`（§378 L2 判负）+ `280c913d`（§379 L3 判负）+ `b0fa5b9d`（§380 P2 收口）+ `49a68e0b`（HANDOVER 收口更新）+ `18957424`（docs 搬移）+ `38162424`（§377-380 干净重写）+ `fea2e064`（§381 router 判负 + --perfrtp）+ `317832a5`（HANDOVER §381 收口）+ `d9e73502`（§382 --perfgdn + Windows gdn builder hipMemcpy 修复）+ `c0007201`（§383 t4036 对账 + 撤回 e2e 归因）+ `6f4b5ba8`（§384 审计）+ `a319bcf5`（HANDOVER §384）+ `1361ca58`（§384-F 收口实测）+ HANDOVER 收口（本 commit）。
+- git main 已推 origin（`github.com/zhuchiheng/Brilliance-gfx1100`；§383 = `c0007201`、§384 = `6f4b5ba8`、§384-F = `1361ca58`、HANDOVER 收口 = `ae1bd935`）。
+- 本轮新 commit：`cabaf5f1`（§375）+ `6e8bce07`（§376）+ `6127358b`（§377 census + 杠杆报告）+ `6d7ffd63`（HANDOVER §0）+ `37db4140`（§378 L2 判负）+ `280c913d`（§379 L3 判负）+ `b0fa5b9d`（§380 P2 收口）+ `49a68e0b`（HANDOVER 收口更新）+ `18957424`（docs 搬移）+ `38162424`（§377-380 干净重写）+ `fea2e064`（§381 router 判负 + --perfrtp）+ `317832a5`（HANDOVER §381 收口）+ `d9e73502`（§382 --perfgdn + Windows gdn builder hipMemcpy 修复）+ `c0007201`（§383 t4036 对账 + 撤回 e2e 归因）+ `6f4b5ba8`（§384 审计）+ `a319bcf5`（HANDOVER §384）+ `1361ca58`（§384-F 收口实测）+ `ae1bd935`（HANDOVER 收口）+ 文档同步（本 commit）。
 
 ---
 
@@ -42,7 +42,7 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 - **卡**：RX 7900 XTX 24 GiB over **USB4**（实测有效带宽 3.86 GB/s，墙在 dock 的 ASM246x 桥）。
   Host RAM 28 GB（生产引擎 RSS ~26.9 GiB）。CPU 侧 2129 个 op 走 `libavx`（host 串行，吃电源计划）。
 - **生产引擎**：端口 **8099**，`/health` = `{"qwen4-unc":"resident"}`。
-  截至 2026-12-26 = **PID 44324、v2.12.0**（A/B 后恢复），max_model_len 409600、`max_num_seqs=1`、prefix_hit 0.870；
+  截至 2026-12-27 = **PID 25216、v2.12.0**（12-27 00:52 Crimson e2e 测毕自动重拉，详见 §0），max_model_len 409600、`max_num_seqs=1`；
   历史门禁（12-25 晚）= 2.12（337a2e4）+ kbench 417 门，det-check `782BD37FD282D7C7`/3821（§326 官方门禁；902A475F/8859 是 exp 臂实例值）；
   mx1h 实验臂已于 §328 定案默认 OFF（旧「正在跑 ON 臂」一句作废）。
   **prediction 已上生产**（main merge 9a03d41，12-25 18:50 起 PID 10476）——OpenAI `prediction` 字段喂
@@ -61,6 +61,8 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 | 项 | 数 | 出处 |
 |---|---|---|
 | 400K chat decode | **MEDIAN 225.0 tok/s**（223.6–225.4），16.47 ms/step，3.71 tok/step，acc 42.5% | §260/exp29 |
+| 400K ms/step 硬指标 | **15.71 ms/step** MEDIAN（pinned tail-1200，128 gen × 5 发；系列 15.87–15.98 → 历史最低） | §384-F |
+| 400K tok/s（live corpus） | 203.7（acc 36.3%；语料漂移非回退，跨日对比认 ms/step） | §384-F |
 | 最优语料 400K | 260.9 tok/s | §260/exp22 |
 | 8K→400K ms/step | 15.08→16.43（+9%，断崖已消失） | §260 |
 | 真冷 prefill | 5,005 tok/s（348,861 tok / 69.7 s） | §316 |
@@ -80,7 +82,7 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
   （vcvars = `C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat`）。
   编 `radiance.exe` 前先停引擎。
 - **验证三步**：① `rad-kbench --op gemm_nt_q` → 417/417（2.12.18-r2 起；362 是旧行数），worst rel_l2 < 2e-2；
-  ② 输出哈希 `E7E46DAD1DEA982B`（1516 字符，`det-check.ps1`）；③ 8K + 800 token + 唯一 nonce + 3–5 次取中位。
+  ② 输出哈希 `782BD37FD282D7C7`/3821（§326 官方门禁，`det-check.ps1` 双臂；旧 `E7E46DAD`/1516 是 §326 前门禁，prompt 未入库）；③ 8K + 800 token + 唯一 nonce + 3–5 次取中位。
   **64K/150token 协议方差 ±30%，不可信。**
 - 铁律二：实验用 git branch（`exp/<主题>-<日期>`），不 revert（两个 revert 陷阱：mtime 保留、ninja 不重编 hip）。
 - 脚本库 `E:\software\radiance-qwen4\`：`exp29-prod400k.ps1`（400K 五发）、`stop_ab.py`（stop 旋钮）、
@@ -101,10 +103,15 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 §358 各引擎 roofline 对照 · §359-§360 全仓重扫（生态收敛到 drafter 接受率）+ 行动清单前三探针收口 ·
 §363-§365 ③ prediction 客户端生效（调研/传输落地/增益条件）· §366-§369 寻宝扫描五线（incoai 换 head 否决 / NariQ / w8a16h）·
 §370 C8 接受率线结案 · §371 三线扫描收口 + §371 补三探针 · §372 ngram 读池低优先 · §373 KACQ 判负 ·
-§375 crimson §7 三项收口（B v2 靶=无 / mHC caveat / fused2h 机制全有）· §376 hc 线判负归档 · **§377 gemm_nt_q census + 靶锁 L2（本轮）**。
+§375 crimson §7 三项收口（B v2 靶=无 / mHC caveat / fused2h 机制全有）· §376 hc 线判负归档 · §377 gemm_nt_q census + 靶锁 L2 ·
+§378 L2 trellis 移植判负 · §379 L3 route-down 融合判负 · §380 P2 折叠行收口（格式错配非 bug）· §381 router 本体 --perfrtp 判负 ·
+§382 gdn --perfgdn 阶段分解判负 · §383 lcz t4036 全文对账（判决重整）· **§384 定制回退审计 + F 收口实测（最新）**。
 定位：`Select-String -Pattern '^## §3'`（新节用 `## §NNN` 格式）。
 
 ## 5. 开放队列（§323 逐条复核后的真实状态）
+
+> **12-27 状态**：moe/gemm + router 家族全收口（§377-§381）、gdn 判负（§382）、hc 线归档（§375/§376）、
+> t4036 对账完毕（§383）、定制审计完毕（§384）。下表 = §323 历史记录；当前 parked 清单见 §0「下一步方向」。
 
 §322 列的六项里**四项已在 HEAD 落地或本就存在**（2026-12-23 逐条最小验证，证据见 §323）：
 
@@ -168,7 +175,7 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ## 8. 外部参照
 
-- **lcz.me** 缓存 `E:\software\lcz-cache\topics\*.txt`（452+ 帖）。抓法 = HTML 页 `https://lcz.me/topic/{id}` + 正则切
+- **lcz.me** 缓存 `E:\software\lcz-cache\topics\*.txt`（596 帖，12-27 实测）。抓法 = HTML 页 `https://lcz.me/topic/{id}` + 正则切
   `<li component="post"`（正文 API `api/topic/{tid}` 返回 404）；索引 API `api/recent?start=N` 需代理。
 - **HF 容器**：`davetha/Qwen4-35B-A3B-Uncensored-Radiance-IQ4R-V4`（sha256 4fd31bc8…，与生产容器逐字节一致）；
   alphamason FN IQ3；StillDeadcode FN IQR-V4；gated 仓 API 401 但 model card 页公开可 curl。

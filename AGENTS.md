@@ -92,6 +92,7 @@ qsa_score          3.8%
 
 **`kv_resolve` 已从表里消失**（全驻留后 miss=0）。流式时代它占 14.1%、单次 967 µs，
 那 6 ms/step 就是 §260 全驻留消掉的部分。**再往上必须改 kernel（队列 ⑦⑧），不再是配置问题。**
+（12-27 复核：moe/gemm + router 家族全收口 §377-§381、gdn 判负 §382、hc 线归档 §375/§376；余留项 = HANDOVER §0 parked 清单。）
 
 **断崖已消失**（§265）：320K→400K 步耗极差只有 0.52 ms（3.2%），tok/s 离散 44% 全来自接受率
 （28%-50%）。§254 的「399K→400K 掉到 ~130 tps」是流式时代（ring 仅上下文 24%、每步 4143 次 miss）
@@ -192,8 +193,8 @@ cmd /c "call `"$vcvars`" >nul 2>&1 && E:\software\ninja-win\ninja.exe -j 4 -C E:
 ## 验证三步（每次改动必过）
 
 1. `rad-kbench --op gemm_nt_q` → **417/417**，worst rel_l2 < 2e-2（2.12.18-r2 起；362 是旧行数）
-2. 引擎输出哈希 → **`E7E46DAD1DEA982B`**（1516 字符）——该门禁的 prompt 未入库，
-   脚本 `det-check.ps1` 用固定散文 prompt 问同一件事（见 §279 三）
+2. 引擎输出哈希 → **`782BD37FD282D7C7`**（3821 字符，§326 官方门禁，`det-check.ps1` 双臂 fixed+nonce，
+   §384-F 复验 6/6 同哈希）——旧门禁 `E7E46DAD1DEA982B`（1516 字符）是 §326 前的，prompt 未入库（§279 三）
 3. 速度 → **8K 上下文 + 800 token + 唯一 nonce + 3-5 次取中位**（方差 ±1%）
 
 **64K/150token 协议方差 ±30%，不可信。**
@@ -204,7 +205,7 @@ cmd /c "call `"$vcvars`" >nul 2>&1 && E:\software\ninja-win\ninja.exe -j 4 -C E:
 libr3d/                   gfx11 kernel（r3d_gemm_i8a8.hip 是 GEMM 主战场）
 libr4d/                   gfx12 参考实现（移植来源）
 deploy/windows-launchers/probe/   探针：hbm_peak / read_patterns / gemm_stages / tile_stages
-docs/probe-results.md     380 节实测记录（改任何东西前先读相关章节）
+docs/probe-results.md     384 节实测记录（改任何东西前先读相关章节）
 E:\software\radiance-qwen4\        运行目录（配置、日志、缓存 prompt）
 ```
 
@@ -216,6 +217,9 @@ decode GEMM 访问模式 435 GB/s（one-lane-row），合并后 827 GB/s
 
 400K chat decode（399K prompt，200 token 生成，高性能电源）
   249.60 - 260.68 tok/s，方差 1.05x
+400K ms/step 硬指标（exp29 pinned tail-1200 切片，128 gen × 5 发中位，2026-12-27 §384-F）
+  15.71 ms/step = 全系列最低（12-23 15.98 / 12-24 15.93 / 12-26 15.87 → 15.71）
+  203.7 tok/s（live corpus，acc 36.3%）——tok/s 随语料接受率摆，跨日对比认 ms/step 不认 tok/s
 
 8K decode 总时长     6185 ms / 374 步
   moe_gemm_q        23.1%   M 不进成本函数
