@@ -22054,3 +22054,38 @@ incoai 的 model card 写明：它从 `RadixArk/Qwen4-35B-A3B-Dflash2` 出发、
 - **全量构建有既有坏目标**：`tests/pred_draft_test.cpp:5` `#include "suffix.h"` 找不到（头文件在
   `core/sched/suffix.h`），来自 commit 3ea2ebf（prediction 作为 draft 材料）。整树 ninja 会在这里 exit 1；
   只编 `bin/radiance.exe` 与 `radiance_home/kernels/libr3d.dll` 不受影响。修复待办：补 include 路径。
+
+## §370 C8 接受率线结案：`draft-depth-stop` / `load_from` 在生产口径（temp=0）是空旋钮，C8 关闭（2026-12-26 中午）
+
+C8 原判（§293/§294）把 draft 深度自适应规则的阈值（stop 0.85 未扫；load_from 默认 5，max-num-seqs=1 下判永不触发）留作未测。今天在 400K 生产配置上实测，结论：**对生产口径（temp=0）无用，C8 关闭**。
+
+### 实测（8099，生产配置 w8a16h OFF；同一语料切片，400,444 token prompt，prefix cache 397,312）
+
+**贪心（temperature=0，生产评测口径，128 token，每档 3 发）**：stop 取 0.95 / 0.85（默认）/ 0.70 / 0.55 / 0.40 / 0.30；每档经 `POST /admin/reload?warm=only` 热改并回报（`engine`: `draft-depth-stop 0.85 -> X`）。六档 18 发**逐值完全相同**：
+
+| stop | tok/s | ms/step | tok/step | acc | draft_n / acc_n | drafts/step | pos 行（每发相同） |
+|---|---|---|---|---|---|---|---|
+| 0.95 / 0.85 / 0.70 / 0.55 / 0.40 / 0.30（全部相同） | 179.8-183.0 | 16.26-16.56 | 2.98 | 30.7% | 280 / 86 | 6.51 | pos 0:43/72% 1:31/58% 2:17/76% 3:12/75% 4:9/78% 5:7/86% 6:6/33% |
+
+**`load_from=1` 没有单独测**：扫描时读代码确认它对贪心行同样不生效（机制见下），stop 与 load 走的是同一条 lawless 短路。
+
+**机制（代码核实）**：temp=0 的请求行 `couple_draw_stage_[i].mode != 1` → `row.lawless = true`（core/engine_draft.cpp:1509-1514, 1552-1555）；`draft_depth_block_stop`（core/sched/draft_depth.h:626-642）对 lawless 直接返回 `c.lawless`；block drafter 下 `depth_cfg_.lawless = depth_cfg_.max`（core/engine_draft.cpp:228-230，即 §313 放宽后的 7）；`draft_depth_block_load`（draft_depth.h:685-697）与 `draft_depth_select`（:322-329）也跳过 lawless 行。⇒ 贪心请求恒定验证 7 个 draft，adaptive 的 stop / load 规则根本不参与决策。
+
+**顺带测采样行（temp=0.7 + top_p=0.8，每档 2 发，同 prompt）**：stop 才真正生效。
+
+| stop | tok/s（两发） | tok/step | drafts/step |
+|---|---|---|---|
+| 0.85 | 255.2 / 121.2 | 4.13 / 1.68 | 3.52 / 1.36 |
+| 0.45 | 256.7 / 255.0 | 4.00 / 4.00 | 3.84 / 3.97 |
+| 0.30 | 194.4 / 197.2 | 2.98 / 3.05 | 3.44 / 3.52 |
+
+采样结果两发内波动大（不足以定最优），且不是生产评测口径，仅记录、不作采用依据。
+
+**唯一还能影响贪心深度的旋钮**：`--draft-depth-lawless N`（或 env `RADIANCE_DF2_LAWLESS=N`）把验证深度从 7 截短；它不在 warm key 白名单（core/fleet/config.cpp:1837-1846）→ 改值须重启（每档 13 s 加载 + 约 116 s 400K 预填充）。未测，不属 C8。
+
+### 判决：C8 关闭（生产口径无益）
+
+1. 自适应深度规则（stop / load）在 temp=0 下不参与任何决策，扫与不扫无差别；`load_from` 同理。
+2. 贪心口径仅剩「截短 lawless 深度」一条，它要在接受率和验证成本之间重新做 ABBA（实测每步 6.51 drafts、acc 30.7%、2.98 tok/step，截短必然少收 token），不是配置能白送的。
+3. §293/§294 的 C7/C8 至此全闭合；余量回到最后一条确定有效的杠杆：accept 率（drafter 已判负 §367）或语料。
+4. 现场：实验时临时加的 `operator-key-env` 配置行已从生产 yaml 移除（原件备份 tmp-yaml-pre-opkey.bak，字节一致），引擎经计划任务重启回干净生产配置。
