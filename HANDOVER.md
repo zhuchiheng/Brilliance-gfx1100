@@ -5,6 +5,8 @@
 与 `AGENTS.md`（工作约定/铁律）。先读 AGENTS.md，再读本文件，再按需跳 §。
 **四引擎深挖报告** = `docs/four-engine-deep-dive-20261223.md`（rdna3-fusions / Clifford qwen4-radeon-500 /
 SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusions,qwen4-radeon-500-tok-sec,SmallTide,PHOTON}）。
+**Crimson 研究判定** = `docs/crimson-research-verdict-20261226.md`（lcz topic 4036「把 Crimson 单流速度移植进 Radiance」
+五借鉴点逐条映射；结论=低-中价值：C3 指令重写判低优先、整窗复用上货架，残余=核实 hc down/up kernel 归属 + Clifford fused2h 移植评估）。
 
 ---
 
