@@ -10089,9 +10089,9 @@ no separate MTP projection」。**
 而是「已经很高」。**
 
 **所以优化方向应该是每步的固定开销（7 次串行 pass、host band 的 2129 个 op），不是草稿质量。**
-## 一百九十二、docs-ideas-50 的 133 条全部核查完毕：18 条前提不成立、4 处名称错误、3 条结论撤回（2026-12-14）
+## 一百九十二、docs/ideas-50 的 133 条全部核查完毕：18 条前提不成立、4 处名称错误、3 条结论撤回（2026-12-14）
 
-`docs-ideas-50.md` 是一份 916 行、133 条的优化点子清单（十组：A 隐藏开关 12、B 未连线 8、
+`docs/ideas-50.md` 是一份 916 行、133 条的优化点子清单（十组：A 隐藏开关 12、B 未连线 8、
 C 指令层 10、D 系统层 8、E 调度 7、F 正确性 7、G 论文 25、H 论坛 18、I 跨引擎 18、J 上游 20）。
 它自己声明「没有一条在本机跑过完整的 400K A/B，这是待验证假设集」。
 
@@ -10261,7 +10261,7 @@ J0 的三条战略结论我独立复核后全部成立（除 J0-3 的数字）�
 400K decode 246-253 tok/s、256K prefill 38.84 s、服务 8099 全程在线。**
 ## 一百九十三、F6 落地：启动横幅打印 n-gram 表的缓存状态（2026-12-14）
 
-`docs-ideas-50.md` 核查后剩下的 6 条可做项里，F6 是成本最低的一条（加一段日志）。
+`docs/ideas-50.md` 核查后剩下的 6 条可做项里，F6 是成本最低的一条（加一段日志）。
 
 ### 一、动机
 
@@ -10370,7 +10370,7 @@ kbench 要显存所以 abort。停掉实例后 2117/2117 通过。**
 prefill 数字的地方，都能从启动日志里查到那次是冷还是暖。**
 ## 一百九十四、A1 与 A2 都被证否：400K 非确定性不是 KV scale 的 tie slack，也不是 split 数（2026-12-14）
 
-`docs-ideas-50.md` 的 A1（`RADIANCE_KV_I4R_STRICT`）与 A2/F1（`BRILLIANCE_SPLIT_DETERMINISTIC`）
+`docs/ideas-50.md` 的 A1（`RADIANCE_KV_I4R_STRICT`）与 A2/F1（`BRILLIANCE_SPLIT_DETERMINISTIC`）
 被清单列为「P0，半天级，终结 30+ 轮非确定性悬案」。两条都实测了，**都没解决**。
 
 ### 一、基线：400K 在**进程内**就不确定（比第 108 节记的更严重）
@@ -10847,7 +10847,7 @@ independent shuffles each, instead of a HEADS * 5 chain. Same values in the same
 **⇒ 情报 3 的 bug 我们不存在（因为我们有 heat 替换 + 全常驻），而它要修的那个场景（容量不足导致
 先到先得把缓存给前 26 层）在我们这里没有发生。**
 
-**而这也修正了 `docs-ideas-50.md` 里 I9（分级 LRU）与 I10（prefill 不驱逐热集）的前提：
+**而这也修正了 `docs/ideas-50.md` 里 I9（分级 LRU）与 I10（prefill 不驱逐热集）的前提：
 **我们的池没有替换，所以 LRU 策略与「prefill 冲掉 decode 热集」都无从谈起。**
 **两条都应关闭。** 而第 126 节说「专家池满」——那个观察需要重新核对（可能是 VRAM 预算满，
 而不是专家 miss）。
@@ -10938,7 +10938,7 @@ Strata 那条 311→1575 µs 的**独立复现**（比例 5 倍对 7.6 倍，同
 | 5 | kacq 血统 | ✅ 属实 | 知识性，无行动 |
 
 **而情报 3 顺带推翻了两条旧前提：**
-- **`docs-ideas-50.md` 的 I9（分级 LRU）与 I10（prefill 不驱逐热集）都应关闭** ——
+- **`docs/ideas-50.md` 的 I9（分级 LRU）与 I10（prefill 不驱逐热集）都应关闭** ——
   我们的池没有替换，LRU 与「冲掉热集」都无从谈起
 - **第 126 节「专家池满」需要重新核对** —— 可能是 VRAM 预算满，而不是专家 miss
 
@@ -11000,7 +11000,7 @@ Strata 那条 311→1575 µs 的**独立复现**（比例 5 倍对 7.6 倍，同
 
     I9（分级 LRU 替代 CLOCK）      → 关闭：没有替换，LRU 无从谈起
     I10（prefill 不驱逐 decode 热集）→ 关闭：没有驱逐，热集不会被冲掉
-    docs-ideas-50.md 的 A7b 前提「专家池满 + 有草稿器」→ 「专家池满」改成「VRAM 空间满」
+    docs/ideas-50.md 的 A7b 前提「专家池满 + 有草稿器」→ 「专家池满」改成「VRAM 空间满」
 
 **保留：**
 
@@ -22129,7 +22129,7 @@ C8 原判（§293/§294）把 draft 深度自适应规则的阈值（stop 0.85 �
 
 1. **`--ngram-ssd`**（9113d6b/cc41290/4f403e0/f714e93，v0.4.14:src/engine/ngram_ssd.h + README「N-gram table on the SSD」）：**和我们同一张 19.07 GiB ple_ngram 表**（n_vocab 160,003,584 × n_embd 128 bf16 = 256 B/行，每 token 读 16 行×128 B）。32 线程各自 FILE_FLAG_NO_BUFFERING 句柄 + 4 KiB 页缓存（默认 1024 MiB clock 替换），~130 misses/round 从 2.7-3.4 ms 压到 1.7 ms（17 ms 间隔、150 calls、A B A B）。他们机上该选项是容量换速度（pinned 234.5/235.3 写、7527/7727 读 → ssd 219.2/206.6、6397/6541，写慢 ~9% 读慢 ~15%）——**我们表在 disk 不在 pinned 档（§131/§132），读池纯赚**，正打 §132 判死的 400K embed_lookup ple_ngram 2242 µs/call ≈ 3% 硬成本的**延迟侧**。我们已有件 avx_ngram.cpp:1325-1341（PrefetchVirtualMemory + BRILLIANCE_NGRAM_PREFETCH §11895 A/B 过 + :1338-1340「Windows 有映射视图时不用 unbuffered，串行化 ~16k vs 122-151k reads/s」），增量 = 线程池宽度 + 无 mmap 全 unbuffered + 页级 hit/wait 计量（/metrics engine.ngram_ssd）。**判：仅机制（中优先）。验证 = 400K embed_lookup p50/p99 打点 + 读线程宽度 1/8/32 A/B。**
 2. **lookup 侧文本族**（line_numbers.h:1-14 / copy_views.h:1-16，LEVERS 10/85/86）：read 工具带行号 → prompt-lookup 草稿在每个行首断；server 把去行号视图当侧文本 tokenize，diff/JSON 视图同理；b0b1ba5 记 line-numbered edits ~3×。**我们同族 = A2/prediction 线**（docs:21682 +18.4% c 段、dsh-predict-probe 38afce9），这是视图归一化那一层。判：仅机制（中低），验证 = read-tool 重 prompt 上 draft 接受率 A/B。
-3. **wide copy rounds**（g_wide[64/128]，README「wide copy rounds」节）：lookup 草稿 2 行→64/128 行一个 graph、逐行同 bits（hc::read_chunk、prod_rows/prod8_rows、moe_prompt scratch moe_ps、head 32 行切片 head2_screen_rows、DFlash ring commit 单趟 draft_commit_rows）；实测 copy-heavy +48%（cpp rewrite 845→1250）、js edit +12%、new code −1~−3%、128 行轮 = 2.1× 32 行轮。**关键折扣**：建立在 CUDA graphs 上（node 0.44-0.75 µs vs plain launch 18 µs）而我们 WDDM capture 全 0（docs-phase2-plan.md:151-263 §9.1），且 DFlash 草稿 stay within 32 行只有 lookup 部分有靶；骨架已有（ngram.h/.cpp、scheduler.cpp:1780-1885、LookupGate scheduler.cpp:3801-3836、rad_core.h:1727-1768、§19432-12「缺宽行与 per-round 选 W」）。判：仅机制（中低，WDDM 折扣）。
+3. **wide copy rounds**（g_wide[64/128]，README「wide copy rounds」节）：lookup 草稿 2 行→64/128 行一个 graph、逐行同 bits（hc::read_chunk、prod_rows/prod8_rows、moe_prompt scratch moe_ps、head 32 行切片 head2_screen_rows、DFlash ring commit 单趟 draft_commit_rows）；实测 copy-heavy +48%（cpp rewrite 845→1250）、js edit +12%、new code −1~−3%、128 行轮 = 2.1× 32 行轮。**关键折扣**：建立在 CUDA graphs 上（node 0.44-0.75 µs vs plain launch 18 µs）而我们 WDDM capture 全 0（docs/phase2-plan.md:151-263 §9.1），且 DFlash 草稿 stay within 32 行只有 lookup 部分有靶；骨架已有（ngram.h/.cpp、scheduler.cpp:1780-1885、LookupGate scheduler.cpp:3801-3836、rad_core.h:1727-1768、§19432-12「缺宽行与 per-round 选 W」）。判：仅机制（中低，WDDM 折扣）。
 4. 其余（serve env、pr58 peer access、pr57 流水线加载、sc5、qsa.cu 重写、fetch_guard/structured、5afd8ad0 双 H2D prefill、VGPR 悬崖 NC=2 UNR、88703e4e lazy KV zero）= 不适用/仅机制低。**排序建议：① ngram 读池探针 > ② DFlash2 prefix head 探针 > ③ KACQ/OwnDispatch host 侧 > ④ wide rounds；三条 host 侧杠杆可用同一 dispatch 打点测清（每步 2129 libavx op 是电源计划 2.47× 量的东西）。**
 
 ### 三、社区面（community-dig2）
@@ -22292,12 +22292,12 @@ crimson §7 残余项 1/2/3 全部收口：项 1 靶=无、项 2 caveat 确认�
 若日后更大杠杆枯干、且愿花 1-2 天：在 **r3d 做单 grid hc kernel 原型**（normdec+down+upmix 融进一个 grid；MR 模板 + live 掩码素材已在 r3dh_hc_read.hip:2077-2163），8K/800tok A/B，≥3% 移植 / <3% 终判负。
 
 ### 转线
-→ **moe_gemm_q 24.0% + gemm_nt_q 21.3% = 45.3%**（前两大热点）。开放杠杆归口中（moe-gemm-probe 子代理，产物 tmp-moe-gemm-levers.md）：NT loads（web F1 carnelian，re-measure）/ Strata PR #53 四件 concept port（gem 2，宣称收益最大）/ #35740 graph 复用（gem 3，host-serial 同机制类）/ Q4_K down 单发射（gh F4）。判决结果见 §377。
+→ **moe_gemm_q 24.0% + gemm_nt_q 21.3% = 45.3%**（前两大热点）。开放杠杆归口中（moe-gemm-probe 子代理，产物 docs/moe-gemm-levers.md）：NT loads（web F1 carnelian，re-measure）/ Strata PR #53 四件 concept port（gem 2，宣称收益最大）/ #35740 graph 复用（gem 3，host-serial 同机制类）/ Q4_K down 单发射（gh F4）。判决结果见 §377。
 
 ## 搂377 2026-12-26 gemm_nt_q 鍐呴儴 census + 闈堕攣锛歴sm_inz(trellis 55%) > halo_m16 鎵?plain i8 45%, idx=18 鍗犳壒 44%) 鈫?閿?L2 #53-1 trellis 绉绘璇勪及
 
 ### 瑙﹀彂
-鐢ㄦ埛 m02624銆屽悓鎰廇銆? m02628銆岃瘯璇旳銆嶏細hc 绾垮垽璐熷綊妗ｏ紙搂376锛夛紝杞?moe_gemm_q 24.0% + gemm_nt_q 21.3%锛堝墠浜岀儹鐐癸紝鍚堣 45.3%锛夈€俶oe-gemm-probe 瀛愪唬鐞嗗綊鍙?= `tmp-moe-gemm-levers.md`锛圠1-L9 鏉犳潌琛?+ 鈶?鎺掑簭娓呭崟锛夛紝鍏?*棣栭€?* = 銆実emm_nt_q halo_m16 鎵逛唤棰?census + 閫?op ablate銆嶏紙搂51 L2564-2565 鏄庡啓鐨勬涓伙紝浠庢湭鍗曠嫭 ablate锛実emm_nt_q 渚у敮涓€鐪熷紑鏀炬祴閲忛」锛夈€傛湰杞仛 census 鍗婅竟锛堥浂鏀圭爜锛岃蛋杩愯涓紩鎿?/graph锛夈€?
+鐢ㄦ埛 m02624銆屽悓鎰廇銆? m02628銆岃瘯璇旳銆嶏細hc 绾垮垽璐熷綊妗ｏ紙搂376锛夛紝杞?moe_gemm_q 24.0% + gemm_nt_q 21.3%锛堝墠浜岀儹鐐癸紝鍚堣 45.3%锛夈€俶oe-gemm-probe 瀛愪唬鐞嗗綊鍙?= `docs/moe-gemm-levers.md`锛圠1-L9 鏉犳潌琛?+ 鈶?鎺掑簭娓呭崟锛夛紝鍏?*棣栭€?* = 銆実emm_nt_q halo_m16 鎵逛唤棰?census + 閫?op ablate銆嶏紙搂51 L2564-2565 鏄庡啓鐨勬涓伙紝浠庢湭鍗曠嫭 ablate锛実emm_nt_q 渚у敮涓€鐪熷紑鏀炬祴閲忛」锛夈€傛湰杞仛 census 鍗婅竟锛堥浂鏀圭爜锛岃蛋杩愯涓紩鎿?/graph锛夈€?
 ### Census 鏂规硶
 杩愯涓紩鎿庯紙PID 44324锛宨n_flight:0 绌洪棽鏃讹級`/graph` = 10,211,724 bytes 鈫?瀛?`tmp-graph-census.json`銆傞《灞?ops(221 瀹氫箟)/order(1800 鑺傜偣)/counts銆俹p schema锛歚op`(鏃忓悕)/`index`/`geometry`(N/K/group/dtype)/`count`(鍥捐妭鐐瑰疄渚嬫暟)/bands(姣忓甫 {span,hi,device,host})銆俤ecode 閫夊瀷 = 鏈€灏?hi 鐨?band 鐨?device kernel銆?*sum(count)=1800=counts.ops** 鉁撱€侻AC 鍔犳潈 = N脳K脳count锛堣妭鐐规暟鈮犳椂闂翠唤棰濓細moe 80 鑺傜偣鍗?24% 鏃堕棿锛屾晠鐢?MAC 浣?FLOPs 浠ｇ悊锛夈€?
 ### Census 缁撴灉锛堜唤棰濊〃锛?- **halo_m16 鎵癸紙gemm_nt_q_i8a8_halo_m16锛宲rio 70锛?2 op锛夋€?MAC = 765,460,480**銆傞€?op锛坕dx/geo/count/MAC锛夛細18路N2048K4096路40路**335,544,320锛堟壒鍐?43.8%锛?* / 1463路N12288K2048路5路125,829,120 / 30路N1024K2048路40路83,886,080 / 1465路N2048K6144路5路62,914,560 / 33路N2048K512路40路41,943,040 / 1454路N2048K2048路10路41,943,040 / 114路N512K2048路20路20,971,520 / 1423路N2048K10240路1路20,971,520 / 43路N8192K2048路1路16,777,216 / 1455路N256K2048路10路5,242,880 / 1425路N256K2048路10路5,242,880 / 44路N2048K2048路1路4,194,304銆傚叏 i8a8h group=128銆?- **ssm_inz锛坓emm_nt_q_iqr_m64锛宲rio 60锛? op锛夋€?MAC = 922,746,880**锛歩dx=8路N12288K2048路30路754,974,720锛堝叏鏃忔渶澶у崟 op锛? idx=113路N8192K2048路10路167,772,160銆傝蛋 trellis iqr锛埪?1 168 碌s/call锛屼笌 moe_gemm_q 鍚屾簮锛夈€?- gemm_nt_q 鏃?MAC锛歩qr_m64 923M > halo_m16 鎵?765M > bf16_m16_halo 49M銆?*ssm_inz(55%) > halo 鎵?45%)**锛涗笖 iqr 姣?MAC 鏇存參锛坱rellis 鎸囦护搴曪級鈬?鏃堕棿浠介 further 鍋?ssm_inz锛坔alo 鎵规椂闂翠唤棰?< 鍏?MAC 浠介锛夈€?- moe_gemm_q锛坢oe_iqr_kernel锛宼rellis锛? 24.0% 鍏?trellis銆?*鎴愭湰搴曞悓婧?*锛氭瘡 128-K unit 姣?lane 鈮?208 鏉℃寚浠?trellis 瑙ｇ爜锛埪?0 L2465-2509锛夛紱鏉冮噸瀹氭 IQ4R-V4 鈬?鐮佸瀹氭 鈬?鎸囦护鏁版槸搴曪紙搂49/搂50/搂51锛汣2/C6/C7/C12 鍥涜繛鍒よ礋 搂287/搂289/搂294/搂299锛夈€?
