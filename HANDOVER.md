@@ -1,7 +1,7 @@
 # HANDOVER — Radiance/Brilliance gfx1100 + Qwen4-35B-A3B
 
-截至 2026-12-26 晚。git main `9b271ad7`（已推 origin）。docs-probe-results.md 到 **§374**。
-本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs-probe-results.md`（§1–§374）
+截至 2026-12-26 晚。git main `6127358b`（已推 origin）。docs-probe-results.md 到 **§377**。
+本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs-probe-results.md`（§1–§377）
 与 `AGENTS.md`（工作约定/铁律）。先读 AGENTS.md，再读本文件，再按需跳 §。
 **四引擎深挖报告** = `docs/four-engine-deep-dive-20261223.md`（rdna3-fusions / Clifford qwen4-radeon-500 /
 SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusions,qwen4-radeon-500-tok-sec,SmallTide,PHOTON}）。
@@ -10,9 +10,9 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2026-12-26 晚，§374 判负后）
+## 0. 当前接手点（2026-12-26 晚，§377 靶锁后）
 
-**§371 补三探针全部收口**。甲（§372/§373）上一轮已完；乙（§374，DFlash2 prefix head）本轮已判负。**无开放工作。**
+**§371 补三探针全部收口**（甲 §372 低优先 / 乙 §374 判负 / 丙 §373 判负）→ **§375/§376 hc 线判负归档**（crimson fused2h launch 结构：候选 A 死开关 + µs/call 三口径无一权威 + 3→1 launch 上界倒挂）→ **§377 转 moe/gemm 线（45.3%）+ 靶锁**：gemm_nt_q census 拆出 ssm_inz(trellis 55%) > halo_m16 批(plain i8 45%, idx=18 占批 44%)，trellis 指令底是主导成本 ⇒ **锁 L2（Strata #53-1 q4f_iq_kernel concept port，评估先行）**。接手点 = 执行 L2 eval（读 Strata kernel + 对表 r3dh_moe_gemm_iqr.hip）。
 
 ### §371 补三探针已收口（docs §372/§373/§374，commit `106dd353` + `9b271ad7` + `a8c5adaf` 已推 origin）
 - **(a) Nibbler ngram-ssd 读池 → 低优先**（§372）。靶 `embed_lookup_q(ple_ngram)` 稳态只占 **0.4%**、PLE 整条 1.8%——权威测量是 **§269**（L15022-15080，用的就是 exp39 数据），§269 早已判「不值得动那张 160M 行的表，队列② 维持关闭」。§371 补引的 §132「3%」是**流式时代**的数（表每读打盘），mapped + 全驻留后被 §269 证伪成 0.4% = **引错节**。exp39 复测（profiled 冷表）看到的「embed_lookup_q #1 host op、12.4→1.2 ms/call 冷→暖」是 profiling 假象（72.69 vs 16.47 ms/step = 4.4×，profile-ops「restores synchronisations」）+ 冷表（脚本停旧引擎全新起 → page cache 冷）。**教训（铁律一镜像）：引旧账前先查最近一节的权威测量——又一处「拿旧数当现役数」。**
@@ -20,13 +20,13 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 - **(b) DFlash2 prefix head → 负**（§374）。代码分析确认 drafter head 是**独立 GEMM**（`rad_block_dflash2_ktq.h:1792` 的 `dhead.step_logits` 调用 `w.dlog`/`w.dlog_pre`，非共享主模型 `logits_gemm`）。patch 机制：`RAD_DF2_HEAD_ROWS` 环境变量控制 prefix plane 行数（cap），`dflash_cap_lo()` (scheduler.cpp:37) static init；emit gate (scheduler.cpp:5600) 跟踪 `df2_last_high`；block query seed (scheduler.cpp:6545-6557) 判 `head_full`。cap=131072 时 N 维度从 248320 降到 131072（省约 47%）。**A/B 实测**（400K context, 256 gen, 3 runs/arm, temp=0）：Arm A (cap=0, 功能关闭) median 15.91 ms/step, 196.3 tok/s；Arm B (cap=131072) median 15.94 ms/step, 195.9 tok/s。**|delta|=0.2% < 3% → 判负。** drafter head GEMM 在 decode step 总耗时中占比太小，不是瓶颈。实验脚本 = `E:\software\radiance-qwen4\tmp-df2-head-ab.ps1`，日志 = `E:\software\radiance-qwen4\df2-head-ab.log`。
 
 ### 下一步方向
-§371 补三探针全部判负收口。如需继续优化，回到 docs-probe-results.md 的开放队列（§266 profile 的 moe_gemm_q 24.0% / gemm_nt_q 21.3% 仍是前两大热点）或 §260 的语料敏感性方向。
+**接手第一件事（§377 靶锁 = L2 #53-1 评估先行）**：读 Strata-rdna3 clone（`E:\software\rdna3-fusions`）的 `q4f_iq_kernel`（commits c4648184 persistent 单发射 + d1c99fc2 adaptive RG），对表我们 `libr3d/r3dh_moe_gemm_iqr.hip`（786 行，moe_iqr_kernel :554），拆「我们真缺的机制」。已知我们已有：单 kernel / run-aware dot_run / WMMA 长 run / M-band 分派 / MAD-hash 无 codebook staging。判据：机制全有 → 判负省移植；真缺 → 移植 + 三门 + 语料切片 A/B（≥3% 移植 / <3% 判负）。**不同 codebase（.cu vs .hip）= concept port + re-measure，非 cherry-pick**（docs:21840）。备选（parked，见 §377）：L3 route-down 融合（7.8% 族，~3.3%）/ gated 双发射融合（1-2% 级）/ halo_m16 批逐 op ablate（需重编）/ L8 共享专家流重叠核查。
 
 ### 生产现状速查
-- 引擎 **PID 44324**（本轮 A/B 后恢复），端口 **8099**，`/health` = `{"qwen4-unc":"resident"}`，**v2.12.0**，max_model_len 409600，`max_num_seqs=1`，yaml = `E:\software\radiance-qwen4\qwen4-unc.dflash2.yaml`，`RAD_DF2_HEAD_ROWS=0`（patch 功能关闭，生产基线）。
+- 引擎 **PID 44324**（§374 A/B 后恢复；§375–§377 本轮纯文档/探针，无重编无重启），端口 **8099**，`/health` = `{"qwen4-unc":"resident"}`，**v2.12.0**，max_model_len 409600，`max_num_seqs=1`，yaml = `E:\software\radiance-qwen4\qwen4-unc.dflash2.yaml`，`RAD_DF2_HEAD_ROWS=0`（patch 功能关闭，生产基线）。
 - **注意**：本轮因 df2 patch 修改了 `rad_runtime.h`（RadBatch 576→584 bytes），全量重建了 kernel DLL（`build.ps1 -Flavor hip`）。旧的 libr3dmoe/librhc/libr3ahead/libr3dx 四个 DLL 不在当前 CMakeLists 中，已删除（它们是 12/23 的旧产物，保留会导致 ABI mismatch）。`pred_draft_test.cpp` 编译失败（`suffix.h` not found）是预先存在的问题，不影响引擎运行。
-- git main `a8c5adaf` 已推 origin（`github.com/zhuchiheng/Brilliance-gfx1100`）。
-- 本轮新 commit：`106dd353`（§372）+ `9b271ad7`（§373）+ `a8c5adaf`（HANDOVER §0 更新）。
+- git main `6127358b` 已推 origin（`github.com/zhuchiheng/Brilliance-gfx1100`）。
+- 本轮新 commit：`cabaf5f1`（§375 crimson §9 收口）+ `6e8bce07`（§376 hc 判负 + crimson §10）+ `6127358b`（§377 census + 靶锁 + 杠杆报告）。
 
 ---
 
@@ -93,7 +93,8 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 §344-§349 PR#52 修复 + 二/三/四轮扫描 + DFlash2 vs MTP-HC 通路对照 · §352-§357 五轮扫描收口 + skinny w4a8/logits_verify 证伪 + gemm_nt_q 横评 + lcz 八帖判决 + Brilliance Discussions ·
 §358 各引擎 roofline 对照 · §359-§360 全仓重扫（生态收敛到 drafter 接受率）+ 行动清单前三探针收口 ·
 §363-§365 ③ prediction 客户端生效（调研/传输落地/增益条件）· §366-§369 寻宝扫描五线（incoai 换 head 否决 / NariQ / w8a16h）·
-§370 C8 接受率线结案 · **§371 三线扫描收口 + §371 补三探针 · §372 ngram 读池低优先 · §373 KACQ 判负（本轮）**。
+§370 C8 接受率线结案 · §371 三线扫描收口 + §371 补三探针 · §372 ngram 读池低优先 · §373 KACQ 判负 ·
+§375 crimson §7 三项收口（B v2 靶=无 / mHC caveat / fused2h 机制全有）· §376 hc 线判负归档 · **§377 gemm_nt_q census + 靶锁 L2（本轮）**。
 定位：`Select-String -Pattern '^## §3'`（新节用 `## §NNN` 格式）。
 
 ## 5. 开放队列（§323 逐条复核后的真实状态）
