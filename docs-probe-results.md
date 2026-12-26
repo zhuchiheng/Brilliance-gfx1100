@@ -22258,3 +22258,19 @@ C8 原判（§293/§294）把 draft 深度自适应规则的阈值（stop 0.85 �
 **结论**：drafter head GEMM 虽然是独立 GEMM，N 维度从 248320 降到 131072（省约 47% GEMM 行数），但在单卡单序列 400K decode 场景下，精确耗时节省 <0.2%，远低于 3% 阈值。drafter head GEMM 在 decode step 总耗时中占比太小，不是性能瓶颈。§371 补的「第一性上界 ≥2.5%」在此配置下未兑现——上界假设每步都读完整 head 权重，但实际 head GEMM 占总步时比例远低于上界推算。
 
 **§371 补三探针全部收口**：(a) 低优先、(b) 判负、(c) 判负。
+
+## §375 2026-12-26 crimson §7 三项收口：B v2 靶=无 / mHC caveat 确认 / fused2h 机制全有（真差距 = hc 服务路径 launch 结构）
+
+### 触发
+用户 m02257「先做1和2核实，再做3评估」= crimson verdict doc（`docs/crimson-research-verdict-20261226.md`）§7 残余可动作项 1/2/3。三支子代理只读核实+评估：hc-kernel-probe（核实1）、graph-mhc-probe（核实2）、clifford-strata-eval（评估3），全未改仓库。归口全文 = crimson verdict doc **§9**（本节是锚点，不重述细节）。
+
+### 三项判决
+1. **核实 1 — hc down/up kernel 归属与重解码因子（B v2 K 分片靶）→ 靶 = 无。** 生产构建 gfx1100，libr4d 不构建（CMakeLists `^gfx12` 无匹配）；生产 hc kernel = **libr3d/r3dh_hc_read.hip**（不是 brief 指的 libr4d）。down/up 不是独立 GEMM——低秩门融在 hc_read/hc_write_read 家族，3 launch（normdec/down/upmix，row 注册 r3d_rows.cpp:5277/5283/5289）。**per-(K-slice, 列-tile) block 不是 per-row**：grid 不含 rows 因子，M≤16 全 ride 在同一 launch 的 block 内（MR 模板 + live 掩码 + `if (m>=rows) break`），每权重字节每 launch 只读一次 → 跨行重读因子 = 1（libgeneric gen_hc.hip:26 印证）。B v2 机制（K 分片 S=16、部分和 upmix PREB/dsum 内归约）已存在；B v1 的 4-6x 每行重解码无对应物（E4M3 非 trellis）。残留 12.3% = 每-launch 固定成本 + 争用延迟（3 launch、74/step、latency-bound、离带宽 floor 15-18x），存活杠杆 = §335 并排 loads（+0.9-1.7%）+ chain-head write（25/step 不可折），**不是 K 分片**。
+2. **核实 2 — dormant librhc/libr3dmoe graph 点名（mHC caveat）→ caveat 确认成立。** mHC/iHC/gate_mul = DS41/hyv4flash 族（arch/deepseek41/deepseek41.cpp:897/907、hyv4flash_common.h:602-792），qwen4 走 hc_write_read 族（qwen4_ktq.cpp:750-760），零 mhc_/ihc_/gate_mul 命中 ⇒ librhc 9 行里 6 行永久 dormant。§334 审计原文在 docs:20380-20382（**不是 brief 说的 §335**）。qwen4 graph 真正点名的只有：token-gate ×3（条件性，需 steering CV，生产 yaml 无 ⇒ dormant）+ gemm_nt_q_multi（已 live 但由 libr3d gemm_i8a8_multi_m16 服务，libr3dmoe 副本 PARKED）。libr3dmoe 唯一真增量 = moe_scatter_inv/moe_gather_inv 对（需 graph 设 mw.inv，qwen4_ktq.cpp:1970-1975 从不设）。14 行里实际可激活 ≤5。
+3. **评估 3 — Clifford fused2h + Strata STRATA_GR_LOADS 移植 → 机制全有，真差距 = 服务路径 launch 结构。** 归因更正：fused2h 是 **Strata-rdna3 PR #53**（不是 Clifford；Clifford clone grep 全零）。`<4>` = 每半 token 数（T=4 → 8-token 窗口）非「4 hc stream」；−40% 基线 = 他们已融合的 fused2<8>（72 blk）。三件机制（单 grid 融合 r4d_hc_bf16.hip:3320 hc_read_fused_kernel、满占用 129-328 blk > 144、并排 load WR prologue :1794-1810 邻域已测平）**我们全有**。真差距唯一：n=2048 E4M3 生产服务路径 = 3 launch（hc_write front + form G A' 68 blk + B3 64 blk），单 grid 形态被 RADIANCE_HC_G 默认值（G=1）+ !f8 门挡住；fork 的 hc_read_gw_fused_kernel（plugin:7635-7670，132 blk）缺 E4M3 实例化 = 唯一真移植件。候选 A（零代码 A/B：HC_G=0/1 × WPE）先行、D（WPE 1 行）随 A、B（gw_fused E4M3 实例化 ~1 天 0.1-0.3 ms/step）条件做、C（GR_LOADS）skip。分层：全在 r4d（gfx12 参考靶），生产 400K 走 libr3d，A11 判 HC_G 生产死开关——A/B 出正收益要映射 r3d 才有落点。
+
+### 交叉发现（三项指向同一处）
+核实 1 与评估 3 一致：**hc_write_read 的 12.3% 残留不是「重读/带宽」问题，而是「launch 结构」问题**——残留 = 每-launch 固定成本 + 争用延迟（核实1）；真差距 = 3 launch（68+64 blk、2 边界）vs 单 grid（132-328 blk、0 边界、B 提前读 W_up）（评估3）。hc 的优化空间在 **launch 结构**（单 grid 融合 + 满占用 + 并排 load），不在算术/分片。评估 3 的候选 A（RADIANCE_HC_G=0/1 A/B）恰好是量「单 grid vs 3 launch」差多少的免费实验。
+
+### 净判定 + 下一步
+crimson §7 残余项 1/2/3 全部收口：项 1 靶=无、项 2 caveat 确认、项 3 机制全有（真差距 = 服务路径 launch 结构）。**下一步 = 候选 A+D 零代码 A/B 会话**（RADIANCE_HC_G=0/1 × WPE (9,9)/(8,16) × M=1..16，--perfhc 钩子 r4d_selftest.cpp:51181），这是 fused2h 问题在我们 kernel 上的直接回答；不先跑它任何移植都是估。数字备注：12.3%×16.47 ms÷54.6 call ≈ 37 µs/call 与 docs:22115 的 68 µs/call 不自洽，取 12.3% 份额为准，µs/call 待 kbench 重测。

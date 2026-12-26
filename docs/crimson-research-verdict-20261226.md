@@ -102,9 +102,9 @@ Crimson 的短板：上下文/并发不够（只能 262144 ctx / 2 并发，达�
 
 ## §7 残余可动作项（排序）
 
-1. **核实 hc down/up 的 kernel 归属与重解码因子**（一次 profile/asm）：我们 hc 低秩门（lowrank=256）在 `hc_read_e4m3`/`hc_write_read_e4m3` 内部（fp8，非 IQR trellis；RESEARCH_fusions.md:18 的 computes 文本 = grouped_rmsnorm + low-rank gate sigmoid(mix_up@silu(mix_down@N/hc)) + mean）。是否每行重读 mix 权重、有无 K 分片机会——决定 B v2 机制在我们引擎有没有靶。**这是唯一能把 lcz 点5 落到我们身上的核实。**
-2. **核实 dormant librhc/libr3dmoe 是否被 qwen4 graph 点名**（§6 caveat 1）；若点名，激活做便宜 A/B（README：graph/binding 改动，无需重建）。预期增量小于 lcz 的 +4.6~11.7%（我们 hc 已融合）。
-3. **Clifford fused2h + Strata STRATA_GR_LOADS 移植评估**（:22115/:22165/:19162 已列）——比 lcz B v2 **更近的同构物**，直接对标 hc_write_read 12.3%（68 µs/call）。:22165 已把「hc fused2h（→hc_write_read 12.3%）」列为 #53 机制三件先行之一。
+1. **核实 hc down/up 的 kernel 归属与重解码因子**（一次 profile/asm）：我们 hc 低秩门（lowrank=256）在 `hc_read_e4m3`/`hc_write_read_e4m3` 内部（fp8，非 IQR trellis；RESEARCH_fusions.md:18 的 computes 文本 = grouped_rmsnorm + low-rank gate sigmoid(mix_up@silu(mix_down@N/hc)) + mean）。是否每行重读 mix 权重、有无 K 分片机会——决定 B v2 机制在我们引擎有没有靶。**这是唯一能把 lcz 点5 落到我们身上的核实。** → **收口 §9.1：靶 = 无**（生产 down/up 已是 B v2 结构，跨行重读因子已 =1）。
+2. **核实 dormant librhc/libr3dmoe 是否被 qwen4 graph 点名**（§6 caveat 1）；若点名，激活做便宜 A/B（README：graph/binding 改动，无需重建）。预期增量小于 lcz 的 +4.6~11.7%（我们 hc 已融合）。 → **收口 §9.2：mHC caveat 确认成立**（mHC/iHC/gate_mul = DS41/hyv4flash 族，qwen4 零发射；14 行里实际可激活 ≤5）。
+3. **Clifford fused2h + Strata STRATA_GR_LOADS 移植评估**（:22115/:22165/:19162 已列）——比 lcz B v2 **更近的同构物**，直接对标 hc_write_read 12.3%（68 µs/call）。:22165 已把「hc fused2h（→hc_write_read 12.3%）」列为 #53 机制三件先行之一。 → **收口 §9.3：三件机制我们全有；真差距 = n=2048 E4M3 生产服务路径还是 3 launch**（单 grid 形态被 RADIANCE_HC_G 默认值 + !f8 门挡住）。
 4. **C3 指令重写 = 判低优先**（§337-Q2 屋顶已答：延迟/gather 受限，无 8-13% 结构杠杆）。
 5. **整窗复用（点2）上货架**——等 verify 块变大（更好 drafter/容器；§342 五 :20693「一条未兑现顺风：moe_gemm_q M-无关 ⇒ 更大块 verify 在这台机器上更便宜（等容器）」）。
 
@@ -128,3 +128,55 @@ Crimson 的短板：上下文/并发不够（只能 262144 ctx / 2 并发，达�
 - **rdna3-fusions**：`E:\software\rdna3-fusions\{README.md, PLAN.md, research\RESEARCH_fusions.md, research\RESEARCH_hotpath.md, kernels\hc\hch_rows.cpp, kernels\hc\hch_mhc.hip}`。
 - **指令普查**：`E:\software\qwen4-vgpr-audit\analyze_moe_loops.py`（obj107_dis.txt；DECODE r4dchain 0x8c200 主点积环 loop 0x8fbd8..0x90540 = 327 条/unit；352 条变体含 global_load；419 条变体 v_dot4 130 = 双行）。
 - **指纹表**：`E:\software\radiance-qwen4\probe0-fingerprint\fp-moe-gemm-q.md`（moe_gemm_q_kernel 4134-4505 条总指令，MMA 32，VALU 1728-1984）。
+## §9 三项收口（2026-12-26 核实+评估，三支子代理只读）
+
+> §7 残余项 1/2/3 的收口。用户指令（m02257）「先做1和2核实，再做3评估」。三支子代理：hc-kernel-probe（核实1）、graph-mhc-probe（核实2）、clifford-strata-eval（评估3），全只读未改仓库。归口综合见 §9.4。
+
+### 9.1 核实 1 — hc down/up kernel 归属与重解码因子（B v2 K 分片靶）
+
+**判定：靶 = 无。** 我们的 hc down/up 已经是 B v2 的结构。
+
+- **前提修正**：生产构建 target = **gfx1100**，libr4d/libr4d_qwen4 不构建（libr4d/CMakeLists.txt:20-23 `^gfx12` 无匹配）。生产 hc kernel = **libr3d/r3dh_hc_read.hip**（libhalo/halo_hc_read.hip 是孪生）；libr4d/r4d_hc_bf16.hip = gfx12 参考实现 + 探针靶。
+- **down/up 不是独立 GEMM**：低秩门融在 hc_read/hc_write_read kernel 家族，横跨 3 launch：normdec（norm + 折入 write + inject）→ down（mix_down）→ upmix（silu + mix_up + sigmoid + mean）。row 注册 libr3d/r3d_rows.cpp:5277/5283/5289。
+- **per-(K-slice, 列-tile) block，不是 per-row**：grid 不含 rows 因子；M≤16 全 ride 在同一 launch 的 block 内（MR 模板 + live 掩码 + `if (m>=rows) break`）。每权重字节每 launch 只读一次 → **跨行重读因子 = 1**。libgeneric 印证 gen_hc.hip:26「Each W_up value a thread decodes serves sixteen rows」。
+- **B v2 机制已存在**：K 分片 = S=16（kHcfDecS），每 (K-slice, 列块) 权重只读一次、部分和由 upmix PREB/dsum kernel 内归约。B v1 的 4-6x 每行重解码无对应物（E4M3 非 trellis：解码 = hcf_codes16 寄存器内变换，每权重元素每 block 一次、被全部行共享）。
+- **残留 12.3% 的真身**：每-launch 固定成本 + 争用延迟（3 launch、74/step、latency-bound、离带宽 floor 15-18x）。存活杠杆 = §335 并排 loads（+0.9-1.7%，measure）+ chain-head write（25/step 结构不可折），**不是 K 分片**。
+
+### 9.2 核实 2 — dormant librhc/libr3dmoe graph 点名（mHC 族 caveat）
+
+**判定：mHC caveat 确认成立；14 行里对 qwen4 实际可激活 ≤5。**
+
+- **mHC 族 = 另一族**：`mhc_*`/`iHC`/`gate_mul` 是 DS41/hyv4flash 的 op 族（发射点 arch/deepseek41/deepseek41.cpp:897/907、hyv4flash_common.h:602-792）。qwen4 走 `hc_write_read`/`gather_hc_write_read` 族（qwen4_ktq.cpp:750-760），零 mhc_/ihc_/gate_mul 命中 ⇒ librhc 9 行里 6 行永久 dormant。§334 审计原文（docs-probe-results.md:20380-20382，**注意不是 brief 说的 §335**）确认。附加发现：libr3d 自己已有 mHC 行（r3d_rows.cpp:5565-5588）⇒ 即便对 DS41，rdna3-fusions mHC 行也只是副本。
+- **qwen4 graph 真正点名的只有两类**：
+  1. **token-gate stretch ×3**（hc_token_gate_eval/add/cast_tgate_add，librhc）——条件性点名：仅当 control vector 带 token_gates 加载（OpenCast steering）才发出。生产 yaml 无 control-vector ⇒ 运行时 dormant。且 libr3d 无此三行，今天由 opencast/libavx/libref 服务 ⇒ librhc 副本非新能力。
+  2. **gemm_nt_q_multi**（libr3dmoe）——已 live（dflash2 K+V/Q+K+V、qsa Q+K+V，ktq_fuse.h:50-53 默认 ON），但由 libr3d 自己的 gemm_i8a8_multi_m16 行服务（prio 50），libr3dmoe 副本 PARKED。§343 census 实测 24 节点，判「早已融合在烧」。
+- **libr3dmoe 唯一真增量**：moe_scatter_inv/moe_gather_inv 对（arch 有 hook rad_block_moe_q_ktq.h:1697/2601 但 qwen4 MoE wire qwen4_ktq.cpp:1970-1975 从不设 mw.inv ⇒ 落 unfused）。激活 = graph 声明 b_inv + 设 mw.inv。
+- **时效差**：§334（12-23）判「libr3dmoe 4 行全 miss」对 gemm_nt_q_multi 已过时（dflash2/qsa fusion 后进图默认 ON），但服务行是 libr3d ⇒「repoint 收益=0」仍成立，理由变成「点名了但 libr3d 已服务」。
+
+### 9.3 评估 3 — Clifford fused2h + Strata STRATA_GR_LOADS 移植
+
+**判定：三件机制（单 grid 融合、满占用、并排 load）我们全有；真差距 = n=2048 E4M3 生产服务路径还是 3 launch。**
+
+- **归因更正**：fused2h 不是 Clifford 的，是 **Strata-rdna3 PR #53**（lcz/TheRainstorm，rdna_gr.cu）。Clifford clone grep fused2h/rdna_gr/gather_reduce 全零。`<4>` = 每半 token 数（T=4 → 8-token 窗口），不是「4 个 hc stream」；HC=4 是 grid 独立因子。−40% 基线 = 他们自己已融合的 fused2<8>（72 blk），不是「未融合 hc 27.8%」。
+- **fused2h 三件机制我们全有**：
+  1. 单 grid 融合：我们早就是单 grid A+B（r4d_hc_bf16.hip:3320-3322 hc_read_fused_kernel，ticket barrier，bit-identical to two launches）。
+  2. 满占用：我们 fused kernel grid = 129-328 blk（rows=1→129，rows=8→328）≥ 他们 144。
+  3. 并排 load：WR 预载 prologue（:1794-1810「every load issued at once」），且邻域变体（更宽/更深 prefetch）已测无增益（:1791-1793）。
+- **真差距（唯一）**：n=2048 E4M3 生产服务路径 = 3 launch（hc_write front + form G A' 68 blk + B3 64 blk），单 grid 形态（fused kernel / gw_fused kernel）被 RADIANCE_HC_G 默认值（G=1）和 !f8 门挡在外面。fork 写过 hc_read_gw_fused_kernel（plugin:7635-7670，132 blk 一 grid）但门 = RADIANCE_HC_GW_FUSE=1（默认 off）&& !f8（只 bf16），主 copy 无此 kernel ⇒ **E4M3 实例化缺失 = 唯一真移植件**。
+- **候选排序**：
+  - **A（零代码 A/B，先做）**：RADIANCE_HC_G=0/1 × WPE (9,9)/(8,16) × M=1..16 跑 rad-kbench + selftest。G=0 → fused kernel 服务（1 launch、WR-fold、129-328 blk），但 d/x 字节变 → 要过哈希门禁。难度极低（env）。
+  - **D（WPE A/B）**：1 行 × 几组，随 A 一起跑。
+  - **B（gw_fused E4M3 实例化）= 真移植件，条件做**：A'+B3 一 grid（132 blk），bodies 不动 → 字节保持；3→2 launch + B/A 重叠。~1 天（含 kbench 417/417 + 哈希门禁 + 8K/800tok 中位）。预期 0.1-0.3 ms/step（12.3% × 5-15%）。
+  - **C（GR_LOADS）= skip**：机制已在 WR prologue，邻域测平。
+- **分层提醒**：以上全在 r4d（gfx12 参考/探针靶）。生产 400K 走 libr3d r3dh_hc_read.hip:2077（write 折进 normdec、3 launch）。A11 判 RADIANCE_HC_G 在生产是死开关。若 A/B 出正收益，生产侧要把同款「单 grid A+B / write-fold」映射到 r3d 才有 12.3% 的实际落点。
+- **数字备注**：12.3% × 16.47 ms = 2.03 ms/step ÷ 54.6 call ≈ 37 µs/call，与 docs:22115 的 68 µs/call 对不上（68×54.6=3.7ms=22.5%）——两个记录数字不自洽，取 12.3% 份额为准，µs/call 待 kbench 重测。
+
+### 9.4 交叉发现 + 净判定（三项指向同一处）
+
+核实 1 和评估 3 指向同一个东西——**hc_write_read 的 12.3% 残留不是「重读/带宽」问题，而是「launch 结构」问题**：
+- 核实 1：残留 = 每-launch 固定成本 + 争用延迟，存活杠杆 = 并排 loads + chain-head write，**不是 K 分片**。
+- 评估 3：真差距 = 3 launch（68+64 blk、2 边界）vs 单 grid（132-328 blk、0 边界、B 提前读 W_up）。
+
+两者一致：hc 的优化空间在 **launch 结构**（单 grid 融合 + 满占用 + 并排 load），不在算术/分片。评估 3 的候选 A（RADIANCE_HC_G=0/1 A/B）恰好就是量「单 grid vs 3 launch」差多少的免费实验——这跟核实 1 的「存活杠杆」和评估 3 的「真差距」是同一个问题。
+
+**净判定**：crimson §7 残余项 1/2/3 全部收口。项 1（B v2 K 分片）靶=无；项 2（mHC caveat）确认；项 3（fused2h 移植）机制全有，真差距 = 服务路径 launch 结构，零代码 A/B（候选 A+D）先行量清，字节保持移植件（候选 B）条件做。**下一步 = 候选 A+D 的零代码 A/B 会话**（RADIANCE_HC_G=0/1 × WPE × M=1..16），这是 fused2h 问题在我们 kernel 上的直接回答。
