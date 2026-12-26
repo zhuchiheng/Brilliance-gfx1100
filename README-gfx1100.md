@@ -473,7 +473,7 @@ gate. Link utilization at 256K rose 48% → 65% of the measured 3.85 GB/s ceilin
 residual is the depth-1-per-Ctx pipe the upstream contract hardcodes (one in-flight
 list), and the wire lower bound itself (157.2 GiB = 168.8 GB ÷ 3.85 ≈ 43.8 s). Killing
 the quadratic *volume* — Strata's residency-map/resolve-on-demand design — remains the
-real second-phase fix, recorded in `docs-xp-shim-plan.md`.
+real second-phase fix, recorded in `docs/xp-shim-plan.md`.
 
 The earlier bullets remain the history of the diagnosis; where this section says the
 fix belongs upstream, as of 2026-12-11 it lives here instead.

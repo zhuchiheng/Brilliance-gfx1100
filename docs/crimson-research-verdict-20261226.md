@@ -193,4 +193,4 @@ Crimson 的短板：上下文/并发不够（只能 262144 ctx / 2 并发，达�
 
 **判决**：hc 线三轴全闭（算术/分片 §9.1、并排 load r3d WR prologue 已消费、launch 轴上界 ≤1.8% 贴近噪声底）。**重开条件**：更大杠杆枯干且愿花 1-2 天 → r3d 单 grid hc kernel 原型（normdec+down+upmix 一 grid，素材 r3dh_hc_read.hip:2077-2163），8K/800tok A/B，≥3% 移植 / <3% 终判负。
 
-**转线**：moe_gemm_q 24.0% + gemm_nt_q 21.3% = 45.3%。开放杠杆归口中（moe-gemm-probe 子代理 → tmp-moe-gemm-levers.md）：NT loads / Strata PR #53 四件 / #35740 graph 复用 / Q4_K down 单发射。判决见 §377。
+**转线**：moe_gemm_q 24.0% + gemm_nt_q 21.3% = 45.3%。开放杠杆归口中（moe-gemm-probe 子代理 → docs/moe-gemm-levers.md）：NT loads / Strata PR #53 四件 / #35740 graph 复用 / Q4_K down 单发射。判决见 §377。
