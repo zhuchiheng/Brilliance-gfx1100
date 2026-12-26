@@ -21936,3 +21936,156 @@ incoai 的 model card 写明：它从 `RadixArk/Qwen4-35B-A3B-Dflash2` 出发、
 
 - `df2-incoai.rad`（40.2 GB）按用户指示删除；B 臂的 yaml / 启动 bat / pid / err log 一并清理。
 - `incoai-dflash2\`（753.7 MB safetensors）保留，重测不必再下。
+
+## §368b 宝石⑥「NariQ 线 + trellis 生态」判决（2026-12-26 凌晨，web 取证，纯查零构建）
+
+来源：lcz t4179（P100-Strata-Special-Kernels）里出现的「Qwen4 **NariQ** 154.5 tok/s（新量化档名）」追问到底。全部 unconfirmed static/第三方数字，无本机复测。
+
+### NariQ 本体（nari-labs，12-22 更新）
+- `nari-labs/Qwen4-35B-A3B-NariQ-GGUF`：**trellis 量化（QTIP 系 arXiv 2406.11235）校准在 coding-agent 轨迹 + 通用文本**，2.51 bits/权重，全部 40 层 + 专家留 GPU；文件 = 11.86 GB 主 GGUF（10.84 VRAM + BF16 输入嵌入在 RAM）+ **21.76 GB Q8 Engram（N-gram 查找表在 RAM）**。宣称「五基准均在 BF16 抽样噪声内」：DeepSWE 59.29 vs BF16 61.06、TB2.1 **84.26 vs 81.48**、AIME 92.92 vs 94.17、GPQA 84.47 vs 85.73、MGSM 92.44 vs 92.36。**84% 减重**的说法只算 GPU 权重面。
+- 配套 `nari-labs/nari-llama.cpp` fork（★74，12-22，fork=True）：跑 NariQ + Qwen3.8-27B（3.0/2.5/2.0 bpw）+ 标准 GGUF；另有 **SealKV**（前 128 + 近期 token BF16，旧 KV 4-bit 重拟合 scale）与 12 GiB VRAM cap 下 128K 的 profile。Quickstart 只测 NVIDIA（cc 8.6/8.9/9.0），**RDNA3 路径无官方支持**。
+- **对照我们的账**：NariQ 35B = 2.51 bpw + Engram-RAM；我们生产 IQ4R-V4 u4 = 同族 trellis（libquant `codes=u1..u8`）的 4-bit 档 + 208 GiB ngram 表全驻留方案的另一半。它的价值在**校准配方**（coding-agent 轨迹语料 + 逐层敏感性/healing，README 明说），不在格式——格式我们本仓就有，且 §337 已判 u4 是 24GB 卡容量下的速度地板。154.5 tok/s 是 **P100** 的账，不可对标本机 225-260。
+
+### 生态判决表（trellis 周边，全部判「观察/不搬」除非注明）
+| 仓库 | 判决 | 理由 |
+|---|---|---|
+| `Morrowmake/fitq`（★185，12-25 仍推） | **值得跟踪** | 「开放、引擎无关 trellis 权重格式」（分片 safetensors，0.5-? bpw，direct INT8）+ CUDA/ROCm/Metal 量化器（敏感性分配、personalization、+0B healing）。ROCm 在列 + 格式开放 = 唯一可能长出 gfx11 消费端的公共格式；现在没有我们的树消费它。 |
+| `ShinMegamiBoson/lookatmyquant`（★1538，12-24） | 观察 | MLX/Swift+CUDA 的 trellis 编译器，Apple 优先，无 RDNA3。 |
+| `RobTand/tessera`（★2，12-17） | 观察 | trellis 直接重建到 NVFP4/FP8/BF16 硬件原生计算 + 声明 RDNA4/Metal4 后端——思路（trellis→硬件码本直映）与 §337「u4 到地板」互补，仓库太嫩。 |
+| `cnygaard/glq`（★8，12-22） | 观察 | lattice+trellis 2-? bpw，fused CUDA tensor-core on vLLM；无 HIP。 |
+| `MuThetaLabs/mih`（12-19） | 不搬 | table-free trellis（CUDA/Metal/Lean4），无 HIP。 |
+| `loowr/trellis-llm`（12-25） | 不搬 | Zero-LUT trellis 打的是 **CPU 内存墙**，不是我们的 HBM/延迟画像。 |
+| `Filters83/nariq-hip-rdna4`（★2，11-29） | 记录 | NariQ 上 RDNA4 HIP/ROCm Windows 的 llama.cpp 非官方 fork——证明 NariQ 有人往 AMD 推，但目标 gfx12 系，非本机 gfx1100。 |
+| `lex4-dev/lex4`（12-21） | 记录 | 自称 sub-4-bit 引擎（Blackwell SM121a + NVMe O_DIRECT 分页）——「边生成边还显存」同族思路第 N 例，硬件不匹配。 |
+| `Tvene88/glm53-flash-apex-fold` | 不搬 | 单 5090 跑 abliterated GLM-5.3-Flash 320B（混合 3/2-bit trellis 专家），容量路线是另一张卡。 |
+| `Badrodro/llm-4bit-quant-formats`（12-02） | 参考 | 4-bit 格式横评（NVFP4/MXFP4/INT4/Lloyd-Max/trellis）——trellis 赢质量的公开对照之一，可引。 |
+| `StephenGenusa/PT-NL-FQ-Quantizer`（★0，12-19） | 不搬 | 个人 sub-3-bit 聚合工具包（Ternary/NariQ/FITQ + 事实加固），作者同日还 fork 了 OBLITERATUS/llm.asm/Strata——同人多仓库杂烩，无独立价值。 |
+| `MouseWurX/WickTrim`（★1，12-25 活跃） | 观察 | 「把模型修到**精确文件体积**」的 GGUF 封装器，叠 NariQ/YAQA/GSQ-RCO/GPTQ——若哪天要卡 24GB 体积预算，它是现成工具链，暂不动。 |
+
+### 结论
+1. **NariQ 不构成本机替代品**：格式=我们已有的 trellis 低 bit 档；它的差异化（coding-agent 轨迹校准、逐层敏感性、2.5 bpw 配 Engram-RAM）若要吃，等于自造一档新容器（铁律负二 + 周计工程），且其官方跑法连 gfx1100 都没有。现役 IQ4R-V4@225 的账没被动摇。
+2. 本轮净收获是**格式生态位图**：开放引擎无关 trellis 格式（fitq）、trellis→硬件原生码直映（tessera）、精确体积封装（WickTrim）三条线各记一个跟踪点。
+3. lcz 六帖判决（t4178-4183）：Venus-125B（同构换权重，本机跑不起 Q4，等小量化档）、IQ2X 负面对照（印证 §356 三源「2bit 真伤」）、Kaggle 双 T4 帖（数值与本机 262K/35B 账全部自洽，可作外部背书引用）、MBufo（KV Q8/Q4 分块 + 自适应旋转 = 我们 i8/i4r + 旋转菜单的同型外部先例，LPDDR 不可对标）、P100 帖（专家缓存卸载 = nicejunjie 全驻留论的反向确认）、EPYC 帖（跨代 P2P 与 t4170 判负同向）。
+
+## §369 宝石④ `w8a16h` 无损激活 shared-down：ABBA 判决 —— 采用则 −5.3%，宝石④ 关闭（2026-12-26 上午）
+
+上游 Strata PR#53（61b4cbd0）把 shared-expert down 的**激活侧**从 Q8_1 码换成内核内 f16 积。本树忠实移植为
+新 dtype `w8a16h`（h = Hadamard 基，与 `i8a8h` 对齐），分支 `exp/pr53-roofline-20261226`，27 文件 +669/−28。
+**结论：flag 默认 OFF；代码留作 opt-in。宝石④ 关闭。**
+
+### 落地形态（已进二进制，全部 opt-in）
+
+- 权重一点不动：容器原样 i8 码 + 每 (row, 128K) 一个 bf16 scale、transform=fwht128。
+- 生产者 `gated_had_quant_i8g_g128_bf16`（`r3dh_gated_quant.hip`）多写一路 `rot_f16`：FWHT 之后、量化之前的
+  寄存器值一次 RTNE 收窄到 f16。码对与 scale 逐字节不变，其它消费者零影响。
+- down 走 libhalo 现成 `halo_gemm_wa16_nt_m64.hip`（W8Policy 臂），kernel 体零改动，只挂行 + 钩子。
+- 行 `gemm_nt_q_w8a16h_m64`（`libr3d/r3d_i8_gemm_rows.h:133-152`）：dtype w8a16h、group 128、M 1..2048、
+  K%128、N%16；layout/relayout 走 `kernelcommon/rad_gpu_layout.h` 的 `w8h_*`（scale dword 低半 f16(scale)、
+  高半 f16(-(1024+128))，与 kernel 的 `nz` 读法逐位对齐；bf16→f16 收窄的次正规区不可达，见 §368 记录）。
+- 架构开关 `MoeQ::Config::shared_down_lossless`（env `RADIANCE_SHARED_DOWN_LOSSLESS=1`）；打开时
+  `arch/common/rad_block_moe_q.h:2603,2611` 的两处 gate_up epilogue 折叠被抑制（折叠只写码对，会让 f16 平面变旧），
+  代价是每层多一条独立 gated 行。
+
+### 先修的硬墙：双声明存储形态冲突（brief 未预见的引擎不变量）
+
+第一次 ON 臂**起不来**，declare 阶段退出：
+
+    E declare: weight 'blk.N.ffn_down_shexp.weight' is wanted in two stored forms:
+      'r4d.i8h.w.frag64' by gemm_nt_q_i8a8_halo_m16 and 'r4d.w8a16.frag.g128' by gemm_nt_q_w8a16h_m64.
+      A weight is stored once. ... a kernel that relayouts has to cover the whole range or none of it
+
+即「同一权重面不能被两个不同 relayout tag 的 kernel 同时声明」。按引擎自己给的合规形状（cover the whole range）修：
+
+- 行的 M 上限从 64 提到 2048；
+- 入口自己按 kernel 的 m 上限切片（`libhalo/halo_gemm_wa16_nt_m64.hip:432-446`，与 w5_dispatch 同法），
+  于是**一种存储形态服务所有行带**，i8a8h 回退臂根本不再声明。
+- 不需要写新的 WPolicy（原评估里那条「大幅 kernel 工程」路径被这一手绕开）。
+
+### 静态门 + 数值门（已过）
+
+| 门 | 结果 |
+|---|---|
+| `rad-kbench --op gemm_nt_q` | **417/417**，worst rel_l2 3.442e-03（w8a16h 行计入 skipped：libref 没有 f16-激活 w8 的 oracle 配方） |
+| relayout 契约 `tests/relayout_parity_test.cpp` | 接受 i8+bf16/g128/fwht128；拒绝 f16-scale无旋转、group64、无旋转编码；两路 relayout 字节一致 |
+| A 侧误差 `w8a16h_a_side_error_f16_vs_i8` | f16 臂 rel-L2 **2.07e-4** vs i8 臂 **6.2e-3**，约 **30×** 余量（门槛 2×），三种激活形态（gauss / t4 重尾 / 2% 离群通道）几乎同值 —— f16 误差是网格局部的、与 scale 无关 |
+| 构建 | `libr3d.dll` 8:47:44；arch 是独立插件 `radiance_home\architectures\qwen4exp_fp8.dll` **9:11:21** 晚于最后 arch 源改动（`rad_block_moe_q.h` 9:09:00），ninja 对 exe 与插件均无待编 |
+
+### det-check 8K（gen 800，3 fixed + 3 nonce / 臂）
+
+| 臂 | decode tok/s（fixed / nonce） | 哈希 | 长度 |
+|---|---|---|---|
+| OFF | 533.9（512.7-533.9）/ 532.1（531.4-532.1） | `782BD37FD282D7C7` ×6 | 3821 |
+| ON | 530.9（516.4-530.9）/ 514.4（502.8-514.4） | `782BD37FD282D7C7` ×6 | 3821 |
+
+**两臂输出逐字节相同**（同哈希同长度、各 6 发全同）—— 更准的激活不改变这个 prompt 的 argmax 轨迹。
+代价只有速度：fixed 持平（−0.6%），nonce −3.3%（单臂单次，落在 ±1% 噪声上沿附近，不作判据）。
+
+### exp29 400K ABBA（生产配置，128 token 生成，语料切片刻意钉死）
+
+| 序 | 臂 | MEDIAN tok/s | ms/step | tok/step | acc | draft_n / acc_n |
+|---|---|---|---|---|---|---|
+| 1 | OFF | 188.5 | 15.79 | 2.98 | 30.7% | 280 / 86 |
+| 2 | ON | 176.7 | 16.10 | 2.84 | 28.2% | 294 / 83 |
+| 3 | ON | 179.6 | 15.84 | 2.84 | 28.2% | 294 / 83 |
+| 4 | OFF | 187.6 | 15.87 | 2.98 | 30.7% | 280 / 86 |
+
+- OFF 两发均值 **188.05**，ON 两发均值 **178.15** → **−5.3%**。
+- 臂内散布：OFF 0.5%（188.5 / 187.6），ON 1.6%（176.7 / 179.6）；臂间 5.3% ≈ 较大臂内散布的 3 倍。
+- 每个臂两次会话的 draft_n / acc_n **逐值相同** → 给定同一语料切片是确定性的，差异不是采样噪声。
+- ms/step：OFF 15.83（15.79/15.87）→ ON 15.97（16.10/15.84），**+0.9%**（折叠抑制 + f16 A 侧 2 B/token）。
+
+### 判决：宝石④ 关闭
+
+1. **损失的机制是接受率，不是 kernel。** 30.7% → 28.2%（−2.5 pp），drafter 提名反而 +5%（280 → 294）、被接受数
+   83 vs 86 持平略降。数值上更「准」的主干改变了 drafter 的提名分布，却换不来更多被接受的 token —— 这是
+   winner-take-all decode 下「更准的激活」的固有折价。tok/s 分解自洽：2.84/2.98 = −4.7%，再叠 +0.9% 步耗。
+2. **质量侧无可测收益。** 8K det-check 两臂输出逐字节相同；A 侧 30× 精度余量在 decode 里换不到任何东西。
+3. **不采用。** flag 默认 OFF（off 路径与改前逐字节一致，哈希门未动），代码留分支作 opt-in；
+   余量回到唯一还真在动的杠杆 —— 接受率（C8）。与 §367（incoai DFlash2 换 head：acc −2.7 pp / decode −6.6%）
+   同型：本机 decode 的账已经不在数值精度、也不在 kernel 时间上。
+4. **未做的验证**：w8a16h 行没有 libref oracle，逐 launch 正确性只由 A 侧 host 测试与引擎哈希门覆盖；
+   若将来真要用这一行，先补 oracle 再谈。
+
+### 两条副作用记录（与宝石④ 无关，但会再踩）
+
+- **`radiance.exe` 的 mtime 不能给 arch 改动定年**：每个架构是独立插件 DLL
+  （`radiance_home\architectures\qwen4exp_fp8.dll`）。判「二进制是否含某次 arch 改动」要看插件 DLL 的 mtime
+  对最后 arch 源改动，并用 `ninja -n` 双目标确认无待编。本轮就是靠这一条把 10:07 那次 ON 臂的证据链救回来的。
+- **全量构建有既有坏目标**：`tests/pred_draft_test.cpp:5` `#include "suffix.h"` 找不到（头文件在
+  `core/sched/suffix.h`），来自 commit 3ea2ebf（prediction 作为 draft 材料）。整树 ninja 会在这里 exit 1；
+  只编 `bin/radiance.exe` 与 `radiance_home/kernels/libr3d.dll` 不受影响。修复待办：补 include 路径。
+
+## §370 C8 接受率线结案：`draft-depth-stop` / `load_from` 在生产口径（temp=0）是空旋钮，C8 关闭（2026-12-26 中午）
+
+C8 原判（§293/§294）把 draft 深度自适应规则的阈值（stop 0.85 未扫；load_from 默认 5，max-num-seqs=1 下判永不触发）留作未测。今天在 400K 生产配置上实测，结论：**对生产口径（temp=0）无用，C8 关闭**。
+
+### 实测（8099，生产配置 w8a16h OFF；同一语料切片，400,444 token prompt，prefix cache 397,312）
+
+**贪心（temperature=0，生产评测口径，128 token，每档 3 发）**：stop 取 0.95 / 0.85（默认）/ 0.70 / 0.55 / 0.40 / 0.30；每档经 `POST /admin/reload?warm=only` 热改并回报（`engine`: `draft-depth-stop 0.85 -> X`）。六档 18 发**逐值完全相同**：
+
+| stop | tok/s | ms/step | tok/step | acc | draft_n / acc_n | drafts/step | pos 行（每发相同） |
+|---|---|---|---|---|---|---|---|
+| 0.95 / 0.85 / 0.70 / 0.55 / 0.40 / 0.30（全部相同） | 179.8-183.0 | 16.26-16.56 | 2.98 | 30.7% | 280 / 86 | 6.51 | pos 0:43/72% 1:31/58% 2:17/76% 3:12/75% 4:9/78% 5:7/86% 6:6/33% |
+
+**`load_from=1` 没有单独测**：扫描时读代码确认它对贪心行同样不生效（机制见下），stop 与 load 走的是同一条 lawless 短路。
+
+**机制（代码核实）**：temp=0 的请求行 `couple_draw_stage_[i].mode != 1` → `row.lawless = true`（core/engine_draft.cpp:1509-1514, 1552-1555）；`draft_depth_block_stop`（core/sched/draft_depth.h:626-642）对 lawless 直接返回 `c.lawless`；block drafter 下 `depth_cfg_.lawless = depth_cfg_.max`（core/engine_draft.cpp:228-230，即 §313 放宽后的 7）；`draft_depth_block_load`（draft_depth.h:685-697）与 `draft_depth_select`（:322-329）也跳过 lawless 行。⇒ 贪心请求恒定验证 7 个 draft，adaptive 的 stop / load 规则根本不参与决策。
+
+**顺带测采样行（temp=0.7 + top_p=0.8，每档 2 发，同 prompt）**：stop 才真正生效。
+
+| stop | tok/s（两发） | tok/step | drafts/step |
+|---|---|---|---|
+| 0.85 | 255.2 / 121.2 | 4.13 / 1.68 | 3.52 / 1.36 |
+| 0.45 | 256.7 / 255.0 | 4.00 / 4.00 | 3.84 / 3.97 |
+| 0.30 | 194.4 / 197.2 | 2.98 / 3.05 | 3.44 / 3.52 |
+
+采样结果两发内波动大（不足以定最优），且不是生产评测口径，仅记录、不作采用依据。
+
+**唯一还能影响贪心深度的旋钮**：`--draft-depth-lawless N`（或 env `RADIANCE_DF2_LAWLESS=N`）把验证深度从 7 截短；它不在 warm key 白名单（core/fleet/config.cpp:1837-1846）→ 改值须重启（每档 13 s 加载 + 约 116 s 400K 预填充）。未测，不属 C8。
+
+### 判决：C8 关闭（生产口径无益）
+
+1. 自适应深度规则（stop / load）在 temp=0 下不参与任何决策，扫与不扫无差别；`load_from` 同理。
+2. 贪心口径仅剩「截短 lawless 深度」一条，它要在接受率和验证成本之间重新做 ABBA（实测每步 6.51 drafts、acc 30.7%、2.98 tok/step，截短必然少收 token），不是配置能白送的。
+3. §293/§294 的 C7/C8 至此全闭合；余量回到最后一条确定有效的杠杆：accept 率（drafter 已判负 §367）或语料。
+4. 现场：实验时临时加的 `operator-key-env` 配置行已从生产 yaml 移除（原件备份 tmp-yaml-pre-opkey.bak，字节一致），引擎经计划任务重启回干净生产配置。

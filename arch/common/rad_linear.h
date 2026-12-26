@@ -74,6 +74,24 @@ struct ActQ {
      * producer), so only a weight stored rotated (LinearQ at i8a8h) reads them, and it declares
      * no quantiser of its own. Set by the model with q8_fed. */
     bool    q8_rot = false;
+    /* The f16 plane of ROTATED values [rows, n]: a gated quantiser fed by an int8 trunk holds
+     * every row's rotated vector in registers before it quantises, and the shared expert's
+     * lossless down GEMM (gemm_nt_q dtype w8a16h) reads that plane instead of the quantised pair,
+     * which drops the activation quantiser's error from the one arm whose weight stays int8.
+     * Port of upstream 61b4cbd0's in-kernel f16 activation, kept opt-in: set only under
+     * MoeQ::Config::shared_down_lossless. The model declares the buffer beside the pair;
+     * GateQuant adds it to the fused gated row's writes and issues it (GateQuant::rot_bound).
+     * The pair stays written as today: the plane is an extra output, and a consumer whose kernel
+     * library has no w8a16h row keeps reading q8/s8 (LinearQ::down_a16 says which was served). */
+    rad_buf rot = 0;
+    /* Set with `rot`, before declare: an int8 linear reading this activation declares its GEMM at
+     * the named dtype -- "w8a16h", whose stored weight form (the f16 wave matrix's fragment order,
+     * relaid from the same rotated container encoding) differs from i8a8h's by permutation only.
+     * The down then reads `rot` as its activation and no activation scale, so the quantiser's
+     * error is gone from the one arm whose weight stays int8. Without this line the consumer's
+     * weight would be relaid to the i8a8h form and this row, demanding its own, could never
+     * resolve. Null: every int8 linear declares i8a8/i8a8h exactly as before. */
+    const char* down_dtype = nullptr;
 
     /* The code pair the producer writes: int8 when the model fed it, E4M3 otherwise. */
     rad_buf cq() const { return q8_fed ? q8 : q; }
@@ -783,6 +801,11 @@ struct GateQuant {
      * over a 16k prefill). Left out of the write list, not just passed absent, so the plan is
      * accurate. */
     bool   want_x = true;
+    /* True when the declared fused rotated-int8 gated row also writes ActQ::rot, the rotated f16
+     * plane (MoeQ's lossless shared down). Only the gated_had_quant_i8g path sets it: that row is
+     * the sole producer of the rot_f16 operand. With it false, declare and step reference act.rot
+     * nowhere and issue the same operands as before, so every other quantiser is untouched. */
+    bool   rot_bound = false;
     /* The output width; `gate_up` is 2n wide. */
     int64_t n = 0;
     /* `silu_mul` into the bf16 plane alone, for a model whose linears are bf16 (Geom::w_bf16). */
@@ -836,6 +859,7 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
                                  bool bf16_out, bool rot, double limit, bool step, double alpha) {
     a = act;
     want_x = bf16_out;
+    rot_bound = false;
     op_quant = 0;
     this->n = n;
     /* bf16 linears and `silu_only` read the product itself: `silu_mul` into the bf16 plane only,
@@ -1134,6 +1158,16 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
     const rad_buf wr[3] = { a.cq(), a.cs(), a.x };
     rad_op_reads (b, op, &gate_up, 1);
     rad_op_writes(b, op, wr, want_x ? 3 : 2);
+    /* The lossless shared down (MoeQ::Config::shared_down_lossless): the same launch also stores
+     * the rotated vector, before any quantisation touches it, into the f16 plane the w8a16h down
+     * GEMM reads as its activation. Only the rotated-int8 path has that operand; the codes pair
+     * stays written either way, so the plane is an extra output and the default path — with
+     * ActQ::rot undeclared — is byte-identical. */
+    if (a.rot && hi8) {
+        const rad_buf wr_rot[1] = { a.rot };
+        rad_op_writes(b, op, wr_rot, 1);
+        rot_bound = true;
+    }
     return RAD_OK;
 }
 
@@ -1192,10 +1226,19 @@ inline void GateQuant::step(RadCtx* c, rad_buf gate_up, int64_t T, int64_t r0,
                         brow_slice(a.cs(), r0, rows, n / a.cg()));
         return;
     }
-    RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, 2 * n),
-                brow_slice(a.cq(), r0, rows, n),
-                brow_slice(a.cs(), r0, rows, n / a.cg()),
-                want_x ? brow_slice(a.x, r0, rows, n) : RAD_NONE);
+    /* rot_bound (declare): the fused row's fifth operand is the rot_f16 plane; unbound the issue
+     * is the four-operand call, byte-identical to before. */
+    if (rot_bound)
+        RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, 2 * n),
+                    brow_slice(a.cq(), r0, rows, n),
+                    brow_slice(a.cs(), r0, rows, n / a.cg()),
+                    want_x ? brow_slice(a.x, r0, rows, n) : RAD_NONE,
+                    brow_slice(a.rot, r0, rows, n));
+    else
+        RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, 2 * n),
+                    brow_slice(a.cq(), r0, rows, n),
+                    brow_slice(a.cs(), r0, rows, n / a.cg()),
+                    want_x ? brow_slice(a.x, r0, rows, n) : RAD_NONE);
 }
 
 /* A linear's stacked row parts (RadWeightDecl::row_parts) in weight rows (`w`) and in the rows of
@@ -1261,6 +1304,11 @@ struct LinearQ {
     /* With i8_rot: an IQR weight (libr4d's r4d_iqr.h), whose codes decode where they are read: a
      * u6 code under a zero, a table, a grid or a trellis. Read from the weight's encoding. */
     bool       iqr = false;
+    /* The int8 GEMM was declared at the input's `down_dtype` instead of i8a8: the f16 wave matrix
+     * reads the input's rotated f16 plane (`ActQ::rot`) and no activation scale, one operand where
+     * i8a8h takes the code pair. Set by declare() when it resolved; step() issues the plane, and
+     * the pair keeps being written -- a step whose rows the row does not reach reads them. */
+    bool       down_a16 = false;
     /* A 4-bit weight with a zero point and no rotation (linear_is_w4): the int4 W4A16 releases.
      * At or below `w4_split` rows the w4a16_asym GEMM `op` reads the input's bf16 plane and
      * narrows it on load; above it `op_q` quantises it to int8 with a scale per (row, 128)
@@ -2076,6 +2124,21 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
                                   a.q8, a.s8);
         const char* qdt = asym ? (enc.plane[0].dtype == RAD_U5 ? "w5a8i8" : "w4a8i8_asym")
                                : rot8 ? "i8a8h" : "i8a8";
+        /* The lossless-activation form (ActQ::down_dtype): this weight declared at the named
+         * dtype over the input's rotated f16 plane instead of the codes pair, so the activation
+         * quantiser's error is out of the rows. One declaration only -- a second op over the
+         * same weight at another dtype asks for another stored form, and the planner refuses a
+         * weight with two. A row that does not resolve (no such kernel here, or an M range past
+         * its cap) falls through to the codes pair, which is what an unset dtype runs. */
+        if (a.down_dtype && a.q8_fed && i8_rot && !trb && a.rot && wg == RAD_SCALE_GROUP &&
+            N % 16 == 0) {
+            op = decl_gemm_q(b, lo, hi, RAD_SCALE_GROUP, a.down_dtype, { w, ws }, { a.rot }, y);
+            if (op) {
+                down_a16 = true;
+                std::snprintf(qdt_name, sizeof qdt_name, "%s", a.down_dtype);
+                return RAD_OK;
+            }
+        }
         std::snprintf(qdt_name, sizeof qdt_name, "%s", qdt);
         w_rb_val = trb ? tpl->block[1] : 0;
         /* A trellis on an int8 grid of several rows a scale (libquant's tcq_rb) says how many
@@ -2310,6 +2373,13 @@ inline void LinearQ::step(RadCtx* c, const ActQ& a, rad_buf y, int64_t T, int64_
         return;
     }
     if (i8) {
+        /* down_a16 (declare): the GEMM reads the input's rotated f16 plane, one operand and no
+         * activation scale; the codes pair stays written for every other reader. */
+        if (down_a16) {
+            RAD_ISSUE_N(c, op, rows, brow_slice(a.rot, r0, rows, K), RAD_NONE, RAD_W(w),
+                        RAD_W(ws), brow_slice(y, yr, rows, N), RAD_NONE, RAD_NONE);
+            return;
+        }
         if (op_q && !codes_ready)
             RAD_ISSUE_N(c, op_q, rows, brow_slice(a.x, r0, rows, K), brow_slice(a.q8, r0, rows, K),
                         brow_slice(a.s8, r0, rows, K / a.g8));

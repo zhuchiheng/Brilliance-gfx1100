@@ -434,11 +434,14 @@ int ref_had_quant_act_fp8(const RadArgs* a, RadStream) {
 /* --------------------------------------------------------------- gated_had_quant_i8g */
 /* Fused gated activation (silu, sigmoid, or situ) -> bf16 round -> width-128 Hadamard -> int8
  * group quantisation (128 or 256, or any power of two <= REF_HAD_MAX), byte-identical to the
- * product written to `out_bf16` (optional) followed by had_quant_act_i8g. */
+ * product written to `out_bf16` (optional) followed by had_quant_act_i8g. `rot_f16` (optional)
+ * receives the values after the FWHT and before quantisation, narrowed to f16 -- the lossless
+ * activation plane the w8a16h down GEMM multiplies. */
 int ref_gated_had_quant_i8g(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor *gu = &a->t[0], *q = &a->t[1], *s = &a->t[2];
     const RadTensor* ob = t_in(a, 3);
+    const RadTensor* rf = t_in(a, 4);
     const int64_t n = p_int(a, "n", 0);
     const int64_t g = p_int(a, "group", 0);
     static const char* kActs[] = { "silu", "sigmoid", "situ" };
@@ -454,6 +457,7 @@ int ref_gated_had_quant_i8g(const RadArgs* a, RadStream) {
     const int64_t rows = numel(gu) / (2 * n);
     if (rows <= 0 || numel(q) < rows * n || numel(s) < rows * ngrp) return RAD_E_SHAPE;
     if (ob && numel(ob) < rows * n) return RAD_E_SHAPE;
+    if (rf && numel(rf) < rows * n) return RAD_E_SHAPE;
 
     REF_PAR_FOR(rows * n * 8)
     for (int64_t r = 0; r < rows; ++r) {
@@ -462,6 +466,8 @@ int ref_gated_had_quant_i8g(const RadArgs* a, RadStream) {
         const int64_t gb = rowoff(gu, r, 2 * n), gs = laststride(gu);
         const int64_t obb = ob ? rowoff(ob, r, n) : 0;
         const int64_t obs = ob ? laststride(ob) : 1;
+        const int64_t rfb = rf ? rowoff(rf, r, n) : 0;
+        const int64_t rfs = rf ? laststride(rf) : 1;
         for (int64_t i = 0; i < n; ++i) {
             const float gt = ldt(gu, gb + i * gs);
             const float up = ldt(gu, gb + (n + i) * gs);
@@ -478,6 +484,10 @@ int ref_gated_had_quant_i8g(const RadArgs* a, RadStream) {
             const int64_t k0 = gi * g;
             for (int64_t i = 0; i < g; ++i) buf[i] = prod[(size_t)(k0 + i)];
             for (int64_t b = 0; b < g; b += rw) fwht(buf + b, rw);
+            /* The rotated plane, before the quantiser touches the values. stt narrows f32->f16
+             * with the same RTNE the device store uses (ref_common.h f32_to_f16 == abi). */
+            if (rf)
+                for (int64_t i = 0; i < g; ++i) stt(rf, rfb + (k0 + i) * rfs, buf[i]);
             const float sc = q8_group([&](int64_t i) { return buf[i]; }, g, 127.0f, q,
                                       qb + k0 * qs, qs);
             stt(s, rowoff(s, r, ngrp) + gi * laststride(s), sc);

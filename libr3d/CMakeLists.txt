@@ -284,6 +284,10 @@ list(APPEND R3D_SRC
   "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_gemm_bf16_nt_m64.hip"
   "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_gemm_bf16_nt_tiled.hip"
   "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_gemm_nt_bias.hip"
+  # wa16 joins for the w8a16h row (gemm_nt_q at an f16 activation, the W8Policy arm): the kernel is
+  # gfx11 wave32 WMMA like the four above, and libr3d's own r3d_gemm_wa16_nt_m64.hip is the w4/w5
+  # variant with no int8 weight path.
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_gemm_wa16_nt_m64.hip"
   "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_lora_bf16.hip"
   "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_moe.hip"
   "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_mtp_enter.hip"

@@ -6,6 +6,11 @@
  * single-pass guard fed by blockIdx.y, because a DPP exchange (r3dh_fwht_wave, wave_max) in a loop body miscompiles on gfx1102.
  * The entry below is glue in the shape of libhalo's rad_gated_quant_fp8 (halo_fused_quant_fp8.hip:1153) for this one form. Its first
  * caller is the gated IQR GEMM's second launch (r3dh_gemm_iqr.hip). r3d_gated_had_quant_i8g.hip (n == 128 or group 256) is separate.
+ *
+ * The optional fifth operand `rot_f16` [M][n] f16 receives the values after the width-128 FWHT, before the quantiser
+ * (one RTNE narrowing, subnormals kept): the shared-expert down GEMM at dtype w8a16h multiplies these instead of the
+ * int8 codes, which drops the quantiser's outlier loss from the trunk.
+ * Codes and scales are written exactly as without it; unbound, the row is byte-identical to its former self.
  */
 #include "r3dh_args.h"
 #include "r3dh_chain.h"
@@ -14,6 +19,7 @@
 #include "r3dh_fwht.h"
 #include "r3dh_q8.h"
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -29,6 +35,16 @@ __device__ __forceinline__ float bf2f(uint16_t h) { return __uint_as_float((uint
 __device__ __forceinline__ uint16_t f2bf(float f) {
     const uint32_t u = __float_as_uint(f);
     return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+// f32 -> f16, round-to-nearest-even with subnormals kept, like rad_f32_to_f16. It is spelled
+// here rather than taken from r3d_codecs.h because that header's host+device bf16 helpers
+// collide with r3dh_common.h's __device__ ones, and this unit needs the latter.
+__device__ __forceinline__ uint16_t f2h(float f) {
+    const __half h = __float2half_rn(f);
+    uint16_t u;
+    __builtin_memcpy(&u, &h, sizeof(u));
+    return u;
 }
 
 // Both reductions use DPP and permlanex16 (r3dh_xor_lane, r3dh_wave_sum) rather than `__shfl_xor`,
@@ -106,14 +122,15 @@ __device__ __forceinline__ void quant_groups(const float (&v)[SUB][4], float* __
 template <int ACT, bool ROT = false, bool I8 = false, uint32_t SUB = 1, class CH = HaloUnchained>
 __global__ __launch_bounds__(1024) void gated_quant_fp8_kernel(
     const uint16_t* __restrict__ gu, uint16_t* __restrict__ y, uint8_t* __restrict__ q,
-    float* __restrict__ s, uint32_t n, uint32_t nkb, uint32_t gu_ld, uint32_t y_ld,
-    uint32_t q_ld, uint32_t s_ld) {
+    float* __restrict__ s, uint16_t* __restrict__ rf, uint32_t n, uint32_t nkb, uint32_t gu_ld,
+    uint32_t y_ld, uint32_t q_ld, uint32_t s_ld, uint32_t rf_ld) {
     if constexpr (CH::on) r3dh_chain_wait();
     const uint32_t row = blockIdx.x;
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
     const uint16_t* __restrict__ gr = gu + (size_t)row * gu_ld;
     uint16_t* __restrict__ yr = y ? y + (size_t)row * y_ld : nullptr;
     uint8_t*  __restrict__ qr = q + (size_t)row * q_ld;
+    uint16_t* __restrict__ rfr = rf ? rf + (size_t)row * rf_ld : nullptr;
 
     if (const uint32_t kb = blockIdx.y * (blockDim.x / kWave) + wave; kb < nkb) {
         float v[SUB][4];
@@ -142,6 +159,13 @@ __global__ __launch_bounds__(1024) void gated_quant_fp8_kernel(
             }
             // The rotated launcher requires n % 128 == 0, so no rotated group contains padding.
             if constexpr (ROT) r3dh_fwht_wave<(int)kGroup>(v[b], (int)lane);
+            // The rotated plane, still in registers: four f16 as one uint2, and c0[b] is a
+            // multiple of 4, so the store is 8-byte aligned. f2h is RTNE with subnormals kept,
+            // the same rounding the host helpers apply.
+            if (rfr && c0[b] < n)
+                *(uint2*)(rfr + c0[b]) = make_uint2(
+                    (uint32_t)f2h(v[b][0]) | ((uint32_t)f2h(v[b][1]) << 16),
+                    (uint32_t)f2h(v[b][2]) | ((uint32_t)f2h(v[b][3]) << 16));
         }
         quant_groups<I8, SUB>(v, s, qr, (size_t)row * s_ld + kb, c0, n, lane);
     }
@@ -149,12 +173,14 @@ __global__ __launch_bounds__(1024) void gated_quant_fp8_kernel(
 }
 }  // namespace
 
-/* gu [M][2n] bf16 (gate then up), q [M][n] i8, sc [M][n/128] f32, y [M][n] bf16 optional; act silu or sigmoid. */
+/* gu [M][2n] bf16 (gate then up), q [M][n] i8, sc [M][n/128] f32, y [M][n] bf16 optional,
+ * rf [M][n] f16 optional (the rotated plane, values after the FWHT); act silu or sigmoid. */
 extern "C" int r3dh_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) {
     const RadTensor* gu = r3dh_opt(a, 0);
     const RadTensor* q  = r3dh_opt(a, 1);
     const RadTensor* sc = r3dh_opt(a, 2);
     const RadTensor* y  = r3dh_opt(a, 3);
+    const RadTensor* rf = r3dh_opt(a, 4);
     if (!gu || !q || !sc) return R3DH_NO(RAD_E_INVAL);
     if (gu->dtype != RAD_BF16 || q->dtype != RAD_I8 || sc->dtype != RAD_F32) return R3DH_NO(RAD_E_DTYPE);
     if (gu->rank != 2 || q->rank != 2 || sc->rank != 2) return R3DH_NO(RAD_E_SHAPE);
@@ -166,9 +192,12 @@ extern "C" int r3dh_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) 
     if (gu->shape[1] != 2 * n || q->shape[0] != M) return R3DH_NO(RAD_E_SHAPE);
     if (sc->shape[0] != M || sc->shape[1] != nkb) return R3DH_NO(RAD_E_SHAPE);
     if (y && (y->shape[0] != M || y->shape[1] != n)) return R3DH_NO(RAD_E_SHAPE);
+    if (rf && (rf->rank != 2 || rf->dtype != RAD_F16 || rf->shape[0] != M || rf->shape[1] != n))
+        return R3DH_NO(RAD_E_SHAPE);
     const long long gp = r3dh_row_pitch(gu), qp = r3dh_row_pitch(q), sp = r3dh_row_pitch(sc);
     const long long yp = y ? r3dh_row_pitch(y) : 0;
-    if (gp < 0 || qp < 0 || sp < 0 || yp < 0) return R3DH_NO(RAD_E_STRIDE);
+    const long long rp = rf ? r3dh_row_pitch(rf) : 0;
+    if (gp < 0 || qp < 0 || sp < 0 || yp < 0 || rp < 0) return R3DH_NO(RAD_E_STRIDE);
     if (r3dh_getf(a, "gate_cap", 0.0) != 0.0 || r3dh_getf(a, "up_cap", 0.0) != 0.0)
         return R3DH_NO(RAD_E_UNSUPPORTED);
     const char* act = r3dh_gets(a, "act");
@@ -182,8 +211,9 @@ extern "C" int r3dh_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) 
     auto go = [&](auto kernel) {
         return R3DH_EMIT(stream, kernel, grid, block, 0, (const uint16_t*)gu->data,
                          (uint16_t*)(y ? y->data : nullptr), (uint8_t*)q->data, (float*)sc->data,
+                         (uint16_t*)(rf ? rf->data : nullptr),
                          (uint32_t)n, (uint32_t)nkb, (uint32_t)gp, (uint32_t)(y ? yp : n),
-                         (uint32_t)qp, (uint32_t)sp);
+                         (uint32_t)qp, (uint32_t)sp, (uint32_t)(rf ? rp : n));
     };
     /* The chained form at decode heights (r3dh_chain.h), where the row resolved with `chain` (libhalo's rule for the rotated forms: M <= 64 * 16, a row a (token, head) pair). Every block, including those past the last group, runs the wait and the add. */
     if (r3dh_geti_or(a, "chain", 0) != 0 && M <= 64 * 16)

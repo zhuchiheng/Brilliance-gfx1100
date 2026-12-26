@@ -210,6 +210,16 @@ struct MoeQ {
          * The arm runs behind the routed stages on the same queue (see pass()), filling compute
          * units a routed GEMM's tail leaves idle. */
         int64_t shared_lo = 0, shared_hi = 0;
+        /* Lossless shared down activation (upstream 61b4cbd0's idea, ported): the shared down
+         * GEMM reads the rotated trunk plane kept in f16 -- written by the shared gate's
+         * quantiser launch before it quantises -- instead of the int8 codes, so the activation's
+         * outlier loss is gone and the serial quant pass folds into the gate. The weight stays
+         * the stored rotated i8 pair (basis-correct: (W*H)^T (H*x) at f16). The model sets it
+         * from RADIANCE_SHARED_DOWN_LOSSLESS and declares the plane beside the pair, naming it in
+         * ActQ::down_dtype: the down's one declaration is then the a16 row, whose halo entry
+         * walks M in slices of its cap, so every pass height reads the plane. Zero, the default,
+         * runs the i8a8h down and declares nothing extra. */
+        int     shared_down_lossless = 0;
         int     norm_topk    = 1;   /* renormalise the kept routing weights to sum to one */
         /* GLM routing (GlmRouter): sigmoid scores with a correction bias, top-k, `route_scale` on
          * the kept weights, which are then f32 in `ew`. */
@@ -2572,18 +2582,33 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         RAD_ARCH_TRY(gq_sh.declare(b, g, w.sgu, w.sff, c.n_ff_shared, sact, c.rows,
                                    RAD_LOOP_ELSE(((sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8)) || loop.want_sff_x), (sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8))),
                                    false, sh_limit, c.swiglu_step != 0));
+        /* The lossless shared down: when the gated row carries the rot_f16 operand (the model set
+         * Config::shared_down_lossless and declared ActQ::rot), the fused gate writes the rotated
+         * f16 plane on this lane every pass, so the plane is concurrent like the code pair. */
+        if (gq_sh.rot_bound) RAD_ARCH_TRY(rad_buf_concurrent(b, w.sff.rot));
+        const bool sh_lossless = c.shared_down_lossless && gq_sh.rot_bound;
+        /* A gate quantiser that fell back to silu_mul + had_quant_act_i8g (this kernel library
+         * has no fused gated row) writes the code pair only, so the plane the a16 down would read
+         * is never filled: drop both, and the down declares the i8a8h form as it always did. */
+        if (!sh_lossless) {
+            w.sff.rot = 0;
+            w.sff.down_dtype = nullptr;
+        }
         /* An IQR gate_up between the rotated int8 trunk's fed pairs folds SwiGLU and the rotating
          * quantiser into its epilogue, to 16 rows: one launch a layer less than the pair, which
          * stays declared for longer steps, other encodings and a clamped product. */
-        if (sh_limit <= 0 && !c.situ && sh_gate_up.iqr && w.h.q8_fed && w.h.q8_rot && w.sff.q8_fed &&
-            w.sff.q8_rot)
+        /* The fold epilogues write the code pair only, never the rot_f16 plane: a step that
+         * folded would leave the f16 plane stale for the w8a16h down. Untouched when the flag is
+         * off, so the folded path stays byte-identical. */
+        if (sh_limit <= 0 && !c.situ && !sh_lossless && sh_gate_up.iqr && w.h.q8_fed &&
+            w.h.q8_rot && w.sff.q8_fed && w.sff.q8_rot)
             op_sh_gated = decl_gated_fold_iqr(
                 b, c.rows, sh_gate_up.N, sh_gate_up.K, sh_gate_up.w, sh_gate_up.ws,
                 { w.h.q8, w.h.s8 },
                 gq_sh.want_x ? std::initializer_list<rad_buf>{ w.sff.q8, w.sff.s8, w.sff.x }
                              : std::initializer_list<rad_buf>{ w.sff.q8, w.sff.s8 },
                 &sh_gated_rows);
-        else if (sh_limit <= 0 && !c.situ && sh_gate_up.i8 && sh_gate_up.i8_rot &&
+        else if (sh_limit <= 0 && !c.situ && !sh_lossless && sh_gate_up.i8 && sh_gate_up.i8_rot &&
                  !sh_gate_up.iqr && !sh_gate_up.w4 && !sh_gate_up.plain_bf16_view &&
                  sh_gate_up.ws && w.h.q8_fed && w.h.q8_rot && w.h.g8 == RAD_SCALE_GROUP &&
                  w.sff.q8_fed && w.sff.q8_rot && w.sff.g8 == RAD_SCALE_GROUP)
@@ -2598,6 +2623,25 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                      { shared_down },
                                      w.sff, w.sout, c.rows, {},
                                      c.shared_lo, c.shared_hi));
+        /* The lossless twin (Config::shared_down_lossless) is the declaration above: with
+         * ActQ::down_dtype set the down's one GEMM is the a16 row over the rotated f16 plane --
+         * one stored weight form, as the planner demands -- and it falls back to the codes pair
+         * by itself. Say so once when the row did not resolve. */
+        if (sh_lossless && !sh_down.down_a16) {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                fprintf(stderr, "radiance: shared_down_lossless asked but no w8a16h row "
+                                "resolved; the shared expert stays at i8a8h\n");
+            }
+        } else if (sh_lossless) {
+            static bool noted = false;
+            if (!noted) {
+                noted = true;
+                fprintf(stderr, "radiance: shared down runs w8a16h over the rotated f16 plane "
+                                "(lossless activations)\n");
+            }
+        }
         /* The shared gate, replicated like the router so every rank computes the same gate. One
          * output column: the skinny GEMM kernel clamps its N tile rather than masking, so N = 1 is
          * legal. An ungated arm (shared_ungated) fills the gate with 1 instead. */
