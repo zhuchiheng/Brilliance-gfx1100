@@ -32,3 +32,6 @@ deploy/windows-launchers/probe/*.exe
 # probe run logs (numbers that matter are transcribed into docs-probe-results.md)
 deploy/windows-launchers/probe/*.log
 deploy/windows-launchers/probe/*.txt
+
+# session scratch: tmp-* files/dirs live under tmp-scratch/, not tracked
+tmp-scratch/
