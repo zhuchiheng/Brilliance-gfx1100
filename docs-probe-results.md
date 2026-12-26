@@ -22176,7 +22176,7 @@ C8 原判（§293/§294）把 draft 深度自适应规则的阈值（stop 0.85 �
 
 - **(a) ngram 读池——判值得，移植最自足。** §132 旧账 ple_ngram 2242 µs/call ≈ 3% 是 **host 侧 disk 读**（server_info 确认 `ngram_placement: disk`），与之后所有 kernel 改动无关，仍有效；我们表在 disk 不在 pinned 档 → Nibbler 读池**纯赚**（他们机上写慢 9% 换的，我们无此代价）。源码定位：**我们已有 read-ahead 骨架**（libavx/avx_ngram.cpp:1320-1379 AheadReader：urgent+q 双队列、AheadStream、RowCache、ReadRing、Gather），增量 = 把映射视图串行路径换成 **unbuffered 多读线程 + 页缓存**；参照 Nibbler src/engine/ngram_ssd.cpp（4f403e0/cc41290/9113d6b）：kReaders=32、FILE_FLAG_NO_BUFFERING|FILE_FLAG_RANDOM_ACCESS（Win）/ O_DIRECT（Linux）、4 KiB 页、PageTable 开放寻址页缓存、kStageRow=16×128=2048 B、kMaxBatch=16384。我们 :1338-1340 旧注「有映射视图时不用 unbuffered，串行化 ~16k vs 122-151k reads/s」正是要解的结。验证 = 400K embed_lookup p50/p99 + 读线程宽 1/8/32 A/B（需重编）。 **〔§372 勘正：此判引 §132 流式 3%（2242 µs/call），但 §269（L15022-15080，同一份 exp39 数据）测出 embed_lookup_q 0.4% / PLE 整条 1.8% 且已判「不值得动」——读池降为低优先，见 §372。〕**
 - **(b) DFlash2 prefix head——判值得（第一性上界已踩线），精确 µs 才需重启。** vocab_head_rows = n_vocab_all 全词表 248320 无上限（arch/common/rad_arch.h:1622-1624）已确认；dhead 读 248320×n_embd 2048×u4 ≈ **0.29 GB/draft**，HBM ~800 GB/s → 0.36 ms，按每步一个 draft block = **≥2.5% 步时**（按 round 摊更高）——下界已踩 3% 线。移植 = 156ac50f 模型（kDf2HeadRows 上限 + kHighWindow=512 窗升级门，常态只读 head 前 n_dvocab_ 行）。生产 yaml 无 profile-ops → 运行中给不了 per-op µs；坐实精确值须 8098 profile 臂（两全驻留容器各 ~17 GiB 装不进同一张 24 GB 卡，得停一个 = 绕不开一次重启）。
-- **(c) KACQ/OwnDispatch——判值得探，host 侧。** 血统 = 我们 chain_kernel.h §213（docs:11935-11999）；我们 chained 派发关着（aql.cpp:186 只链 r4dchain*）；docs:19431 第 11 项 host 侧便宜收益仍 open。每步 2129 libavx op 就是电源计划 2.47× 量的东西，dispatch 打点现成，不重启就能判。
+- **(c) KACQ/OwnDispatch——判值得探，host 侧。** 血统 = 我们 chain_kernel.h §213（docs:11935-11999）；我们 chained 派发关着（aql.cpp:186 只链 r4dchain*）；docs:19431 第 11 项 host 侧便宜收益仍 open。每步 2129 libavx op 就是电源计划 2.47× 量的东西，dispatch 打点现成，不重启就能判。 **〔§373 勘正：C1 已判死派发线（graph replay 上界只省 0.4%），kfdq 三件 gain 对单卡单序列基本 N/A——判负，见 §373。〕**
 
 **排序与落地**：①(a) ngram 读池（最自足、判据已足）→ ①(b) prefix head（先坐实 µs）→ ①(c) KACQ。三件皆 host 侧、可同一 dispatch 打点测清；**移植批量等下次重启一起做**（重启断我自己 ~30-60 s，故攒批）。 **〔§372 勘正：(a) ngram 读池降为低优先后，排序改为 (b) prefix head / (c) KACQ 先行；见 §372。〕**
 
@@ -22211,3 +22211,20 @@ C8 原判（§293/§294）把 draft 深度自适应规则的阈值（stop 0.85 �
 
 ### 教训（铁律一镜像，又一处「旧数当现役数」）
 - §371 补用 §132（流式 3%）下「值得」判断，与 §269（mapped 0.4%）冲突未自查。同 §269 证伪 §132 的剧本（§269 自己就是更正 §267 的）：**引旧账前先查最近一节的权威测量**。本项目第 N 次栽在「拿旧数当现役数」上。
+
+## §373 2026-12-26 (c) KACQ/OwnDispatch 探针判决：负——C1 已判死派发线，kfdq 对单卡单序列 N/A（§371 补三探针收口）
+
+### 触发
+§371 补 (c) KACQ/OwnDispatch「判值得探」。用户「先甲后乙」→ 先收口 (c)。判决用现有数据（aql.cpp gate + C1 + 运行中引擎 /stats），不新测。
+
+### 判决：负
+1. **chained 派发开着不了**：`core/device/aql.cpp:187-189`「A chained form (RadKernelChainFn): its name carries "r4dchain". Only such a kernel gets a chain record and may lose its barrier bit」——chained 只给名字带 `r4dchain` 的 kernel（libr4d/gfx1201 命名）。我们 gfx1100 走 libr3d，kernel 名不带 `r4dchain` → `chained=false`，每 kernel 保留 barrier bit。开 chaining 要改 libr3d 命名或 gate（§213 已记，同 §199「libr4d 不加载」根因）。
+2. **C1 已判死派发线**（docs:19440）：715 launches/step（blk.N 425.2 + drafter 96.0 + 无blk 193.8）、AQL 直提交 0.53 µs/op、**graph replay 只省 4.2 µs/pass = 0.09 µs/dispatch ≈ 0.4% of 16.4 ms**，C1 关闭。graph replay 是批处理的**上界**（所有 launch 塞进一张图）；chaining 是比它**更弱**的批处理 → 省 ≤0.4%。OwnDispatch 不可能优于 C1 上界。
+3. **kfdq 三件 gain 两件 N/A**（docs:19431 item 11）：闲卡功耗 98+91W→5+13W 是**双卡**的（我们一张）；`GPU_MAX_HW_QUEUES 6/8` 是跨序列并行派发，生产 `max_num_seqs=1`（/stats 确认，uptime 799 s 时 decode_tps 34.05 空载尾值）单序列无并行可派；只剩 own-packet dispatch（= chaining，回到第 2 条）。
+4. **§371 补搅混两件正交事**：「每步 2129 libavx op = 电源计划 2.47× 量的东西」是 **CPU 侧 host 串行 op**（跑在 host CPU，不经 GPU 派发）；OwnDispatch/KACQ 是 **GPU kernel 派发**。前者不归后者管；2129 libavx 的杠杆在「② kernel 中成本」线（docs:22165），不在这。
+
+### §371 补三探针收口
+- **(a) ngram 读池 → §372 低优先**（§269 权威 0.4%/1.8%，§371 补引错 §132 流式 3%）。
+- **(b) DFlash2 prefix head → 唯一真候选**（第一性上界 ≥2.5% 踩线，L22178），待乙：坐实精确 µs（重启 8098 profile 臂）或直接按上界移植 Strata `156ac50f`（kDf2HeadRows 上限 + kHighWindow=512 窗升级门）。
+- **(c) KACQ/OwnDispatch → 本节判负。**
+- §371 补给 (a)(c) 的「判值得」都是过乐观：(a) 引错节、(c) 引的 kfdq 对单卡单序列 N/A。**同 §372 教训——引旧账/旁证前先查权威测量与本机配置。**
