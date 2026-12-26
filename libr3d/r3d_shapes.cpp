@@ -631,7 +631,20 @@ int r3d_shape_gated_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOp
     const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
     const int64_t ng = scale_groups(n, gi(p, n_p, "group", 0));
     const RadOpdDesc list[] = { opd(D, M, 2 * n), opd((uint32_t)RAD_I8, M, n),
-                                opd((uint32_t)RAD_F32, M, ng), opd(D, M, n) };
+                                opd((uint32_t)RAD_F32, M, ng), opd(D, M, n),
+                                opd_none() };                    /* rot_f16: the r3dh row's form only */
+    R3D_PICK(list);
+}
+
+/* The gated rotated grouped int8 that ALSO writes the rotated f16 plane: the r3dh group-128 row,
+ * the producer of the w8a16h down GEMM's lossless activation. */
+int r3d_shape_gated_had_quant_i8g_rot(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    const int64_t ng = scale_groups(n, gi(p, n_p, "group", 0));
+    const RadOpdDesc list[] = { opd(D, M, 2 * n), opd((uint32_t)RAD_I8, M, n),
+                                opd((uint32_t)RAD_F32, M, ng), opd(D, M, n),
+                                opd((uint32_t)RAD_F16, M, n) };
     R3D_PICK(list);
 }
 

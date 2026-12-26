@@ -531,6 +531,9 @@ extern "C" int cdna_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream)
     const RadTensor* S   = cdna_opt(a, 2);
     const RadTensor* Out = cdna_opt(a, 3);
     if (!GU || !Q || !S) return CDNA_NO(RAD_E_INVAL);
+    /* rot_f16 (the fifth operand) is the gfx11 r3dh row's rotated plane; this kernel does not
+     * write it, so a call that binds it is refused rather than silently ignored. */
+    if (cdna_opt(a, 4)) return CDNA_NO(RAD_E_UNSUPPORTED);
     if (GU->dtype != RAD_BF16 || Q->dtype != RAD_I8 || S->dtype != RAD_F32)
         return CDNA_NO(RAD_E_DTYPE);
     if (Out && Out->dtype != RAD_BF16) return CDNA_NO(RAD_E_DTYPE);

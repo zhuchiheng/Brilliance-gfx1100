@@ -1200,6 +1200,9 @@ extern "C" int halo_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) 
      * call that sets either is refused rather than silently ignoring it. */
     if (halo_getf(a, "gate_cap", 0.0) != 0.0 || halo_getf(a, "up_cap", 0.0) != 0.0)
         return HALO_NO(RAD_E_UNSUPPORTED);
+    /* rot_f16 (the fifth operand) is the gfx11 r3dh row's rotated plane; no libhalo kernel writes
+     * it, so a call that binds it is refused rather than silently ignored. */
+    if (halo_opt(a, 4)) return HALO_NO(RAD_E_UNSUPPORTED);
     return rad_gated_quant_fp8(a, stream, true, true);
 }
 
@@ -1272,4 +1275,3 @@ extern "C" int halo_rad_gate_quant_fp8(const RadArgs* a, RadStream stream) {
 extern "C" int halo_rad_gate_had_quant_i8g(const RadArgs* a, RadStream stream) {
     return rad_gate_quant(a, stream, true);
 }
-

@@ -874,6 +874,13 @@ int r4d_rad_relayout_w8a16(const RadParam*, int, int, const RadEncoding*, const 
                            const RadTensor*, int, void*, int64_t);
 int r4d_rad_relayout_w8a8(const RadParam*, int, int, const RadEncoding*, const int*,
                           const RadTensor*, int, void*, int64_t);
+/* w8a16h: the w8a16 stored planes built over the container's rotated i8 form -- i8 codes with a
+ * bf16 scale per (row, 128 of K) at transform fwht128 -- for the f16-activation kernel; the bf16
+ * scale narrows into the stored dword's f16 half at relayout. */
+int r4d_rad_layout_w8a16h(const RadParam*, int, int, const RadEncoding*, const int*,
+                          const RadTensor*, int, RadLayout*);
+int r4d_rad_relayout_w8a16h(const RadParam*, int, int, const RadEncoding*, const int*,
+                            const RadTensor*, int, void*, int64_t);
 int r4d_rad_layout_w5(const RadParam*, int, int, const RadEncoding*, const int*,
                       const RadTensor*, int, RadLayout*);
 int r4d_rad_relayout_w5(const RadParam*, int, int, const RadEncoding*, const int*,

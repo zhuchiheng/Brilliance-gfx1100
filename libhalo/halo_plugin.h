@@ -865,6 +865,10 @@ int halo_rad_relayout_w8a16(const RadParam*, int, int, const RadEncoding*, const
                            const RadTensor*, int, void*, int64_t);
 int halo_rad_relayout_w8a8(const RadParam*, int, int, const RadEncoding*, const int*,
                           const RadTensor*, int, void*, int64_t);
+int halo_rad_layout_w8a16h(const RadParam*, int, int, const RadEncoding*, const int*,
+                          const RadTensor*, int, RadLayout*);
+int halo_rad_relayout_w8a16h(const RadParam*, int, int, const RadEncoding*, const int*,
+                            const RadTensor*, int, void*, int64_t);
 int halo_rad_layout_w5(const RadParam*, int, int, const RadEncoding*, const int*,
                       const RadTensor*, int, RadLayout*);
 int halo_rad_relayout_w5(const RadParam*, int, int, const RadEncoding*, const int*,

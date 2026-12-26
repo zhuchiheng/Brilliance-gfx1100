@@ -491,6 +491,7 @@ int r3d_shape_gated_had_quant_fp8(const RadParam* p, int n_p, int operand, RadOp
 int r3d_shape_quant_cols_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_had_quant_act_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_gated_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_gated_had_quant_i8g_rot(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_rmsnorm_quant_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_norm_add_norm_route(const RadParam* p, int n_p, int operand, RadOpdDesc* out);

@@ -182,7 +182,8 @@ int r2d_shape_gated_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOp
     const int64_t ng = i8g_ngroups(p, n_p, n);
     if (M <= 0 || ng <= 0) return RAD_E_UNSUPPORTED;
     const RadOpdDesc list[] = { opd(D, M, 2 * n), opd((uint32_t)RAD_I8, M, n),
-                                opd((uint32_t)RAD_F32, M, ng), opd(D, M, n) };
+                                opd((uint32_t)RAD_F32, M, ng), opd(D, M, n),
+                                opd_none() };            /* rot_f16: the gfx11 r3dh row's form only */
     R2D_PICK(list);
 }
 

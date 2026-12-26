@@ -80,6 +80,13 @@ static uint32_t scale_zero_dword(float scale, int zero) {
     return lo | (hi << 16);
 }
 
+static float bf16_bits_to_f32(uint16_t h) {
+    const uint32_t x = (uint32_t)h << 16;
+    float f;
+    std::memcpy(&f, &x, 4);
+    return f;
+}
+
 /* Geometry the layout hooks read out of the declared parameters. */
 struct WGeom { long long N, K, group; };
 
@@ -679,6 +686,73 @@ int w8_relayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
         }
     return RAD_OK;
 }
+
+/* ---- w8a16h: the w8a16 stored planes built over the container's rotated i8 form. The source
+ * encoding is i8 codes with a bf16 scale per (row, 128 of K) at transform fwht128 -- the i8a8h
+ * weight, exactly as stored -- and only the activation side differs: the f16 kernel runs against
+ * the rotated trunk kept in f16 instead of an int8-quantised one, so (W*H)^T (H*x) stays
+ * basis-correct with no activation quantiser. The stored form is w8a16's, so the layout tags and
+ * fragment order are reused unchanged; the bf16 scale narrows into the dword's f16 half at
+ * relayout, which is why this hook exists at all. */
+int w8h_enc_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                   const RadTensor* pl, int n, RadLayout* out, WGeom* gout) {
+    if (!out || !pl) return RAD_E_INVAL;
+    WGeom g;
+    int rc = wgeom(p, n_p, RAD_LAYOUT_SYM(W8_GROUP), &g);
+    if (rc != RAD_OK) return rc;
+    if (g.group != RAD_LAYOUT_SYM(W8_GROUP)) return RAD_E_DTYPE;
+    if (g.K % RAD_LAYOUT_SYM(W8_KPB)) return RAD_E_SHAPE;
+    if (!RAD_LAYOUT_FN(enc)::affine(enc, RAD_I8, RAD_BF16, 1, g.group, RAD_DT_INVALID, "fwht128"))
+        return RAD_E_DTYPE;
+    if (gout) *gout = g;
+    if (operand == Q_BSCALE)
+        return sz_layout(g, enc, sel, pl, n, false, "r4d.w8a16.sz.g128", RAD_LAYOUT_SYM(DT_W4_SZ), 4, out);
+    if (operand != Q_B) return RAD_E_UNSUPPORTED;
+    if (!selects(enc, sel, n, "codes") || !dims(pl[0], g.N, g.K)) return RAD_E_SHAPE;
+    fill(out, "r4d.w8a16.frag.g128", RAD_LAYOUT_SYM(DT_W8_FRAG), g.N, g.K, g.N * g.K);
+    return RAD_OK;
+}
+
+int w8h_relayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                 const RadTensor* pl, int n, void* dst, int64_t dst_bytes) {
+    RadLayout L;
+    WGeom g;
+    const int rc = w8h_enc_layout(p, n_p, operand, enc, sel, pl, n, &L, &g);
+    if (rc != RAD_OK) return rc;
+    if (dst_bytes != L.bytes) return RAD_E_SHAPE;
+    std::memset(dst, 0, (size_t)dst_bytes);
+    if (operand == Q_BSCALE) {
+        /* bf16 carries 8 significant mantissa bits, f16 11, so the narrowing is exact wherever
+         * the exponent fits; only the range loses. A group scale is amax/127 with an all-zero
+         * group floored at 1.0 (the rtn quantiser's law), so it leaves f16's normal range
+         * (least normal 2^-14, i.e. amax under ~7.8e-3) only for groups that are near-zero to
+         * begin with -- and there the f16 subnormal grid (step 2^-24) still holds every bf16
+         * value exactly down to 2^-17 (amax ~9.7e-4), read back bit-identical by the kernel
+         * (__half2float is subnormal-safe). Below that the narrowing rounds by at most half a
+         * grid step, |d(scale)| <= 2^-25, so the per-weight error stays <= 127*2^-25 ~ 3.8e-6
+         * while such a group's whole contribution is <= 127*scale*|a| << that; flushing the
+         * scale to absolute zero needs amax under ~3.8e-6, where the dropped group is worth
+         * less than one rounding step of the row sum. No real scale path is harmed. */
+        const long long nt = g.N / RAD_LAYOUT_SYM(NTILE), nsz = g.K / g.group;
+        uint32_t* sz = (uint32_t*)dst;
+        for (long long t = 0; t < nt; ++t)
+            for (long long r = 0; r < RAD_LAYOUT_SYM(NTILE); ++r)
+                for (long long gi = 0; gi < nsz; ++gi) {
+                    const long long nrow = t * RAD_LAYOUT_SYM(NTILE) + r;
+                    const uint16_t bits = ((const uint16_t*)pl[0].data)[nrow * nsz + gi];
+                    sz[(t * nsz + gi) * RAD_LAYOUT_SYM(NTILE) + r] =
+                        scale_zero_dword(bf16_bits_to_f32(bits), 128);
+                }
+        return RAD_OK;
+    }
+    uint8_t* wq = (uint8_t*)dst;
+    for (long long nn = 0; nn < g.N; ++nn)
+        for (long long k = 0; k < g.K; ++k) {
+            const int8_t q = ((const int8_t*)pl[0].data)[nn * g.K + k];
+            wq[w8_slot(g, nn, k)] = (uint8_t)(q + 128);
+        }
+    return RAD_OK;
+}
 }  /* namespace */
 
 extern "C" int RAD_LAYOUT_FN(rad_layout_w8a16)(const RadParam* p, int n_p, int operand,
@@ -700,6 +774,16 @@ extern "C" int RAD_LAYOUT_FN(rad_relayout_w8a8)(const RadParam* p, int n_p, int 
                                      const RadEncoding* enc, const int* sel, const RadTensor* pl,
                                      int n, void* dst, int64_t dst_bytes) {
     return w8_relayout(p, n_p, operand, enc, sel, pl, n, dst, dst_bytes, 0);
+}
+extern "C" int RAD_LAYOUT_FN(rad_layout_w8a16h)(const RadParam* p, int n_p, int operand,
+                                        const RadEncoding* enc, const int* sel,
+                                        const RadTensor* pl, int n, RadLayout* out) {
+    return w8h_enc_layout(p, n_p, operand, enc, sel, pl, n, out, nullptr);
+}
+extern "C" int RAD_LAYOUT_FN(rad_relayout_w8a16h)(const RadParam* p, int n_p, int operand,
+                                       const RadEncoding* enc, const int* sel, const RadTensor* pl,
+                                       int n, void* dst, int64_t dst_bytes) {
+    return w8h_relayout(p, n_p, operand, enc, sel, pl, n, dst, dst_bytes);
 }
 
 /* ---- w2a8: u2 codes, asymmetric, an f16 scale and an integer zero per group, both streams

@@ -1141,4 +1141,258 @@ TEST(a_dense_int_kernel_refuses_a_group_it_does_not_compute) {
     CHECK_EQ(lay(r4d_rad_layout_w2a8, "w2a8", 128, u2_128), RAD_OK);
 }
 
+/* w8a16h is the w8a16 stored plane over the container's rotated i8 weight: it must take exactly
+ * that encoding and no other, since the f16 kernel's product is basis-correct only against a
+ * rotated activation -- an unrotated i8 pair belongs to w8a16, and a rotated one to no f32-scale
+ * row. The hook fires before any byte is written, which is what keeps a mislabelled container
+ * from reaching the kernel. */
+TEST(w8a16h_takes_the_rotated_i8_weight_and_only_it) {
+    NEED_LIBQUANT();
+    const int64_t N = 64, K = 256;
+    const std::vector<float> w = draw(N * K, 31);
+    auto lay = [&](RadLayoutFn f, const char* dtype, int64_t group, const Quantised& q,
+                   const char* plane, int operand, RadLayout* out) {
+        Opts kp;
+        kp.i("N", N).i("K", K).i("group", group).s("dtype", dtype);
+        Selection s = select(q, N, K, { plane });
+        RadLayout L{};
+        const int rc = f(kp.data(), kp.n(), operand, &q.enc, s.sel.data(), s.t.data(),
+                         (int)s.t.size(), &L);
+        if (out) *out = L;
+        return rc;
+    };
+    Opts g;
+    g.s("codes", "i8").i("group", 128).s("scale", "bf16").s("transform", "fwht128");
+    const Quantised rot = quantise(quantizer("rtn"), g, "x", N, K, w);
+    REQUIRE_EQ(rot.status, RAD_OK);
+    RadLayout codes{}, sz{};
+    CHECK_EQ(lay(r4d_rad_layout_w8a16h, "w8a16h", 128, rot, "codes", B, &codes), RAD_OK);
+    CHECK_EQ(lay(r4d_rad_layout_w8a16h, "w8a16h", 128, rot, "scale", BSCALE, &sz), RAD_OK);
+    CHECK_EQ(codes.bytes, N * K);
+    CHECK_EQ(sz.bytes, N * (K / 128) * 4);
+
+    CHECK_EQ(lay(r4d_rad_layout_w8a16, "w8a16", 128, rot, "codes", B, nullptr), RAD_E_DTYPE);
+    Opts gp;
+    gp.s("codes", "i8").i("group", 128).s("scale", "f16").s("clamp", "sym");
+    const Quantised plain = quantise(quantizer("rtn"), gp, "x", N, K, w);
+    REQUIRE_EQ(plain.status, RAD_OK);
+    CHECK_EQ(lay(r4d_rad_layout_w8a16h, "w8a16h", 128, plain, "codes", B, nullptr), RAD_E_DTYPE);
+    CHECK_EQ(lay(r4d_rad_layout_w8a16, "w8a16", 128, plain, "codes", B, nullptr), RAD_OK);
+
+    /* The dense kernel compiles group 128 in, so any other one is refused the same way w8a16
+     * refuses a group it does not compute; Q8_0 is the same codes with an f16 scale per 32. */
+    CHECK_EQ(lay(r4d_rad_layout_w8a16h, "w8a16h", 64, rot, "codes", B, nullptr), RAD_E_DTYPE);
+    const RadQuantizerInfo* ggml = quantizer("ggml");
+    REQUIRE(ggml != nullptr);
+    Opts o;
+    o.s("type", "q8_0");
+    const Quantised q8 = quantise(ggml, o, "x", N, K, w);
+    REQUIRE_EQ(q8.status, RAD_OK);
+    CHECK_EQ(lay(r4d_rad_layout_w8a16h, "w8a16h", 32, q8, "codes", B, nullptr), RAD_E_DTYPE);
+
+    /* Relayout fills both planes at the layout's byte count and refuses anything else. The
+     * product's numerics are checked by value through rad-kbench against the row (as the IQ8R
+     * rows are), which is the point of reusing w8a16's stored form byte for byte. */
+    {
+        Opts kp;
+        kp.i("N", N).i("K", K).i("group", 128).s("dtype", "w8a16h");
+        Selection s = select(rot, N, K, { "codes" });
+        std::vector<uint8_t> dst((size_t)codes.bytes);
+        CHECK_EQ(r4d_rad_relayout_w8a16h(kp.data(), kp.n(), B, &rot.enc, s.sel.data(), s.t.data(),
+                                         (int)s.t.size(), dst.data(), codes.bytes), RAD_OK);
+        CHECK_EQ(r4d_rad_relayout_w8a16h(kp.data(), kp.n(), B, &rot.enc, s.sel.data(), s.t.data(),
+                                         (int)s.t.size(), dst.data(), codes.bytes - 1), RAD_E_SHAPE);
+        Selection ss = select(rot, N, K, { "scale" });
+        std::vector<uint8_t> d2((size_t)sz.bytes);
+        CHECK_EQ(r4d_rad_relayout_w8a16h(kp.data(), kp.n(), BSCALE, &rot.enc, ss.sel.data(),
+                                         ss.t.data(), (int)ss.t.size(), d2.data(), sz.bytes),
+                 RAD_OK);
+    }
+}
+
+/* The A-side error w8a16h buys: the rotated f16 plane against the i8 pair the down GEMM read
+ * before. rel-L2 of each arm against the exact rotated value, on the production's own laws --
+ * the gated quantiser's unnormalised FWHT-128 per group of 128, the shared expert's 512 columns,
+ * the codes' law from r3dh_q8.h (scale amax * (1/127), 1.0 for an all-zero group, round-nearest
+ * even into +-127), and the bf16 gate_up plane both arms read, so the arm errors start from the
+ * same product the kernels store. No captured activation exists on disk (nothing in the tree
+ * dumps one), so the trunk is generated: three profiles through a synthetic gate_up -- plain,
+ * heavy-tailed, and outlier-channelled -- each row running the real silu(g)*up chain first. The
+ * f16 arm's loss is grid-local and scale-invariant (rel 2^-11 bounded), so what moves between
+ * profiles is only the i8 arm's; the ratio, which is the whole claim, is a property of the group
+ * shape the rotation makes near-Gaussian for every profile. The printed numbers go into
+ * tmp-w8a16h-report.md; the product arm replays the down GEMM's error through a bf16 weight. */
+TEST(w8a16h_a_side_error_f16_vs_i8) {
+    /* The conversions the device does, host-side: RTNE into bf16 (8 explicit mantissa bits),
+     * RTNE into f16 with subnormals (the kernel uses the hardware cvt, same law), and the reads
+     * back, exact both ways. */
+    auto to_bf16 = [](float f) {
+        uint32_t b;
+        std::memcpy(&b, &f, 4);
+        if (((b >> 23) & 0xff) == 0xff) return (uint16_t)(b >> 16);
+        uint32_t lo = b & 0xffffu, hi = b >> 16;
+        if (lo > 0x8000u || (lo == 0x8000u && (hi & 1u))) hi++;
+        return (uint16_t)hi;
+    };
+    auto from_bf16 = [](uint16_t h) {
+        uint32_t b = (uint32_t)h << 16;
+        float f;
+        std::memcpy(&f, &b, 4);
+        return f;
+    };
+    auto to_f16 = [](float f) {
+        const double d = f;
+        uint16_t sgn = std::signbit(d) ? 0x8000u : 0u;
+        if (!(d == d)) return (uint16_t)(sgn | 0x7e00u);
+        const double ad = d < 0 ? -d : d;
+        if (ad >= 65520.0) return (uint16_t)(sgn | 0x7c00u); /* RTNE carries past the max normal */
+        if (ad >= 6.103515625e-5) { /* normal: 1.mmm * 2^e, ten mantissa bits */
+            int e = std::ilogb(ad);
+            double q = std::nearbyint(std::ldexp(ad, 10 - e)); /* [1024, 2048]; 2048 on carry */
+            if (q >= 2048.0) { q = 1024.0; e += 1; }
+            return (uint16_t)(sgn | ((uint32_t)(e + 15) << 10) | ((uint32_t)q - 1024u));
+        }
+        const double q = std::nearbyint(std::ldexp(ad, 24)); /* the 2^-24 subnormal grid */
+        if (q >= 1024.0) return (uint16_t)(sgn | (1u << 10)); /* rounded up into the normals */
+        return (uint16_t)(sgn | (uint32_t)q);
+    };
+    auto from_f16 = [](uint16_t h) {
+        const int e = (h >> 10) & 0x1f, m = h & 0x3ff;
+        float v = e ? std::ldexp((float)(m + 1024), e - 25) : (float)m * 5.960464477539063e-8f;
+        return (h & 0x8000u) ? -v : v;
+    };
+    /* The unnormalised 128-wide Hadamard of one group (r3dh_fwht_wave's matrix; the fp order of a
+     * host butterfly cannot shift an f32 add compared to the lane walk by more than the ulps the
+     * rel-L2 below does not care about). */
+    auto fwht128 = [](float* v) {
+        for (int h = 1; h < 128; h <<= 1)
+            for (int b = 0; b < 128; b += h << 1)
+                for (int j = 0; j < h; ++j) {
+                    const float a = v[b + j], c = v[b + j + h];
+                    v[b + j] = a + c;
+                    v[b + j + h] = a - c;
+                }
+    };
+    struct Prof { const char* name; int heavy, outch; };
+    const Prof profs[] = { { "gauss", 0, 0 }, { "t4-heavy", 1, 0 }, { "outlier-ch", 0, 1 } };
+    struct Rng {
+        uint64_t z;
+        double u01() {
+            z += 0x9E3779B97F4A7C15ull;
+            uint64_t x = z;
+            x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+            x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+            return (double)((x ^ (x >> 31)) >> 11) / 9007199254740992.0;
+        }
+    };
+    Rng rng{7};
+    auto nrm = [&]() { return (float)((rng.u01() + rng.u01() + rng.u01() + rng.u01()) - 2.0); };
+    const int64_t R = 512, NE = 2048, NF = 512, G = 128;
+    double worst_ratio = 1e30, worst_prod_ratio = 1e30, max_amax = 0;
+    int64_t subnormal_elems = 0, total_elems = 0;
+    for (const Prof& p : profs) {
+        /* The bf16 planes the engine carries: trunk z [R, NE], gate_up weight W [NE, 2*NF] (the
+         * fused pair, columns 0..NF gate, NF..2NF up), so g = z*Wg and u = z*Wu at unit-ish scale. */
+        std::vector<float> sigma_ch((size_t)NE, 1.0f);
+        if (p.outch)
+            for (int64_t c = 0; c < NE; ++c)
+                if (rng.u01() < 0.02) sigma_ch[(size_t)c] = 8.0f;
+        std::vector<float> z((size_t)R * NE);
+        for (auto& v : z) {
+            float g0 = nrm();
+            if (p.heavy) {
+                const double chi = -2.0 * (std::log(rng.u01()) + std::log(rng.u01()));
+                g0 = (float)((double)g0 / std::sqrt(chi / 4.0));
+            }
+            v = g0;
+        }
+        for (int64_t r = 0; r < R; ++r)
+            for (int64_t c = 0; c < NE; ++c)
+                z[(size_t)r * NE + c] *= sigma_ch[(size_t)c];
+        std::vector<float> wg((size_t)NF * NE), wu((size_t)NF * NE);
+        for (auto& v : wg) v = nrm() * 0.5f;
+        for (auto& v : wu) v = nrm() * 0.5f;
+        /* gate_up's bf16 C plane, as w.sgu holds it. */
+        std::vector<uint16_t> sgu((size_t)R * 2 * NF);
+        for (int64_t r = 0; r < R; ++r)
+            for (int64_t j = 0; j < NF; ++j) {
+                double gsum = 0, usum = 0;
+                for (int64_t k = 0; k < NE; ++k) {
+                    const double zz = z[(size_t)r * NE + k];
+                    gsum += zz * wg[(size_t)j * NE + k];
+                    usum += zz * wu[(size_t)j * NE + k];
+                }
+                sgu[(size_t)r * 2 * NF + j] = to_bf16((float)(gsum / std::sqrt((double)NE) * 2.0));
+                sgu[(size_t)r * 2 * NF + NF + j] = to_bf16((float)(usum / std::sqrt((double)NE) * 2.0));
+            }
+        /* The gated kernel's own chain, one row at a time: prod = bf16(silu(g)*u), then the raw
+         * rotation per group of 128; both arms quantise that rotated value. */
+        std::vector<float> xall((size_t)R * NF), a8all((size_t)R * NF), a16all((size_t)R * NF);
+        for (int64_t r = 0; r < R; ++r) {
+            std::vector<float> prod((size_t)NF);
+            for (int64_t j = 0; j < NF; ++j) {
+                const float g = from_bf16(sgu[(size_t)r * 2 * NF + j]);
+                const float u = from_bf16(sgu[(size_t)r * 2 * NF + NF + j]);
+                const float v = g / (1.0f + std::exp(-g)) * u; /* silu(g)*up, the arch's act */
+                prod[(size_t)j] = from_bf16(to_bf16(v));       /* the bf16 reg the kernel rotates */
+            }
+            for (int64_t b = 0; b < NF; b += G) {
+                float* v = prod.data() + b;
+                fwht128(v);
+                float amax = 0.0f;
+                for (int i = 0; i < G; ++i) amax = std::max(amax, std::fabs(v[i]));
+                max_amax = std::max(max_amax, (double)amax);
+                const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
+                const float inv = 1.0f / sc;
+                for (int i = 0; i < G; ++i) {
+                    const int64_t idx = (size_t)r * NF + b + i;
+                    xall[idx] = v[i];
+                    const float q = std::fmin(std::fmax(std::nearbyintf(v[i] * inv), -127.0f), 127.0f);
+                    a8all[idx] = q * sc;
+                    const uint16_t h = to_f16(v[i]);
+                    a16all[idx] = from_f16(h);
+                    if (std::fabs(v[i]) < 6.103515625e-5) ++subnormal_elems;
+                    ++total_elems;
+                }
+            }
+        }
+        const double e16 = rel_err(xall, a16all), e8 = rel_err(xall, a8all);
+        /* The down GEMM's product error: replay X, A8 and A16 through one bf16 weight [NE, NF],
+         * the shared expert down's shape, over a row subset for time. */
+        const int64_t RP = 128;
+        std::vector<float> wd((size_t)NE * NF);
+        for (auto& v : wd) v = from_bf16(to_bf16(nrm() * 1.4f / std::sqrt((float)NF)));
+        double n8 = 0, n16 = 0, dx = 0;
+        std::vector<float> yy((size_t)NE);
+        for (int64_t r = 0; r < RP; ++r) {
+            std::fill(yy.begin(), yy.end(), 0.0f);
+            for (int64_t o = 0; o < NE; ++o)
+                for (int64_t k = 0; k < NF; ++k) yy[(size_t)o] += xall[(size_t)r * NF + k] * wd[(size_t)o * NF + k];
+            for (int64_t o = 0; o < NE; ++o) {
+                double d8 = 0, d16 = 0;
+                for (int64_t k = 0; k < NF; ++k) {
+                    const double w = wd[(size_t)o * NF + k];
+                    const double b8 = a8all[(size_t)r * NF + k] - xall[(size_t)r * NF + k];
+                    const double b16 = a16all[(size_t)r * NF + k] - xall[(size_t)r * NF + k];
+                    d8 += b8 * w;
+                    d16 += b16 * w;
+                }
+                n8 += d8 * d8;
+                n16 += d16 * d16;
+                dx += (double)yy[(size_t)o] * yy[(size_t)o];
+            }
+        }
+        const double p8 = std::sqrt(n8 / dx), p16 = std::sqrt(n16 / dx);
+        std::printf("  w8a16h A-side [%-10s] rel_l2 f16 %.3e  i8 %.3e  ratio %.1fx  |  product f16 %.3e  i8 %.3e  ratio %.1fx\n",
+                    p.name, e16, e8, e8 / e16, p16, p8, p8 / p16);
+        worst_ratio = std::min(worst_ratio, e8 / e16);
+        worst_prod_ratio = std::min(worst_prod_ratio, p8 / p16);
+        CHECK(e16 < 6e-4);     /* 2^-11/sqrt-3-ish on a full-scale group: far below one i8 step */
+        CHECK(e8 > e16 * 2.0); /* the lead's gate: under 2x, the port is not worth its cost */
+    }
+    std::printf("  w8a16h A-side: worst activation ratio %.1fx, worst product ratio %.1fx, max rotated amax %.1f (f16 max 65504), f16-subnormal elements %.2f%%\n",
+                worst_ratio, worst_prod_ratio, max_amax, 100.0 * (double)subnormal_elems / (double)total_elems);
+    CHECK(worst_prod_ratio > 2.0);
+}
+
 RAD_TEST_MAIN()
