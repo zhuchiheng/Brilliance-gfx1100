@@ -22441,3 +22441,35 @@ fused ≈ GEMM-alone ⇒ 非 GEMM 攻击面（topk/sort/scatter）≤0.4 µs × 
 
 ### 锚点备查
 r3d_selftest.cpp:14413(perf_one) / :14370(perf_time_launch) / :14354(g_perfrgs) / :14358(perf_find_row) / :16374(arg parse) / :16416(main hook) · r3d_rows.cpp:3338(gemm_nt_bf16_m16) / :3438(moe_router_topk_bf16) / :3446-3456(scatter) / :3465-3469(upto64) · libr3d/CMakeLists.txt:339 · r3d_selftest.cpp:12982(devw guard) · docs:16112 / :22369 / §271 / §298 L17595 / §266。
+
+## §382 2026-12-26 gdn_recurrent 阶段分解探针（--perfgdn）→ per-token 83% / per-block 17%（recurrence 主导，非 launch 主导）；附 Windows raw-memcpy 修复
+
+### 触发
+§60「gdn_conv_recur 7.1% 已榨干」是**全库唯一从没做过阶段分解**的大项（§266 表里它排第四，320K-400K 恒定）。用户 m03321 选「先探 gdn」。handover 接手点 = 给 gdn 拆 per-token vs per-block，看 7.1% 里哪块是可攻的。现成 harness = r3d_selftest `--perfrtp`（§381 刚建，dlopen libr3d.dll、standalone、不触引擎）。
+
+### 方法（r3d_selftest.cpp 加 `--perfgdn <T>`）
+- 仿 `--perfrtp` 的 `perf_piece` + `g_perfgdn` + main hook + `perf_time_launch`（warmup + cold 中位 100）；新 `gdn_time_warm()` 同 `perf_time_launch` 口径。
+- **生产几何**（config.json + config.yaml 双确认）：`head_k=128 / head_v=128 / heads=32 / kv_heads=16（2:1 GQA）`，`--perfgdn T` 跑 T∈{1,2,4,8} 的 per_candidate recurrence（`gdn_recurrent_update` 单 launch，r3d_rows.cpp:3657）。
+- **复用 §381 的 Windows 构建修复**（libr3d/CMakeLists.txt:339 `if(NOT WIN32)`→`if(TRUE)` + devw `#ifdef _WIN32` guarded 回退），只编 exe 不重编 libr3d.dll（引擎 PID 44324 未受扰）。
+- **修了一个 Windows-broken bug**：`build_gdn_conv_recurrent`（:3507）+ `build_gdn_recurrent`（:3372）两个 o-loop 用 raw `std::memcpy(d, hostvec, bytes)` 写 hipMalloc 设备内存——Windows ROCm 下不保证 CPU 可解引用，首跑 SIGSEGV。改成 `hipMemcpy(d, src, n, hipMemcpyHostToDevice)`（其它 builder 全走 dv.put/hipMemcpy 所以没炸）。ctest 注册是 `if(NOT WIN32)`（tests/CMakeLists.txt:1242）→ device phase 从没在 Windows 经 ctest 跑过，这条 raw-memcpy 路径是 Windows-broken（Linux hipMalloc CPU-writable 所以没暴露）。修后 `--case gdn_recurrent_update_k128_v128` → "ok ran, 5 output planes read back finite"。
+
+### 结果（per_candidate，H=32 Hg=16 K=V=128，warm µs/call，电源高性能）
+| T | µs/call |
+|---|---|
+| 1 | 14.0 |
+| 2 | 18.5 |
+| 4 | 29.8 |
+| 8 | 50.7 |
+
+线性拟合 `time = 8.39（per-block 固定）+ 5.291 × T（per-token）` µs。
+- **T=8 时 per-token = 5.291×8 = 42.3 µs = 83% 总时间**；per-block 固定 8.39 µs = 17%。
+- per-block 固定成本 = launch + state 进出（recurrence 的 S_k/S_q 状态载入/写回）；per-token = recurrence 主循环（α·S + k⊗v 外积更新 + 归一化 +  contiguous store）。
+
+### 判定：gdn 是 recurrence-bound（per-token 主导），非 launch-bound
+- **83% 在 per-token recurrence 主循环**——这是 gdn 的本体计算，§60「已榨干」的论断现在有了阶段数据支撑：bulk 是 recurrence 算术，不是 launch/同步开销。
+- **per-block 固定 8.39 µs（17%）是唯一的 launch 侧攻击面**，但 sub-dominant：即便全消（不可能），T=8 也只省 17% × 50.7 = 8.4 µs。
+- **生产相关性**：gdn 7.1% of decode，per-token 主导 ⇒ gdn 成本随 candidate 数 T 缩放 ⇒ 减 T（drafter 接受率/深度，§371/§374 线）比改 gdn kernel 更值。gdn kernel 侧无 >3% 金矿（per-token 5.29 µs/token 是 recurrence 地板候选，要再攻需证它没到带宽/计算地板——但那是 recurrence 本体，§60 已判榨干）。
+- **附带修了一个 Windows-broken bug**（两个 gdn builder 的 raw-memcpy），ctest device phase 在 Windows 从没跑过所以一直没暴露。这条对后续所有 Windows 探针是基础设施修复。
+
+### 锚点备查
+r3d_selftest.cpp:3372(build_gdn_recurrent o-loop) / :3507(build_gdn_conv_recurrent o-loop) / :3390(o-loop) / :16416(main hook g_perfgdn) · r3d_rows.cpp:3657(gdn_recurrent_update 单 launch) · tests/CMakeLists.txt:1242(ctest NOT WIN32) · libr3d/CMakeLists.txt:339(§381 修复) · config.json(head_k/head_v/heads/kv_heads) · config.yaml(kv_heads:16) · docs:§60 / §266 / §371 / §374。

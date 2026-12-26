@@ -3375,21 +3375,28 @@ static int build_gdn_recurrent(Case& c, const RadOpSchema* s) {
         if (hipMalloc(&d, bytes) != hipSuccess) { fail("gdn_recurrent: hipMalloc(%zu) failed", bytes);
                                                   return 1; }
         c.dev.push_back(d);
+        /* Windows ROCm: copy through hipMemcpy, not a raw memcpy to the device pointer (see
+         * build_gdn_conv_recurrent). */
+        const void* src;
+        size_t n = bytes;
         switch (o) {
-            case 0: std::memcpy(d, hq.data(), bytes); break;
-            case 1: std::memcpy(d, hk.data(), bytes); break;
-            case 2: std::memcpy(d, hv.data(), bytes); break;
-            case 3: std::memcpy(d, ha.data(), bytes); break;
-            case 4: std::memcpy(d, hb.data(), bytes); break;
-            case 5: std::memcpy(d, halog.data(), bytes); break;
-            case 6: std::memcpy(d, hdtb.data(), bytes); break;
-            case 7: std::memcpy(d, hstate.data(), bytes); break;
-            case 8: std::memcpy(d, sidxv, sizeof sidxv); break;
-            case 9: std::memcpy(d, nav, sizeof nav); break;
-            case 10: std::memcpy(d, cuv, sizeof cuv); break;
-            case 11: std::memcpy(d, hz.data(), bytes); break;
-            case 12: std::memcpy(d, hnw.data(), bytes); break;
-            default: std::memcpy(d, ho.data(), bytes); break;
+            case 0: src = hq.data(); break;
+            case 1: src = hk.data(); break;
+            case 2: src = hv.data(); break;
+            case 3: src = ha.data(); break;
+            case 4: src = hb.data(); break;
+            case 5: src = halog.data(); break;
+            case 6: src = hdtb.data(); break;
+            case 7: src = hstate.data(); break;
+            case 8: src = sidxv; n = sizeof sidxv; break;
+            case 9: src = nav; n = sizeof nav; break;
+            case 10: src = cuv; n = sizeof cuv; break;
+            case 11: src = hz.data(); break;
+            case 12: src = hnw.data(); break;
+            default: src = ho.data(); break;
+        }
+        if (hipMemcpy(d, src, n, hipMemcpyHostToDevice) != hipSuccess) {
+            fail("gdn_recurrent: hipMemcpy(operand %d, %zu bytes) failed", o, n); return 1;
         }
         RadTensor& t = c.t[o];
         t = RadTensor{};
@@ -3422,8 +3429,15 @@ static int build_gdn_recurrent(Case& c, const RadOpSchema* s) {
  * minus q, k and v (as build_gdn_recurrent), one geometry across both halves.
  * SL = T + W - 2: the op needs SL - (W - 2) >= tokens per sequence; SL = 4 overflowed the
  * rolling window into the next channel and made conv_state race (found 2026-11-29). */
-static int build_gdn_conv_recurrent(Case& c, const RadOpSchema* s) {
-    const long long T = 4, Hg = 2, H = 4, K = 128, V = 128, W = 4, SL = 6, SLOTS = 2;
+/* T/H/Hg are parameters so --perfgdn can sweep the candidate-token count at the served geometry
+ * (H 32, Hg 16, K=V=128) instead of the fixture's H 4 / Hg 2. Defaults reproduce the fixture
+ * exactly: T 4, SLOTS 2, SL 6, sidxv {0,0,1,1}. The conv state must hold this step's NH=W-2
+ * history entries plus every candidate's, so SL = T + 2 (the fixture's 6 is T=4's value); the
+ * per-candidate state index maps two candidates a slot, sidxv[i] = i/2, into SLOTS = T/2 slots. */
+static int build_gdn_conv_recurrent(Case& c, const RadOpSchema* s, long long T_arg = 4,
+                                    long long H_arg = 4, long long Hg_arg = 2) {
+    const long long T = T_arg, Hg = Hg_arg, H = H_arg, K = 128, V = 128, W = 4;
+    const long long SL = T + 2, SLOTS = T / 2 > 0 ? T / 2 : 1;
     const long long units = 2 * Hg + H, XD = units * K;
     const bool tree = s->n_operands == 19;
     if (s->n_operands != 18 && !tree) {
@@ -3466,7 +3480,9 @@ static int build_gdn_conv_recurrent(Case& c, const RadOpSchema* s) {
         for (size_t i = (size_t)(H * V * K); i < hstate.size(); ++i) hstate[i] = 0.0f;
     for (auto& x : hnw)    x = (rndf() - 0.5f) * 2.0f;
     std::vector<uint16_t> ho(T * H * V, 0x7fc0u);
-    const int cidxv[1] = { 0 }, sidxv[T] = { 0, 0, 1, 1 };
+    const int cidxv[1] = { 0 };
+    std::vector<int> sidxv((size_t)T);
+    for (long long i = 0; i < T; ++i) sidxv[(size_t)i] = (int)(i / 2);
     /* The anchor form names six columns a sequence: three anchor pages and three factor copies
      * (one slot each here), so its state index carries six entries a sequence. */
     const int sidxt[6] = { 0, 0, 0, 1, 1, 1 };
@@ -3501,24 +3517,32 @@ static int build_gdn_conv_recurrent(Case& c, const RadOpSchema* s) {
         if (hipMalloc(&d, bytes) != hipSuccess) { fail("gdn_conv_recurrent: hipMalloc(%zu) failed",
                                                        bytes); return 1; }
         c.dev.push_back(d);
+        /* Windows ROCm: hipMalloc memory is not always CPU-dereferenceable, so the operand copy
+         * goes through hipMemcpy like every other builder's DeviceVec path -- a raw memcpy to the
+         * device pointer faults here (the gdn builders were the only ones still doing it). */
+        const void* src;
+        size_t n = bytes;
         switch (o) {
-            case 0: std::memcpy(d, hx.data(), bytes); break;
-            case 1: std::memcpy(d, hw.data(), bytes); break;
-            case 2: std::memcpy(d, hb.data(), bytes); break;
-            case 3: std::memcpy(d, hcs.data(), bytes); break;
-            case 4: std::memcpy(d, cidxv, sizeof cidxv); break;
-            case 5: std::memcpy(d, ha.data(), bytes); break;
-            case 6: std::memcpy(d, hbb.data(), bytes); break;
-            case 7: std::memcpy(d, halog.data(), bytes); break;
-            case 8: std::memcpy(d, hdtb.data(), bytes); break;
-            case 9: std::memcpy(d, hstate.data(), bytes); break;
-            case 10: std::memcpy(d, tree ? (const void*)sidxt : (const void*)sidxv,
-                                 sizeof(int) * (size_t)(tree ? 6 : T)); break;
-            case 11: std::memcpy(d, nav, sizeof nav); break;
-            case 12: std::memcpy(d, cuv, sizeof cuv); break;
-            case 13: std::memcpy(d, hz.data(), bytes); break;
-            case 14: std::memcpy(d, hnw.data(), bytes); break;
-            default: std::memcpy(d, ho.data(), bytes); break;
+            case 0: src = hx.data(); break;
+            case 1: src = hw.data(); break;
+            case 2: src = hb.data(); break;
+            case 3: src = hcs.data(); break;
+            case 4: src = cidxv; n = sizeof cidxv; break;
+            case 5: src = ha.data(); break;
+            case 6: src = hbb.data(); break;
+            case 7: src = halog.data(); break;
+            case 8: src = hdtb.data(); break;
+            case 9: src = hstate.data(); break;
+            case 10: src = tree ? (const void*)sidxt : (const void*)sidxv.data();
+                     n = sizeof(int) * (size_t)(tree ? 6 : T); break;
+            case 11: src = nav; n = sizeof nav; break;
+            case 12: src = cuv; n = sizeof cuv; break;
+            case 13: src = hz.data(); break;
+            case 14: src = hnw.data(); break;
+            default: src = ho.data(); break;
+        }
+        if (hipMemcpy(d, src, n, hipMemcpyHostToDevice) != hipSuccess) {
+            fail("gdn_conv_recurrent: hipMemcpy(operand %d, %zu bytes) failed", o, n); return 1;
         }
         RadTensor& t = c.t[o];
         t = RadTensor{};
@@ -14465,6 +14489,84 @@ static void perf_one(void* h, const char* label, const char* row, long long M)
 #endif
 }
 
+/* ---- --perfgdn : gdn_conv_recurrent_update_had's per-token vs per-block cost split.
+ * §60 concluded the kernel is register-resident and near-optimal but never measured the split:
+ * how much of one call is the per-block fixed cost (state load, conv staging, anchor replay, the
+ * launch) versus the per-candidate-token loop. Sweeps the candidate-token count T at the served
+ * geometry (H 32, Hg 16, K=V=128) on the per_candidate (non-anchor) form §60 analysed, times each
+ * warm (200 back-to-back after a ramp; the intrinsic kernel cost, the state staying in L2), and
+ * least-squares fits time = a + b*T. b is the per-token cost, a the per-block fixed cost; if b*T
+ * dominates at T=8, §60's "eight candidates each write a state" is the whole cost. */
+static long long g_perfgdn = 0;
+
+#ifdef RAD_HAVE_HIP
+static double gdn_time_warm(const RadKernelInfo* k, const RadArgs& a) {
+    hipStream_t hs = nullptr;
+    hipStreamCreate(&hs);
+    for (int i = 0; i < 50; ++i) k->launch(&a, (RadStream)hs);
+    hipStreamSynchronize(hs);
+    hipEvent_t e0, e1;
+    hipEventCreate(&e0); hipEventCreate(&e1);
+    hipEventRecord(e0, hs);
+    for (int i = 0; i < 200; ++i) k->launch(&a, (RadStream)hs);
+    hipEventRecord(e1, hs);
+    hipEventSynchronize(e1);
+    float ms = 0.f;
+    hipEventElapsedTime(&ms, e0, e1);
+    hipEventDestroy(e0); hipEventDestroy(e1);
+    hipStreamDestroy(hs);
+    return 1000.0 * ms / 200.0;
+}
+#endif
+
+static void perf_gdn_main() {
+#ifdef RAD_HAVE_HIP
+    using namespace moenum;
+    const char* row = "gdn_conv_recurrent_update_had_k128_v128_bf16";
+    const RadKernelInfo* k = perf_find_row(g_h, row);
+    if (!k || !k->launch) { std::printf("perfgdn: row '%s' absent\n", row); return; }
+    const RadOpSchema* s = find_schema(k->op);
+    if (!s) { std::printf("perfgdn: no schema for %s\n", k->op ? k->op : "?"); return; }
+    const long long H = 32, Hg = 16;   // Qwen4-35B-A3B: linear_num_value_heads 32, linear_num_key_heads 16
+    std::printf("== gdn per-token vs per-block  (H=%lld Hg=%lld K=V=128, per_candidate, warm us/call)\n",
+                H, Hg);
+    const long long Ts[4] = { 1, 2, 4, 8 };
+    double t_us[4] = { 0, 0, 0, 0 };
+    for (int ti = 0; ti < 4; ++ti) {
+        const long long T = Ts[ti];
+        CaseGuard g;
+        Case& c = g;
+        if (build_gdn_conv_recurrent(c, s, T, H, Hg)) {
+            std::printf("  T=%lld: build failed\n", T);
+            continue;
+        }
+        RadArgs a{};
+        a.t = c.t; a.n_t = s->n_operands; a.p = c.p; a.n_p = c.n_p; a.world_size = 1;
+        const int64_t sb = k->scratch ? k->scratch(&a) : 0;
+        void* sc = nullptr;
+        if (sb > 0 && hipMalloc(&sc, (size_t)sb) != hipSuccess) sc = nullptr;
+        a.scratch = sc; a.scratch_bytes = sb;
+        t_us[ti] = gdn_time_warm(k, a);
+        std::printf("  T=%-2lld  %8.1f us\n", T, t_us[ti]);
+        if (sc) hipFree(sc);
+    }
+    const double n = 4.0, sx = 8.0 + 4.0 + 2.0 + 1.0, sxx = 64.0 + 16.0 + 4.0 + 1.0;
+    double sy = 0, sxy = 0;
+    for (int ti = 0; ti < 4; ++ti) { sy += t_us[ti]; sxy += (double)Ts[ti] * t_us[ti]; }
+    const double den = n * sxx - sx * sx;
+    if (den != 0) {
+        const double b = (n * sxy - sx * sy) / den;   // per-token us
+        const double aa = (sy - b * sx) / n;          // per-block fixed us
+        const double t8 = aa + b * 8.0;
+        std::printf("\n  fit  time = %.2f (per-block fixed) + %.3f * T (per-token) us\n", aa, b);
+        std::printf("  at T=8: per-token %.1f us = %.0f%% of the %.1f us total\n",
+                    b * 8.0, t8 > 0 ? 100.0 * b * 8.0 / t8 : 0.0, t8);
+    }
+#else
+    std::printf("built without HIP\n");
+#endif
+}
+
 /* ---- --perfrope <M> [--halo <libhalo.so>] : the rope op timed three ways at the served geometry.
  * libr3d WITH its init (instance cached ladder), libr3d WITHOUT an instance (a.instance null, the
  * per-launch ladder), and libhalo's rope_bf16 (no init). Same timing loop as --perfrgs:
@@ -16466,6 +16568,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--perfrgs") && i + 1 < argc) g_perfrgs = std::atoll(argv[++i]);
         else if (!std::strcmp(argv[i], "--perfrtp") && i + 1 < argc) g_perfrtp = std::atoll(argv[++i]);
         else if (!std::strcmp(argv[i], "--perfrope") && i + 1 < argc) g_perfrope = std::atoll(argv[++i]);
+        else if (!std::strcmp(argv[i], "--perfgdn") && i + 1 < argc) g_perfgdn = std::atoll(argv[++i]);
         else if (!std::strcmp(argv[i], "--halo") && i + 1 < argc) g_halo_path = argv[++i];
         else if (!std::strcmp(argv[i], "--rgrow") && i + 1 < argc) g_rgrow = argv[++i];
         else if (!std::strcmp(argv[i], "--help")) {
@@ -16509,6 +16612,7 @@ int main(int argc, char** argv) {
     if (g_perfrgs > 0) { router_perf_main(g_perfrgs); return 0; }
     if (g_perfrtp > 0) { router_piece_main(g_perfrtp); return 0; }
     if (g_perfrope > 0) { rope_perf_main(g_perfrope); return 0; }
+    if (g_perfgdn > 0) { perf_gdn_main(); return 0; }
     if (!g_case) {
 #ifdef RAD_HAVE_HIP
         {
