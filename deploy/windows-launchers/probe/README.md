@@ -5,7 +5,7 @@ graph** (`windows-launchers` has 0 hits in any CMakeLists), compiled by hand, li
 `amdhip64` + the MSVC runtime — never against `rad_core` or `libr3d`. That is why a probe can run
 while the production engine holds the GPU.
 
-## The five disciplines (docs-probe-results.md §301, ported from Nibbler's lab/)
+## The five disciplines (docs/probe-results.md §301, ported from Nibbler's lab/)
 
 1. One question, one program, one table — a probe answers one question and prints one RESULT block.
 2. Under a minute, RESULT lines — every measurement line starts with `RESULT` so logs can be grepped.

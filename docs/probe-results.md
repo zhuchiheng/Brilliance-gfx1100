@@ -10251,7 +10251,7 @@ J0 的三条战略结论我独立复核后全部成立（除 J0-3 的数字）�
 1. **「为什么可能有用」几乎全是推断**，核查后 **18 条前提不成立**（13.5%）
 2. **没有对照本机 profile 的占比上限** —— J1 的门槛（+0.5%）超过上限（0.08%）近 6 倍
 3. **4 处名称/位置写错**，照抄会浪费编译周期
-4. **H3/H6 两条 P1 级测量已被做过**，说明侦察时没读 `docs-probe-results.md` 的相关章节
+4. **H3/H6 两条 P1 级测量已被做过**，说明侦察时没读 `docs/probe-results.md` 的相关章节
 5. **最关键的 E1 用间接推算（n_tok 分布）而不是直接读 `/stats`** —— 而那是个现成字段
 
 **结论：这份清单的价值在「覆盖面」（133 条 vs 我们自己的 19 条），
@@ -10366,7 +10366,7 @@ kbench 要显存所以 abort。停掉实例后 2117/2117 通过。**
 
 **分支 `exp/f6-ngram-cache-banner-20261214` → main。**
 
-**而它的价值不在性能，而在**让每一次测量自带口径** —— 从此 `docs-probe-results.md` 里凡是引用
+**而它的价值不在性能，而在**让每一次测量自带口径** —— 从此 `docs/probe-results.md` 里凡是引用
 prefill 数字的地方，都能从启动日志里查到那次是冷还是暖。**
 ## 一百九十四、A1 与 A2 都被证否：400K 非确定性不是 KV scale 的 tie slack，也不是 split 数（2026-12-14）
 
@@ -13962,7 +13962,7 @@ kbench 2117/2117 ✓（OFF 探针版）。
 ### 三、层 A-1 落地
 
 仓库根新增 **GFX1100-CHANGES.txt**：108 文件（M=50/A=58），照上游格式带验证命令与
-分类注释（kvstream=DFlash2 修复所在、docs-probe-results、deploy 工具层）。
+分类注释（kvstream=DFlash2 修复所在、docs/probe-results、deploy 工具层）。
 CI 核对脚本可作为后续小任务（上游脚本在 12-14 的 plugin 层，位置未找——§6 待办不变）。
 
 ### 四、结论
@@ -14848,7 +14848,7 @@ YAML 读成 `multiline scalars cannot be used as keys`；改成按行数组编�
 
 `patches/radiance-2.8.0-rdna3/` 里是两份补丁 + `parity.cpp` + 说明文档。
 `README.md` 原文：「该工作树的其余改动已核实全部吸收进 _brilliance_probe 主线，目录已清理
-（docs-probe-results.md 二百五十五附）」。
+（docs/probe-results.md 二百五十五附）」。
 
 逐条核对（不是照抄 README）：
 
@@ -14873,7 +14873,7 @@ fetch 后 `upstream/main = 9d855a0 "Brilliance 2026.12.17"`，**merge-base 是 `
     61ef505..upstream/main   = 1  commit（上游的一次性 release）
 
 那一个 commit 是 **1078 files changed, 182,920 insertions(+), 40,327 deletions(-)**，并且**删除**
-`docs-probe-results.md`、整个 `deploy/windows-launchers/` 树（start-radiance-qwen4.bat /
+`docs/probe-results.md`、整个 `deploy/windows-launchers/` 树（start-radiance-qwen4.bat /
 bench-400k.ps1 / probe/*.hip 全在里面）、`AGENTS.md`。**⇒ merge 会摧毁本项目全部文档与脚本资产，
 绝对不能做。** 只能逐文件挑。
 
@@ -15195,7 +15195,7 @@ launch/占用率问题，不是带宽问题**。**⑧ 的真实目标就是这�
   ⇒ 给 ⑧ 做 kernel 级 A/B 只能走引擎 `profile-ops` 差分，不能用 kbench。
 - profile 会放大绝对时间（本次 74.42 vs 真实 16.5 ms/step，4.5 倍），**只用份额**。
 - 生产 yaml 是 **GBK(936)**，读写必须 `[System.Text.Encoding]::GetEncoding(936)` 或 `Copy-Item` 字节复制；
-  本文件（docs-probe-results.md）是 **UTF-8 无 BOM + 纯 LF**。
+  本文件（docs/probe-results.md）是 **UTF-8 无 BOM + 纯 LF**。
 ## 二百七十一、⑧ 的前提被推翻：gemm_nt_q 的真实带宽是 246 GB/s 不是 14-41，瓶颈是每次 launch 的固定 ~10 µs 网格开销（2026-12-17 23:20）
 
 ### 一、先把口径修正：profile 的 per-call 数不能当带宽
@@ -17005,7 +17005,7 @@ pos3/4 已 92-94% 无油水**。pos0 +5pp ⇒ 期望链长 3.31→3.45+，tok/st
 
 #### 1.4 源码门：223 个形状实例无法合并
 
-§293 测到 `gemm_nt_q` 有 223 个形状实例、41 步里 9064 次调用。§272 九（`docs-probe-results.md:15424-15446`）
+§293 测到 `gemm_nt_q` 有 223 个形状实例、41 步里 9064 次调用。§272 九（`docs/probe-results.md:15424-15446`）
 查过这些实例能不能合并：**214 次 launch 里 `N=2048 K=512` 那 40 次对应 40 个不同 blk**
 （blk.27/26/12…），而第 28 层的 ffn_down 要吃第 27 层的输出 ⇒ **没有并行宽度**。
 唯一有合并空间的是 `ffn_gate_up` 宽单发，**已跑到 677 GB/s（122% of 553 读模式上限），没有余量。**
@@ -17070,7 +17070,7 @@ depth_note_rows_ == n`，这条链在 `load == false` 时根本不进。
 
 #### 2.4 这不是新发现——§35 判过一次
 
-`docs-probe-results.md:1523`（第三十五节的表）：
+`docs/probe-results.md:1523`（第三十五节的表）：
 
     | `--draft-depth-load` | **several sequences** in a step | ✗ `max-num-seqs: 1` |
 
@@ -17107,7 +17107,7 @@ depth_note_rows_ == n`，这条链在 `load == false` 时根本不进。
 **已关闭**（累计）：D09、tree verify、C1 graph（§286）、C2 码域（§287）、C3 logits（§288）、
 C6 调参（§289）、C7-kernel（本节）、C8-draft（本节）、⑧ gemm_nt_q（§272 + 本节 1.4）。
 
-**尚未单独验的**（来自 `docs-probe-results.md:16130-16170` 的候选总表）：
+**尚未单独验的**（来自 `docs/probe-results.md:16130-16170` 的候选总表）：
 
 | 候选 | 预估 | 状态 |
 |---|---|---|
@@ -17130,7 +17130,7 @@ C1 判负（§286：graph replay 只省 4.2 µs ≈ 0.09 µs/dispatch，逐节�
   全部用 `.toolchain\rocm-venv\Lib\site-packages\_rocm_sdk_devel` 的 clang++ 编（见 `radiance-perf-work` skill）。
 - **探针判负跨天复现**（§287 12-17 vs 本节 12-20，±1 µs）⇒ 判负不是单次噪声。
 - **生产引擎 PID 37584 全程未停**（用户约束），本节所有生产侧数字都取自它的 `/metrics` 与 `/stats`。
-- 本节追加后 `docs-probe-results.md` 17133 行 / 949514 B / **CR count = 0**（纯 LF，UTF-8 无 BOM）。
+- 本节追加后 `docs/probe-results.md` 17133 行 / 949514 B / **CR count = 0**（纯 LF，UTF-8 无 BOM）。
 
 ## 295. C4-(b) qkv 融合实测判负：省 0.224 ms/step = 1.36%，不到 1 ms 判定线（2026-12-20，exp/c4-qkv-20261220）
 
@@ -17739,7 +17739,7 @@ exp43 的十三臂消融已给出 QSA 三件套的可攻部分：
 ⇒ 可攻部分 = 1.07 + 0.56 = **1.63 ms = 9.9%**，比预估大。
 
 **但 split-KV 只改 KV 的分片方式，不改 score/select 的算法**，而 split 已经打满
-（`docs-probe-results.md:14936-14938` 的实测）：
+（`docs/probe-results.md:14936-14938` 的实测）：
 
 ```
 units = kv_heads(2) x num_seqs(1) = 2、gqa = 8、q_len*gqa = 8（不 >32）、
@@ -17759,7 +17759,7 @@ head_dim 256 使 r3dh_dec_ds > 1
 预估 2-4%，攻击对象 `gdn ~1.2 ms（未消融）`，最小验证 = 「先消融 gdn，再 probe NT on/off」。
 
 **消融已经做了**（§293 exp43）：`gdn_conv_recurrent_update_had` = **1.11 ms = 6.7%**，
-比预估的靶大一倍。但 §六十（`docs-probe-results.md:2914-2953`）已经把这个 op 的**瓶颈**查清：
+比预估的靶大一倍。但 §六十（`docs/probe-results.md:2914-2953`）已经把这个 op 的**瓶颈**查清：
 
 ```
 state per head = V x K = 128 x 128 = 16384 元素 fp32 => 64 KB
@@ -17787,7 +17787,7 @@ grid = `dim3(N, H, vs)`，decode 时 `(8, 32, 2) = 512 blocks`。
 预估 5-7%（风险高），攻击对象 `gemm_nt_q 流式段`，最小验证 =
 「流式段已贴顶 + warm/cold=1.0；**probe NT vs plain 才动**」。
 
-**三重否定已经在 §272 / §274 1.3（`docs-probe-results.md:16988-17004`）做过**：
+**三重否定已经在 §272 / §274 1.3（`docs/probe-results.md:16988-17004`）做过**：
 
 - **warm/cold = 1.0**：`ffn_down_shexp` warm 9.8 / cold 9.7 = **1.01x**；
   `ffn_gate_up` 36.9 / 36.0 = **1.03x**。**24 MiB 轮转 4 份共 96 MiB 仍等速**
@@ -19397,7 +19397,7 @@ PR 净新增可归因的只有 hsk=72+bias 选择一条（vec q4_0 两条是旧 
 ### 进（merge in）
 
 - **upstream Brilliance = 空**：尖端 0b50714（2.12.18-r2，12-20），f7844c1 之后的 39bbdcf / 0b50714 均已是 fork main 祖先（ef3af5c / 732b2e9 合入）；upstream 开放 PR = 0。两条 closed-unmerged 值得核：**#45**「libr3d: zero V in unused slots of a partial QSA page」（merge_commit 77fb81f，不在我们树）与 **#40**「gfx11 WMMA shims + QSA union prefill」（2ccd764，不在）——QSA 正确性邻域，cherry-pick 候选。
-- fork 相对 upstream 共 474 commits / 142 files +18864/−251（除 docs-probe-results.md）。
+- fork 相对 upstream 共 474 commits / 142 files +18864/−251（除 docs/probe-results.md）。
 - Strata-rdna3（E:\software\Strata-rdna3，origin=nicejunjie/Strata-rdna3）：本地 main **ahead 2 / behind 96**。ahead 的 2 条 = Windows 修复（4bfe8e00：`__shared__` alignas 适配 HIP clang + 守卫 hipKernelNameRefByPtr；4e9c6a8a：dflash2.cpp 仅在有 /proc 时 include unistd/fcntl）——上游 Strata 只在 Linux ROCm 7.10 + gfx1100 验证、Windows 空白 = issue #25，这 2 条该推回 origin。behind 96 = Qwen4 多量化扩展（Q8_0/UD-Q6_K_XL/UD-Q8_K_XL/IQ4_XS/IQ3_XXS）/ DFlash2 batched 轮 / mtp draft trim / TP ring 修复。
 - llama.cpp：分叉点 7a7142b20，origin/master 已 **+601**（12-04→22）。RDNA3/HIP/FA/量化筛选 ~30 条，头部：9eb67f8fe（CUDA/HIP 稀疏 tile fattn masking 调优 RDNA3/4+CDNA1）、b06819177（J=32 MMQ 寄存器溢出修复 RDNA3）、e73bdeb34（HIP RDNA3 mmf cutoff 8→14）、0bc838c75（Q4_K/Q5_K MMVQ→MMQ crossover）、fe1563f36（CUDA tile kernel 用 q4_0/q8_0 K/V）、94f0743eb（ggml-cpu 量化+非对称 KV tiled FA）、7c51d8cd0（HIP mmapped weights staged uploads）。
 
@@ -21079,7 +21079,7 @@ issues/PRs since 12-23T17Z = **50 条**，全部 open PR（无 merge）。与我
 
 ### 验证（只做了静态部分）
 - `json.load(config.example.json)` 通过；`py_compile screen.py measure.py` 通过。
-- 六个文件 `CR=0 BOM=False`（LF 纪律）；`docs-probe-results.md` 追加后仍 CR=0、无 BOM。
+- 六个文件 `CR=0 BOM=False`（LF 纪律）；`docs/probe-results.md` 追加后仍 CR=0、无 BOM。
 - 暂存时只 `git add` 这三个路径，452 个未跟踪的 `tmp-scan*` / `tmp-amd-sweep*` 扫描产物**没有**混进提交。
 
 ### 下一步（未做）

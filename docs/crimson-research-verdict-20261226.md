@@ -59,7 +59,7 @@ Crimson 的短板：上下文/并发不够（只能 262144 ctx / 2 并发，达�
 这是整个判定的关键张力，必须钉死：
 
 - **lcz**：「gfx1100 上 IQR 是指令受限」（topic 4036 原文，B v1 段）。其证据 = B v1 失败：前半段每 token 行一个 block、每行重读重解码 down 权重，3/4 行重解码 ~4x、6 行 ~6x，「每一行重新付出的解码成本把收益吃掉了」。
-- **我们 §337-Q2**（docs-probe-results.md:20663）：实测 ~52G instr/s = **发射屋顶 12%**；字节 118-309 GB/s = 峰值 13-35% ⇒ **延迟/gather 受限**（与 §287「mad dot 不是指令墙」互证）。「24% 占比里只剩 C6 式 M-band 调参（个位数%），没有 8-13% 结构杠杆」。
+- **我们 §337-Q2**（docs/probe-results.md:20663）：实测 ~52G instr/s = **发射屋顶 12%**；字节 118-309 GB/s = 峰值 13-35% ⇒ **延迟/gather 受限**（与 §287「mad dot 不是指令墙」互证）。「24% 占比里只剩 C6 式 M-band 调参（个位数%），没有 8-13% 结构杠杆」。
 
 **调和（两者其实相容）**：lcz 的证据本质是**「重解码因子」而非「每单元指令数」**。B v1 失败 = 把解码付 4–6x（总工作↑，延迟受限的核也慢）；B v2 成功 = 用 K 分片把重解码降到 1x（总工作↓）。在 12% 发射屋顶下：
 - **减每单元指令数**（C3 step1）→ 收益小（发射屋顶有大量余量，我们 Q2 已实测）。
@@ -121,7 +121,7 @@ Crimson 的短板：上下文/并发不够（只能 262144 ctx / 2 并发，达�
 ## 附：证据锚点
 
 - **topic 4036 全文**：`E:\software\lcz-cache\topics\4036-1224.txt`（258 行；另有 `4036.live2.txt`、`acl-out\topic-4036.json`）。评论区：floor-2 Miraco「Radiance 2.10.1 对 7900XTX 有很大提升」；floor-3 胡世杨 dflash2 并发评注；floor-4「Crimson 项目地址搜索不到」。
-- **我们 §337/§342**：`docs-probe-results.md:20660-20704`（Q1-Q5 普查/屋顶/位宽/账闭合 + launch 融合族 + drafter 线 + 全量扫描 + 「今天变慢」判决）。
+- **我们 §337/§342**：`docs/probe-results.md:20660-20704`（Q1-Q5 普查/屋顶/位宽/账闭合 + launch 融合族 + drafter 线 + 全量扫描 + 「今天变慢」判决）。
 - **hc 融合史**：`:1822-1835`（扩大行数 +1.9%）、`:9444-9547`（§184 e4m3 路径）、`:14771/:14963/:15892`（§266 画像）、`:17257`（persistent mix 已投产）、`:20484`（§335 审计）、`:20759`（hc_write_read 几何 n=2048 hc=4 lowrank=256 M 1..16）。
 - **Clifford/Strata 同构物**：`:22115`（rdna_gr_fused2h<4> −40%，hc_write_read 直接同构）、`:22165`（#53 机制三件先行）、`:19162`（STRATA_GR_LOADS=1 +0.9-1.7%）。
 - **mHC 族疑问**：`:20382`（mHC = DS41 multi-hc，与我们的 hc_read/write 另一族）。
@@ -146,7 +146,7 @@ Crimson 的短板：上下文/并发不够（只能 262144 ctx / 2 并发，达�
 
 **判定：mHC caveat 确认成立；14 行里对 qwen4 实际可激活 ≤5。**
 
-- **mHC 族 = 另一族**：`mhc_*`/`iHC`/`gate_mul` 是 DS41/hyv4flash 的 op 族（发射点 arch/deepseek41/deepseek41.cpp:897/907、hyv4flash_common.h:602-792）。qwen4 走 `hc_write_read`/`gather_hc_write_read` 族（qwen4_ktq.cpp:750-760），零 mhc_/ihc_/gate_mul 命中 ⇒ librhc 9 行里 6 行永久 dormant。§334 审计原文（docs-probe-results.md:20380-20382，**注意不是 brief 说的 §335**）确认。附加发现：libr3d 自己已有 mHC 行（r3d_rows.cpp:5565-5588）⇒ 即便对 DS41，rdna3-fusions mHC 行也只是副本。
+- **mHC 族 = 另一族**：`mhc_*`/`iHC`/`gate_mul` 是 DS41/hyv4flash 的 op 族（发射点 arch/deepseek41/deepseek41.cpp:897/907、hyv4flash_common.h:602-792）。qwen4 走 `hc_write_read`/`gather_hc_write_read` 族（qwen4_ktq.cpp:750-760），零 mhc_/ihc_/gate_mul 命中 ⇒ librhc 9 行里 6 行永久 dormant。§334 审计原文（docs/probe-results.md:20380-20382，**注意不是 brief 说的 §335**）确认。附加发现：libr3d 自己已有 mHC 行（r3d_rows.cpp:5565-5588）⇒ 即便对 DS41，rdna3-fusions mHC 行也只是副本。
 - **qwen4 graph 真正点名的只有两类**：
   1. **token-gate stretch ×3**（hc_token_gate_eval/add/cast_tgate_add，librhc）——条件性点名：仅当 control vector 带 token_gates 加载（OpenCast steering）才发出。生产 yaml 无 control-vector ⇒ 运行时 dormant。且 libr3d 无此三行，今天由 opencast/libavx/libref 服务 ⇒ librhc 副本非新能力。
   2. **gemm_nt_q_multi**（libr3dmoe）——已 live（dflash2 K+V/Q+K+V、qsa Q+K+V，ktq_fuse.h:50-53 默认 ON），但由 libr3d 自己的 gemm_i8a8_multi_m16 行服务（prio 50），libr3dmoe 副本 PARKED。§343 census 实测 24 节点，判「早已融合在烧」。
@@ -181,7 +181,7 @@ Crimson 的短板：上下文/并发不够（只能 262144 ctx / 2 并发，达�
 
 **净判定**：crimson §7 残余项 1/2/3 全部收口。项 1（B v2 K 分片）靶=无；项 2（mHC caveat）确认；项 3（fused2h 移植）机制全有，真差距 = 服务路径 launch 结构，零代码 A/B（候选 A+D）先行量清，字节保持移植件（候选 B）条件做。**下一步 = 候选 A+D 的零代码 A/B 会话**（RADIANCE_HC_G=0/1 × WPE × M=1..16），这是 fused2h 问题在我们 kernel 上的直接回答。
 
-## §10 hc 线判负归档（2026-12-26，归口 = docs-probe-results.md §376）
+## §10 hc 线判负归档（2026-12-26，归口 = docs/probe-results.md §376）
 
 > §9.3/§9.4 的「下一步 = 候选 A+D 零代码 A/B 会话」被本轮代码考古证伪。用户 m02624「同意A」+ m02628「试试A」：hc 线判负归档，转 moe/gemm 线（45.3%）。
 

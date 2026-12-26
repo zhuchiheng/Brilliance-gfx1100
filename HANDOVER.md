@@ -1,7 +1,7 @@
 # HANDOVER — Radiance/Brilliance gfx1100 + Qwen4-35B-A3B
 
-截至 2026-12-26 晚。git main `49a68e0b`（已推 origin）。docs-probe-results.md 到 **§380**。
-本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs-probe-results.md`（§1–§377）
+截至 2026-12-26 晚。git main `49a68e0b`（已推 origin）。docs/probe-results.md 到 **§380**。
+本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs/probe-results.md`（§1–§380）
 与 `AGENTS.md`（工作约定/铁律）。先读 AGENTS.md，再读本文件，再按需跳 §。
 **四引擎深挖报告** = `docs/four-engine-deep-dive-20261223.md`（rdna3-fusions / Clifford qwen4-radeon-500 /
 SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusions,qwen4-radeon-500-tok-sec,SmallTide,PHOTON}）。

@@ -1,6 +1,6 @@
 // pdl_chain_cost.hip -- what a chained wait costs, and whether it survives reversed submission.
 //
-// Why (docs-probe-results.md sec 292, "四、待定问题与建议顺序"): anyorder_order_probe.cpp answered the
+// Why (docs/probe-results.md sec 292, "四、待定问题与建议顺序"): anyorder_order_probe.cpp answered the
 // ORDER and FORWARD-PROGRESS questions with spinning no-op blocks and found that a consumer resident
 // on every CU does not starve a later producer. It explicitly refused to extrapolate the cost:
 // "decode 场景里消费者是 GEMM/attention（不是空转自旋），实际代价会小得多，但必须用真实 kernel 量，

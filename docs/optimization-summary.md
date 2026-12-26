@@ -1,7 +1,7 @@
 # Radiance 400K decode 优化：22 轮结论
 
 本机 RX 7900 XTX（96 CU）over USB4，Qwen4-35B-A3B，409600 上下文。
-2026-12-14 的 22 轮工作记录，证据全部在 `docs-probe-results.md` 的 65 节里。
+2026-12-14 的 22 轮工作记录，证据全部在 `docs/probe-results.md` 的 65 节里。
 
 ---
 

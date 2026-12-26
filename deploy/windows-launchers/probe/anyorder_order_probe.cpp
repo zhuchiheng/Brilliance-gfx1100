@@ -1,6 +1,6 @@
 // anyorder_order_probe.cpp -- what hipExtAnyOrderLaunch actually guarantees on this box.
 //
-// Why (docs-probe-results.md sec 291): the engine's "chain" mechanism (libr3d/r3dh_chain.h,
+// Why (docs/probe-results.md sec 291): the engine's "chain" mechanism (libr3d/r3dh_chain.h,
 // libr4d/r4d_chain.h) needs exactly one thing -- keep submission order, drop only the
 // wait-for-completion. On Windows the only knob that touches the barrier is
 // hipExtAnyOrderLaunch, whose contract is "any order" (hip_runtime_api.h:8111), which is

@@ -14,7 +14,7 @@ namespace rad {
 namespace {
 /* The resolve's control block, in ints: 16 words are the ABI (libref, ref_kvstream.cpp; avx's
  * numel check), widened to 32 only under the RAD_KV_PROBE CMake switch, whose other half lives
- * in engine.cpp and gen_kv_resolve.hip (docs-probe-results.md 247). */
+ * in engine.cpp and gen_kv_resolve.hip (docs/probe-results.md 247). */
 constexpr int kKvCtlInts =
 #ifdef RAD_KV_PROBE
     32

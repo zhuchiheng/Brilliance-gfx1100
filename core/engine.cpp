@@ -3653,7 +3653,7 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
         r.max_misses  = c[11];
         r.max_claims  = c[12];
 #ifdef RAD_KV_PROBE
-        /* The timing probe's extension words (gen_kv_resolve.hip, docs-probe-results.md 247). */
+        /* The timing probe's extension words (gen_kv_resolve.hip, docs/probe-results.md 247). */
         r.clock_victims = c[13];
         const int64_t* const x = (const int64_t*)(c + 16);
         r.ph0     = x[0];

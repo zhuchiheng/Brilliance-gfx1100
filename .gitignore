@@ -29,7 +29,7 @@ deploy/windows-launchers/probe/*.exe
 !deploy/windows-launchers/probe/moe_probe.exe
 !deploy/windows-launchers/probe/random_pages.exe
 !deploy/windows-launchers/probe/read_patterns.exe
-# probe run logs (numbers that matter are transcribed into docs-probe-results.md)
+# probe run logs (numbers that matter are transcribed into docs/probe-results.md)
 deploy/windows-launchers/probe/*.log
 deploy/windows-launchers/probe/*.txt
 

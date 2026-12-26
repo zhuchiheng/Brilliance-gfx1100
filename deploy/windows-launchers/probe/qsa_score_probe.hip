@@ -1,7 +1,7 @@
 // qsa_score_probe.hip -- one question: can a thread-core form of the QSA block score beat the
 // production WMMA matrix kernel at the real shapes, and how far is each from the read ceiling?
 //
-// Background (docs-probe-results.md sec 17-21, 55-56, 202, 305-ding):
+// Background (docs/probe-results.md sec 17-21, 55-56, 202, 305-ding):
 //   production = qsa_score_mx_kernel<4>: one wave = 16 query rows x a block range, WMMA over
 //   n=128, 4 heads resident as qf[4][8] -> 234 VGPR -> 2 waves/SIMD. Decode (M=4, nb=100355)
 //   runs at 53 GB/s of the 887 ceiling because 1572 waves x tpw=4 serial tiles hide nothing.

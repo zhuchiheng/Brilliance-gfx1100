@@ -34,7 +34,7 @@ DFlash2 替换 MTP 头时 `blk.40` / `mtp.*` 从声明里消失，`--in-place` �
 ## 铁律负一：起长驻服务必须脱离 harness 进程树（2026-12-15 两次实证）
 
 **agent 会话里 `Start-Process` 拉起的进程与 DSH 同属一个 Windows Job——harness 一重启整棵树静默死亡**
-（无事件、无 WER、无退出日志；13:03 案与前一晚 PID 11152 失踪同因，见 `docs-probe-results.md` 224 节）。
+（无事件、无 WER、无退出日志；13:03 案与前一晚 PID 11152 失踪同因，见 `docs/probe-results.md` 224 节）。
 
 起 8099 服务只有两条安全路径：
 1. **计划任务**：`schtasks /create /tn radiance-qwen4 /tr "cmd.exe /c \"E:\software\radiance-qwen4\start-radiance-qwen4.bat\" 8099 low detach" /sc once /st <HH:mm> /f && schtasks /run /tn radiance-qwen4 && schtasks /delete /tn radiance-qwen4 /f`
@@ -70,7 +70,7 @@ powercfg /setactive SCHEME_CURRENT
 **（2026-12-17 更正：原「kv_resolve 占 16.6%、走 avx_kv_resolve 全量校验扫描」一句已被
 §46/§133 证伪——avx_kv_resolve 入口标记在 400K 一个字没打，实跑 GPU `kv_resolve_i32`，
 重采只占 1.2%。电源计划 2.47x 的教训本身仍成立，它量的是全部 libavx host op 的串行总和，
-不是 kv_resolve 一项。见 docs-probe-results.md §46、§133。）**
+不是 kv_resolve 一项。见 docs/probe-results.md §46、§133。）**
 
 **引擎启动日志里就写着 `note cpu-governor: ... fix: powercfg /setactive SCHEME_MIN`。**
 
@@ -140,7 +140,7 @@ drafter 是容器里定死的 7 行 block head（`depth_cfg_.max = min(drafter_.
 
 任何性能判断必须先有 profile 或 probe 的数字。**不许用「应该」「大概」「按理说」推。**
 
-本项目已经因为用估算代替测量跑偏过五次（都记在 `docs-probe-results.md`）：
+本项目已经因为用估算代替测量跑偏过五次（都记在 `docs/probe-results.md`）：
 
 | 错误估算 | 实测真相 |
 |---|---|
@@ -158,7 +158,7 @@ drafter 是容器里定死的 7 行 block head（`depth_cfg_.max = min(drafter_.
 cd E:\software\_brilliance_probe
 git checkout main
 git checkout -b exp/<主题>-<日期>      # exp/barrier-20261214
-# 改代码 → 编译 → 测量 → 记录到 docs-probe-results.md
+# 改代码 → 编译 → 测量 → 记录到 docs/probe-results.md
 # 成功：git checkout main && git merge --no-ff exp/<主题>-<日期>
 # 失败：git checkout main（分支留着，不删）
 ```
@@ -204,7 +204,7 @@ cmd /c "call `"$vcvars`" >nul 2>&1 && E:\software\ninja-win\ninja.exe -j 4 -C E:
 libr3d/                   gfx11 kernel（r3d_gemm_i8a8.hip 是 GEMM 主战场）
 libr4d/                   gfx12 参考实现（移植来源）
 deploy/windows-launchers/probe/   探针：hbm_peak / read_patterns / gemm_stages / tile_stages
-docs-probe-results.md     45 节实测记录（改任何东西前先读相关章节）
+docs/probe-results.md     380 节实测记录（改任何东西前先读相关章节）
 E:\software\radiance-qwen4\        运行目录（配置、日志、缓存 prompt）
 ```
 

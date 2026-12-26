@@ -69,7 +69,7 @@ constexpr int kThreads = 1024;
  * its store adjacent, and the miss copy needs its four loads issued first (step 6). */
 typedef unsigned int kv_v16 __attribute__((ext_vector_type(4)));
 
-/* The streaming-tax probe (docs-probe-results.md 242-247: the tax closed as the block drafter's
+/* The streaming-tax probe (docs/probe-results.md 242-247: the tax closed as the block drafter's
  * passes wiping the residency maps every step; kept behind the RAD_KV_PROBE CMake switch to
  * re-measure). wall_clock64() is __ockl_steadyctr_u64, a constant 100 MHz counter -- clock64()
  * follows the shader clock and measured negative spans under DVFS, and s_memrealtime needs a

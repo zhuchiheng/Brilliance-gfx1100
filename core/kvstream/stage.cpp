@@ -270,7 +270,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
 #ifdef RAD_KV_PROBE
                 /* BRILLIANCE-EXPROBE (2026-12-16): how often does the staged->ring handoff wipe
                  * the maps? A wipe per STEP reloads the whole union and IS the DFlash2 streaming
-                 * tax (docs-probe-results.md 246). Count, and print every 50th. */
+                 * tax (docs/probe-results.md 246). Count, and print every 50th. */
                 static std::atomic<int64_t> wipes{0};
                 const int64_t w = ++wipes;
                 if (w <= 5 || (w % 50) == 0)

@@ -5,7 +5,7 @@ raspy135/SmallTide（121★，AMD RDNA4）= 『边生成边还 VRAM』，catonoo
 深入分析这几个，形成报告」。
 
 素材 = 四家 README/PLAN/INTEGRATION/BUILD_REPORT/LIMITATIONS/白皮书附录/基准文档 + 本仓库实测
-（docs-probe-results.md §260/§266/§316/§326-§328）。所有他家数字均标注出处文件；我们的数字标 §。
+（docs/probe-results.md §260/§266/§316/§326-§328）。所有他家数字均标注出处文件；我们的数字标 §。
 
 ---
 
@@ -425,7 +425,7 @@ Clifford 侧还学到一条纪律：**block 数 ≈ CU 整倍时禁用 retire**�
 - 三审计（§2.6）子代理产物：E:\software\qwen4-vgpr-audit\（carve.py / shipped_meta.yaml 14876 条 /
   resp_common.rsp 复现 flags / exp_moe_e1·e2 / exp_hc_e4）；C:\Users\X\AppData\Local\Temp\iqr_audit_moe.s
   （ISA 直方图源）；退休审计的链清单全带 file:line（rg_kernel r3d_router_gemm_scatter.hip:421-430 等）。
-- 我们：docs-probe-results.md §260（KV 全驻留）、§264（语料切片纪律）、§266（400K 画像）、
+- 我们：docs/probe-results.md §260（KV 全驻留）、§264（语料切片纪律）、§266（400K 画像）、
   §316（TTFT/prefill）、§326-§328（mx1h）、§330（pin 探针/工具链）、§331-§332（普查/同卡筛选）。
 
 

@@ -83,7 +83,7 @@ A	docs-i4r-nondeterminism.md
 A	docs-ideas-50.md
 A	docs-optimization-summary.md
 A	docs-phase2-plan.md
-A	docs-probe-results.md	# measured record, sections 1-251
+A	docs/probe-results.md	# measured record, sections 1-251
 A	docs-xp-shim-plan.md
 M	libavx/avx_cases.cpp
 M	libavx/avx_common.h
