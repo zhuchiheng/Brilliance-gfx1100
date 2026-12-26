@@ -22405,3 +22405,39 @@ Strata pr53（`git branch -a --contains 61b4cbd0` → 只有 pr53）native_mmvq.
 
 ### 锚点备查
 docs:20564 · rad_linear.h:1547/:2037-2038/:2076/:2687-2701 · rad_block_moe_q.h:2603-2604/:2611-2620/:2969/:3203 · qwen4exp_fp8.cpp:1294-1295/:1308/:1456-1457 · r3d_iqr_layout.cpp:28-91 · r3d_rows.cpp:1977/:2830/:3787/:4923/:4926-4930/:4928 · r3dh_gemm_iqr.hip:504-507/:508-540/:517/:530/:539 · docs:22308/:22330 · CMakeLists.txt:333。
+
+## §381 2026-12-26 router 本体探针（--perfrtp）→ 判负（fused ≈ GEMM-alone，非 GEMM 攻击面 ≤0.09%；GEMM 已到 1 MB 权重读带宽地板）
+
+### 触发
+§379 附带发现② + §380 parked#1：router_gemm_topk_scatter 2.6% 族份额（1.075 ms/step 消融，含串行等待）**从未被任何探针攻过**，L3 探针点名「若将来找 >3% 的活，它比 route-down 融合更值得先看」。用户选 A（测准 µs/call 再判，不靠估算）。现成 harness = r3d_selftest `--perfrgs`（dlopen libr3d.dll、standalone、不碰引擎）。
+
+### 方法（r3d_selftest.cpp 加 `--perfrtp <M>`）
+- `--perfrgs` 的 `perf_one()` 硬编码 ne=512/K=2560/tk=10（非生产几何），不可复用；新写 `router_piece_main(M)`，**生产几何**（docs:16112/§266）：ne=256 / K=2048 / top_k=8 / T=M×tk。
+- 三段各跑 warmup + libr3d 单发 cold 中位 100（`perf_time_launch` 同款）：
+  1. **融合** `moe_router_gemm_topk_scatter`（GEMM+topk+counting-sort+scatter+shared-expert gate 一 launch，r3d_rows.cpp:3446-3456）
+  2. **GEMM 零件** `gemm_nt_bf16_m16`（a[M,2048]@b[256,2048]^T→y[M,256]，r3d_rows.cpp:3338）
+  3. **topk 零件** `moe_router_topk_bf16`（纯 selection：logits→expert_ids/w，r3d_rows.cpp:3438）
+- Windows 构建修复（r3d_selftest 原 `if(NOT WIN32)` 排除在 Windows 外）：libr3d/CMakeLists.txt:339 `if(NOT WIN32)`→`if(TRUE)`（host 编译器 = ROCm clang，spawn.h/unistd.h/sys/wait.h 能解析）+ r3d_selftest.cpp:12982 devw namespace 加 `#ifdef _WIN32` guarded() 回退（MSVC-target host 缺 sigaction/sigsetjmp）。只编 exe，未重建 libr3d.dll（引擎 PID 44324 未受扰）。
+
+### 结果（cold median µs，电源=高性能）
+| M | 融合 | GEMM-alone | topk-alone |
+|---|---|---|---|
+| 1 | 1.3 | 1.4 | 1.3 |
+| 4 | 1.4 | 1.2 | 1.8 |
+| 8 | 1.4 | 1.3 | 1.2 |
+
+- **融合 ≈ GEMM-alone**（都 ~1.3 µs，M 不变）；topk/sort/scatter 折进融合核只 +0.1-0.4 µs（噪声内）。
+- **GEMM cold 平于 M**：b 矩阵 256×2048×2 = 1 MB 与 M 无关 → **带宽地板 1 MB / 887 GB/s = 1.13 µs ≈ 实测 1.2-1.4**。GEMM 部分已到底，无 kernel 攻击面。
+- warm 数（融合 20 µs）是 host launch 速率瓶颈，非 kernel。
+
+### 对账（router 家族真值）
+- docs:22369「生产 b2b **1.30 µs/launch**，§298 L17595」= 我的 cold 1.3 µs ✓（口径吻合）。
+- 38 calls/step（docs:16112「38 MoE 层/步，256 专家 top-8」）。
+- **纯 kernel = 1.30 µs × 38 = 49 µs/step = 0.30% of 16.47 ms/step**。
+- 2.6% / 1.075 ms/step / 2.53 ms 消融 = **profiled 族份额**（含串行等待 + profile-ops 4.4× 膨胀，§271/§298），非可攻 kernel 时间。
+
+### 判决：判负
+fused ≈ GEMM-alone ⇒ 非 GEMM 攻击面（topk/sort/scatter）≤0.4 µs × 38 = **15 µs/step = 0.09% << 3%**；GEMM 部分已到 1 MB 权重读带宽地板（1.13 µs），无 kernel 优化空间。**router 本体收口**——2.6% 族份额是 profiled 口径 + 融合后已达带宽地板，不是未被攻过的金矿。§380 parked#1 清账。
+
+### 锚点备查
+r3d_selftest.cpp:14413(perf_one) / :14370(perf_time_launch) / :14354(g_perfrgs) / :14358(perf_find_row) / :16374(arg parse) / :16416(main hook) · r3d_rows.cpp:3338(gemm_nt_bf16_m16) / :3438(moe_router_topk_bf16) / :3446-3456(scatter) / :3465-3469(upto64) · libr3d/CMakeLists.txt:339 · r3d_selftest.cpp:12982(devw guard) · docs:16112 / :22369 / §271 / §298 L17595 / §266。
