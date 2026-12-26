@@ -22538,8 +22538,15 @@ qsa_select split 路径被「简化代码」按 17K 测量关掉（254.31 vs 252
 ### E. 现役引擎状态对账
 PID 25216（df2 patch 时代重建，含 12-26 前全部 merge）v2.12.0：RAD_DF2_HEAD_ROWS=0、无 w8a16h flag、无 i8v env → 三门全 OFF/默认。§374 Arm A（= 现生产配置）实测 15.91 ms/step，在历史 16.0-16.5 带内无漂移；§342「今天变慢」已钉死为语料漂移（ms/step 16.06 vs 16.50，kernel 无回退）。
 
+### F. 收口实测（12-27 01:28，用户令「跑一次」）
+生产引擎（PID 25216、8099、高性能电源计划，无重启）各跑一次 det-check + exp29-prod400k-pinned：
+- **det-check**：6/6 全收敛同一哈希 `782BD37FD282D7C7` / 3821 字符——decode 确定性 + prefix cache 路径复现全过，且**恰等于 §326 官方门禁**（12-25 晚登记值）。四个 det-out 文件（今日 fixed/nonce + 12-26 基线副本）sha256 全为 `a38106d7b087981d`，逐字节一致——输出跨 w8a16h 合并、df2 patch、引擎重启稳定。
+- **exp29 400K**（语料 590 files / 3,909,940 chars，tail 1200 tok 钉版）：MEDIAN **203.7 tok/s | 15.71 ms/step** | 3.20 tok/step | acc 36.3%；runs 2-5 = 15.67-15.72 ms/step；step_ns_decode_recent 15.69；kv misses 0。日志 = `E:\software\radiance-qwen4\exp29-prod400k-pinned-1227.log`。
+- **历史带对账**：12-23 pinned 15.98 / 12-24 armA 15.93 / 12-26 ABBA-OFF 15.87 ms/step → 今日 15.71 **全系列最低**。tok/s 下降（222.5→203.7）全为语料漂移（acc 41.5%→36.3%，与 armA 36.2% 同源；ms/step 为尺，§342 纪律）。
+- **判决**：w8a16h OFF 臂 vs 移植前二进制无隐性回退；三个 gated-OFF 定制在 15.7 ms/step 下不可见。判决段的残留不确定性清零。
+
 ### 判决
-**无活回退。**每个合入定制 = 实测收益 / bitwise-flat / gated-OFF 且 OFF 路径字节同或 ns 级。唯一残留不确定性：w8a16h OFF 臂从未与移植前二进制直接 A/B（ABBA 是移植后 ON vs OFF），但「flag unset 哈希不变」门禁 + 改动性质（setup 期 operand 声明 + 每 row 一次判空）把残余项压在噪声下；若要绝对钉死，跑一次现引擎 vs 移植前 build 的 det-check + 400K 中位即可（哈希门禁已覆盖恒等性，预期无新信息）。
+**无活回退。**每个合入定制 = 实测收益 / bitwise-flat / gated-OFF 且 OFF 路径字节同或 ns 级。唯一残留不确定性：w8a16h OFF 臂从未与移植前二进制直接 A/B（ABBA 是移植后 ON vs OFF），但「flag unset 哈希不变」门禁 + 改动性质（setup 期 operand 声明 + 每 row 一次判空）把残余项压在噪声下；若要绝对钉死，跑一次现引擎 vs 移植前 build 的 det-check + 400K 中位即可（哈希门禁已覆盖恒等性，预期无新信息）。**→ 已收口（F 节，12-27）：det 哈希 = §326 官方门禁逐字节一致，400K 15.71 ms/step 全系列最低，OFF 臂无隐性回退。**
 
 ### 锚点
 docs:§127-§128（L5820-5905）· §180-§183（L9174-9442）· §311（L19454 区）· §317 · §342（L20656）· §369（L21970-22049）· §374 · scheduler.cpp:5601/:6545-6557 · r3d_shapes.cpp:629/:641 · r3dh_gemm_i8a8.hip:295-299/:449-472 · r3d_rows.cpp:3269-3275/:3816-3820 · docs/W8A16H-SHARED-DOWN.md · start-8098-exp.bat:30-31。
