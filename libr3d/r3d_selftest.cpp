@@ -12982,6 +12982,13 @@ static void check_i8a8_numerics() {
 #ifdef RAD_HAVE_HIP
 namespace devw {
 
+#ifdef _WIN32
+/* The MSVC-target host has no POSIX sigaction/sigsetjmp. The segv guard is dropped: the perf modes
+ * (--perfrgs/--perfrtp/--perfrope) time known-good rows and do not fault, so a plain call is enough.
+ * Only the --case device phase caught a faulting launch as FAIL; on Windows such a fault crashes the
+ * process instead (the spawn-isolation path is POSIX-only, and --case is not run here). */
+template <class F> int guarded(F fn, int* rc) { *rc = fn(); return 0; }
+#else
 sigjmp_buf g_jb;
 volatile sig_atomic_t g_armed = 0;
 void on_segv(int) { if (g_armed) siglongjmp(g_jb, 1); signal(SIGSEGV, SIG_DFL); raise(SIGSEGV); }
@@ -12998,6 +13005,7 @@ template <class F> int guarded(F fn, int* rc) {
     sigaction(SIGSEGV, &old, nullptr);
     return faulted;
 }
+#endif
 
 struct DeviceOnly {
     void* p = nullptr; size_t size = 0; hipMemGenericAllocationHandle_t h{}; int stage = 0;
@@ -14351,6 +14359,7 @@ static void check_moe_w4nl_numerics() {
  * with --halo, libhalo's router_gemm_topk_scatter_bf16 from the second plugin. Both plugins are
  * driven through the same RadKernelInfo ABI with identical inputs. */
 static long long g_perfrgs = 0;
+static long long g_perfrtp = 0;
 static const char* g_halo_path = nullptr;
 static const char* g_rgrow = nullptr;   /* --rgrow <row>: the libr3d row --perfrgs times */
 
@@ -14545,6 +14554,90 @@ static void router_perf_main(long long M)
         perf_one(hh, "warmup", "router_gemm_topk_scatter_bf16", M);
         perf_one(hh, "libhalo", "router_gemm_topk_scatter_bf16", M);
     }
+}
+
+/* ---- --perfrtp <M> : the router's internal split at the SERVED geometry. blk.40.ffn_gate_inp is
+ * 256x2048 and the router is top-8 (startup log "256 from the directory"), so ne=256, K=2048, tk=8
+ * -- NOT the 512/2560/10 stress geometry --perfrgs hardcodes. Times three rows at that geometry so
+ * the fused op's microseconds can be attributed: (1) the fused router row itself (M<=16 band; its
+ * GEMM is byte-identical to gemm_nt_bf16_m16 per r3d_rows.cpp:3449), (2) the GEMM piece alone
+ * (gemm_nt_bf16_m16, a[M,K]@b[ne,K]^T -> y[M,ne]), (3) the selection piece alone
+ * (moe_router_topk_bf16, logits[M,ne] -> ids, w). fused - gemm - topk = scatter + fusion overhead.
+ * Each piece is warm-then-counted like --perfrgs (the first timing in a process runs ~2x slow).
+ * ---- */
+#ifdef RAD_HAVE_HIP
+/* one piece timing: the operand tensors already live in dv (caller-owned); build args, allocate
+ * scratch in dv, init/fini guarded (gemm_nt_bf16_m16 and moe_router_topk_bf16 have no init/fini). */
+static void perf_piece(void* h, moenum::Dev& dv, const char* label, const char* row,
+                       RadTensor* t, int n_t, const RadParam* ip, int nip,
+                       const RadParam* p, int n_p, long long M)
+{
+    using namespace moenum;
+    const RadKernelInfo* k = perf_find_row(h, row);
+    if (!k || !k->launch) { std::printf("%-8s M=%-3lld %-34s absent\n", label, M, row); return; }
+    RadArgs a{};
+    a.t = t; a.n_t = n_t; a.p = p; a.n_p = n_p; a.world_size = 1;
+    const int64_t sb = k->scratch ? k->scratch(&a) : 0;
+    void* sc = sb > 0 ? dv.put(nullptr, (size_t)sb) : nullptr;
+    a.scratch = sc; a.scratch_bytes = sb;
+    void* inst = nullptr;
+    if (k->init && k->init(ip, nip, 0, 1, &inst) != RAD_OK) { std::printf("%s: init %s failed\n", label, row); return; }
+    a.instance = inst;
+    perf_time_launch(k, a, label, row, M, 20);
+    if (k->fini) k->fini(inst);
+}
+
+static void router_piece_main(long long M)
+{
+    using namespace moenum;
+    const long long ne = 256, K = 2048, tk = 8, T = M * tk;
+    StLcg32 rng(0xC0FFEE00u + (uint32_t)M);
+    std::vector<uint16_t> ha((size_t)(M * K)), hb((size_t)(ne * K)), hg((size_t)K);
+    for (auto& v : ha) v = rng.next_bf16(0.12f);
+    for (auto& v : hb) v = rng.next_bf16(0.12f);
+    for (auto& v : hg) v = rng.next_bf16(0.12f);
+    Dev dv;
+    void* dA = dv.put_vec(ha);                       /* activation  [M, K]   */
+    void* dB = dv.put_vec(hb);                       /* expert weight [ne, K] */
+    void* dG = dv.put_vec(hg);                       /* shared gate [K]      */
+    void* dL = dv.put(nullptr, (size_t)(M * ne) * 2);/* logits      [M, ne]  GEMM out / topk in */
+    void* dI = dv.put(nullptr, (size_t)T * 4);       /* expert ids  [T] i32  */
+    void* dW = dv.put(nullptr, (size_t)T * 2);       /* expert w    [T]      */
+    void* dS = dv.put(nullptr, (size_t)T * 4);       /* sorted      [T] i32  fused only */
+    void* dO = dv.put(nullptr, (size_t)(ne + 1) * 4);/* offsets     [ne+1]   */
+    void* dC = dv.put(nullptr, (size_t)ne * 4);      /* counts      [ne]     */
+    void* dY = dv.put(nullptr, (size_t)M * 2);       /* gate out [M] / GEMM y [M, ne] */
+
+    /* (1) the fused router row -- the served op at M<=16. */
+    {
+        RadTensor t[10] = { dense(dA, RAD_BF16, M, K), dense(dB, RAD_BF16, ne, K), dense(dG, RAD_BF16, K, 1),
+                            dense(dL, RAD_BF16, M, ne), vec(dI, RAD_I32, T), vec(dW, RAD_BF16, T),
+                            vec(dS, RAD_I32, T), vec(dO, RAD_I32, ne + 1), vec(dC, RAD_I32, ne),
+                            vec(dY, RAD_BF16, M) };
+        const RadParam ip[] = { pi("M", 64), pi("K", K), pi("n_expert", ne), pi("top_k", tk), pi("norm", 1), ps("dtype", "bf16") };
+        const RadParam p[]  = { pi("M", M), pi("K", K), pi("n_expert", ne), pi("n_local", ne), pi("top_k", tk),
+                                pi("norm", 1), ps("dtype", "bf16"), pi("expert_base", 0) };
+        perf_piece(g_h, dv, "warmup", "moe_router_gemm_topk_scatter", t, 10, ip, 6, p, 8, M);
+        perf_piece(g_h, dv, "libr3d", "moe_router_gemm_topk_scatter", t, 10, ip, 6, p, 8, M);
+    }
+    /* (2) the GEMM piece alone. */
+    {
+        RadTensor t[3] = { dense(dA, RAD_BF16, M, K), dense(dB, RAD_BF16, ne, K), dense(dY, RAD_BF16, M, ne) };
+        const RadParam p[] = { pi("M", M), pi("N", ne), pi("K", K), ps("dtype", "bf16") };
+        perf_piece(g_h, dv, "warmup", "gemm_nt_bf16_m16", t, 3, p, 0, p, 4, M);
+        perf_piece(g_h, dv, "libr3d", "gemm_nt_bf16_m16", t, 3, p, 0, p, 4, M);
+    }
+    /* (3) the selection piece alone. */
+    {
+        RadTensor t[3] = { dense(dL, RAD_BF16, M, ne), vec(dI, RAD_I32, T), vec(dW, RAD_BF16, T) };
+        const RadParam p[] = { pi("M", M), pi("n_expert", ne), pi("top_k", tk), pi("norm", 1), ps("dtype", "bf16") };
+        perf_piece(g_h, dv, "warmup", "moe_router_topk_bf16", t, 3, p, 0, p, 5, M);
+        perf_piece(g_h, dv, "libr3d", "moe_router_topk_bf16", t, 3, p, 0, p, 5, M);
+    }
+#else
+    (void)M;
+    std::printf("built without HIP\n");
+#endif
 }
 
 /* ------------------------------------------------------------------ the two-rank all-reduce
@@ -16371,6 +16464,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--jobs") && i + 1 < argc) jobs = std::max(1, std::atoi(argv[++i]));
         else if (!std::strcmp(argv[i], "--batch") && i + 1 < argc) batch_size = std::max(1, std::atoi(argv[++i]));
         else if (!std::strcmp(argv[i], "--perfrgs") && i + 1 < argc) g_perfrgs = std::atoll(argv[++i]);
+        else if (!std::strcmp(argv[i], "--perfrtp") && i + 1 < argc) g_perfrtp = std::atoll(argv[++i]);
         else if (!std::strcmp(argv[i], "--perfrope") && i + 1 < argc) g_perfrope = std::atoll(argv[++i]);
         else if (!std::strcmp(argv[i], "--halo") && i + 1 < argc) g_halo_path = argv[++i];
         else if (!std::strcmp(argv[i], "--rgrow") && i + 1 < argc) g_rgrow = argv[++i];
@@ -16413,6 +16507,7 @@ int main(int argc, char** argv) {
     }
 
     if (g_perfrgs > 0) { router_perf_main(g_perfrgs); return 0; }
+    if (g_perfrtp > 0) { router_piece_main(g_perfrtp); return 0; }
     if (g_perfrope > 0) { rope_perf_main(g_perfrope); return 0; }
     if (!g_case) {
 #ifdef RAD_HAVE_HIP

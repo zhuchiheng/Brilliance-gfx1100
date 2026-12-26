@@ -335,8 +335,10 @@ target_compile_definitions(libr3d PRIVATE R3D_DENSE_IQR R3D_EXPERT_IQR HALO_QUAN
 # Catalogue dump: prints every row and, on a card, calls each launch with a minimal valid input, to
 # catch transcription errors in the constraint table. It dlopens the plugin so an undefined symbol
 # in the .so is caught too.
-# This standalone runner uses POSIX signals and dlopen.
-if(NOT WIN32)
+# This standalone runner uses POSIX signals and dlopen. Built on Windows too (the ROCm clang host
+# toolchain provides the POSIX headers); the --case crash-isolation / two-rank paths are guarded
+# _WIN32 below, the perf modes (--perfrgs/--perfrtp/--perfrope) are portable.
+if(TRUE)
   add_executable(r3d_selftest ${CMAKE_CURRENT_SOURCE_DIR}/r3d_selftest.cpp)
   # Links the HIP runtime to allocate the device buffers it feeds the kernels.
   target_link_libraries(r3d_selftest PRIVATE radiance::abi ${CMAKE_DL_LIBS} ${RAD_HIP_RUNTIME})
