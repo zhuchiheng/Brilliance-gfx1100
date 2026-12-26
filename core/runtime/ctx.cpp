@@ -1154,7 +1154,7 @@ int Ctx::lane_join(int from, int to) {
  * passes, which are never recorded (below). `ckpt_cut` and `ckpt_cu`: a pass carrying them is never recorded.
  * `vl_mask`: an image span is never recorded.
  */
-static_assert(sizeof(void*) != 8 || sizeof(RadBatch) == 576,
+static_assert(sizeof(void*) != 8 || sizeof(RadBatch) == 584,
               "RadBatch changed: check that Ctx::pass_key reads every new field a pass depends on");
 static_assert(sizeof(void*) != 8 || sizeof(RadKVGroupBatch) == 88,
               "RadKVGroupBatch changed: check that Ctx::pass_key reads every new field");
@@ -1198,6 +1198,8 @@ uint64_t Ctx::pass_key(const RadBatch* b) const {
     mix((uint64_t)b->phase);           mix((uint64_t)b->n_tok);      mix((uint64_t)b->n_seq);
     mix((uint64_t)b->n_out);           mix((uint64_t)b->max_q_len);  mix((uint64_t)b->max_ctx_len);
     mix((uint64_t)b->n_kv_groups);     mix((uint64_t)b->n_spec);     mix((uint64_t)b->draft_pass);
+    /* The DFlash2 prefix head: which head GEMM a draft pass issues (Strata 156ac50f). */
+    mix((uint64_t)b->df2_head_full);
     mix((uint64_t)b->n_checkpoints);   mix((uint64_t)b->n_seq_decode);
     mix((uint64_t)b->n_tok_decode);    mix((uint64_t)b->max_q_len_decode);
     mix((uint64_t)b->max_q_len_prefill); mix((uint64_t)b->n_draft_out); mix((uint64_t)b->n_ahead);

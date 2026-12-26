@@ -517,6 +517,10 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     dw.ds    = decl_b(b, nm.f("df_ds"),   RAD_F32, {sr, 1});
     dw.dsum  = decl_b(b, nm.f("df_dsum"), RAD_F32, {dg.n_embd / 128, spad});
     dw.dlog  = decl_b(b, nm.f("df_dlog"), dg.act_dtype, {sr, Dflash2::head_rows(dg)});
+    /* The prefix head's plane (RAD_DF2_HEAD_ROWS); 0 keeps the feature off. The block declares
+     * the narrower head GEMM over it only when this buffer exists. */
+    if (Dflash2::head_rows_pre(dg) > 0)
+        dw.dlog_pre = decl_b(b, nm.f("df_dlog_pre"), dg.act_dtype, {sr, Dflash2::head_rows_pre(dg)});
 
     const bool dh_shard = Dflash2::head_sharded(dg);
     if (!m.wt_lm_head.is_ktq && m.wt_lm_head.w_bf16 &&

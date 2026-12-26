@@ -1,33 +1,30 @@
 # HANDOVER — Radiance/Brilliance gfx1100 + Qwen4-35B-A3B
 
-截至 2026-12-26 下午。git main `9b271ad7`（已推 origin）。docs-probe-results.md 到 **§373**。
-本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs-probe-results.md`（§1–§373）
+截至 2026-12-26 晚。git main `9b271ad7`（已推 origin）。docs-probe-results.md 到 **§374**。
+本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs-probe-results.md`（§1–§374）
 与 `AGENTS.md`（工作约定/铁律）。先读 AGENTS.md，再读本文件，再按需跳 §。
 **四引擎深挖报告** = `docs/four-engine-deep-dive-20261223.md`（rdna3-fusions / Clifford qwen4-radeon-500 /
 SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusions,qwen4-radeon-500-tok-sec,SmallTide,PHOTON}）。
 
 ---
 
-## 0. 当前接手点（2026-12-26，用户要切新会话继续）
+## 0. 当前接手点（2026-12-26 晚，§374 判负后）
 
-**用户指令链**：m43727「先甲后乙」。甲（§373 落盘）已完；**乙 = 下面的 (b) DFlash2 prefix head，是唯一开放工作**。
+**§371 补三探针全部收口**。甲（§372/§373）上一轮已完；乙（§374，DFlash2 prefix head）本轮已判负。**无开放工作。**
 
-### §371 补三探针已收口（docs §372/§373，commit `106dd353` + `9b271ad7` 已推 origin）
+### §371 补三探针已收口（docs §372/§373/§374，commit `106dd353` + `9b271ad7` + `a8c5adaf` 已推 origin）
 - **(a) Nibbler ngram-ssd 读池 → 低优先**（§372）。靶 `embed_lookup_q(ple_ngram)` 稳态只占 **0.4%**、PLE 整条 1.8%——权威测量是 **§269**（L15022-15080，用的就是 exp39 数据），§269 早已判「不值得动那张 160M 行的表，队列② 维持关闭」。§371 补引的 §132「3%」是**流式时代**的数（表每读打盘），mapped + 全驻留后被 §269 证伪成 0.4% = **引错节**。exp39 复测（profiled 冷表）看到的「embed_lookup_q #1 host op、12.4→1.2 ms/call 冷→暖」是 profiling 假象（72.69 vs 16.47 ms/step = 4.4×，profile-ops「restores synchronisations」）+ 冷表（脚本停旧引擎全新起 → page cache 冷）。**教训（铁律一镜像）：引旧账前先查最近一节的权威测量——又一处「拿旧数当现役数」。**
 - **(c) KACQ/OwnDispatch → 负**（§373）。① chained 派发开着不了：`core/device/aql.cpp:187-189` 只链名字带 `r4dchain` 的 kernel（libr4d/gfx1201 命名），我们 libr3d 不带 → `chained=false`。② **C1 已判死派发线**（docs:19440）：715 launches/step、AQL 直提交 0.53 µs/op、graph replay 上界只省 0.4%；chaining 比 graph replay 更弱 → 省 ≤0.4%。③ kfdq 三件 gain 对单卡单序列 N/A（闲卡功耗是双卡的；GPU_MAX_HW_QUEUES 跨序列并行而生产 `max_num_seqs=1`）。④ §371 补搅混了两件正交事：2129 libavx op 是 **CPU 侧 host 串行 op**（电源计划 2.47× 量的东西），不归 GPU 派发管；它的杠杆在「② kernel 中成本」线。
+- **(b) DFlash2 prefix head → 负**（§374）。代码分析确认 drafter head 是**独立 GEMM**（`rad_block_dflash2_ktq.h:1792` 的 `dhead.step_logits` 调用 `w.dlog`/`w.dlog_pre`，非共享主模型 `logits_gemm`）。patch 机制：`RAD_DF2_HEAD_ROWS` 环境变量控制 prefix plane 行数（cap），`dflash_cap_lo()` (scheduler.cpp:37) static init；emit gate (scheduler.cpp:5600) 跟踪 `df2_last_high`；block query seed (scheduler.cpp:6545-6557) 判 `head_full`。cap=131072 时 N 维度从 248320 降到 131072（省约 47%）。**A/B 实测**（400K context, 256 gen, 3 runs/arm, temp=0）：Arm A (cap=0, 功能关闭) median 15.91 ms/step, 196.3 tok/s；Arm B (cap=131072) median 15.94 ms/step, 195.9 tok/s。**|delta|=0.2% < 3% → 判负。** drafter head GEMM 在 decode step 总耗时中占比太小，不是瓶颈。实验脚本 = `E:\software\radiance-qwen4\tmp-df2-head-ab.ps1`，日志 = `E:\software\radiance-qwen4\df2-head-ab.log`。
 
-### 乙（唯一开放）：(b) DFlash2 prefix head
-- **第一性上界已踩线**（§371 补 L22178）：dhead 读 248320×n_embd 2048×u4 ≈ 0.29 GB/draft，HBM ~800 GB/s → 0.36 ms，每步一个 draft block = **≥2.5% 步时**（按 round 摊更高）。
-- **移植模型** = Strata `156ac50f`（`kDf2HeadRows` 上限 + `kHighWindow=512` 窗升级门，常态只读 head 前 `n_dvocab_` 行；我们 `vocab_head_rows` 全词表 248320 无上限，`arch/common/rad_arch.h:1622-1624`）。
-- **⚠ 待解（新会话第一步）**：exp39 profile（profile-ops ON，`E:\software\radiance-qwen4\exp39-engine.err.log` 13.8 MB）里 dflash 系只有 blk.0-4 的 attn/ffn（gemm_nt_q N=12288/2048 等）+ `dflash.fc`(N=2048 K=10240) + `dflash.norm` + `dflash_conv`，**没找到独立的 N=248320 u4 head GEMM**——只有 `row_topk`(N=248320 R=32 f32 #1563) 与主模型 `logits_gemm`(n_vocab=248320 bf16 output.weight #1420/#1562，M≤8→#1420 / M≤7→#1562 两档)。**先搞清 DFlash2 drafter 的 head 是独立 GEMM 还是共享主模型 logits_gemm**：查 `rad_block_dflash2.h` / `engine_draft.cpp` / arch 的 dhead 注册 + `grep dflash exp39-engine.err.log` 全量。搞清后再坐实精确 µs。
-- **重启权衡**：§371 补说坐实精确 µs 须 8098 profile 臂（两全驻留容器各 ~17 GiB 装不进同一张 24 GB 卡，得停一个）。**但 exp39 已用 `_probe2.yaml`（= 生产配置 + `profile-ops: true`）跑过 400K** ⇒ 先试着从 exp39 profile 挖 dhead，挖不出再决定要不要重启起 8098 臂。
-- **判据**：精确 µs ≥3% 步时 → 移植 156ac50f（branch 实验，铁律二）；<3% → 判负收口。
-- **验证三步**照 §3/AGENTS.md（kbench 417 门 + det-check + 8K 800token 中位）。
+### 下一步方向
+§371 补三探针全部判负收口。如需继续优化，回到 docs-probe-results.md 的开放队列（§266 profile 的 moe_gemm_q 24.0% / gemm_nt_q 21.3% 仍是前两大热点）或 §260 的语料敏感性方向。
 
 ### 生产现状速查
-- 引擎 **PID 41588**（用户 12-26 手动恢复），端口 **8099**，`/health` = `{"qwen4-unc":"resident"}`，**v2.12.0**，max_model_len 409600，`max_num_seqs=1`，yaml = `E:\software\radiance-qwen4\qwen4-unc.dflash2.yaml`。/stats：prefix_hit 0.870、kv_tokens 243132/409688、draft_accept 0.676。
-- git main `9b271ad7` 已推 origin（`github.com/zhuchiheng/Brilliance-gfx1100`）；工作区干净。
-- 本轮新 commit：`106dd353`（§372）+ `9b271ad7`（§373）。
+- 引擎 **PID 44324**（本轮 A/B 后恢复），端口 **8099**，`/health` = `{"qwen4-unc":"resident"}`，**v2.12.0**，max_model_len 409600，`max_num_seqs=1`，yaml = `E:\software\radiance-qwen4\qwen4-unc.dflash2.yaml`，`RAD_DF2_HEAD_ROWS=0`（patch 功能关闭，生产基线）。
+- **注意**：本轮因 df2 patch 修改了 `rad_runtime.h`（RadBatch 576→584 bytes），全量重建了 kernel DLL（`build.ps1 -Flavor hip`）。旧的 libr3dmoe/librhc/libr3ahead/libr3dx 四个 DLL 不在当前 CMakeLists 中，已删除（它们是 12/23 的旧产物，保留会导致 ABI mismatch）。`pred_draft_test.cpp` 编译失败（`suffix.h` not found）是预先存在的问题，不影响引擎运行。
+- git main `a8c5adaf` 已推 origin（`github.com/zhuchiheng/Brilliance-gfx1100`）。
+- 本轮新 commit：`106dd353`（§372）+ `9b271ad7`（§373）+ `a8c5adaf`（HANDOVER §0 更新）。
 
 ---
 
@@ -36,7 +33,7 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 - **卡**：RX 7900 XTX 24 GiB over **USB4**（实测有效带宽 3.86 GB/s，墙在 dock 的 ASM246x 桥）。
   Host RAM 28 GB（生产引擎 RSS ~26.9 GiB）。CPU 侧 2129 个 op 走 `libavx`（host 串行，吃电源计划）。
 - **生产引擎**：端口 **8099**，`/health` = `{"qwen4-unc":"resident"}`。
-  截至 2026-12-26 = **PID 41588、v2.12.0**（用户手动恢复），max_model_len 409600、`max_num_seqs=1`、prefix_hit 0.870；
+  截至 2026-12-26 = **PID 44324、v2.12.0**（A/B 后恢复），max_model_len 409600、`max_num_seqs=1`、prefix_hit 0.870；
   历史门禁（12-25 晚）= 2.12（337a2e4）+ kbench 417 门，det-check `782BD37FD282D7C7`/3821（§326 官方门禁；902A475F/8859 是 exp 臂实例值）；
   mx1h 实验臂已于 §328 定案默认 OFF（旧「正在跑 ON 臂」一句作废）。
   **prediction 已上生产**（main merge 9a03d41，12-25 18:50 起 PID 10476）——OpenAI `prediction` 字段喂

@@ -358,7 +358,14 @@ TEST(the_slice_layer_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadBatch, layer_lo), (size_t)560);
     CHECK_EQ(offsetof(RadBatch, layer_hi), (size_t)564);
     CHECK_EQ(offsetof(RadBatch, mm_cu), (size_t)568);            /* Radiance's ABI 52 field, after Brilliance's */
-    CHECK_EQ(sizeof(RadBatch), (size_t)576);
+    CHECK_EQ(sizeof(RadBatch), (size_t)584);
+}
+
+/* The DFlash2 prefix head (Strata 156ac50f): the scheduler's high-window gate rides the step batch
+ * so a recorded replay keys it. Appended past ABI 52's mm_cu, so no earlier field moves. */
+TEST(the_dflash2_prefix_head_is_appended_past_mm_cu) {
+    CHECK_EQ(offsetof(RadBatch, df2_head_full), (size_t)576);
+    CHECK_EQ(sizeof(RadBatch), (size_t)584);
 }
 
 /* Forced alignment: RadAudioFormat's three fields sit past its old end (n_languages), so an

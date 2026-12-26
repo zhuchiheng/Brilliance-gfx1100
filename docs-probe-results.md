@@ -22228,3 +22228,33 @@ C8 原判（§293/§294）把 draft 深度自适应规则的阈值（stop 0.85 �
 - **(b) DFlash2 prefix head → 唯一真候选**（第一性上界 ≥2.5% 踩线，L22178），待乙：坐实精确 µs（重启 8098 profile 臂）或直接按上界移植 Strata `156ac50f`（kDf2HeadRows 上限 + kHighWindow=512 窗升级门）。
 - **(c) KACQ/OwnDispatch → 本节判负。**
 - §371 补给 (a)(c) 的「判值得」都是过乐观：(a) 引错节、(c) 引的 kfdq 对单卡单序列 N/A。**同 §372 教训——引旧账/旁证前先查权威测量与本机配置。**
+
+## §374 df2 prefix-head A/B 实测 → 判负
+
+**问题**：§371 补 (b) DFlash2 prefix head 是「唯一真候选」，第一性上界 ≥2.5% 踩线。需坐实精确 µs，≥3% → 移植 Strata `156ac50f`，<3% → 判负。
+
+**代码分析**：drafter head 是**独立 GEMM**，非共享主模型 logits_gemm。
+- `rad_block_dflash2_ktq.h:1792`：`head_pre = dhead.op_dlogits_pre && !batch->df2_head_full`。head_pre=true → `w.dlog_pre`（prefix plane，N=cap 行）；head_pre=false → `w.dlog`（full head，N=248320 行）。
+- `rad_block_dflash2_ktq.h:376`：`head_rows_pre = cap > 0 && cap < head_rows(g) ? cap : 0`。
+- `scheduler.cpp:37`：`dflash_cap_lo()` 读 `RAD_DF2_HEAD_ROWS` 环境变量，static init 一次，0=功能关闭。
+- `scheduler.cpp:5600`：emit gate，每次 emit token 若 id ≥ cap_lo 且 < 248044，更新 `df2_last_high`。
+- `scheduler.cpp:6545-6557`：block query seed，回扫最近 512 个 token 找 last high，判 `head_full`。
+- `kDf2HighWindow=512`，`kDf2SpecialFrom=248044`（Qwen4 BOS/EOS/PAD 尾区，永不算 high）。
+
+**A/B 实测**（400K context, 256 gen tokens, 3 runs/arm, temp=0, 高性能电源）：
+- Arm A (baseline): `RAD_DF2_HEAD_ROWS=0`（功能关闭，drafter 总用完整 248320 行 head）
+- Arm B (experiment): `RAD_DF2_HEAD_ROWS=131072`（功能开启，大多数 step 用 131072 行 prefix plane，N 维度减约 47%）
+
+**结果（median）**：
+| 指标 | Arm A | Arm B | delta |
+|------|-------|-------|-------|
+| ms/step | 15.91 | 15.94 | +0.2% |
+| tok/s | 196.3 | 195.9 | -0.2% |
+| tok/step | 3.12 | 3.12 | 0% |
+| acc | 33.3% | 33.3% | 0% |
+
+**判据**：ms/step 差异 ≥3% → 移植；<3% → 判负。**|delta|=0.2% < 3%，判负。**
+
+**结论**：drafter head GEMM 虽然是独立 GEMM，N 维度从 248320 降到 131072（省约 47% GEMM 行数），但在单卡单序列 400K decode 场景下，精确耗时节省 <0.2%，远低于 3% 阈值。drafter head GEMM 在 decode step 总耗时中占比太小，不是性能瓶颈。§371 补的「第一性上界 ≥2.5%」在此配置下未兑现——上界假设每步都读完整 head 权重，但实际 head GEMM 占总步时比例远低于上界推算。
+
+**§371 补三探针全部收口**：(a) 低优先、(b) 判负、(c) 判负。

@@ -87,6 +87,10 @@ struct StepPlan {
     /* Passed to RadBatch::draft_pass. 0 is a trunk step, r > 0 runs only the draft head, r < 0
      * is a history pass. */
     int     draft_pass = 0;
+    /* DFlash2 prefix head (Strata 156ac50f): a query step whose anchor still sits within the
+     * high window of the sequence's last high-vocabulary token reads the full head instead of
+     * the prefix plane. Set by Scheduler::block_query; 0 on every other plan (reset). */
+    bool    df2_head_full = false;
     /* How far past its position a row reads its token. The MTP head pairs hidden state i with
      * the token at i + 1 (rad_block_mtp_q.h), so its passes use 1. Do not derive this from
      * `draft_pass`: DFlash2's query block embeds the token at its own position and uses 0. */
@@ -121,6 +125,7 @@ struct StepPlan {
     void reset() {
         e.clear();
         n_tok = 0; phase = RAD_PHASE_DECODE; draft_pass = 0; tok_shift = 0; n_spec = 0;
+        df2_head_full = false;
         spec_is_tree = false; max_q_len = 0; max_ctx_len = 0; n_seq_decode = 0; n_tok_decode = 0;
         layer_lo = 0; layer_hi = 0; slice_j = 0; slice_m = 0; slice_last = false;
         group = -1; hold = false; decoding = false; held_n = 0;  // PP2XTP2: hugypufy

@@ -91,6 +91,12 @@ struct SchedReq {
     int64_t  probe_at = 0;
     int64_t  probe_gap = 128;    /* generated tokens to the next probe; doubles on a failed one */
     bool     probing = false;    /* a probe block was proposed and its verify is not yet committed */
+    /* DFlash2 prefix head (Strata 156ac50f): the prompt ++ output position of this text's last
+     * high-vocabulary token (at or above the RAD_DF2_HEAD_ROWS cap, below the special-token
+     * tail), -1 until one is seen. Describes the text, so it is reset at admission only
+     * (add_locked), not by drafter_reset(): a preemption keeps it, a recycled slot must not.
+     * block_query's high-window gate reads it to widen a block that still sits near it. */
+    int64_t  df2_last_high = -1;
 
     /* Clears all drafter state for the sequence in this slot, on admission and on preemption.
      * Slots are recycled, so anything not reset here leaks into an unrelated sequence: a stale
