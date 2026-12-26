@@ -22473,3 +22473,34 @@ r3d_selftest.cpp:14413(perf_one) / :14370(perf_time_launch) / :14354(g_perfrgs) 
 
 ### 锚点备查
 r3d_selftest.cpp:3372(build_gdn_recurrent o-loop) / :3507(build_gdn_conv_recurrent o-loop) / :3390(o-loop) / :16416(main hook g_perfgdn) · r3d_rows.cpp:3657(gdn_recurrent_update 单 launch) · tests/CMakeLists.txt:1242(ctest NOT WIN32) · libr3d/CMakeLists.txt:339(§381 修复) · config.json(head_k/head_v/heads/kv_heads) · config.yaml(kv_heads:16) · docs:§60 / §266 / §371 / §374。
+
+## §383 2026-12-27 lcz t4036（胡世杨「把 Crimson 的单流速度移植进 Radiance」）全文对账 → 判决重整：不是「没法应用」，是「已吸收 / 同类判负 / 唯一未做件 = C3-1 指令微基准」+ 撤回 12-27 e2e 报告的归因
+
+### 触发
+- 用户 m04642 质疑 e2e 报告归因（「差距大头在 drafter，下一步移植 DFlash2 进 Crimson」）；m04667 令停引擎、查「之前为什么说 t4036 方案没法应用到生产引擎」。
+- 全文已取得（topic/4036：42579 主体 12-20、42632/42580 回复、42781 收尾仅图；12-21 后无续，C3 未做）。
+
+### t4036 方案是什么
+- 基线 = Radiance **2.9.0**（hc busy union 27.8%，融合前形态）vs Crimson 0.2.0，Linux/RADV 同卡同 OS，口径 predicted_n/predicted_ms 预热均值（每 ctx 新进程、5 请求取 2-5 均、temp0、128 tok）：Crimson 291/306/252.5（4K/16K/250K）vs Radiance 204/175/169.5。
+- 他们的归因（实测拆开）：MTP 只解释每轮产出 1.29×(65K)/1.42×(250K)；**Radiance target 每 verify row 稳定慢 ~1.45×**，两边 verify row 3.2-3.6、单专家字节近等（1.72 vs 1.704 MB）→ 差距在 target 每行计算方式；CPU 提交只占 1.3%。硬数 = IQR MoE 单行 309 条向量指令/128-K unit（65 dot4 + 72 and + 64 mad）。
+- 项目定位（原文）：「目标不是把生产切到 Crimson，而是把 Crimson 在单流逐 token 生成上的实现、指令和数据流做法移植进 Radiance，Crimson 只作为速度参照。」
+- 动作清单：B v1 判负（per-row block 重解码 4-6×，e2e −0.7~−1.9%）→ **B v2**（前半段 K 维 16 切片 × 8 输出列块、down 权重跨 token 行只解码一次、RMS 缩移位积后、192 block 单 grid 前 128 后 64、1-4 行 4 组/5-8 行 8 组、VGPR 70-87、LDS 2448 B；tape 重放坑：per-launch 计数器指针漂移报 `its arguments differ at byte 225` → 按 (device, stream) 稳定分配）→ **+4.6~+11.7%**（250K 169.5→179.8），非逐位（舍入序变、accept 未掉）。C v1 头尾重排（bitwise、e2e −0.9%、加载 14→44 s）、C v2 krot（−0.6%）与 8-bit 预打包（2× VRAM、单 token 无复用）全判负。下一步 C3 = ①309 指令逐位重写（unit 静态+微基准闭环）②整窗专家表③逐阶段消融；「若指令数降不下来 → 承认单流追不平或允许运行时预解码」。
+- 附带判断：42632——dflash2 不支持并发、只对重复性高场景有效，多流并发收益远高于 dflash2「伪提速」；42580 帖题——radiance 2.10.1 修好 RDNA3 草稿层后 530 tok/s。
+
+### 与生产树（v2.12.0）对账——原判没错，措辞错
+1. **B v2 已吸收，不是「没法应用」**。当日源码复核：hc_write_read 注册即带 fold-write（r3d_rows.cpp:5283/5289「the previous connection's hc_write folded into hc_read's first launch」）；r3dh_hc_read.hip:1478 `hcf_dsum_kernel`（K 切片部分和归约）、:1557-1562/:2141 PREB（每 wave 一个列 tile、W_up 预载先于 d）、:901/:944/:955/:1071/:1204/:1764 `if (m>=rows) break`（grid 无 rows 因子，M≤16 同 block，跨行权重重读因子=1）。我们 hc 12.3%（§266）正是该机制生效后的形态；他们 27.8% 是融合前 2.9.0。hc 残余线 §375/§376 已另行判负（launch 结构上界 0.3-1.8%）——与本帖无矛盾。
+2. **C v1/C v2 同类尝试已在库内判负**：§378 五件机制对平（docs:22337/22343「没有一件降低每 128-K unit ≈208 条解码指令底」）；§49/§50 核心语义普查（64 state + 64 umul24 + 64 dot4 + 16 fma ≈ 208 条/unit，docs:2449-2509/2561）+ Q1 全量（NR=1 dot 环 327/352 条/unit、解码 ~60%、tile 路 450 条同付满税，docs:20662）+ objdump ISA 分布（v_dot4:10092 / v_mad_u32_u24:7680 / v_perm:3376 / v_bfe:6640，docs:20416）——与他 309/128-K 拆分完全同源；sudot4 本地早有（§140，docs:6410-6423）；C2/C6/C7/C12 四连判负（§287/§289/§294/§299）。
+3. **整窗复用已在核内**：iqr tile 核每 128-K unit 解码一次→LDS→读回 A fragments，一 block 服务至多 4 token tile/64 tokens（r3dh_moe_gemm_iqr.hip 头注，docs:21306；§355#3 判死原文 docs:21362「他们 +24% 打的是 u2 流式 PCIe 形状，我们 u4 全驻留无 PCIe 摊销分母」）。grouped row-staging「block walks its expert runs」（r3d_rows.cpp:3600/3611/3680；README:318）run 内去重已有；残余仅 run 跨 16-row 块界的 re-stage——bs=1 T≤8（M·top_k=64=4 blocks）跨界期望少，≤1% 级，低优先。
+4. **唯一真未做件 = C3-1**（309/208 指令解码环的逐位指令序列重写，unit 静态+微基准闭环）。我们攻过 knobs/布局/批量/调度（C6 §291/§292、C8 §370、census §377），没攻过指令序列本体——但 §49/§50 已判「能压的都压了……那是 IQR 格式的代价，除非换格式」（docs:2464），且他自己至 12-21 未做出 C3。**判决：parked（低概率，非漏矿；若做先照他的 unit 微基准形态，不碰引擎）。**
+5. **drafter/平台判断同向**：42632 并发判词与 §355/§367/§374 同向；「2.10.1 草稿层修复 530」印证 §334；§371「生态收敛到 verify 窗口成本与 drafter 接受率」获第三独立背书。
+
+### 撤回与更正（12-27 e2e 报告）
+- **103 tok/s ≠ Crimson 慢**：该数是 Windows/proprietary driver/NO_WMMA text-windows、冷单发 96 tok 口径，与他的 Linux/RADV WMMA 热均值 252.5 不可比。
+- **「差距大头在 drafter、移植 DFlash2 进 Crimson」撤回**：他实测拆开 MTP 只值 1.29-1.42×，主因 = target 每行 1.45× = IQR 指令数；且其项目定位本来就是「Crimson 方法 → Radiance」，方向相反。
+- 103 的真实残值（Windows 侧 Crimson 是否有 WMMA 路径洞）另记，与 t4036 线无关。
+
+### 判决（重整）
+**「t4036 方案没法应用到生产引擎」措辞不准。准确：B v2 已吸收（我们 hc 12.3% 形态的来源之一）；C v1/v2、整窗复用 = 同类判负/核内已有；唯一未打的洞 = C3-1 指令序列微基准重写，低概率 parked，门槛仍 3%。** 本线不新增可动杠杆；开放队列不变（moe/gemm 线已全收口 §375-§381，剩余 = C3-1 parked + gdn per-token 地板 §381 尾注）。
+
+### 锚点
+lcz topic/4036（posts 42579/42632/42781，2026-12-20/21）· r3d_rows.cpp:5283/5289/:3600/:3611/:3680 · r3dh_hc_read.hip:1478/:1557-1562/:2141/:901/:944/:955/:1071/:1204/:1764 · libr3d/README.md:318 · docs §49/§50（L2449-2509/L2561）· §140（L6410-6423）· Q1（L20662）· ISA（L20416）· §355#3（L21362）· §375/§376/§378（L22262/22278/22330-22343）· §266/§371。
