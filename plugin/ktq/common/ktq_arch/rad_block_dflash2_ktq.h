@@ -203,6 +203,15 @@ inline bool dflash_head_is_iqr_table(const RadEncoding& e) {
     return true;
 }
 
+/* RAD_DF2_HEAD_ROWS: the DFlash2 prefix head's vocabulary width (Strata 156ac50f). 0 (the
+ * default) keeps the full head. A cap below the full head declares a second, narrower head GEMM
+ * whose plane (Wire::dlog_pre) the scheduler's high-window gate (core/sched/scheduler.cpp,
+ * kDf2HighWindow) leaves every step but the widened ones on. */
+inline int64_t dflash_head_pre_rows() {
+    const char* v = std::getenv("RAD_DF2_HEAD_ROWS");
+    return v ? std::atoll(v) : 0;
+}
+
 struct Dflash2 {
     enum { MAX_LAYERS = 8 };
 
@@ -342,6 +351,7 @@ struct Dflash2 {
         rad_buf ds    = 0;  /* [srows, 1]       f32  one scale a row */
         rad_buf dsum  = 0;  /* [n_embd/128, pad] f32 GROUP-major, quant_act_i8's asum plane */
         rad_buf dlog  = 0;  /* [srows, head_rows(g)] bf16  the coarse logits; f32 from w_thead */
+        rad_buf dlog_pre = 0; /* [srows, head_rows_pre(g)] the prefix head's logits; 0 = off */
         rad_buf cand  = 0;  /* [srows, sel_topk] i32  candidate token ids, global */
         rad_buf unary = 0;  /* [srows, sel_topk] f32  and their logits */
         /* Vocab-parallel pairs, declared only when head_sharded(g): (int32 id, f32 value) pairs
@@ -362,6 +372,11 @@ struct Dflash2 {
     static bool    head_sharded(const Geom& g) { return vocab_head_sharded(g); }
     /* Rows of the draft head on this rank, and so the width of `dlog`. */
     static int64_t head_rows(const Geom& g)    { return vocab_head_rows(g); }
+    /* The prefix head's rows when RAD_DF2_HEAD_ROWS names a cap below the full head, else 0. */
+    static int64_t head_rows_pre(const Geom& g) {
+        const int64_t cap = dflash_head_pre_rows();
+        return cap > 0 && cap < head_rows(g) ? cap : 0;
+    }
 
     Geom    g{};      /* the drafter's geometry, not the trunk's */
     Config  cfg{};
@@ -1362,6 +1377,15 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     const char* const dlt = w_thead ? "f32" : g.dtype;
     RAD_ARCH_TRY(dhead.declare_gemm(b, g, srows, head_rows(g), w.sel_h, w.dq, w.ds, w.dsum,
                                     w.dlog, w_thead));
+    /* The prefix head (Strata 156ac50f): a second head GEMM over the first `hcap` vocabulary
+     * rows, declared only when the cap names one (RAD_DF2_HEAD_ROWS) and the plugin gave the
+     * block its plane (dlog_pre). The scheduler's high-window gate then leaves every step but
+     * the widened ones on it. quant_act is shared with the full head: its width is independent
+     * of the head's. */
+    const int64_t hcap = head_rows_pre(g);
+    if (hcap && w.dlog_pre)
+        RAD_ARCH_TRY(dhead.declare_gemm_pre(b, g, srows, hcap, w.sel_h, w.dq, w.ds, w.dsum,
+                                            w.dlog_pre, w_thead));
     if (cfg.vocab_real > 0) {
         const int64_t off = head_sharded(g) ? g.vocab_off : 0;
         const int64_t lo  = std::max<int64_t>(cfg.vocab_real, off);
@@ -1392,6 +1416,9 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     if (!rerank) top_w = cfg.sel_topk;
     RAD_ARCH_TRY(dhead.topk.declare_topk(b, g, srows, head_rows(g), top_w, dlt, dh_shard,
                                          w.dlog, w.cand, w.unary, w.dpair));
+    if (hcap && w.dlog_pre)
+        RAD_ARCH_TRY(dhead.topk.declare_topk_pre(b, g, srows, hcap, top_w, dlt, dh_shard,
+                                                 w.dlog_pre, w.cand, w.unary, w.dpair));
     if (rerank && !op_rr_ext)
         RAD_ARCH_TRY(dhead.declare_rerank(b, g, srows, top_w, head_rows(g), dh_shard, w_lm,
                                           w.sel_h, w.cand, w.unary, w.dpair));
@@ -1759,25 +1786,33 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
     RAD_ISSUE_N(c, op_gather, S, RAD_B(cur_h), praw(batch->out_ids, RAD_I32, S), brows(w.sel_h, S));
     if (cfg.lili) return;   /* the plugin's correlator takes sel_h from here */
 
-    dhead.step_logits(c, S, w.sel_h, w.dq, w.ds, w.dsum, w.dlog, w_thead);
-    if (op_dpad) RAD_ISSUE_N(c, op_dpad, S, bcol(w.dlog, pad_lo, pad_n, S));
-    if (op_dcap) RAD_ISSUE_N(c, op_dcap, S, brows(w.dlog, S), brows(w.dlog, S));
+    /* The prefix head: a step the scheduler widened (df2_head_full) reads the full head; every
+     * other step reads the prefix plane. The prefix plane carries no pad fill and no softcap --
+     * tanh is monotone, so the cap reorders nothing (production has neither). */
+    const bool head_pre = dhead.op_dlogits_pre && !batch->df2_head_full;
+    dhead.step_logits(c, S, w.sel_h, w.dq, w.ds, w.dsum,
+                      head_pre ? w.dlog_pre : w.dlog, w_thead, head_pre);
+    if (op_dpad && !head_pre) RAD_ISSUE_N(c, op_dpad, S, bcol(w.dlog, pad_lo, pad_n, S));
+    if (op_dcap && !head_pre) RAD_ISSUE_N(c, op_dcap, S, brows(w.dlog, S), brows(w.dlog, S));
     if (op_rr_ext) {
+        const rad_buf dlog_s = head_pre ? w.dlog_pre : w.dlog;
+        const rad_op  topk_op = dhead.topk.topk_op(head_pre);
         if (dhead.topk.op_merge) {
-            RAD_ISSUE_N(c, dhead.topk.op_topk, S, brows(w.dlog, S), brows(w.cand, S), brows(w.unary, S),
+            RAD_ISSUE_N(c, topk_op, S, brows(dlog_s, S), brows(w.cand, S), brows(w.unary, S),
                         brows(w.dpair, S));
             RAD_ISSUE_N(c, op_rr_ext, S, brows(w.sel_h, S), RAD_W(rr_w[0]), RAD_W(rr_w[1]), RAD_W(rr_w[2]),
                         brows(w.cand, S), brows(w.cand, S), brows(w.unary, S), brows(w.dpair, S));
             RAD_ISSUE(c, dhead.topk.op_gather, brows(w.dpair, S), brows(w.dgath, S));
             RAD_ISSUE_N(c, dhead.topk.op_merge, S, brows(w.dgath, S), brows(w.cand, S), brows(w.unary, S));
         } else {
-            RAD_ISSUE_N(c, dhead.topk.op_topk, S, brows(w.dlog, S), brows(w.cand, S), brows(w.unary, S),
+            RAD_ISSUE_N(c, topk_op, S, brows(dlog_s, S), brows(w.cand, S), brows(w.unary, S),
                         RAD_NONE);
             RAD_ISSUE_N(c, op_rr_ext, S, brows(w.sel_h, S), RAD_W(rr_w[0]), RAD_W(rr_w[1]), RAD_W(rr_w[2]),
                         brows(w.cand, S), brows(w.cand, S), brows(w.unary, S), RAD_NONE);
         }
     } else {
-        dhead.step_topk_rerank_merge(c, S, w.sel_h, w.dlog, w.cand, w.unary, w.dpair, w.dgath, w_lm);
+        dhead.step_topk_rerank_merge(c, S, w.sel_h, head_pre ? w.dlog_pre : w.dlog, w.cand,
+                                     w.unary, w.dpair, w.dgath, w_lm, head_pre);
     }
 
     RAD_ISSUE_N(c, op_hp, S, brows(w.sel_h, S), RAD_W(w_selp), brows(w.hp, S));

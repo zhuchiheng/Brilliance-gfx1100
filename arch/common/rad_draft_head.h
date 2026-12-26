@@ -20,6 +20,7 @@ namespace rad { namespace arch {
 
 struct DraftTopK {
     rad_op op_topk    = 0;
+    rad_op op_topk_pre = 0;   /* the prefix head's row_topk (RAD_DF2_HEAD_ROWS); 0 when off */
     rad_op op_gather  = 0;   /* all_gather of (id, val) pairs when sharded */
     rad_op op_merge   = 0;   /* row_topk_merge (merge_topk) or pair_argmax (!merge_topk) */
     bool   sharded    = false;
@@ -29,16 +30,12 @@ struct DraftTopK {
      * head, ascending); row_topk reports them in place of column + vocab_off. */
     rad_buf ids = 0;
 
-    /* Top-R shortlist: row_topk (+ all_gather + row_topk_merge when sharded).
-     * When unsharded, vocab_off is omitted (an optional parameter present with value 0 is a
-     * different declaration from an absent one). Callers that declare logit_rerank between
-     * row_topk and all_gather/row_topk_merge use declare_topk + declare_gather_merge. */
-    int declare_topk(RadBuilder* b, const Geom& g, int64_t max_m, int64_t n_cols, int64_t R,
-                     const char* dtype, bool is_sharded,
-                     rad_buf dlog, rad_buf idx, rad_buf val, rad_buf pair) {
-        sharded     = is_sharded;
-        pair_always = false;
-        merge_topk  = true;
+    /* The row_topk declaration shared by the full and the prefix head: the same op over `n_cols`
+     * columns of `dlog`. When unsharded, vocab_off is omitted (an optional parameter present with
+     * value 0 is a different declaration from an absent one). */
+    rad_op topk_declare(RadBuilder* b, const Geom& g, int64_t max_m, int64_t n_cols, int64_t R,
+                        const char* dtype, bool is_sharded,
+                        rad_buf dlog, rad_buf idx, rad_buf val, rad_buf pair) {
         /* `ids`: the columns are a shortlist's token ids, not column + vocab_off; split, the pairs
          * carry them to the merge. */
         if (ids) {
@@ -46,11 +43,10 @@ struct DraftTopK {
                                      RAD_PARAMS(RAD_RANGE("M", 1, max_m), RAD_INT("N", n_cols),
                                                 RAD_INT("R", R), RAD_STR("dtype", dtype)),
                                      RAD_NOWEIGHTS);
-            op_topk = sharded ? rw(b, op, { dlog, ids }, { idx, val, pair })
+            return is_sharded ? rw(b, op, { dlog, ids }, { idx, val, pair })
                               : rw(b, op, { dlog, ids }, { idx, val });
-            return op_topk ? RAD_OK : RAD_E_INVAL;
         }
-        op_topk = sharded
+        return is_sharded
             ? rw(b, RAD_OP(b, "row_topk",
                     RAD_PARAMS(RAD_RANGE("M", 1, max_m), RAD_INT("N", n_cols),
                                RAD_INT("R", R), RAD_INT("vocab_off", g.vocab_off),
@@ -62,8 +58,37 @@ struct DraftTopK {
                                RAD_INT("R", R), RAD_STR("dtype", dtype)),
                     RAD_NOWEIGHTS),
                  { dlog }, { idx, val });
+    }
+
+    /* Top-R shortlist: row_topk (+ all_gather + row_topk_merge when sharded).
+     * When unsharded, vocab_off is omitted (an optional parameter present with value 0 is a
+     * different declaration from an absent one). Callers that declare logit_rerank between
+     * row_topk and all_gather/row_topk_merge use declare_topk + declare_gather_merge. */
+    int declare_topk(RadBuilder* b, const Geom& g, int64_t max_m, int64_t n_cols, int64_t R,
+                     const char* dtype, bool is_sharded,
+                     rad_buf dlog, rad_buf idx, rad_buf val, rad_buf pair) {
+        sharded     = is_sharded;
+        pair_always = false;
+        merge_topk  = true;
+        op_topk = topk_declare(b, g, max_m, n_cols, R, dtype, is_sharded, dlog, idx, val, pair);
         return op_topk ? RAD_OK : RAD_E_INVAL;
     }
+
+    /* The prefix head's top-R (Strata 156ac50f): the same row_topk over the cap-wide plane
+     * instead of the full head's. Does not touch sharded/pair_always/merge_topk -- the caller
+     * declares the full head first and the prefix head mirrors it. The `ids` table is shared, so
+     * a shortlist head with `ids` must keep the cap equal to n_cols. */
+    int declare_topk_pre(RadBuilder* b, const Geom& g, int64_t max_m, int64_t n_cols, int64_t R,
+                         const char* dtype, bool is_sharded,
+                         rad_buf dlog, rad_buf idx, rad_buf val, rad_buf pair) {
+        op_topk_pre = topk_declare(b, g, max_m, n_cols, R, dtype, is_sharded,
+                                   dlog, idx, val, pair);
+        return op_topk_pre ? RAD_OK : RAD_E_INVAL;
+    }
+
+    /* The top-R op a step issues: the prefix head's when the step reads the prefix plane and one
+     * is declared, the full head's otherwise. */
+    rad_op topk_op(bool head_pre) const { return head_pre && op_topk_pre ? op_topk_pre : op_topk; }
 
     int declare_gather_merge(RadBuilder* b, const Geom& g, int64_t max_m, int64_t R,
                              const char* merge_dtype, rad_buf pair, rad_buf gath,
@@ -146,15 +171,16 @@ struct DraftTopK {
     }
 
     void step_topk(RadCtx* c, int64_t S, rad_buf dlog, rad_buf idx, rad_buf val,
-                   rad_buf pair) const {
+                   rad_buf pair, bool head_pre = false) const {
+        const rad_op op = topk_op(head_pre);
         if (ids)
-            RAD_ISSUE_N(c, op_topk, S, brows(dlog, S), brows(idx, S), brows(val, S),
+            RAD_ISSUE_N(c, op, S, brows(dlog, S), brows(idx, S), brows(val, S),
                         sharded ? brows(pair, S) : RAD_NONE, RAD_B(ids));
         else if (sharded || pair_always)
-            RAD_ISSUE_N(c, op_topk, S, brows(dlog, S), brows(idx, S), brows(val, S),
+            RAD_ISSUE_N(c, op, S, brows(dlog, S), brows(idx, S), brows(val, S),
                         brows(pair, S));
         else
-            RAD_ISSUE_N(c, op_topk, S, brows(dlog, S), brows(idx, S), brows(val, S), RAD_NONE);
+            RAD_ISSUE_N(c, op, S, brows(dlog, S), brows(idx, S), brows(val, S), RAD_NONE);
     }
 
     void step_merge(RadCtx* c, int64_t S, rad_buf pair, rad_buf gath, rad_buf idx,
@@ -197,6 +223,8 @@ struct DraftHeadQ2 {
     bool       head_bf16 = false;
     rad_op     op_dquant  = 0;
     rad_op     op_dlogits = 0;
+    /* The prefix head's GEMM (Strata 156ac50f, RAD_DF2_HEAD_ROWS); 0 when the feature is off. */
+    rad_op     op_dlogits_pre = 0;
     rad_op     op_drerank = 0;
     DraftTopK  topk{};
 
@@ -293,6 +321,33 @@ struct DraftHeadQ2 {
         return (op_dlogits && (head_bf16 || w_thead || op_dquant)) ? RAD_OK : RAD_E_INVAL;
     }
 
+    /* The prefix head's GEMM (Strata 156ac50f): the same declarations as declare_gemm over `hcap`
+     * vocabulary rows instead of the full head. The quant_act op is shared -- its output width
+     * does not depend on the head's width. Declared only when the caller has a cap below the full
+     * head; op_dlogits_pre then serves the steps the scheduler leaves on the prefix. */
+    int declare_gemm_pre(RadBuilder* b, const Geom& g, int64_t max_m, int64_t hcap,
+                         rad_buf x_in, rad_buf dq, rad_buf ds, rad_buf dsum, rad_buf dlog_pre,
+                         rad_weight w_thead = 0) {
+        op_dlogits_pre = w_thead
+            ? rw(b, RAD_OP(b, "logits_gemm",
+                    RAD_PARAMS(RAD_RANGE("M", 1, max_m), RAD_INT("n_vocab", hcap),
+                               RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype)),
+                    RAD_WEIGHTS(w_thead)),
+                 { x_in }, { dlog_pre })
+            : head_bf16
+            ? rw(b, RAD_OP(b, "gemm_nt",
+                    RAD_PARAMS(RAD_RANGE("M", 1, max_m), RAD_INT("N", hcap),
+                               RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
+                    RAD_WEIGHTS(w_dh)),
+                 { x_in }, { dlog_pre })
+            : head_i8
+            ? decl_gemm_q(b, max_m, hcap, g.n_embd, W2_GROUP, i8_scheme, w_dh, w_dhs,
+                          { dq, ds }, dlog_pre)
+            : decl_gemm_q(b, max_m, hcap, g.n_embd, W2_GROUP, "w2a8", w_dh, w_dhs,
+                          { dq, ds, dsum }, dlog_pre);
+        return op_dlogits_pre ? RAD_OK : RAD_E_INVAL;
+    }
+
     int declare_rerank(RadBuilder* b, const Geom& g, int64_t max_m, int64_t R, int64_t n_vocab,
                        bool is_sharded, rad_weight w_lm, rad_buf x_in, rad_buf idx, rad_buf val,
                        rad_buf pair) {
@@ -311,22 +366,23 @@ struct DraftHeadQ2 {
     }
 
     void step_logits(RadCtx* c, int64_t S, rad_buf x_in, rad_buf dq, rad_buf ds, rad_buf dsum,
-                     rad_buf dlog, rad_weight w_thead = 0) const {
+                     rad_buf dlog, rad_weight w_thead = 0, bool head_pre = false) const {
+        const rad_op op = head_pre && op_dlogits_pre ? op_dlogits_pre : op_dlogits;
         if (w_thead) {
-            RAD_ISSUE_N(c, op_dlogits, S, brows(x_in, S), RAD_W(w_thead), brows(dlog, S));
+            RAD_ISSUE_N(c, op, S, brows(x_in, S), RAD_W(w_thead), brows(dlog, S));
         } else if (head_bf16) {
-            RAD_ISSUE_N(c, op_dlogits, S, brows(x_in, S), RAD_W(w_dh), brows(dlog, S));
+            RAD_ISSUE_N(c, op, S, brows(x_in, S), RAD_W(w_dh), brows(dlog, S));
         } else {
             RAD_ISSUE_N(c, op_dquant, S, brows(x_in, S), brows(dq, S), brows(ds, S), RAD_B(dsum));
-            RAD_ISSUE_N(c, op_dlogits, S, brows(dq, S), brows(ds, S), RAD_W(w_dh), RAD_W(w_dhs),
+            RAD_ISSUE_N(c, op, S, brows(dq, S), brows(ds, S), RAD_W(w_dh), RAD_W(w_dhs),
                         brows(dlog, S), head_i8 ? RAD_NONE : RAD_B(dsum), RAD_NONE);
         }
     }
 
     void step_topk_rerank_merge(RadCtx* c, int64_t S, rad_buf x_in, rad_buf dlog,
                                 rad_buf idx, rad_buf val, rad_buf pair, rad_buf gath,
-                                rad_weight w_lm = 0) const {
-        topk.step_topk(c, S, dlog, idx, val, pair);
+                                rad_weight w_lm = 0, bool head_pre = false) const {
+        topk.step_topk(c, S, dlog, idx, val, pair, head_pre);
         if (op_drerank) {
             const RadOperand p_out = topk.sharded ? brows(pair, S) : RAD_NONE;
             RAD_ISSUE_N(c, op_drerank, S, brows(x_in, S), RAD_W(w_lm), brows(idx, S),

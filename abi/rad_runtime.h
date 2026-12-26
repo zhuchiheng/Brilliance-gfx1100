@@ -424,6 +424,13 @@ typedef struct RadBatch {
      * position and a sequence with no item has an empty range. On such a step mm_rows is null --
      * the rows replace no token -- and n_mm_rows is the total. Null otherwise. */
     const int32_t* mm_cu;
+
+    /* The DFlash2 prefix head (Strata 156ac50f): 1 when this step's draft head reads the full
+     * head instead of the narrower prefix plane declared under RAD_DF2_HEAD_ROWS. Set by the
+     * scheduler's high-window gate (core/sched/scheduler.cpp); 0 is the ordinary step, for the
+     * same reason `draft_pass` is zeroed. Appended past ABI 52's mm_cu, so no earlier field
+     * moves. */
+    int32_t        df2_head_full;
 } RadBatch;
 
 /* What a generator pass carries beside the step batch's own fields, which keep their meanings:

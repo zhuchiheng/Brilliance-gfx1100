@@ -28,6 +28,22 @@ static int64_t mono_us() { return (int64_t)(rad_mono_ns() / 1000u); }
 static constexpr int kEvictRounds = 256;
 static constexpr int kEvictBlocks = 256;
 
+/* DFlash2 prefix head (Strata 156ac50f): the vocabulary cap both ends read from
+ * RAD_DF2_HEAD_ROWS -- here for the gate, over there in the block's header
+ * (plugin/ktq/common/ktq_arch/rad_block_dflash2_ktq.h, dflash_head_pre_rows). A token counts as
+ * high when it lands at or above the cap and below the special-token tail; a block whose anchor
+ * sits within kDf2HighWindow positions of its sequence's last high token reads the full head,
+ * every other block reads the prefix plane. 0 disables the gate (no cap, no prefix head). */
+static int64_t dflash_cap_lo() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("RAD_DF2_HEAD_ROWS");
+        return e ? std::atoll(e) : 0;
+    }();
+    return v;
+}
+static constexpr int64_t kDf2HighWindow   = 512;
+static constexpr int64_t kDf2SpecialFrom = 248044;   /* Qwen4's BOS/EOS/PAD tail: never high */
+
 /* ------------------------------------------------------------------ ordering */
 /* Priority first, then arrival. A preempted request keeps its original arrival number, so it
  * re-enters at the front of its priority class instead of the back. */
@@ -874,6 +890,8 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.probe_at = 0;
     s.probe_gap = kAccProbeFirst;
     s.probing = false;
+    /* DFlash2 prefix head: no high token seen yet; the first block query seeds it (block_query). */
+    s.df2_last_high = -1;
     /* A new request's text, so a new estimate. */
     s.adapt.depth = 0;
     s.adapt.held  = 0;
@@ -5576,6 +5594,12 @@ int Scheduler::commit(StepResult& res) {
                 const int64_t pos_idx = (int64_t)r.output.size();
                 if (builder_.reasoning_rows_on()) r.note_reasoning(t);   /* Brilliance */
                 r.output.push_back(t);
+                /* DFlash2 prefix head: remember where the last high-vocabulary token landed
+                 * (prompt ++ output position). pos_idx is the token's own place, so the figure
+                 * does not drift when one step emits several tokens. */
+                const int64_t cap_lo = dflash_cap_lo();
+                if (cap_lo > 0 && t >= cap_lo && t < kDf2SpecialFrom)
+                    s.df2_last_high = std::max(s.df2_last_high, (int64_t)r.prompt.size() + pos_idx);
                 if (pos_idx >= (int64_t)r.sp.min_tokens && req_has_stop_token_id(r, t))
                     stop_tok_hit = true;
                 const TokenLogprobs* lp =
@@ -6507,10 +6531,30 @@ const RadBatch* Scheduler::block_query(int step, BatchBuilder::BuildFault* fault
     init_draft_plan(block_plan_, /*draft_pass=*/1, /*tok_shift=*/0, /*n_spec=*/steps, block_.size());
 
     int32_t row = 0;
+    bool head_full = false;
     for (const BlockSeq& d : block_) {
         if (!d.can_draft) continue;
         const Request* rq = block_req(d);
         if (!rq) return nullptr;   /* see block_context */
+        /* DFlash2 prefix head: a block whose anchor still sits within the high window of this
+         * sequence's last high-vocabulary token reads the full head; every other block reads the
+         * prefix plane. The seed runs once per request: add_locked resets df2_last_high, and the
+         * first block query seeds it from prompt ++ output (the prefill's committed tokens
+         * included); every later commit updates it through the emit gate above. */
+        SchedReq* sp = draft_slot_locked(d.slot, d.seq, /*need_running=*/false);
+        if (sp && sp->df2_last_high < 0) {
+            const int64_t n = (int64_t)rq->prompt.size() + (int64_t)rq->output.size();
+            const int64_t lo = n > kDf2HighWindow ? n - kDf2HighWindow : 0;
+            for (int64_t p = n - 1; p >= lo; --p) {
+                const int32_t t = p < (int64_t)rq->prompt.size()
+                                        ? rq->prompt[(size_t)p]
+                                        : rq->output[(size_t)(p - (int64_t)rq->prompt.size())];
+                if (t >= dflash_cap_lo() && t < kDf2SpecialFrom) { sp->df2_last_high = p; break; }
+            }
+        }
+        if (sp && sp->df2_last_high >= 0 &&
+            sp->df2_last_high + kDf2HighWindow > (int64_t)d.base_pos + 1)
+            head_full = true;
         StepEntry e = make_draft_entry(rq, d.seq, d.slot, d.card, block, (int32_t)d.base_pos);
         /* token_at() walks prompt ++ output ++ draft: index base_pos is the token the sampler just
          * chose (the anchor) and everything past it falls into the mask array. */
@@ -6529,6 +6573,7 @@ const RadBatch* Scheduler::block_query(int step, BatchBuilder::BuildFault* fault
         block_plan_.n_tok += block;
         row += block;
     }
+    block_plan_.df2_head_full = head_full;
     if (block_plan_.e.empty()) return nullptr;
     return builder_.build(block_plan_, *kv_, step, fault);
 }
