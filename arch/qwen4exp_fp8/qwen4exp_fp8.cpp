@@ -730,6 +730,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                      (long long)(mc.n_ff_shared / RAD_SCALE_GROUP), (long long)nb);
         }
         mc.norm_topk   = 1;
+        /* Lossless shared expert down (upstream 61b4cbd0): RADIANCE_SHARED_DOWN_LOSSLESS=1
+         * makes the shared arm's gate quantiser also store its rotated f16 plane and runs the down
+         * GEMM as w8a16h over it -- no activation quantiser loss at decode heights, the stored
+         * i8a8h weight reused by relayout, nothing converted in the container. Off by default;
+         * with it off this arch declares and issues exactly as before. */
+        {
+            const char* e = std::getenv("RADIANCE_SHARED_DOWN_LOSSLESS");
+            mc.shared_down_lossless = (e && e[0] == '1') ? 1 : 0;
+        }
         /* GPTQ calibration run, enabled by the same setting that names the output directory (a
          * calibration with nowhere to write would be a 1.34 GB allocation and two launches per
          * layer for nothing). A separate run from serving; see MoeQ::Config::calib. */
@@ -1446,6 +1455,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * too. */
         m.a_sff.q8_fed = m.trunk_i8;
         m.a_sff.q8_rot = m.trunk_rot;
+        /* Lossless shared down (MoeQ::Config::shared_down_lossless): the rotated f16 plane the
+         * shared gate's quantiser stores right after the Hadamard, before quantising, [T, the
+         * rank's shared columns]; the w8a16h down GEMM reads it as its activation, and
+         * down_dtype makes that the down's one declaration instead of the codes pair. Declared
+         * only over a rotated int8 trunk, whose gated quantiser is the only producer; MoeQ::declare
+         * binds it into the gated row and drops it again when no row carries the operand. Flows
+         * into the block through `mw.sff = m.a_sff` below. */
+        if (m.moecfg.shared_down_lossless && m.trunk_i8 && m.trunk_rot) {
+            m.a_sff.rot = decl_b(b, nm.f("moe_sff_rot"), RAD_F16, {T, m.moecfg.n_ff_shared});
+            m.a_sff.down_dtype = "w8a16h";
+        }
         m.b_sout  = decl_b(b, nm.f("moe_sout"),  g.act_dtype, {T, g.n_embd});
         m.b_sgate = decl_b(b, nm.f("moe_sgate"), g.act_dtype, {T, 1});
     }

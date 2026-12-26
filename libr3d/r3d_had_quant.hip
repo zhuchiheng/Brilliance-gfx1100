@@ -302,6 +302,9 @@ int rad_gated_had_quant_impl(const RadArgs* a, RadStream s)
     const RadTensor* gu = r3d_opt(a, 0), *q = r3d_opt(a, 1), *sc = r3d_opt(a, 2),
                     *y = r3d_opt(a, 3);
     if (!r3d_p(gu) || !r3d_wp(q) || !r3d_wp(sc)) return R3D_NO(RAD_E_INVAL);
+    /* The rot_f16 plane (the fifth operand) is written only by the group-128 r3dh row; binding it
+     * here would leave the plane unwritten, so refuse rather than let a GEMM read it as garbage. */
+    if (r3d_opt(a, 4)) return R3D_NO(RAD_E_UNSUPPORTED);
     constexpr uint8_t kQDt = Fmt == HadOutFmt::Fp8 ? RAD_F8E4M3 : RAD_I8;
     if (gu->dtype != RAD_BF16 || q->dtype != kQDt || sc->dtype != RAD_F32)
         return R3D_NO(RAD_E_DTYPE);

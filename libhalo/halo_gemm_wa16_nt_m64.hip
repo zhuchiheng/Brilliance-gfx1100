@@ -428,14 +428,21 @@ extern "C" int halo_rad_gemm_w8a16_m64(const RadArgs* a, RadStream s) {
     if (rc != RAD_OK) return rc;
     if (g.N % 16) return HALO_NO(RAD_E_SHAPE);
     if (g.a->dtype != RAD_F16) return HALO_NO(RAD_E_DTYPE);
-    if (g.M > halo_gemm_w8a16_nt_m64_max_m()) return HALO_NO(RAD_E_SHAPE);
     const int group = halo_gemm_w8a16_nt_m64_group();
+    /* Above the kernel's own row cap the launch walks M in slices of the cap, as w5_dispatch does:
+     * one stored weight form then serves every row band, so a prefill step reads the f16 plane too
+     * instead of falling back to the quantised one. A single slice when M fits. */
+    const long long mc = halo_gemm_w8a16_nt_m64_max_m();
     Cfg c;
-    rc = cfg_for(a, g.K, g.M, group, BR_FLAT, &c);
+    rc = cfg_for(a, g.K, std::min<long long>(g.M, mc), group, BR_FLAT, &c);
     if (rc != RAD_OK) return rc;
-    HALO_TRY("gemm_w8a16_nt_m64",
-        halo_gemm_w8a16_nt_m64(halo_addr(g.a), halo_addr(g.b), halo_addr(g.bscale), halo_addr(g.y),
-                               (int)g.M, (int)g.K, (int)g.N, c.wv, c.sk, c.mb, c.npw, c.nt,
-                               (long long)(uintptr_t)s));
+    for (long long m0 = 0; m0 < g.M; m0 += mc) {
+        const long long mm = std::min<long long>(mc, g.M - m0);
+        HALO_TRY("gemm_w8a16_nt_m64",
+            halo_gemm_w8a16_nt_m64(halo_addr(g.a) + m0 * g.K * 2, halo_addr(g.b),
+                                   halo_addr(g.bscale), halo_addr(g.y) + m0 * g.N * 2,
+                                   (int)mm, (int)g.K, (int)g.N, c.wv, c.sk, c.mb, c.npw, c.nt,
+                                   (long long)(uintptr_t)s));
+    }
     return RAD_OK;
 }

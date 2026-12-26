@@ -2403,6 +2403,9 @@ extern "C" int RAD_SHAPES_FN(shape_gated_had_quant_i8g)(const RadParam* p, int n
         opd((uint32_t)RAD_I8, M, n),
         opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
         opd(D, M, n),
+        /* rot_f16: only the gfx11 r3dh group-128 row writes the rotated plane; binding it to a
+         * row here is refused by the entry, not ignored, so an unwritten plane cannot reach a GEMM. */
+        opd_none(),
     };
     RAD_SHAPE_PICK(l);
 }

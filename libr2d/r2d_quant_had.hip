@@ -559,6 +559,9 @@ extern "C" int r2d_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) {
     const RadTensor* S  = r2d_opt(a, 2);
     const RadTensor* OB = r2d_opt(a, 3);
     if (!GU || !q_dtype_ok(a)) return R2D_NO(RAD_E_INVAL);
+    /* rot_f16 (the fifth operand) is the gfx11 r3dh row's rotated plane; this kernel does not
+     * write it, so a call that binds it is refused rather than silently ignored. */
+    if (r2d_opt(a, 4)) return R2D_NO(RAD_E_UNSUPPORTED);
     const int act = q_act(a, 0);                    /* the packed form's product is silu_mul */
     if (act < 0) return R2D_NO(RAD_E_UNSUPPORTED);
 

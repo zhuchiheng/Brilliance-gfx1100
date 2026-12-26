@@ -1453,6 +1453,7 @@ SHAPE_FN(gated_had_quant_i8g) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), n = G("n"), ng = scale_groups(n, G("group"));
     return Opd().t(D, { M, 2 * n }).i8({ M, n }).f32({ M, ng }).bf16({ M, n })
+        .t((uint32_t)RAD_F16, { M, n })                    /* rot_f16: the rotated plane, written here */
         .finish("gated_had_quant_i8g", operand, out);
 }
 
