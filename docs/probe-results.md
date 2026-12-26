@@ -22504,3 +22504,42 @@ r3d_selftest.cpp:3372(build_gdn_recurrent o-loop) / :3507(build_gdn_conv_recurre
 
 ### 锚点
 lcz topic/4036（posts 42579/42632/42781，2026-12-20/21）· r3d_rows.cpp:5283/5289/:3600/:3611/:3680 · r3dh_hc_read.hip:1478/:1557-1562/:2141/:901/:944/:955/:1071/:1204/:1764 · libr3d/README.md:318 · docs §49/§50（L2449-2509/L2561）· §140（L6410-6423）· Q1（L20662）· ISA（L20416）· §355#3（L21362）· §375/§376/§378（L22262/22278/22330-22343）· §266/§371。
+
+## §384 2026-12-27 定制回退审计（git 全史 review）：无活回退；三个 gated-OFF 定制残余项全部 ns 级；史上唯一被协议抓住的回退 = §127 qsa split（已恢复）
+
+### 触发
+用户（m04772）：「我们自己之前对 radiance 的一些定制有没有可能导致性能小幅回退？梳理和回顾一下 git 记录，以防万一。」背景 = §383 后讨论「生产引擎为何比 lcz 慢」，怀疑面含自家定制。
+
+### 审计范围
+git main 629 commits（fork 自 Brilliance 0.4.3）；`git branch --merged main` 空（exp 分支全部 merge 后删除或未 --no-ff 保留）；merge commits 20 条逐条核 + 非 docs 代码 commits 自 12-15 全扫。
+
+### A. 实测收益 / bitwise-flat（无回退风险）
+| commit | 内容 | 判决证据 |
+|---|---|---|
+| `ee9e46a7` | KV 全驻留（kv-resolve-parallel） | 400K 225-260 tps，§260 |
+| `9a03d410`+`3ea2ebfb` | prediction 通道喂 drafter | 8K +18.4%；400K 当日基线 no-harm（166.0，语料切片口径）；不进模型（verification 仍决定每 token） |
+| `6d54da46` | qsa_work_bkey_tail 融合移植 | §317 同二进制真 A/B +0.5% 噪声级，保留 |
+| `0e3953cb` | mx1h+reduce qsa_score | bitwise-clean，端到端 flat |
+| `dcd9d90e` | n_spec 上游表达式 | §311 A/B 证上游修复正确、fork-local fix-A 退役（修掉的是 425→261 流式旧病） |
+| `25d71410`/`ef3af5c0`/`b6e8c6d7`/`677fc38b` | 上游 2026.12.18 / 2.11.0（740 文件）/ 2.12.0 合并 | 门禁全过：kbench 417/417、det 哈希不变、400K in band |
+| `cc174dc0`/`a4119e9a` | PLE overlap guard（rad-convert 工具侧）/ ckpt tri-state（400K prefix-restore 路径） | 容器逐字节核干净 / 正确性 |
+
+### B. 合入但 gated OFF——OFF 路径残余项逐一核（全部 ns 级，16.5 ms/step 下不可见）
+1. **w8a16h shared-down（`fa631ddb`/`1bdab63e`，宝石④）**：ABBA 判负 −5.3%（acc −2.5pp）→ flag 默认 OFF，生产 bat 未设。OFF 路径三件改动：① `gated_had_quant_i8g_bf16` row 的 shape fn 换成 `r3d_shape_gated_had_quant_i8g_rot`（r3d_shapes.cpp:629/:641——仅多声明一个可选第 5 operand `opd(RAD_F16,M,n)`，setup 期主机侧，旧 fn 保留未删）；② kernel 加 `rf ? rf+row*rf_ld : nullptr` 每 row 一次判空；③ gemm row 表插 `halo_w8a16h_m64` 候选（dtype 谓词门，生产 i8a8h 永不选中）。**W8A16H-SHARED-DOWN.md 门禁原文：「Engine output hash unchanged with the flag unset (byte-identical default path)」**——OFF 臂 = 移植前基线，哈希门禁已覆盖。
+2. **df2 prefix-head（`71434623`，§374）**：生产 `RAD_DF2_HEAD_ROWS=0`。OFF 路径：emit gate = 每 emitted token 一次 `cap_lo > 0` 整数比较（scheduler.cpp:5601）；block-query seed 每请求一次、:6552 `t >= 0` 首 token 即 break（实际扫 1 个 token）。
+3. **i8v knobs（`69656249`）**：`R3DH_I8V_D` / `R3DH_I8V_BLOCK_WAVES`，默认 = 旧常量（I8V_D 2 / I8V_BLOCK_WAVES 4，r3dh_gemm_i8a8.hip:295-299/:449-472）；两个 `static const` lambda 一次性初始化 + 缓存读，每 launch 一次 guard check ≈ ns × ~800 launch/step < 0.01 ms。
+
+### C. 测后回退（无残留，教训在案）
+`!MAP`+`off[0]` 上游正确性修复（§180-183：8K prefill −15% 但 256K +7.7%、400K decode −5.9%，净损失回退）· hc rows 2048（docs:1836，融合只并 launch 不减 h 读写，+1.9% 回退）· key 预取双缓冲（docs:2754，−1.5% 噪声内回退）· lawless seed 加宽 `77e02be`（`3f08fbee` revert，§313）· skinny w4a8 + logits_verify（`213a4d4c`，§353 生产图无靶回退）· conf_threshold 0.1（−0.6%，13 轮表）。
+
+### D. 史上唯一被验证协议抓住的真回退 = §127（已恢复）
+qsa_select split 路径被「简化代码」按 17K 测量关掉（254.31 vs 252.41 µs「无速度」）——400K nchunk=16 时 split 值 **+26%**（200.9 vs 253.4 中位）；8K 哈希（nchunk=1）+ kbench 单算子都看不见。教训原文在案：「验证协议必须覆盖改动的实际影响面」。
+
+### E. 现役引擎状态对账
+PID 25216（df2 patch 时代重建，含 12-26 前全部 merge）v2.12.0：RAD_DF2_HEAD_ROWS=0、无 w8a16h flag、无 i8v env → 三门全 OFF/默认。§374 Arm A（= 现生产配置）实测 15.91 ms/step，在历史 16.0-16.5 带内无漂移；§342「今天变慢」已钉死为语料漂移（ms/step 16.06 vs 16.50，kernel 无回退）。
+
+### 判决
+**无活回退。**每个合入定制 = 实测收益 / bitwise-flat / gated-OFF 且 OFF 路径字节同或 ns 级。唯一残留不确定性：w8a16h OFF 臂从未与移植前二进制直接 A/B（ABBA 是移植后 ON vs OFF），但「flag unset 哈希不变」门禁 + 改动性质（setup 期 operand 声明 + 每 row 一次判空）把残余项压在噪声下；若要绝对钉死，跑一次现引擎 vs 移植前 build 的 det-check + 400K 中位即可（哈希门禁已覆盖恒等性，预期无新信息）。
+
+### 锚点
+docs:§127-§128（L5820-5905）· §180-§183（L9174-9442）· §311（L19454 区）· §317 · §342（L20656）· §369（L21970-22049）· §374 · scheduler.cpp:5601/:6545-6557 · r3d_shapes.cpp:629/:641 · r3dh_gemm_i8a8.hip:295-299/:449-472 · r3d_rows.cpp:3269-3275/:3816-3820 · docs/W8A16H-SHARED-DOWN.md · start-8098-exp.bat:30-31。
