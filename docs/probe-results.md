@@ -23239,3 +23239,16 @@ libr4d 的 geometry/约束，libr3d gfx1100 上无对应行，不能外推。
   而这两个是位置键的状态，不是按序列重建的定长 pool 语义 → 需另定「tree 接受后 QSA 状态怎么来」。
 - 若要让 400K 树端到端，必须先给这两块一个语义（例如：tree 步不更新 block 键、接受后从 anchor 的
   tail 快照回滚重建；或接受后重算受影响 block 的 bkey）。此节只记设计，未选。
+## §411 2026-12-28 07:25 QSA 状态在 verify / tree 下怎么活（rad_qsa.h:342-436, advance_impl.h:400-496）
+
+1. **没有回滚**：qsa_work 每步由 positions 重算 nc（nc[w]=(pos[t1-1]+1)/ratio）；「本步完成的块」lo=p0/ratio..hi=(p1+1)/ratio-1；块键用 tail（环 ratio+max_spec，rad_qsa.h:46-52）+ 本步 raw key 现算。chain verify 猜宽 T 只接受 k 时：下一步 nc 由新 pos 变小 → 未完成块不被选；那些块以后再完成时用 tail 重算、覆盖旧块键。**块键不是一次性状态，是可被后面完成事件覆盖的。**
+2. **tree 的 depth 位置打破这套**（batch.cpp:1364 h_pos=ctx+depth）：
+   - lo/hi 跨度只到 ctx+max_depth（1~4）→ qsa_work 只完成 1~2 个块；且「本步 k 行」映射 k[t0+(q-p0)] 按线性行号不是父链 → 写出的块键 token 集合错配；
+   - 尾环写 pos%ring，同 depth 多节点写同一槽互相覆盖，之后重算也错；
+   - score/select 的 (p+1)/ratio 期限只看极短历史（对 tree 行无意义；anchor 行 pos=ctx 本来是对的）。
+3. **adv_compact 的 qsa_tail**：tree 接受后 adv_compact 对 state 组按 ADV_POOL_ANCHOR 做「record 沿 path 搬」（advance_impl.h:474-495）；qsa_tail 是 linear + state_copies=2 会落进 ANCHOR，但 qsa_tail 是环缓冲不是每节点 record → 搬运无意义；kv_qsa_bkey 是 paged 组，按 PAGED 搬，也不对（块语义不能逐行搬）。
+4. **一条可试的状态规则（未实现）**：tree 步给 indexer 线性 positions（ctx+j，行序），当 chain verify 算状态：
+   - qsa_work/nc/尾环/块键都按 chain 语义（tail 不碰撞）；选块只取 anchor 行（pos=ctx 正确）；
+   - 接受路径若行号连续 1..k，下一步状态与 chain verify 完全同构（上面的重算机制）；
+   - dflash_tree 的接受路径一般行号不连续（父索引可跳）→ adv_compact 会把 KV 重排成新序，但按行序写出的块键对新序不对。可行修法：**让 dflash_tree 节点编号就是父链前缀连续（DFS 序）**，接受路径=行号连续前缀；或接受后重算受影响块。
+5. 结论：B 的 attention 侧可直接用压缩块表（§410）；状态侧的关键是「行序是否等于接受路径」——要么树节点按父链连续编号（改 dflash_tree），要么 accept 后重算 QSA 状态。均未动手。
