@@ -22801,3 +22801,24 @@ docs:§359（L22484-22487）· §383 · §384-F · §385（L22557）· `E:\softw
 **归因**：screen 核 **compute-bound**——278 MB 应 ~315 µs、实际 541 µs（4-bit unpack + 16 组 Hölder eps 为大头）；字节减半没有把时间减半。即便做到带宽-bound（315 µs），screen 路径 315 + 637 = 952 µs 也只比 1001 µs 基线好 ~5%，而 **collect 637 µs 本身就是新瓶颈**（ktop 轮 block argmax + 大量 syncthreads，需重构）；再加上界太松（全留）、real-head recall 未测、+262 MB 常驻 VRAM。**判决：判负归档**（阈值 ≥3%）；两条未做的杠杆（screen 带宽化 / collect 重构）留作记录，不重开。与 §392 plasm 对表（OPT-GEMM-04 head screen / 2-bit Lloyd-Max PR#104「界 68× 松、exactness 不可证」）一致：没有新靶。
 
 **处置**：改动提交到 `exp/head-screen-20261227`（不 merge main）；main 保持干净。生产引擎 8099（PID 55248）未重启、未停；`libr3d.dll` 已重建（加 additive 新 op，旧 op 不变；`gemm_nt_q` 417/417 未动）。未跑 det-check（screen 不在默认路径；引擎未重编）。改动锚点：libr3d/r3d_head_screen.hip · deploy/windows-launchers/probe/head_screen_probe.cpp · libr3d/CMakeLists.txt · libr3d/r3d_logits_gemm_i8.hip · deploy/windows-launchers/probe/probe_common.h
+
+## §394 2026-12-27 三项可行性核对（plasm 对表剩下的三候选）全部关闭 → 单流 decode 收线
+
+**触发**：§392 / §393 后用户批准的三条「（原话已脱敏）」候选：(1) GDN 稀疏 state 写（plasm `_sparse` t=3 checkpoint + 终态，自测 −0.54 ms/step）；(2) gemm_nt_q 行共享 / act 平面（plasm GEMV 权重一次读喂 8 token + Q8_1 act 平面 40B/32elem）；(3) host 侧 2129 个 libavx 串行 op 没量过。
+
+**(1) GDN anchor 已在生产 —— 关闭（无新杠杆）**
+- `state_form` 由 arch 按 `g.max_spec > 0 ? "anchor" : "per_candidate"` 声明：plugin/ktq/plugins/qwen4_ktq/rad_block_gdn_hc_ktq.h:348-349（gdn_recurrent_update）、:374（融合行 gdn_conv_recurrent_update_had 的 param）。
+- lib 侧 `ru_state_form()`（r3dh_gdn_recurrent_update.hip:325-330）读 op 参数；anchor 时 `slots_written = anc ? 1 : indices_width`（:171）→ 每序列只写 1 个 slot。注释 :80-84：anchor state = 每序列一份 + 接受前缀 replay。**生产有 spec（DFlash2）→ max_spec>0 → 已是 anchor**。plasm 的 `_sparse`（2 slot）不比它省。**判负：已是 anchor。**
+
+**(2) gemm_nt_q 的「权重一次读喂 M 行」已在两个 decode 族 —— 关闭**
+- 生产 gemm_nt_q 由两族构成（§377 census）：`gemm_nt_q_iqr_m64`（trellis，ssm_inz，55% MAC）与 `gemm_nt_q_i8a8_halo_m16`（plain int8，45%）。
+- r3d_i8_gemm_rows.h:106-116（halo_m16 row doc）："a wave a 16-column tile over up to four 16-row tiles ... the iu8 wave matrix accumulating in int32 over a 128-K block" → M≤64 一个权重 tile 一次读、多行共享；M≤16 是 1 个 token tile。
+- r3d_i8_gemm_rows.h:275-286（iqr_m64 row doc）："at one token ... a GEMV ...; above, a 16-row weight tile decoded a 128-K unit at a time into int8 wave-matrix fragments through the wave's LDS, against up to four 16-token tiles" → M≥2 一 tile 权重解码一次，对 up to 64 行复用。
+- act 格式差异（我们 i8 group-128 f32 scale vs 他们 Q8_1 block-32+sum）不是可移植杠杆：容器/内核配套不同（§287 C2 判过重编码亏 1.5–2.4×）。**判负：read-once-for-all-M 已有。**
+
+**(3) host 侧只剩 0.81%，且全是 ngram 读池 —— 关闭**
+- exp39-engine.err.log（profile-ops 400K，68 个快照）：全表 `site=host` 的 op **只有 1 个** —— `embed_lookup_q`（#37 blk.1.ple_ngram.weight，n_embd=128 n_vocab=160003584）：1362 calls / 1633.095 ms / 1199.04 µs/call；占全表 total 201446.041 ms 的 **0.81%**。
+- 其余 1304 个 op row 全是 site=dev。「2129 个 libavx op」是 kernel 选择表的 band 数（libavx = host fallback 库），不是 per-step host 时间项；profile 的 host-site 实跑只有 ngram 一条（§372 已判低优先，稳态 0.4%）。**结论：host 侧无可攻项。**
+
+**判决**：三条全关 → 与 §375/§376（hc）、§377–§381（moe/gemm/router）、§382（gdn）、§385（C3-1）、§387（MTP）、§388（AHEAD）、§392（plasm 对表）、§393（head screen）一致 —— **单流 decode 收线**（400K ms/step 15.71 全系列最低；对 Crimson 1.24× 残差 = 格式（trellis 指令地板 vs LUT）+ drafter/后端）。
+**未动任何代码**（三条均为 read-only 取证）；生产引擎 PID 55248 / 8099 未动。
