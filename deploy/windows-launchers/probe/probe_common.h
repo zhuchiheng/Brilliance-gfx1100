@@ -75,7 +75,10 @@ inline void device_line() {
                 (int)(p.clockRate / 1000));
 }
 
-#ifdef __HIP_PLATFORM_AMD__
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIPCC__)
+// __HIPCC__ gate: this section is device syntax (__global__, <<<>>>). Plain clang++ builds
+// (moe_w4nl pattern: -D__HIP_PLATFORM_AMD__ without offload) cannot compile it, and a probe that
+// mixes its own code object with DLL-launched kernels must stay host-only (head_screen_probe).
 // The device clock, and the only safe way to take a difference from it. gfx1100's __clock64 is a
 // 20-bit counter: it wraps at 2^20 ticks = 431 us at 2431 MHz, and s_memtime / s_memrealtime do not
 // exist here (sec 292). clk_delta is wrap-safe for spans shorter than the wrap; longer ones are void.

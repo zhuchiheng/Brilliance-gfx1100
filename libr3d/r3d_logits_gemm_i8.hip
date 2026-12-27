@@ -438,7 +438,9 @@ int logits_run(const RadArgs* a, RadStream stream, uint32_t wdtype) {
     const uint8_t* wp = (const uint8_t*)r3d_p(W);
     float* yp = (float*)r3d_p(Y);
     logits_launch<I8>(xp, wp, yp, (int)M, (int)N, K, stride, x_ld, y_ld, (hipStream_t)stream);
-    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+    const hipError_t le = hipGetLastError();
+    if (le != hipSuccess) std::printf("      logits launch error: %s (M=%d N=%lld)\n", hipGetErrorString(le), (int)M, N);
+    return le == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
 }  /* namespace */

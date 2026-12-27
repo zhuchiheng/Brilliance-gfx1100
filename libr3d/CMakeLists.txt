@@ -89,6 +89,9 @@ set(R3D_UNITS
   "r3d_vocab_bf16|"
   # The vocabulary projection over an int8 head whose rows carry their own bf16 scales.
   "r3d_logits_gemm_i8|"
+  # The head screen: a 4-bit small-copy pre-pass (approx logits + Cauchy-Schwarz bound) over the
+  # int8 head, then tau/collect/rank -- the candidates logit_rerank_i8 rescores exactly.
+  "r3d_head_screen|"
   # The tiled GEMM on the wave-matrix: the compute-dual of the ALU fdot2 tile above.
   "r3d_vocab_bf16_wmma|"
   # The quantised GEMM at prefill heights.
