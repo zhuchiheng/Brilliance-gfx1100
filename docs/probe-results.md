@@ -22573,3 +22573,60 @@ docs:§127-§128（L5820-5905）· §180-§183（L9174-9442）· §311（L19454 
 
 ### 锚点
 §383（本判决的前件）· §337-Q2（发射率 12% 实测）· libr3d/r3dh_moe_gemm_iqr.hip:145/:167/:409 · E:\software\radiance-qwen4\{hip-check-gemm-iqr.ps1, census-hotloop.ps1, ring-window.ps1, moe-check-device.dis}。
+
+## §386 2026-12-27 Crimson 彻查：源码定位（E:\software\Crimson）+ 双探针 —— routed-expert GB/s 缺口机制 + 256K 现役 202.8 tok/s（残差 1.49×→1.24×）
+
+### 背景与任务
+
+- 旧对比（docs:22484-22487，§359 时代）：Crimson 0.2.0 = 291/306/252.5（4K/16K/250K）vs Radiance **2.9.0**（hc busy union 27.8%，融合前形态）= 204/175/169.5；B v2 后 169.5→179.8；C3-1（309 指令重写）§385 判负。
+- 用户令：彻查差距在哪 + 找到他们的源码仓库 + A（探针量我们 routed-expert 实跑 GB/s）B（现役 250K/256K tok/s 替 stale 基线）都做。
+
+### 源码定位
+
+- **Crimson = `E:\software\Crimson`**（github.com/Maggus407/Crimson，HEAD `40385f8` "Heretic v3 UD-IQ4_XS e2e orchestration for Windows"）。Rust host + **Vulkan**（`kernels/*.comp` GLSL ~150 个 + `inc/*.glsl`），18 crates（engine/gpu/quant/...）。同卡（RX 7900 XTX）同模型（Qwen4-35B-A3B Unsloth UD-IQ4_XS）——与我们的差异 = 后端 Vulkan/RADV vs HIP/ROCm + drafter MTP vs DFlash2。
+- 专家 matvec = `kernels/mvr_iq4_xs.comp` + `inc/mvr_iq4_xs_walk.glsl`：**激活驻留行走**——lane 认领 sub-block（K 的 32 列），所有 verify column 的激活整个留寄存器（`vec4 xr[H][8]`），沿专家行下走，每权重 = `d·(ls−32)·KV[nibble]`（shared-mem LUT，MVR_LUT=1 默认）+ dot4；AHEAD 预取（K11，一波等一次而非每行等）；**注释自述 routed experts 470–575 GB/s**；dedup（MVR_DEDUP）默认关（收益 marginal）。
+- 几何与我们全同：N_EXPERT=256 / N_USED=8 / FF=512 / K=2048（`crates/engine/src/moe.rs`）；unfused 6 dispatch + 5 barriers；多列批 cols 1..=4（`decode/layout.rs` MAX_COLS=4）。
+- drafter：**MTP**（`spec/depth.rs`：Depth::SERVING=Margins([0.5,1.0])，XTX_SOLO=Margins3）；**DFlash2 在他家也判负**（`bench/DFLASH2-FINDINGS.md`：MTP 245.6-267.9 vs DFlash2 3-prop 157.8-206.7 @64K；drafter 2.35 ms vs MTP 0.86 ms；acceptance 是主因）。
+- README 日常数（别引规格书）：128K ~300 / 256K 289-319 / 512K 186.3 / **1M 164.5**；bench 协议 = 5 seeds 512 tok temp1 top-p0.95 top-k20（`bench/PROTOCOL.md`，workloads copy/long/reason/long80k）。**「稳超 200」是 128K/256K 日常窗口，1M 也掉到 164.5** —— 我们拿 400K 硬比吃了窗口口径的亏。
+
+### 探针 A：moe_w4nl_probe iqr arm（生产容器形态，decode 几何）
+
+- 工具 = `deploy\windows-launchers\probe\moe_w4nl_probe.cpp`（现成件：SDK clang++ 构建、dlopen `build-win\hip\radiance_home\kernels\libr3d.dll`、rad_kernel_at 解析 moe_gemm_iqr 行、selftest_util 的 st_moe_iqr_case 建真权重）。iqr arm = mad trellis u4 生产形态。
+- 实测（高性能电源，M=1/runL=1 为生产 decode 形状；runL>1 = WMMA tile 路径）：
+
+| geometry | M | runL | MiB wt/call | us/call | GB/s eff |
+|---|---|---|---|---|---|
+| S1 N1024 K2048（gate_up，token AG256） | 1 | 1 | 8.04 | 23.6 | **332.7** |
+| S1 | 2 | 1 | 16.07 | 39.9 | 393.4 |
+| S1 | 4 | 1 | 32.15 | 66.1 | **474.8** |
+| S1 | 8 | 1 | 64.30 | 119.7 | **524.7** |
+| S2 N2048 K512（down，sorted AG128） | 1 | 1 | 4.07 | 15.5 | **257.0** |
+| S2 | 4 | 1 | 16.27 | 42.6 | 372.8 |
+| S2 | 8 | 1 | 32.55 | 71.9 | 441.9 |
+
+- **判决：小 M 是延迟区，不是吞吐天花板。** M=1 我们 257-333 GB/s = Crimson 470-575 带的 55-70%；**M≥4 我们进带（475-525）**。每 verify row 口径对账：1 row = 8 专家 ≈ 12.1 MiB（S1+S2），我们 M=1 合计 39.1 µs → 310 GB/s；他们 470-575 → 21-26 µs/row；比值 1.5-1.85× ≈ docs:22485 的「每 verify row 慢 1.45×」——账对上了。缺口机制 = 每次 call 的固定开销 + 小批在飞内存并行度不足，恰是激活驻留行走 + AHEAD 预取专治的区。
+- 与 §385 合读：trellis 核心簇 192 行已是语义下限（指令数判负），**小 M 赤字不是指令数问题，是访存并行度/调度问题** → 可移植杠杆 = Crimson 式激活驻留行走（concept port，Vulkan GLSL→HIP 重写，非 cherry-pick）。
+
+### 探针 B：256K 现役（exp29-prod400k-pinned.ps1 -Size 256000，生产引擎 8099 免重启）
+
+- `E:\software\radiance-qwen4\exp29-ctx256k-1227.log`：256,716-token prompt（tail-1200 pinned），gen=128 × 5 发：
+  **MEDIAN 202.8 tok/s | 15.39 ms/step | 3.12 tok/step | acc 36.5%** | kv_tokens_used=258048 | resident 0 / miss 0。
+- runs 2-5 稳态 = 203.7/203.1/202.8（run 1 冷 prefill 107.3 被中位数吸收；cache_n=253952 命中）。
+- **对照链：2.9.0 = 169.5 → B v2 = 179.8 → 2.12.0 = 202.8 @ 256K（+19.6% vs 旧基线）。** Crimson 252.5 @ 250K（0.2.0 同口径）→ **残差 1.49× → 1.24×**。
+- 口径注：他们 252.5 是 Linux/RADV 新进程基线；README 289-319 是另一协议（512 tok temp1）。同协议残差 ≈ 1.24×。
+
+### 差距分解（§386 后账目）
+
+- 1.49×（2.9.0 时代）→ **1.24×（现役）**。已吸收：B v2（+4.6~11.7%）、§383 hc 融合、§384-F（15.71 ms/step 系列最低）。
+- 残差 1.24× 归因：① **drafter/接受率**——DFlash2 drafter 2.35 ms vs MTP 0.86 ms、acc 36.5% vs 他们 MTP 更高（他家 DFlash2 判负而我们生产仍 DFlash2，唯一结构性差异）；② **target 小 M 延迟**——探针 A：M=1 257-333 vs 470-575 GB/s；③ 后端 Vulkan vs HIP（不可比，不动）。
+- 开放项（parked，未开工）：① MTP drafter A/B（他家判负证据在案，我们没复测）② 专家 matvec 激活驻留行走 concept port（大工程，需先评估）③ 两者都不做则队列开放项不变。
+
+### 动作清单
+
+- 本轮**纯测量，无代码改动**：探针 A = 现成 exe（12-24 构建，ABI 稳定）；探针 B = 生产引擎 HTTP（PID 51448 无重启）。
+- 验证三步免（无 kernel/engine 变化）；docs-only commit。
+
+### 锚点
+
+docs:§359（L22484-22487）· §383 · §384-F · §385（L22557）· `E:\software\Crimson\{kernels/mvr_iq4_xs.comp, inc/mvr_iq4_xs_walk.glsl, crates/engine/src/moe.rs, crates/engine/src/spec/depth.rs, bench/DFLASH2-FINDINGS.md, bench/PROTOCOL.md, README.md}` · `deploy\windows-launchers\probe\moe_w4nl_probe.cpp` · `E:\software\radiance-qwen4\exp29-ctx256k-1227.log` · `exp29-prod400k-pinned.ps1`
+
