@@ -22781,3 +22781,23 @@ docs:§359（L22484-22487）· §383 · §384-F · §385（L22557）· `E:\softw
 - 上游 2.13.0 / RDNA3 集成 → §391 判负（gfx12 验证，w4a8 容器导向）。
 
 **结论**：plasm 全仓调研 4 回件对表完毕，**可移植项 0 个新靶**；留下的只是三类基础设施思路（hot-swap、无损计时、离线门禁），均非「≥3% 收益」线，登记备查。**产物锚点**：`E:\software\_plasm_scan\`（含 ANALYSIS.md）· docs §392 · §375/§376 · §377–§382 · §385 · §389 · §391 · libr3d/r3d_head_screen.hip · libr3d/r3dh_moe_gemm_iqr.hip · libr3d/r3dh_hc_read.hip
+
+## §393 2026-12-27 head screen 探针（nibbler-draft-survey 候选 1）：机制成立、判负归档（1178 µs vs 公平基线 1001 µs）
+
+**触发**：`docs/nibbler-draft-survey.md` 候选 1 —— 用 4-bit 小拷贝（约 262 MB，替代 508 MB 的 int8 全词表头）先算近似 logits a_v 与逐元素硬误差界 eps（Cauchy–Schwarz / Hölder），过 tau/collect/rank 留候选，再用现有 logit_rerank_i8 精确复算。目的：替代生产 `logits_gemm_i8`（profiled ~963 µs）+ `row_topk`（~415 µs）。
+
+**实现**（新增，全部在 exp 分支）：
+- `libr3d/r3d_head_screen.hip`（441 行）—— `hs_row_bytes(K)=align16(K/2+K/64)` = **1056 B/行 @K=2048 → 248320 行 ≈ 262 MB**；共享 16 项 int8 LUT（`hs_table`，256B 对齐，lm_table 同款）；`hs_screen_kernel<MT>`（每 wave 4 词表行，MT=8 for M≤32，否则 32）；`hs_xnorm_kernel`（X 组范数，[M,16] f32，X 只读一次）；`hs_collect_kernel`（<<<M,1024>>>：per-thread top-32 插入 → ktop 轮 block argmax → kept-count 重扫 → emit）；shims `r3d_rad_head_screen` / `r3d_rad_head_screen_collect`。
+- `deploy/windows-launchers/probe/head_screen_probe.cpp`（549 行）—— dlopen 新 libr3d.dll，合成 int8 头（N=248320,K=2048,pitch 2080）+ 从它派生的 4-bit screen 映像 + EG 平面；对照 full head 调 r3d_rad_logits_gemm_i8；召回 @3072 行 + 数值 + 速度 M=1 / M=7。
+- `libr3d/CMakeLists.txt`:92-94 注册 `r3d_head_screen` 单元（加在 r3d_logits_gemm_i8 之后）；`deploy/windows-launchers/probe/probe_common.h`:78 把 device-clock 段用 `__HIPCC__` 门住（plain clang++ probe 不能编 `__global__`/`<<<>>>`）；`libr3d/r3d_logits_gemm_i8.hip`:440-443 `logits_run` 失败时打印 launch error（诊断用，+5/-1）。
+
+**探针数字（最终 clean run，rc=0）**：
+- Recall（3072 行合成均匀随机头）：top-1 **100.00%**（3072/3072）· top-20 100.00% · top-32 set-overlap 100.00%（98304/98304）；numerics **0 bound violations / 1,986,560**，worst rel a_v 9.909e-07、worst rel eps 1.508e-07。
+- **陷阱**：kept/row mean = **248320**（cap 32）、over 16/16 —— 硬界太松、全词表都留，recall 100% 部分平凡（与 PR#104 的 68× 界同病）；**真实 int8 头下的 recall 未测**（决定是否安全的那个数没拿到）。
+- 速度（median，M=1 matvec）：full int8 读 **586 µs（882 GB/s）** vs screen **541 µs（514 GB/s）** + collect **637 µs** = **1178 µs = 0.50×**。加上 row_topk 的公平基线 = 586 + 415 = **1001 µs → screen 路径 1178 µs 反而慢 ~1.18×**。
+- M=7（draft band）：full 1622 µs（318 GB/s）vs screen 1849 + collect 3753 = 5602 µs（0.29×）；M=7 两臂有 bistable 噪声（1.9–2.6×），不影响 M=1 结论。
+- 说明：独立读 586–618 µs 比引擎 profile 的 963 µs 快，因引擎在 §288 时钟墙 + L2 污染的共享 GPU 状态下。
+
+**归因**：screen 核 **compute-bound**——278 MB 应 ~315 µs、实际 541 µs（4-bit unpack + 16 组 Hölder eps 为大头）；字节减半没有把时间减半。即便做到带宽-bound（315 µs），screen 路径 315 + 637 = 952 µs 也只比 1001 µs 基线好 ~5%，而 **collect 637 µs 本身就是新瓶颈**（ktop 轮 block argmax + 大量 syncthreads，需重构）；再加上界太松（全留）、real-head recall 未测、+262 MB 常驻 VRAM。**判决：判负归档**（阈值 ≥3%）；两条未做的杠杆（screen 带宽化 / collect 重构）留作记录，不重开。与 §392 plasm 对表（OPT-GEMM-04 head screen / 2-bit Lloyd-Max PR#104「界 68× 松、exactness 不可证」）一致：没有新靶。
+
+**处置**：改动提交到 `exp/head-screen-20261227`（不 merge main）；main 保持干净。生产引擎 8099（PID 55248）未重启、未停；`libr3d.dll` 已重建（加 additive 新 op，旧 op 不变；`gemm_nt_q` 417/417 未动）。未跑 det-check（screen 不在默认路径；引擎未重编）。改动锚点：libr3d/r3d_head_screen.hip · deploy/windows-launchers/probe/head_screen_probe.cpp · libr3d/CMakeLists.txt · libr3d/r3d_logits_gemm_i8.hip · deploy/windows-launchers/probe/probe_common.h
