@@ -12,7 +12,9 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2026-12-27 夜，§404 verify 行宽 后）
+## 0. 当前接手点（2026-12-27 夜，§405 e2e 冒烟 后）
+
+**§405（最新，2026-12-27 23:34）§404 verify 行宽 e2e 冒烟**：同 prompt（967 tok、max_tokens 400、temp 0、ignore_eos）同 ctx：spec7 389.34 tok/s / 16.53 ms/step / 6.45 tok/step / acc 78.34%；**spec15 508.37（再测 492.95）tok/s / 20.65 ms/step / 10.53 tok/step / acc 63.86% → +30.6% tok/s，两配置输出逐字相同（1583 字符）**。资产 qwen4-unc.spec15.yaml / qwen4-unc.spec7.yaml / start-spec15.bat / start-spec7.bat / run-*.cmd / exp47-spec{7,15}.json（radiance-qwen4）。**生产 8099 已恢复**（PID 68964，23:33:35，14.4 s，22.24 GiB）。tree 三门槛（GDN-HC 树、i4r O_TREE、QSA 树）未动。
 
 **§404（最新，2026-12-27 夜）verify 行宽（§403 #4，用户 m12812「（原话已脱敏）」）**：分支 `exp/tree-verify-20261227`，commit `61fec753`（未 push）。**不改 decode 行分片**：新 `attn_decode_h256_gqa8_rep2_i4r/_i6r` 两个 ROW（`r3d_rows.cpp:3954-3964`）把 gqa8 的查询交给 **gqa4 kernel + O_KVREP（rep 2）** 跑（`r3d_attn_decode_h256.hip:1801-1820` `decode_rot_rep2`）→ `rows=q_len·4`，q_len 16 满 MAXR 64（旧 gqa8 行停在 q_len 8）。约束仍写模型几何 gqa 8，q_len ≤16；priority 70 同旧行、声明在后 → band ≤8 仍旧行（生产路径不动），(8,16] 由新行压过 prefill 60。`r3d_selftest … --case kv_i4r` **132 ok / 0 fail**（新 6 条 i4r q9/q16、i6r q16 × ctx 100/2500 全过，rel_l2 1.77-1.83e-3）。**未跑 e2e**（要 `num-speculative-tokens: 15` → dc.block=16；模型 trained block 8，declare 会 note）；**tree 的另三条门（QSA 树 / GDN-HC 树 / i4r O_TREE）未动**；生产 8099 自 17:58 起就没在跑，本轮未起未停。详见 docs §404。
 

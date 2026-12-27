@@ -23122,3 +23122,22 @@ libr4d 的 geometry/约束，libr3d gfx1100 上无对应行，不能外推。
 - **未做 / 边界**：只解了 §403 #4 行宽，**没动 tree**（#1 QSA 树、#2 GDN-HC 树、#3 i4r O_TREE 仍缺）。**没跑 e2e**：要用到 q_len 16 得 `num-speculative-tokens: 15`（`dc.block = max_spec+1 = 16`；模型 trained block_size 8 → declare 会 note "trained at block_size 8 (7 drafts), running at 16"）；且只有 `qsa_exact_to`(2051) 以内的 dense 路会选中新行（更长上下文 QSA 稀疏路 q_len=1，本来就不过这道门）。生产 8099 当前没在跑（日志停在 17:58），本轮没起也没停。
 - **上游核对**：origin 与 upstream（adamczhang/Brilliance）都没有这组 rep2 行（我们领先的就那 21 行 O_TREE 补丁）；libr4d 不用 split-D（ds=1），没有可沿用的实现。此法是 l3 gfx1100 h256 几何专属。
 - commit `61fec753`，branch `exp/tree-verify-20261227`。
+
+## §405 2026-12-27 夜 §404 verify 行宽 e2e 冒烟：n_spec 15（16 行）vs 7（8 行）— 同 ctx 同文，+30.6% tok/s，acc 78.3→63.9%
+
+生产 yaml（qwen4-unc.dflash2.yaml）→ 试配置 qwen4-unc.spec15.yaml（port 8098、max-model-len 4096、kv-host-tokens 6144、kv-streaming 4096、num-speculative-tokens 15、draft-depth fixed、draft-suffix off、max-num-seqs 1）；基线 qwen4-unc.spec7.yaml（只改 num-speculative-tokens 7）。同一 prompt：`E:\software\lcz-cache\topics` 排序第一文件前 2300 字符（/tokenize 967 tok），max_tokens 400、temperature 0、ignore_eos、reasoning_effort none。两配置都起在 8098（生产 8099 暂停）。
+
+| n_spec | block 行 | prompt_n | predicted_ms | tok/s | draft_steps | ms/step | tok/step | acc |
+|---|---|---|---|---|---|---|---|---|
+| 7 | 8 | 967 | 1024.81 | 389.34 | 62 | 16.53 | 6.45 | 78.34% |
+| 15 | 16 | 967 | 784.86 / 809.41 | 508.37 / 492.95 | 38 | 20.65 / 21.30 | 10.53 | 63.86% |
+
+- 同 ctx：**tok/s +30.6%**（508.37 vs 389.34；首测 492.95 = +26.6%）；tok/step 6.45 → 10.53（×1.63）；ms/step 16.53 → 20.65（+24.9%）；acc 78.34 → 63.86%。两臂 draft_n 均 570、accepted 364。
+- **两配置输出逐字相同（1583 字符，equal=True）** → §404 rep2 行 e2e 正确（dense 路，reach≈983 ≤ qsa_exact_to 2051）。启动日志：「speculation: 'dflash2' proposes 15 token(s) in ONE block pass over 16 row(s) (mask id 248077, window 2048)」；loaded 13.3 s；19.18 GiB。没有 no device kernel → 新 gqa8 rep2 i4r 行被选中，q_len 16（≤MAXR 64）。
+- 复测（同样 spec15）：predicted 784.86 (508.37) 与 809.41 (492.95)；第一发的 prompt_ms 2410.77 vs 1080.04（cache_n 0，首请求有一次性的额外工作）。无强烈波动。
+- **操作坑**：pwsh 7 给 `schtasks /tr` 传带引号的命令会走样（`Invalid argument/option - '8098'`，powershell 5.1 包一层也一样）。正解 = 无空格 wrapper `run-spec15.cmd`（`@echo off` + `call "…\start-spec15.bat" 8098 low detach`），`schtasks /create /tn … /tr E:\…\run-spec15.cmd` 直接传无引号路径 → 成功。run-prod.cmd / run-spec7.cmd 同。
+- spec7/spec15 的 /v1/models 轮询有几次 120–200 s 都 up=False，但随后直接 /health 200；日志 loaded 早完成（13 s）。轮询超时别当没起，再单发一次。
+- 收尾：**生产 8099 已恢复**（PID 68964，23:33:35 起，loaded 14.4 s，holding 22.24 GiB，/v1/models 200）。
+- **资产**：`E:\software\radiance-qwen4\{qwen4-unc.spec15.yaml, qwen4-unc.spec7.yaml, start-spec15.bat, start-spec7.bat, run-{spec15,spec7,prod}.cmd, schtask-start.ps1, exp47-spec7.json, exp47-spec15.json}`。
+
+**下一步仍是 tree 三门槛**：① GDN-HC 树 ② i4r O_TREE ③ QSA 树，另要 dc.tree/tree_nodes、probe tree_pays、draft-suffix 关。§404 行宽只是把 dense verify 行从 8 开到 16（e2e 已证）。
