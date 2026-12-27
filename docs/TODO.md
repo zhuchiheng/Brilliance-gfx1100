@@ -34,7 +34,10 @@
 与长度无关。§342 的 69.7 s 分解：专家 15–16.5 s@827 GB/s、QSA 29 s@roofline、
 其余 23 s@43% —— 后者是唯一没解释的桶。
 
-- [ ] **B1 重做一次 post-2.12 真冷 prefill 的 op profile**。门槛：最大桶 ≥3% 才动手。
+- [x] **B1 重做一次 post-2.12 真冷 prefill 的 op profile**。门槛：最大桶 ≥3% 才动手。
+      → §401：真冷 400,514 tok / 71.7 s / **5,588 tok/s**；末窗（step 160–192）QSA/attn **31.5%**、
+      MoE 23.4%、GEMM 22.4%、HC 17.5%；最大单 op gemm_nt_q 22.3% (422 µs/call)、moe_gemm_q 22.2%。
+      QSA 三件随上下文涨（qsa_score 2.4→4.3 ms、qsa_select 1.1→2.35 ms）。≥3% 门槛通过。
 - [ ] **B2 chunk 大小 / 读放大**：当前 chunk 2048，试 4096/8192（看 VRAM headroom 256 MiB
       允不允许），量真冷 pps + TTFT。
 - [ ] **B3 钉协议**：novel prefix + 钉死尾（`ttft_truecold2.py`），3 发中位，

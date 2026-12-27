@@ -22967,3 +22967,68 @@ kernel 初筛不必上 400K：8K 上下文的 ms/step 与 400K 几乎同（15.08
 - **结论**：2.12.0 的多序列上限不再是 DFlash2 双布局（该崩溃 2.10.1 才有，本机未复现）；`max-num-seqs` 之外还有 KV 显存上限（这里 9.5 满长会话）。**把 max-num-seqs 往上调不划算**：prefill 按 N 线性涨，wall 聚合从 8 路的 389 掉到 12 路的 167 → 保持 8 路作为当前最优；要再提只能动 prefill 速度（B 线）或 batch 数值一致性（§399 acc 分叉）。
 
 **实验状态**：ms12（PID 54732）跑完 12 路 smoke 后待停；之后应 `stop-radiance-qwen4.bat` 再 `start-radiance-qwen4.bat` 恢复生产 8099。
+
+---
+
+## §401 2026-12-27 傍晚 B1：post-2.12 真冷 400K prefill 的 op profile —— 末窗 QSA/attn 31.5%、MoE 23.4%、GEMM 22.4%、HC 17.5%
+
+**触发**：用户 m10648 goal_round → TODO B1「重做一次 post-2.12 真冷 prefill 的 op profile（门槛：最大桶 ≥3% 才动手）」。
+
+**做法**：
+- `E:\software\radiance-qwen4\_probe3.yaml` = 生产 `qwen4-unc.dflash2.yaml` 字节级复制 + `profile-ops: true`（line 110）。
+- `start-probe3.bat` = `start-radiance-qwen4.bat` 副本，stderr 指向 `radiance-probe3.stderr.log`（**bat 里 `-RedirectStandardError` 是字面量，不随 ERRLOG 变量走——第一次跑就丢在这**），并设 `RADIANCE_PROFILE_PREFILL=1`（让 step 0 也 dump，`core/engine.cpp:3351-3366` 的 `prof_step0`）。
+- `exp41-prefill-profile.ps1` 走 schtasks：停生产 → 起 probe3 → 400,000-token 单请求（max_tokens=1, temp=0）→ copy stderr → 停 probe3 → `start-radiance-qwen4.bat 8099 low detach` 恢复生产（停→起全在同一个脚本里）。
+
+**实测（真冷，cache_n=0）**：prompt_n 400,514 • prompt_ms 71,673.0 • **prompt_per_second 5,588.1** • ttft_ms 71,682.8 • total_ms 71,682.8 • wall 71.77 s • predicted_ms 0.0。
+对比 §316 的 5,005 tok/s / 69.7 s（348,861 tok）：同量级，今天 +11.6%（更长的 prompt 400K）。
+
+**profile 结构**：7 个 dump（step 0/32/64/96/128/160/192）。`prof_ms_[]` / `prof_calls_[]` 是**累计**（`core/runtime/ctx.cpp:1003-1004`），**不能把各 dump 相加**（会重复计）。累计 total（dump6，step 0..192）：60,602.5 ms + waited 6,802.5 ms（≈67.4 s vs wall 71.7 s）。
+
+**累计 top（dump6，60.6 s，step 0..192）**：
+
+| op | ms | 占比 | calls | µs/call |
+|---|---:|---:|---:|---:|
+| gemm_nt_q | 14,523.9 | 24.0% | 34,354 | 422.8 |
+| moe_gemm_q | 14,428.2 | 23.8% | 15,054 | 958.4 |
+| attn_paged_gate_had_quant | 8,031.4 | 13.3% | 1,728 | 4,647.8 |
+| hc_read | 7,262.7 | 12.0% | 15,247 | 476.3 |
+| qsa_score | 4,218.9 | 7.0% | 1,728 | 2,441.5 |
+| hc_write | 4,060.8 | 6.7% | 15,054 | 269.7 |
+| embed_lookup_q | 1,949.4 | 3.2% | 193 | 10,100.5 (被 step0 的 553 ms 拉高) |
+| qsa_select | 1,825.5 | 3.0% | 1,728 | 1,056.4 |
+| gdn_chunk_scan | 1,342.4 | 2.2% | 5,790 | 231.8 |
+| moe_gather | 801.1 | 1.3% | 7,527 | 106.4 |
+| cast | 426.6 | 0.7% | 193 | 2,210.3 |
+| embed_lookup | 379.0 | 0.6% | 193 | 1,963.5 |
+| ngram_ids | 373.1 | 0.6% | 193 | 1,933.4 |
+
+**末窗（dump6−dump5，32 步 10,791.7 ms = 337.2 ms/步）——比累计更接近稳态**：
+
+| op | ms | 占比 | µs/call |
+|---|---:|---:|---:|
+| gemm_nt_q | 2,405.8 | 22.3% | 422.4 |
+| moe_gemm_q | 2,390.6 | 22.2% | 957.8 |
+| attn_paged_gate_had_quant | 1,434.1 | 13.3% | 4,979.5 |
+| qsa_score | 1,244.5 | 11.5% | 4,321.0 |
+| hc_read | 1,209.0 | 11.2% | 478.2 |
+| qsa_select | 676.6 | 6.3% | 2,349.4 |
+| hc_write | 674.0 | 6.2% | 270.0 |
+| gdn_chunk_scan | 223.5 | 2.1% | 232.8 |
+| moe_gather | 133.9 | 1.2% | 107.3 |
+| cast | 71.2 | 0.7% | 2,224.2 |
+| embed_lookup | 61.8 | 0.6% | 1,931.3 |
+| ngram_ids | 61.8 | 0.6% | 1,931.0 |
+| embed_lookup_q | 46.9 | 0.4% | 1,467.0 |
+
+**家族（末窗 / 累计）**：QSA/attn **31.5%** / 23.6% • MoE+router 23.4% / 25.2% • GEMM 22.4% / 24.1% • HC 17.5% / 18.7% • embed/ngram/PLE 2.4% / 5.4% • GDN 2.2% / 2.4% • other 0.6% / 0.7%。
+
+**判读**：
+- **QSA 三件随上下文涨**：qsa_score 2,441→4,321 µs（累计均值 vs 末窗）、qsa_select 1,056→2,349 µs、attn 4,648→4,980 µs。末窗 QSA/attn 已 ~31.5%，是**第一大家族**；这就是 §342 估计「QSA 29 s」的实测位置（实际 14.3 s 累计，约为其静态估的一半）。
+- 累计 vs 末窗差异来自 step0 冷权重（embed_lookup_q 553.6 ms / 首调 gemm_nt_q 等）与上下文的增长。
+- **门槛（最大桶 ≥3%）通过**，且 >3% 的桶有 9 个。但这是「值得看」，还不是可动手的结论；下一步按 TODO 顺序是 B2（chunk 大小 / 读放大）、B3（钉协议）。
+- `q_len=1` 是 profile 声明的最小值（§63 已澄清，docs 行 3127：`C_LE("q_len", 8)` 约束 + `qsa_rows()` 抬到 256；行 3972 另一说 2048 tokens 以 2048 个 seq×1 行进），**不是新发现**，也不是本次 anomaly。
+- 附：dump6 有少量 calls=1 的 `attn_paged` / `gate_had_quant_i8g` 行、`qsa_tail_store` 的负 ms —— event timing 的测量噪声，忽略。
+
+**资产**：`_probe3.yaml` / `start-probe3.bat` / `exp41-prefill-profile.ps1` / `exp41-prefill-profile.cmd` / `exp41-parse.ps1` / `exp41-parse2.ps1` / `exp41-prefill-profile.stderr.log`（1.09 MB）在 `E:\software\radiance-qwen4\`。
+
+**做完后状态**：生产 8099 已恢复（resident）。
