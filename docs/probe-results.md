@@ -22836,3 +22836,31 @@ docs:§359（L22484-22487）· §383 · §384-F · §385（L22557）· `E:\softw
 - **全量**：libr3d 116 个 `.hip.obj` 全扫（日志 `E:\software\radiance-qwen4\gate-sweep-libr3d.log`）→ **116/116 GATE PASS，0 FAIL**。
 
 **边界/未做**：静态门禁只证明「每个指令字都能在 gfx1100 上合法解码且函数以 s_endpgm 结束」，不查语义/数值（那是 rad-kbench 417/417 + det-check §326 哈希的活），也不等于 pfemu 可执行解释器。**hot-swap 未做**：`core\plugin\loader.cpp:990-993` 明确「the plugin set is shared by a running engine; it is loaded once, before the first」→ 引擎期 `load_plugin` 返回 RAD_E_STATE；且 `Resolved`（core\rad_core.h:77-111，含 row/kernel 指针）在 load 时已经固化 —— 真热换要改指针表机制，留待下一棒。本次不动引擎、未重启（PID 55248/8099 仍在）。
+
+## §396 2026-12-27 傍午 hot-swap kernel 可行性评估（只读取证；结论：可做，中修 ~300-400 行）
+
+**问题**（用户 m07642「（原话已脱敏）」）：现在每次 kernel 改动 = stop → 重编 libr3d.dll → start（`loaded 13.0 s`）→ 400K 预热 prefill（`warm: prompt_n=399916 cache_n=0 ttft=104.6s`）→ 5 发；一轮 ~2 min（exp29-prod400k-pinned-1227.log）。能否不重启引擎、不丢 KV 状态换 kernel？
+
+**结论：可行但非小改。** load 时把 kernel 解析结果固化成 4 级表（KernelRow → Resolved → Band → IssuePlan），换 kernel 要「装载新 plugin + 重跑 build_bands + init_instance + 重算 scratch + 重跑 Ctx::bind_ops」全链，约 300-400 行、4 个文件。收益 = 每次 A/B 省 ~2 min。**现状判断：单流 decode 已收线（§375–§395 全负），没有下一轮 kernel 实验排期 → 先记档；有 kernel 方向时再动。**
+
+### 障碍链（逐条取证）
+1. **loader 拒绝 hot load**：core\plugin\loader.cpp:990-993 `if (shared()) → RAD_E_STATE "the plugin set is shared by a running engine; it is loaded once, before the first"`；registry.h:185 `shared() { return set_.use_count() > 1; }`；loader.cpp:1015 load_dirs 同。要放行「向已共享 set 追加 plugin」（Windows 同路径 LoadLibrary 返回旧句柄 → 需换名拷贝）。
+2. **IssuePlan 固化指针**：Ctx::bind_ops()（core\runtime\ctx.cpp:424-559）在 load 时对每个 op×band×domain 写 `ip.row=r.row; ip.launch=r.row->info->launch; ip.args.p=r.geom.params(); ip.args.instance=r.instance; ip.args.scratch_bytes=r.scratch_bytes;`（:475-480 注释：args.p 指着 Program::ops 里的 frozen geometry，之后不得改 Resolved）。热路径 core\runtime\issue.cpp:949 直接取 `issue_table_[p.plan_off + b*RAD_N_DOMAINS + dom]`。→ 换 kernel 必须重跑 bind_ops（它清空并重建 plans_ / op_domain_ / band_table_ / issue_table_ / gate_params_，:427-434）。
+3. **scratch 与 arena 绑死**：ctx.cpp:506-514 若 `r.scratch_bytes > arena_.scratch_bytes()` → `RAD_E_SCRATCH`；arena 尺寸 load 时定。
+4. **重解析要复刻 accept filter**：band 是 build 时用 `Registry::RowFilter accept`（core\build\rad_builder.cpp:691-711，逐 weight `weight_refusal(ki,g,operand,w.enc,w.sel,t,w.n_sel,w.name)`）+ `reg_.build_bands(oi.op, oi.ranged_key, oi.range_lo, oi.range_hi, oi.base, ...)` 得到的；:753-787 finish_instances 逐 band/domain init_instance；:734-745 scratch 汇总到 Program::scratch_bytes。OpInfo 保留了 base/ranged_key/range_lo/hi/weights → 可重放，但要抽一个 `rebuild_bands(Program&)` 出来复用。
+5. **实例清理**：Registry::fini_instances()（registry.h:399）、init_instance（:363）、instances_（:488）都已存在。
+6. **安全点已有范式**：/admin/reload → Engine::retune_check/retune（core\engine_draft.cpp:1688-1756），retune_service() :1761 在 step loop idle 点应用。swap 应在同一空闲点做（无 in-flight step）。
+7. **graph replay**：Ctx 有 capture 缓存（ctx.h:367-384，graph_replay_ :928）；生产未开（radiance.stderr.log 无 "graph replay:" 行；start bat 无 BRILLIANCE_GRAPH_REPLAY）→ 不适用；若开，swap 前需 capture_release()。
+8. **单卡 = 1 rank = 1 Ctx**（engine.h:405 ranks_；engine_priv.h:102 Rank::ctx），重绑一次 bind_ops 即可。
+
+### 若做（最小设计）
+1. loader 新 API：shared set 上追加 plugin（新 DLL 换名），旧 set 不 dlclose。
+2. 抽 `rebuild_bands(Program&)`：逐 op 重跑 build_bands（accept filter 从 WeightInfo 的 enc/sel 重建）→ init_instance → scratch_size；全 op 成功才提交，否则回滚（保留旧 bands 拷贝）。
+3. 新 admin 路由（或 /admin/reload?kernels=1）→ 走 retune_service 同款 idle 点。
+4. 提交后每 rank 重跑 Ctx::bind_ops()。
+5. 验证：det-check 782BD37FD282D7C7/3821 + rad-kbench 417/417 + 8K 中位。
+
+### 备选（零代码）
+kernel 初筛不必上 400K：8K 上下文的 ms/step 与 400K 几乎同（15.08 vs 15.71，KV 全驻留），短上下文预热 prefill 便宜得多；定案再跑一次 400K 全协议。
+
+**未动任何代码**（本次只读取证）；生产引擎 PID 55248 / 8099 未动。
