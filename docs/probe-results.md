@@ -22674,3 +22674,40 @@ docs:§359（L22484-22487）· §383 · §384-F · §385（L22557）· `E:\softw
 **门禁**：pd 默认 1 = 原生产调度 bit-identical → det-check 哈希 `782BD37FD282D7C7`/3821 不变（gated-OFF，OFF 路径字节同）；kernel 改动保留为 `RAD_MOE_PD` 旋钮（free knob，无回归）。
 
 **产物锚点**：`docs:§385 · §387 · r3dh_moe_gemm_iqr.hip（dot_run PD 参数）· moe_w4nl_probe.cpp（pd 列）· pd-ab-cycle-1227.ps1 · pd-sweep-1227.log`
+
+## §389 2026-12-27 B v2 源码核证：K 分片 + down 跨行复用确在 r3dh_hc_read.hip；「单 grid 192 block」= 原 B v2 融合布局，我们 = 分解式 3 launch
+
+**背景**：§383（docs:22491）/§375（docs:22268）声称「B v2 机制已吸收」，但只引行号未逐行核。用户要求核 `libr3d/r3dh_hc_read.hip`（2350 行 / 116610 B）是否真有 B v2 的 K 分片 + down 跨行复用结构，别只信声称。
+
+**① K 分片 S=16 —— ✓ 确在**
+- `kHcfDecS = 16`（`r3dh_hc_read.hip:333`，注释 `/* its K slices */`）。
+- launcher 选 S（`:1932-1935`）：`for (c = kHcfDecS; c >= 1 && !S; --c) if (nsub % c == 0 && nsub/c <= kHcfSubMax) S = c;`。Qwen4 HN=8192 → nsub=64 → 64%16==0、64/16=4≤kHcfSubMax(8) → **S=16**。
+- 三个 decode down grid 都把 S 当一维：dec1 `(S, lr/16)`（`:2101`）、gemv `(ns_eff, lr/16)`（`:2085`，ns_eff=S/2=8）、general dec `(lr/16, S)`（`:2118`）。
+
+**② down 跨行复用（重读因子=1）—— ✓ 确在，核心**
+- **grid 不含 rows 因子**：上述三 grid 全是 `(列-tile × K-slice)`，`rows`(M) 不是任何一维。M=1 与 M=16 发同一 grid，行数骑在 block 内。
+- 行数靠掩码骑进来：`live = col < rows`（`:713`）+ `if (m < rows)`（`:458`）+ `if (m >= rows) break`（`:770/901/944/955/1071/1204/1764`——docs:22491 引的六处**逐行命中**，全是 MR 模板行尾 break）。
+- **每 block 的 W_down tile 只读一次**：`wrow = down + (ct*16+col)*dld`（`:711`/`:414`），权重码 `cw[i]` 在 block 入口一次性 issue（`:723-738`/`:420-432`），所有行共享 → 每权重字节每 launch 只读一次 → **跨行重读因子 = 1**。
+
+**③ 部分和 upmix 内归约 —— ✓ 确在**
+- `hcf_dsum_kernel`（`:1478`）：`for (s=0; s<kHcfDecS; ++s) t[s] = s<ns ? pp[s*pslice] : 0` 按 slice 序归约 K 切片部分和（`:1487-1492`）。
+- dec1 把 dsum **折进 upmix kernel**（DSUM=true，`:2173`/`:2177`），省一次 launch。
+- PREB（`:1560` `constexpr bool PREB = PLANE && BF && DSUM && TPW == 1;` + `:2141` 注释）：每 wave 预载 W_up tile 先于 d。
+
+**唯一 nuance —「192 block 单 grid 前 128 后 64」**
+这半句描述的是**原 B v2（Crimson/libr4d）的融合单 grid 布局**（down 128 block + upmix 64 block 拼成一个 192 block grid）。docs:22487（§359 时代）与 docs:22491/22268 措辞其实准：说的是「B v2 **机制**已存在」，不是「我们 launch 布局也单 grid」。**我们的 r3dh_hc_read.hip 是分解式 3 launch**（`hcf_normdec_kernel` → `hcf_down_dec1_kernel`/gemv → `hcf_upmix_kernel`/wide，可经 `r4dchain` 链式衔接），**不是单 grid**。block 数随形状变：
+
+| 路径 | grid | Qwen4 (lr=256, n=2048) block 数 |
+|---|---|---|
+| down gemv（rows≤4） | `(ns_eff=8, lr/16=16)` | **128** ← 对上「前 128」是巧合级别 |
+| down dec1（rows 5-16） | `(S=16, lr/16=16)` | 256 |
+| upmix wide（rows≤4） | `(kWideSub=8, n/128=16)` | 128（非「后 64」） |
+| upmix dec1 | `((rows+BM-1)/BM, n/128)` | 16 |
+
+「后 64」是原 B v2 自己的 upmix 分解。**而这正是 §375/§376 判负的内容**：down+upmix 融成单 grid（或并排 load）上界 0.3–1.8%，低于噪声底（§374 判决线 3%），故**故意没融合**——机制（K 分片 + 跨行复用 + 内归约）全搬过来，launch 分解留成三件套。
+
+**docs:22491 引用核**：`:1478` hcf_dsum_kernel ✓、`:1557-1562`/`:2141` PREB ✓、`:901/944/955/1071/1204/1764` `if (m>=rows) break` ✓ —— **逐行对得上，声称属实**。
+
+**结论**：B v2 的 K 分片（S=16）+ down 跨行复用（grid 无 rows 因子、每权重字节每 launch 只读一次、重读因子=1）+ 部分和 upmix 内归约——三件结构都在源码里。「单 grid 192 block」是原 B v2 融合布局，我们是分解式 3 launch（§375/§376 判负融合，gain ≤1.8%）。§383「B v2 已吸收」成立。
+
+**产物锚点**：`r3dh_hc_read.hip:333/414/458/711/713/723-738/770/901/944/955/1071/1204/1478/1487-1492/1560/1764/2085/2101/2118/2141/2173/2177` · docs:§375 · §383 · §388
