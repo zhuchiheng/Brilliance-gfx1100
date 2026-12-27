@@ -23180,3 +23180,19 @@ libr4d 的 geometry/约束，libr3d gfx1100 上无对应行，不能外推。
 - 结论：**稀疏路 tree verify 不是补一个「sparse-attn tree kernel」就行**，还要给 QSA indexer 定义 tree 语义（block 构造 / 选择 / 回滚），或走近似路线（如 tree 步共享 anchor 的选块 + 把 verify 页补进 table，再按 spec_parent 掩码）——那要新的实验设计。
 - 当前仍只有 dense 路（ctx ≤ qsa_exact_to=2051）可 tree；400K 仍是 chain verify。
 - 生产 8099 正常（/health ok, resident），分支 exp/tree-verify-20261227 停在 4a34b4e0，工作树无改动。
+
+
+## §408 2026-12-28 晨 tree verify @ 400K（B 方案）的边界与下一步
+
+用户 m15327 选 B（近似：anchor 选块共享 + verify 页补 sel + spec_parent 掩码）。读稀疏路径与调度推进后，B 至少要做三件事，都不是「补一个 mask kernel」：
+
+1) **indexer 的 block 语义（位置）**。QSA 的 block = 4 个连续 position（ratio 4）。`libgeneric/gen_qsa_work_bf16.hip:62-108` 的 `qsa_work` 按 `pos[last]` 求 `nc`，按 `lo=pos[t0]/ratio, hi=(pos[t1-1]+1)/ratio-1` 枚举「本步完成的 block」；块 b 的 4 个 key 从 `k[t0+(q-p0)]`（q≥p0）或 tail `q%ring` 取。tree 步的 positions 是 depth（`core/sched/batch.cpp:1348-1369` 的 h_pos = ctx_len + depth，同层重复），而 `qsa_work` / `qsa_tail_store`（`pos % ring`，`gen_qsa_tail_store_bf16.hip:59`）/ `qsa_select`（`own=(p+1-ownq)/ratio`；`sequ=(out-1)*ratio+p%ratio+1`）都假设 pos 线性递增 ⇒ tree 下必须重新定义（或走别的途径）。
+2) **QSA 状态在 tree accept 后怎么修**。`core/engine_draft.cpp:460-541` 的 `tree_compact` 把 LINEAR 且 `state_copies==2` 的组走 `ADV_POOL_ANCHOR`、FULL 组走 `ADV_POOL_PAGED`；qwen4exp 的 `kv_qsa_tail`（LINEAR, 2 slots, ring=19，47.5 KiB @10 层）和 `kv_qsa_bkey`（FULL, block 4，250 MiB@400K）会按 token 级 compact 的规则被搬。`core/sched/advance_impl.h:421-495` 的 PAGED 按 `base=ctx-acc; src=base+path[t]; dst=base+t+1` 搬 16B KB 行，ANCHOR 按 `rec_elems` 的记录搬 —— 都不是 block key / tail ring 的语义。**走 tree 需要为 indexer 状态定义 tree 语义（重算 / 修复 / 新池类型），不能直接用 tree_compact。**
+3) **sparse attention 的 mask 形式**。稀疏 decode 用 `attn_paged` 的 sel 形：每个 query row 自己是一个 sequence（q_len=1），block_table 的一行 = 该 row 的 `sel`（块号表），`sequ` = 长度；gqa8 走 union 发射（`r3d_attn_decode_h256.hip:1379-1508`：7 行一个 workgroup 取页并集，`umask` 每页每行 4-bit 计数 = 该行在此页的有效 token 数；`r3d_qsa_union::page_bits`）。既有 TREE 掩码（`:300-319, 722-731`）是 dense decode 的：`tbase=ctx-qlen`，`tmask` 沿 `s_tpar`（spec_parent）链，`key<tbase` 全部可见 + bit mask 限于 tbase 后的行；这里 q_len 是「一个 sequence 的行数」。稀疏行 q_len=1，TREE 用不上；union 的每页计数只表达前缀，表达不了任意祖先集合。
+
+**若要继续 B（建议顺序）**：
+- B1：设计并加一个 sparse+tree 的 attention 形（例如 sel 形 + `spec_parent` 的第 9 操作数 / 独立 op）：verify 页（tbase 后的 4 页）用 spec_parent 推出的逐行祖先掩码，past 块沿用 anchor 的 sel；必须新增 rows 约束与 selftest（先看现有 union 的 selftest 如何喂 sel）。
+- B2：indexer 的 tree 语义：例如 anchor 的选择派生 verify 页 block key，tail / block key 的回滚另写一条重建路径（或新 compact 池类型）。
+- B3：e2e @400K；注意 dense 段（ctx≤2051）tree 与 chain 的文本不同（§406：token 级 tie 分歧），不能以逐字对拍作门。
+
+状态：分支 `exp/tree-verify-20261227`，HEAD 43cbb9a3（本节之前）。生产 8099 正常。短上下文（≤qsa_exact_to=2051）dense tree 可用；以上未改代码。
