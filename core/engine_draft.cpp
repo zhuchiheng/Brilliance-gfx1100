@@ -1839,9 +1839,15 @@ void Engine::retune_service() {
 /* Brilliance: hot-swap one op's kernel plugin. Post the job, wake the step loop, wait. */
 std::string Engine::hot_swap(const std::string& op, const std::string& plugin,
                               std::string* what, int64_t wait_ms) {
+    HotSwapRequest req;
+    req.op = op;
+    req.plugin = plugin;
+    return hot_swap(req, what, wait_ms);
+}
+
+std::string Engine::hot_swap(const HotSwapRequest& req, std::string* what, int64_t wait_ms) {
     auto job = std::make_shared<HotSwapJob>();
-    job->op = op;
-    job->plugin = plugin;
+    job->req = req;
     {
         std::lock_guard<std::mutex> lk(hot_swap_mu_);
         if (hot_swap_job_) return "another hot swap is still waiting";
@@ -1849,7 +1855,12 @@ std::string Engine::hot_swap(const std::string& op, const std::string& plugin,
         hot_swap_posted_ = true;
     }
     sched_.wake();
-    if (what) *what = "hot-swap " + op + " -> " + plugin;
+    if (what) {
+        if (req.mode == 2) *what = "hot-swap restore " + req.op;
+        else if (req.mode == 1) *what = "hot-swap " + req.op + " band " + std::to_string(req.band) +
+                                        " -> " + req.row;
+        else *what = "hot-swap " + req.op + " -> " + req.plugin;
+    }
     if (wait_ms >= 0) {
         std::unique_lock<std::mutex> lk(hot_swap_mu_);
         if (!hot_swap_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms),
@@ -1864,10 +1875,50 @@ std::string Engine::hot_swap(const std::string& op, const std::string& plugin,
     return "";
 }
 
-/* The step loop, idle: rebuild one op's band table with a new plugin's rows. The candidate is
- * validated before it goes live (the domain the engine would pick must have a kernel in every
- * band) and the old table is put back on any failure: an incomplete swap is refused, not
- * installed half-written. */
+bool Engine::hot_swap_describe(const std::string& op, std::vector<HotSwapBandInfo>* bands,
+                               std::vector<HotSwapCandidateInfo>* candidates, bool* has_snapshot) {
+    if (bands) bands->clear();
+    if (candidates) candidates->clear();
+    if (has_snapshot) *has_snapshot = false;
+    if (ranks_.empty()) return false;
+    const Program& P = ranks_[0]->program;
+    const OpInfo* oi = nullptr;
+    for (size_t i = 1; i < P.ops.size(); ++i)
+        if (P.ops[i].op == op) { oi = &P.ops[i]; break; }
+    if (!oi) return false;
+    if (bands) {
+        for (const Band& b : oi->bands) {
+            HotSwapBandInfo bi;
+            bi.hi = b.hi;
+            bi.span = b.span;
+            const Resolved& h = b.dom[RAD_DOMAIN_HOST];
+            const Resolved& d = b.dom[RAD_DOMAIN_DEVICE];
+            if (h.row) { bi.host_row = h.row->info && h.row->info->name ? h.row->info->name : ""; bi.host_plugin = h.row->plugin; }
+            if (d.row) { bi.device_row = d.row->info && d.row->info->name ? d.row->info->name : ""; bi.device_plugin = d.row->plugin; }
+            bands->push_back(std::move(bi));
+        }
+    }
+    if (candidates) {
+        if (const std::vector<const KernelRow*>* rows = reg_->rows_for(op)) {
+            for (const KernelRow* row : *rows) {
+                HotSwapCandidateInfo c;
+                c.name = row->info && row->info->name ? row->info->name : "";
+                c.plugin = row->plugin;
+                c.domain = row->info ? row->info->domain : 0;
+                candidates->push_back(std::move(c));
+            }
+        }
+    }
+    if (has_snapshot)
+        *has_snapshot = !hot_swap_snapshot_.empty() && hot_swap_snapshot_[0].count(op) != 0;
+    return true;
+}
+
+/* The step loop, idle: change one op's kernel choice. Three modes (HotSwapRequest): the whole
+ * band table from a plugin; one band's one domain to a named row; restore the declare-time table
+ * captured before the op's first swap. The candidate is validated before it goes live (the domain
+ * the engine would pick must have a kernel in every band) and the old table is put back on any
+ * failure: an incomplete swap is refused, not installed half-written. */
 void Engine::hot_swap_service() {
     std::shared_ptr<HotSwapJob> job;
     {
@@ -1876,6 +1927,8 @@ void Engine::hot_swap_service() {
         job = hot_swap_job_;
         job->state = 1;
     }
+    const HotSwapRequest& req = job->req;
+    if (hot_swap_snapshot_.size() != ranks_.size()) hot_swap_snapshot_.resize(ranks_.size());
     int rc = 0;
     std::string err;
     for (size_t ri = 0; ri < ranks_.size() && rc == 0; ++ri) {
@@ -1885,20 +1938,70 @@ void Engine::hot_swap_service() {
         size_t oi_idx = 0;
         bool found = false;
         for (size_t i = 1; i < P.ops.size(); ++i) {
-            if (P.ops[i].op == job->op) { oi_idx = i; found = true; break; }
+            if (P.ops[i].op == req.op) { oi_idx = i; found = true; break; }
         }
-        if (!found) { err = "op '" + job->op + "' not in the program"; rc = RAD_E_INVAL; break; }
+        if (!found) { err = "op '" + req.op + "' not in the program"; rc = RAD_E_INVAL; break; }
         OpInfo& oi = P.ops[oi_idx];
         /* Save the current domain overrides (bind_ops resets them). */
         std::vector<int> saved_domain;
         for (size_t i = 0; i < P.ops.size(); ++i)
             saved_domain.push_back((int)r.ctx.op_domain((rad_op)i));
         const std::vector<Band> old_bands = oi.bands;   /* the rollback table */
-        /* Candidate: band boundaries still come from every plugin's constraint values (collect()
-         * in build_bands ignores the filter); a band is resolved with rows of `plugin` only. */
-        std::vector<Band> nb = reg_->build_bands_in(job->plugin, oi.op, oi.ranged_key,
-                                                     oi.range_lo, oi.range_hi, oi.base, nullptr);
-        if (nb.empty()) { err = "no band for op '" + job->op + "' in plugin '" + job->plugin + "'"; rc = RAD_E_INVAL; break; }
+
+        std::vector<Band> nb;
+        if (req.mode == 2) {
+            auto it = hot_swap_snapshot_[ri].find(req.op);
+            if (it == hot_swap_snapshot_[ri].end()) {
+                err = "no declare-time table recorded for op '" + req.op + "' (never swapped)";
+                rc = RAD_E_INVAL;
+                break;
+            }
+            nb = it->second;
+        } else {
+            if (!hot_swap_snapshot_[ri].count(req.op))
+                hot_swap_snapshot_[ri][req.op] = oi.bands;   /* first swap: the declare table */
+            if (req.mode == 1) {
+                if (req.band < 0 || (size_t)req.band >= oi.bands.size()) {
+                    err = "band " + std::to_string(req.band) + " is out of range for op '" + req.op +
+                          "' (" + std::to_string(oi.bands.size()) + " bands)";
+                    rc = RAD_E_INVAL;
+                    break;
+                }
+                if (req.domain < 0 || req.domain >= RAD_N_DOMAINS) {
+                    err = "domain must be 'host' or 'device'";
+                    rc = RAD_E_INVAL;
+                    break;
+                }
+                nb = oi.bands;
+                Geometry g = oi.base;
+                if (!oi.ranged_key.empty()) g.set_i(oi.ranged_key, nb[(size_t)req.band].hi);
+                const Registry::RowFilter only = [&](const KernelRow& row, const Geometry&) -> std::string {
+                    if (row.info && row.info->name && req.row == row.info->name) return std::string();
+                    return "not the named kernel row";
+                };
+                SelectionTrace tr;
+                Resolved cand = reg_->resolve(oi.op, g, req.domain, &tr, &only);
+                if (!cand) {
+                    err = "hot-swap refused: row '" + req.row + "' does not serve op '" + req.op +
+                          "' in band " + std::to_string(req.band) + ": " + tr.reason;
+                    rc = RAD_E_INVAL;
+                    break;
+                }
+                cand.ranged_div = reg_->row_ranged_div(cand.row, oi.ranged_key);
+                nb[(size_t)req.band].dom[req.domain] = cand;
+                nb[(size_t)req.band].miss[req.domain].clear();
+            } else {
+                /* Candidate: band boundaries still come from every plugin's constraint values (collect()
+                 * in build_bands ignores the filter); a band is resolved with rows of `plugin` only. */
+                nb = reg_->build_bands_in(req.plugin, oi.op, oi.ranged_key, oi.range_lo, oi.range_hi,
+                                          oi.base, nullptr);
+                if (nb.empty()) {
+                    err = "no band for op '" + req.op + "' in plugin '" + req.plugin + "'";
+                    rc = RAD_E_INVAL;
+                    break;
+                }
+            }
+        }
         auto restore = [&]() {
             reg_->fini_op_instances(oi.op);
             oi.bands = old_bands;
@@ -1917,8 +2020,14 @@ void Engine::hot_swap_service() {
         {
             const int ck = r.ctx.validate_op_domain((rad_op)oi_idx);
             if (ck < 0) {
-                err = "hot-swap refused: '" + job->op + "' in plugin '" + job->plugin +
-                      "' does not cover every band";
+                if (req.mode == 1)
+                    err = "hot-swap refused: '" + req.op + "' row '" + req.row +
+                          "' does not cover every band";
+                else if (req.mode == 2)
+                    err = "hot-swap restore refused: the recorded table no longer validates";
+                else
+                    err = "hot-swap refused: '" + req.op + "' in plugin '" + req.plugin +
+                          "' does not cover every band";
                 restore();
                 rc = ck;
                 break;

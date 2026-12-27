@@ -360,6 +360,10 @@ public:
     std::vector<Band> build_bands_in(std::string_view plugin, std::string_view op,
                                      std::string_view ranged_key, int64_t lo, int64_t hi,
                                      const Geometry& base, const RowFilter* accept = nullptr);
+    /* The DIV one row places on a ranged parameter (the least common multiple of several), 0
+     * when it places none: a band's Resolved::ranged_div. Used when a single band's row is
+     * replaced by hot-swap outside build_bands(). */
+    int64_t row_ranged_div(const KernelRow* row, std::string_view key) const;
 
     /* ---------------------------------------------------------- instances (§2.1) */
     /* Calls init() once per resolved instance (one op, band and domain) with the frozen geometry,
