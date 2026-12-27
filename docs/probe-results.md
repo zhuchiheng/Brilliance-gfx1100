@@ -1,4 +1,4 @@
-﻿# 三个候选优化的最小系统实测（2026-12-12）
+# 三个候选优化的最小系统实测（2026-12-12）
 
 > 目的：在动 E2E 之前，用独立 microbenchmark 判断每个方向值不值得做。
 > 源码：`D:\software\radiance-qwen4\probe\{union_bench,moe_bench,launch_bench}.cpp`
@@ -23166,3 +23166,17 @@ libr4d 的 geometry/约束，libr3d gfx1100 上无对应行，不能外推。
 - **限制**：tree 只在 dense 路（ctx ≤ 2032）可用；400K 的 sparse QSA 路还需要一个 sparse-attn tree kernel（sel/sequ + spec_parent mask），本轮未做。`--draft-suffix on` 与 tree 互斥（engine_bringup.cpp:3111，engine 直接报错）；`draft-hybrid` 在 tree 下自动关。
 - 资产：`qwen4-unc.tree-short.yaml`、`start-tree-short.bat`、`start-chain-short.bat`、`_tree-smoke.ps1`、`exp48-tree-spec15.json`、`exp48-chain-short.json`、`exp48-spec15-p1265-{a,b}.json`。
 - 分支 exp/tree-verify-20261227。收尾：已停 8098 实验引擎并恢复生产 8099（run-prod.cmd → schtasks；PID 71956，01:46:17 起，/health 200 model resident）。
+
+## §407 2026-12-28 凌晨 sparse QSA 路 tree verify 的勘查：不是只差一个 mask kernel
+
+目标：400K（sparse QSA）下也做 15-node tree verify。读代码结论（未改代码）：
+
+- 稀疏 QSA attention 的形状（`arch/common/rad_block_attn_gated_q.h:1132-1258`，docs/OPS.md:788-794）：`attn_paged` 以 `sel`（每行 `topk+1` 个块号）当 block_table、`sequ` 当长度；每个 query 行一个 sequence（`q_len=1`），按 chunk 发行（≤ qsa_rows()=256 / qsa_gq_rows()）。`attn_paged_gate_had_quant`（gated 变体）同形。
+- `r3d_attn_decode_h256.hip:292-321` 的 TREE 掩码是行内的：`tbase=ctx-qlen`、`tmask` 由 `s_tpar[qrow]` 沿父链生成，`qrow=row/GQA`、`q_len` 是该 sequence 的行数。sparse 路 `q_len=1`（每行一个 seq）→ 现成 TREE 掩码用不上，需要新 mask（遍历 `sel` 的 ordinal key + 每行祖先位图）。
+- 更根本的是 QSA indexer 的 block 语义（`libgeneric/gen_qsa_work_bf16.hip`、`gen_qsa_select_bf16.hip`）：block key 以「位置块」为单位（4 个连续 position）。
+  * `qsa_work`: `nc[w]=(pos[last]+1)/ratio`；`lo=p0/ratio, hi=(p1+1)/ratio-1`；块 b 的 4 个 key 取 `k[t0+(q-p0)]`（q=b*ratio+i）。
+  * `qsa_select`: `own=(p+1-ownq)/ratio`；`n=min(nc,nb,own)`；`seqused=(out-1)*ratio+p%ratio+1`。
+  * tree verify 的 `positions=ctx_len+depth`（depth 重复：同层多个候选）→ block key 会把不同分支的候选混在一起；`qsa_work` 在 depth≥3 时会把 block (ctx/4) 从 rows 0..3 建出来（它们不是一条链）。chain verify 的线性前提（pos 随行号 +1）在 tree 下不成立。
+- 结论：**稀疏路 tree verify 不是补一个「sparse-attn tree kernel」就行**，还要给 QSA indexer 定义 tree 语义（block 构造 / 选择 / 回滚），或走近似路线（如 tree 步共享 anchor 的选块 + 把 verify 页补进 table，再按 spec_parent 掩码）——那要新的实验设计。
+- 当前仍只有 dense 路（ctx ≤ qsa_exact_to=2051）可 tree；400K 仍是 chain verify。
+- 生产 8099 正常（/health ok, resident），分支 exp/tree-verify-20261227 停在 4a34b4e0，工作树无改动。
