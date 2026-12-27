@@ -23032,3 +23032,37 @@ kernel 初筛不必上 400K：8K 上下文的 ms/step 与 400K 几乎同（15.08
 **资产**：`_probe3.yaml` / `start-probe3.bat` / `exp41-prefill-profile.ps1` / `exp41-prefill-profile.cmd` / `exp41-parse.ps1` / `exp41-parse2.ps1` / `exp41-prefill-profile.stderr.log`（1.09 MB）在 `E:\software\radiance-qwen4\`。
 
 **做完后状态**：生产 8099 已恢复（resident）。
+
+## §402 2026-12-27 傍晚 B2/B3：chunk 大小 2048/4096/8192 对 400K 真冷 prefill 无 ≥3% 收益 → 判负（生产 chunk 维持 2048）
+
+**触发**：TODO B2「chunk 大小 / 读放大」、B3「钉协议」。
+
+**做法**（`E:\software\radiance-qwen4\exp42-b2-chunk.ps1`、`exp43-b3-protocol.ps1`）：
+- yaml = 生产 `qwen4-unc.dflash2.yaml` 字节级复制，仅在 `max-model-len` 后插一行 `max-num-batched-tokens: N`（2048/4096/8192）→ `qwen4-unc.b2cN.yaml`；`start-b2cN.bat`（schtasks 脱离 harness）停生产→起臂→等 resident→把 lcz 语料 tail 定到 ~400,995 tok → COLD（cache_n=0）→ 同 prompt 再 HOT 一发 → 停臂→恢复生产。
+- 响应 `timings.prompt_n / cache_n / prompt_ms / prompt_per_second / ttft_ms` 直接取数。
+
+**实测（per-segment，prompt_n ≈ 400,990，真冷 cache_n=0）**：
+
+| 轮次 | chunk | prompt_ms | prompt_per_second |
+|---|---:|---:|---:|
+| B2 单发 | 2048 | 83,415.6 | 4,807.1 |
+| B2 单发 | 4096 | 76,891.8 | 5,215.0 |
+| B2 单发 | 8192 | 66,051.1 | 6,070.9 |
+| B3 round1 | 2048 | 66,432.1 | 6,036.1 |
+| B3 round1（重跑） | 2048 | 66,266.0 | 6,051.3 |
+| §401 基线 | 2048 (+profile) | 71,673.0 | 5,588.1 |
+
+- **2048 自己摆 66.3–83.4 s（25%）**；8192 的 66.05 s ≈ 2048 的 66.27 s → 差 <1%，**无 ≥3% 收益** → B2/B3 判负，生产 chunk 维持 2048。
+- B3 HOT（cache_n 397,312，prompt_n 3,683）：prompt_ms 705.1、ttft_ms 726.5。命中后的热 TTFT 与 §316 的 0.42–0.54 s 同量级。
+- 4096 的 76.9 s 反而更慢 → chunk 不是单调收益。
+
+**3 轮协议没跑完（中途被 VRAM 压力打断）**：
+- 4096 臂连续 4 次启动后 `/stats.kv_tokens_total = 212,888`（正常 409,688）→ 引擎日志 `Other programs use 94.97 MiB of VRAM. Serving 1 request at a time with 212744 tokens of context instead of 1 x 409600.` → 400 `context_length_exceeded`（20 万而非 40 万），协议里的 guard 重试 4 次后 GIVE UP。
+- 8192 臂启动直接失败：`the QSA score plane would be 3200 MiB -- 8192 rows (--max-num-batched-tokens 8192) by --max-model-len 409600 / compress ratio 4. Lower either.` → `rad_arch_declare returned unsupported` → startup stopped. 说明 8192 要多占一大块 QSA score 平面（~3.1 GiB 量级），VRAM 稍紧就起不来。
+- 当时 GPU 显存被桌面程序占着：`Get-Counter '\GPU Process Memory(*)\Dedicated Usage'` 显示 msedge/dwm/explorer 等多个进程合计数百 MiB 专用显存。
+- 结论不受影响：**2048 与 8192 最好值相同（66.27 vs 66.05 s）→ chunk 改 8192 无收益且风险高（+QSA 平面）。**
+
+**收尾**：协议被停掉后已恢复生产 8099（PID 61840，`kv_tokens_total 409688`，`max_num_seqs 1`，2.12.0）。
+
+**资产**：`exp42-b2-chunk.ps1` / `exp42-b2-chunk.log` / `exp43-b3-protocol.ps1` / `exp43-b3-protocol.log` / `qwen4-unc.b2c{2048,4096,8192}.yaml` / `start-b2c{...}.bat`（均在 `E:\software\radiance-qwen4\`）。
+
