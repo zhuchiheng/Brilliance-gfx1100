@@ -23211,3 +23211,31 @@ libr4d 的 geometry/约束，libr3d gfx1100 上无对应行，不能外推。
 5. **还欠的 (indexer 语义)**：tree 步仍会走 kQsaOnce→kQsaSelect，即真的跑 qsa_work/qsa_score/qsa_select；`gen_qsa_work_bf16.hip:62-108` 用 pos[t0]/pos[t1-1] 的线性 span、尾环用 pos%ring、`qsa_select` 用 (p+1-ownq)/ratio —— tree 步 positions 是 depth（core/sched/batch.cpp:1348-1369 h_pos），这些都会算错。且 accept 后 kv_qsa_tail/kv_qsa_bkey 走 tree_compact 的 ANCHOR/PAGED 搬运（§408-2）。这两块未解，是 B 的 400K 主障碍。
 
 状态：分支 exp/tree-verify-20261227，HEAD 386c517b+本节；生产 8099 正常；本轮只读代码。
+## §410 2026-12-28 07:22 B 的落地设计：压缩块表 + dense tree（只写设计，未改代码）
+
+用户 m15327 选 B（近似）：tree 步共享 anchor 行的 QSA 选块 + verify 页补进表 + spec_parent 逐行掩码。
+
+### 1. 现有 attn_paged_tree 可以直接吃压缩块表，mask 不用改
+记 r=4（QSA ratio）、c=anchor 位置（验证前 token 数）、anchor 的 qsa sel = s[0..n-1]
+（末项是含 c 的 partial page）。令
+    V = (n-1)*r + c%r
+    C = s[0..n-1] ++ bt[c/r+1 .. ceil((V+T)/r)-1]     (bt = 逐层 kv_attn 组 BlockTable 的那一行)
+发 attn_paged_tree，q_len=T、block_table=C（[1,max_blocks] 宽）、seqused=V+T、spec_parent=原样。
+- kernel 算 tbase = seqused - q_len = V；mask 对 key<tbase 全开、key>=tbase 只看 tmask（r3d_attn_decode_h256.hip:300-319,722-731）
+  → 正好是 B 的近似：所有行共享 anchor 的上下文选块；[V, V+T) 的 bit 下标就是行号 j
+  （row j 的 KV 槽 = ctx+j，压缩序号 = V+j，因为 (n-1)*r + c%r + j = c+j 的块/偏移一致）。
+- 行 j 的 RoPE 位置走 wpos = tbase + tdep（depth）→ 与 batch.cpp:1364 的 h_pos 契约一致。
+- 例：c=10,r=4,T=16,n=3 → V=10；C 追加 bt[3..6]（4 页）；tbase=10 恰是 block2 offset2=pos 10 ✓。
+  若 c%r==0，V=(n-1)*r 是 partial page 的开头（r3d_qsa 的 sel 末项就是本块），同样对齐。
+- 缺口：新 op 造 C 与 used（device 上读 nsel）：输入 sel[1,topk+1]、nsel[1]、bt 行、标量 c,r,T；
+  输出 C[1,blocks] i32 与 used[1] i32（+ 需要的 npg 可以不回传）。要新 RAD_OP 名：abi/rad_op_schemas.h 新条目、
+  libgeneric 行 + shape fn + rad_plugin 原型；块里声明并把 step 的 tree+sparse 分支接 attn_paged_tree（现有 dense 的 tree_rows 发射即可用）。
+  待确认：r3d_shape_attn_paged_tree 对 max_blocks 用哪个参数（max_ctx/块大小）——C 必须按它分配够宽。
+
+### 2. indexer 状态（qsa_work/tail/bkey）仍未解（B 的主要障碍）
+- tree 步 positions 是 depth（h_pos=ctx+depth）而 qsa_work（gen_qsa_work_bf16.hip:62-108）假定 pos 线性跨度；
+  qsa_select 的 (p+1-ownq)/r 期限、seqused 都按 pos 算；tree 步会算错 nc / 块 / tail 槽。
+- tree_compact 会把 kv_qsa_tail（ANCHOR）与 kv_qsa_bkey（PAGED）也按 pool 搬（kv dump 第 3/5 组），
+  而这两个是位置键的状态，不是按序列重建的定长 pool 语义 → 需另定「tree 接受后 QSA 状态怎么来」。
+- 若要让 400K 树端到端，必须先给这两块一个语义（例如：tree 步不更新 block 键、接受后从 anchor 的
+  tail 快照回滚重建；或接受后重算受影响 block 的 bkey）。此节只记设计，未选。
