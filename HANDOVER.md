@@ -1,7 +1,7 @@
 # HANDOVER — Radiance/Brilliance gfx1100 + Qwen4-35B-A3B
 
-截至 2026-12-27 上午。git main（已推 origin；文档同步另计）。docs/probe-results.md 到 **§386**（含 F 收口实测 + C3-1 判负 + Crimson 源码彻查双探针）。
-本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs/probe-results.md`（§1–§385）
+截至 2026-12-27 上午。git main（已推 origin；文档同步另计）。docs/probe-results.md 到 **§387**（含 F 收口实测 + C3-1 判负 + Crimson 源码彻查双探针 + MTP drafter A/B 判负）。
+本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs/probe-results.md`（§1–§387）
 与 `AGENTS.md`（工作约定/铁律）。先读 AGENTS.md，再读本文件，再按需跳 §。
 **四引擎深挖报告** = `docs/four-engine-deep-dive-20261223.md`（rdna3-fusions / Clifford qwen4-radeon-500 /
 SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusions,qwen4-radeon-500-tok-sec,SmallTide,PHOTON}）。
@@ -11,11 +11,15 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2026-12-27 上午，§386 Crimson 彻查后）
+## 0. 当前接手点（2026-12-27 上午，§387 MTP drafter A/B 收口后）
 
 **§371 补三探针全部收口**（甲 §372 低优先 / 乙 §374 判负 / 丙 §373 判负）→ **§375/§376 hc 线判负归档** → **§377 转 moe/gemm 线（45.3%）+ census**（ssm_inz trellis 55% > halo_m16 批 plain i8 45%）→ **§378 L2 判负**（Strata #53-1 五件机制全对平，−42% 大头 = 他们 down 也 trellis + 全 fused，我们 down 是 i8 迁不动）→ **§379 L3 判负**（route-down 融合折损后 ~2-2.5% < 3%；P1 他们 −42% 不含融合本身、P2 我们 4 launch/层）→ **§380 P2 折叠行收口**（格式错配非 bug：IQR 专用行 vs 生产纯 int8 共享专家；真折 = 新 kernel，上界 1-2% 贴门槛下沿）。**moe/gemm 线四候选全收口**（L1 closed×2 / L2 判负 / L3 判负 / P2 收口）。**用户选 B 收工**（2026-12-26 21:16）→ 补做 parked#1 **router 本体**（§381）：r3d_selftest 加 `--perfrtp`（生产几何 ne=256/K=2048/tk=8），三段分测 fused / GEMM-alone / topk-alone。**fused ≈ GEMM-alone**（都 ~1.3 µs，M 不变），topk/sort/scatter 折进融合核只 +0.1-0.4 µs；GEMM cold 平于 M = 1 MB 权重读带宽地板（1 MB / 887 GB/s = 1.13 µs ≈ 实测）。对账 docs:22369 生产 b2b 1.30 µs/launch ✓，38 calls/step → 纯 kernel 49 µs/step = 0.30% of 16.47 ms/step；2.6%/1.075ms/2.53ms = profiled 族份额（含等待 + 4.4× 膨胀）非可攻 kernel 时间。**router 本体判负**——§380 parked#1 清账，**moe/gemm + router 家族全收口**。→ **§382 `--perfgdn` gdn 阶段分解**：per-token 83% / per-block 17%，recurrence-bound——per-token o-loop 是 kernel 语义内建串行，判负（附带修 Windows raw-memcpy bug：两个 gdn builder 的 hipMemcpy，libr3d/CMakeLists.txt:339）。→ **§383 lcz t4036（Crimson 单流移植方案）全文对账**：B v2 hc 融合**已吸收**进生产核（fold-write r3d_rows.cpp:5283/5289 + hcf_dsum_kernel:1478 + PREB:1557/2141 + grid 无 rows 因子 :901-:1764）；C v1/C v2 = 同类判负库内已有（§378 对平、§49/§50 208 条/unit 地板）；整窗复用已在核内（docs:21306/21362）；唯一未做件 = C3-1 逐位指令重写（**parked**，他自己也没做出）。同时撤回 12-27 e2e 报告归因：103 tok/s = Windows 冷单发口径，与他 Linux/RADV 热均值 252.5 不可比；「差距大头在 drafter、移植 DFlash2 进 Crimson」作废（他实测 MTP 只值 1.29-1.42×，主因 = target 每行 1.45× = IQR 指令数）。下一步新方向待用户定。**§384 定制回退审计**（git 全史 review，用户令「（原话已脱敏）」）：无活回退——合入定制 = 实测收益 / bitwise-flat / gated-OFF 且 OFF 路径 ns 级（w8a16h flag-OFF 哈希门禁原文「byte-identical default path」；df2 prefix-head emit gate 每 token 一次整数比较；i8v knobs 默认=旧常量）；史上唯一被协议抓住的真回退 = §127 qsa split（8K 看不见 400K +26%），已恢复。→ **§384-F 收口实测**（用户令「（原话已脱敏）」，生产引擎无重启）：det-check 6/6 同哈希 `782BD37FD282D7C7`/3821 = **§326 官方门禁逐字节一致**（四 det-out 文件 sha256 `a38106d7b087981d`，跨 w8a16h 合并 + df2 patch + 引擎重启稳定）；exp29 400K MEDIAN **15.71 ms/step = 全系列最低**（历史带 12-23/12-24/12-26 = 15.98/15.93/15.87；tok/s 203.7 全为语料漂移，acc 36.3%）→ **w8a16h OFF 臂无隐性回退，判决段残留不确定性清零**。
 
 **§386 Crimson 彻查（源码定位 + 双探针，纯测量轮）**：他们的源码仓库找到了 = **`E:\software\Crimson`**（github.com/Maggus407/Crimson，Rust + **Vulkan**，同卡同模型；差异 = 后端 RADV vs ROCm + drafter MTP vs DFlash2）。专家 matvec = `kernels/mvr_iq4_xs.comp` + `inc/mvr_iq4_xs_walk.glsl` **激活驻留行走**（lane 认领 sub-block、全 column 激活留寄存器、shared-mem LUT + dot4、AHEAD 预取，自述 routed experts **470-575 GB/s**）。**探针 A**（moe_w4nl_probe iqr arm，生产几何）：我们 M=1 = **257-333 GB/s**（S1 332.7 / S2 257.0），**M≥4 进他们带**（474.8/524.7 @ M=4/8）→ 缺口 = **小 M 延迟区**（固定开销 + 在飞内存并行度不足），非吞吐天花板；每 verify row 对账 1.5-1.85× ≈ docs:22485 的 1.45×，账对上。**探针 B**（exp29 256K，生产引擎免重启）：**202.8 tok/s | 15.39 ms/step | acc 36.5%**（稳态 203.7/203.1/202.8）→ 对照链 169.5（2.9.0）→179.8（B v2）→**202.8（2.12.0）= +19.6%**；对 Crimson 252.5 @ 250K 的**残差 1.49×→1.24×**。残差归因：① drafter/接受率（DFlash2 2.35 ms vs MTP 0.86 ms；他家 DFlash2 判负而我们生产仍 DFlash2）② target 小 M 延迟（探针 A）③ 后端不可比。另：他们 README「稳超 200」是 128K/256K 日常窗口，**1M 也掉到 164.5**——我们拿 400K 硬比吃了窗口口径的亏。
+
+### §387 MTP drafter A/B（2026-12-27，纯容器/yaml swap 不碰 exe/dll）
+
+残差①（drafter 选型）= t4036 残差里唯一结构性差异——Crimson 用 MTP（他家判负 DFlash2：MTP 245.6-267.9 vs DFlash2 157.8-206.7 @64K），我们生产仍 DFlash2。本机复测 = 唯一干净 A/B：`qwen4-unc.mtp-ab.yaml`（= expmtp.yaml + kv-streaming 98304→409600 对齐生产全驻留）vs 生产 dflash2.yaml，**仅差 model 容器**（mtp 容器 39.80 GB vs df2 容器 40.31 GB）。编排脚本 `mtp-ab-1227.ps1`（停引擎→swap→起→Smoke→exp29 256K pinned tail-1200 5 发→还原 dflash2 + 重起，finally 兜底）。**结果：MTP 臂 MEDIAN 104.6 tok/s | 15.89 ms/step | 1.66 tok/step | acc 21.7%（draft_n=249 acc_n=54）vs DFlash2 202.8 | 15.39 ms/step | 3.12 tok/step | acc 36.5%**。**ms/step 几乎相等（+3.3%）→ 缺口全在 acceptance length**（DFlash2 接受 2.12 draft/step vs MTP 0.70）。**判决 KEEP DFlash2**（MTP 输 1.94×，远低于阈值 208.9）→ **残差① drafter 选型判负关闭**：DFlash2 head 已是我们最佳；Crimson MTP 252.5 = 2.4× 我们 MTP 104.6，故他们的优势不是 drafter 选型而是 head 质量/管线。引擎恢复 DFlash2（PID 40120）。产物 `mtp-ab-1227.ps1` / `qwen4-unc.mtp-ab.yaml` / `exp29-ctx256k-mtp-1227.log`（radiance-qwen4）。
 
 ### §371 补三探针已收口（docs §372/§373/§374，commit `106dd353` + `9b271ad7` + `a8c5adaf` 已推 origin）
 - **(a) Nibbler ngram-ssd 读池 → 低优先**（§372）。靶 `embed_lookup_q(ple_ngram)` 稳态只占 **0.4%**、PLE 整条 1.8%——权威测量是 **§269**（L15022-15080，用的就是 exp39 数据），§269 早已判「不值得动那张 160M 行的表，队列② 维持关闭」。§371 补引的 §132「3%」是**流式时代**的数（表每读打盘），mapped + 全驻留后被 §269 证伪成 0.4% = **引错节**。exp39 复测（profiled 冷表）看到的「embed_lookup_q #1 host op、12.4→1.2 ms/call 冷→暖」是 profiling 假象（72.69 vs 16.47 ms/step = 4.4×，profile-ops「restores synchronisations」）+ 冷表（脚本停旧引擎全新起 → page cache 冷）。**教训（铁律一镜像）：引旧账前先查最近一节的权威测量——又一处「拿旧数当现役数」。**
@@ -29,16 +33,16 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 3. gated 双发射融合（1-2% 级，与 P2 同一刀）。
 4. L8 共享专家流重叠核查（rad_buf_concurrent = buffer 别名非第二 stream；Windows any-order 实质不可用 §283 L15956）。
 5. ~~**C3-1 309 指令逐位重写**~~ → **§385 判负**（编码尝试完成：NR=1 核心簇 192 行 = trellis 语义下限，零可省；unroll 2 试验编译通过但指令账反向——函数体 +57%、NR=2 摊 450/unit > 435——源文件已逐字节回 HEAD，t4036 至此全部对账完毕）。
-6. **MTP drafter A/B**（§386）：他家 DFlash2 判负在案（MTP 245.6-267.9 vs DFlash2 157.8-206.7 @64K；drafter 2.35 ms vs MTP 0.86 ms，acceptance 主因），我们生产仍 DFlash2 —— 唯一结构性差异，需本机复测 MTP 臂。
+6. ~~**MTP drafter A/B**~~ → **§387 判负**（本机 256K 全驻留 A/B：MTP 104.6 vs DFlash2 202.8 tok/s = 输 1.94×；ms/step 几乎相等 15.89 vs 15.39 → 缺口全在 acceptance length 21.7% vs 36.5%。DFlash2 head 已是我们最佳，残差① drafter 选型判负关闭）。
 7. **专家 matvec 激活驻留行走 concept port**（§386）：探针 A 定量 = 小 M 延迟区 257-333 GB/s vs Crimson 470-575（M≥4 我们已进带）；Crimson 式行走（激活留寄存器 + AHEAD 预取 + shared-mem LUT）是 Vulkan GLSL，移植 = concept port + re-measure，大工程需先评估。
 
 下一步 = 新方向待用户定。判据惯例不变：≥3% 移植 / <3% 判负（门槛 1% ≈ 0.165 ms/step，225.3 tok/s 基线）。**不同 codebase = concept port + re-measure，非 cherry-pick**（docs:21840）。**本轮教训（§378/§379 核心）**：Strata 的大宣称（−42%）不迁移——他们的 baseline 是 scalar（down 也 trellis + 全 fused），我们已是 decode→WMMA 且 trellis 指令底是硬地板；对表移植前先查「我们的 baseline 是不是已在同一档」。
 
 ### 生产现状速查
-- 引擎 **PID 51448**（12-27 08:30:54 用户手动重拉；12-27 凌晨 w8a16h 全量重建后 dll 时间戳 03:29:11），端口 **8099**，`/health` = `{"qwen4-unc":"resident"}`，`/version` = **2.12.0**（commit 横幅 a8c5adaf3011-dirty），max_model_len 409600，`max_num_seqs=1`，yaml = `E:\software\radiance-qwen4\qwen4-unc.dflash2.yaml`，`RAD_DF2_HEAD_ROWS=0`（patch 功能关闭，生产基线）。
+- 引擎 **PID 40120**（12-27 09:1x §387 MTP A/B 后脚本 finally 恢复 DFlash2；A/B 期间临时换 mtp 容器 5 发测毕还原），端口 **8099**，`/health` = `{"qwen4-unc":"resident"}`，`/version` = **2.12.0**，max_model_len 409600，`max_num_seqs=1`，yaml = `E:\software\radiance-qwen4\qwen4-unc.dflash2.yaml`，`RAD_DF2_HEAD_ROWS=0`（patch 功能关闭，生产基线）。
 - **注意**：本轮因 df2 patch 修改了 `rad_runtime.h`（RadBatch 576→584 bytes），全量重建了 kernel DLL（`build.ps1 -Flavor hip`）。旧的 libr3dmoe/librhc/libr3ahead/libr3dx 四个 DLL 不在当前 CMakeLists 中，已删除（它们是 12/23 的旧产物，保留会导致 ABI mismatch）。`pred_draft_test.cpp` 编译失败（`suffix.h` not found）是预先存在的问题，不影响引擎运行。
 - git main 已推 origin（`github.com/zhuchiheng/Brilliance-gfx1100`；§383 = `c0007201`、§384 = `6f4b5ba8`、§384-F = `1361ca58`、HANDOVER 收口 = `ae1bd935`）。
-- 本轮新 commit：`cabaf5f1`（§375）+ `6e8bce07`（§376）+ `6127358b`（§377 census + 杠杆报告）+ `6d7ffd63`（HANDOVER §0）+ `37db4140`（§378 L2 判负）+ `280c913d`（§379 L3 判负）+ `b0fa5b9d`（§380 P2 收口）+ `49a68e0b`（HANDOVER 收口更新）+ `18957424`（docs 搬移）+ `38162424`（§377-380 干净重写）+ `fea2e064`（§381 router 判负 + --perfrtp）+ `317832a5`（HANDOVER §381 收口）+ `d9e73502`（§382 --perfgdn + Windows gdn builder hipMemcpy 修复）+ `c0007201`（§383 t4036 对账 + 撤回 e2e 归因）+ `6f4b5ba8`（§384 审计）+ `a319bcf5`（HANDOVER §384）+ `1361ca58`（§384-F 收口实测）+ `ae1bd935`（HANDOVER 收口）+ `17fe9d67`（§385 C3-1 判负）+ **§386 + HANDOVER = 本 commit**（Crimson 源码彻查双探针）。
+- 本轮新 commit：`cabaf5f1`（§375）+ `6e8bce07`（§376）+ `6127358b`（§377 census + 杠杆报告）+ `6d7ffd63`（HANDOVER §0）+ `37db4140`（§378 L2 判负）+ `280c913d`（§379 L3 判负）+ `b0fa5b9d`（§380 P2 收口）+ `49a68e0b`（HANDOVER 收口更新）+ `18957424`（docs 搬移）+ `38162424`（§377-380 干净重写）+ `fea2e064`（§381 router 判负 + --perfrtp）+ `317832a5`（HANDOVER §381 收口）+ `d9e73502`（§382 --perfgdn + Windows gdn builder hipMemcpy 修复）+ `c0007201`（§383 t4036 对账 + 撤回 e2e 归因）+ `6f4b5ba8`（§384 审计）+ `a319bcf5`（HANDOVER §384）+ `1361ca58`（§384-F 收口实测）+ `ae1bd935`（HANDOVER 收口）+ `17fe9d67`（§385 C3-1 判负）+ `2a743c61`（§386 Crimson 源码彻查双探针）+ `2569b233`（§387 MTP A/B 判负）+ **HANDOVER §387 收口 = 本 commit**。
 
 ---
 
