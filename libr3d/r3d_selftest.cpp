@@ -10084,6 +10084,11 @@ static void check_kv_i4r() {
         { "attn_decode_h256_gqa8_bs4_i4r", 4, 1, "attn_decode_ghq_h256_gqa8_bs4_i4r", 8 },
         { "attn_decode_h256_gqa8_bs4_i6r", 6, 1, "attn_decode_ghq_h256_gqa8_bs4_i6r", 8 },
         { "attn_decode_h256_gqa8_bs4_i6r", 6, 8, "attn_decode_ghq_h256_gqa8_bs4_i6r", 8 },
+        /* gqa 8 through the gqa-4 kernel (O_KVREP, rep 2): the wide verify the dense QSA pages
+         * take; the gqa-8 row above stops at q_len 8. */
+        { "attn_decode_h256_gqa8_rep2_i4r", 4, 9, nullptr, 8 },
+        { "attn_decode_h256_gqa8_rep2_i4r", 4, 16, nullptr, 8 },
+        { "attn_decode_h256_gqa8_rep2_i6r", 6, 16, nullptr, 8 },
         { "attn_prefill_h256_gqa4_bs4_i4r", 4, 12, nullptr, 4 }, { "attn_prefill_h256_gqa4_bs4_i6r", 6, 33, nullptr, 4 },
         { "attn_prefill_h256_gqa8_bs4_i4r", 4, 12, nullptr, 8 }, { "attn_prefill_h256_gqa8_bs4_i6r", 6, 33, nullptr, 8 },
         { "attn_prefill_h256_gqa8_bs4_i6r", 6, 70, nullptr, 8 },

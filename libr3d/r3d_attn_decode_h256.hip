@@ -1792,6 +1792,34 @@ A_ROT_ENTRIES(8)
 A_ROT_ENTRIES(12)   /* Qwen3.8 Flash Next: 48 query heads over 4 KV heads, q_len <= 5 */
 #undef A_ROT_ENTRIES
 
+/* gqa 8 over two groups of 4: the gqa-4 kernel reads each cache head through two query groups
+ * (O_KVREP, HaloArgs::kv_rep = 2), the way the qrow h128 gqa8 rep2 rows do. The workgroup row
+ * count is q_len * groups: at the gqa-4 grouping q_len <= 16 fits MAXR 64 where the gqa-8
+ * kernel's q_len * 8 <= 64 stops at 8. Qwen4-35B-A3B's dense (short-context before the QSA
+ * selection) pages verify up to 16 rows through it. */
+template <int BITS>
+static int decode_rot_rep2(const RadArgs* a, RadStream s) {
+    if (rad_kv_i4r_rot_mask() != (RAD_KV_I4R_ROT_K | RAD_KV_I4R_ROT_V)) return R3DH_NO(RAD_E_UNSUPPORTED);
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, 4, A_BS4, R3DH_D_OPT>(
+        a, &r, BITS == 6 ? A_I6R_ROW : A_I4R_ROW, 2);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<A_HEAD_DIM, 4, A_BS4, R3DH_D_OPT | (BITS == 6 ? O_KVI6R : O_KVI4R) | O_KVREP, 0>(
+        &r, (hipStream_t)s);
+}
+extern "C" int64_t r3d_rad_attn_decode_h256_gqa8_rep2_i4r_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, 4, A_BS4, R3DH_D_OPT>(a, A_I4R_ROW, 2);
+}
+extern "C" int64_t r3d_rad_attn_decode_h256_gqa8_rep2_i6r_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, 4, A_BS4, R3DH_D_OPT>(a, A_I6R_ROW, 2);
+}
+extern "C" int r3d_rad_attn_decode_h256_gqa8_rep2_i4r(const RadArgs* a, RadStream s) {
+    return decode_rot_rep2<4>(a, s);
+}
+extern "C" int r3d_rad_attn_decode_h256_gqa8_rep2_i6r(const RadArgs* a, RadStream s) {
+    return decode_rot_rep2<6>(a, s);
+}
+
 /* The bf16 cache: a token's row is 2 * 256 = 512 elements, decode_common's default (row 0).
  * KVP 1 is libhalo's halo_attn_decode_h256_gqa6_bf16kv. */
 extern "C" int64_t r3d_rad_attn_decode_h256_bf16_scratch(const RadArgs* a) {

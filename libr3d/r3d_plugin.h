@@ -571,6 +571,11 @@ int     r3d_rad_attn_decode_h256_gqa8_i4r        (const RadArgs* a, RadStream s)
 int64_t r3d_rad_attn_decode_h256_gqa8_i4r_scratch(const RadArgs* a);
 int     r3d_rad_attn_decode_h256_gqa8_i6r        (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_decode_h256_gqa8_i6r_scratch(const RadArgs* a);
+/* gqa 8 as two groups of 4 (O_KVREP): q_len <= 16, the gqa-4 workgroup height */
+int     r3d_rad_attn_decode_h256_gqa8_rep2_i4r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa8_rep2_i4r_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_h256_gqa8_rep2_i6r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa8_rep2_i6r_scratch(const RadArgs* a);
 int     r3d_rad_attn_decode_ghq_h256_gqa8_i4r         (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_decode_ghq_h256_gqa8_i4r_scratch (const RadArgs* a);
 int     r3d_rad_attn_decode_ghq_h256_gqa8_i6r         (const RadArgs* a, RadStream s);
