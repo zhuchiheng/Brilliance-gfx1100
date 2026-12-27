@@ -1,8 +1,8 @@
 # HANDOVER — Radiance/Brilliance gfx1100 + Qwen4-35B-A3B
 
-截至 2026-12-27 中午。git main（已推 origin；文档同步另计）。docs/probe-results.md 到 **§394**（含 F 收口实测 + C3-1 判负 + Crimson 源码彻查双探针 + MTP drafter A/B 判负 + 残差② AHEAD 移植判负 + §389 B v2 源码核证 + §390/§391 t4036 对账与 2.13.0 判决 + §392 plasm 全仓调研归口 + §393 head screen 探针判负 + §394 三项可行性核对全关 → 单流 decode 收线）。
+截至 2026-12-27 中午。git main（已推 origin；文档同步另计）。docs/probe-results.md 到 **§395**（§395 离线静态门禁落地（plasm amdgpu.py --strict，libr3d 116 obj 全过）+ 含 F 收口实测 + C3-1 判负 + Crimson 源码彻查双探针 + MTP drafter A/B 判负 + 残差② AHEAD 移植判负 + §389 B v2 源码核证 + §390/§391 t4036 对账与 2.13.0 判决 + §392 plasm 全仓调研归口 + §393 head screen 探针判负 + §394 三项可行性核对全关 → 单流 decode 收线）。
 本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs/probe-results.md`（§1–§394）
-与 `AGENTS.md`（工作约定/铁律）。先读 AGENTS.md，再读本文件，再按需跳 §。
+与 `AGENTS.md`（工作约定/铁律）。先读 AGENTS.md，再读本文件，再按需跳 §。（§1–§395）
 **四引擎深挖报告** = `docs/four-engine-deep-dive-20261223.md`（rdna3-fusions / Clifford qwen4-radeon-500 /
 SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusions,qwen4-radeon-500-tok-sec,SmallTide,PHOTON}）。
 **Crimson 研究判定** = `docs/crimson-research-verdict-20261226.md`（lcz topic 4036「把 Crimson 单流速度移植进 Radiance」
@@ -11,9 +11,11 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2026-12-27 下午，§394 三项可行性核对全关后）
+## 0. 当前接手点（2026-12-27 下午，§395 离线静态门禁落地后）
 
-**§394（最新，2026-12-27 下午）三项可行性核对全关 → 单流 decode 收线**：用户批准的三条「（原话已脱敏）」候选全部关闭（read-only 取证，未动代码）。(1) **GDN anchor 已在生产**：`state_form` = `g.max_spec > 0 ? "anchor" : "per_candidate"`（rad_block_gdn_hc_ktq.h:348-349 / :374）；anchor 写 1 slot（r3dh_gdn_recurrent_update.hip:171 `slots_written = anc ? 1 : indices_width`）→ plasm `_sparse` 无新杠杆。(2) **gemm_nt_q read-once-for-all-M 已有**：iqr_m64 与 i8a8_halo_m16 均 16 行 tile 权重解码一次对多 token 复用（r3d_i8_gemm_rows.h:106-116 / :275-286）；act 格式差异非可移植杠杆。(3) **host 侧只剩 ngram 0.81%**：exp39 profile 全表 `site=host` 仅 `embed_lookup_q` 一行（1362 calls / 1633.095 ms / 201446.041 total = **0.81%**），其余 1304 row 全 dev；「2129 libavx op」是选择表 band 数非 per-step 时间（§372 已判低优先）。**判决：无新杠杆，单流 decode 收线**（400K ms/step 15.71；对 Crimson 1.24× 残差 = trellis 指令地板格式 + drafter/后端）。下一步待用户定新方向。
+**§395（最新，2026-12-27 下午）离线静态门禁落地**（用户选「（原话已脱敏）」）：把 plasm 的 `amdgpu.py --strict` 接到我们的 `.hip.obj` → `tools/plasm-verify/amdgpu.py` + `tools/amdgpu_static_gate.py`（新，magic 找内嵌 AMDGPU ELF，`.text` 按 STT_FUNC 切段逐函数 `decode_checked(strict=True)`）。**必须用 ROCm SDK 的 AMD LLVM 24 objdump**（`.toolchain\rocm-venv\...\llvm-objdump.exe`；系统 LLVM21 无 amdgcn target，ROCm 6.4/LLVM21 会把 v_cmp_gt_u32_e64 等印成 `.long` → 假报 82 个非法字）。`--selftest` 植 0xFFFFFFFF 首字 → bad=3 被捕获。**IQR 核 144 函数 / 2,669,460 B → PASS**；**libr3d 116/116 `.hip.obj` 全量 GATE PASS，0 FAIL**（日志 `E:\software\radiance-qwen4\gate-sweep-libr3d.log`）。分支 `exp/offline-gate-20261227`。**hot-swap 未做**：`core\plugin\loader.cpp:990-993` 引擎运行期 shared → load_plugin 返回 RAD_E_STATE，`Resolved` 指针表 load 时固化。未动引擎、未重启。
+
+**§394（2026-12-27 下午）三项可行性核对全关 → 单流 decode 收线**：用户批准的三条「（原话已脱敏）」候选全部关闭（read-only 取证，未动代码）。(1) **GDN anchor 已在生产**：`state_form` = `g.max_spec > 0 ? "anchor" : "per_candidate"`（rad_block_gdn_hc_ktq.h:348-349 / :374）；anchor 写 1 slot（r3dh_gdn_recurrent_update.hip:171 `slots_written = anc ? 1 : indices_width`）→ plasm `_sparse` 无新杠杆。(2) **gemm_nt_q read-once-for-all-M 已有**：iqr_m64 与 i8a8_halo_m16 均 16 行 tile 权重解码一次对多 token 复用（r3d_i8_gemm_rows.h:106-116 / :275-286）；act 格式差异非可移植杠杆。(3) **host 侧只剩 ngram 0.81%**：exp39 profile 全表 `site=host` 仅 `embed_lookup_q` 一行（1362 calls / 1633.095 ms / 201446.041 total = **0.81%**），其余 1304 row 全 dev；「2129 libavx op」是选择表 band 数非 per-step 时间（§372 已判低优先）。**判决：无新杠杆，单流 decode 收线**（400K ms/step 15.71；对 Crimson 1.24× 残差 = trellis 指令地板格式 + drafter/后端）。下一步待用户定新方向。
 
 **§389–§392（最新）**：§389 B v2 源码核证（K 分片 S=16 + down 跨行复用 + upmix 内归约确在 r3dh_hc_read.hip；我们分解式 3 launch = §375/§376 已判负线）。§390 t4036 身份对账（Crimson = 独立 Vulkan 参考源，非胡世杨作品；快数=移植后 Radiance）。§391 上游 2.13.0/RDNA3 集成判决（gfx12 验证、ABI 52→53 冲 fork）+ trellis→w4a8 重编码判负（§287 C2 复确认：iqr 快 w4nl 1.5-2.4×）。§392 plasm（ROCm/plasm）全仓调研 4 回件归口：**可移植新靶 0 个**（decode 纪律 / gfx1100 ISA 对照表 / 离线门禁 = 仅登记；IQ4_XS MoE、HC 3 launch、GDN、router、head_screen 全对表回已判负线或已在树）。**§393 head screen 探针（nibbler 候选1）→ 判负归档**：机制成立（合成头 recall 100%、0 bound violations），但 M=1 screen 541 + collect 637 = **1178 µs** vs full-read 586 + row_topk 415 = **1001 µs**（慢 1.18×）；screen 核 compute-bound (514 GB/s vs full 882 GB/s)，且硬界太松（kept=全词表）。翻案杠杆（screen 带宽化 / collect 重构）未做。代码落 `exp/head-screen-20261227` 分支（未 merge main）；生产 PID 55248 / 8099 / v2.12.0 / RAD_DF2_HEAD_ROWS=0 未动。**所有已知开放线索清零 → 下一步待用户定新方向**。
 

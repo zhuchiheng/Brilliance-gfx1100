@@ -22822,3 +22822,17 @@ docs:§359（L22484-22487）· §383 · §384-F · §385（L22557）· `E:\softw
 
 **判决**：三条全关 → 与 §375/§376（hc）、§377–§381（moe/gemm/router）、§382（gdn）、§385（C3-1）、§387（MTP）、§388（AHEAD）、§392（plasm 对表）、§393（head screen）一致 —— **单流 decode 收线**（400K ms/step 15.71 全系列最低；对 Crimson 1.24× 残差 = 格式（trellis 指令地板 vs LUT）+ drafter/后端）。
 **未动任何代码**（三条均为 read-only 取证）；生产引擎 PID 55248 / 8099 未动。
+
+## §395 2026-12-27 离线静态门禁落地（plasm `amdgpu.py --strict`）+ libr3d 116 obj 全量通过
+
+**触发**：用户选「（原话已脱敏）」。plasm 的 Gate 1 = `toolchain/verify/amdgpu.py --strict`（支持 gfx1100）；pfemu.py 是 906 行纯 Python 的 gfx11.0 子集解释器（只解释 pfgen 自家产出，不适用 hipcc 百万行，未移植）。取可用的 = 对 hipcc 生成的 device ELF 做逐字指令解码门禁（无 GPU、~8 s/obj）。
+
+**落地**（分支 `exp/offline-gate-20261227`，基于 main c8e8a72f）：
+- `tools/plasm-verify/amdgpu.py` + `LICENSE`（MIT，AMD；来自 `E:\software\_plasm_scan\toolchain\verify\amdgpu.py`，CRLF→LF 归一）
+- `tools/amdgpu_static_gate.py`（新，8.0 KB）：magic 扫 `.hip.obj` 内嵌 AMDGPU ELF（e_machine 224）、手动解析 ELF 节/symbol、`.text` 按 STT_FUNC 切段，逐函数 `amdgpu.decode_checked(..., strict=True)`（不认 `.long`、不豁免 `v_illegal`、必须 s_endpgm 收尾）。CLI：`python tools\amdgpu_static_gate.py <obj> [--arch gfx1100] [--selftest] [--json]`，退出码 0/1。
+- **objdump 必须用 ROCm SDK 的 AMD LLVM 24**：`.toolchain\rocm-venv\Lib\site-packages\_rocm_sdk_core\lib\llvm\bin\llvm-objdump.exe`。系统 LLVM 21 无 amdgcn target；ROCm 6.4 (LLVM20) / rocm72-portable (LLVM21) 会把 `v_cmp_gt_u32_e64` 等印成 `.long 0xd44c0005` → 假报 82 个非法字。脚本内 `OBJDUMP_CANDIDATES` 优先该路径。
+- **自检** `--selftest`：把首字植成 0xFFFFFFFF → bad=3 被捕获 → PASS（证明不是静默放行）。
+- **IQR 生产核**：`r3dh_moe_gemm_iqr.hip.obj`（.text 2,669,460 B / 144 函数）→ GATE PASS @0x294e4：0 invalid words, all end s_endpgm；8 s。
+- **全量**：libr3d 116 个 `.hip.obj` 全扫（日志 `E:\software\radiance-qwen4\gate-sweep-libr3d.log`）→ **116/116 GATE PASS，0 FAIL**。
+
+**边界/未做**：静态门禁只证明「每个指令字都能在 gfx1100 上合法解码且函数以 s_endpgm 结束」，不查语义/数值（那是 rad-kbench 417/417 + det-check §326 哈希的活），也不等于 pfemu 可执行解释器。**hot-swap 未做**：`core\plugin\loader.cpp:990-993` 明确「the plugin set is shared by a running engine; it is loaded once, before the first」→ 引擎期 `load_plugin` 返回 RAD_E_STATE；且 `Resolved`（core\rad_core.h:77-111，含 row/kernel 指针）在 load 时已经固化 —— 真热换要改指针表机制，留待下一棒。本次不动引擎、未重启（PID 55248/8099 仍在）。
