@@ -1,7 +1,7 @@
 # HANDOVER — Radiance/Brilliance gfx1100 + Qwen4-35B-A3B
 
-截至 2026-12-27 凌晨。git main `1361ca58`+（已推 origin；HANDOVER 收口 = `ae1bd935`，文档同步另计）。docs/probe-results.md 到 **§384**（含 F 收口实测）。
-本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs/probe-results.md`（§1–§384）
+截至 2026-12-27 上午。git main `ae1bd935`+（已推 origin；文档同步另计）。docs/probe-results.md 到 **§385**（含 F 收口实测 + C3-1 判负）。
+本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs/probe-results.md`（§1–§385）
 与 `AGENTS.md`（工作约定/铁律）。先读 AGENTS.md，再读本文件，再按需跳 §。
 **四引擎深挖报告** = `docs/four-engine-deep-dive-20261223.md`（rdna3-fusions / Clifford qwen4-radeon-500 /
 SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusions,qwen4-radeon-500-tok-sec,SmallTide,PHOTON}）。
@@ -10,7 +10,7 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2026-12-27 凌晨，§384 审计 + 收口实测后）
+## 0. 当前接手点（2026-12-27 上午，§385 C3-1 判负后 = t4036 全部对账完毕）
 
 **§371 补三探针全部收口**（甲 §372 低优先 / 乙 §374 判负 / 丙 §373 判负）→ **§375/§376 hc 线判负归档** → **§377 转 moe/gemm 线（45.3%）+ census**（ssm_inz trellis 55% > halo_m16 批 plain i8 45%）→ **§378 L2 判负**（Strata #53-1 五件机制全对平，−42% 大头 = 他们 down 也 trellis + 全 fused，我们 down 是 i8 迁不动）→ **§379 L3 判负**（route-down 融合折损后 ~2-2.5% < 3%；P1 他们 −42% 不含融合本身、P2 我们 4 launch/层）→ **§380 P2 折叠行收口**（格式错配非 bug：IQR 专用行 vs 生产纯 int8 共享专家；真折 = 新 kernel，上界 1-2% 贴门槛下沿）。**moe/gemm 线四候选全收口**（L1 closed×2 / L2 判负 / L3 判负 / P2 收口）。**用户选 B 收工**（2026-12-26 21:16）→ 补做 parked#1 **router 本体**（§381）：r3d_selftest 加 `--perfrtp`（生产几何 ne=256/K=2048/tk=8），三段分测 fused / GEMM-alone / topk-alone。**fused ≈ GEMM-alone**（都 ~1.3 µs，M 不变），topk/sort/scatter 折进融合核只 +0.1-0.4 µs；GEMM cold 平于 M = 1 MB 权重读带宽地板（1 MB / 887 GB/s = 1.13 µs ≈ 实测）。对账 docs:22369 生产 b2b 1.30 µs/launch ✓，38 calls/step → 纯 kernel 49 µs/step = 0.30% of 16.47 ms/step；2.6%/1.075ms/2.53ms = profiled 族份额（含等待 + 4.4× 膨胀）非可攻 kernel 时间。**router 本体判负**——§380 parked#1 清账，**moe/gemm + router 家族全收口**。→ **§382 `--perfgdn` gdn 阶段分解**：per-token 83% / per-block 17%，recurrence-bound——per-token o-loop 是 kernel 语义内建串行，判负（附带修 Windows raw-memcpy bug：两个 gdn builder 的 hipMemcpy，libr3d/CMakeLists.txt:339）。→ **§383 lcz t4036（Crimson 单流移植方案）全文对账**：B v2 hc 融合**已吸收**进生产核（fold-write r3d_rows.cpp:5283/5289 + hcf_dsum_kernel:1478 + PREB:1557/2141 + grid 无 rows 因子 :901-:1764）；C v1/C v2 = 同类判负库内已有（§378 对平、§49/§50 208 条/unit 地板）；整窗复用已在核内（docs:21306/21362）；唯一未做件 = C3-1 逐位指令重写（**parked**，他自己也没做出）。同时撤回 12-27 e2e 报告归因：103 tok/s = Windows 冷单发口径，与他 Linux/RADV 热均值 252.5 不可比；「差距大头在 drafter、移植 DFlash2 进 Crimson」作废（他实测 MTP 只值 1.29-1.42×，主因 = target 每行 1.45× = IQR 指令数）。下一步新方向待用户定。**§384 定制回退审计**（git 全史 review，用户令「（原话已脱敏）」）：无活回退——合入定制 = 实测收益 / bitwise-flat / gated-OFF 且 OFF 路径 ns 级（w8a16h flag-OFF 哈希门禁原文「byte-identical default path」；df2 prefix-head emit gate 每 token 一次整数比较；i8v knobs 默认=旧常量）；史上唯一被协议抓住的真回退 = §127 qsa split（8K 看不见 400K +26%），已恢复。→ **§384-F 收口实测**（用户令「（原话已脱敏）」，生产引擎无重启）：det-check 6/6 同哈希 `782BD37FD282D7C7`/3821 = **§326 官方门禁逐字节一致**（四 det-out 文件 sha256 `a38106d7b087981d`，跨 w8a16h 合并 + df2 patch + 引擎重启稳定）；exp29 400K MEDIAN **15.71 ms/step = 全系列最低**（历史带 12-23/12-24/12-26 = 15.98/15.93/15.87；tok/s 203.7 全为语料漂移，acc 36.3%）→ **w8a16h OFF 臂无隐性回退，判决段残留不确定性清零**。
 
@@ -20,17 +20,17 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 - **(b) DFlash2 prefix head → 负**（§374）。代码分析确认 drafter head 是**独立 GEMM**（`rad_block_dflash2_ktq.h:1792` 的 `dhead.step_logits` 调用 `w.dlog`/`w.dlog_pre`，非共享主模型 `logits_gemm`）。patch 机制：`RAD_DF2_HEAD_ROWS` 环境变量控制 prefix plane 行数（cap），`dflash_cap_lo()` (scheduler.cpp:37) static init；emit gate (scheduler.cpp:5600) 跟踪 `df2_last_high`；block query seed (scheduler.cpp:6545-6557) 判 `head_full`。cap=131072 时 N 维度从 248320 降到 131072（省约 47%）。**A/B 实测**（400K context, 256 gen, 3 runs/arm, temp=0）：Arm A (cap=0, 功能关闭) median 15.91 ms/step, 196.3 tok/s；Arm B (cap=131072) median 15.94 ms/step, 195.9 tok/s。**|delta|=0.2% < 3% → 判负。** drafter head GEMM 在 decode step 总耗时中占比太小，不是瓶颈。实验脚本 = `E:\software\radiance-qwen4\tmp-df2-head-ab.ps1`，日志 = `E:\software\radiance-qwen4\df2-head-ab.log`。
 
 ### 下一步方向
-**moe/gemm + router 家族全收口**（§377-§381：census → L2 判负 → L3 判负 → P2 收口 → router 本体判负）。**parked 清单**（§380，router 已清账）：
+**moe/gemm + router 家族全收口**（§377-§381：census → L2 判负 → L3 判负 → P2 收口 → router 本体判负）；gdn 判负（§382）；**t4036 全账闭（§383 对账 + §385 C3-1 判负）**。所有已知开放线索清零，下一步 = 用户定新方向。**parked 清单**（§380，router 已清账）：
 1. ~~**router 本体**~~ → **§381 判负**（--perfrtp 探针：fused ≈ GEMM-alone，非 GEMM 攻击面 ≤0.09%，GEMM 已到 1 MB 权重读带宽地板；2.6% 族份额是 profiled 口径非可攻 kernel 时间）。
 2. halo_m16 批逐 op ablate（需重编；census 显示 idx=18 占批 43.8%，plain i8 高效，预期有限）。
 3. gated 双发射融合（1-2% 级，与 P2 同一刀）。
 4. L8 共享专家流重叠核查（rad_buf_concurrent = buffer 别名非第二 stream；Windows any-order 实质不可用 §283 L15956）。
-5. **C3-1 309 指令逐位重写**（§383 新增，低概率）：解码环指令数 = IQR 格式地板（§49/§50「能压的都压了，除非换格式」），lcz 本人至 12-21 也未做出；若做先照他的 unit 静态+微基准闭环，不碰引擎。
+5. ~~**C3-1 309 指令逐位重写**~~ → **§385 判负**（编码尝试完成：NR=1 核心簇 192 行 = trellis 语义下限，零可省；unroll 2 试验编译通过但指令账反向——函数体 +57%、NR=2 摊 450/unit > 435——源文件已逐字节回 HEAD，t4036 至此全部对账完毕）。
 
 下一步 = 新方向待用户定。判据惯例不变：≥3% 移植 / <3% 判负（门槛 1% ≈ 0.165 ms/step，225.3 tok/s 基线）。**不同 codebase = concept port + re-measure，非 cherry-pick**（docs:21840）。**本轮教训（§378/§379 核心）**：Strata 的大宣称（−42%）不迁移——他们的 baseline 是 scalar（down 也 trellis + 全 fused），我们已是 decode→WMMA 且 trellis 指令底是硬地板；对表移植前先查「我们的 baseline 是不是已在同一档」。
 
 ### 生产现状速查
-- 引擎 **PID 25216**（12-27 00:52 由用户的 e2e 对比脚本在 Crimson 测毕后自动重拉；此前 12-26 深夜曾按用户指令为 e2e 让卡停过一次），端口 **8099**，`/health` = `{"qwen4-unc":"resident"}`，**v2.12.0**，max_model_len 409600，`max_num_seqs=1`，yaml = `E:\software\radiance-qwen4\qwen4-unc.dflash2.yaml`，`RAD_DF2_HEAD_ROWS=0`（patch 功能关闭，生产基线）。
+- 引擎 **PID 51448**（12-27 08:30:54 用户手动重拉；12-27 凌晨 w8a16h 全量重建后 dll 时间戳 03:29:11），端口 **8099**，`/health` = `{"qwen4-unc":"resident"}`，`/version` = **2.12.0**（commit 横幅 a8c5adaf3011-dirty），max_model_len 409600，`max_num_seqs=1`，yaml = `E:\software\radiance-qwen4\qwen4-unc.dflash2.yaml`，`RAD_DF2_HEAD_ROWS=0`（patch 功能关闭，生产基线）。
 - **注意**：本轮因 df2 patch 修改了 `rad_runtime.h`（RadBatch 576→584 bytes），全量重建了 kernel DLL（`build.ps1 -Flavor hip`）。旧的 libr3dmoe/librhc/libr3ahead/libr3dx 四个 DLL 不在当前 CMakeLists 中，已删除（它们是 12/23 的旧产物，保留会导致 ABI mismatch）。`pred_draft_test.cpp` 编译失败（`suffix.h` not found）是预先存在的问题，不影响引擎运行。
 - git main 已推 origin（`github.com/zhuchiheng/Brilliance-gfx1100`；§383 = `c0007201`、§384 = `6f4b5ba8`、§384-F = `1361ca58`、HANDOVER 收口 = `ae1bd935`）。
 - 本轮新 commit：`cabaf5f1`（§375）+ `6e8bce07`（§376）+ `6127358b`（§377 census + 杠杆报告）+ `6d7ffd63`（HANDOVER §0）+ `37db4140`（§378 L2 判负）+ `280c913d`（§379 L3 判负）+ `b0fa5b9d`（§380 P2 收口）+ `49a68e0b`（HANDOVER 收口更新）+ `18957424`（docs 搬移）+ `38162424`（§377-380 干净重写）+ `fea2e064`（§381 router 判负 + --perfrtp）+ `317832a5`（HANDOVER §381 收口）+ `d9e73502`（§382 --perfgdn + Windows gdn builder hipMemcpy 修复）+ `c0007201`（§383 t4036 对账 + 撤回 e2e 归因）+ `6f4b5ba8`（§384 审计）+ `a319bcf5`（HANDOVER §384）+ `1361ca58`（§384-F 收口实测）+ `ae1bd935`（HANDOVER 收口）+ 文档同步（本 commit）。

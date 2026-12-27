@@ -22549,3 +22549,27 @@ PID 25216（df2 patch 时代重建，含 12-26 前全部 merge）v2.12.0：RAD_D
 
 ### 锚点
 docs:§127-§128（L5820-5905）· §180-§183（L9174-9442）· §311（L19454 区）· §317 · §342（L20656）· §369（L21970-22049）· §374 · scheduler.cpp:5601/:6545-6557 · r3d_shapes.cpp:629/:641 · r3dh_gemm_i8a8.hip:295-299/:449-472 · r3d_rows.cpp:3269-3275/:3816-3820 · docs/W8A16H-SHARED-DOWN.md · start-8098-exp.bat:30-31。
+
+
+---
+
+## §385 2026-12-27 C3-1（lcz 309 指令环）编码尝试 → 判负（唯一可动的机器实测不省，环回到逐字节原状）
+
+### 任务与方法
+§383 把 t4036 唯一未做件定为 C3-1：把我们的 MoE IQR 解码环压到 lcz 的 309 指令/unit 形状。本轮按用户指令只做「（原话已脱敏）」，不碰生产 dll、不重启引擎（PID 51448 全程在线）。
+工具（全部留在 `E:\software\radiance-qwen4\`，可复用）：
+- `hip-check-gemm-iqr.ps1`：单翻译单元最小编译（DEFINES/FLAGS/INCLUDES 取自 build.ninja 对应 obj 规则），产出 `moe_gemm_iqr-check.obj`，验证过 `GEMM-IQR-CHECK OK`。
+- 设备码提取：obj 内扫 ELF magic `7f454c46` 切尾（clang-offload-bundler 缺位时的正路）→ `moe-check-device.elf` → SDK `llvm-objdump -d`。
+- `census-hotloop.ps1`（按回边切环、opcode 直方图；判回边必须用 `<fn+0x..>` 符号注释，分支操作数只打印正跳距离）与 `ring-window.ps1`（mad/dot4 锚定簇窗口）。
+- 基线反汇编对象：生产 `libr3d.dir\r3dh_moe_gemm_iqr.hip.obj`；生产 decode 命中实例 = `moe_iqr_kernel<FormT<6,2,0,15,0,3>,1,4,false,1,1,r4dchain|HaloUnchained>`。
+
+### 实测发现（指令口径对账，先测再算）
+1. **NR=1 核心簇 = 192 行零冗余**：64×`v_mad_u32_u24` + 64×`v_dot4_i32_iu8` + 64×`v_and_b32_e32`，簇内 **mov/bfe/perm/alignbit 全 0**——trellis 语义下限（16 行 × 4 相位 = 64 unit 操作，无一可省）。「327/352 vs 309」的差不在核心簇，在窗口抽取机器（全环 ~435 行里的 60 bfe + 48-55 mov + 48 perm）。
+2. **unroll 2 试验（唯一编码动作）**：dot_run 主循环（r3dh_moe_gemm_iqr.hip:167）加 `#pragma unroll 2`，预期双缓冲 `cur=nxt`/`xc=xn` 变寄存器改名。编译通过，普查结果**反向**：r4dchain 函数体 2896→4539 条（+57%），NR=2 环每 unit 摊 450 条 > 基线 435，mov/unit 未降（双缓冲拷贝本来就不在热簇里）；prefetch 距离不变。**判负，未做 dll A/B**——体积翻半倍换来的是负指令账，且 §337-Q2 已实测「发射率 ~12%、延迟/gather 受限」，指令数不是墙，不值得为它停一次生产。
+3. 试验后源文件经编辑回退，`git diff -- libr3d` = 0 行，逐字节回 HEAD；分支 `exp/iqr309-20261227` 保留（铁律二）。
+
+### 判决
+**C3-1 判负关闭。**我们的环与 lcz 的 309 不是同一口径（核心簇 192 已低于其全环数；差额是双缓冲窗口抽取，属调度/寄存器分配层，源码级 pragma 实测向坏）。t4036 至此全部对账完毕：C0 已吸收、C1/C2/C4/C5 同类判负、C3-1 本轮判负。moe 线的下一层级若再开，只能是 §337-Q2 指的延迟调度（s_delay_alu / VGPR 压力 / 流水距离），不是指令数。
+
+### 锚点
+§383（本判决的前件）· §337-Q2（发射率 12% 实测）· libr3d/r3dh_moe_gemm_iqr.hip:145/:167/:409 · E:\software\radiance-qwen4\{hip-check-gemm-iqr.ps1, census-hotloop.ps1, ring-window.ps1, moe-check-device.dis}。
