@@ -12,7 +12,9 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2026-12-27 傍晚，§402 B2/B3 chunk 大小判负 后）
+## 0. 当前接手点（2026-12-27 夜，§404 verify 行宽 后）
+
+**§404（最新，2026-12-27 夜）verify 行宽（§403 #4，用户 m12812「（原话已脱敏）」）**：分支 `exp/tree-verify-20261227`，commit `61fec753`（未 push）。**不改 decode 行分片**：新 `attn_decode_h256_gqa8_rep2_i4r/_i6r` 两个 ROW（`r3d_rows.cpp:3954-3964`）把 gqa8 的查询交给 **gqa4 kernel + O_KVREP（rep 2）** 跑（`r3d_attn_decode_h256.hip:1801-1820` `decode_rot_rep2`）→ `rows=q_len·4`，q_len 16 满 MAXR 64（旧 gqa8 行停在 q_len 8）。约束仍写模型几何 gqa 8，q_len ≤16；priority 70 同旧行、声明在后 → band ≤8 仍旧行（生产路径不动），(8,16] 由新行压过 prefill 60。`r3d_selftest … --case kv_i4r` **132 ok / 0 fail**（新 6 条 i4r q9/q16、i6r q16 × ctx 100/2500 全过，rel_l2 1.77-1.83e-3）。**未跑 e2e**（要 `num-speculative-tokens: 15` → dc.block=16；模型 trained block 8，declare 会 note）；**tree 的另三条门（QSA 树 / GDN-HC 树 / i4r O_TREE）未动**；生产 8099 自 17:58 起就没在跑，本轮未起未停。详见 docs §404。
 
 **§402（最新，2026-12-27 傍晚）B2/B3 chunk 大小判负**：生产 yaml + `max-num-batched-tokens: N`（2048/4096/8192）。B2 单发：2048 83,415.6 ms (4,807.1 pps) / 4096 76,891.8 (5,215.0) / 8192 66,051.1 (6,070.9)。B3 复测 2048 两次：66,432.1 / 66,266.0 ms（6,036.1 / 6,051.3 pps）→ **2048 自身摆 66.3–83.4 s（25%），8192 的 66.05 ≈ 2048 的 66.27（<1%）→ 无 ≥3% 收益 → 判负，chunk 维持 2048**。HOT（cache_n 397,312）：prompt_ms 705.1，ttft 726.5 ms → 同 §316 的 0.42–0.54 s 量级。4096 的 76.9 s 更慢 → 非单调。3 轮 median 协议没跑完：4096 臂 4 次 `/stats.kv_tokens_total 212,888`（其它程序占 94.97 MiB VRAM → 引擎自动缩到 212,744 tokens → 400 context_length_exceeded）；8192 臂启动 `QSA score plane would be 3200 MiB ... max-model-len 409600 / 4` → unsupported。→ 8192 还多占 QSA 平面，VRAM 紧时起不来，更不值得改生产。测后停协议并恢复生产 8099 **PID 61840**（kv_tokens_total 409688，max_num_seqs 1，2.12.0，17:44 确认 resident）。资产：`exp42-b2-chunk.ps1` / `exp42-b2-chunk.log` / `exp43-b3-protocol.ps1` / `exp43-b3-protocol.log` / `qwen4-unc.b2c*.yaml` / `start-b2c*.bat`（radiance-qwen4）。
 

@@ -23103,3 +23103,22 @@ kernel 初筛不必上 400K：8K 上下文的 ms/step 与 400K 几乎同（15.08
 libr4d 的 geometry/约束，libr3d gfx1100 上无对应行，不能外推。
 
 **补一**：树的构建 dflash_tree 在 libr3d 的行里没有注册（cDflashTree 定义在 3d_rows.cpp:2000 但无引用）；libgeneric/gen_rows.cpp:773 有 dflash_tree_bf16（build-win/hip/radiance_home/kernels/libgeneric.dll 存在）→ 建树落 generic 内核，速度未量。ad_block_dflash2_ktq.h:1445 的 dflash_decl_tree 也因此只有一个 libgeneric 候选。
+
+## §404 2026-12-27 夜 verify 行宽：gqa8 走 rep2（O_KVREP × gqa4）把 dense decode q_len 开到 16（§403 #4，selftest 过）
+
+用户 m12812「（原话已脱敏）」。
+第 4 条 = §403 的 verify 行宽（h256 ds=2 → MAXR 64 → q_len ≤ 8）。
+
+**设计（不改 decode 行分片，不重写 kernel 体）**：h256 split-D 的 MAXR=64 已到 64 行档（128 行被 `:1605` static_assert 禁，ds=2 一个 workgroup 8 waves）。
+用库内现成的 `O_KVREP`（`HaloArgs::kv_rep`，qrow h128 gqa8 rep2 的同一机制）：给 **gqa-4 kernel** 的 kv_heads ×2，一个 cache head 服务 2 个 query group（4+4=8 头）。
+`decode_launch` 的 `rows = a->q_len * GQA` 里的 GQA 从 8 变 4 → **q_len 16 × 4 = 64 行**正满 MAXR。qhead=kvh·4+hi 覆盖 0..31、kvc=kvh/2 覆盖 0..3（`:212` / `:249` 前几轮已接好，只等 KVREP 打开）。
+
+- `libr3d/r3d_attn_decode_h256.hip:1801-1820`：新 `decode_rot_rep2<BITS>` + 四个 extern（`…_gqa8_rep2_i4r/_i6r` 及 `_scratch`）。scratch/common 用 `<256,4,4,R3DH_D_OPT>`（row=A_I4R_ROW / A_I6R_ROW，**rep=2**），launch 用 `<256,4,4, R3DH_D_OPT|O_KVI4R(或O_KVI6R)|O_KVREP, 0>`；rot mask 校验同 `decode_rot`。public 函数名仍叫 gqa8（模型几何），约束也按模型 gqa 8。
+- `libr3d/r3d_rows.cpp:1363-1372` 新约束 `cAttnDecodeH256G8Rep2I{4,6}r` = 旧 gqa8 i4r/i6r 约束，唯 q_len ≤ 16（window 0 / head_dim 256 / gqa 8 / block 4 / causal ≥0 / q_dtype bf16 / kv_dtype i4r|i6r）；`:3954-3964` 两个 ROW，priority 仍是 `R3D_PRIO_ATTN_DECODE` 70，**声明在旧 gqa8 行之后**。
+  `select.cpp` 同 priority 取先声明 → band (0,8] 仍旧行（生产路径一字不变），band (8,16] 新行 70 压过 prefill 60。band 边界 16 本已由 gqa4 行存在（bands 按约束全局切）。
+- `libr3d/r3d_plugin.h:575-578` 四个 extern。
+- `libr3d/r3d_selftest.cpp:10089-10091` CaseR 加 3 条：i4r q_len 9、16；i6r 16（harness 以 gqa 8、nkv 2、nh 16 喂，wrapper 的 rep2 后 rows=q_len·4）。
+- **验证**（22:36 编译，22:37 跑）：ninja 编 `radiance_home/kernels/libr3d.dll` + `bin/r3d_selftest.exe`；`r3d_selftest … --case kv_i4r` = **132 ok / 0 fail**。新 6 条全过：i4r q9 / q16、i6r q16 各 ctx 100 与 ctx 2500（2500 走 chained 径），rel_l2 1.77–1.83e-3。
+- **未做 / 边界**：只解了 §403 #4 行宽，**没动 tree**（#1 QSA 树、#2 GDN-HC 树、#3 i4r O_TREE 仍缺）。**没跑 e2e**：要用到 q_len 16 得 `num-speculative-tokens: 15`（`dc.block = max_spec+1 = 16`；模型 trained block_size 8 → declare 会 note "trained at block_size 8 (7 drafts), running at 16"）；且只有 `qsa_exact_to`(2051) 以内的 dense 路会选中新行（更长上下文 QSA 稀疏路 q_len=1，本来就不过这道门）。生产 8099 当前没在跑（日志停在 17:58），本轮没起也没停。
+- **上游核对**：origin 与 upstream（adamczhang/Brilliance）都没有这组 rep2 行（我们领先的就那 21 行 O_TREE 补丁）；libr4d 不用 split-D（ds=1），没有可沿用的实现。此法是 l3 gfx1100 h256 几何专属。
+- commit `61fec753`，branch `exp/tree-verify-20261227`。
