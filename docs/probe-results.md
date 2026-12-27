@@ -23066,3 +23066,40 @@ kernel 初筛不必上 400K：8K 上下文的 ms/step 与 400K 几乎同（15.08
 
 **资产**：`exp42-b2-chunk.ps1` / `exp42-b2-chunk.log` / `exp43-b3-protocol.ps1` / `exp43-b3-protocol.log` / `qwen4-unc.b2c{2048,4096,8192}.yaml` / `start-b2c{...}.bat`（均在 `E:\software\radiance-qwen4\`）。
 
+
+## §403 2026-12-27 夜 tree verify 复提：Qwen4 的四道门全在 kernel 层 → 未开工（静态分析）
+
+用户 m12041「（原话已脱敏）」→ 建分支 `exp/tree-verify-20261227`（自 130ebc19，不动生产）。
+§293 关过此事（当时写「接线三重堵死 + QSA 挡路」）；这次逐条落行号确认：更硬——**qwen4_ktq 整个插件 0 处 "tree"**，
+`qwen4_ktq.cpp:3587-3588` 的 probe 只设 `draft_depth`，不设 `tree_pays`。
+
+**已具备（不是障碍）**
+- ktq DFlash2 自带树：`rad_block_dflash2_ktq.h` `Dflash2::Config{tree,tree_nodes,tree_temp,...}`、`nodes()`；
+  `Dflash2::declare` 里 `cfg.tree` → `dflash_decl_tree(...)`（失败自动回 `cfg.tree=false`）；`Wire.parents` [max_seqs,nodes] i32。
+- 通用块有树：`arch/common/rad_block_attn_gated_q.h:664-680` 声明 `attn_paged_tree`，`:1284-1302` tree_step 条件；
+  `arch/common/rad_block_gdn_q.h:496-522` 的 `gdn_conv_recurrent_update[_had]_tree` 声明，`:738-754` 发起。
+- 调度：`core/sched/batch.cpp:1348-1370` 已按 `spec_is_tree` 填 `h_parent`/`h_pos`（树行位置=深度）；
+  `engine_bringup.cpp:3089` `draft_tree_ = cfg_.n_spec > 0 && pb.tree_pays != 0`；与 `--draft-suffix` 互斥 `:3116`。
+
+**Qwen4 挡路的四条（全是 kernel / 块层）**
+1. **QSA 层不声明树**：`rad_block_attn_gated_q.h:664` 的条件是
+   `if (tree && op_attn && !(qsa_sel && qsa_sequ) && rad_op_declared(b, "attn_paged_tree"))`（注释：a layer with a QSA
+   selection keeps the chain）。Qwen4 的 10 个注意力层全在 `rad_block_attn_qsa_ktq.h`（`:262` op_attn、`:338` op_attn_gq，
+   全文 0 处 "tree"）→ 10 层没有树注意力 op。QSA 是 sel/sequ/nsel 的按行选块 union，树 mask 要叠在这条稀疏路上。
+2. **GDN 层不声明树**：ktq `rad_block_gdn_hc_ktq.h` 0 处 "tree"（op_cr 只有 `gdn_conv_recurrent_update[_had]`）；
+   有树的 `rad_block_gdn_q.h` 是 qwen35 的另一支（状态形不同）。→ 30 层没有树 op。
+3. **i4r decode 没有 O_TREE 入口**：`libr3d/r3d_rows.cpp:4397-4406` 的 `attn_paged_tree` 行只有
+   `attn_tree_decode_h256_gqa6_i8` / `_bf16kv`（约束 `C_LE("q_len",10)`、block 16、i8/bf16）；
+   `r3d_attn_decode_h256.hip:1830/1844` 的 O_TREE 入口也只有 i8 与 bf16 两行（`decode_rot` 的 i4r 没有）。
+   生产是 i4r、block 4、gqa 8 → 一个匹配的树 kernel 都没有。
+4. **verify 行宽**：`r3d_attn_decode_h256.hip:1605` static_assert（h256 ds=2 → MAXR 不能 128）；`rows ≤ MAXR=64`，
+   `q_len ≤ 64/gqa`（`:1613`）。`r3d_rows.cpp:1344-1347` 的 `cAttnDecodeH256G8Bs4I4r` 正是 `C_LE("q_len",8)`：
+   gqa8 一次 verify 最多 q_len 8 行；链 7 = 1(anchor)+7=8 行已打满，树节点再加就没有路径。
+   改宽要重写 decode 的行分片（h256 走 split-D，MAXR=128 被禁）。
+
+**结论**：§293 的「接线堵死」已过时（ktq DFlash2 的树、通用块的树都在），但 Qwen4 的 block/kernel
+（QSA 树、GDN-HC 树、i4r O_TREE、行宽）四样都缺，不是接线能试的；本轮未写代码，分支留着等指示。
+旁边参照（`qwen35_fp8.cpp:2148-2152`）：R9700 (libr4d)、i8 KV 下一 R9700 链 7 = 71.1 tok/s、13 节点树 87.4——
+libr4d 的 geometry/约束，libr3d gfx1100 上无对应行，不能外推。
+
+**补一**：树的构建 dflash_tree 在 libr3d 的行里没有注册（cDflashTree 定义在 3d_rows.cpp:2000 但无引用）；libgeneric/gen_rows.cpp:773 有 dflash_tree_bf16（build-win/hip/radiance_home/kernels/libgeneric.dll 存在）→ 建树落 generic 内核，速度未量。ad_block_dflash2_ktq.h:1445 的 dflash_decl_tree 也因此只有一个 libgeneric 候选。
