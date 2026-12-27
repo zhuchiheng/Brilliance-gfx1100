@@ -660,8 +660,9 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
     declare_bidir(b);
 
     /* The tree form over the decode rows: a verify block of 1 + max_spec rows a sequence. Dense
-     * attention only; a layer with a QSA selection keeps the chain. */
-    if (tree && op_attn && !(qsa_sel && qsa_sequ) && rad_op_declared(b, "attn_paged_tree")) {
+     * attention only: a QSA layer declares it too (Qwen4-Exp verifies a tree in the dense window
+     * below qsa_exact_to); the step refuses a sparse tree step below. */
+    if (tree && op_attn && rad_op_declared(b, "attn_paged_tree")) {
         const int64_t thi = std::min<int64_t>(g.max_tok, std::max<int64_t>(1, g.max_spec + 1));
         op_attn_tree = rad_decl_op(b, "attn_paged_tree",
                          RAD_PARAMS(RAD_RANGE("q_len", 1, thi), RAD_INT("head_dim", g.head_dim),
@@ -1161,6 +1162,13 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     const bool    sparse = qsa_sel && qsa_sequ &&
                            (ring_bound || T == batch->n_seq || qsa_exact_to <= 0 ||
                             reach > qsa_exact_to);
+    /* A tree verify step has no sparse form yet: the sparse attention's mask is by row slot
+     * order (seqused), not by spec_parent. Refuse it rather than read a sibling's tokens. */
+    if (sparse && op_attn_tree && batch->spec_parent && batch->draft_pass == 0) {
+        rad_step_fail(c, "a tree verify step has no sparse attention form: its mask is by row "
+                         "slot, not by spec_parent (use a context below qsa_exact_to)");
+        return;
+    }
     /* At or below the bound a step of one row a sequence has no selection (qsa_use): the sparse
      * row reads the sequence's own block table and length, which is what qsa_select would have
      * written for it (the field says why), so the launch, its kernel and its bytes are the sparse

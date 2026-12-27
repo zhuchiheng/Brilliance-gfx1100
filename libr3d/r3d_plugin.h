@@ -576,6 +576,11 @@ int     r3d_rad_attn_decode_h256_gqa8_rep2_i4r        (const RadArgs* a, RadStre
 int64_t r3d_rad_attn_decode_h256_gqa8_rep2_i4r_scratch(const RadArgs* a);
 int     r3d_rad_attn_decode_h256_gqa8_rep2_i6r        (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_decode_h256_gqa8_rep2_i6r_scratch(const RadArgs* a);
+/* the same rep2 rows over a tree verify (attn_paged_tree, O_TREE): q_len <= 16, causal only */
+int     r3d_rad_attn_tree_decode_h256_gqa8_rep2_i4r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_tree_decode_h256_gqa8_rep2_i4r_scratch(const RadArgs* a);
+int     r3d_rad_attn_tree_decode_h256_gqa8_rep2_i6r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_tree_decode_h256_gqa8_rep2_i6r_scratch(const RadArgs* a);
 int     r3d_rad_attn_decode_ghq_h256_gqa8_i4r         (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_decode_ghq_h256_gqa8_i4r_scratch (const RadArgs* a);
 int     r3d_rad_attn_decode_ghq_h256_gqa8_i6r         (const RadArgs* a, RadStream s);

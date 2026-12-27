@@ -274,6 +274,7 @@ struct Model {
     bool              media = false;
     bool              have_mtp = false;
     bool              have_df = false;
+    bool              tree = false;
     bool              span_on = false;
     bool              pipe_on = false;
     bool              pipe_noted = false;
@@ -435,6 +436,14 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         return RAD_E_UNSUPPORTED;
     }
     const long long trained = dflash_block(meta);
+    if (m.tree) {
+        /* Tree verify: the block stays the size the drafter was trained with and its proposal is
+         * a tree of max_spec nodes over that block's lattice. */
+        if (trained > 1) dc.block = trained;
+        dc.tree       = true;
+        dc.tree_nodes = ctx->max_spec;
+        dc.tree_temp  = 1.25;
+    }
     if (dc.block < 2 || (dc.block & (dc.block - 1))) {
         std::fprintf(stderr,
                      "radiance: %s: DFlash2 query block %lld must be a power of two "
@@ -564,13 +573,15 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         rad_op_reads (b, m.df.op_rr_ext, rd, 2);
         rad_op_writes(b, m.df.op_rr_ext, wr, dh_shard ? 3 : 2);
     }
-    const int64_t nodes = dc.steps();
+    const int64_t nodes = dc.nodes();
     dw.tokens = decl_b(b, nm.f("dflash_tokens"), RAD_I32, {dg.max_seqs, nodes});
+    if (dc.tree) dw.parents = decl_b(b, nm.f("df_parents"), RAD_I32, {dg.max_seqs, nodes});
 
     if (!dw.c || !dw.ck || !dw.cv || !dw.x || !dw.h || !dw.h2 || !dw.coef || !dw.q || !dw.k ||
         !dw.v || !dw.attn || !dw.gate_up || !dw.ffn || !dw.srcq || !dw.srcs || !dw.cq || !dw.cs ||
         !dw.h2q || !dw.h2s || !dw.atq || !dw.ats || !dw.ffq || !dw.ffs || !dw.sel_h || !dw.hp ||
         !dw.dq || !dw.ds || !dw.dsum || !dw.dlog || !dw.cand || !dw.unary || !dw.tokens ||
+        (dc.tree && !dw.parents) ||
         (dh_shard && (!dw.dpair || !dw.dgath)))
         return RAD_E_INVAL;
 
@@ -602,6 +613,13 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
 
     RAD_ARCH_TRY(m.df.declare(b, nm, dg, dc, base_layer, m.kv_draft, m.w_tok, "draft",
                               lm_src, dw));
+    if (dc.tree && !m.df.cfg.tree) {
+        std::fprintf(stderr,
+                     "radiance: %s: a DFlash2 tree of %lld nodes needs dflash_tree, which no "
+                     "library serves here; the block's chain is %lld\n",
+                     QWEN4_KTQ_ARCH_ID, (long long)ctx->max_spec, (long long)dc.steps());
+        return RAD_E_UNSUPPORTED;
+    }
     m.have_df = true;
 
     RadDrafterDecl drf{};
@@ -621,6 +639,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         return RAD_E_FORMAT;
     }
     RAD_ARCH_TRY(rad_declare_drafter(b, &drf));
+    if (m.df.cfg.tree) RAD_ARCH_TRY(rad_drafter_tree(b, dw.parents));
     if (m.df.block_lo > 0) RAD_ARCH_TRY(rad_drafter_short_block(b, m.df.block_lo));
 
     rad_note(b, "%s: DFlash2 drafter: %lld layers at %d..%d%s, %lldQ/%lldKV x %lld, ffn %lld, "
@@ -1381,6 +1400,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     const int64_t nextn = meta_int_q4(meta, "mtp_num_hidden_layers", 0);
     const bool want_df  = draft_on && m.n_taps > 0;
+    /* Tree verify (rad_drafter_tree): asked by the core (ctx->draft_tree) after probe() reported
+     * tree_pays (RADIANCE_QWEN4_TREE=1). Only a verify wider than the block the drafter was
+     * trained with is a tree; the chain is the default. */
+    const bool tree_want = want_df && ctx->draft_tree != 0 &&
+                           ctx->max_spec > (int64_t)dflash_block(meta) - 1;
     const bool mtp_want = draft_on && nextn > 0 && m.n_taps == 0;
     const bool need_kv_full = (n_full > 0) || mtp_want;
     g.kv_stream_layers = n_full;
@@ -1985,6 +2009,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #endif
 
     const int pipe_overlap = m.pipe_on ? 1 : 0;
+    bool tree_all = tree_want;
     for (int64_t l = 0; l < g.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
         lay.full = is_full[(size_t)l];
@@ -2117,8 +2142,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 lay.attn.qsa_exact_host = true;
             }
             lay.attn.trunk_i8 = m.trunk_i8;
+            lay.attn.tree = tree_want;
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_full));
             RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv_full, m.n_rot, aw, as));
+            if (tree_want && !lay.attn.op_attn_tree) tree_all = false;
 
             if (m.has_qsa) {
                 QsaIndexer::Config qc = m.qsacfg;
@@ -2144,9 +2171,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             gs.dt_bias  = nm.ckpt("%s.%lld.linear_attn.dt_bias",            pre, (long long)l);
             gs.out_norm = nm.ckpt("%s.%lld.linear_attn.norm.weight",        pre, (long long)l);
             gs.out      = nm.ckpt("%s.%lld.linear_attn.out_proj.weight",    pre, (long long)l);
+            lay.gdn.tree = tree_want;
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_state));
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_conv));
             RAD_ARCH_TRY(lay.gdn.declare(b, nm, g, m.gcfg, (int)l, m.kv_state, m.kv_conv, gw, gs));
+            if (tree_want && !lay.gdn.op_cr_tree) tree_all = false;
         }
 
         HyperConn::Src ffns{};
@@ -2436,6 +2465,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(rad_op_reads (b, m.mixer.op_read, &m.b_h_out, 1));
         RAD_ARCH_TRY(rad_op_writes(b, m.mixer.op_read, &m.b_hout, 1));
     }
+
+    if (tree_want && !tree_all)
+        rad_note(b, "DFlash2 tree: no tree verify for every layer here (attn_paged_tree, "
+                    "gdn_conv_recurrent_update_had_tree); the drafter proposes a chain");
+    m.tree = tree_all;
 
     m.op_gather = rw(b, RAD_OP(b, "gather_rows",
                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
@@ -3586,6 +3620,10 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         }
         out->draft_depth       = bs > 1 ? (int)(bs - 1) : 7;
         out->draft_depth_fixed = 1;
+        std::fprintf(stderr, "qwen4_ktq probe: dflash2 bs=%lld env=%s\n", bs,
+                     std::getenv("RADIANCE_QWEN4_TREE") ? std::getenv("RADIANCE_QWEN4_TREE") : "(null)");
+        if (const char* s = std::getenv("RADIANCE_QWEN4_TREE"))
+            if (s[0] == '1' && s[1] == '\0') out->tree_pays = 1;
     } else if (meta_int_q4(meta, "mtp_num_hidden_layers", 0) > 0) {
         out->draft_depth   = 3;
     }

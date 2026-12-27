@@ -97,7 +97,7 @@ enum AdvMode : int32_t {
 
 /* The most paged KV groups one ADV_COMPACT moves (the trunk's sliding and global groups and a
  * drafter's own, with room). */
-enum { kAdvMaxPools = 6 };
+enum { kAdvMaxPools = 12 };
 
 /* What a pool holds, and so what ADV_COMPACT moves (advance_impl.h, adv_compact). */
 enum AdvPoolKind : int32_t {

@@ -348,6 +348,9 @@ struct Model {
     Dflash2       df{};
     Dflash2::Wire dfw{};
     rad_kvgroup   kv_draft = 0;
+    /* Tree verification (rad_drafter_tree): set by declare() when a tree was asked for
+     * (RadBuildCtx::draft_tree) and every layer declared its tree form. */
+    bool          tree = false;
     /* Its taps: for target layer id i, the block input of layer i + 1 -- the attention's input
      * after the hyper-connection mix and its norm, `a_x.x` right after that layer's HC read
      * (SGLang's Qwen 4 capture in _prepare_attn_stage, sglang PR #55182; RadixArk's
@@ -448,6 +451,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     o.head_w       = m.w_lm_head;
     o.kv_repl_ok   = true;
     o.allow_couple = true;
+    o.tree         = &m.tree;
     {
         const char* re = std::getenv("RADIANCE_DF2_REPL");
         const bool repl_ok = !(re && re[0] == '0' && !re[1]);
@@ -1629,6 +1633,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     RAD_ARCH_TRY(m.calib.begin(b, nm, g, ctx, g.n_layer, std::max(q_dim, v_dim) * g.world,
                                std::max<int64_t>(g.n_embd, std::max(q_dim, v_dim) * g.world)));
+    /* Tree verification for a DFlash2 drafter (RadBuildCtx::draft_tree, which the engine sets
+     * from this plugin's probe; rad_drafter_tree): asked of every layer before the drafter and
+     * kept only when all of them declare their tree form. Only where more nodes are asked for
+     * than the block's chain holds: the trained block's depth stays the chain. */
+    const long long tree_chain = rad_meta_geti(meta, "draft.dflash_config.block_size", 8) - 1;
+    const bool tree_want = ctx->draft_tree != 0 && m.n_taps > 0 && ctx->max_spec > tree_chain;
+    bool tree_all = tree_want;
     for (int64_t l = 0; l < g.n_layer; ++l) {
         if (!m.layers[(size_t)l].owned) continue;   /* PP2XTP2 (hugypufy): the pipeline prototype: another stage's */
         Layer& lay = m.layers[(size_t)l];
@@ -1765,8 +1776,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              * call is idempotent. */
             if (g.attn_zero && m.kv_full) RAD_ARCH_TRY(rad_kv_group_zero(b, m.kv_full));
             lay.attn.ar_out_take = lay.hc_mix.ar_take();
+            lay.attn.tree = tree_want;
             RAD_ARCH_TRY(lay.attn.declare(b, nm, trunk, (int)l, m.kv_full, m.n_rot, aw, as,
                                           false, false, kArNone, lay.hc_mix.op_ar_write != 0));
+            if (tree_want && !lay.attn.op_attn_tree) tree_all = false;
             /* The indexer, after the attention block so its ops sit where the sparse attention
              * reads them. It reads the same normed fp8 input as the projections
              * (arch/common/rad_qsa.h, docs/QSA.md). */
@@ -1818,8 +1831,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_state));
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_conv));
             lay.gdn.ar_out_take = lay.hc_mix.ar_take();
+            lay.gdn.tree = tree_want;
             RAD_ARCH_TRY(lay.gdn.declare(b, nm, trunk, m.gcfg, (int)l, m.kv_state, m.kv_conv, gw, gs,
                                          false, false, kArNone, lay.hc_mix.op_ar_write != 0));
+            if (tree_want && !lay.gdn.op_cr_tree) tree_all = false;
         }
 
         HyperConn::Src ffns{};
@@ -1922,6 +1937,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
         }
     }
+
+    m.tree = tree_all;
+    if (tree_want && !tree_all)
+        rad_note(b, "qwen4exp: a tree verify was asked, but not every layer declares its tree form; "
+                    "the drafter keeps the chain");
 
     /* Each routed layer predicts the next one's experts at its router input (MoeQ::xp_next). */
     for (size_t l = 0; l + 1 < m.layers.size(); ++l) m.layers[l].mlp.xp_next = &m.layers[l + 1].mlp;
@@ -3083,6 +3103,12 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * (rad_block_attn_gated_q.h). */
     out->kv_stream_ok = 1;
     out->draft_depth = 0;
+    /* Tree verification (rad_drafter_tree): an experiment switch, off by default. A tree is only
+     * verified when more nodes are asked for than the block's chain drafts. */
+    {
+        const char* e = std::getenv("RADIANCE_QWEN4_TREE");
+        out->tree_pays = (e && e[0] && e[0] != '0') ? 1 : 0;
+    }
     /* A DFlash2 drafter in the container, found by its declared `draft.architectures`: its
      * trained block size, as in qwen35_fp8. declare() also serves other power-of-two blocks.
      *

@@ -1820,6 +1820,39 @@ extern "C" int r3d_rad_attn_decode_h256_gqa8_rep2_i6r(const RadArgs* a, RadStrea
     return decode_rot_rep2<6>(a, s);
 }
 
+/* the same gqa 8 as two query groups of 4 over a tree verify (attn_paged_tree): O_TREE on the
+ * rep2 (O_KVREP) build, the parents read from operand 8 (spec_parent). Up to 16 rows a sequence
+ * (q_len * 4 <= MAXR 64), causal only. The scratch is the plain decode's. */
+template <int BITS>
+static int decode_rot_rep2_tree(const RadArgs* a, RadStream s) {
+    if (rad_kv_i4r_rot_mask() != (RAD_KV_I4R_ROT_K | RAD_KV_I4R_ROT_V)) return R3DH_NO(RAD_E_UNSUPPORTED);
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, 4, A_BS4, R3DH_D_OPT>(
+        a, &r, BITS == 6 ? A_I6R_ROW : A_I4R_ROW, 2);
+    if (rc != RAD_OK) return rc;
+    if (a->n_t < 9) return R3DH_NO(RAD_E_INVAL);
+    const RadTensor* tp = r3dh_opt(a, 8);
+    if (!tp || !tp->data) return R3DH_NO(RAD_E_INVAL);
+    if (tp->dtype != RAD_I32) return R3DH_NO(RAD_E_DTYPE);
+    if (r.causal != 1) return R3DH_NO(RAD_E_UNSUPPORTED);
+    r.spec_parent = (const int*)tp->data;
+    return decode_launch<A_HEAD_DIM, 4, A_BS4,
+                         R3DH_D_OPT | (BITS == 6 ? O_KVI6R : O_KVI4R) | O_KVREP | O_TREE, 0>(
+        &r, (hipStream_t)s);
+}
+extern "C" int64_t r3d_rad_attn_tree_decode_h256_gqa8_rep2_i4r_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, 4, A_BS4, R3DH_D_OPT>(a, A_I4R_ROW, 2);
+}
+extern "C" int64_t r3d_rad_attn_tree_decode_h256_gqa8_rep2_i6r_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, 4, A_BS4, R3DH_D_OPT>(a, A_I6R_ROW, 2);
+}
+extern "C" int r3d_rad_attn_tree_decode_h256_gqa8_rep2_i4r(const RadArgs* a, RadStream s) {
+    return decode_rot_rep2_tree<4>(a, s);
+}
+extern "C" int r3d_rad_attn_tree_decode_h256_gqa8_rep2_i6r(const RadArgs* a, RadStream s) {
+    return decode_rot_rep2_tree<6>(a, s);
+}
+
 /* The bf16 cache: a token's row is 2 * 256 = 512 elements, decode_common's default (row 0).
  * KVP 1 is libhalo's halo_attn_decode_h256_gqa6_bf16kv. */
 extern "C" int64_t r3d_rad_attn_decode_h256_bf16_scratch(const RadArgs* a) {
