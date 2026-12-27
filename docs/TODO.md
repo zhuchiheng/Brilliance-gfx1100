@@ -21,8 +21,10 @@
       与 t4072（463–470 → ~1600）对表。
       → §399：wall agg 278.4/348.1/389.1/388.9；decode-only 聚合 N=8 ~1114（逐请求 tps 和）vs t4072 1598
       （单路 463.3 对得上）。N=8 有两三条 acc 56–63%（batch 文本分叉，非 drafter bug）；wall 一半是 prefill。
-- [ ] **A4 上限**：试 10/12 复现 draft-head 双布局；若撞墙，用 §398 的 band/domain/row 热换
+- [x] **A4 上限**：试 10/12 复现 draft-head 双布局；若撞墙，用 §398 的 band/domain/row 热换
       选另一条 row；仍不行就定 cap。
+      → §400：12 起得来（双布局崩溃未复现），但 kv 只 311180 = 9.5 sessions；12 路 smoke AGG 167 tok/s
+      （wall 28.7s，prefill 168K tokens 占 26s）→ 不如 8 路，**cap 维持 8**。
 - [ ] **A5 正确性**：多序列下 NIAH / det-check；Strata 的 135168 槽 top-k 窗 bug 单流没载体，
       多流要重看（另 C5）。
 

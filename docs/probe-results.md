@@ -22954,3 +22954,16 @@ kernel 初筛不必上 400K：8K 上下文的 ms/step 与 400K 几乎同（15.08
 **产物**：`E:\software\radiance-qwen4\` 的 7 个 ms8 文件（yaml/bat/lib/smoke/ladder/poll/meter）；TODO A1、A3 可勾。未改源码，未提交。生产 8099 已停（要恢复时 stop-ms8 后跑 start-radiance-qwen4.bat）。
 
 **教训**：Windows PowerShell 5.1 的 `HttpWebRequest`（ServicePoint 默认 2 连接）+ `IAsyncResult.IsCompleted` 在 BeginGetResponse 回来就可能为 True → 并发探针必须用 `HttpClient.PostAsync` 的 Task 轮询；`$q.id` 是 int。**per-request 轮询（/stats.requests）比聚合数更能说明「谁在跑」。**
+
+## §400 2026-12-27 傍晚 多序列 A4 上限：max-num-seqs 12 能起能跑（t4072 的 draft_head 双布局崩溃未复现）；12 路 wall 只有 167 tok/s
+
+**配置**：`qwen4-unc.ms12.yaml` = ms8 yaml + `max-num-seqs: 12`、`kv-host-tokens: 395264`、`kv-streaming: 393216`（12×32768），`start-ms12.bat`。schtasks 一次性任务拉起（注：PowerShell 5.1 写 `/tr 'cmd.exe /c "E:\…\start-ms12.bat"'` 必须用**单引号**，双引号里 `\"` 不是转义 → 会报 "Mandatory option 'sc' is missing"）。
+
+**结果**：
+- 启动成功：`max_num_seqs=12`，PID 54732，`/health` ok，load 12.9 s，vram weights 18.45 GiB + kv 3.22 GiB。**没有** t4072 报道的 `dflash.draft_head.weight` 被 `gemm_nt_q_w2a8_halo` / `gemm_nt_q_w2a8_tiled` 双布局要求的崩溃（2.12.0）。
+- 但 **kv_tokens_total=311180 = 9.5 sessions at 32768**（配置要 12×32768 → 被显存砍到 9.5 个满长会话）；日志：`kv cache 3.22 GiB a card: 311180 tokens, 9.5 sessions at 32768`、`FINDINGS -- 0 warnings, 2 notes`。所以「12 能列 12 条并发」但满长 12 会话装不下（311180 ≠ 393216）。
+- **12 并发 smoke**（同 prompt 14026 tok，gen 400，冷 cache_n=0）：**AGG 167.2 tok/s（wall 28.71 s）**，med 59.2，min 37.9，acc 93.9%（draft_accept 0.728，含低 acc 的几条）。逐请求 tps 37.9–178.6 不等；acc 有 4 条低（24.0% / 64.5% / 62.2% / 61.7%）、其余 93.9–97.2%。对比 N=8 的 wall 389 tok/s → **12 路比 8 路还差（0.43×）**。
+- 计账：steps 245 = prefill 58 + mixed 26 + decode 161 + held 27；`step_ns_decode` 4.74 s；`prefill_chunks_capped=79`；`steps_ahead=53`。wall 28.7 s 里 prefill 168,312 tokens（12×14026）占 ~26 s（~6.4k tok/s，与 §399 同档）→ 12 路 wall 聚合被 prefill 线性放大。
+- **结论**：2.12.0 的多序列上限不再是 DFlash2 双布局（该崩溃 2.10.1 才有，本机未复现）；`max-num-seqs` 之外还有 KV 显存上限（这里 9.5 满长会话）。**把 max-num-seqs 往上调不划算**：prefill 按 N 线性涨，wall 聚合从 8 路的 389 掉到 12 路的 167 → 保持 8 路作为当前最优；要再提只能动 prefill 速度（B 线）或 batch 数值一致性（§399 acc 分叉）。
+
+**实验状态**：ms12（PID 54732）跑完 12 路 smoke 后待停；之后应 `stop-radiance-qwen4.bat` 再 `start-radiance-qwen4.bat` 恢复生产 8099。
