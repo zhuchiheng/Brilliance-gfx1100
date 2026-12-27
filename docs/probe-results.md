@@ -23196,3 +23196,18 @@ libr4d 的 geometry/约束，libr3d gfx1100 上无对应行，不能外推。
 - B3：e2e @400K；注意 dense 段（ctx≤2051）tree 与 chain 的文本不同（§406：token 级 tie 分歧），不能以逐字对拍作门。
 
 状态：分支 `exp/tree-verify-20261227`，HEAD 43cbb9a3（本节之前）。生产 8099 正常。短上下文（≤qsa_exact_to=2051）dense tree 可用；以上未改代码。
+
+## §409 2026-12-28 晨 方案 B @400K：可实现形状与仍缺的两块
+
+接 §408。本轮把 B 的「sparse 路怎么落」读到了可写代码的形状，未改代码。
+
+1. **verify 步本来就只算一次选择。** `AttnGatedQ::qsa_use`（arch/common/rad_block_attn_gated_q.h:251-304）对 n_tok != n_seq（verify / tree）且 reach > qsa_exact_to 的步返回 kQsaOnce：QsaIndexer::step（arch/qwen4exp_fp8/rad_qsa.h:444-590）在 kQsaOnce 的第一步把 use 改成 kQsaSelect，其余步 kQsaUnread（复用同一 sel）。所以「共享一次选块」已是 chain verify 的现状，B 只新增「verify 页进表 + 祖先掩码」。
+2. **sparse 的 sel 就是压缩块表。** sparse issue 的 q_len 恒为 1（rad_block_attn_gated_q.h:1236, 1252）→ decode_common 里 num_seqs = block_table->shape[0]（libr3d/r3dh_attn_args.h:130）= 行数，每 query row 自成一「序列」；`gen_qsa_select_bf16.hip:1-16` 明确：输出即 paged attention 的 page-id 表，尾部部分页最后放、按 `(nsel-1)*ratio+pos%ratio` 的有效位置做因果。所以 kernel 看到的是压缩序号，不是真实 pos。
+3. **union 的 mask 表达不了树。** `r3d_g8_union_launch`（libr3d/r3d_attn_decode_h256.hip:1697-1735）只在 gq + i4r gqa8 + q_len==1 + num_seqs>=kR3dG8UnionMinRows 时接管；7 行一组取页并集，`r3d_qsa_union::page_bits`（r3d_qsa_union.h:8-22）是每页每行的 4-bit 前缀计数（高 4 位是并集槽位），只能表达前缀，表达不了「祖先+自己」的任意子集。
+4. **候选出路：把 B 做成「压缩块表 + dense tree」**，用 §404 已通过 selftest 的 rep2 i4r tree 行（dense attn_paged_tree，q_len≤16）：
+   - 按步（每层）合成公共块表 C = 该层 qsa_sel 的 anchor 行（nsel 个 page id） ++ verify 页（序列块表尾部与本步 verify 的页）；
+   - q_len=T，seqused = |C_ctx|*4 + T ⇒ tbase=|C_ctx|*4 = verify 在 C 的起点；kernel 现有掩码（:300-319、722-731）对 key<tbase 全开（B 的共享近似）、key≥tbase 只认 tmask（祖先+自己）——正好是 B；
+   - 需要：a) 建 C 的小 kernel（自 anchor 的 sel 行拷 page id + 补 verify 页）；b) 合成 seqused；c) `r3d_shape_attn_paged_tree` 的 max_blocks 从 ctx 推（r3d_shapes.cpp）与压缩表长度不符：要绕过/另声明带 max_blocks 的形。
+5. **还欠的 (indexer 语义)**：tree 步仍会走 kQsaOnce→kQsaSelect，即真的跑 qsa_work/qsa_score/qsa_select；`gen_qsa_work_bf16.hip:62-108` 用 pos[t0]/pos[t1-1] 的线性 span、尾环用 pos%ring、`qsa_select` 用 (p+1-ownq)/ratio —— tree 步 positions 是 depth（core/sched/batch.cpp:1348-1369 h_pos），这些都会算错。且 accept 后 kv_qsa_tail/kv_qsa_bkey 走 tree_compact 的 ANCHOR/PAGED 搬运（§408-2）。这两块未解，是 B 的 400K 主障碍。
+
+状态：分支 exp/tree-verify-20261227，HEAD 386c517b+本节；生产 8099 正常；本轮只读代码。
