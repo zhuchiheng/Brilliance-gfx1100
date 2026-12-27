@@ -22916,3 +22916,41 @@ kernel 初筛不必上 400K：8K 上下文的 ms/step 与 400K 几乎同（15.08
 **边界**：只换某 op 的 band/issue 表 + 实例；不动 arena/weights/KV；候选 row 必须已加载（未做新 DLL load）；per rank 应用，任一 rank 失败即回滚。
 
 **教训**：per-band 候选必须同时过几何约束与 layout tag 门禁（`check_domain_layout`）——layout 是 claim 时定死的，换布局不同的 kernel 会被拒。
+
+## §399 2026-12-27 傍晚 多序列（A 线）：A1 smoke + A3 阶梯 —— N=8 wall 聚合 389 tok/s，decode-only 聚合 ~1150，wall 一半是 prefill
+
+**触发**：用户 m09698 定下下一阶段方向，`docs/TODO.md` A 线第一优先；用户 m09998「（原话已脱敏）」。**本轮只动配置/脚本，未改引擎代码**。
+
+**实验实例（ms8）**：`qwen4-unc.ms8.yaml` = 生产 yaml 字节级保留、只改 5 键：`port: 8097`、`max-model-len: 32768`、`kv-host-tokens: 264192`（8×32768+2048）、`kv-streaming: 262144`（8×32768）、`max-num-seqs: 8`。其余沿用生产（draft-suffix on / draft-hybrid on / num-speculative-tokens 7 / draft-depth adaptive / checkpoint-slots 32 / gpu-headroom-mib 256 / embedding-placement ram）。`start-ms8.bat`（`HIP_VISIBLE_DEVICES=0`、`BRILLIANCE_KVPIPE=1`、`BRILLIANCE_KVDEPTH=4`、powercfg 100/100、`RADIANCE_OPERATOR_KEY`）经 schtasks 一次性任务拉起（脱离 harness）：**PID 58668，端口 8097，v2.12.0**；load 12.6 s；`/stats`: `max_num_seqs=8`、`kv_tokens_total=262272`（=8×32768）、`kv_tokens_used=12288`。生产 8099 已停（stop-radiance-qwen4.bat）。脚本：`exp-ms-lib.ps1`（`Invoke-Concurrent` / `Show-ConcSummary` / `Get-CorpusPrompt`：599 files / 3,992,713 chars，sizing 3 轮到 14,026 tok）、`exp-ms-smoke.ps1`、`exp-ms-ladder.ps1`、`exp-ms-poll.ps1`、`exp-ms-meter.ps1`，全在 `E:\software\radiance-qwen4\`。
+
+**A1 smoke 通过**（2 并发，14,026 tok prompt，gen 400，Windows PS 5.1）：
+- 第一次 smoke 的 bug = `ServicePointManager.DefaultConnectionLimit` 默认 2 → 两条请求被 .NET 串行化（req0 wall 8.5 s / req1 wall 0.0 s）。`exp-ms-lib.ps1` 设 64 后正常。
+- 冷 cache（cache_n=0，两条都在首次 prefill 前入队）：AGG 93.7 tok/s（wall 8.54 s），med 327.4 tok/s，22.63 ms/step，7.41 tok/step，acc 97.2%。
+- 带 prefix cache（cache_n=10240，prompt_n=3786）：AGG 348.1 tok/s（wall 2.30 s），med 373.4，min 250.6，19.84 ms/step，7.41 tok/step，acc 97.2%。
+- 顺带查清：`checkpoint-slots: 32` 是 total（config.cpp:1254），不是 per-seq；`kv_tokens_total` 按 8×32768 分。
+
+**A3 阶梯**（同 prompt，prompt_n=3786，cache_n=10240，gen 400，N=1/2/4/8）：
+
+| 并发 | wall | AGG(wall) tok/s | 每请求 tps 中位 / 最小 | ms/step | tok/step | acc |
+|---|---|---|---|---|---|---|
+| 1 | 1.44 s | 278.4 | 463.3 / 463.3 | 15.99 | 7.41 | 97.2% |
+| 2 | 2.30 s | 348.1 | 373.4 / 250.6 | 19.84 | 7.41 | 97.2% |
+| 4 | 4.11 s | 389.1 | 235.2 / 139.5 | 31.49 | 7.41 | 97.2% |
+| 8 | 8.23 s | 388.9 | 136.5 / 92.4 | 32.92 | 4.49 | 57.2% |
+
+- AGG 是 `sum(predicted_n)/wall`（含 prefill 的墙钟口径，与 t4072 的「聚合 decode」不是同一个量）。
+- N=8 逐请求 tps 之和 = 92.4+117.8+134.0+108.8+160.3+136.5+177.6+186.6 = **1113.9 tok/s**（`predicted_n/predicted_ms` 的 decode 口径）；另一次复跑约 1150。t4072 的 8 路 1598 是 decode-only 聚合 → 我们 72%，单路 463.3 则与 t4072 的 463–470 完全吻合。
+- N=8 中出现 2–3 条 acc 只有 52–63% 的请求（其余 97.2%）。
+
+**acc 差异不是 drafter/scheduler bug，是 batch 下文本分叉**：同 prompt、temp=0、同 seed 下，8 并发的生成文本分成两类（字符数 570 / 665 / 694，内容 hash 不同）；单发（含 seed 777/888）全是 570 字符 `FDFDAB57FDE5` 一条；`seed=12345` 的 8 并发仍是同一个分叉模式 → seed 无关，是**批大小导致的数值非不变（batch non-invariance）**，之前 docs 里没有记录。低 acc 的请求每次只出 2–2.4 tok/step，高 acc 的是 7.3–8 tok/step（e.g. 108: 149→391 用 1.33 s = 182 tok/s；109: 36→142 = 80 tok/s；同一批同一 engine step）。
+
+**N=8 墙钟另一半是 prefill**（`exp-ms-meter.ps1` 前后 `/metrics` 差分 + `exp-ms-poll.ps1` 每 200 ms `/stats`）：
+- N=1：steps 56 = 2 prefill + 54 decode；total 1.4287 s（25.5 ms/step），decode 0.8697 s → **16.11 ms/decode-step**；prefill_tokens 3786；decode_tokens 406；suffix 51 步 / 341 行 / 336 acc；hybrid_head 2。
+- N=8：steps 116 = 2 prefill + 100 decode + 14 mixed + 46 held；total 7.44 s；decode 2.881 s → **28.81 ms/decode-step**；prefill_tokens 30288；decode_tokens 3248；draft 2915/acc 2814；suffix 409/2740/2700；hybrid_lookup 2 / hybrid_head 22。
+- 逐请求轮询（N=8）：t=0.25 s 只有 1 条 admitted（107）开始 prefill；0.68–1.12 s 其余 7 条陆续 admitted（computed 10304 → 不断在 mixed 步里小块 prefill：1.38 s 时 108=11712、109–114=10816…；4.69 s 时 108=14070、109=14050、110=14041 → 进入 decode，111–114 还 prefill 到 12800/13056；5.35 s 最后一条 114 decode）。**不是调度串行**：107 在第 1 秒开始 decode 就跑到底（5.13 s done），其余 7 条在 mixed 步里慢慢 prefill；~5.1 s 后 7 条一起 decode 到 8.5 s。
+- 所以 wall ≈ prefill 30,288 tok / ~4.7 s（**~6.4k tok/s**，与 §316 的 5,005 同档） + decode ~3.3 s。decode 阶段 ~34–40 ms/step、每条 7.3 tok/step → 聚合 ~1100–1300 tok/s。
+- 结论：**N=8 的墙钟（389 tok/s）里 prefill 占一半**；t4072 的 1598 是 decode-only 且用 98% 接受率的「编号任务」；要再往上得动 prefill（B 线）或 batch 数值一致性（acc 分叉）——各条都是新开的口子。
+
+**产物**：`E:\software\radiance-qwen4\` 的 7 个 ms8 文件（yaml/bat/lib/smoke/ladder/poll/meter）；TODO A1、A3 可勾。未改源码，未提交。生产 8099 已停（要恢复时 stop-ms8 后跑 start-radiance-qwen4.bat）。
+
+**教训**：Windows PowerShell 5.1 的 `HttpWebRequest`（ServicePoint 默认 2 连接）+ `IAsyncResult.IsCompleted` 在 BeginGetResponse 回来就可能为 True → 并发探针必须用 `HttpClient.PostAsync` 的 Task 轮询；`$q.id` 是 int。**per-request 轮询（/stats.requests）比聚合数更能说明「谁在跑」。**

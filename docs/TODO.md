@@ -11,13 +11,16 @@
 被 `gemm_nt_q_w2a8_halo` 与 `gemm_nt_q_w2a8_tiled` 两种布局同时要求（不是显存）。
 生产现在 `max_num_seqs=1`。
 
-- [ ] **A1 门槛 smoke**：`max-num-seqs: 2` + ctx 16K/32K，两条并发请求 → 能不能起、能不能跑。
+- [x] **A1 门槛 smoke**：`max-num-seqs: 2` + ctx 16K/32K，两条并发请求 → 能不能起、能不能跑。
       顺带看 verify 行数 `max_seqs×(spec+1)` 的 row/band 覆盖（8 流 = 64 行）。
+      → §399：ms8 yaml（port 8097 / max-num-seqs 8 / 32768 ctx / kv 262272）起得来；2 并发通（冷 93.7、热 348.1 tok/s wall agg）。
 - [ ] **A2 KV / 内存预算**：`kv-streaming: 409600` 是总量（`/stats` kv_tokens_total 409688），
       N 条要按 N 分；`checkpoint-slots: 32` 是否 per-seq。先看 host RAM 余量：
       28 GB / RSS 26.9 GiB 已经很紧。
-- [ ] **A3 吞吐阶梯**：1/2/4/8 × 14K prompt + 400 gen → 每路 tok/s、聚合 tok/s、ms/step、acc；
+- [x] **A3 吞吐阶梯**：1/2/4/8 × 14K prompt + 400 gen → 每路 tok/s、聚合 tok/s、ms/step、acc；
       与 t4072（463–470 → ~1600）对表。
+      → §399：wall agg 278.4/348.1/389.1/388.9；decode-only 聚合 N=8 ~1114（逐请求 tps 和）vs t4072 1598
+      （单路 463.3 对得上）。N=8 有两三条 acc 56–63%（batch 文本分叉，非 drafter bug）；wall 一半是 prefill。
 - [ ] **A4 上限**：试 10/12 复现 draft-head 双布局；若撞墙，用 §398 的 band/domain/row 热换
       选另一条 row；仍不行就定 cap。
 - [ ] **A5 正确性**：多序列下 NIAH / det-check；Strata 的 135168 槽 top-k 窗 bug 单流没载体，
