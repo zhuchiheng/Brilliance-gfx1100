@@ -1,8 +1,8 @@
 # HANDOVER — Radiance/Brilliance gfx1100 + Qwen4-35B-A3B
 
-截至 2026-12-27 中午。git main（已推 origin；文档同步另计）。docs/probe-results.md 到 **§397**（§397 hot-swap kernel 上线（引擎热换 kernel，不重启）+ §396 hot-swap 评估 + §395 离线静态门禁落地（plasm amdgpu.py --strict，libr3d 116 obj 全过）+ 含 F 收口实测 + C3-1 判负 + Crimson 源码彻查双探针 + MTP drafter A/B 判负 + 残差② AHEAD 移植判负 + §389 B v2 源码核证 + §390/§391 t4036 对账与 2.13.0 判决 + §392 plasm 全仓调研归口 + §393 head screen 探针判负 + §394 三项可行性核对全关 → 单流 decode 收线）。
-本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs/probe-results.md`（§1–§397）
-与 `AGENTS.md`（工作约定/铁律）。先读 AGENTS.md，再读本文件，再按需跳 §。（§1–§397）
+截至 2026-12-27 中午。git main（已推 origin；文档同步另计）。docs/probe-results.md 到 **§398**（§398 hot-swap 积木粒度（per band/domain/row + 快照 restore）+ §397 hot-swap kernel 上线（引擎热换 kernel，不重启）+ §396 hot-swap 评估 + §395 离线静态门禁落地（plasm amdgpu.py --strict，libr3d 116 obj 全过）+ 含 F 收口实测 + C3-1 判负 + Crimson 源码彻查双探针 + MTP drafter A/B 判负 + 残差② AHEAD 移植判负 + §389 B v2 源码核证 + §390/§391 t4036 对账与 2.13.0 判决 + §392 plasm 全仓调研归口 + §393 head screen 探针判负 + §394 三项可行性核对全关 → 单流 decode 收线）。
+本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs/probe-results.md`（§1–§398）
+与 `AGENTS.md`（工作约定/铁律）。先读 AGENTS.md，再读本文件，再按需跳 §。（§1–§398）
 **四引擎深挖报告** = `docs/four-engine-deep-dive-20261223.md`（rdna3-fusions / Clifford qwen4-radeon-500 /
 SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusions,qwen4-radeon-500-tok-sec,SmallTide,PHOTON}）。
 **Crimson 研究判定** = `docs/crimson-research-verdict-20261226.md`（lcz topic 4036「把 Crimson 单流速度移植进 Radiance」
@@ -11,9 +11,11 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2026-12-27 傍午，§397 hot-swap 上线后）
+## 0. 当前接手点（2026-12-27 下午，§398 hot-swap 积木粒度后）
 
-**§397（最新，2026-12-27 傍午）hot-swap kernel 上线**（用户 m07836 批准做）：`POST /admin/hotswap?op=<op>&plugin=<plugin>`（operator key）→ Fleet::hot_swap_fleet → Engine::hot_swap（HotSwapJob，step loop idle 点 hot_swap_service）→ `Registry::build_bands_in(plugin,...)` 重建该 op 的 bands → `Ctx::rebind_ops()` → `validate_op_domain`（有 hole → 拒绝）→ scratch_size → fini_op_instances → init_instance → rebind → 恢复 domain；**任何一步失败 restore() 回滚**。10 files +253/-5（bands.cpp / registry.h / select.cpp / ctx.h / ctx.cpp / engine.h / engine_draft.cpp / fleet.cpp / rad_builder.cpp）。实测：rope→libavx 与 rope→libr3d 均 **400 refused**（does not cover every band）；rope→libgeneric **200**；det-check 6/6 全 hash `782BD37FD282D7C7`/3821；测后已 restart 回默认表。⚠ 重启走 schtasks（脱离 harness 进程树；直接 pwsh 起时 tool call abort 会带死子进程）。边界：不做新 DLL load、不重做 arena/weights/KV。
+**§398（最新，2026-12-27 下午）hot-swap 积木粒度上线**（用户 m09288「（原话已脱敏）」）：在 §397 之上加 `Engine::HotSwapRequest` mode 1（某一 band 的某一 domain → 指定 row）与 mode 2（restore declare 表）+ `GET /admin/hotswap?op=<op>`（per-band 表 + candidates + has_snapshot）；首次 swap 前存 `hot_swap_snapshot_[rank][op]`；mode 1 用 `reg_->resolve(op, g, domain, &tr, &only_name_filter)` + `row_ranged_div`，校验/回滚沿用 §397。实测（PID 58196）：rope band0 host avx_rope→ref_rope 200、restore=1 回 avx_rope；device ref_rope 400；gemm_nt_q band0→gemm_nt_q_iqr 400（weight layout 门禁）；attn_paged band0→attn_decode_h256_gqa8_bs4_i8 400（kv_dtype）；restore 后 det-check 6/6 哈希 782BD37FD282D7C7/3821，median 520.0/520.8 tok/s。分支 `exp/hotswap-lego-20261227`，5 files +246/-38。
+
+**§397（2026-12-27 傍午，已被 §398 扩展）hot-swap kernel 上线**（用户 m07836 批准做）：`POST /admin/hotswap?op=<op>&plugin=<plugin>`（operator key）→ Fleet::hot_swap_fleet → Engine::hot_swap（HotSwapJob，step loop idle 点 hot_swap_service）→ `Registry::build_bands_in(plugin,...)` 重建该 op 的 bands → `Ctx::rebind_ops()` → `validate_op_domain`（有 hole → 拒绝）→ scratch_size → fini_op_instances → init_instance → rebind → 恢复 domain；**任何一步失败 restore() 回滚**。10 files +253/-5（bands.cpp / registry.h / select.cpp / ctx.h / ctx.cpp / engine.h / engine_draft.cpp / fleet.cpp / rad_builder.cpp）。实测：rope→libavx 与 rope→libr3d 均 **400 refused**（does not cover every band）；rope→libgeneric **200**；det-check 6/6 全 hash `782BD37FD282D7C7`/3821；测后已 restart 回默认表。⚠ 重启走 schtasks（脱离 harness 进程树；直接 pwsh 起时 tool call abort 会带死子进程）。边界：不做新 DLL load、不重做 arena/weights/KV。
 
 **§396（2026-12-27 傍午，已被 §397 上线）hot-swap kernel 可行性评估（只读）**：可行但非小改。障碍链 = loader `shared()` 拒绝（loader.cpp:990-993）→ Resolved/launch 指针已固化进 `Ctx::issue_table_`（ctx.cpp:424-559，必须重跑 bind_ops 才能换）→ scratch 与 arena 绑死（ctx.cpp:506-514 RAD_E_SCRATCH）→ 重解析要复刻 declare 的 accept filter（rad_builder.cpp:691-711）+ init_instance + scratch 汇总。最小设计 = 放行 shared set 追加 plugin + 抽 `rebuild_bands(Program&)` + 新 admin 路由走 `retune_service` 同款 idle 点（engine_draft.cpp:1761）+ 每 rank 重跑 `Ctx::bind_ops()`。约 300-400 行 / 4 文件；收益 = 每次 kernel A/B 省 ~2 min（load 13.0 s + 400K 预热 104.6 s）。当前无 kernel 实验排期 → 记档待用。
 
@@ -53,7 +55,7 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 下一步 = 新方向待用户定。判据惯例不变：≥3% 移植 / <3% 判负（门槛 1% ≈ 0.165 ms/step，225.3 tok/s 基线）。**不同 codebase = concept port + re-measure，非 cherry-pick**（docs:21840）。**本轮教训（§378/§379 核心）**：Strata 的大宣称（−42%）不迁移——他们的 baseline 是 scalar（down 也 trellis + 全 fused），我们已是 decode→WMMA 且 trellis 指令底是硬地板；对表移植前先查「我们的 baseline 是不是已在同一档」。
 
 ### 生产现状速查
-- 引擎 **PID 55248**（12-27 09:41 §388 PD A/B 编排脚本 pd-ab-cycle-1227.ps1 停引擎→重编 libr3d.dll→恢复 DFlash2 后拉起；det-check 6/6 同哈希 782BD37FD282D7C7），端口 **8099**，`/health` = `{"qwen4-unc":"resident"}`，`/version` = **2.12.0**，max_model_len 409600，`max_num_seqs=1`，yaml = `E:\software\radiance-qwen4\qwen4-unc.dflash2.yaml`，`RAD_DF2_HEAD_ROWS=0`（patch 功能关闭，生产基线）。
+- 引擎 **PID 58196**（12-27 15:44 §398 hot-swap lego 编排重建后拉起；det-check 6/6 同哈希 782BD37FD282D7C7），端口 **8099**，`/health` = `{"qwen4-unc":"resident"}`，`/version` = **2.12.0**，max_model_len 409600，`max_num_seqs=1`，yaml = `E:\software\radiance-qwen4\qwen4-unc.dflash2.yaml`，`RAD_DF2_HEAD_ROWS=0`（patch 功能关闭，生产基线）。
 - **注意**：本轮因 df2 patch 修改了 `rad_runtime.h`（RadBatch 576→584 bytes），全量重建了 kernel DLL（`build.ps1 -Flavor hip`）。旧的 libr3dmoe/librhc/libr3ahead/libr3dx 四个 DLL 不在当前 CMakeLists 中，已删除（它们是 12/23 的旧产物，保留会导致 ABI mismatch）。`pred_draft_test.cpp` 编译失败（`suffix.h` not found）是预先存在的问题，不影响引擎运行。
 - git main 已推 origin（`github.com/zhuchiheng/Brilliance-gfx1100`；§383 = `c0007201`、§384 = `6f4b5ba8`、§384-F = `1361ca58`、HANDOVER 收口 = `ae1bd935`）。
 - 本轮新 commit：`cabaf5f1`（§375）+ `6e8bce07`（§376）+ `6127358b`（§377 census + 杠杆报告）+ `6d7ffd63`（HANDOVER §0）+ `37db4140`（§378 L2 判负）+ `280c913d`（§379 L3 判负）+ `b0fa5b9d`（§380 P2 收口）+ `49a68e0b`（HANDOVER 收口更新）+ `18957424`（docs 搬移）+ `38162424`（§377-380 干净重写）+ `fea2e064`（§381 router 判负 + --perfrtp）+ `317832a5`（HANDOVER §381 收口）+ `d9e73502`（§382 --perfgdn + Windows gdn builder hipMemcpy 修复）+ `c0007201`（§383 t4036 对账 + 撤回 e2e 归因）+ `6f4b5ba8`（§384 审计）+ `a319bcf5`（HANDOVER §384）+ `1361ca58`（§384-F 收口实测）+ `ae1bd935`（HANDOVER 收口）+ `17fe9d67`（§385 C3-1 判负）+ `2a743c61`（§386 Crimson 源码彻查双探针）+ `0be6610a`（HANDOVER §387 收口）+ `ca40dde3`（§388 残差② AHEAD 判负 + HANDOVER §388 收口）+ **§387 docs 补落 = 本 commit**（§387 首次 append 撞 `[IO.File]` cwd bug 未落盘、`0be6610a` 只动 HANDOVER，本次补落 docs）。
@@ -128,7 +130,7 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 §370 C8 接受率线结案 · §371 三线扫描收口 + §371 补三探针 · §372 ngram 读池低优先 · §373 KACQ 判负 ·
 §375 crimson §7 三项收口（B v2 靶=无 / mHC caveat / fused2h 机制全有）· §376 hc 线判负归档 · §377 gemm_nt_q census + 靶锁 L2 ·
 §378 L2 trellis 移植判负 · §379 L3 route-down 融合判负 · §380 P2 折叠行收口（格式错配非 bug）· §381 router 本体 --perfrtp 判负 ·
-§382 gdn --perfgdn 阶段分解判负 · §383 lcz t4036 全文对账（判决重整）· §384 定制回退审计 + F 收口实测 · §385 C3-1 判负 · §386 Crimson 源码彻查 · §387 MTP A/B 判负 · §388 AHEAD 判负 · §389–§391 上游/B v2 核证 · §392 plasm 调研 · §393 head screen 判负 · §394 三查收线 · §395 离线静态门禁 · §396 hot-swap 可行性评估 · §397 hot-swap 上线（最新）。
+§382 gdn --perfgdn 阶段分解判负 · §383 lcz t4036 全文对账（判决重整）· §384 定制回退审计 + F 收口实测 · §385 C3-1 判负 · §386 Crimson 源码彻查 · §387 MTP A/B 判负 · §388 AHEAD 判负 · §389–§391 上游/B v2 核证 · §392 plasm 调研 · §393 head screen 判负 · §394 三查收线 · §395 离线静态门禁 · §396 hot-swap 可行性评估 · §397 hot-swap 上线 · §398 hot-swap 积木粒度（band/domain/row + restore，最新）。
 定位：`Select-String -Pattern '^## §3'`（新节用 `## §NNN` 格式）。
 
 ## 5. 开放队列（§323 逐条复核后的真实状态）

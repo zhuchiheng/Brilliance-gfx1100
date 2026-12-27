@@ -775,8 +775,8 @@ private:
     std::string check(const std::string& text, const std::string& origin, FleetConfig* out);
     /* Warm-only reload refuses changes that would evict a resident model. */
     std::string reload(bool warm_only = false, json* report = nullptr);
-    /* Brilliance: hot-swap one op's kernel plugin on every loaded engine. */
-    std::string hot_swap_fleet(const std::string& op, const std::string& plugin, json* report);
+    /* Brilliance: one hot-swap request on every loaded engine (Engine::HotSwapRequest). */
+    std::string hot_swap_fleet(const Engine::HotSwapRequest& req, json* report);
     void   stop_all();
     void   add_routes();
     /* Whether `q`'s caller may reach the fleet's admin routes: everyone who pays the api key, or
@@ -4084,20 +4084,20 @@ std::string Fleet::reload(bool warm_only, json* report) {
     return "";
 }
 
-std::string Fleet::hot_swap_fleet(const std::string& op, const std::string& plugin, json* report) {
+std::string Fleet::hot_swap_fleet(const Engine::HotSwapRequest& req, json* report) {
     json rep = json::object();
     std::string first_refusal;
     for (auto& mp : models_) {
         Model& m = *mp;
         if (!m.engine || !m.resident || m.parked) continue;
         std::string what;
-        const std::string why = m.engine->hot_swap(op, plugin, &what, 60000);
+        const std::string why = m.engine->hot_swap(req, &what, 60000);
         if (why.empty()) {
-            RAD_INFO("model %s: hot-swapped %s -> %s (%s)", m.entry.name.c_str(), op.c_str(), plugin.c_str(), what.c_str());
-            rep[m.entry.name] = json({ { "action", "hot-swapped" }, { "op", op }, { "plugin", plugin }, { "what", what } });
+            RAD_INFO("model %s: hot-swapped %s (%s)", m.entry.name.c_str(), req.op.c_str(), what.c_str());
+            rep[m.entry.name] = json({ { "action", "hot-swapped" }, { "op", req.op }, { "what", what } });
         } else {
-            RAD_INFO("model %s: hot-swap %s -> %s refused: %s", m.entry.name.c_str(), op.c_str(), plugin.c_str(), why.c_str());
-            rep[m.entry.name] = json({ { "action", "refused" }, { "op", op }, { "plugin", plugin }, { "why", why } });
+            RAD_INFO("model %s: hot-swap %s refused: %s", m.entry.name.c_str(), req.op.c_str(), why.c_str());
+            rep[m.entry.name] = json({ { "action", "refused" }, { "op", req.op }, { "why", why } });
             if (first_refusal.empty()) first_refusal = why;
         }
     }
@@ -4759,20 +4759,81 @@ void Fleet::add_routes() {
         return ok(*out);
     });
 
-    /* Brilliance: hot-swap one op's kernel plugin at runtime. The new plugin's DLL must already
-     * be loaded; the hot-swap switches which rows win for the op. */
+    /* Brilliance: hot-swap one op's kernel choice at runtime, one cell at a time (block granularity).
+     *   POST /admin/hotswap?op=<op>&plugin=<plugin>                        whole table from one plugin
+     *   POST /admin/hotswap?op=<op>&band=<i>&domain=host|device&row=<name> one band's one domain
+     *   POST /admin/hotswap?op=<op>&restore=1                              back to the declare-time table
+     * GET /admin/hotswap?op=<op> lists the band table, candidates and whether a restore is possible. */
+    front_.route("GET", "/admin/hotswap", [this, guard, ok, bad, run_cmd](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        const auto it_op = q.query.find("op");
+        if (it_op == q.query.end()) return bad(q, 400, "need ?op=<op>");
+        const std::string op = it_op->second;
+        auto out = std::make_shared<json>(json::object());
+        const auto r = run_cmd([this, op, out]() -> std::string {
+            for (auto& mp : models_) {
+                Model& m = *mp;
+                if (!m.engine || !m.resident || m.parked) continue;
+                std::vector<Engine::HotSwapBandInfo> bands;
+                std::vector<Engine::HotSwapCandidateInfo> cands;
+                bool snap = false;
+                if (!m.engine->hot_swap_describe(op, &bands, &cands, &snap)) continue;
+                json bj = json::array();
+                for (auto& b : bands)
+                    bj.push_back(json({ { "hi", b.hi }, { "span", b.span },
+                                        { "host_row", b.host_row }, { "host_plugin", b.host_plugin },
+                                        { "device_row", b.device_row }, { "device_plugin", b.device_plugin } }));
+                json cj = json::array();
+                for (auto& c : cands)
+                    cj.push_back(json({ { "name", c.name }, { "plugin", c.plugin },
+                                        { "domain", c.domain == RAD_DOMAIN_HOST ? "host" : "device" } }));
+                (*out)["model"] = m.entry.name;
+                (*out)["op"] = op;
+                (*out)["bands"] = bj;
+                (*out)["candidates"] = cj;
+                (*out)["has_snapshot"] = snap;
+                return std::string();
+            }
+            return "op '" + op + "' is not in any resident model";
+        }, 30000);
+        if (!r.first) return bad(q, 503, "describe still running after 30s (see the log)");
+        if (!r.second.empty()) return bad(q, 400, r.second);
+        return ok(*out);
+    });
     front_.route("POST", "/admin/hotswap", [this, guard, ok, bad, run_cmd](const server::HttpRequest& q) {
         if (auto g = guard(q)) return *g;
         const auto it_op = q.query.find("op");
-        const auto it_pl = q.query.find("plugin");
-        if (it_op == q.query.end() || it_pl == q.query.end())
-            return bad(q, 400, "need ?op=<op>&plugin=<plugin>");
-        const std::string op = it_op->second, plugin = it_pl->second;
+        if (it_op == q.query.end())
+            return bad(q, 400, "need ?op=<op> (plugin=, or band=&domain=&row=, or restore=1)");
+        Engine::HotSwapRequest req;
+        req.op = it_op->second;
+        if (q.query.find("restore") != q.query.end()) {
+            req.mode = 2;
+        } else if (q.query.find("band") != q.query.end()) {
+            const auto it_b = q.query.find("band"), it_d = q.query.find("domain"), it_r = q.query.find("row");
+            if (it_d == q.query.end() || it_r == q.query.end())
+                return bad(q, 400, "band= needs &domain=host|device and &row=<kernel row name>");
+            char* end = nullptr;
+            const long b = std::strtol(it_b->second.c_str(), &end, 10);
+            if (!end || *end || b < 0) return bad(q, 400, "band= must be a band index");
+            req.band = (int)b;
+            if (it_d->second == "host") req.domain = RAD_DOMAIN_HOST;
+            else if (it_d->second == "device") req.domain = RAD_DOMAIN_DEVICE;
+            else return bad(q, 400, "domain= must be host or device");
+            req.row = it_r->second;
+            req.mode = 1;
+        } else {
+            const auto it_pl = q.query.find("plugin");
+            if (it_pl == q.query.end())
+                return bad(q, 400, "need ?plugin=<plugin>, or ?band=&domain=&row=, or ?restore=1");
+            req.plugin = it_pl->second;
+            req.mode = 0;
+        }
         auto rep = std::make_shared<json>(json::object());
-        const auto r = run_cmd([this, op, plugin, rep] { return hot_swap_fleet(op, plugin, rep.get()); }, 60000);
+        const auto r = run_cmd([this, req, rep] { return hot_swap_fleet(req, rep.get()); }, 60000);
         if (!r.first) return bad(q, 503, "hot-swap still running after 60s (see the log)");
         if (!r.second.empty()) return bad(q, 400, "hot-swap refused: " + r.second);
-        return ok({ { "swapped", op }, { "plugin", plugin } });
+        return ok({ { "op", req.op }, { "mode", req.mode == 2 ? "restore" : (req.mode == 1 ? "band" : "plugin") }, { "models", *rep } });
     });
 }
 

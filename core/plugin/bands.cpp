@@ -191,4 +191,8 @@ std::vector<Band> Registry::build_bands_in(std::string_view plugin, std::string_
     return build_bands(op, ranged_key, lo, hi, base, &combined);
 }
 
+int64_t Registry::row_ranged_div(const KernelRow* row, std::string_view key) const {
+    return ranged_div(row, key);
+}
+
 }  /* namespace rad */

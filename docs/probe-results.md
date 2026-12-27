@@ -22891,3 +22891,28 @@ kernel 初筛不必上 400K：8K 上下文的 ms/step 与 400K 几乎同（15.08
 - `check_domain` 私有 → 加 public validate_op_domain；`fini_instances()` 原先没清 instance_ops_（补上）。
 
 **边界**：hot-swap 只重建 band/issue 表 + 实例；不重做 arena/weights/KV；新 DLL 必须已加载（未实现新的 load_plugin 路径，只做已加载 plugin 间的切换）。
+
+## §398 2026-12-27 下午 hot-swap 积木粒度上线：per band/domain/row + 快照 restore
+
+**触发**：用户 m09250「（原话已脱敏）」→ m09288「工作量可以接受，马上开工，我要能像积木那样来回切」。§397 的 hot-swap 只支持「整张 band 表来自单一 plugin」（切换后回不了 declare 表，只能重启），本段补上 band/domain/row 粒度与快照 restore。
+
+**落地**（branch `exp/hotswap-lego-20261227`，5 files +246/-38）：
+- `Engine::HotSwapRequest{op, plugin, row, band=-1, domain=-1, mode}`：mode 0 = plugin 整表（§397 原路径）；mode 1 = 某一 band 的某一 domain → 指定 row；mode 2 = restore declare 表。
+- `Engine::hot_swap_describe(op, &bands, &cands, &has_snapshot)` + `GET /admin/hotswap?op=`：列 per-band 表（hi/span/host_row/host_plugin/device_row/device_plugin）与 registry 候选行。
+- 快照：首次 swap 前把 `oi.bands` 存 `hot_swap_snapshot_[rank][op]`；mode 2 放回走同一 validate/rollback 流。
+- mode 1：`Geometry g = oi.base; g.set_i(ranged_key, band.hi)`；`Registry::RowFilter` 只接受 `row.info->name == req.row`；`reg_->resolve(op, g, domain, &tr, &only)`；`cand.ranged_div = reg_->row_ranged_div(cand.row, oi.ranged_key)`；改 `nb[band].dom[domain]` 并清 miss。
+- 校验/回滚沿用 §397：`rebind_ops()` → `validate_op_domain()` → 失败 restore() 回旧表并恢复 saved domain。
+- 路由：`POST /admin/hotswap?...&restore=1`；`...&band=<i>&domain=host|device&row=<name>`；`...&plugin=<name>`。
+
+**实测**（PID 58196，8099，qwen4-unc）：
+- GET rope → 1 band (hi=2048)，host `avx_rope`/libavx，device `rope_bf16`/libgeneric，candidates 3，has_snapshot=False。
+- `band=0&domain=device&row=ref_rope` → 400 "does not serve op 'rope' in band 0"（正确拒绝，表未变）。
+- `band=0&domain=host&row=ref_rope` → 200；GET 显示 host_row=`ref_rope`/libref；health ok。
+- `restore=1` → 200；GET 显示回 `avx_rope`/libavx；has_snapshot=true。
+- `gemm_nt_q band=0 device row=gemm_nt_q_iqr` → 400：`'blk.0.ssm_inz.weight' is stored as 'r3dh.iqr.w' ... gemm_nt_q_iqr reads it as 'r3d.iqr.mad.raw.v1'`（weight layout 门禁正确拒绝，无副作用）。
+- `attn_paged band=0 device row=attn_decode_h256_gqa8_bs4_i8` → 400：kv_dtype in {i8}, have i4r（约束门禁正确拒绝）。
+- restore 后 det-check：6/6 同哈希 **782BD37FD282D7C7** / 3821；median decode fixed 520.0 / nonce 520.8 tok/s（与 §397 前 527.3/528.4 同档，未退化）。
+
+**边界**：只换某 op 的 band/issue 表 + 实例；不动 arena/weights/KV；候选 row 必须已加载（未做新 DLL load）；per rank 应用，任一 rank 失败即回滚。
+
+**教训**：per-band 候选必须同时过几何约束与 layout tag 门禁（`check_domain_layout`）——layout 是 claim 时定死的，换布局不同的 kernel 会被拒。

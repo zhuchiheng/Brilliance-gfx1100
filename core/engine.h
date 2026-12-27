@@ -311,12 +311,40 @@ public:
     std::string retune_check(const Config& next) const;
     std::string retune(const Config& next, std::string* what, int64_t wait_ms);
 
-    /* Brilliance: hot-swap one op's kernel plugin at runtime. The new plugin's DLL must already
-     * be loaded (its rows in the registry); the hot-swap switches which rows win for the op.
-     * Does NOT redo arena / weights / KV. The job is posted to the step loop and drained at the
-     * next idle point; `wait_ms < 0` posts and returns, >= 0 waits for completion. */
+    /* Brilliance: hot-swap one op's kernel choice at runtime. Does NOT redo arena / weights / KV.
+     * The job is posted to the step loop and drained at the next idle point; `wait_ms < 0` posts
+     * and returns, >= 0 waits for completion.
+     *   mode 0 -- the op's whole band table from one plugin (its rows are already in the registry);
+     *   mode 1 -- one band's one domain (RAD_DOMAIN_HOST / RAD_DOMAIN_DEVICE) -> the named kernel
+     *             row `row` (KernelRow::info->name), band index as in hot_swap_describe();
+     *   mode 2 -- restore the declare-time band table captured before the op's first swap. */
+    struct HotSwapRequest {
+        std::string op;
+        std::string plugin;
+        std::string row;
+        int         band = -1;
+        int         domain = -1;
+        int         mode = 0;
+    };
+    std::string hot_swap(const HotSwapRequest& req, std::string* what, int64_t wait_ms);
     std::string hot_swap(const std::string& op, const std::string& plugin,
                          std::string* what, int64_t wait_ms);
+    /* One band of an op's table (its resolved rows per domain). */
+    struct HotSwapBandInfo {
+        int64_t     hi = 0;
+        std::string span;
+        std::string host_row, host_plugin;
+        std::string device_row, device_plugin;
+    };
+    struct HotSwapCandidateInfo {
+        std::string name, plugin;
+        int         domain = 0;
+    };
+    /* Read-only: the band table of `op` on rank 0 plus the candidate rows of the op from the
+     * registry, or false when the op is not in the program. `has_snapshot` says whether the
+     * declare-time table has been captured (a restore would succeed). */
+    bool hot_swap_describe(const std::string& op, std::vector<HotSwapBandInfo>* bands,
+                           std::vector<HotSwapCandidateInfo>* candidates, bool* has_snapshot);
 
     /* --proceed-with-incompatible-configuration's banner (diag::unsupported_banner) on W lines;
      * main prints it before anything else, so it heads the log. */
@@ -1596,11 +1624,13 @@ private:
     /* Brilliance: a hot-swap job waiting for the step loop's next idle point, where hot_swap_service
      * rebuilds one op's band table. Guarded by hot_swap_mu_; `state` 0 posted, 1 taken, 2 done. */
     struct HotSwapJob {
-        std::string op;        /* the op to swap */
-        std::string plugin;    /* the new plugin to use (e.g., "libr3d_v2") */
+        HotSwapRequest req;
         int         state = 0;
         std::string what, err;
     };
+    /* The declare-time band table of every swapped op, per rank (taken before the op's first
+     * swap). hot_swap mode 2 puts it back. */
+    std::vector<std::map<std::string, std::vector<Band>>> hot_swap_snapshot_;
     std::mutex                  hot_swap_mu_;
     std::condition_variable     hot_swap_cv_;
     std::shared_ptr<HotSwapJob> hot_swap_job_;
