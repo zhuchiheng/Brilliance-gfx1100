@@ -1,6 +1,7 @@
 # HANDOVER — Radiance/Brilliance gfx1100 + Qwen4-35B-A3B
 
 截至 2026-12-27 中午。git main（已推 origin；文档同步另计）。docs/probe-results.md 到 **§398**（§398 hot-swap 积木粒度（per band/domain/row + 快照 restore）+ §397 hot-swap kernel 上线（引擎热换 kernel，不重启）+ §396 hot-swap 评估 + §395 离线静态门禁落地（plasm amdgpu.py --strict，libr3d 116 obj 全过）+ 含 F 收口实测 + C3-1 判负 + Crimson 源码彻查双探针 + MTP drafter A/B 判负 + 残差② AHEAD 移植判负 + §389 B v2 源码核证 + §390/§391 t4036 对账与 2.13.0 判决 + §392 plasm 全仓调研归口 + §393 head screen 探针判负 + §394 三项可行性核对全关 → 单流 decode 收线）。
+**下一阶段 TODO（prefill / 多序列吞吐 / 稳定性）= `docs/TODO.md`**（2026-12-27 用户 m09698 定）。
 本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs/probe-results.md`（§1–§398）
 与 `AGENTS.md`（工作约定/铁律）。先读 AGENTS.md，再读本文件，再按需跳 §。（§1–§398）
 **四引擎深挖报告** = `docs/four-engine-deep-dive-20261223.md`（rdna3-fusions / Clifford qwen4-radeon-500 /
@@ -42,8 +43,13 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 - **(c) KACQ/OwnDispatch → 负**（§373）。① chained 派发开着不了：`core/device/aql.cpp:187-189` 只链名字带 `r4dchain` 的 kernel（libr4d/gfx1201 命名），我们 libr3d 不带 → `chained=false`。② **C1 已判死派发线**（docs:19440）：715 launches/step、AQL 直提交 0.53 µs/op、graph replay 上界只省 0.4%；chaining 比 graph replay 更弱 → 省 ≤0.4%。③ kfdq 三件 gain 对单卡单序列 N/A（闲卡功耗是双卡的；GPU_MAX_HW_QUEUES 跨序列并行而生产 `max_num_seqs=1`）。④ §371 补搅混了两件正交事：2129 libavx op 是 **CPU 侧 host 串行 op**（电源计划 2.47× 量的东西），不归 GPU 派发管；它的杠杆在「② kernel 中成本」线。
 - **(b) DFlash2 prefix head → 负**（§374）。代码分析确认 drafter head 是**独立 GEMM**（`rad_block_dflash2_ktq.h:1792` 的 `dhead.step_logits` 调用 `w.dlog`/`w.dlog_pre`，非共享主模型 `logits_gemm`）。patch 机制：`RAD_DF2_HEAD_ROWS` 环境变量控制 prefix plane 行数（cap），`dflash_cap_lo()` (scheduler.cpp:37) static init；emit gate (scheduler.cpp:5600) 跟踪 `df2_last_high`；block query seed (scheduler.cpp:6545-6557) 判 `head_full`。cap=131072 时 N 维度从 248320 降到 131072（省约 47%）。**A/B 实测**（400K context, 256 gen, 3 runs/arm, temp=0）：Arm A (cap=0, 功能关闭) median 15.91 ms/step, 196.3 tok/s；Arm B (cap=131072) median 15.94 ms/step, 195.9 tok/s。**|delta|=0.2% < 3% → 判负。** drafter head GEMM 在 decode step 总耗时中占比太小，不是瓶颈。实验脚本 = `E:\software\radiance-qwen4\tmp-df2-head-ab.ps1`，日志 = `E:\software\radiance-qwen4\df2-head-ab.log`。
 
-### 下一步方向
-**moe/gemm + router 家族全收口**（§377-§381：census → L2 判负 → L3 判负 → P2 收口 → router 本体判负）；gdn 判负（§382）；**t4036 全账闭（§383 对账 + §385 C3-1 判负）**；**§386 Crimson 源码彻查 = 差距机制定量**（小 M 延迟区 + drafter，残差 1.49×→1.24×）。所有已知开放线索清零，下一步 = 用户定新方向。**parked 清单**（§380，router 已清账；6/7 = §386 新增）：
+### 下一步方向（已定：`docs/TODO.md`，2026-12-27）
+**新方向 = prefill / 多序列吞吐 / 稳定性（用户 m09698）**，可勾选清单在 `docs/TODO.md`
+（A 多序列吞吐 / B prefill / C 稳定性；建议顺序 A1→A3、B1 平行、C1 后台）。
+A 线依据 = lcz t4072（max-num-seqs 8 → 聚合 ~1,600 tok/s；10/12 死因 draft_head 双布局）；
+B 线唯一没解释的桶 = §342「其余 23s@43%」；C 线 = C1 soak / C2 hot-swap soak / C3 fuzz。
+
+**moe/gemm + router 家族全收口**（§377-§381：census → L2 判负 → L3 判负 → P2 收口 → router 本体判负）；gdn 判负（§382）；**t4036 全账闭（§383 对账 + §385 C3-1 判负）**；**§386 Crimson 源码彻查 = 差距机制定量**（小 M 延迟区 + drafter，残差 1.49×→1.24×）。所有已知开放线索清零；下一阶段方向已定 = `docs/TODO.md`（2026-12-27 用户 m09698）。**parked 清单**（§380，router 已清账；6/7 = §386 新增）：
 1. ~~**router 本体**~~ → **§381 判负**（--perfrtp 探针：fused ≈ GEMM-alone，非 GEMM 攻击面 ≤0.09%，GEMM 已到 1 MB 权重读带宽地板；2.6% 族份额是 profiled 口径非可攻 kernel 时间）。
 2. halo_m16 批逐 op ablate（需重编；census 显示 idx=18 占批 43.8%，plain i8 高效，预期有限）。
 3. gated 双发射融合（1-2% 级，与 P2 同一刀）。
@@ -52,7 +58,7 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 6. ~~**MTP drafter A/B**~~ → **§387 判负**（本机 256K 全驻留 A/B：MTP 104.6 vs DFlash2 202.8 tok/s = 输 1.94×；ms/step 几乎相等 15.89 vs 15.39 → 缺口全在 acceptance length 21.7% vs 36.5%。DFlash2 head 已是我们最佳，残差① drafter 选型判负关闭）。
 7. ~~**专家 matvec 激活驻留行走 concept port**~~ → **§388 判负**（PD prefetch-depth 探针：生产 decode M=1 时 pd=1 已最好 318.6 GB/s，加深 pd=2/4 反降 274.5/260.1——wide_k KW=4 短 walk（4 K-block）深度 1 已覆盖，AHEAD 无收益；M≥4 长 walk（KW=1）pd=2 升到 820 但非生产 decode 区。残差② = trellis-mad 解码地板（§385）+ 短 walk 低占用，非可移植 prefetch 杠杆）。
 
-下一步 = 新方向待用户定。判据惯例不变：≥3% 移植 / <3% 判负（门槛 1% ≈ 0.165 ms/step，225.3 tok/s 基线）。**不同 codebase = concept port + re-measure，非 cherry-pick**（docs:21840）。**本轮教训（§378/§379 核心）**：Strata 的大宣称（−42%）不迁移——他们的 baseline 是 scalar（down 也 trellis + 全 fused），我们已是 decode→WMMA 且 trellis 指令底是硬地板；对表移植前先查「我们的 baseline 是不是已在同一档」。
+下一步 = **`docs/TODO.md`（已定：prefill / 多序列吞吐 / 稳定性）**。判据惯例不变：≥3% 移植 / <3% 判负（门槛 1% ≈ 0.165 ms/step，225.3 tok/s 基线）。**不同 codebase = concept port + re-measure，非 cherry-pick**（docs:21840）。**本轮教训（§378/§379 核心）**：Strata 的大宣称（−42%）不迁移——他们的 baseline 是 scalar（down 也 trellis + 全 fused），我们已是 decode→WMMA 且 trellis 指令底是硬地板；对表移植前先查「我们的 baseline 是不是已在同一档」。
 
 ### 生产现状速查
 - 引擎 **PID 58196**（12-27 15:44 §398 hot-swap lego 编排重建后拉起；det-check 6/6 同哈希 782BD37FD282D7C7），端口 **8099**，`/health` = `{"qwen4-unc":"resident"}`，`/version` = **2.12.0**，max_model_len 409600，`max_num_seqs=1`，yaml = `E:\software\radiance-qwen4\qwen4-unc.dflash2.yaml`，`RAD_DF2_HEAD_ROWS=0`（patch 功能关闭，生产基线）。

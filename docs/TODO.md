@@ -1,0 +1,60 @@
+# TODO — prefill / 多序列吞吐 / 稳定性
+
+2026-12-27，用户 m09698 定的下一阶段方向（§398 单流 decode 收线之后）。
+三组可勾选候选；判据不变：≥3% 移植/保留，<3% 判负；一切先测后算（铁律一），
+引用数字前先查 `docs/probe-results.md` 的最新权威节。
+
+## A. 多序列吞吐 · 第一优先（最大未知数，完全没测过）
+
+依据：lcz t4072（同卡同模型 2.10.1）：max-num-seqs 8 → 8×14K 聚合 **~1,600 tok/s**
+（单流 463–470 → 8 路每路 221）；10/12 启动失败，死因是 `dflash.draft_head.weight`
+被 `gemm_nt_q_w2a8_halo` 与 `gemm_nt_q_w2a8_tiled` 两种布局同时要求（不是显存）。
+生产现在 `max_num_seqs=1`。
+
+- [ ] **A1 门槛 smoke**：`max-num-seqs: 2` + ctx 16K/32K，两条并发请求 → 能不能起、能不能跑。
+      顺带看 verify 行数 `max_seqs×(spec+1)` 的 row/band 覆盖（8 流 = 64 行）。
+- [ ] **A2 KV / 内存预算**：`kv-streaming: 409600` 是总量（`/stats` kv_tokens_total 409688），
+      N 条要按 N 分；`checkpoint-slots: 32` 是否 per-seq。先看 host RAM 余量：
+      28 GB / RSS 26.9 GiB 已经很紧。
+- [ ] **A3 吞吐阶梯**：1/2/4/8 × 14K prompt + 400 gen → 每路 tok/s、聚合 tok/s、ms/step、acc；
+      与 t4072（463–470 → ~1600）对表。
+- [ ] **A4 上限**：试 10/12 复现 draft-head 双布局；若撞墙，用 §398 的 band/domain/row 热换
+      选另一条 row；仍不行就定 cap。
+- [ ] **A5 正确性**：多序列下 NIAH / det-check；Strata 的 135168 槽 top-k 窗 bug 单流没载体，
+      多流要重看（另 C5）。
+
+## B. Prefill · 第二优先（只有一处还没测）
+
+现状：真冷 5,005 tok/s / 0.20 ms/tok（348,861 tok / 69.7 s，§316）；热 TTFT 0.42–0.54 s
+与长度无关。§342 的 69.7 s 分解：专家 15–16.5 s@827 GB/s、QSA 29 s@roofline、
+其余 23 s@43% —— 后者是唯一没解释的桶。
+
+- [ ] **B1 重做一次 post-2.12 真冷 prefill 的 op profile**。门槛：最大桶 ≥3% 才动手。
+- [ ] **B2 chunk 大小 / 读放大**：当前 chunk 2048，试 4096/8192（看 VRAM headroom 256 MiB
+      允不允许），量真冷 pps + TTFT。
+- [ ] **B3 钉协议**：novel prefix + 钉死尾（`ttft_truecold2.py`），3 发中位，
+      同时报 cold pps / hot TTFT。
+- 已判死不重开：QSA exact-score 线程核（§341）、prefill 配置层（§316）。
+
+## C. 稳定性 · 贯穿，不占主序
+
+- [ ] **C1 基线 soak**：100–200 条 400K 请求，采 `/stats`（RSS、kv_util、prefix_evictions、
+      ckpt_refused、in_flight）+ 步时分布，看泄漏/漂移。
+- [ ] **C2 hot-swap soak**：swap → restore 反复 50–100 次，det-check 仍
+      `782BD37FD282D7C7`/3821，内存不涨。
+- [ ] **C3 坏请求 fuzz**：`/admin/hotswap` 非法 band/domain/row、无快照 restore →
+      400 且状态不变。
+- [ ] **C4 回归门**：det-check 双臂 6/6 + kbench 417/417 + 400K exp29 pinned 5 发。
+- [ ] **C5 观察名单**（现在 N/A，多序列后可能有载体）：Strata top-k 135168 窗 bug、
+      KV switch park 65,536 崩溃、llama.cpp hipGraphExecUpdate 泄漏 #35807。
+- [ ] **C6 恢复**：8099 挂了现在只有 schtasks 重启脚本、没有自动 watchdog ——
+      要不要加一个（health 轮询 + 脚本重启）。
+
+## 建议顺序
+
+1. A1 → A3（最大收益，一天内能出数）
+2. B1 平行（一次 400K profile 就够）
+3. C1 挂后台
+
+另：plasm 的 b8 形状（权重一次读喂 8 token）在单流 M=1 用不上；
+若 A 线把 M 拉到 8，可回头对一次表（§392）。
