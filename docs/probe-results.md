@@ -22711,3 +22711,45 @@ docs:§359（L22484-22487）· §383 · §384-F · §385（L22557）· `E:\softw
 **结论**：B v2 的 K 分片（S=16）+ down 跨行复用（grid 无 rows 因子、每权重字节每 launch 只读一次、重读因子=1）+ 部分和 upmix 内归约——三件结构都在源码里。「单 grid 192 block」是原 B v2 融合布局，我们是分解式 3 launch（§375/§376 判负融合，gain ≤1.8%）。§383「B v2 已吸收」成立。
 
 **产物锚点**：`r3dh_hc_read.hip:333/414/458/711/713/723-738/770/901/944/955/1071/1204/1478/1487-1492/1560/1764/2085/2101/2118/2141/2173/2177` · docs:§375 · §383 · §388
+
+## §390 2026-12-27 t4036 身份对账 + 残差归因修正：Crimson = 参考源（非胡世杨作品），快数 = 移植后 Radiance，kernel 线挖尽
+
+**触发**：用户三次澄清——① Crimson 不是胡世杨作品（他别处看到觉得不错拿来参考）；② 贴子链接 + 截图 = 胡世杨移植 Crimson 策略到 Radiance 的过程和结果；③ 胡世杨快数 333/343/304@400K、298/298/245@250K、330/298/346@100K、297/299/268@8K = 参考目标。
+
+**身份对账**（README/Cargo/grep 核实）：
+
+- **Crimson** = 独立 **Vulkan/RADV Rust** 引擎（README:10「Linux · Rust · Vulkan」，Cargo.toml v0.2.0 MIT，crates/gpu/build.rs 编 .comp GLSL），模型 = **Unsloth UD-IQ4_XS only**（verify.rs:107「refuses a file whose quantisation is not UD-IQ4_XS」），专家 gate/up=IQ4_XS、down=Q4_K，解码 = mvr_iq4_xs.comp shared-mem LUT（MVR_LUT=1，16 项表）。README 自报 285-323 tok/s @128K/256K all-experts-in-VRAM high-clocks。**≠ Radiance ≠ 我们 Brilliance fork**。research/04:530 Crimson 引「radiance's chunked GDN kernels」(Apache-2.0) = 借 radiance kernel 但自身独立引擎。
+- **Radiance**（我们 = Brilliance gfx1100 fork）= ROCm/HIP/C++，模型 = davetha **IQ4R-V4 trellis-mad**。
+- t4036（topic 4036，胡世杨 2026-12-20《把 Crimson 的单流速度移植进 Radiance》）= 把 Crimson 的**实现/指令/数据流方法**移植进 Radiance，保留 IQ4R-V4 上下文/并发/权重（**不换量化**）。Crimson 是源（快，IQ4_XS），Radiance 是靶（慢，IQ4R-V4）。
+
+**移植账（topic 4036 全文）**：Radiance 2.9.0 = 204/175/169.5 tok/s @4K/16K/250K；Crimson = 291/306/252.5；**B v2（hc 融合）后 = 213/196/179.8**。5 借鉴点：hc 融合（B v2，**已吸收 +4.6-11.7%**，§389 核证 K 分片 S=16 + down 跨行复用确在 r3dh_hc_read.hip）/ IQR 布局预打包（C v1/C v2 判负，更慢）/ **C3（IQR 309 指令重写 + 整窗复用）= 唯一未做硬件**。真因（topic 4036）= target 每行计算方式（IQR 309 指令 computed-trellis 解码），**不是 MTP**（只解释每轮产出 1.29×@65K/1.42×@250K）。
+
+**残差归因收口**：① drafter（§387 判负，DFlash2 胜 1.94×）② AHEAD/deeper-prefetch（§388 判负，M=1 dot path 318 GB/s = trellis-mad 地板）③ C3（§385 C3-1 判负，309 指令环 = trellis 下限，unroll2 反向 +57%）。**MoE/gemm kernel 线挖尽。**
+
+**快数定位**：用户给的 300-340（截图 decode 215-301，峰值 301@row385）= 移植后 Radiance，**高于 B v2 179.8、跨上下文几乎平**（333@400K≈297@8K）→ 不匹配任何已知档，最可能是 dflash2 重复性高场景（reply：「dflash2 只对重复性高场景有效」）或 Radiance 2.10.1/2.13.0 新口径。我们 203.7（live corpus acc 36.3%）/ 249-260（最优语料）= 落同卡同模型生态 **140-340 带内**（docs:20343），**不落后**；带顶 300-340 靠**接受率**（drafter/语料），非 kernel。
+
+**产物锚点**：Crimson/README.md:10/26-40 · Crimson/Cargo.toml:8 · Crimson/crates/model/src/verify.rs:107 · Crimson/kernels/mvr_iq4_xs.comp · Crimson/research/04-external-references.md:530 · lcz-cache/topics/4036-1224.txt · docs:§385 · §387 · §388 · §389 · §266 · docs:20343
+
+## §391 2026-12-27 上游 2.13.0/RDNA3 集成判决 + trellis→w4a8 重编码判负（§287 C2 复确认）
+
+**触发**：用户问「（原话已脱敏）」+「尝试 trellis→w4a8 重编码」。
+
+**① 2.13.0 是什么**：2.13.0 = Radiance 引擎版本（Codeberg StillDeadcode/radiance，tag v2.13.0=fdf733d9，12-23T09:15）。adamczhang/Brilliance（上游 remote，自我定位「（原话已脱敏）」）把它 rebase 进来：`5920b996`「Brilliance 2026.12.24」（release「Radiance 2.13.0 and Memory Management Upgrade」）+ `aef05534`「2026.12.25」。我们 = **v2.12.0**（CMakeLists.txt:4，merge 上游 934612a6=677fc38，12-23）。自我们 merge-base 起上游仅 3 commit（a5154a25 README + 5920b996 + aef05534）。
+
+**② 2.13.0 的 libr3d（RDNA3）增量**：`r3d_gemm_w4a8_skinny.hip`（474 行新，decode GEMM dtype=w4a8、M≤16、read-once-for-all-M）/ `r3dh_hsimd*`（host 侧加载期 IQR trellis 重排，CPU SIMD，非 decode）/ `r3d_logits_verify_bf16.hip`（147 新）/ `r3d_ds41_sparse.hip`（440 改）。**在 R9700/gfx12（RDNA4）验证，无一 gfx1100 验证**（docs:21829）。2026.12.25 = hyv4flash（新 arch）+ core/ppc 新子系统 + engine_draft，与 Qwen4 decode 更不沾边。
+
+**③ 判决：对我们容器（IQ4R-V4/gfx1100）不更好**：
+
+- **§353 复核**（213a4d4c，2026-12-24）：w4a8_skinny/logits_verify 生产图**无靶**——我们 dense 投影 = `i8a8h`（int8 激活×int8 权重 + bf16 head scale，**非 w4a8**）、MoE = trellis IQR（非 plain w4a8）。repo-dig 那句「IQ4R codes=RAD_I4→w4a8→落 gemm_nt_q」是错的：RAD_I4→"w4a8" 是 MoE linear 词表，dense linear 在这个容器里是 8-bit。上游自己的 w4a8 部署 = win/profiles/ling-sante-w4a8-*.yaml（2/4 卡/R9700 系），跟我们 IQ4R-V4 配方不同：**他们 dense 走 w4a8，我们走 i8a8h**。
+- **ABI 52→53** 冲掉 fork 40+ 行 → 整包 merge 大动作带风险（同 2.12 那次），换 ~0 gfx1100-decode 收益。docs 判决（§345/§347/§348）：gfx1100 decode 无新件（logits_verify 证伪），唯一 on-path = 3 cherry-pick（config 旗标 / engine_draft 接受率环 / rotated_plain #587），**非那些 RDNA3 新 kernel**。
+
+**④ trellis→w4a8 重编码 = §287 C2 复确认判负**：
+
+- §287（2026-12-20，新写三臂直驱探针 `moe_w4nl_probe.cpp`，生产 decode 几何 NE=256/TK=8、hot0=100 短 run 带）：**同为 4-bit 存储，iqr（trellis-mad）快 w4nl（plain int4 码本 + LDS staging）1.5-2.4×**，M=1..8 全程。Σ：iqr 442.1 µs vs w4nl 817.2 vs i8a8 2878.8。
+- 判负三理由：(a) **不是指令墙是 gather 墙**——iqr S1 M1 有效带宽已打到 287-495 GB/s（gather 形态贴近顶），「mad dot 不是指令墙」，降指令数没用；(b) w4a8 形态（LDS staging + GEMV≤4行 / i8a8 的 16-row 块 15/16 padding）本身更慢；(c) 转码 = 降级（trellis-coded quantization 比普通 int4 网格高效，质量+速度双输，「转 w4nl 是降级」）。
+- libr3d **本来就有** w4a8 MoE kernel（`moe_gemm_w4a8`=r3d_moe_gemm_int.hip:307、`moe_gemm_w4nl`=r3dh_rad_moe_gemm_w4a8i8=r3dh_moe_gemm_q.hip:1980），非缺 kernel 要移植——移植过去反而慢。
+- **修正 m06278 framing**：read-once-for-all-M 我们 moe_iqr_kernel 早有（run-aware：长 run 走 LDS transpose + 8 步 WMMA，每 16-row tile 只解一次权重）；w4a8_skinny 是 dense gemm_nt_q 核，我们 dense=i8a8h 不沾（§353）。
+
+**结论**：上游 2.13.0 RDNA3 集成 = gfx12 验证 + w4a8/bf16 容器导向，对我们 IQ4R-V4/gfx1100 容器无增益；trellis→w4a8 重编码 = §287 C2 判负复确认。**MoE/gemm kernel 线（trellis/moe/gemm/hc/重编码/2.13.0）全部判到地板**，剩开放项 = moe-gemm-levers.md 的 L-nt1（gemm_nt_q halo_m16 批 census，最便宜测量）/ L2（Strata #53-1 q4f_iq_kernel concept port）/ L3（route-down 融合）/ L9（接受率，线外但 tok/step 真杠杆）。
+
+**产物锚点**：CMakeLists.txt:4 · docs:§287(L16328-16377) · §353(L21225-21299) · §345/§347/§348 · §389 · libr3d/r3dh_moe_gemm_iqr.hip:1-35 · libr3d/r3d_moe_gemm_int.hip:307 · libr3d/r3dh_moe_gemm_q.hip:1980 · libr3d/r3d_rows.cpp:3598/3638 · docs/moe-gemm-levers.md · deploy/windows-launchers/probe/moe_w4nl_probe.cpp · docs:21829
