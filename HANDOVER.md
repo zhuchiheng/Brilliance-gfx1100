@@ -1,7 +1,7 @@
 # HANDOVER — Radiance/Brilliance gfx1100 + Qwen4-35B-A3B
 
-截至 2026-12-27 上午。git main（已推 origin；文档同步另计）。docs/probe-results.md 到 **§388**（含 F 收口实测 + C3-1 判负 + Crimson 源码彻查双探针 + MTP drafter A/B 判负 + 残差② AHEAD 移植判负）。
-本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs/probe-results.md`（§1–§388）
+截至 2026-12-27 中午。git main（已推 origin；文档同步另计）。docs/probe-results.md 到 **§392**（含 F 收口实测 + C3-1 判负 + Crimson 源码彻查双探针 + MTP drafter A/B 判负 + 残差② AHEAD 移植判负 + §389 B v2 源码核证 + §390/§391 t4036 对账与 2.13.0 判决 + §392 plasm 全仓调研归口）。
+本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs/probe-results.md`（§1–§392）
 与 `AGENTS.md`（工作约定/铁律）。先读 AGENTS.md，再读本文件，再按需跳 §。
 **四引擎深挖报告** = `docs/four-engine-deep-dive-20261223.md`（rdna3-fusions / Clifford qwen4-radeon-500 /
 SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusions,qwen4-radeon-500-tok-sec,SmallTide,PHOTON}）。
@@ -11,7 +11,9 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2026-12-27 上午，§388 残差② AHEAD 移植判负后）
+## 0. 当前接手点（2026-12-27 中午，§392 plasm 全仓调研归口后）
+
+**§389–§392（最新）**：§389 B v2 源码核证（K 分片 S=16 + down 跨行复用 + upmix 内归约确在 r3dh_hc_read.hip；我们分解式 3 launch = §375/§376 已判负线）。§390 t4036 身份对账（Crimson = 独立 Vulkan 参考源，非胡世杨作品；快数=移植后 Radiance）。§391 上游 2.13.0/RDNA3 集成判决（gfx12 验证、ABI 52→53 冲 fork）+ trellis→w4a8 重编码判负（§287 C2 复确认：iqr 快 w4nl 1.5-2.4×）。§392 plasm（ROCm/plasm）全仓调研 4 回件归口：**可移植新靶 0 个**（decode 纪律 / gfx1100 ISA 对照表 / 离线门禁 = 仅登记；IQ4_XS MoE、HC 3 launch、GDN、router、head_screen 全对表回已判负线或已在树）。**当前进行**：head-screen 子代理在跑（`libr3d/r3d_head_screen.hip` + `deploy/windows-launchers/probe/head_screen_probe.cpp` 未提交，工作树 dirty）——接手中断时先看该子代理的产物/回件。生产：PID 55248 / 8099 / v2.12.0 / RAD_DF2_HEAD_ROWS=0。
 
 **§371 补三探针全部收口**（甲 §372 低优先 / 乙 §374 判负 / 丙 §373 判负）→ **§375/§376 hc 线判负归档** → **§377 转 moe/gemm 线（45.3%）+ census**（ssm_inz trellis 55% > halo_m16 批 plain i8 45%）→ **§378 L2 判负**（Strata #53-1 五件机制全对平，−42% 大头 = 他们 down 也 trellis + 全 fused，我们 down 是 i8 迁不动）→ **§379 L3 判负**（route-down 融合折损后 ~2-2.5% < 3%；P1 他们 −42% 不含融合本身、P2 我们 4 launch/层）→ **§380 P2 折叠行收口**（格式错配非 bug：IQR 专用行 vs 生产纯 int8 共享专家；真折 = 新 kernel，上界 1-2% 贴门槛下沿）。**moe/gemm 线四候选全收口**（L1 closed×2 / L2 判负 / L3 判负 / P2 收口）。**用户选 B 收工**（2026-12-26 21:16）→ 补做 parked#1 **router 本体**（§381）：r3d_selftest 加 `--perfrtp`（生产几何 ne=256/K=2048/tk=8），三段分测 fused / GEMM-alone / topk-alone。**fused ≈ GEMM-alone**（都 ~1.3 µs，M 不变），topk/sort/scatter 折进融合核只 +0.1-0.4 µs；GEMM cold 平于 M = 1 MB 权重读带宽地板（1 MB / 887 GB/s = 1.13 µs ≈ 实测）。对账 docs:22369 生产 b2b 1.30 µs/launch ✓，38 calls/step → 纯 kernel 49 µs/step = 0.30% of 16.47 ms/step；2.6%/1.075ms/2.53ms = profiled 族份额（含等待 + 4.4× 膨胀）非可攻 kernel 时间。**router 本体判负**——§380 parked#1 清账，**moe/gemm + router 家族全收口**。→ **§382 `--perfgdn` gdn 阶段分解**：per-token 83% / per-block 17%，recurrence-bound——per-token o-loop 是 kernel 语义内建串行，判负（附带修 Windows raw-memcpy bug：两个 gdn builder 的 hipMemcpy，libr3d/CMakeLists.txt:339）。→ **§383 lcz t4036（Crimson 单流移植方案）全文对账**：B v2 hc 融合**已吸收**进生产核（fold-write r3d_rows.cpp:5283/5289 + hcf_dsum_kernel:1478 + PREB:1557/2141 + grid 无 rows 因子 :901-:1764）；C v1/C v2 = 同类判负库内已有（§378 对平、§49/§50 208 条/unit 地板）；整窗复用已在核内（docs:21306/21362）；唯一未做件 = C3-1 逐位指令重写（**parked**，他自己也没做出）。同时撤回 12-27 e2e 报告归因：103 tok/s = Windows 冷单发口径，与他 Linux/RADV 热均值 252.5 不可比；「差距大头在 drafter、移植 DFlash2 进 Crimson」作废（他实测 MTP 只值 1.29-1.42×，主因 = target 每行 1.45× = IQR 指令数）。下一步新方向待用户定。**§384 定制回退审计**（git 全史 review，用户令「（原话已脱敏）」）：无活回退——合入定制 = 实测收益 / bitwise-flat / gated-OFF 且 OFF 路径 ns 级（w8a16h flag-OFF 哈希门禁原文「byte-identical default path」；df2 prefix-head emit gate 每 token 一次整数比较；i8v knobs 默认=旧常量）；史上唯一被协议抓住的真回退 = §127 qsa split（8K 看不见 400K +26%），已恢复。→ **§384-F 收口实测**（用户令「（原话已脱敏）」，生产引擎无重启）：det-check 6/6 同哈希 `782BD37FD282D7C7`/3821 = **§326 官方门禁逐字节一致**（四 det-out 文件 sha256 `a38106d7b087981d`，跨 w8a16h 合并 + df2 patch + 引擎重启稳定）；exp29 400K MEDIAN **15.71 ms/step = 全系列最低**（历史带 12-23/12-24/12-26 = 15.98/15.93/15.87；tok/s 203.7 全为语料漂移，acc 36.3%）→ **w8a16h OFF 臂无隐性回退，判决段残留不确定性清零**。
 

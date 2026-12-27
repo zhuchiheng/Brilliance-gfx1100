@@ -22753,3 +22753,31 @@ docs:§359（L22484-22487）· §383 · §384-F · §385（L22557）· `E:\softw
 **结论**：上游 2.13.0 RDNA3 集成 = gfx12 验证 + w4a8/bf16 容器导向，对我们 IQ4R-V4/gfx1100 容器无增益；trellis→w4a8 重编码 = §287 C2 判负复确认。**MoE/gemm kernel 线（trellis/moe/gemm/hc/重编码/2.13.0）全部判到地板**，剩开放项 = moe-gemm-levers.md 的 L-nt1（gemm_nt_q halo_m16 批 census，最便宜测量）/ L2（Strata #53-1 q4f_iq_kernel concept port）/ L3（route-down 融合）/ L9（接受率，线外但 tok/step 真杠杆）。
 
 **产物锚点**：CMakeLists.txt:4 · docs:§287(L16328-16377) · §353(L21225-21299) · §345/§347/§348 · §389 · libr3d/r3dh_moe_gemm_iqr.hip:1-35 · libr3d/r3d_moe_gemm_int.hip:307 · libr3d/r3dh_moe_gemm_q.hip:1980 · libr3d/r3d_rows.cpp:3598/3638 · docs/moe-gemm-levers.md · deploy/windows-launchers/probe/moe_w4nl_probe.cpp · docs:21829
+
+## §392 2026-12-27 plasm（ROCm/plasm）全仓调研收口：decode 纪律 / gfx1100 ISA 对照表 / 离线门禁——对表后无新靶
+
+**触发**：2026-12-27 用户令「（原话已脱敏）」。克隆 `ROCm/plasm` 至 `E:\software\_plasm_scan`（HEAD f3c8992，另有相同内容的 `plasm/` 子目录）。plasm = AMD 手写 AMDGPU ISA 汇编实验场（GFX9–GFX12/1151）+ 自研 Python 生成器（gen_pf.py / gen_dec.py）+ 裸 KFD runtime；**不是 HIP C++ 路线**（我们 libr3d 是 .hip）。他们的 qwen4 引擎跑 IQ2_XS / Q4_K_M 全幅，不是我们的 UD-IQ4_XS 稀疏（372 专家、128 active），几何不可比。
+五个只读子代理并行读：plasm-kernels / plasm-gemm-moe / plasm-serving / plasm-spec-host 回件；plasm-gfx1100 审计因 AUTH 失败未回。
+
+**四份回件的可迁移料（都只是「手法」，逐条对表后不构成新靶）**
+
+1. **decode 纪律（plasm-kernels）**——最值钱的不是指令而是形状与预算：
+   - IQ4_XS MoE：nibble→16 项 LUT 驻一个 VGPR（lanes0..15）、`ds_bpermute` 查表；每 32-elem 子块 8×`v_dot4`→1 i32→1 cvt+3 fma；8 lane/SB（sb=lane>>3, l=lane&7），一个 wave32 一趟吃 4 SB=1024 elem，**K=2048 只 2 次迭代**；`_r4` = R=4 rows/WG，grid=n_uniq*128*32，**48 VGPR / 0 LDS**；`_b8_sr` = 权重单读喂 8 token + SwiGLU + Q8_1 量化内联（自称消灭 40 次 quant dispatch + 40 barrier）；`_fast` = VOPD 双发（gfx1100 上被拆平）。
+   - HC 他们**也是 3 个 launch**（down → up_mix → comb_norm）：`k_hc_up_mix_b8`（B=8×4stream，48 VGPR，3328B LDS，2 barrier，W_up 一次 b128 后 lo_q8 全走 LDS）、`k_hc_comb_norm`（combine + 下一层 grouped RMSNorm + inline Q8_1，8 个 res 值驻 v24..v31）、RDNA3.5 原生版 `dec_hc_norm.s` 用 permlanex16+DPP（全文件 1 个 barrier）。
+   - GDN：`k_delta128_b8_fast` 256 WG×32thr、0 LDS 0 barrier、S 全驻 v64..255；`_sparse` 每序列只写 2 个 state slot（t=3 检查点 + 终态，anchor replay），他们实测 −0.54 ms/step；prefill `pf_gdn_scan.s` 是 gfx1100 原生汇编（64WG×64thr，LDS 20736B，状态 64KiB 驻 v128..255，全 kernel 2 个 barrier）。
+   - router：零 barrier top8（1 wave32/token，VGPR DPP max 链）、`k_router_dedup_b8` 把 router+去重融成单 launch（256thr，24 VGPR，256B LDS，位掩码无内层循环）。
+   - GEMV：`k_gemv_q4_0_b8_fast` block_x=64（2 wave32），64 lane×一个 Q4_0 块(32elem)=2048 elem/iter → **K=2048 时 K 循环 0 次**；grid=M*64；权重一次读喂 8 token；48 VGPR / 64B LDS / 末尾 1 barrier；12 VALU/32elem/token；**act 全是 Q8_1 平面（40B/32elem），没有 f32 act 参与 dot**。
+   - **ISA 对照表** `arch/gfx1100/translate/isa-map.tsv`（56 行，逐条带 LLVM 行号）：`v_dot4_i32_i8` 同 opcode 0x16（我们 `r3dh_moe_gemm_iqr.hip:194,209` 已用 `__builtin_amdgcn_sudot4`）；`ds_bpermute`、DPP(row_xmask/quad_perm)、permlanex16 都有；**没有 fp8 WMMA**（v_wmma fp8 / v_cvt_pk_fp8_f32 无等价）；`v_wmma_i32_16x16x16_iu8` 布局不同需手改（gfx11 w32 A/B=4VGPR）；`v_dual_*`(VOPD) 受限；ttmp9 无；`s_load_b96` 拆 b64+b32；global offset 24-bit→13-bit；gfx1100 另要 `s_waitcnt_depctr`（transcendental 后）与 `s_delay_alu`。注：gfx1030 是 RDNA2（非 RDNA3），**gfx1151 才是离 gfx1100 最近的模板**。
+2. **plasm-gemm-moe 对表**：F1 `v_dot4_i32_i8` gfx1100 可用（已核）；F2 OPT-GEMM-04（head screen）**我们已做**（`libr3d/r3d_head_screen.hip:1-4`：小拷贝 + per-(row,vocab) Cauchy-Schwarz 界 + screen→tau/collect/rank + rescore）；他的 68× 松弛、0/1541 违例、verify 头不能上 screen 只 draft 头 —— 与我们 head_screen 的 exactness 论证对照。负面结论：DEAD-05 `LOADCNT` 计未完成 load 总数非到达序 → 混合 L1-hit/HBM-miss 下部分等待可读旧寄存器的间歇性不确定（手写 asm 才踩；我们 C++ 编译器管 vmcnt）；DEAD-06 float atomic split-K 1-ULP 抖动翻 argmax（我们 LDS 升序求和现已确定，背书）；DEAD-04 draft 词表截断→域外 token AL 塌到 1.0；DEAD-10 第三级 LDS 流水线过占用悬崖（52 KiB LDS → 6 WG/CU→4）；DEAD-12 FP8 KV 判负只在 c=1 ctx≤8K（别外推到 400K）；OPT-MOE-03 c=1 静态早退比 persistent work-stealing 快。
+3. **plasm-serving**：三样可抄（低优先基础设施，非 kernel 靶）：HOTSWAP 的 slot/epoch/contract ABI（HIP 下用 hipModuleLoadData 模块级等价，不是 PM4；commit=步界单指针 xchg，contract=kernarg/VGPR/LDS/grid 任何不同就拒收）；in-place profiling 的设计范式（CP 信号→我们换 GPU 内 `s_memrealtime` 环 + 现有 sync 点收割）；**gfx1100 离线门禁**：`toolchain/verify/amdgpu.py --strict` 支持 gfx1100 ELF（静态零非法）、`arch/gfx1100/engines/qwen4ctx/pf_gemm/gen/pfemu.py` 906 行纯 Python gfx11.0 wave32 解释器（解释的是自家生成器受限子集，不是任意 hipcc 输出；可抄规则表 + planted-failure 元测试纪律）。paged_kv / radix_tree / scheduler / http_epoll：c=1 全不适用。
+4. **plasm-spec-host**：读 §2 注意力 / §5 投机 / §7 host / §8 tool 各条——**没有新的可移植项**；他们的 host 模型（≤114 dispatches/step）与我们的 2129 libavx op（CPU 侧）不是一回事；kernargs-in-VRAM (#114) 是裸 KFD/GTT 放置策略，HIP 下不可直接复刻。
+
+**与我们的现状对表（逐条 closing，不重开判负线）**
+
+- IQ4_XS MoE 的指令/形状 → 我们 MoE 线已全部判到地板（§377–§381 + §385 C3-1）；trellis-mad 309 指令环是语义下限，换 LUT-dot4 需换容器+重排（§287 C2 判负：iqr 快 w4nl 1.5–2.4×）。
+- HC 融合 3 launch → §375/§376 已判负归档；他们也是 3 launch（「launch 数不是杠杆」再获背书）。§389 已核 B v2 K 分片/跨行复用都在我们核内。
+- GDN → §382 判负；`RADIANCE_GDN_ANCHOR` 已在 `r3dh_gdn_recurrent_update.hip:80-91`；他们的 `_sparse` 2-of-8 写只作记录。
+- router / head screen → §381 判负；OPT-GEMM-04 已在树（head_screen）。
+- 上游 2.13.0 / RDNA3 集成 → §391 判负（gfx12 验证，w4a8 容器导向）。
+
+**结论**：plasm 全仓调研 4 回件对表完毕，**可移植项 0 个新靶**；留下的只是三类基础设施思路（hot-swap、无损计时、离线门禁），均非「≥3% 收益」线，登记备查。**产物锚点**：`E:\software\_plasm_scan\`（含 ANALYSIS.md）· docs §392 · §375/§376 · §377–§382 · §385 · §389 · §391 · libr3d/r3d_head_screen.hip · libr3d/r3dh_moe_gemm_iqr.hip · libr3d/r3dh_hc_read.hip
