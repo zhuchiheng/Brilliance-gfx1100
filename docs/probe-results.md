@@ -22630,6 +22630,24 @@ docs:§127-§128（L5820-5905）· §180-§183（L9174-9442）· §311（L19454 
 
 docs:§359（L22484-22487）· §383 · §384-F · §385（L22557）· `E:\software\Crimson\{kernels/mvr_iq4_xs.comp, inc/mvr_iq4_xs_walk.glsl, crates/engine/src/moe.rs, crates/engine/src/spec/depth.rs, bench/DFLASH2-FINDINGS.md, bench/PROTOCOL.md, README.md}` · `deploy\windows-launchers\probe\moe_w4nl_probe.cpp` · `E:\software\radiance-qwen4\exp29-ctx256k-1227.log` · `exp29-prod400k-pinned.ps1`
 
+## §387 2026-12-27 MTP drafter A/B：DFlash2 head 胜（1.94×）→ 残差① drafter 选型判负
+
+**背景**：§386 残差归因①（drafter/接受率）= t4036 残差分解里唯一结构性差异——Crimson 用 MTP drafter（他家判负 DFlash2：MTP 245.6-267.9 vs DFlash2 157.8-206.7 @64K），我们生产仍 DFlash2。§386 探针 B 实测我们 DFlash2 @256K = 202.8 tok/s，对 Crimson 252.5 @250K 残差 1.24×。本机复测 = 唯一干净 A/B（同卡同模型同语料，仅换 drafter 容器）。
+
+**A/B 设计**（纯容器/yaml swap，不碰 exe/dll）：`qwen4-unc.mtp-ab.yaml`（= expmtp.yaml + kv-streaming 98304→409600 对齐生产全驻留）vs 生产 `qwen4-unc.dflash2.yaml`，**仅差 model 容器**（mtp 容器 39.80 GB vs df2 容器 40.31 GB）。编排脚本 `mtp-ab-1227.ps1`（停引擎→swap yaml→起→Smoke→exp29 256K pinned tail-1200 5 发取中位→还原 dflash2 + 重起，finally 兜底）。
+
+**结果**（exp29 256K pinned tail-1200，5 发中位，temp=0）：
+
+| drafter | tok/s | ms/step | tok/step | acc |
+|---|---|---|---|---|
+| MTP | 104.6 | 15.89 | 1.66 | 21.7%（draft_n=249 acc_n=54）|
+| **DFlash2** | **202.8** | **15.39** | **3.12** | **36.5%** |
+
+**机制**：ms/step 几乎相等（15.89 vs 15.39，+3.3%）→ **缺口全在 acceptance length**（DFlash2 每步接受 2.12 draft vs MTP 0.70）。DFlash2 head 质量远高于 MTP head——Crimson 的 MTP 252.5 = 2.4× 我们 MTP 104.6，故他们的优势不是 drafter 选型（MTP vs DFlash2）而是 head 质量/管线本身。
+
+**判决：KEEP DFlash2**（MTP 输 1.94×，远低于移植阈值 208.9 = 202.8×1.03）→ **残差① drafter 选型判负关闭**：DFlash2 head 已是我们最佳 drafter；MTP 不换。引擎恢复 DFlash2（PID 40120）。
+
+**产物锚点**：`mtp-ab-1227.ps1` / `qwen4-unc.mtp-ab.yaml` / `exp29-ctx256k-mtp-1227.log`（radiance-qwen4）· docs:§386 · HANDOVER §0
 
 ## §388 2026-12-27 残差② 移植探针：Crimson AHEAD/deeper-prefetch 概念移植判负（M=1 dot path 318 GB/s = trellis-mad decode 地板）
 
