@@ -141,7 +141,7 @@ __device__ __forceinline__ T* uniform(T* p) {
  * and one fma folds it; 12582912 times the factors leaves at the end. Returns lane l's share: row
  * m's sum over the wave of tile row red16_row(l), in v[m]. */
 constexpr uint32_t kDotRows = 2;
-template <class F, uint32_t KW, uint32_t NR>
+template <class F, uint32_t KW, uint32_t NR, uint32_t PD>
 __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph, uint32_t lane,
                                         const int8_t* const (&xrow)[kDotRows],
                                         const float* const (&xsr)[kDotRows], uint32_t ash,
@@ -159,18 +159,26 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
         for (uint32_t q = 0; q < 16; ++q) acc[m][q] = 0.0f;
     }
     uint32_t nflush = 0;
-    typename D::Raw cur = D::fetch(c, rt, kph, lane, kph < c.nkb), nxt;
-    uint32_t xc[NR], xn[NR];
+    /* A PD-deep prefetch shift register: `cur` holds the block being computed; `nf[j]` / `xf[j]`
+     * hold the PD lookahead blocks kb+KW .. kb+PD*KW, fetched ahead so their loads are in flight
+     * across the compute (the memory-level parallelism a small-M GEMV is short of at PD=1). PD=1
+     * is the former single-lookahead schedule. The sums and their order are unchanged, so the
+     * output is bit-identical at every PD -- only when the loads are issued moves. */
+    typename D::Raw cur = D::fetch(c, rt, kph, lane, kph < c.nkb);
+    typename D::Raw nf[PD];
+    uint32_t xc[NR], xf[PD][NR];
 #pragma unroll
     for (uint32_t m = 0; m < NR; ++m)
         xc[m] = kph < c.nkb ? *(const uint32_t*)(xrow[m] + kph * kBlock + 4u * lane) : 0u;
-    for (uint32_t kb = kph; kb < c.nkb; kb += KW) {
-        if (kb + KW < c.nkb) {
-            nxt = D::fetch(c, rt, kb + KW, lane, true);
 #pragma unroll
-            for (uint32_t m = 0; m < NR; ++m)
-                xn[m] = *(const uint32_t*)(xrow[m] + (kb + KW) * kBlock + 4u * lane);
-        }
+    for (uint32_t j = 0; j < PD; ++j) {
+        const uint32_t kbj = kph + (j + 1u) * KW;
+        nf[j] = D::fetch(c, rt, kbj, lane, kbj < c.nkb);
+#pragma unroll
+        for (uint32_t m = 0; m < NR; ++m)
+            xf[j][m] = kbj < c.nkb ? *(const uint32_t*)(xrow[m] + kbj * kBlock + 4u * lane) : 0u;
+    }
+    for (uint32_t kb = kph; kb < c.nkb; kb += KW) {
         uint32_t xs[NR][4];
         float s[NR];
         int b0[NR];
@@ -215,9 +223,21 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
             }
             nflush = 0;
         }
-        cur = nxt;
+        /* advance: cur <- the first lookahead, shift the rest down, fetch the new tail. */
+        cur = nf[0];
 #pragma unroll
-        for (uint32_t m = 0; m < NR; ++m) xc[m] = xn[m];
+        for (uint32_t m = 0; m < NR; ++m) xc[m] = xf[0][m];
+#pragma unroll
+        for (uint32_t j = 0; j + 1u < PD; ++j) {
+            nf[j] = nf[j + 1u];
+#pragma unroll
+            for (uint32_t m = 0; m < NR; ++m) xf[j][m] = xf[j + 1u][m];
+        }
+        const uint32_t kbn = kb + (PD + 1u) * KW;
+        nf[PD - 1u] = D::fetch(c, rt, kbn, lane, kbn < c.nkb);
+#pragma unroll
+        for (uint32_t m = 0; m < NR; ++m)
+            xf[PD - 1u][m] = kbn < c.nkb ? *(const uint32_t*)(xrow[m] + kbn * kBlock + 4u * lane) : 0u;
     }
 #pragma unroll
     for (uint32_t m = 0; m < NR; ++m) {
@@ -238,7 +258,7 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
     const int32_t* __restrict__ off, uint16_t* __restrict__ Y, const uint32_t* __restrict__ map,  \
     uint32_t T, uint32_t fy, uint32_t n_expert, uint32_t inv_k, uint32_t x_ld, uint32_t xs_ld,    \
     uint32_t y_ld, uint32_t mode, uint32_t run_tiles, uint32_t inv_ft
-template <class F, uint32_t KW, uint32_t RTB, bool MAP, uint32_t NT, uint32_t TPW>
+template <class F, uint32_t KW, uint32_t RTB, bool MAP, uint32_t NT, uint32_t TPW, uint32_t PD>
 __device__ __forceinline__ void moe_iqr_body(R3DH_MOEIQR_PARAMS) {
     using D = Dec<F>;
     static_assert(D::MAD && F::SC == kRowF32 && F::LRB == 0,
@@ -406,8 +426,8 @@ __device__ __forceinline__ void moe_iqr_body(R3DH_MOEIQR_PARAMS) {
 #pragma unroll
         for (uint32_t m = 0; m < kDotRows; ++m) v[m] = 0.0f;
         if (!pad) {
-            if (nrows == 1u) dot_run<F, KW, 1u>(c, rt, kph, lane, drow, dsr, ash, v);
-            else             dot_run<F, KW, 2u>(c, rt, kph, lane, drow, dsr, ash, v);
+            if (nrows == 1u) dot_run<F, KW, 1u, PD>(c, rt, kph, lane, drow, dsr, ash, v);
+            else             dot_run<F, KW, 2u, PD>(c, rt, kph, lane, drow, dsr, ash, v);
         }
         /* Lanes 0-15 hold row 0's sums and 16-31 the same; the upper half takes row 1's. */
         float o = r3dh_pick(lane < 16u, v[0], v[1]);
@@ -549,13 +569,13 @@ __device__ __forceinline__ void moe_iqr_body(R3DH_MOEIQR_PARAMS) {
 /* The kernel around the body, whose blocks return where their work ends: CH `r4dchain` is the
  * chained form (r4d_chain.h), every block waiting before its first read and adding once after
  * its last write. */
-template <class F, uint32_t KW, uint32_t RTB, bool MAP, uint32_t NT, uint32_t TPW, class CH>
+template <class F, uint32_t KW, uint32_t RTB, bool MAP, uint32_t NT, uint32_t TPW, uint32_t PD, class CH>
 __global__ __launch_bounds__(KW * RTB * kWave)
 void moe_iqr_kernel(R3DH_MOEIQR_PARAMS) {
     if (CH::on) r3dh_chain_wait();
-    moe_iqr_body<F, KW, RTB, MAP, NT, TPW>(X, XS, c_0, c_1, c_2, c_3, sorted, off, Y, map, T, fy,
-                                           n_expert, inv_k, x_ld, xs_ld, y_ld, mode, run_tiles,
-                                           inv_ft);
+    moe_iqr_body<F, KW, RTB, MAP, NT, TPW, PD>(X, XS, c_0, c_1, c_2, c_3, sorted, off, Y, map, T, fy,
+                                              n_expert, inv_k, x_ld, xs_ld, y_ld, mode, run_tiles,
+                                              inv_ft);
     if (CH::on) r3dh_chain_done();
 }
 #undef R3DH_MOEIQR_PARAMS
@@ -590,11 +610,11 @@ struct Launch {
     bool chain;   /* the chained form (r4d_chain.h) */
 };
 
-template <class F>
+template <class F, uint32_t PD>
 int launch_form(const Launch& g, RadStream stream) {
     int rc;
 #define R3DH_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, ch_)                                             \
-    rc = R3DH_EMIT(stream, (moe_iqr_kernel<F, kw_, rtb_, map_, nt_, tpw_, ch_>),                   \
+    rc = R3DH_EMIT(stream, (moe_iqr_kernel<F, kw_, rtb_, map_, nt_, tpw_, PD, ch_>),               \
                   dim3(g.gx, g.N / (16u * rtb_ * tpw_)), dim3(kw_ * rtb_ * kWave), 0, g.x, g.xs,  \
                   g.c[0], g.c[1], g.c[2], g.c[3], g.sorted, g.off, g.y, (const uint32_t*)g.map,   \
                   g.T, g.N / (g.mode >> 8), g.n_expert, g.inv_k, g.x_ld, g.xs_ld, g.y_ld, g.mode, \
@@ -650,7 +670,11 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
     const long long parts = r3dh_geti_or(a, "parts", 1);
     const long long n_expert = r3dh_geti_or(a, "n_expert", 0);
     const long long top_k = r3dh_geti_or(a, "top_k", 0);
+    /* the dot path's prefetch depth (PD): 1 the production schedule, 2 / 4 the AHEAD lookahead a
+     * small-M GEMV is short of. Only the dot path reads it; the tile path is unchanged. */
+    const long long pd = r3dh_geti_or(a, "pd", 1);
     if (parts <= 0 || parts > 255 || n_expert <= 0 || top_k <= 0) return R3DH_NO(RAD_E_SHAPE);
+    if (pd != 1 && pd != 2 && pd != 4) return R3DH_NO(RAD_E_SHAPE);
     if (n_expert > (long long)kMaxExpert) return R3DH_NO(RAD_E_UNSUPPORTED);
     if (r3dh_geti_or(a, "group", kBlock) != (long long)kBlock) return R3DH_NO(RAD_E_SHAPE);
     const long long a_group = r3dh_geti_or(a, "a_group", kBlock);
@@ -755,8 +779,12 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
 
     int rc = R3DH_NO(RAD_E_DTYPE);
 #define R3DH_MOEIQR_CASE(b_, l_)                                                                   \
-    if (fm.bits == b_ && fm.L == l_)                                                              \
-        rc = launch_form<FormT<kTrellisMad, b_, 0, l_, 0, kRowF32>>(g, stream);
+    if (fm.bits == b_ && fm.L == l_) {                                                             \
+        using FT = FormT<kTrellisMad, b_, 0, l_, 0, kRowF32>;                                      \
+        if (pd == 4)      rc = launch_form<FT, 4>(g, stream);                                      \
+        else if (pd == 2) rc = launch_form<FT, 2>(g, stream);                                      \
+        else              rc = launch_form<FT, 1>(g, stream);                                      \
+    }
     R3DH_MOEIQR_FORMS(R3DH_MOEIQR_CASE)
 #undef R3DH_MOEIQR_CASE
     if (rc != RAD_OK) return rc;

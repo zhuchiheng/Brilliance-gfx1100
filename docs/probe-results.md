@@ -22630,3 +22630,29 @@ docs:§127-§128（L5820-5905）· §180-§183（L9174-9442）· §311（L19454 
 
 docs:§359（L22484-22487）· §383 · §384-F · §385（L22557）· `E:\software\Crimson\{kernels/mvr_iq4_xs.comp, inc/mvr_iq4_xs_walk.glsl, crates/engine/src/moe.rs, crates/engine/src/spec/depth.rs, bench/DFLASH2-FINDINGS.md, bench/PROTOCOL.md, README.md}` · `deploy\windows-launchers\probe\moe_w4nl_probe.cpp` · `E:\software\radiance-qwen4\exp29-ctx256k-1227.log` · `exp29-prod400k-pinned.ps1`
 
+
+## §388 2026-12-27 残差② 移植探针：Crimson AHEAD/deeper-prefetch 概念移植判负（M=1 dot path 318 GB/s = trellis-mad decode 地板）
+
+**背景**：HANDOVER §0 残差分解的三个独立项里，① drafter 选型（§387 MTP A/B）与 ③ 后端（gfx1100 单卡，无可移植）已收口；② = 「Crimson 1.24× 差距里，moE expert GEMM 的 MLP 缺口能否靠 Crimson 的 activation-resident + AHEAD（深度 prefetch + LUT 解码）移植补上」。Crimson walk（`activation-resident + AHEAD + LUT`，N-row-walk）在 M=1 跑 470-575 GB/s，我们 dot path 318 GB/s——但 Crimson 是 IQ4_XS LUT 解码（每 K-block 16×4 查表），我们是 trellis-mad 解码（每 K-block 一次 16×4 `sudot4`），格式不同。§385 C3-1 已把 trellis-mad 解码判为指令地板。本节用隔离探针直接测「prefetch 深度」这个唯一可移植的调度杠杆，判 AHEAD 概念能否补上缺口。
+
+**实现**（孤立 A/B，不碰生产语义）：给 `libr3d/r3dh_moe_gemm_iqr.hip` 的 `dot_run` / `moe_iqr_body` / `moe_iqr_kernel` / `launch_form` / `moe_iqr_launch` 全线穿一个 `PD`（prefetch depth）模板参数——`dot_run<F,KW,NR,PD>` 用 PD 深的 shift-register prefetch（`nf[PD]`/`xf[PD][NR]`，计算 block kb 时把 kb+PD·KW..kb+PD·KW 的 load 提前发射）。**原始 dot_run 无 PD 参数 = 固定单 lookahead = 深度 1**；PD=1 复现原生产调度，PD=2/4 是新增的 AHEAD lookahead。`RAD_MOE_PD` env（默认 1）经 `moe_iqr_launch` 读入选实例。**输出在任意 PD 下 bit-identical**（只改 load 发射时机，不改算术）——故 det-check 哈希与速度无关、恒等。探针 `moe_w4nl_probe` 加 `pd` 列（iqr arm，M×L sweep，dlopen 新 libr3d.dll）。
+
+**A/B 结果**（`moe_w4nl_probe.exe <dll> iqr`，GB/s，M×shape，pd∈{1,2,4}）：
+
+| M | shape | pd=1（原生产） | pd=2 | pd=4 |
+|---|---|---|---|---|
+| 1 | S1 (K=2048 N=1024) | **318.6** | 274.5 | 260.1 |
+| 1 | S2 (K=512 N=2048) | **249.3** | 245.1 | 232.3 |
+| 4 | S1 | 458.1 | 525.4 | **584.9** |
+| 8 | S1 | 509.9 | **820.3** | 761.5 |
+| 8 | S2 | 339.1 | **540.5** | 510.5 |
+
+**判决：判负。** 生产 decode 是 **M=1**（`moe_decode_band(T,n)=2T≤3n`，n_expert=256 → T≤384；top_k=8 → T=8，全部 probe 配置都在 decode band → dot path）。M=1 时 **pd=1 已是最好**（318.6），加深反而降（pd=2 274.5 / pd=4 260.1）——AHEAD 深 prefetch 在 M=1 无收益。
+
+**机制**（wide_k 分叉，`r3dh_moe_gemm_iqr.hip:570-575` 一带）：M=1 → T=8 < `kOneWaveMinRows`(20) → `wide_k=true` → **KW=4**（gate_up 宽 K 拆 4 wave 分摊），每 wave 只走 nkb/KW = 16/4 = **4 个 K-block 的短 walk**——深度 1 的 prefetch 已几乎覆盖整条 walk，加深无空间 + 寄存器压力（PD 个 Raw buffer）反噬 → 降。M=8 → T=64 ≥ 20 → `wide_k=false` → **KW=1**，每 wave 走全部 nkb=16 个 block 的**长 walk**——深度 1 喂不满，pd=2 把它喂到 820 GB/s（甚至超 Crimson 的 470-575）。**但 M=8 是高占用 / 长 walk 区，生产 decode（M=1-3，T=8-24）不落在这里**；spec-decode ceiling 3 → M≤3-4，T≤24-32，仍是短 walk / 边界区。故 AHEAD 移植对生产 decode 无效。
+
+**残差② 闭合**：Crimson 1.24× 差距里 moE expert GEMM 的 MLP 缺口，**不是可移植的 prefetch 深度杠杆**——M=1 dot path 的 318 GB/s 是 trellis-mad 解码指令地板（§385 C3-1：每 K-block 一次 16×4 `sudot4`，与 Crimson LUT 查表的指令数差）+ 短 walk 低占用，两者都是结构性的（解码格式 + grid 形状），非 AHEAD 调度可补。Crimson 在 M=1 的 470-575 GB/s 优势来自 LUT 解码格式本身（IQ4_XS 查表 vs trellis-mad），那是格式差不是调度差。**至此 §0 残差分解三项全收口**：① drafter（§387 DFlash2 胜）、② moE MLP（§388 判负，trellis-mad 地板）、③ 后端（gfx1100 单卡无可移植）。Crimson 1.24× 残差 = 解码格式地板，非可移植调度。
+
+**门禁**：pd 默认 1 = 原生产调度 bit-identical → det-check 哈希 `782BD37FD282D7C7`/3821 不变（gated-OFF，OFF 路径字节同）；kernel 改动保留为 `RAD_MOE_PD` 旋钮（free knob，无回归）。
+
+**产物锚点**：`docs:§385 · §387 · r3dh_moe_gemm_iqr.hip（dot_run PD 参数）· moe_w4nl_probe.cpp（pd 列）· pd-ab-cycle-1227.ps1 · pd-sweep-1227.log`

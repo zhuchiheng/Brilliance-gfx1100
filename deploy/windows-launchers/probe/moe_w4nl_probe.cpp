@@ -140,8 +140,8 @@ int main(int argc, char** argv) {
         const char* nm = A.kind == 0 ? "iqr" : A.kind == 1 ? "w4nl" : "i8a8";
         if (std::strcmp(arm, "all") && std::strcmp(arm, nm)) continue;
         std::printf("\n--- moe_gemm_q / %s ---\n", A.tag);
-        std::printf("%-30s %2s %3s %10s %8s %9s %8s\n",
-                    "geometry", "M", "runL", "MiB wt/call", "us/call", "host us", "GB/s eff");
+        std::printf("%-30s %2s %3s %10s %8s %9s %8s %3s\n",
+                    "geometry", "M", "runL", "MiB wt/call", "us/call", "host us", "GB/s eff", "pd");
         double tot = 0.0;
 
         for (const Geom& g : geoms) {
@@ -385,7 +385,9 @@ int main(int argc, char** argv) {
                         { "N_odd", RAD_P_INT, N, 0, nullptr, 0.0 },
                         { "K_odd", RAD_P_INT, K, 0, nullptr, 0.0 },
                         { "parts", RAD_P_INT, sorted_a ? 1 : 2, 0, nullptr, 0.0 },
-                        { "a_group", RAD_P_INT, AG, 0, nullptr, 0.0 } };
+                        { "a_group", RAD_P_INT, AG, 0, nullptr, 0.0 },
+                        { "pd", RAD_P_INT, 1, 0, nullptr, 0.0 } };
+                    const int pdidx = (int)pp.size() - 1;   /* the dot path's prefetch depth */
 
                     RadArgs args{};
                     args.t = ops; args.n_t = 10;
@@ -404,47 +406,56 @@ int main(int argc, char** argv) {
                     }
 
                     if (!bad) {
-                        const hipError_t pre = hipGetLastError();   // stale-error probe (b460 lesson)
-                        int rc = A.k->launch(&args, (RadStream)st);
-                        const hipError_t post = hipGetLastError();  // what the row's CHK saw
-                        (void)hipGetLastError();
-                        CHECK(hipDeviceSynchronize());
-                        if (rc != RAD_OK) { bad = true; std::snprintf((char*)whybuf, sizeof whybuf,
-                                                                      "launch refused rc=%d pre=%d post=%d",
-                                                                      rc, (int)pre, (int)post); why = whybuf; }
-                        else {
-                            for (int i = 0; i < 8; ++i) (void)A.k->launch(&args, (RadStream)st);
+                        /* the dot path's prefetch-depth sweep: iqr at L==1 (the single-row dot run)
+                         * is the only place PD moves; every other arm/config runs PD=1 once. */
+                        const int pdv_list[3] = { 1, 2, 4 };
+                        const int npdv = (A.kind == 0 && L == 1) ? 3 : 1;
+                        for (int pi = 0; pi < npdv; ++pi) {
+                            const int pdv = pdv_list[pi];
+                            pp[pdidx].ival = pdv;
+                            const hipError_t pre = hipGetLastError();   // stale-error probe (b460 lesson)
+                            int rc = A.k->launch(&args, (RadStream)st);
+                            const hipError_t post = hipGetLastError();  // what the row's CHK saw
+                            (void)hipGetLastError();
                             CHECK(hipDeviceSynchronize());
-                            std::vector<double> g2;
-                            for (int rep = 0; rep < 5; ++rep) {
-                                const int n = 32;
-                                hipEvent_t f0, f1;
-                                CHECK(hipEventCreate(&f0)); CHECK(hipEventCreate(&f1));
-                                CHECK(hipEventRecord(f0, st));
-                                for (int i = 0; i < n; ++i) (void)A.k->launch(&args, (RadStream)st);
-                                CHECK(hipEventRecord(f1, st));
-                                CHECK(hipEventSynchronize(f1));
-                                float m2 = 0.f;
-                                CHECK(hipEventElapsedTime(&m2, f0, f1));
-                                (void)hipEventDestroy(f0); (void)hipEventDestroy(f1);
-                                if (m2 > 0.f) g2.push_back(m2 * 1000.0 / n);
-                            }
-                            if (g2.empty()) { bad = true; why = "no timings"; }
+                            if (rc != RAD_OK) { bad = true; std::snprintf((char*)whybuf, sizeof whybuf,
+                                                                          "launch pd%d rc=%d pre=%d post=%d",
+                                                                          pdv, rc, (int)pre, (int)post);
+                                               why = whybuf; }
                             else {
-                                std::sort(g2.begin(), g2.end());
-                                const double us = g2[g2.size() / 2];
-                                double host = 0.0;
-                                {
-                                    auto t0 = std::chrono::steady_clock::now();
-                                    for (int i = 0; i < 64; ++i) (void)A.k->launch(&args, (RadStream)st);
-                                    auto t1 = std::chrono::steady_clock::now();
-                                    CHECK(hipDeviceSynchronize());
-                                    host = std::chrono::duration<double, std::micro>(t1 - t0).count() / 64.0;
+                                for (int i = 0; i < 8; ++i) (void)A.k->launch(&args, (RadStream)st);
+                                CHECK(hipDeviceSynchronize());
+                                std::vector<double> g2;
+                                for (int rep = 0; rep < 5; ++rep) {
+                                    const int n = 32;
+                                    hipEvent_t f0, f1;
+                                    CHECK(hipEventCreate(&f0)); CHECK(hipEventCreate(&f1));
+                                    CHECK(hipEventRecord(f0, st));
+                                    for (int i = 0; i < n; ++i) (void)A.k->launch(&args, (RadStream)st);
+                                    CHECK(hipEventRecord(f1, st));
+                                    CHECK(hipEventSynchronize(f1));
+                                    float m2 = 0.f;
+                                    CHECK(hipEventElapsedTime(&m2, f0, f1));
+                                    (void)hipEventDestroy(f0); (void)hipEventDestroy(f1);
+                                    if (m2 > 0.f) g2.push_back(m2 * 1000.0 / n);
                                 }
-                                const double gbs = us > 0 ? mbRead / (us * 1e-6) / 1024.0 : 0.0;
-                                std::printf("%-30s %2d %3d %10.2f %8.1f %9.2f %8.1f\n",
-                                            g.name, M, L, mbRead, us, host, gbs);
-                                tot += us;
+                                if (g2.empty()) { bad = true; why = "no timings"; }
+                                else {
+                                    std::sort(g2.begin(), g2.end());
+                                    const double us = g2[g2.size() / 2];
+                                    double host = 0.0;
+                                    {
+                                        auto t0 = std::chrono::steady_clock::now();
+                                        for (int i = 0; i < 64; ++i) (void)A.k->launch(&args, (RadStream)st);
+                                        auto t1 = std::chrono::steady_clock::now();
+                                        CHECK(hipDeviceSynchronize());
+                                        host = std::chrono::duration<double, std::micro>(t1 - t0).count() / 64.0;
+                                    }
+                                    const double gbs = us > 0 ? mbRead / (us * 1e-6) / 1024.0 : 0.0;
+                                    std::printf("%-30s %2d %3d %10.2f %8.1f %9.2f %8.1f %3d\n",
+                                                g.name, M, L, mbRead, us, host, gbs, pdv);
+                                    tot += us;
+                                }
                             }
                         }
                     }
