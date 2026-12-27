@@ -311,6 +311,13 @@ public:
     std::string retune_check(const Config& next) const;
     std::string retune(const Config& next, std::string* what, int64_t wait_ms);
 
+    /* Brilliance: hot-swap one op's kernel plugin at runtime. The new plugin's DLL must already
+     * be loaded (its rows in the registry); the hot-swap switches which rows win for the op.
+     * Does NOT redo arena / weights / KV. The job is posted to the step loop and drained at the
+     * next idle point; `wait_ms < 0` posts and returns, >= 0 waits for completion. */
+    std::string hot_swap(const std::string& op, const std::string& plugin,
+                         std::string* what, int64_t wait_ms);
+
     /* --proceed-with-incompatible-configuration's banner (diag::unsupported_banner) on W lines;
      * main prints it before anything else, so it heads the log. */
     static void print_unsupported_banner();
@@ -1585,6 +1592,21 @@ private:
     std::shared_ptr<RetuneJob> retune_job_;
     std::atomic<bool>          retune_posted_{false};
     void          retune_service();
+
+    /* Brilliance: a hot-swap job waiting for the step loop's next idle point, where hot_swap_service
+     * rebuilds one op's band table. Guarded by hot_swap_mu_; `state` 0 posted, 1 taken, 2 done. */
+    struct HotSwapJob {
+        std::string op;        /* the op to swap */
+        std::string plugin;    /* the new plugin to use (e.g., "libr3d_v2") */
+        int         state = 0;
+        std::string what, err;
+    };
+    std::mutex                  hot_swap_mu_;
+    std::condition_variable     hot_swap_cv_;
+    std::shared_ptr<HotSwapJob> hot_swap_job_;
+    std::atomic<bool>           hot_swap_posted_{false};
+    void          hot_swap_service();
+
     /* Drafting row i's depth after issue_serial_drafter: its own under the adaptive rule, else the
      * rounds every row ran. */
     int  depth_row_nodes(int i) const;

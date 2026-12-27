@@ -353,14 +353,19 @@ public:
      * A band with no device kernel is fatal; one with no host kernel only removes host-site
      * execution. Neither aborts here: the caller reports misses once declare completes. */
     std::vector<Band> build_bands(std::string_view op, std::string_view ranged_key,
-                                  int64_t lo, int64_t hi, const Geometry& base,
-                                  const RowFilter* accept = nullptr);
+                                   int64_t lo, int64_t hi, const Geometry& base,
+                                   const RowFilter* accept = nullptr);
+    /* build_bands restricted to one plugin: rows outside `plugin` are rejected by a combined
+     * RowFilter. Used by hot-swap to rebuild one op's band table from a new DLL's rows only. */
+    std::vector<Band> build_bands_in(std::string_view plugin, std::string_view op,
+                                     std::string_view ranged_key, int64_t lo, int64_t hi,
+                                     const Geometry& base, const RowFilter* accept = nullptr);
 
     /* ---------------------------------------------------------- instances (§2.1) */
     /* Calls init() once per resolved instance (one op, band and domain) with the frozen geometry,
      * rank and world size, off the hot path: e.g. libr4d's all-reduce sets up peer signal buffers
      * and IPC handles here. A negative return aborts startup; the caller names the kernel. */
-    int  init_instance(Resolved& r, int rank, int world_size);
+    int  init_instance(Resolved& r, int rank, int world_size, std::string_view op = "");
     int64_t scratch_size(const Resolved& resolved, int rank, int world_size);
     /* The resolved options init_instance hands each kernel plugin, as `option.<key>` parameters
      * (rad_abi.h). Set once per engine before sizing or initialization; unset, every plugin gets
@@ -397,6 +402,9 @@ public:
     void set_init_fail_fast(bool on) { init_fail_fast_ = on; }
     bool init_fail_fast() const { return init_fail_fast_; }
     void fini_instances();
+    /* Fini only the instances whose row's plugin is `plugin` and whose op is `op`. Leaves other
+     * ops' instances alive. Used by hot-swap to free the old kernel before re-init. */
+    void fini_op_instances(std::string_view op);
     size_t n_instances() const;
 
     /* ---------------------------------------------------------- the selection table (§16) */
@@ -458,6 +466,7 @@ private:
     bool      has_own_tune_ = false;
     TuneCache own_tune_;
     std::vector<int8_t> plugin_runs_;
+    std::vector<std::string> instance_ops_;  /* parallel to instances_: which op each instance belongs to */
     bool      device_filter_active_ = false;
     std::unordered_map<std::string, std::vector<const KernelRow*>> by_op_filtered_;
     Geometry  device_facts_;

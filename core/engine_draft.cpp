@@ -1836,4 +1836,134 @@ void Engine::retune_service() {
     retune_cv_.notify_all();
 }
 
+/* Brilliance: hot-swap one op's kernel plugin. Post the job, wake the step loop, wait. */
+std::string Engine::hot_swap(const std::string& op, const std::string& plugin,
+                              std::string* what, int64_t wait_ms) {
+    auto job = std::make_shared<HotSwapJob>();
+    job->op = op;
+    job->plugin = plugin;
+    {
+        std::lock_guard<std::mutex> lk(hot_swap_mu_);
+        if (hot_swap_job_) return "another hot swap is still waiting";
+        hot_swap_job_ = job;
+        hot_swap_posted_ = true;
+    }
+    sched_.wake();
+    if (what) *what = "hot-swap " + op + " -> " + plugin;
+    if (wait_ms >= 0) {
+        std::unique_lock<std::mutex> lk(hot_swap_mu_);
+        if (!hot_swap_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms),
+                                   [&] { return job->state != 0; })) {
+            hot_swap_job_.reset();
+            hot_swap_posted_ = false;
+            return "timeout";
+        }
+        if (job->state == 2) return job->err.empty() ? "" : job->err;
+        return "withdrawn";
+    }
+    return "";
+}
+
+/* The step loop, idle: rebuild one op's band table with a new plugin's rows. The candidate is
+ * validated before it goes live (the domain the engine would pick must have a kernel in every
+ * band) and the old table is put back on any failure: an incomplete swap is refused, not
+ * installed half-written. */
+void Engine::hot_swap_service() {
+    std::shared_ptr<HotSwapJob> job;
+    {
+        std::lock_guard<std::mutex> lk(hot_swap_mu_);
+        if (!hot_swap_job_ || hot_swap_job_->state != 0) return;
+        job = hot_swap_job_;
+        job->state = 1;
+    }
+    int rc = 0;
+    std::string err;
+    for (size_t ri = 0; ri < ranks_.size() && rc == 0; ++ri) {
+        Rank& r = *ranks_[ri];
+        Program& P = r.program;
+        /* Find the target op. */
+        size_t oi_idx = 0;
+        bool found = false;
+        for (size_t i = 1; i < P.ops.size(); ++i) {
+            if (P.ops[i].op == job->op) { oi_idx = i; found = true; break; }
+        }
+        if (!found) { err = "op '" + job->op + "' not in the program"; rc = RAD_E_INVAL; break; }
+        OpInfo& oi = P.ops[oi_idx];
+        /* Save the current domain overrides (bind_ops resets them). */
+        std::vector<int> saved_domain;
+        for (size_t i = 0; i < P.ops.size(); ++i)
+            saved_domain.push_back((int)r.ctx.op_domain((rad_op)i));
+        const std::vector<Band> old_bands = oi.bands;   /* the rollback table */
+        /* Candidate: band boundaries still come from every plugin's constraint values (collect()
+         * in build_bands ignores the filter); a band is resolved with rows of `plugin` only. */
+        std::vector<Band> nb = reg_->build_bands_in(job->plugin, oi.op, oi.ranged_key,
+                                                     oi.range_lo, oi.range_hi, oi.base, nullptr);
+        if (nb.empty()) { err = "no band for op '" + job->op + "' in plugin '" + job->plugin + "'"; rc = RAD_E_INVAL; break; }
+        auto restore = [&]() {
+            reg_->fini_op_instances(oi.op);
+            oi.bands = old_bands;
+            for (Band& b : oi.bands)
+                for (int d = 0; d < RAD_N_DOMAINS; ++d)
+                    if (b.dom[d]) reg_->init_instance(b.dom[d], P.ctx.rank, P.ctx.world_size, oi.op);
+            r.ctx.rebind_ops();
+            for (size_t i = 0; i < P.ops.size(); ++i)
+                r.ctx.set_op_domain((rad_op)i, saved_domain[i]);
+        };
+        /* Publish the candidate just far enough that bind_ops picks the domain it would use for
+         * the op, then check that domain has a kernel in every band. check_domain logs the hole. */
+        oi.bands = nb;
+        rc = r.ctx.rebind_ops();
+        if (rc < 0) { err = "bind_ops failed on the candidate table"; restore(); break; }
+        {
+            const int ck = r.ctx.validate_op_domain((rad_op)oi_idx);
+            if (ck < 0) {
+                err = "hot-swap refused: '" + job->op + "' in plugin '" + job->plugin +
+                      "' does not cover every band";
+                restore();
+                rc = ck;
+                break;
+            }
+        }
+        /* Size scratch. */
+        for (Band& b : oi.bands) {
+            for (int d = 0; d < RAD_N_DOMAINS; ++d) {
+                Resolved& res = b.dom[d];
+                if (!res) continue;
+                if (res.row->info && res.row->info->scratch) {
+                    const int64_t s = reg_->scratch_size(res, P.ctx.rank, P.ctx.world_size);
+                    if (s < 0) { err = "scratch_size failed"; rc = (int)s; break; }
+                    if (s > res.scratch_bytes) res.scratch_bytes = s;
+                }
+            }
+            if (rc < 0) break;
+        }
+        if (rc < 0) { restore(); break; }
+        /* Drop the old instances, init the candidate's. */
+        reg_->fini_op_instances(oi.op);
+        /* Init instances. */
+        for (Band& b : oi.bands) {
+            for (int d = 0; d < RAD_N_DOMAINS; ++d) {
+                Resolved& res = b.dom[d];
+                if (!res) continue;
+                rc = reg_->init_instance(res, P.ctx.rank, P.ctx.world_size, oi.op);
+                if (rc < 0) break;
+            }
+            if (rc < 0) break;
+        }
+        if (rc < 0) { err = "init_instance failed"; restore(); break; }
+        /* Rebind ctx (resets domain overrides). */
+        rc = r.ctx.rebind_ops();
+        if (rc < 0) { err = "bind_ops failed after the swap"; restore(); break; }
+        /* Restore domain overrides. */
+        for (size_t i = 0; i < P.ops.size(); ++i)
+            r.ctx.set_op_domain((rad_op)i, saved_domain[i]);
+    }
+    std::lock_guard<std::mutex> lk(hot_swap_mu_);
+    job->state = 2;
+    job->err = rc == 0 ? "" : err;
+    hot_swap_job_.reset();
+    hot_swap_posted_ = false;
+    hot_swap_cv_.notify_all();
+}
+
 }  /* namespace rad */

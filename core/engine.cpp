@@ -2917,6 +2917,7 @@ int Engine::step_loop() {
             drain_completed();
             /* Brilliance (fast-loop): a warm reload's settings land here, with nothing in flight. */
             retune_service();
+            hot_swap_service();
             sched_.publish(/*idle=*/true);
             for (auto& rk : ranks_) rk->ctx.ct_idle();   /* the CPU tail's workers may sleep */
             /* Work is waiting only on the encoder: loop immediately. */

@@ -775,6 +775,8 @@ private:
     std::string check(const std::string& text, const std::string& origin, FleetConfig* out);
     /* Warm-only reload refuses changes that would evict a resident model. */
     std::string reload(bool warm_only = false, json* report = nullptr);
+    /* Brilliance: hot-swap one op's kernel plugin on every loaded engine. */
+    std::string hot_swap_fleet(const std::string& op, const std::string& plugin, json* report);
     void   stop_all();
     void   add_routes();
     /* Whether `q`'s caller may reach the fleet's admin routes: everyone who pays the api key, or
@@ -4082,6 +4084,27 @@ std::string Fleet::reload(bool warm_only, json* report) {
     return "";
 }
 
+std::string Fleet::hot_swap_fleet(const std::string& op, const std::string& plugin, json* report) {
+    json rep = json::object();
+    std::string first_refusal;
+    for (auto& mp : models_) {
+        Model& m = *mp;
+        if (!m.engine || !m.resident || m.parked) continue;
+        std::string what;
+        const std::string why = m.engine->hot_swap(op, plugin, &what, 60000);
+        if (why.empty()) {
+            RAD_INFO("model %s: hot-swapped %s -> %s (%s)", m.entry.name.c_str(), op.c_str(), plugin.c_str(), what.c_str());
+            rep[m.entry.name] = json({ { "action", "hot-swapped" }, { "op", op }, { "plugin", plugin }, { "what", what } });
+        } else {
+            RAD_INFO("model %s: hot-swap %s -> %s refused: %s", m.entry.name.c_str(), op.c_str(), plugin.c_str(), why.c_str());
+            rep[m.entry.name] = json({ { "action", "refused" }, { "op", op }, { "plugin", plugin }, { "why", why } });
+            if (first_refusal.empty()) first_refusal = why;
+        }
+    }
+    if (report) *report = rep;
+    return first_refusal;
+}
+
 std::shared_ptr<server::Server> Fleet::counter(const std::string& name) {
     ModelEntry e;
     {
@@ -4734,6 +4757,22 @@ void Fleet::add_routes() {
         }, 600000);
         if (!r.second.empty()) return bad(q, 400, "reload refused: " + r.second);
         return ok(*out);
+    });
+
+    /* Brilliance: hot-swap one op's kernel plugin at runtime. The new plugin's DLL must already
+     * be loaded; the hot-swap switches which rows win for the op. */
+    front_.route("POST", "/admin/hotswap", [this, guard, ok, bad, run_cmd](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        const auto it_op = q.query.find("op");
+        const auto it_pl = q.query.find("plugin");
+        if (it_op == q.query.end() || it_pl == q.query.end())
+            return bad(q, 400, "need ?op=<op>&plugin=<plugin>");
+        const std::string op = it_op->second, plugin = it_pl->second;
+        auto rep = std::make_shared<json>(json::object());
+        const auto r = run_cmd([this, op, plugin, rep] { return hot_swap_fleet(op, plugin, rep.get()); }, 60000);
+        if (!r.first) return bad(q, 503, "hot-swap still running after 60s (see the log)");
+        if (!r.second.empty()) return bad(q, 400, "hot-swap refused: " + r.second);
+        return ok({ { "swapped", op }, { "plugin", plugin } });
     });
 }
 

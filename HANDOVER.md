@@ -1,8 +1,8 @@
 # HANDOVER — Radiance/Brilliance gfx1100 + Qwen4-35B-A3B
 
-截至 2026-12-27 中午。git main（已推 origin；文档同步另计）。docs/probe-results.md 到 **§396**（§395 离线静态门禁落地（plasm amdgpu.py --strict，libr3d 116 obj 全过）+ 含 F 收口实测 + C3-1 判负 + Crimson 源码彻查双探针 + MTP drafter A/B 判负 + 残差② AHEAD 移植判负 + §389 B v2 源码核证 + §390/§391 t4036 对账与 2.13.0 判决 + §392 plasm 全仓调研归口 + §393 head screen 探针判负 + §394 三项可行性核对全关 → 单流 decode 收线）。
-本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs/probe-results.md`（§1–§396）
-与 `AGENTS.md`（工作约定/铁律）。先读 AGENTS.md，再读本文件，再按需跳 §。（§1–§396）
+截至 2026-12-27 中午。git main（已推 origin；文档同步另计）。docs/probe-results.md 到 **§397**（§397 hot-swap kernel 上线（引擎热换 kernel，不重启）+ §396 hot-swap 评估 + §395 离线静态门禁落地（plasm amdgpu.py --strict，libr3d 116 obj 全过）+ 含 F 收口实测 + C3-1 判负 + Crimson 源码彻查双探针 + MTP drafter A/B 判负 + 残差② AHEAD 移植判负 + §389 B v2 源码核证 + §390/§391 t4036 对账与 2.13.0 判决 + §392 plasm 全仓调研归口 + §393 head screen 探针判负 + §394 三项可行性核对全关 → 单流 decode 收线）。
+本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs/probe-results.md`（§1–§397）
+与 `AGENTS.md`（工作约定/铁律）。先读 AGENTS.md，再读本文件，再按需跳 §。（§1–§397）
 **四引擎深挖报告** = `docs/four-engine-deep-dive-20261223.md`（rdna3-fusions / Clifford qwen4-radeon-500 /
 SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusions,qwen4-radeon-500-tok-sec,SmallTide,PHOTON}）。
 **Crimson 研究判定** = `docs/crimson-research-verdict-20261226.md`（lcz topic 4036「把 Crimson 单流速度移植进 Radiance」
@@ -11,9 +11,11 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2026-12-27 傍午，§396 hot-swap 评估后）
+## 0. 当前接手点（2026-12-27 傍午，§397 hot-swap 上线后）
 
-**§396（最新，2026-12-27 傍午）hot-swap kernel 可行性评估（只读）**：可行但非小改。障碍链 = loader `shared()` 拒绝（loader.cpp:990-993）→ Resolved/launch 指针已固化进 `Ctx::issue_table_`（ctx.cpp:424-559，必须重跑 bind_ops 才能换）→ scratch 与 arena 绑死（ctx.cpp:506-514 RAD_E_SCRATCH）→ 重解析要复刻 declare 的 accept filter（rad_builder.cpp:691-711）+ init_instance + scratch 汇总。最小设计 = 放行 shared set 追加 plugin + 抽 `rebuild_bands(Program&)` + 新 admin 路由走 `retune_service` 同款 idle 点（engine_draft.cpp:1761）+ 每 rank 重跑 `Ctx::bind_ops()`。约 300-400 行 / 4 文件；收益 = 每次 kernel A/B 省 ~2 min（load 13.0 s + 400K 预热 104.6 s）。当前无 kernel 实验排期 → 记档待用。
+**§397（最新，2026-12-27 傍午）hot-swap kernel 上线**（用户 m07836 批准做）：`POST /admin/hotswap?op=<op>&plugin=<plugin>`（operator key）→ Fleet::hot_swap_fleet → Engine::hot_swap（HotSwapJob，step loop idle 点 hot_swap_service）→ `Registry::build_bands_in(plugin,...)` 重建该 op 的 bands → `Ctx::rebind_ops()` → `validate_op_domain`（有 hole → 拒绝）→ scratch_size → fini_op_instances → init_instance → rebind → 恢复 domain；**任何一步失败 restore() 回滚**。10 files +253/-5（bands.cpp / registry.h / select.cpp / ctx.h / ctx.cpp / engine.h / engine_draft.cpp / fleet.cpp / rad_builder.cpp）。实测：rope→libavx 与 rope→libr3d 均 **400 refused**（does not cover every band）；rope→libgeneric **200**；det-check 6/6 全 hash `782BD37FD282D7C7`/3821；测后已 restart 回默认表。⚠ 重启走 schtasks（脱离 harness 进程树；直接 pwsh 起时 tool call abort 会带死子进程）。边界：不做新 DLL load、不重做 arena/weights/KV。
+
+**§396（2026-12-27 傍午，已被 §397 上线）hot-swap kernel 可行性评估（只读）**：可行但非小改。障碍链 = loader `shared()` 拒绝（loader.cpp:990-993）→ Resolved/launch 指针已固化进 `Ctx::issue_table_`（ctx.cpp:424-559，必须重跑 bind_ops 才能换）→ scratch 与 arena 绑死（ctx.cpp:506-514 RAD_E_SCRATCH）→ 重解析要复刻 declare 的 accept filter（rad_builder.cpp:691-711）+ init_instance + scratch 汇总。最小设计 = 放行 shared set 追加 plugin + 抽 `rebuild_bands(Program&)` + 新 admin 路由走 `retune_service` 同款 idle 点（engine_draft.cpp:1761）+ 每 rank 重跑 `Ctx::bind_ops()`。约 300-400 行 / 4 文件；收益 = 每次 kernel A/B 省 ~2 min（load 13.0 s + 400K 预热 104.6 s）。当前无 kernel 实验排期 → 记档待用。
 
 **§395（2026-12-27 下午）离线静态门禁落地**（用户选「（原话已脱敏）」）：把 plasm 的 `amdgpu.py --strict` 接到我们的 `.hip.obj` → `tools/plasm-verify/amdgpu.py` + `tools/amdgpu_static_gate.py`（新，magic 找内嵌 AMDGPU ELF，`.text` 按 STT_FUNC 切段逐函数 `decode_checked(strict=True)`）。**必须用 ROCm SDK 的 AMD LLVM 24 objdump**（`.toolchain\rocm-venv\...\llvm-objdump.exe`；系统 LLVM21 无 amdgcn target，ROCm 6.4/LLVM21 会把 v_cmp_gt_u32_e64 等印成 `.long` → 假报 82 个非法字）。`--selftest` 植 0xFFFFFFFF 首字 → bad=3 被捕获。**IQR 核 144 函数 / 2,669,460 B → PASS**；**libr3d 116/116 `.hip.obj` 全量 GATE PASS，0 FAIL**（日志 `E:\software\radiance-qwen4\gate-sweep-libr3d.log`）。分支 `exp/offline-gate-20261227`。**hot-swap 未做**：`core\plugin\loader.cpp:990-993` 引擎运行期 shared → load_plugin 返回 RAD_E_STATE，`Resolved` 指针表 load 时固化。未动引擎、未重启。
 
@@ -126,7 +128,7 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 §370 C8 接受率线结案 · §371 三线扫描收口 + §371 补三探针 · §372 ngram 读池低优先 · §373 KACQ 判负 ·
 §375 crimson §7 三项收口（B v2 靶=无 / mHC caveat / fused2h 机制全有）· §376 hc 线判负归档 · §377 gemm_nt_q census + 靶锁 L2 ·
 §378 L2 trellis 移植判负 · §379 L3 route-down 融合判负 · §380 P2 折叠行收口（格式错配非 bug）· §381 router 本体 --perfrtp 判负 ·
-§382 gdn --perfgdn 阶段分解判负 · §383 lcz t4036 全文对账（判决重整）· §384 定制回退审计 + F 收口实测 · §385 C3-1 判负 · §386 Crimson 源码彻查 · §387 MTP A/B 判负 · §388 AHEAD 判负 · §389–§391 上游/B v2 核证 · §392 plasm 调研 · §393 head screen 判负 · §394 三查收线 · §395 离线静态门禁 · §396 hot-swap 可行性评估（最新）。
+§382 gdn --perfgdn 阶段分解判负 · §383 lcz t4036 全文对账（判决重整）· §384 定制回退审计 + F 收口实测 · §385 C3-1 判负 · §386 Crimson 源码彻查 · §387 MTP A/B 判负 · §388 AHEAD 判负 · §389–§391 上游/B v2 核证 · §392 plasm 调研 · §393 head screen 判负 · §394 三查收线 · §395 离线静态门禁 · §396 hot-swap 可行性评估 · §397 hot-swap 上线（最新）。
 定位：`Select-String -Pattern '^## §3'`（新节用 `## §NNN` 格式）。
 
 ## 5. 开放队列（§323 逐条复核后的真实状态）

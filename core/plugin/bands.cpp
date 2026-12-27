@@ -178,4 +178,17 @@ std::vector<Band> Registry::build_bands(std::string_view op, std::string_view ra
     return out;
 }
 
+std::vector<Band> Registry::build_bands_in(std::string_view plugin, std::string_view op,
+                                            std::string_view ranged_key, int64_t lo, int64_t hi,
+                                            const Geometry& base, const RowFilter* accept) {
+    /* build_bands restricted to one plugin: a combined RowFilter rejects rows outside `plugin`.
+     * Used by hot-swap to rebuild one op's band table from a new DLL's rows only. */
+    const RowFilter combined = [accept, plugin](const KernelRow& r, const Geometry& g) -> std::string {
+        if (r.plugin != plugin) return "plugin filter: not " + std::string(plugin);
+        if (accept) return (*accept)(r, g);
+        return std::string();
+    };
+    return build_bands(op, ranged_key, lo, hi, base, &combined);
+}
+
 }  /* namespace rad */

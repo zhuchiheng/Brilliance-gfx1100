@@ -504,6 +504,9 @@ public:
      * (§5.1), so this is a planner bug. */
     int  set_op_domain(rad_op h, int domain);
     int  op_domain(rad_op h) const;
+    /* The check behind set_op_domain, for a table the caller has just rebound (hot-swap): RAD_OK
+     * or RAD_E_NOKERNEL naming the first band the current domain has no kernel for. */
+    int  validate_op_domain(rad_op h) const;
     /* ---------------------------------------------------------- diagnostics */
     /* OpPlan::issued -> Program::ops[i].issued, which /graph publishes. Must run at the end of
      * every step, or the graph dump reports every op as never issued. */
@@ -612,6 +615,11 @@ public:
     /* The key a pass over `b` is recorded and played under (see "recorded passes" below); 0 for a
      * pass that is never recorded. Public so tests can check that it reads every dependency. */
     uint64_t    pass_key(const RadBatch* b) const;
+
+    /* Brilliance: re-run bind_ops() after a hot-swap replaced an op's band table. Rebuilds the
+     * band/issue tables from the program's current bands; resets the op domain overrides (the
+     * caller saves and restores them). */
+    int         rebind_ops() { return bind_ops(); }
 
 private:
     int  prepare();

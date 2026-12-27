@@ -520,7 +520,7 @@ int64_t Registry::scratch_size(const Resolved& resolved, int rank, int world_siz
 }
 
 /* See registry.h: init_instance. */
-int Registry::init_instance(Resolved& r, int rank, int world_size) {
+int Registry::init_instance(Resolved& r, int rank, int world_size, std::string_view op) {
     if (!r.row || !r.row->info) return RAD_E_INVAL;
     const RadKernelInfo* k = r.row->info;
     if (!k->init || declare_only_) { r.instance = nullptr; return RAD_OK; }
@@ -563,6 +563,7 @@ int Registry::init_instance(Resolved& r, int rank, int world_size) {
     /* Registered even when the instance is null: fini pairs 1:1 with every successful init. */
     std::lock_guard<std::mutex> lk(mu_);
     instances_.emplace_back(k, inst);
+    instance_ops_.emplace_back(op);
     return RAD_OK;
 }
 
@@ -571,11 +572,30 @@ void Registry::fini_instances() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         take.swap(instances_);
+        instance_ops_.clear();
     }
     for (auto it = take.rbegin(); it != take.rend(); ++it)
         if (it->first->fini) it->first->fini(it->second);
     std::lock_guard<std::mutex> lk(mu_);
     init_geoms_.clear();
+}
+
+void Registry::fini_op_instances(std::string_view op) {
+    std::vector<std::pair<const RadKernelInfo*, void*>> take;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (size_t i = 0; i < instances_.size(); ) {
+            if (instance_ops_[i] == op) {
+                take.push_back(instances_[i]);
+                instances_.erase(instances_.begin() + (ptrdiff_t)i);
+                instance_ops_.erase(instance_ops_.begin() + (ptrdiff_t)i);
+            } else {
+                ++i;
+            }
+        }
+    }
+    for (auto it = take.rbegin(); it != take.rend(); ++it)
+        if (it->first->fini) it->first->fini(it->second);
 }
 
 size_t Registry::n_instances() const {

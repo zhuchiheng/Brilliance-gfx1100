@@ -22864,3 +22864,30 @@ docs:§359（L22484-22487）· §383 · §384-F · §385（L22557）· `E:\softw
 kernel 初筛不必上 400K：8K 上下文的 ms/step 与 400K 几乎同（15.08 vs 15.71，KV 全驻留），短上下文预热 prefill 便宜得多；定案再跑一次 400K 全协议。
 
 **未动任何代码**（本次只读取证）；生产引擎 PID 55248 / 8099 未动。
+
+## §397 2026-12-27 hot-swap kernel 上线（引擎内热换算子 kernel，不重启）
+
+**触发**：用户 m07836「（原话已脱敏）」+ 指令「涉及重启/关闭引擎必须脚本编排并在脚本末拉起」。
+
+**落地**（10 files, +253/-5）：
+- `core/plugin/bands.cpp`：新增 `Registry::build_bands_in(plugin, op, ranged_key, lo, hi, base, accept)` —— combined RowFilter 把候选行限制到单一 plugin，其余照走 build_bands。
+- `core/plugin/registry.h` / `select.cpp`：`init_instance(..., op="")` 记录 `instance_ops_`（与 instances_ 平行）；新增 `fini_op_instances(op)` 只 fini 该 op 的实例；`fini_instances()` 同时清 instance_ops_。
+- `core/runtime/ctx.h` / `ctx.cpp`：公开 `Ctx::rebind_ops()`（= bind_ops()）与 `Ctx::validate_op_domain(h)`（原 check_domain 为 private）。
+- `core/engine.h` / `engine_draft.cpp`：`Engine::hot_swap(op, plugin, what, wait_ms)` + `HotSwapJob`（mutex/cv，state 0 posted / 1 taken / 2 done）+ `hot_swap_service()` 在 step loop idle 点（retune_service 之后）执行：找 op → 保存 bands/domains → build_bands_in → 候选表 rebind_ops → validate_op_domain（有 hole → 拒绝）→ scratch_size → fini_op_instances → init_instance → rebind_ops → 恢复 domain 覆盖；任何一步失败 → restore() 回滚（fini 新实例、复原旧 bands 并重新 init、rebind、恢复 domain）。
+- `core/fleet/fleet.cpp`：`Fleet::hot_swap_fleet` 收集 report 并返回第一个 refusal 的 why（路由才能 400）；新 HTTP 路由 `POST /admin/hotswap?op=<op>&plugin=<plugin>`（operator key 守卫；run_cmd 60s）。
+- `core/build/rad_builder.cpp`：`init_instance(..., oi.op)` 传 op。
+
+**实测**（8099 qwen4-unc，qwen4-unc.dflash2.yaml；经 schtasks 起的引擎）：
+- 修前 bug：校验生效（stderr 有 `hot-swap rope -> libavx refused ...`）但 route 仍 200（hot_swap_fleet 恒返回 ""）→ 修 fleet 后重编译（scheduled task 编排 stop → ninja radiance → start）。
+- 修后：`POST /admin/hotswap?op=rope&plugin=libavx` → **400** `hot-swap refused: 'rope' in plugin 'libavx' does not cover every band`，health ok；
+  `plugin=libr3d` → 400 同理由；`plugin=libgeneric` → 200 `{"swapped":"rope","plugin":"libgeneric"}`，health ok。
+- det-check（6 次，fixed + nonce）：全部 hash **782BD37FD282D7C7** len 3821；decode median fixed 520.8 / nonce 517.8 tok/s（8K prompt/800 gen，同协议之前 527.3/528.4 → 噪声内）。
+- 测后 restart 回默认 kernel 表（scheduled task `restart-unc.cmd`）：health ok。
+
+**教训**：
+- 重启必须 schtasks 脱离 harness 进程树：直接在 pwsh 里 call start bat，若 tool call 被 abort，子进程可能一起死（PID 53868/60820 均如此）；schtasks 起稳定（PID 61068 这次）。
+- `rebuild-restart2.cmd`（stop → 8s → vcvars+ninja radiance → start）放 schtasks 跑；~45s 后 health 就绪。
+- 引擎 stderr 热换行：`model qwen4-unc: hot-swapped rope -> libgeneric` / `... hot-swap rope -> libavx refused: ...`。
+- `check_domain` 私有 → 加 public validate_op_domain；`fini_instances()` 原先没清 instance_ops_（补上）。
+
+**边界**：hot-swap 只重建 band/issue 表 + 实例；不重做 arena/weights/KV；新 DLL 必须已加载（未实现新的 load_plugin 路径，只做已加载 plugin 间的切换）。

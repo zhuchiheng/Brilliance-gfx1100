@@ -757,7 +757,7 @@ void Builder::finish_instances() {
             for (int d = 0; d < RAD_N_DOMAINS; ++d) {
                 Resolved& r = b.dom[d];
                 if (!r) continue;
-                const int s = reg_.init_instance(r, prog_.ctx.rank, prog_.ctx.world_size);
+                const int s = reg_.init_instance(r, prog_.ctx.rank, prog_.ctx.world_size, oi.op);
                 if (s >= 0) continue;
 
                 err(s, "%s: kernel %s matched %s and then its init() refused the instance: %s",

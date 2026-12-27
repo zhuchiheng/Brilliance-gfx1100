@@ -660,6 +660,12 @@ int Ctx::op_domain(rad_op h) const {
     return (int)op_domain_[h].load(std::memory_order_relaxed);
 }
 
+int Ctx::validate_op_domain(rad_op h) const {
+    int dom = op_domain(h);
+    if (dom < 0 || dom >= RAD_N_DOMAINS) dom = RAD_DOMAIN_DEVICE;
+    return check_domain(h, dom);
+}
+
 /* ================================================================== routing (spec §5.5) */
 
 int Ctx::bind_routing() {
