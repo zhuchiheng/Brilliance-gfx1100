@@ -24045,3 +24045,46 @@ E5 的代码留在分支 exp/e2e5-20261228（f753e4d6），已推 origin 分支�
 **判定**：三项均默认关（按 house 规则：没到 3% 就不开）；分支 `exp/p3-phx-20261229` 停（不 merge，留档）。`RADIANCE_R3D_HC_SLICE2048` 未上机复测（保留作后续）。
 **未做/后续**：子代理报告里提到 PR#61 还改的 moe_iqr kDotRows 2→4（moe 24% 大靶，无 env 门）等 files 未动，列 backlog。
 重测/复算：exp89-p3all-400k.log、exp89-p3base-400k.log、exp89-p3all-400k-r2.log、exp89-p3base-400k-r2.log、exp89-p3hc-400k.log、exp89-p3w2a8-400k.log、exp89-p3qsa-400k.log（E:\software\radiance-qwen4\）。
+## §445 2026-12-29 01:10 2026 draft-tree 论文扫描（17 篇）→ 可落地候选排序（docs only，未上机）
+
+**触发**：m22849「那就读这些论文啊，找更好的算法，算子，方法，流程，架构」→ goal-6f4bb4c6…（读完同型论文、找能落到 Radiance 400K decode 的算法/算子/方法/流程/架构）。
+**材料**：arXiv HTML 全文 → `E:\software\radiance-qwen4\papers\{id}.txt`（17 篇，ids 见 b577）。
+
+### 0. 我们已在地图上哪儿
+- `libgeneric/gen_dflash_tree_bf16.hip::gen_dflash_tree_body` = DDTree 同型 best-first（取 f_lp 最大、tie 先 push）+ parent-conditioned pred/succ 低秩项 + 温度 TREE_TEMP=1.5 + §443 已试负的 TreeSpark 校准(ca/cb)/sib 上限。**DDTree + parent-conditioned 已在手；校准已判负。**
+- 400K 固定宽扫描（§415/§416）：tree9 16.88 ms/3.76 tok/step/223.0 tok/s；tree10 17.94/3.76/209.9；tree15 20.18/4.00/198.2；chain7 15.77/3.12/198.0。**verify 每多一行 ≈0.45–0.50 ms**（9→10→15 的斜率）。
+- §428：日常 DSH 负载下 tree9@1.5 是负收益（−21%）；只有 400K 低接受时 +5.6%（§417）。→ 任何候选主要给 400K 单流算。
+
+### 1. 可落地候选（排序）
+
+| # | 候选 | 来源 | 粗估 | 成本 |
+|---|---|---|---|---|
+| 1 | 自适应验证宽度 / 节点预算 | AdaSpark 2610.05774 / CaDDTree 2606.01813 / Bastion 2605.29727 | +5–10%（?） | 中 |
+| 2 | n-gram 补全候选 | AdaSpark §3.3 | +1–5% | 中 |
+| 3 | 深度/效用加权剪枝 | TAPS 2606.00487 / WETAP 2612.21876 | <3% | 低（可并进 #1 的 cost 项） |
+| — | 需训练的（PCTree / DominoTree / JetSpec / SpecBlock / TreeFlash / Spec-AUF / TreeSpark-learning） | — | — | 无训练管线，park |
+| ✔ | 已有/已试：best-first(DDTree 型)、parent-conditioned、温度、校准(§443 负) | — | — | — |
+
+### 2. #1 自适应验证宽度（首选）
+**文献机制**：
+- AdaSpark (§3.2/3.4)：在线拟合 verify 成本 T_k(c)=α_k+β_k·c（row class k、context c 的 quantile 回归），acceptance 也在线学；对 offered 宽度 n 最大化 V(n)=1+S(n0)+g_d·ΔS_d+g_n·ΔS_ng−ρ_m·(D+T(n,c))（ρ_m=该 context band 的长期 decode rate，非单轮 ratio；g 夹 [0.25,4]；hysteresis）。结果：Qwen3-4B/8B 97% 轮次选 8 行（=最佳 pinned 宽）；MoE target 2–8 行来回切；**没扫宽度也从不比最佳 pinned 宽慢 >0.3%**；错 width 代价大（12 行让 Qwen3 −20–23%；routed 16 行 −10%）；比 3-token chain 1.17–1.52×。
+- CaDDTree (§4)：θ̂*(n)=(1+Φ*(n))/(C_d+C_v(n,ℓ))，Φ*(n)=top-n prefix 概率之和（δ_n=第 n 大 prefix 概率）；δ_{n+1}/c_{n+1} ≤ θ̂*(n) 就停；凸 cost ⇒ 单峰 ⇒ 贪心停=全局最优，无需离线 search。
+- Bastion：Â=Σ_{i∈T}ρ(i)（ρ=路上 drafter 概率乘积）；Ŝ(N)=Â(N)·L_AR/C(N)（roofline 预标 + 线性校准）；首降即停；training-free。
+**落到 Radiance**：
+- 我们 `dflash_tree` 的 best-first 每个节点已有 f_lp（log prefix 概率）。直接照 CaDDTree：**下一个节点的 prefix 概率 δ_n < θ·c_row 就停**。反解初值：219 tok/s = 0.219 tok/ms，c_row≈0.47 ms → 阈值 p≈**0.10**（只留 prefix 概率 ≥10% 的节点）。
+- 缺口：现有 tree 的节点数 = num-speculative-tokens = steps，一轮内固定；`draft-depth adaptive` 只给 chain；`depth_block_` 的 per-row row_nodes 只给 block-drafter 链。但 `block_shape()` 的 `drafter_short_` 已证明 steps 可逐 step 变（"a tree grows a tree of its own over the shorter pass"）→ 可复用：由树自身 f_lp 决定每轮节点数（kernel 内停 + 有效 node count 回 host）。
+- 估计：stop 把 mean nodes 9→6–7，verify 省 1.0–1.4 ms/step（6–8%），掉的是低概率叶（Σδ 损失小）→ 净 +5–10%。只掉 0.5 节点 → <3% 判负。
+- **廉价先导**：先加 `RADIANCE_QWEN4_TREE_DUMP`（env 门控）把每轮节点 f_lp 打出来 → 跑 400K exp29（1–2 发）收分布 → 离线算 θ、mean nodes 与 Σδ → 选 θ 再上机 A/B。
+
+### 3. #2 n-gram 补全（次选）
+- AdaSpark Table 7：Qwen3-4B/8B 上 n-gram-only 节点占 verified rows 7–8%、accepted draft token 5–8%；agreed（drafter 与 n-gram 都提）节点接受率 64–70%，贡献 accepted 22%。LFM2.5-2.6B 上 n-gram-only accepted 15.8%。LongBench（重复文档）上 n-gram 份额 47.3%（小模型）。
+- 我们 400K 语料是 topics 长文，答案常带原文词 → n-gram 命中可能比 Qwen3 高。
+- 实现：host 建 prompt 的 suffix 索引；从 anchor 和每个 pick 续链（AdaSpark §3.3）；n-gram 节点与 drafter 候选同队 best-first 排序（n-gram 节点用同一成本模型但带自己的项）。风险：host→device 传候选 + 同步时延（400K decode 每步 17 ms 余量很小）。
+
+### 4. 需训练/换 drafter 的（不碰）
+PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditional-scored 树 + host-sync-free frontier + GDN tree-aware）、JetSpec（causal parallel draft head）、SpecBlock、TreeFlash、Spec-AUF、TreeSpark-learning、DSpark、D2SD：都要训练或换 head；我们只有容器里的 DFlash2 drafter，**不做**。DominoTree 的 GDN tree-aware 验证 = 我们已实现的 tree verify。旁证：DominoTree bs≥8 反转（chain goodput 更高）→ 支持我们 max-num-seqs 1；AdaSpark 错 width 代价大对应我们 tree15 打平/输。
+
+### 5. 下一步
+1) #1 先导：tree 节点 f_lp dump → 400K exp29 采分布 → 离线算 θ/mean nodes/Σδ。
+2) 若离线有利 → 实现 per-round 停止（kernel + host）→ A/B（tree9@1.5 400K 基线 219.2/230.8）。
+3) 判据 ≥3%；不到就 #2 n-gram。
