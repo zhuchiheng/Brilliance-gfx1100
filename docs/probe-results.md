@@ -23782,3 +23782,17 @@ max_seqs=2048 备了 union scratch）。7 行一组、共享 union 页、每页 
 FLOP 口径近似不变（union 页对组内每行都带 mask 计算）→ ~15 TFLOP/s 仍只有峰值 12%。两个上界都远离峰值 →
 还不能断定是带宽受限。下一步：确认 union 命中（无日志，按条件推断；可看 profiler kernel 名或加计数器）、
 instrument union plan 的 union 页数（avg/max），再决定杠杆。若 union 页数 ~600 而只有 15 TF/s，可疑的是 mask 处理/每页循环 overhead。
+## §433 E4 — verify 的 M=8 与 M=1 同一 row（i8a8_halo_m16），没有第二个读 W 的入口
+
+2026-12-28 15:39。E4（experiment-plan §E4）问：chain7 verify M=8 落哪条 row / band、GB/s 是否与 M=1 持平。
+本轮 desk 核对，不新增 benchmark。
+
+- row：`gemm_nt_q` i8a8h 的权重（N=12288 K=2048 group=128，如 `blk.1.ssm_inz.weight`）→ `libr3d/r3d_i8_gemm_rows.h:103-115`
+  `halo_i8a8_m16_constraints`（M 1..64）+ `R3D_PRIO_GEMM_FP8 + 10`；`halo_i8a8_tiled`（:154-165，prio +5）的注释写明
+  “ranks below gemm_nt_q_i8a8_halo_m16 (65 against 70) so M <= 64 runs there”。⇒ **M=8 verify 与 M=1 decode 同一 row / 同一 band**；
+  `halo_m16` 本来就是「一次读 W、16 行一块」，不存在把 W 读两次的 verify 路径。E4 要查的 read-once 缺口 — desk 结论没有，
+  没有可实施的 ≥3% 变更，E4 以 desk 结果关闭（不再花 bench 时间）。
+- 实测参照（exp78-chain7-profile 最后一块，calls≈290 为全 run 累计、含 prefill）：最大 gemm_nt_q 实例 475.349 ms / 290 = 1.639 ms/call；
+  W = 12288×2048 B + bf16 scale 0.39 MB ≈ 25.55 MB → ≈15.6 GB/s（跨全 run 平均）。decode 段独立 per-call 要切窗，不能拿它与
+  「decode GEMM access 435 GB/s」的旧基线直接对比；E4 不作判据。
+- 下一步：E2 的 union 页数仪器（`r3d_attn_decode_h256.hip` g8 union plan）；或 E3（qsa_score 8.2%）。
