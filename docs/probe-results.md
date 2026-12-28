@@ -23812,3 +23812,17 @@ instrument union plan 的 union 页数（avg/max），再决定杠杆。若 unio
 - 结论：E2 那个「少读 / 多行共享 block」的共享已经做在 union 里（页数只 row-pair 的 43%，带宽 22% 峰）；
   瓶颈是 **union 掩码计算的 3× 放大 + 44 TF/s** 的 kernel 效率。下一步要么动 union kernel（按 mask 跳过空页 /
   按行分 work），要么转 E3（prefill qsa_score 8.2%）。E2 以量化数据收口。
+## §435 E3/E5 — qsa_score 已近 FP32 标量峰（无低成本靶）；drafter-only = 8.9% decode（过 5% 门，但 top 很散）
+
+2026-12-28 15:57。E3/E5 的 desk 盘点。
+**E3**（`qsa_score` 占 prefill 8.2% = 4,086.7 ms，晚窗 11.5%；`qsa_select` 3.5%）：几何 n=128 heads=4 blocks=102400 seqs=1 bf16。
+`libgeneric/gen_qsa_score.hip`：每个 (行 m, 块 b) = 4 个 head 各做 128 维 dot → relu 求和；(m,b) 一次 512 MAC = 1024 FLOP；
+32-lane 组一块，一 lane 读它的 n/32=4 个 bf16 块键（256 B/块）。195 个 prefill 块 × 10 个 layer 实例 ≈ 1950 call；
+平均每 call ≈ 105 GFLOP（2048 行 × 平均 ~50k 块的 512 MAC）÷ 2.1 ms ≈ **51 TF/s ≈ FP32 标量峰 61 TF 的 83%**。
+⇒ 没有便宜一半的省法；再快只能上矩阵核（`[4×128]×[128×nblk]`，M=4 形状小、工程大）→ **E3 本轮不立项**；qsa_select 3.5% 同理无廉价靶。
+**E5**（drafter-only 是否 ≥5%）：exp78 chain7 profile 的最后两个块之差（8 个 decode 步）：
+total 319 ms，含 `dflash` 权重路径的 op 28.5 ms → **3.56 ms/step = 8.94%** of decode（40.0 ms/step profiled）。**过 5% 门**。
+但 top 很散：最大单项 `dflash.fc` 也才 1.08 ms/8步（0.135 ms/step），`dflash_conv` 五个各 ~0.1、`ffn_gate_up` 五个各 ~0.09、
+`ffn_down` 各 ~0.08、`gemm_nt_q_multi` 各 ~0.07、`gemm_nt` conv_proj 各 ~0.06。
+无单项 ≥3%；要拿就必须成组做（Pyroclast §429 那批：register-direct f_mul_bf16 / coalesce-fuse sx / MC=16 draft_mul / DSPLIT=12）。
+下一步（若继续 E5）：看 DFlash2 drafter 的 M=8 GEMM 走哪条 row / 能不能整组砍 us；或回 union kernel。
