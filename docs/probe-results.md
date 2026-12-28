@@ -23354,3 +23354,29 @@ libr4d 的 geometry/约束，libr3d gfx1100 上无对应行，不能外推。
 
 - 代码提交：`dflash_tree: tree temperature env + optional chain prefix`。两个开关均默认原行为（temp 1.25、chain_nodes 0），生产 yaml 未改，生产 8099 已恢复（10:10:42 up，chain7）。
 - 备注：exp54 的 1.25/1.5 OOM 重试成功（同配置、同机）；原因未明，重试可以恢复。
+## §417 2026-12-28 正式 A/B：tree9@1.5 vs 生产 chain7 —— 预注册判据通过，切生产
+
+- 预注册（`exp59-ab-prod-tree.ps1` 头，跑前写定）：3 臂 × 3 轮拉丁方 × 3 runs，判据 = median(tree9@1.5) ≥ 1.05 × median(prodchain7) 且 tree9@1.5 的轮中位在 ≥2/3 轮里更高。
+  - `prodchain7`：生产 qwen4-unc.dflash2.yaml（8099；num-speculative-tokens 7、draft-depth adaptive、draft-suffix on）。
+  - `tree9t125` / `tree9t15`：qwen4-unc.tree-400k.yaml（8098；num-spec 9、draft-depth fixed、draft-suffix off）+ RADIANCE_QWEN4_TREE=1、RADIANCE_QWEN4_TREE_TEMP=1.25 / 1.5。
+  - 每臂实例：stop → EmptyWorkingSet trim → 计划任务起引擎 → health → `exp29-prod400k-pinned.ps1 -Size 400000 -GenTokens 128 -TailTokens 1200 -Runs 3`。10:24:51–10:42:08，27 runs；`exp59-<arm>-r<n>.log` / `.stderr.log`。
+- 结果：
+
+| arm | n | tok/s min–max | median | ms/step | tok/step | accept |
+|---|---|---|---|---|---|---|
+| prodchain7 | 9 | 190.0–198.6 | 197.5 | 15.81 | 3.12 | 36.4% |
+| tree9 t1.25 | 9 | 127.7–227.4 | 212.2 | 17.70 | 3.76 | 32.0% |
+| tree9 t1.5 | 9 | 176.1–229.3 | 208.6 | 18.61 | 3.76 | 31.6% |
+
+轮中位（拉丁方 r1 prod,t125,t15；r2 t125,t15,prod；r3 t15,prod,t125）：
+
+| round | prodchain7 | tree9 t1.25 | tree9 t1.5 |
+|---|---|---|---|
+| 1 | 197.5 | 220.3 | 222.3 |
+| 2 | 195.8 | 210.9 | 198.6 |
+| 3 | 197.7 | 212.2 | 219.5 |
+
+- 判定：208.6 ≥ 1.05×197.5 = 207.375（+5.6%）✓；轮 3/3 胜 ✓ → **PASS**。t1.25 也过（+7.4%，3/3），其中位 212.2 略高 3.6 tok/s（噪声内）；按预注册用 1.5。tree9@1.5 8/9 个 run 超过 chain7 的最大值 198.6（唯一 176.1 挂低）。
+- 教训（exp58 作废）：首版 A/B 把 chain7 臂跑在 tree-400k.yaml（fixed / suffix off）→ 仅 153.9 tok/s / acc 20.6%，而生产 chain7 是 197.5 / 36.4%。**draft-depth adaptive + draft-suffix on 在 chain7 上值 ~25%**；对照臂必须用生产 cfg，不能拿 tree 臂的 yaml 当 chain 基线。
+- 切生产（10:43–10:44；备份 *.pre-tree9）：qwen4-unc.dflash2.yaml：num-speculative-tokens 7→9、draft-depth adaptive→fixed、draft-suffix 'on'→'off'；start-radiance-qwen4.bat 在 KVDEPTH 后加 RADIANCE_QWEN4_TREE=1、RADIANCE_QWEN4_TREE_TEMP=1.5。10:44:11 起 health OK，日志 "draft trees: asked" + "proposes a tree of 9 node(s)"。
+- OOM 插曲（切后第一次 400K 验证）：prefill 末 72.9 s 报 `the step loop failed with out of memory`（health 503），boot 日志 `RAM 29.81 GiB, 6.95 GiB available`。重启并在起动前 EmptyWorkingSet trim → 9.26 GiB available 仍 OOM（69.5 s）。再次强 trim（>30 MB 进程 ×2，FreeGB 11.35）→ boot `10.21 GiB available` → 400K warm 69.3 s 成功：run 195.2 tok/s / 18.73 ms/step / 3.66 tok/step / acc 30.5%（`exp60-prod-tree9-verify.log`）。**经验：起前 trim 到 boot available ≥ ~10 GiB**。exp59 各成功臂的 boot available 为 8.46–10.48（8.46 的 chain7 也过了）——边界依赖配置，别再带主机内存余量不足启动 400K。生产现为 tree9@1.5（8099，PID 76132）。
