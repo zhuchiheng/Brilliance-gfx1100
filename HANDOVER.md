@@ -1,6 +1,6 @@
 # HANDOVER — Radiance/Brilliance gfx1100 + Qwen4-35B-A3B
 
-截至 2026-12-28 上午。git main 已推 origin（99b5cb39）。docs/probe-results.md 到 **§423**（§402 B2/B3 prefill chunk 大小 2048/4096/8192 判负 + §401 B1 真冷 400K prefill op profile + §400 多序列 A4 cap 试验判负（12 路归不了本）+ §399 多序列 A 线（A1 smoke + A3 阶梯） + §398 hot-swap 积木粒度（per band/domain/row + 快照 restore）+ §397 hot-swap kernel 上线（引擎热换 kernel，不重启）+ §396 hot-swap 评估 + §395 离线静态门禁落地（plasm amdgpu.py --strict，libr3d 116 obj 全过）+ 含 F 收口实测 + C3-1 判负 + Crimson 源码彻查双探针 + MTP drafter A/B 判负 + 残差② AHEAD 移植判负 + §389 B v2 源码核证 + §390/§391 t4036 对账与 2.13.0 判决 + §392 plasm 全仓调研归口 + §393 head screen 探针判负 + §394 三项可行性核对全关 → 单流 decode 收线）。
+截至 2026-12-28 上午。git main 已推 origin（99b5cb39）。docs/probe-results.md 到 **§426**（§402 B2/B3 prefill chunk 大小 2048/4096/8192 判负 + §401 B1 真冷 400K prefill op profile + §400 多序列 A4 cap 试验判负（12 路归不了本）+ §399 多序列 A 线（A1 smoke + A3 阶梯） + §398 hot-swap 积木粒度（per band/domain/row + 快照 restore）+ §397 hot-swap kernel 上线（引擎热换 kernel，不重启）+ §396 hot-swap 评估 + §395 离线静态门禁落地（plasm amdgpu.py --strict，libr3d 116 obj 全过）+ 含 F 收口实测 + C3-1 判负 + Crimson 源码彻查双探针 + MTP drafter A/B 判负 + 残差② AHEAD 移植判负 + §389 B v2 源码核证 + §390/§391 t4036 对账与 2.13.0 判决 + §392 plasm 全仓调研归口 + §393 head screen 探针判负 + §394 三项可行性核对全关 → 单流 decode 收线）。
 **下一阶段 TODO（prefill / 多序列吞吐 / 稳定性）= `docs/TODO.md`**（2026-12-27 用户 m09698 定）。
 本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs/probe-results.md`（§1–§400）
 与 `AGENTS.md`（工作约定/铁律）。先读 AGENTS.md，再读本文件，再按需跳 §。（§1–§400）
@@ -12,6 +12,9 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
+## 0. 当前接手点（2026-12-28 13:05，§426 后）
+
+**§424–§426（最新，2026-12-28 12:00–13:00）32K NIAH 低命中追查（不是引擎 bug）**：§424 A5 配对复核（ms8-ckf32）32K 并发 6/24 对顺序 6/24 → 无并发回归；§425 命中率长度非单调（10K/14K 16/16、26K 16/16、32K 12/48）、语料/题面措辞敏感（code 2/8 → secret 5/8 → notes 8/8）；§426 加 env 门控 QSA dump（rad_qsa.h `RADIANCE_QSA_DUMP`）对照：depth 0.05 MISS 时 10/10 层在末个 prefill 行(pos 30604)与 step0 anchor 都选到 needle 块(389–392)，depth 0.90 HIT 反而只有 1–2 层 → 选块漏块假设不成立。commit 1a79c0b4（含 dump 埋点）、605950d4。生产 8099 已恢复 tree9@1.5 PID 78512（13:03:18）、RadianceWatchdog Ready；ms8 8097 停。
 ## 0. 当前接手点（2026-12-28 11:55，§421–§423 后）
 
 **§421–§423（最新，2026-12-28 11:55）**：§421 = C1 400K soak 100/100 无泄漏（tps 中位 225.7、ms/step 17.39、acc 33.0%、kv_util 0.975 恒、PM +4 MB/100）；§422 = C6 自动 watchdog（E:\software\radiance-qwen4\watch-radiance-qwen4.ps1 + 计划任务 RadianceWatchdog，每 2 min /health、2 次失败→stop+一次性任务 start、300s 冷却；实测 20 s 拉起）；§423 = A5 多序列正确性初测（ms8 8097）：32K NIAH 8 并发 4/16（顺序对照 3/4；旧 27/27 另一语料）、8 个同 prompt 并发 2 个哈希、单流 32K 冷算 vs prefix-cache 命中输出不同 → **A5 仍开、待查**。生产 8099 PID 72004（11:53:28 起）tree9@1.5，RadianceWatchdog 已 Enable；测完已恢复。
