@@ -12,7 +12,8 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2026-12-28 13:05，§426 后）
+## 0. 当前接手点（2026-12-28 14:00，§427 后）
+**§427 最新（2026-12-28 14:00）**：400K tree9@1.5 的 op profile（exp76）。decode op-time 43.36 ms/step（profiled，未 profiled 18.00）：moe_gemm_q 22.9 / gemm_nt_q 16.7 / hc_write_read 11.4 / **gdn_conv_recurrent_update_had_tree 8.4** / router 5.8 / logits_gemm 4.5 / qsa_score 2.9 / attn_paged_tree 2.4 / qsa_select 2.3 / embed_lookup_q 2.2。prefill 聚合 312 ms/step × ~195 步 = 70.6 s：gemm_nt_q 24.3 / moe_gemm_q 23.9 / attn_paged_gate_had_quant 13.9 / hc_read 11.7 / qsa_score 8.2 / hc_write 6.8 / qsa_select 3.5 / gdn_chunk_scan 2.2 → **QSA/attn 26.0%，prefill 是墙钟大头（76.2 s 里的 70.6 s）**。注意 profile-ops 每 call 附加同步（×2.4，router µs/call 被放大 ~50×），份额仅作择向。资产：`qwen4-unc.tree9-profile.yaml` / `start-tree9-profile.bat` / `exp76-tree9-profile.ps1` / `exp76-tree9-profile.stderr.log` / `exp76-profile-summary.txt` / `exp76-decode-agg.txt` / `exp76-parse-profile.ps1`。**生产 8099 已恢复 tree9@1.5**（PID 83016，13:48:50 起，RadianceWatchdog ready）。下一步候选：gdn tree op 8.4% 或 prefill QSA 26%。goal-266779ca-cf5a-42cf-b73b-9084bc5a85e5 active。
 
 **§424–§426（最新，2026-12-28 12:00–13:00）32K NIAH 低命中追查（不是引擎 bug）**：§424 A5 配对复核（ms8-ckf32）32K 并发 6/24 对顺序 6/24 → 无并发回归；§425 命中率长度非单调（10K/14K 16/16、26K 16/16、32K 12/48）、语料/题面措辞敏感（code 2/8 → secret 5/8 → notes 8/8）；§426 加 env 门控 QSA dump（rad_qsa.h `RADIANCE_QSA_DUMP`）对照：depth 0.05 MISS 时 10/10 层在末个 prefill 行(pos 30604)与 step0 anchor 都选到 needle 块(389–392)，depth 0.90 HIT 反而只有 1–2 层 → 选块漏块假设不成立。commit 1a79c0b4（含 dump 埋点）、605950d4。生产 8099 已恢复 tree9@1.5 PID 78512（13:03:18）、RadianceWatchdog Ready；ms8 8097 停。
 ## 0. 当前接手点（2026-12-28 11:55，§421–§423 后）

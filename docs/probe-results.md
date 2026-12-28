@@ -23497,3 +23497,78 @@ libr4d 的 geometry/约束，libr3d gfx1100 上无对应行，不能外推。
 **结论**：不命中的那次，在**产出第一个答案 token 的状态**（末个 prompt 行 pos 30604 与 step0 anchor）上，10 个 QSA 层的选块**全部包含** needle 块；反而命中的 0.90 那次只含 1–2 层（1–2 块）仍答对。→ “选块把 needle 漏掉”不是 32K 低命中的原因（至少不是必要的解释）；一次样本下选块包含度与命中不相关。与 §425 的非单调一起，更支持是模型在 32K 下的质量/近似注意力现象。样本只有 2 题，不能做显著性结论。
 
 **样本**：`E:\software\radiance-qwen4\exp73-qsa-dump-d05.txt` / `…-d90.txt`（各 1487 / ~2600 行，3.86MB），`exp73-dump-run*.json`。dump 埋点在 rad_qsa.h（env 门控，默认无输出）。**状态**：测完即停 ms8-ckf32，恢复生产 8099（tree9@1.5）并 Enable RadianceWatchdog。
+## §427 2026-12-28 下午 400K tree9@1.5 op profile（exp76）— decode 43.4 ms/step（profiled）: moe 22.9 / gemm 16.7 / hc 11.4 / gdn-tree 8.4; prefill 仍是 70.6 s 的大头
+
+**触发**：m18305「好，，设目标，开工」→ goal-266779ca…「在 400K 单流生产配置（tree9@1.5）上测 decode 的 op profile，定位最大耗时项；按实测决定并实施下一项 400K 单流优化」。§426 后没有 tree9 时代的 400K profile。
+
+**做法/资产**（E:\software\radiance-qwen4\）：
+- `qwen4-unc.tree9-profile.yaml` = 生产 qwen4-unc.dflash2.yaml 字节级复制 + `    profile-ops: true`（插在 `draft-suffix: 'off'` 之后）。
+- `start-tree9-profile.bat` = start-radiance-qwen4.bat 副本（CFG/日志/PID 名换） + `set "RADIANCE_PROFILE_EVERY=8"`（RADIANCE_QWEN4_TREE=1、TREE_TEMP=1.5 原样）。
+- `exp76-tree9-profile.ps1`：Disable RadianceWatchdog → stop → EmptyWorkingSet trim → 起 profiled 8099 → 400K sizing → POST max_tokens 256 → copy stderr → stop → ScheduledTasks 起回生产 → enable watchdog。
+- **必须先 trim**：第一次 7.84 GiB available 仍启动 OOM（embedding-placement ram：需要 970.00 MiB + 6.00 GiB spare）；trim 到 9.84 GiB 才起（14.2 s，22.24 GiB）。
+- 请求：prompt_n 400,514 / cache_n 0 / prompt_ms 70,577.2 / ttft 70.58 s / predicted_n 256 / predicted_ms 5,541.6 (46.2 tok/s) / draft_n 576 / accepted 194 / draft_steps 64；wall 76.19 s。stderr `exp76-tree9-profile.stderr.log` 5,349,652 B，32 个 dump（每 8 steps，累计计数）。
+- step0/1..24 windows = prefill chunks（~195 个 2048 chunk），window 25..31 = decode（56 步；请求实际 64 步）。脚本 exp76-parse-profile.ps1 / exp76-decode-agg.ps1 / exp76-win-top.ps1；结果 exp76-profile-summary.txt / exp76-decode-agg.txt。
+
+**decode 聚合（w25..31；56 步；op-time 合计 2,428.3 ms = 43.36 ms/step，未 profiled 18.00 ms/step，×2.4 膨胀）**
+
+| op | ms/step | share | calls/step | µs/call |
+|---|---:|---:|---:|---:|
+| moe_gemm_q | 9.94 | 22.9% | 80 | 124.3 |
+| gemm_nt_q | 7.23 | 16.7% | 198 | 36.5 |
+| hc_write_read | 4.96 | 11.4% | 78 | 63.5 |
+| gdn_conv_recurrent_update_had_tree | 3.65 | 8.4% | 30 | 121.8 |
+| router_gemm_topk_scatter | 2.53 | 5.8% | 40 | 63.2 |
+| logits_gemm | 1.95 | 4.5% | 2 | 977.2 |
+| gated_had_quant_i8g | 1.57 | 3.6% | 85 | 18.4 |
+| gemm_nt | 1.38 | 3.2% | 51 | 27.1 |
+| qsa_score | 1.27 | 2.9% | 10 | 127.4 |
+| attn_paged_tree | 1.04 | 2.4% | 10 | 103.6 |
+| qsa_select | 0.98 | 2.3% | 10 | 97.8 |
+| embed_lookup_q (host) | 0.94 | 2.2% | 1 | 938 |
+| dflash_conv | 0.74 | 1.7% | 20 | 36.8 |
+| had_quant_act_i8g | 0.57 | 1.3% | 17 | 33.7 |
+| qk_norm_rope_gate_kv_store | 0.55 | 1.3% | 10 | 54.8 |
+| gemm_nt_q_multi | 0.52 | 1.2% | 10 | 51.5 |
+| add_rmsnorm | 0.48 | 1.1% | 10 | 47.7 |
+| qk_norm_rope_gate | 0.42 | 1.0% | 10 | 40.0 |
+| qsa_work_bkey_tail | 0.40 | 0.9% | 10 | 40.0 |
+| attn_paged | 0.36 | 0.8% | 5 | 71.1 |
+| qkv_norm_rope_kv_store | 0.34 | 0.8% | 10 | 34.0 |
+| hc_read | 0.27 | 0.6% | 3 | 91.0 |
+| moe_gather | 0.26 | 0.6% | 40 | 6.5 |
+| row_topk | 0.22 | 0.5% | 1 | 219.8 |
+| pool_rows | 0.20 | 0.5% | 5 | 40.0 |
+| qsa_tree_table | 0.20 | 0.5% | 10 | 19.5 |
+
+host 0.94 ms/step；dev 42.42 ms/step。
+
+**prefill 聚合（w4..w23，20 windows × 8 步 = 160 步；49,946 ms = 312.2 ms/step）**
+
+| op | ms | share |
+|---|---:|---:|
+| gemm_nt_q | 12,151.5 | 24.3% |
+| moe_gemm_q | 11,931.3 | 23.9% |
+| attn_paged_gate_had_quant | 6,957.4 | 13.9% |
+| hc_read | 5,839.4 | 11.7% |
+| qsa_score | 4,086.7 | 8.2% |
+| hc_write | 3,393.0 | 6.8% |
+| qsa_select | 1,767.1 | 3.5% |
+| gdn_chunk_scan | 1,120.0 | 2.2% |
+| moe_gather | 672.0 | 1.3% |
+| cast | 356.5 | 0.7% |
+| ngram_ids | 309.8 | 0.6% |
+| embed_lookup | 308.4 | 0.6% |
+| embed_lookup_q | 229.9 | 0.5% |
+| qsa_work_bkey_tail | 194.8 | 0.4% |
+| rmsnorm | 129.4 | 0.3% |
+| rope | 98.1 | 0.2% |
+
+qsa_score 随窗口涨（~0 → 334 ms/窗 末段）；w24 是 transition，w25..31 纯 decode。
+
+**判读**
+- **prefill 是墙钟的大头**：400K 请求 76.2 s 里 prefill 70.6 s，decode（256 tok）5.54 s。
+- prefill：MoE 23.9 + GEMM 24.3 + QSA/attn 26.0（attn 13.9 / score 8.2 / select 3.5 / work 0.4）+ HC 18.5 + GDN 2.2。与 §401（旧 chain7 时代）一致：同几家、只是上下文越长 QSA 份额越大。
+- decode：moe 22.9 / gemm 16.7 / hc 11.4 / gdn-tree 8.4 前四 = 59.4%。前三族此前都已判「地板」（§377–381，§376）；**gdn_conv_recurrent_update_had_tree 是 §411 新加的 tree 专用 op，此前没单独解过 8.4%**。
+- 口径：profile-ops 每 call 附加同步 → 小 op 的 µs/call 显著膨胀（例：router 63 µs/call，§381 真实 ~1.3 µs）。份额仅作择向；绝对值不能当真实耗时。
+
+**决定**：先看 tree GDN op 与 QSA prefill 两个候选；未写结论前不动生产。
