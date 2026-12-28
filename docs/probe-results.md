@@ -23304,3 +23304,26 @@ libr4d 的 geometry/约束，libr3d gfx1100 上无对应行，不能外推。
 - 4096 对照（§413）：tree 17.44 vs chain 18.8 ms/step（同 spec15）。
 - 树 draft 带随机性（dflash_tree tree_temp 1.25）→ 每次 draft_n 600/420/435 不同；样本少（3 次），只作方向性结论。
 **结论**：400K sparse QSA tree verify 端到端跑通（与 chain 同 ms/step、tok/s +58%），但稳态只略高于生产 chain7；生产基线仍是 chain7 的方案（tree 未改默认）。下一步可选：num-speculative-tokens 8-15 扫 tree 宽度、把 400K tree 与 chain7 同轮对照；或停在这里把生产恢复。
+## §415 2026-12-28 09:27 tree 宽度扫描（num-speculative-tokens 8..15）→ 候选 tree9，尚未定论
+
+资产：`exp53-tree-width-scan.ps1`（4096 yaml 不变，只改 num-speculative-tokens；每档 stop→trim→start 8098→exp29 400K pinned 1200 tail / 128 gen / 3 runs）；`exp53b-confirm.ps1`（对 9/10/15 与 chain7 各 +6 runs）。
+日志：`exp53-tree-w{8..15}.log`、`exp53b-tree-w{9,10,15}.log`、`exp53-chain7.log`、`exp53b-chain7.log`。所有档 stderr 都有 `proposes a tree of N node(s)`，实测宽度正确。
+
+第一轮 n=3（中位）：
+| width | tok/s | ms/step | tok/step | acc |
+|---|---|---|---|---|
+| 8 | 166.0 | 17.93 | 2.98 | 24.7% |
+| 9 | 206.4 | 17.72 | 3.66 | 30.2% |
+| 10 | 205.7 | 18.86 | 3.88 | 28.8% |
+| 11 | 186.5 | 19.06 | 3.56 | 24.2% |
+| 12 | 155.8 | 19.57 | 3.05 | 16.9% |
+| 13 | 182.5 | 21.26 | 3.88 | 22.8% |
+| 14 | 190.4 | 21.69 | 4.13 | 23.7% |
+| 15 | 215.0 | 20.53 | 4.41 | 23.0% |
+| chain7 生产 (同轮) | 197.4 | 15.82 | 3.12 | 36.4% |
+
+第二轮 n=6（复测前三 + chain7）：tree9 223.0 tok/s（16.88 ms/step, 3.76 tok/step, 30.7%）；tree10 209.9（17.94, 3.76, 27.6%）；tree15 198.2（20.18, 4.00, 20.8%）；chain7 198.0（15.77, 3.12, 36.4%）。
+合并 n=9：tree9 中位 218.8 / 均 201.6（134.3–230.9）；tree10 207.8 / 204.7（181.2–221.8）；tree15 198.2 / 196.3（147.7–219.7）；chain7 中位 197.4 / 均 197.0（194.1–198.7，极稳）。
+- **候选 tree9**：合并中位 +10.8% vs chain7，但均值只 +2.3%（两次冷启首发 134.3/136.3）；n=9 方差大（树 draft 有随机性 tree_temp 1.25）。tree10 +5% 左右；tree15 拉平（第一轮 215 是噪声）；8/11/12/13/14 只测了 3 发。
+- chain7 9 发：3.12 tok/step、acc 36.4% 每发完全一致（greedy 链确定性）；树各档 acc 16.6–36%。每步耗时 tree9 17.7 vs chain7 15.85（+12%），靠 tok/step 3.53 vs 3.12 抵消。
+- 结论：没有一档宽度能稳定赢 chain7；tree9 值得再做一轮更多样本（或调低 tree_temp 后重扫）才能定。生产 yaml 未改（chain7）；yaml 已还原 num-spec 15。
