@@ -268,6 +268,195 @@ constexpr long long kMxWavesTarget = 4096;
  * heads) would otherwise dominate. */
 constexpr long long kMxMinTiles    = 4;
 
+/* PORT (PR#61 Phoenix1x, feat/rx7900gre-5600x-qwen4-windows-tuning @ 2db057ac): the coalesced
+ * form's grid target. Theirs is 80 CUs x 4 SIMDs x 8 waves x 2 rounds = 5120; ours is 96 CUs, so
+ * the like-for-like value is 6144 — left to the local retest to pick (docs gate: 400K A/B), the
+ * patch keeps their number for now so the first A/B measures their exact tuning. Applies ONLY to
+ * the RADIANCE_HALO_QSA_COALESCE=1 form; the default form keeps kMxWavesTarget. */
+constexpr long long kMxWavesTargetCoal = 5120;
+
+/* Bank-conflict-free 16B-chunk XOR swizzle over 16 rows x 128 bf16 (256 B/row = 16 chunks of 16 B).
+ * Both row r (0..15) and chunk c (0..15) are 4-bit indices, so c ^ r is a bijection on 0..15:
+ *   - coalesced 256 B wave write (32 lanes x uint2 = 8 B/lane): 32 distinct banks (0 conflicts);
+ *   - WMMA fragment read (16 lanes x ds_read_b128): all 32 banks hit at peak 128 B/cycle. */
+__device__ __forceinline__ int qsa_lds_u2_idx(int r, int lane) {
+    const int c = (lane >> 1) ^ r;
+    return r * 32 + c * 2 + (lane & 1);
+}
+__device__ __forceinline__ v16bf qsa_lds_frag(const unsigned short* tile, int r, int ks) {
+    const int c0 = (2 * ks) ^ r;
+    const int c1 = (2 * ks + 1) ^ r;
+    union { uint4 w[2]; v16bf f; } u;
+    u.w[0] = *(const uint4*)(tile + r * 128 + c0 * 8);
+    u.w[1] = *(const uint4*)(tile + r * 128 + c1 * 8);
+    return u.f;
+}
+__device__ __forceinline__ uint2 qsa_ld_u2(const unsigned short* p, bool aligned) {
+    if (aligned) return *(const uint2*)p;
+    const uint32_t lo = (uint32_t)p[0] | ((uint32_t)p[1] << 16);
+    const uint32_t hi = (uint32_t)p[2] | ((uint32_t)p[3] << 16);
+    return make_uint2(lo, hi);
+}
+
+/* The coalesced matrix form (PR#61 RADIANCE_HALO_QSA_COALESCE), launched only when the env is on;
+ * the default qsa_score_mx_kernel above is untouched by it. RDNA3 (gfx1100) wave32 WMMA takes
+ * 16-bf16 v16bf fragments (8 VGPRs each). Their diagnosis — qf[4][8] (256 VGPRs) + kf[8] + acc[4]
+ * overflow the 256-VGPR file and spill ~130 VGPRs to global scratch per block tile — is the same
+ * spill our audit B (2026-12-23) fixed with the per-head reload + unroll 1 above; this is a second
+ * answer to the same lesion: stage q once per workgroup into LDS (16 KiB) and keys per wave
+ * (16 KiB), read fragments back through ds_read, and coalesce the scattered f32 writeback through
+ * the wave's own key tile (1 KiB of the existing 4 KiB) after the mmas. 32 KiB LDS = 2 workgroups
+ * = 8 waves/CU on the 64 KiB file. Bit-identical by construction: ks=0..7 per head, heads 0..3,
+ * then * inv, exactly as the fused form (the values staged into LDS equal the fragP loads — the
+ * XOR swizzle is a bijection within each 16-chunk row and the fragment read inverts it).
+ * NOT the §341/§347 b256 layout variant: the wave's row/tile mapping and grid shape are unchanged,
+ * only the memory paths go through LDS. The mx1h PLANE form is unaffected (it passes vec=0). */
+template <int HEADS>
+__device__ __forceinline__ void qsa_score_mx_coal_body(
+    const unsigned short* __restrict__ q, const unsigned short* __restrict__ bk,
+    const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,
+    const int32_t* __restrict__ nc, float* __restrict__ out,
+    int M, int nb, int nseq, int tpw, int q_ld, int bk_ld, int bt_ld, int out_ld) {
+
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & (kWave - 1), wave = tid >> 5;
+    const int half = lane >> 4, col = lane & 15;
+    const int m0 = (int)blockIdx.y * kMxQ;
+    if (m0 >= M || nseq <= 0) return;       /* workgroup-uniform before the s_q barrier */
+    const int wb0 = ((int)blockIdx.x * kMxWaves + wave) * tpw * 16;
+    const float inv = rsqrtf((float)(kMxKS * 16));
+
+    __shared__ __attribute__((aligned(16))) unsigned short s_q[HEADS * kMxQ * 128];
+    __shared__ __attribute__((aligned(16))) unsigned short s_k[kMxWaves * 16 * 128];
+
+    const bool q_u2 = ((q_ld & 3) == 0) && ((((uintptr_t)q) & 7u) == 0);
+    const bool bk_u2 = ((bk_ld & 3) == 0) && ((((uintptr_t)bk) & 7u) == 0);
+
+    /* Cooperatively stage the 16 query rows for all HEADS into XOR-swizzled s_q (one barrier). */
+    for (int idx = wave; idx < HEADS * kMxQ; idx += kMxWaves) {
+        const int h = idx / kMxQ, r = idx - h * kMxQ;
+        const int qr = m0 + r < M ? m0 + r : M - 1;
+        const unsigned short* qp = q + (size_t)qr * q_ld + (size_t)h * 128 + lane * 4;
+        const uint2 v = qsa_ld_u2(qp, q_u2);
+        *((uint2*)(s_q + h * (kMxQ * 128)) + qsa_lds_u2_idx(r, lane)) = v;
+    }
+    __syncthreads();
+
+    if (wb0 >= nb) return;                  /* wave-uniform past the workgroup barrier */
+
+    unsigned short* const skw = s_k + wave * (16 * 128);
+    const int mlim = m0 + kMxQ < M ? m0 + kMxQ : M;
+    const int cu0 = cu[0];
+    for (int m = m0 < cu0 ? cu0 : m0; m < mlim; ) {
+        /* The sequence of query `m`: exactly one entry of `cu` brackets it. */
+        int seq = -1;
+        for (int i0 = 0; i0 < nseq; i0 += kWave) {
+            const int i = i0 + lane;
+            const unsigned long long hit = __ballot(i < nseq && m >= cu[i] && m < cu[i + 1]);
+            if (hit) { seq = i0 + __ffsll((long long)hit) - 1; break; }
+        }
+        if (seq < 0) return;                /* past the batch: so is every later row */
+        const int mend = cu[seq + 1] < mlim ? cu[seq + 1] : mlim;
+        const int nbs  = nc[seq] < nb ? nc[seq] : nb;
+        const int bend = wb0 + tpw * 16 < nbs ? wb0 + tpw * 16 : nbs;
+        const int32_t* tab = bt + (size_t)seq * bt_ld;
+
+        /* Read the next tile's page id while this tile's keys load, hiding one dependent latency
+         * per tile. */
+        int pg_next = wb0 + col < bend ? tab[wb0 + col] : -1;
+        for (int b0 = wb0; b0 < bend; b0 += 16) {
+            const int b  = b0 + col;
+            const int pg = pg_next;
+            pg_next = b + 16 < bend ? tab[b + 16] : -1;
+            /* Which of the tile's sixteen blocks have no page: lanes 0-15 each read one. */
+            const unsigned absent = (unsigned)__ballot(pg < 0) & 0xFFFFu;
+
+            /* Coalesced 256 B wave loads of all 16 block keys into this wave's private LDS tile
+             * in 4-block pipelined batches (4 x uint2 = 8 VGPRs in flight). */
+#pragma unroll
+            for (int bi0 = 0; bi0 < 16; bi0 += 4) {
+                uint2 kv[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int pgi = __builtin_amdgcn_readlane(pg, bi0 + k);
+                    const unsigned short* kp = bk + (size_t)(pgi >= 0 ? pgi : 0) * bk_ld + lane * 4;
+                    kv[k] = qsa_ld_u2(kp, bk_u2);
+                }
+#pragma unroll
+                for (int k = 0; k < 4; ++k)
+                    *((uint2*)skw + qsa_lds_u2_idx(bi0 + k, lane)) = kv[k];
+            }
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+            __builtin_amdgcn_wave_barrier();
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+
+            v8f acc[HEADS];
+#pragma unroll
+            for (int h = 0; h < HEADS; ++h)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) acc[h][e] = 0.0f;
+#pragma unroll
+            for (int ks = 0; ks < kMxKS; ++ks) {
+                const v16bf kf = qsa_lds_frag(skw, col, ks);
+#pragma unroll
+                for (int h = 0; h < HEADS; ++h) {
+                    const v16bf qf = qsa_lds_frag(s_q + h * (kMxQ * 128), col, ks);
+                    acc[h] = mma(kf, qf, acc[h]);
+                }
+            }
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+            __builtin_amdgcn_wave_barrier();
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+
+            /* D[block][query]: this lane holds query `col` against blocks b0 + 2*e + half on
+             * gfx11 (D[2*e + (lane>>4)][lane & 15], halo_wmma.h). */
+            /* Coalesced 64B cache-line writeback via per-wave skw LDS (1 KiB of existing 4 KiB;
+             * 0 extra LDS, 0 __syncthreads(), 0 bank conflicts via col^bb XOR swizzle):
+             * eliminates 8x-16x scattered-row write amplification at long contexts (128K-512K). */
+            float* const sout = (float*)skw;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int bb = 2 * e + half;
+                float s = 0.0f;
+#pragma unroll
+                for (int h = 0; h < HEADS; ++h) s += fmaxf(acc[h][e], 0.0f);
+                sout[col * 16 + (bb ^ col)] = ((absent >> bb) & 1u) ? -INFINITY : s * inv;
+            }
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+            __builtin_amdgcn_wave_barrier();
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+
+            const bool b_in = (b0 + col) < bend;
+            const int r_lo = (m - m0) & ~1;
+            const int r_hi = mend - m0;
+            for (int r0 = r_lo; r0 < r_hi; r0 += 2) {
+                const int r = r0 + half;
+                const int qr = m0 + r;
+                if (qr >= m && qr < mend && b_in) {
+                    out[(size_t)qr * out_ld + b0 + col] = sout[r * 16 + (col ^ r)];
+                }
+            }
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+            __builtin_amdgcn_wave_barrier();
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+        }
+        m = mend;
+    }
+}
+
+template <int HEADS, class CH = HaloUnchained>
+__global__ __launch_bounds__(kMxWaves * kWave)
+void qsa_score_mx_coal_kernel(
+    const unsigned short* __restrict__ q, const unsigned short* __restrict__ bk,
+    const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,
+    const int32_t* __restrict__ nc, float* __restrict__ out,
+    int M, int nb, int nseq, int tpw, int q_ld, int bk_ld, int bt_ld, int out_ld, int vec) {
+    (void)vec;
+    if (CH::on) halo_chain_wait();
+    qsa_score_mx_coal_body<HEADS>(q, bk, bt, cu, nc, out, M, nb, nseq, tpw, q_ld, bk_ld, bt_ld, out_ld);
+    if (CH::on) halo_chain_done();
+}
+
 /* PLANE = the mx1h form (docs sec 324): one head per launch (blockIdx.z), writing that head's
  * relu plane WITHOUT the head sum and WITHOUT the 1/sqrt(n) scale -- `out` is then the plane
  * slab [4][M][nb] with pitch nb -- and qsa_score_reduce_kernel does the ordered reduce. Bit-
@@ -478,8 +667,19 @@ static int halo_qsa_score_bf16_emit(long long q, long long bk, long long bt, lon
     if (mx) {
         /* Tiles per wave: about kMxWavesTarget waves in the grid, at least kMxMinTiles each. */
         const long long qt = (M + kMxQ - 1) / kMxQ, tiles = (nb + 15) / 16;
-        long long tpw = (tiles * qt + kMxWavesTarget - 1) / kMxWavesTarget;
-        if (tpw < kMxMinTiles) tpw = kMxMinTiles;
+        /* PORT (PR#61): off by default (our gate rule), 1 opts in. Their two grid-sizing deltas
+         * apply to the coalesced form only: the 5120-wave target (their 80-CU occupancy math) and
+         * the decode floor of 2 tiles per wave (at qt == 1 and M <= 8 the staged s_q is 1-8 KiB,
+         * so a finer split buys waves without costing query reuse). The default form's sizing and
+         * every one of its bits are unchanged. */
+        static const int coalesce_on = [] {
+            const char* e = getenv("RADIANCE_HALO_QSA_COALESCE");
+            return (e && e[0] == '1' && !e[1]) ? 1 : 0;
+        }();
+        const long long target = coalesce_on ? kMxWavesTargetCoal : kMxWavesTarget;
+        const long long min_t  = (coalesce_on && qt == 1 && M <= 8) ? 2 : kMxMinTiles;
+        long long tpw = (tiles * qt + target - 1) / target;
+        if (tpw < min_t) tpw = min_t;
         const unsigned gx = (unsigned)((tiles + tpw * kMxWaves - 1) / (tpw * kMxWaves));
         const int vec = (out_ld % 4 == 0) && ((out & 15) == 0);
         /* The mx1h form (docs sec 324): at M <= 4 with exactly four heads and n = 128, run the
@@ -502,6 +702,27 @@ static int halo_qsa_score_bf16_emit(long long q, long long bk, long long bt, lon
                                                            : qsa_score_reduce_kernel<HaloUnchained>),
                                 dim3(rb, (unsigned)M), dim3(kThreads), 0,
                                 (const float*)plane, (float*)out, nb, out_ld, n, (size_t)M * nb);
+            return emit_rc;
+        }
+        /* The coalesced form (PR#61 RADIANCE_HALO_QSA_COALESCE): same grid, same args, the staged
+         * kernel instead of the register form. mx1h wins when both envs are on (its block returns
+         * above); no instantiation exists for PLANE + coalesce — the plane path already passes
+         * vec=0 and stays the uncoalesced kernel. */
+        if (coalesce_on) {
+#define RAD_QSA_MXC(H)                                                                            \
+            emit_rc = HALO_EMIT(stream, (halo_chain_flag() ? qsa_score_mx_coal_kernel<H, r4dchain> : qsa_score_mx_coal_kernel<H, HaloUnchained>), dim3(gx, (unsigned)qt), \
+                                dim3(kMxWaves * kWave), 0, (const unsigned short*)q,              \
+                                (const unsigned short*)bk,                                        \
+                                (const int32_t*)bt, (const int32_t*)cu, (const int32_t*)nc,       \
+                                (float*)out, M, nb, nseq, (int)tpw, q_ld, bk_ld, bt_ld, out_ld, vec)
+            switch (heads) {
+                case 1: RAD_QSA_MXC(1); break;
+                case 2: RAD_QSA_MXC(2); break;
+                case 3: RAD_QSA_MXC(3); break;
+                case 4: RAD_QSA_MXC(4); break;
+                default: return HALO_NO(RAD_E_SHAPE);
+            }
+#undef RAD_QSA_MXC
             return emit_rc;
         }
 #define RAD_QSA_MX(H)                                                                             \

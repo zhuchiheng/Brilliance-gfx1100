@@ -2027,7 +2027,17 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
          * stays in the 32 MiB last-level cache between the norm pass that streams it and the two
          * products that read it back in short runs; a whole 2048-row chunk does not, and those
          * runs then go to DRAM (2.8 against 1.6 ms a chunk). */
-        constexpr long long kHcfSlice = 1024;
+        /* PORT ADAPTATION: Phoenix1x made this unconditional. Our gate rule demands default-OFF,
+         * and this is a PREFILL-side launch-count retune (our 400K baseline is decode-dominated,
+         * hc_write_read 12.3% folded into normdec) with an upstream disagreement worth noting:
+         * the comment above (ours, from the PR base) measures the last-level cache at 32 MiB and
+         * the 2048-row slice's h at >32 MiB, while they assume 64 MB IC. Set
+         * RADIANCE_R3D_HC_SLICE2048=1 to reproduce their behaviour. */
+        static const bool slice2048_on = [] {
+            const char* e = std::getenv("RADIANCE_R3D_HC_SLICE2048");
+            return e && e[0] == '1' && !e[1];
+        }();
+        const long long kHcfSlice = (slice2048_on && HN <= 8192) ? 2048 : 1024;
         if (!BF) {
             const long long pu = (long long)HN * (lr / 16);
             hcf_plane_kernel<<<dim3((unsigned)((pu + 255) / 256)), 256, 0, st>>>(upp, uld, Wup, (int)HN,
