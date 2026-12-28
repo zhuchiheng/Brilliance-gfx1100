@@ -2843,6 +2843,27 @@ static const RadConstraint cVsaNabla[] = {
     C_EQ("head_dim", 64), C_EQ("tile_t", 1), C_EQ("tile_h", 8), C_EQ("tile_w", 8),
     C_GE("patch", 1),
 };
+/* Libhalo's fused DFlash2 conv junctions (halo_dflash_conv_fused.hip), for gfx11 wave32. */
+extern "C" int halo_rad_dflash_conv_had_quant_i8g(const RadArgs*, RadStream);
+extern "C" int halo_rad_dflash_conv_add_rmsnorm(const RadArgs*, RadStream);
+extern "C" int r3d_shape_dflash_conv_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
+extern "C" int r3d_shape_dflash_conv_add_rmsnorm(const RadParam*, int, int, RadOpdDesc*);
+static const RadConstraint cDflashConvHadQuantI8g[] = {
+    C_GE("T", 1), C_LE("T", 65535),
+    C_DIV("hidden_size", 128), C_GE("hidden_size", 128),
+    C_GE("taps", 2), C_LE("taps", 4),
+    C_DIV("group_size", 4), C_GE("group_size", 4), C_LE("group_size", 128),
+    C_DIV("group", 128), C_GE("group", 128), C_LE("group", 256),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cDflashConvAddRmsNorm[] = {
+    C_GE("T", 1), C_LE("T", 65535),
+    C_DIV("hidden_size", 32), C_GE("hidden_size", 32),
+    C_GE("taps", 2), C_LE("taps", 4),
+    C_GE("group_size", 1), C_LE("group_size", 256),
+    C_IN("dtype", "bf16"),
+};
+
 static const RadKernelInfo kKernels[] = {
 #ifdef R3D_DENSE_IQR
     r3d_i8_gemm::packed,
@@ -2850,6 +2871,20 @@ static const RadKernelInfo kKernels[] = {
     r3d_i8_gemm::iqr_tiled,
     r3d_i8_gemm::iqr_gated_m16,
 #endif
+
+ROW_DEV_NOTUNE("dflash_conv_had_quant_i8g_bf16", "dflash_conv_had_quant_i8g", "dflash",
+    "fused DFlash2 prepare conv, 128-wide FWHT and symmetric int8 activation quantisation",
+    "T 1..65535, hidden_size a multiple of 128, taps 2 or 4, pow2 group_size 4..128, quant group 128 or 256",
+    "bf16 x / delta / base in, int8 codes and f32 per-group scales out; byte-identical to dflash_conv followed by had_quant_act_i8g",
+    R3D_PRIO_ONLY, cDflashConvHadQuantI8g, halo_rad_dflash_conv_had_quant_i8g, nullptr, nullptr,
+    nullptr, r3d_shape_dflash_conv_had_quant_i8g),
+
+ROW_DEV_NOTUNE("dflash_conv_add_rmsnorm_bf16", "dflash_conv_add_rmsnorm", "dflash",
+    "fused DFlash2 finish conv, in-place residual add and RMSNorm",
+    "T 1..65535, hidden_size a multiple of 32, taps 2 or 4, pow2 group_size 1..256, disjoint src / x / y",
+    "bf16 src / delta / base in, bf16 x inout, f32 or bf16 w in, bf16 y out; byte-identical to dflash_conv followed by add_rmsnorm",
+    R3D_PRIO_ONLY, cDflashConvAddRmsNorm, halo_rad_dflash_conv_add_rmsnorm, nullptr, nullptr,
+    nullptr, r3d_shape_dflash_conv_add_rmsnorm),
 
 ROW_DEV_NOTUNE("attn_prefix_self_h128_bf16", "attn_prefix_self", "attn",
     "attention over a paged prefix and the pass's own rows, causal over the own rows or not",

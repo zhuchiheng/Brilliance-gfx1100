@@ -23928,3 +23928,21 @@ max_model_len 409600）；RadianceWatchdog 已 Enable（Ready）。试验期用 
 - 要价：E5 若打折 drafter 30%（−0.55 ms）→ +3.3% tok/s。下步看 drafter 的 op 构成（§435 drafter-only：gemm_nt_q 10.00、dflash_conv 5.58、gemm_nt_q_multi 3.69、add_rmsnorm 3.17、gemm_nt 3.15、qkv_norm_rope_kv_store 2.92，ms/8 步）能否"成组"。
 
 **收尾**：临时 instrument 已 git checkout+重建回干净 radiance.exe；生产 8099 回 chain7、RadianceWatchdog Enabled(Ready)。
+---
+
+## §440 E5 收口：drafter conv 融合（halo_dflash_conv_fused 上 libr3d）→ +0.26%（<3%）判负
+
+2026-12-28 21:30。§439 量到 drafter GPU 1.82 ms/step（10.9%）；§435 的 drafter-only 3.56 ms/step（profiled）里 dflash_conv + had_quant/add_rmsnorm 是散货。E5 的把手 = 把 dflash 的 conv 与其后的 had_quant_act_i8g / add_rmsnorm 合成一次 launch：libhalo 已有两个 fused 行（halo_dflash_conv_fused.hip），只是 libr3d 没接。本轮把它加进 libr3d source 列表，在 `r3d_rows.cpp` 注册两行（`dflash_conv_had_quant_i8g`、`dflash_conv_add_rmsnorm`，R3D_PRIO_ONLY），`r3d_shapes.cpp` 加两个 shape 函数（+79 行，3 文件）。det-check 6/6 `782BD37FD282D7C7`（3821 chars）。
+
+**profile 侧**（E5 build，exp78-chain7-profile 复跑）：decode 88 步 op-sum 40.57 ms/step，drafter-owned 3.35 ms/step（8.3%）vs §435 的 3.56（8.94%）→ 只省 ~6% drafter。
+
+**真实 A/B**（`exp29-prod400k-pinned.ps1`，生产 chain7 yaml，400K pinned tail-1200，128 gen，5 发，同 prompt）：
+
+| 臂 | 5 runs ms/step | median | tok/s | tok/step | acc |
+|---|---:|---:|---:|---:|---:|
+| E5（fused conv） | 16.96 / 15.80 / 15.55 / 15.63 / 15.45 | **15.63** | 157.5 | 2.46 | 24.6% |
+| 无 E5（git stash 3 文件 + 重建） | 16.95 / 15.90 / 15.67 / 15.67 / 15.52 | **15.67** | 157.1 | 2.46 | 24.6% |
+
+Δ = 0.04 ms/step = **+0.26% tok/s**（门 ≥3%）→ **E5 判负**。两臂 draft_n 313 / acc_n 77 完全相同（贪心输出与接受率一致），对比有效。注意本轮 acc 24.6%（tok/step 2.46）低于 §418 的 34.4%（4.13）——切片差异，tok/s 不可跨轮比，只比同轮 A/B。日志 `exp87-e5ab-with.log` / `exp87-e5ab-base.log`。
+
+**收尾**：E5 的三文件 diff 提交在分支 exp/e2e5-20261228（不进 main）；生产 8099 恢复（E5 build，chain7，PID 22028，21:31:58 起），RadianceWatchdog Ready。E2（§437，−3.98% prefill）也已过门留在同分支，未 merge main。

@@ -276,6 +276,7 @@ list(APPEND R3D_SRC
   "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_attn_gen.hip"
   "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_attn_dense_bf16.hip"
   "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_attn_vit_h72_bf16.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_dflash_conv_fused.hip"
   "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_conv2d_nhwc.hip"
   "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_fused_quant_fp8.hip"
   "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_gdn_chunk_scan.hip"

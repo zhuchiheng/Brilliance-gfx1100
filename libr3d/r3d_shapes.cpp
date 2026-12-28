@@ -2247,3 +2247,46 @@ extern "C" int r3d_shape_wres_read_had_quant_i8g(const RadParam* p, int n_p, int
                              opd((uint32_t)RAD_F32, M, n / g), opd((uint32_t)RAD_BF16, M, n) };
     R3D_PICK(l);
 }
+
+/* dflash_conv_had_quant_i8g: T x hidden input, its taps x NG delta, the taps x hidden base,
+ * i8 codes [T, hidden] and f32 scales [T, hidden / group] (halo_dflash_conv_fused.hip). */
+extern "C" int r3d_shape_dflash_conv_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                   RadOpdDesc* out) {
+    const int64_t T    = gi(p, n_p, "T", 0);
+    const int64_t H    = gi(p, n_p, "hidden_size", 0);
+    const int64_t taps = gi(p, n_p, "taps", 0);
+    const int64_t NG   = gi(p, n_p, "NG", 0);
+    const int64_t grp  = gi(p, n_p, "group", 128);
+    if (T <= 0 || H <= 0 || taps <= 0 || NG <= 0 || grp <= 0 || (H % grp) != 0)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = {
+        opd(D, T, H),
+        opd(D, T, taps * NG),
+        opd(D, taps, H),
+        opd((uint32_t)RAD_I8, T, H),
+        opd((uint32_t)RAD_F32, T, H / grp),
+    };
+    R3D_PICK(list);
+}
+
+/* dflash_conv_add_rmsnorm: the same conv operands, x for the in-place residual, the norm
+ * weight [H], and y [T, H] (halo_dflash_conv_fused.hip). */
+extern "C" int r3d_shape_dflash_conv_add_rmsnorm(const RadParam* p, int n_p, int operand,
+                                                 RadOpdDesc* out) {
+    const int64_t T    = gi(p, n_p, "T", 0);
+    const int64_t H    = gi(p, n_p, "hidden_size", 0);
+    const int64_t taps = gi(p, n_p, "taps", 0);
+    const int64_t NG   = gi(p, n_p, "NG", 0);
+    if (T <= 0 || H <= 0 || taps <= 0 || NG <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = {
+        opd(D, T, H),
+        opd(D, T, taps * NG),
+        opd(D, taps, H),
+        opd(D, T, H),
+        opd((uint32_t)RAD_F32, H),
+        opd(D, T, H),
+    };
+    R3D_PICK(list);
+}
