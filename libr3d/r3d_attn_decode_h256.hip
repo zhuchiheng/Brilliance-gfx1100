@@ -182,7 +182,11 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
     // A V prefetch costs VREGS x 4 VGPRs on top of a 128-VGPR accumulator and a 64-VGPR query.
     // Up to three uint4 it fits in 255 VGPRs without spilling; at four or more it spills and
     // loses ~10%, so the geometry gates it, not just the flag.
-    constexpr int GPREV = ((OPT & O_GPREV) && VREGS <= 3 && !V4) ? 1 : 0;
+    // E2: the union's two-row tile runs at one wave (64 threads), so VREGS is 8. At DS=2 the
+    // accumulator and q fragments are halved against the 16-fragment case the gate was tuned
+    // for, so eight uint4 fit 255 VGPRs too: extend the register-prefetch gate to the union.
+    constexpr int GPREV =
+        ((OPT & O_GPREV) && (VREGS <= 3 || ((OPT & O_UNION) && VREGS <= 8)) && !V4) ? 1 : 0;
     // KST: under KLDS0, the tile's K codes (KCH 16-byte chunks) fetched a tile ahead, KREGS uint4 a
     // thread, and widened into sK once. Up to four fit beside the rest (two waves at head 256 fp8,
     // one at 128); bf16 at one h128 wave would need eight, and reads K per wave as libr4d does.
@@ -718,6 +722,7 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
                 uint32_t mr[4];
 #pragma unroll
                 for (int i = 0; i < 4; ++i) mr[i] = (um[i] >> (4 * qrow)) & 15u;
+
 #pragma unroll
                 for (int e = 0; e < 8; ++e)
                     sc[e] = mr[e >> 1] > (uint32_t)(2 * (e & 1) + h) ? sc[e] : -INFINITY;
@@ -1393,26 +1398,39 @@ constexpr int kR3dG8UnionHash = 4096;
  * last 16-key m-tile of a 32-key decode tile with an all-ones mask. */
 constexpr int kR3dG8UnionTile = 32;
 constexpr int kR3dG8UnionUp = (kR3dG8UnionR * kR3dG8UnionMaxSp + 7) & ~7;
+/* E2: the union's seven rows are four 2-row tiles (the last tile one row), so a tile's page list
+ * is at most two rows' selections: 2 * 520 pages, 8-aligned.  kR3dG8UnionUp2 is that stride. */
+constexpr int kR3dG8UnionNT = 4;
+constexpr int kR3dG8UnionUp2 = (2 * kR3dG8UnionMaxSp + 7) & ~7;
 static_assert(kR3dG8UnionR * 8 <= 64, "a group's rows are one 64-row workgroup");
 static_assert(kR3dG8UnionR * kR3dG8UnionMaxSp < kR3dG8UnionHash,
               "the largest union fits the hash");
+static_assert(kR3dG8UnionUp2 >= 2 * kR3dG8UnionMaxSp, "a tile's list holds two rows' pages");
 
 struct R3dG8UnionPlan {
     int* u; uint32_t* m; int* gctx; int* cu; int* fs;
+    /* E2's per-tile compact tables: ctx2[s] = tile s's key count, cu2[s] = its first query row
+     * (cu2[4G] = rows), l2/m2 = its page list and mask words at stride kR3dG8UnionUp2. */
+    int* ctx2; int* cu2; int* l2; uint32_t* m2;
     long long bytes;
 };
 static R3dG8UnionPlan r3d_g8_union_plan(void* base, long long rows, int up) {
     const long long G = (rows + kR3dG8UnionR - 1) / kR3dG8UnionR;
     R3dG8UnionPlan p{};
     // Size queries have no backing allocation. Never offset or subtract null pointers.
-    p.bytes = (2 * G * up + 2 * G + 1 + rows) * (long long)sizeof(int);
+    p.bytes = (2 * G * up + (kR3dG8UnionNT + 2) * G + 2 + rows +
+               2 * G * kR3dG8UnionNT * kR3dG8UnionUp2) * (long long)sizeof(int);
     if (!base) return p;
     int* w = (int*)base;
     p.u = w;                       w += G * up;
     p.m = (uint32_t*)w;            w += G * up;
     p.gctx = w;                    w += G;
     p.cu = w;                      w += G + 1;
-    p.fs = w;
+    p.fs = w;                      w += rows;
+    p.ctx2 = w;                    w += kR3dG8UnionNT * G;
+    p.cu2 = w;                     w += kR3dG8UnionNT * G + 1;
+    p.l2 = w;                      w += (long long)kR3dG8UnionNT * G * kR3dG8UnionUp2;
+    p.m2 = (uint32_t*)w;
     return p;
 }
 
@@ -1423,10 +1441,12 @@ __device__ __forceinline__ uint32_t r3d_g8_union_hash(int pg) {
 static __global__ __launch_bounds__(256) void r3d_g8_union_plan_kernel(
     const int* __restrict__ sel, int sp, const int* __restrict__ su, int rows, int up,
     int* __restrict__ U, uint32_t* __restrict__ M, int* __restrict__ gctx, int* __restrict__ cu,
-    int* __restrict__ fs, int fsv) {
+    int* __restrict__ fs, int fsv, int* __restrict__ ctx2, int* __restrict__ cu2,
+    int* __restrict__ l2, uint32_t* __restrict__ m2) {
     __shared__ int hk[kR3dG8UnionHash], hv[kR3dG8UnionHash];
     __shared__ uint32_t sm[kR3dG8UnionUp];
     __shared__ int wcnt[8];
+    __shared__ int swc[kR3dG8UnionNT][8];
     __shared__ int s_base;
     const int g = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     for (int i = tid; i < kR3dG8UnionHash; i += 256) hk[i] = -1;
@@ -1495,6 +1515,51 @@ static __global__ __launch_bounds__(256) void r3d_g8_union_plan_kernel(
         cu[g] = g * kR3dG8UnionR;
         if (g == (int)gridDim.x - 1) cu[g + 1] = rows;
     }
+    /* E2 pass 3: one compact table per tile.  Tile t (s = g*4+t) serves query rows 2t and 2t+1
+     * (row 6 alone at t = 3); a union page joins tile t's list iff word byte t is set, so each
+     * row tile walks only the pages its own rows selected -- the same pages in the same order,
+     * hence the same sums.  Lists keep union order, so a tile's keys are a subsequence of the
+     * group's and the per-row FP association is untouched. */
+    const int rm = g == (int)gridDim.x - 1 ? rows - g * kR3dG8UnionR : kR3dG8UnionR;
+    for (int t = 0; t < kR3dG8UnionNT; ++t) {
+        const int s = g * kR3dG8UnionNT + t;
+        int* const l2p = l2 + (size_t)s * kR3dG8UnionUp2;
+        uint32_t* const m2p = m2 + (size_t)s * kR3dG8UnionUp2;
+        int base = 0;
+        for (int u0 = 0; u0 < cnt; u0 += 256) {
+            const int u = u0 + tid;
+            const uint32_t word = u < cnt ? sm[u] : 0u;
+            /* E2: take the two count nibbles; t = 3 has no second row, its high nibble is the
+             * group's guard and must not keep pages alive (the list would outgrow its stride). */
+            uint32_t c0 = (word >> (8 * t)) & 15u, c1 = (word >> (8 * t + 4)) & 15u;
+            if (t == kR3dG8UnionNT - 1) c1 = 0u; /* row 7 does not exist: that nibble is the group guard */
+            const bool live = (c0 | c1) != 0;
+            const unsigned bal = (unsigned)__ballot(live);
+            if (lane == 0) swc[t][wave] = __popc(bal);
+            __syncthreads();
+            int woff = 0, tot = 0;
+            for (int wv = 0; wv < 8; ++wv) { woff += wv < wave ? swc[t][wv] : 0; tot += swc[t][wv]; }
+            if (live) {
+                const int pos = base + woff + __popc(bal & ((1u << lane) - 1u));
+                l2p[pos] = U[(size_t)g * up + u];
+                const uint32_t gc = c0 > c1 ? c0 : c1;
+                m2p[pos] = (c0 | (c1 << 4)) | (((1u << gc) - 1u) << 28); /* E2: pair + guard nibble = (1<<max count)-1 */
+            }
+            base += tot;
+            __syncthreads();
+        }
+        {
+            /* The decode tile reads mask words for its padded page count: clear the tail past the
+             * compacted list, like the group mask's own padded fill above. */
+            const int pad = (base + kR3dG8UnionTile / 4 - 1) & ~(kR3dG8UnionTile / 4 - 1);
+            for (int i = base + tid; i < pad; i += 256) m2p[i] = 0u;
+        }
+        if (tid == 0) {
+            ctx2[s] = 4 * base;
+            cu2[s] = g * kR3dG8UnionR + min(2 * t, rm);
+        }
+    }
+    if (tid == 0) cu2[kR3dG8UnionNT * gridDim.x] = rows;
 }
 
 /* Declare-time bytes: the per-row partials at one split for max_seqs rows, the plan after them. */
@@ -1632,7 +1697,10 @@ static int decode_launch(const HaloArgs* a, hipStream_t s, const HaloGateQuant* 
     // fit a WGP worse than eight: 6-7% slower at q_len 5-8 and 16K, 2% at 2K.
     constexpr int NW1 = r3dh_dec_ds(HEAD_DIM) > 1 ? 2 : 1, NW3 = r3dh_dec_ds(HEAD_DIM) > 1 ? 4 : 3;
     constexpr int NW8 = (MAXR > 64) ? 8 : 4;   // five to eight row tiles take eight (MAXR 128)
-    if      (nw == 1) { R3DH_D_LAUNCH(NW1); }
+    // E2: the union's row tile is two query rows (16 rows with gqa8): one row tile per
+    // workgroup, two waves, both live.
+    if      (nw == 1 && (OPT & O_UNION)) { R3DH_D_LAUNCH(1); }
+    else if (nw == 1) { R3DH_D_LAUNCH(NW1); }
     else if (nw == 2) { R3DH_D_LAUNCH(2); }
     else if (nw == 3) { R3DH_D_LAUNCH(NW3); }
     else if (MAXR > 64 && nw > 4) { R3DH_D_LAUNCH(NW8); }
@@ -1767,24 +1835,27 @@ static int r3d_g8_union_launch(const HaloArgs* a, long long scratch_bytes, hipSt
     R3dG8UnionPlan pl = r3d_g8_union_plan((char*)a->scratch + off, rows, up);
     hipLaunchKernelGGL(r3d_g8_union_plan_kernel, dim3((unsigned)G), dim3(256), 0, s,
                        a->block_table, a->max_blocks, a->seqused_k, (int)rows, up, pl.u, pl.m,
-                       pl.gctx, pl.cu, pl.fs, kR3dG8UnionTile);
+                       pl.gctx, pl.cu, pl.fs, kR3dG8UnionTile, pl.ctx2, pl.cu2, pl.l2, pl.m2);
     const hipError_t plan_error = hipGetLastError();
     if (plan_error != hipSuccess) return -100 - (int)plan_error;
+    /* E2: the union's seven rows become 4*G two-row tile "sequences"; each walks only its own
+     * compact page list, so the group's walk shrinks from 4 * |union| to |union| + one row. */
     HaloArgs u = *a;
-    u.num_seqs = (int)G;
-    u.q_len = kR3dG8UnionR;
-    u.cu_q = pl.cu;
+    u.num_seqs = (int)(kR3dG8UnionNT * G);
+    u.q_len = 2;
+    u.cu_q = pl.cu2;
     u.total_q = (int)rows;
-    u.block_table = pl.u;
-    u.max_blocks = up;
-    u.seqused_k = pl.gctx;
-    u.umask = pl.m;
+    u.block_table = pl.l2;
+    u.max_blocks = kR3dG8UnionUp2;
+    u.seqused_k = pl.ctx2;
+    u.umask = pl.m2;
     u.splits = 1;
     u.chain = 0;
     HaloArgs m = *a;
     m.seqused_k = pl.fs;
     m.chain = 0;
-    return decode_launch<256, 8, 4, OPT | O_UNION, KVP, 0, 64, kR3dG8UnionTile>(&u, s, gq, &m);
+    const int urc = decode_launch<256, 8, 4, OPT | O_UNION, KVP, 0, 64, kR3dG8UnionTile>(&u, s, gq, &m);
+    return urc;
 }
 
 /* ---- the entry points: int8 cache, head_dim 256, 6 queries per KV head, block 16 ---- */
