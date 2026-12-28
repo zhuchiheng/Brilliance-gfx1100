@@ -1,6 +1,6 @@
 # HANDOVER — Radiance/Brilliance gfx1100 + Qwen4-35B-A3B
 
-截至 2026-12-28 上午。git main 已推 origin（99b5cb39）。docs/probe-results.md 到 **§426**（§402 B2/B3 prefill chunk 大小 2048/4096/8192 判负 + §401 B1 真冷 400K prefill op profile + §400 多序列 A4 cap 试验判负（12 路归不了本）+ §399 多序列 A 线（A1 smoke + A3 阶梯） + §398 hot-swap 积木粒度（per band/domain/row + 快照 restore）+ §397 hot-swap kernel 上线（引擎热换 kernel，不重启）+ §396 hot-swap 评估 + §395 离线静态门禁落地（plasm amdgpu.py --strict，libr3d 116 obj 全过）+ 含 F 收口实测 + C3-1 判负 + Crimson 源码彻查双探针 + MTP drafter A/B 判负 + 残差② AHEAD 移植判负 + §389 B v2 源码核证 + §390/§391 t4036 对账与 2.13.0 判决 + §392 plasm 全仓调研归口 + §393 head screen 探针判负 + §394 三项可行性核对全关 → 单流 decode 收线）。
+截至 2026-12-28 下午。git main 已推 origin（4f319fb7）。docs/probe-results.md 到 **§429**（§402 B2/B3 prefill chunk 大小 2048/4096/8192 判负 + §401 B1 真冷 400K prefill op profile + §400 多序列 A4 cap 试验判负（12 路归不了本）+ §399 多序列 A 线（A1 smoke + A3 阶梯） + §398 hot-swap 积木粒度（per band/domain/row + 快照 restore）+ §397 hot-swap kernel 上线（引擎热换 kernel，不重启）+ §396 hot-swap 评估 + §395 离线静态门禁落地（plasm amdgpu.py --strict，libr3d 116 obj 全过）+ 含 F 收口实测 + C3-1 判负 + Crimson 源码彻查双探针 + MTP drafter A/B 判负 + 残差② AHEAD 移植判负 + §389 B v2 源码核证 + §390/§391 t4036 对账与 2.13.0 判决 + §392 plasm 全仓调研归口 + §393 head screen 探针判负 + §394 三项可行性核对全关 → 单流 decode 收线）。
 **下一阶段 TODO（prefill / 多序列吞吐 / 稳定性）= `docs/TODO.md`**（2026-12-27 用户 m09698 定）。
 本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs/probe-results.md`（§1–§400）
 与 `AGENTS.md`（工作约定/铁律）。先读 AGENTS.md，再读本文件，再按需跳 §。（§1–§400）
@@ -12,7 +12,18 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2026-12-28 14:40，§428 后）
+## 0. 当前接手点（2026-12-28 14:51，§429 后）
+
+**§429 全仓/论坛复扫（用户令 m18848，代理 7890）**：plasm 15 新提交（batched DFlash-2
+concurrent decode + Prefill-First、prompt checkpoint 复用、KV8 8.5-bit 1M ctx、SWA prefill
+16-row tile −42.7%）；Pyroclast 高活跃（DFlash2 draft 提速、CPU 专家等待时预取 Infinity
+Cache、a_dot 8 keys/group）；Strata-rdna3 高活跃（**STRATA_BF16_MAP_WIDE 9..16 行只读一遍
+权重**、GDN conv 折进 recurrence launch）；llama.cpp #32458 sampling top-k from logits；
+Bekhouche devcommunity decode GEMV 专题（**2 KB 对齐行 stride 砍半带宽**、batch≤4 dot2+LDS
+89–91%、KV 量化 break-even 3k–4k、HIP graphs 只 +0.4–1%）。lcz 新帖 t4241 双 7900 XTX
+TP=2 冷 prefill 1072.5。**判决：无直接搬的新靶（plasm §392 已全对账）；最有希望单件 =
+gemm_nt_q K=2048 的 2 KB 行 stride 探针（i8 行恰 2 KB、w2a8 行 512 B 不命中；我们合并后
+已 827 GB/s=93% 基线，探针说不是问题就判负）**。候选十条全表见 docs/probe-results.md §429-D。
 **§427 最新（2026-12-28 14:00）**：400K tree9@1.5 的 op profile（exp76）。decode op-time 43.36 ms/step（profiled，未 profiled 18.00）：moe_gemm_q 22.9 / gemm_nt_q 16.7 / hc_write_read 11.4 / **gdn_conv_recurrent_update_had_tree 8.4** / router 5.8 / logits_gemm 4.5 / qsa_score 2.9 / attn_paged_tree 2.4 / qsa_select 2.3 / embed_lookup_q 2.2。prefill 聚合 312 ms/step × ~195 步 = 70.6 s：gemm_nt_q 24.3 / moe_gemm_q 23.9 / attn_paged_gate_had_quant 13.9 / hc_read 11.7 / qsa_score 8.2 / hc_write 6.8 / qsa_select 3.5 / gdn_chunk_scan 2.2 → **QSA/attn 26.0%，prefill 是墙钟大头（76.2 s 里的 70.6 s）**。注意 profile-ops 每 call 附加同步（×2.4，router µs/call 被放大 ~50×），份额仅作择向。资产：`qwen4-unc.tree9-profile.yaml` / `start-tree9-profile.bat` / `exp76-tree9-profile.ps1` / `exp76-tree9-profile.stderr.log` / `exp76-profile-summary.txt` / `exp76-decode-agg.txt` / `exp76-parse-profile.ps1`。**生产 8099 已恢复 tree9@1.5**（PID 83016，13:48:50 起，RadianceWatchdog ready）。下一步候选：gdn tree op 8.4% 或 prefill QSA 26%。goal-266779ca-cf5a-42cf-b73b-9084bc5a85e5 active。
 
 **§428 最新（2026-12-28 14:40）DSH 真实会话 A/B 判负 → 生产回退 chain7**：exp77a/b（6 条真实 DSH prompt × 1500 token × 2 run × 2 轮）成对几何均值 **tree9/chain7 = 0.791**（24 对 4 胜）：en 0.493、en2 0.712、zh-long 0.724、zh-mixed 0.874、zh-code 0.996、zh-code2 1.107；tok/step 在 en 4.30 vs 7.11 被摊薄。公司侧 token-monitor（12-25 chain7 n=113 中位 163.9 → 12-28 10:44 后 tree9 n=22 中位 142.7，−13%；同 ctx 段亦 −10~20%）同向。唯一赢面 = 400K 低接受（exp59 +5.6%）。**已把生产 8099 回退到 chain7（`*.pre-tree9`，14:37:07 PID 82696，num-spec 7 / adaptive / suffix on），tree9 版备份为 `*.tree9`**；tree 代码留 main。详见 §428。同轮内 20–30%「快/慢态」漂移仍在，只有同轮成对可比。

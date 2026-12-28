@@ -23614,3 +23614,60 @@ qsa_score 随窗口涨（~0 → 334 ms/窗 末段）；w24 是 transition，w25.
 **后续可选**：按上下文/接受率自适应选择 tree 宽度（没做）。
 
 **实施**：2026-12-28 14:37 已把生产 8099 回退到 chain7（当前文件来自 *.pre-tree9；tree9 版另存 qwen4-unc.dflash2.yaml.tree9 / start-radiance-qwen4.bat.tree9）。重启后 PID 82696，日志 speculation: dflash2 proposes 7 token(s) in ONE block pass over 8 row(s)，health 200。若要再测 400K 的 tree9：复制回 .tree9 两个文件即可（bat 里已带 TREE=1/TEMP=1.5）。
+
+## §429 — 12-28 全仓复扫（代理 127.0.0.1:7890；repos `fetch --all` + lcz `/api/recent` + Reddit/web）
+
+用户令（m18848）：一天过去了，再扫各引擎仓库（含上游）+ lcz 论坛 + Reddit，找新优化方案/技巧，外网挂代理。
+
+### A. 引擎仓库（12-27 以来新提交）
+
+- **plasm（ROCm/plasm）15 条新提交**：
+  - David Tai：**batched DFlash-2 concurrent decode + Prefill-First scheduling**（#167/#168）、**prompt checkpoint 跨请求复用**（#180）、**KV8 8.5-bit affine cache** 6-arm INT8/FP16 WMMA + exact KLD + 1M ctx（#172）、混合突发短请求首 token 延迟（#181）。
+  - Anush Elangovan：**SWA prefill 16-row tile kernel swa9_tr16（kernel time −42.7%）**、prefill64 共享 V-panel load + skip alpha==1 O-rescale。
+- **Pyroclast（AlienTekOrigin，7900 XTX 引擎）高活跃**：
+  - **DFlash2 draft 提速 f82acee**：register-direct f_mul_bf16、coalesce/fuse sx、MC=16 draft_mul、DSPLIT=12；#108 faster DFlash-2 draft。
+  - `--kv int8/k6v4/q4_0`；**等 CPU 专家时把下一批权重预取进 Infinity Cache**；a_dot 每组写 8 key（原 32）；>18 GB 卡加宽 draft-head 搜索；draft head 猜聊天里出现过的稀有词；Qwen4 多聊天单 pass；0.6.25（chats 跨重启、SSD 耐心、失败启动少锁 RAM）。
+- **Strata-rdna3（nicejunjie）高活跃**：
+  - **STRATA_BF16_MAP_WIDE：mapped BF16 products 9..16 行只读一遍权重**；
+  - **8-bit down + BF16 up 的 mixer read 单 launch**；persistent GDN kernel 只在 48-WGP 卡启用；短 prompt 段只拷用到的专家；**GDN conv 折进 recurrence step launch（每窗少 30 launch）**；concurrency suite 1–16 请求。
+- **Nibbler** 0.4.15/0.4.16 + PORTING.md（移植 skill 文档）。
+- rdna3-fusions / qwen4-radeon-500-tok-sec / Crimson（上游）/ dsh-predict-probe：无新提交（Crimson 只有我们本地 40385f8 Heretic v3 e2e orchestration）。
+- **上游 Brilliance（adamczhang）**：tip = 1448c21d「Brilliance 2026.12.27」——12-27 已对账（§391 2.13.0 判决：gfx12 验证 / §353 回滚复核 / ABI 52→53 冲 fork）。
+- **llama.cpp** 31 条新提交（多为 CUDA/SYCL/Vulkan/OpenCL）；gfx11 相关：vulkan mmvq iq2_xxs..iq4_nl（#34121）、**sampling top-k 直接从 logits 取（#32458）**、opt-in BF16 activations `--act-type bf16`（#33975）、sycl GDN fused prefill（#35005）、sycl K/V staging 与 compute 重叠（#34832）。
+
+### B. lcz.me（12-27 以来新帖）
+
+- **t4241 双 7900 XTX Agent-Venus-125BA6B**：Radiance 2.13.0 + gfx1100 兼容补丁，TP=2 tp-wire=exact、expert_tiered host-pool 56 GiB、2×262144。冷 prefill 峰 1072.5 tok/s、decode 单次峰 65.71。**专家 Profile 更新提速特定长文本却降普通短问答 → 推荐原 Profile + i8 KV + MTP-2**。
+- **t4247 单/双 3090 三强**（Muse Glimmer 1.5 vs Qwen4-35B vs Mistral 95B）：llama.cpp PR #35154 混合滑窗 KV 量化 + 官方 DFlash；**`--reasoning-budget` 静默无效 → 换原生参数 6.23× 提速（12/20→17/20）**。
+- t4248 Qwen4-35B + Blender agent 工作流（5070 Linux Basalt；单步 decode 中位 216 tok/s，57 次调用统计）。
+- t4221/t4250 HY4.1 Flash：2×R9700 pearcenator/radiance-tp4-lab:20261227（Radiance 2.13.0/ABI 53、tp2-nvme-final-exact、200K 2 并发）精度 10/10×2 轮 content+reasoning SHA 全稳；t4194 双 5080 100–140 tok/s prefill 2000 tok/s。
+
+### C. Reddit / 外网
+
+- **AMD devcommunity（Bekhouche，12-26→28）decode GEMV 专题**（[11343](https://devcommunity.amd.com/t/rx-7900-xtx-decode-gemv-at-batch-1-to-16-llama-cpps-hip-kernels-vllms-wvsplitk-and-our-own-with-weights-read-from-dram/11343)、[11319](https://devcommunity.amd.com/t/rx-7900-xtx-batch-1-gemv-a-2-kb-aligned-row-stride-halves-the-bandwidth-and-the-default-tensile-kernel-has-staggeru-off/11319)）：
+  - **2 KB 对齐行 stride 砍半带宽**（默认 Tensile StaggerU off；16 B pad 或 staggered K start 修复）。
+  - llama.cpp F16 vector kernel 72–88%（batch≤8），batch 16 掉 Tensile 46%；vLLM wvSplitK 80–92% 无需 pad；作者自研 dot2+LDS（batch≤4）89–91%、WMMA staggered K start + 8×unroll 81%。
+  - `test-backend-ops perf` 对量化类型 cache-hot，最高 2.5× decode 实速。
+  - 整模型：FA 对 Q4@4096 值 1.5×（KV-traffic win）；KV 量化 break-even 3k–4k tokens；HIP graphs 只 +0.4–1%（launch 不是缺口）；batch-1 GEMV 是 latency-bound（Q4 顶 ~65% peak）。仓库 Bekhouche/amd-ai-tuning notes §10-13。
+- **gfx11-engine（LithiumDevourer，12-25）**：from-scratch RDNA3 引擎、stock GGUF 不重打包、950K ctx、lossless spec decode、双 7900 XTX DFlash-2。
+- **lucebox #457**：gfx1100 dflash_server ~2× 慢于 llama.cpp、DDTree 永不触发、长 ctx SIGSEGV；HIP_PERF_PLAN：48×64/4-warp MMQ tile 给小 verify batch → gfx1201 +8.3%。
+- **stew675/llama-cpp-rdna-boosts**：LIGHTNING_INDEXER 225/225 gfx1100 WMMA（0016 opt-in）、MUL_MAT_ID gemma +11.4%（0017）、MTP determinism + width purity（0023）。
+- Strata PR #11526：Qwen4-35B-A3B Unbound v2.0/1.4 + Flash-Next IQ3_S gfx1100 Linux/RADV 社区基准（engine 0.1.94）。
+- getrigbase.com：7900 XTX Qwen3.6 35B-A3B plain 87.2 / MTP 135.2 tok/s（llama.cpp ROCm）。
+
+### D. 值得试的候选（按期望排序）
+
+1. **2 KB 行 stride 探针**——我们 gemm_nt_q K=2048（docs:6537 `N=248320 K=2048 w2a8`）；i8 行=2048 B 恰 2 KB 命中，w2a8（2-bit）行=512 B 不命中。先 gemm_stages/hbm_peak 探针扫 stride（512 B/1 KB/2 KB/4 KB）确认生产 decode GEMM 是否吃 bank conflict；修法 = staggered K start（StaggerU）或 16 B pad。**注意**：我们合并后路径已 827 GB/s（887 基线的 93%）——探针说 stride 不是问题就判负。
+2. **dot2+LDS 小批 kernel**（batch≤4 89–91%）——对应我们 M≤8 decode 行（r3d_gemm_i8a8 dot path）。
+3. **Strata STRATA_BF16_MAP_WIDE**——9..16 行只读一遍权重 → 对应我们 tree/verify 行带（§404 rep2 rows q_len≤16，9–16 行段）。
+4. **Pyroclast DFlash2 draft tricks**（register-direct f_mul_bf16 / coalesce-fuse sx / MC=16 / DSPLIT=12）——生产 drafter 就是 DFlash2，对表他们的 draft kernel。
+5. **plasm Prefill-First + batched DFlash-2 concurrent decode**——多序列 A 线调度参照（我们 max-num-seqs 8、wall 389 tok/s、prefill 占一半）。
+6. **llama.cpp sampling top-k straight from logits**（#32458）——host 采样路径（row_topk/rerank + ngram 0.81% 之外的 host 链）。
+7. **lucebox 48×64/4-warp MMQ 小 verify tile**（+8.3% gfx1201）——verify 行就是小批。
+8. **GDN conv 折进 recurrence launch**（Strata-rdna3 8d0b6ff9，−30 launches/窗）——host 侧 launch 数；gdn kernel 本体 §382 已判地板。
+9. **等 CPU 专家时预取进 Infinity Cache**（Pyroclast 81f25a0）——host-pool 专家线（多序列/tp）。
+10. KV 量化 break-even 3k–4k tokens——我们 400K 已 i4r，旁证无需动作。
+
+### E. 判决
+
+无「直接搬」的新靶（plasm §392 已全对账；其余是 technique 级）。最有希望单件 = **2 KB 行 stride 探针**（直击 gemm_nt_q 435 vs 827 GB/s 实测差，一次探针即可判）；次选 = Strata BF16_MAP_WIDE（verify 9–16 行带）与 Pyroclast DFlash2 draft 对表。**下一步：gemm_stages 探针扫 K=2048 stride 敏感性，再决定 stagger/pad 投入。**
