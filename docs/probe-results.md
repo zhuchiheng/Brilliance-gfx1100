@@ -23612,3 +23612,5 @@ qsa_score 随窗口涨（~0 → 334 ms/窗 末段）；w24 是 transition，w25.
 **结论**：真实 DSH 负载上 tree9@1.5 **是负收益**（家中 −21% 几何均值；公司侧 −13% 中位）。此前 exp59 的 +5.6% 只在 400K 单流、接受率 ~36% 的低接受场景成立；日常上下文（本机 DSH ~300 token，公司 ~30–100K）里 chain 的接受率高得多，tree 的宽度优势反成成本。**改动只在长上下文（且低接受）时才值得**。
 **对策**：生产 8099 回退 chain7 配置（`qwen4-unc.dflash2.yaml.pre-tree9` / `start-radiance-qwen4.bat.pre-tree9` 已备份），tree 代码留在 main；400K 低接受场景想用再 `copy /y` 回 tree 版本 + `RADIANCE_QWEN4_TREE=1 RADIANCE_QWEN4_TREE_TEMP=1.5`。
 **后续可选**：按上下文/接受率自适应选择 tree 宽度（没做）。
+
+**实施**：2026-12-28 14:37 已把生产 8099 回退到 chain7（当前文件来自 *.pre-tree9；tree9 版另存 qwen4-unc.dflash2.yaml.tree9 / start-radiance-qwen4.bat.tree9）。重启后 PID 82696，日志 speculation: dflash2 proposes 7 token(s) in ONE block pass over 8 row(s)，health 200。若要再测 400K 的 tree9：复制回 .tree9 两个文件即可（bat 里已带 TREE=1/TEMP=1.5）。
