@@ -1,6 +1,6 @@
 # HANDOVER — Radiance/Brilliance gfx1100 + Qwen4-35B-A3B
 
-截至 2026-12-28 下午。git main 已推 origin（4f319fb7）。docs/probe-results.md 到 **§429**（§402 B2/B3 prefill chunk 大小 2048/4096/8192 判负 + §401 B1 真冷 400K prefill op profile + §400 多序列 A4 cap 试验判负（12 路归不了本）+ §399 多序列 A 线（A1 smoke + A3 阶梯） + §398 hot-swap 积木粒度（per band/domain/row + 快照 restore）+ §397 hot-swap kernel 上线（引擎热换 kernel，不重启）+ §396 hot-swap 评估 + §395 离线静态门禁落地（plasm amdgpu.py --strict，libr3d 116 obj 全过）+ 含 F 收口实测 + C3-1 判负 + Crimson 源码彻查双探针 + MTP drafter A/B 判负 + 残差② AHEAD 移植判负 + §389 B v2 源码核证 + §390/§391 t4036 对账与 2.13.0 判决 + §392 plasm 全仓调研归口 + §393 head screen 探针判负 + §394 三项可行性核对全关 → 单流 decode 收线）。
+截至 2026-12-28 晚。git main 已推 origin（**E2 已 merge，见 §441**）。docs/probe-results.md 到 **§441**（§402 B2/B3 prefill chunk 大小 2048/4096/8192 判负 + §401 B1 真冷 400K prefill op profile + §400 多序列 A4 cap 试验判负（12 路归不了本）+ §399 多序列 A 线（A1 smoke + A3 阶梯） + §398 hot-swap 积木粒度（per band/domain/row + 快照 restore）+ §397 hot-swap kernel 上线（引擎热换 kernel，不重启）+ §396 hot-swap 评估 + §395 离线静态门禁落地（plasm amdgpu.py --strict，libr3d 116 obj 全过）+ 含 F 收口实测 + C3-1 判负 + Crimson 源码彻查双探针 + MTP drafter A/B 判负 + 残差② AHEAD 移植判负 + §389 B v2 源码核证 + §390/§391 t4036 对账与 2.13.0 判决 + §392 plasm 全仓调研归口 + §393 head screen 探针判负 + §394 三项可行性核对全关 → 单流 decode 收线）。
 **下一阶段 TODO（prefill / 多序列吞吐 / 稳定性）= `docs/TODO.md`**（2026-12-27 用户 m09698 定）。
 本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs/probe-results.md`（§1–§400）
 与 `AGENTS.md`（工作约定/铁律）。先读 AGENTS.md，再读本文件，再按需跳 §。（§1–§400）
@@ -12,7 +12,9 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2026-12-28 21:35，§440 后）
+## 0. 当前接手点（2026-12-28 21:47，§441 后）
+
+**§441（2026-12-28 21:46）E2 已 merge main**：main=6818d473（E2 kernel 1702464d + §437–§441 docs + §440 docs），已推 origin。main build 验证：kbench **417/417**、det-check 6/6 `782BD37FD282D7C7`、exp29 400K **15.62 ms/step**（draft_n 313/acc_n 77 与 E5 A/B 两臂逐字段同 → decode 无回归，E2 收益在 prefill −3.98%）。生产 8099 = main build，PID 23308（21:43:35 起，加载 build-win 新 dll 已核实），RadianceWatchdog Ready。E5 代码只在分支 `exp/e2e5-20261228`（f753e4d6，已推 origin 分支）。日志 exp88-e2main-{det,exp29}.log。
 
 **§440 最新（2026-12-28 21:35）E5 判负**：drafter conv 融合行上 libr3d（`halo_dflash_conv_fused.hip` → `dflash_conv_had_quant_i8g` + `dflash_conv_add_rmsnorm`，libr3d 三文件 +79 行）→ 400K chain7 A/B（exp29，5 发）：15.67→15.63 ms/step = **+0.26% tok/s**（<3% 门）→ 判负；det-check 6/6 `782BD37FD282D7C7`。profile drafter 3.56→3.35 ms/step（8.94→8.3%）。日志 exp87-e5ab-{with,base}.log。**E2+E5 目标收口：E2（§437 −3.98% prefill，commit 1702464d 起）已 cherry-pick 进 main；E5 代码只留在分支 `exp/e2e5-20261228`（f753e4d6），不进 main。**
 
@@ -20,7 +22,7 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 **§438（2026-12-28 20:42）400K decode phase 计时**（log: debug；yaml 的 log: info 覆盖 RADIANCE_LOG=debug env，必须改 yaml）：纯 decode 128 步窗 18.75 / 17.70 ms = ranks 0.40 / 1.92 + collect 17.91 / 14.29 + draft 0.42 / 1.44。step_end_ 事件把 drafter passes 也罩进去（engine.cpp:3190-3193），drafter 的 GPU 时间仍在 collect → 相位表只量到 host 侧 draft 尾（≤1.44ms），**不能给 E5 定量**；要定量须加第二个 event 或做 draft-off A/B。生产回 8099 chain7（PID 10460），watchdog Ready；debug 资产 start-radiance-dbg.bat / qwen4-unc.dflash2-dbg.yaml。
 
-**§437 最新（2026-12-28 20:12）E2 收口**：union per-tile（2 行一 tile）三修（guard nibble / 尾垫 / t=3 ghost）完成：400K prefill warm **65,521→62,909 ms（−3.98%，n=4+4）**，det-check 6/6 → 782BD37FD282D7C7（3821 chars）。commit 305b12b1 在分支 exp/e2e5-20261228（未 merge main；§436 的 tmp diff 作废）。host 内存 <8 GB 时 400K prefill 会 `step loop failed with out of memory`（重启后 Free 19 GB 全过）→ 跑 400K 前确认 ≥10 GB。生产 8099 已回 dflash2 prod 配置（PID 12124，20:13:43），RadianceWatchdog 已 Enable。**剩余：E5（drafter M=8 GEMM/conv 成组，§435 drafter-only = 8.9% decode）**。
+**§437（2026-12-28 20:12）E2 收口**：union per-tile（2 行一 tile）三修（guard nibble / 尾垫 / t=3 ghost）完成：400K prefill warm **65,521→62,909 ms（−3.98%，n=4+4）**，det-check 6/6 → 782BD37FD282D7C7（3821 chars）。commit 305b12b1 在分支 exp/e2e5-20261228（未 merge main；§436 的 tmp diff 作废）。host 内存 <8 GB 时 400K prefill 会 `step loop failed with out of memory`（重启后 Free 19 GB 全过）→ 跑 400K 前确认 ≥10 GB。生产 8099 已回 dflash2 prod 配置（PID 12124，20:13:43），RadianceWatchdog 已 Enable。**剩余：E5（drafter M=8 GEMM/conv 成组，§435 drafter-only = 8.9% decode）**。
 
 **§429 全仓/论坛复扫（用户令 m18848，代理 7890）**：plasm 15 新提交（batched DFlash-2
 concurrent decode + Prefill-First、prompt checkpoint 复用、KV8 8.5-bit 1M ctx、SWA prefill
