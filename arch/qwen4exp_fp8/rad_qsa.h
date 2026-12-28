@@ -519,6 +519,30 @@ inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
     if (live > c.max_blocks) live = c.max_blocks;
     if (live < 1) live = 1;
 
+    /* RADIANCE_QSA_DUMP=<file>: append the selection of the chosen query rows (all rows when
+     * T <= 16, else the last of the step) for NIAH diagnostics. Synchronises; off unless set. */
+    const char* qdump_path = std::getenv("RADIANCE_QSA_DUMP");
+    auto qsa_dump = [&](int64_t row) {
+        static FILE* qdf = nullptr;
+        if (!qdf) qdf = std::fopen(qdump_path, "a");
+        if (!qdf) return;
+        rad_stream_sync(rad_stream(c_));
+        const int64_t nw = c.topk + 1;
+        std::vector<int32_t> hs((size_t)nw), hns(1), hsu(1), hpos(1), hbt(4);
+        rad_memcpy_async(hs.data(), (const char*)rad_buf_ptr(c_, w.sel) + row * nw * 4, (size_t)nw * 4, rad_stream(c_));
+        rad_memcpy_async(hns.data(), (const char*)rad_buf_ptr(c_, w.nsel) + row * 4, 4, rad_stream(c_));
+        rad_memcpy_async(hsu.data(), (const char*)rad_buf_ptr(c_, w.sequ) + row * 4, 4, rad_stream(c_));
+        rad_memcpy_async(hpos.data(), batch->positions + row, 4, rad_stream(c_));
+        rad_memcpy_async(hbt.data(), atb->block_table, 16, rad_stream(c_));
+        rad_stream_sync(rad_stream(c_));
+        std::fprintf(qdf, "QSA layer=%d T=%lld row=%lld pos=%d nsel=%d sequ=%d S=%lld bt=%d,%d,%d,%d ",
+                     layer, (long long)T, (long long)row, hpos[0], hns[0], hsu[0], (long long)S,
+                     hbt[0], hbt[1], hbt[2], hbt[3]);
+        for (int64_t j = 0; j < nw; ++j) std::fprintf(qdf, "%s%d", j ? "," : "", hs[j]);
+        std::fprintf(qdf, "\n");
+        std::fflush(qdf);
+    };
+
     /* A step wider than the score plane is one sequence (Config::plane_rows), scored and selected
      * in windows of the plane's rows from the front, the last one ending at the step's end and
      * overlapping the one before. A window is handed as a sequence of its own rows (`win_cu` =
@@ -554,6 +578,7 @@ inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
                         praw(wcu, RAD_I32, 2),
                         brow_slice(w.sel, w0, wn, c.topk + 1), brow_slice(w.nsel, w0, wn, 1),
                         brow_slice(w.sequ, w0, wn, 1));
+            if (qdump_path && *qdump_path && w0 + wn == T) qsa_dump(T - 1);
         }
         return;
     }
@@ -569,6 +594,11 @@ inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
                 brows(w.nc, S), praw(batch->positions, RAD_I32, T),
                 praw(batch->cu_seqlens, RAD_I32, S + 1),
                 brows(w.sel, T), brows(w.nsel, T), brows(w.sequ, T));
+
+    if (qdump_path && *qdump_path) {
+        if (T <= 16) { for (int64_t r = 0; r < T; ++r) qsa_dump(r); }
+        else qsa_dump(T - 1);
+    }
 
     /* RADIANCE_DEBUG_QSA: prints the first few selections (nc, nsel, sequ, leading sel and score
      * entries) to tell a divergence from intended dropping (`nc` above `topk`). Synchronises the

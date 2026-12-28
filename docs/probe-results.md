@@ -23474,3 +23474,26 @@ libr4d 的 geometry/约束，libr3d gfx1100 上无对应行，不能外推。
   | _co/all_notes.txt（ELF/技术记录，8.9M chars） | 原 probe / 原问法 | 8/8 |
 - 观察：同一语境只改题面用词 2→3→5/8；换语料 2→5→8/8；把「编号」从语料里抹掉没帮助（1/8）→ 不是单个词撞车，更像语料类型/话题密度 + 问法的效应（未做显著性判定，每组 8 条）。
 - 引擎侧：命中与不命中都是确定性的（同 prompt 两臂/多轮一致，见 §424）；32K 是长度相关的模型质量观察项，与并发/吞吐无关。`exp70-niah-variants.ps1` 可复跑（-Variant code|disambig|secret|serial，-Corpus topics|probe|notes|路径）。
+## §426 2026-12-28 QSA 选块是否漏掉 needle：32K NIAH 命中/不命中的两次选块 dump
+
+**问**：§425 的 32K NIAH 低命中（topics code 2/8，depth 非单调）是不是 QSA 稀疏选块把 needle 块漏掉了？
+
+**方法**：在 `arch/qwen4exp_fp8/rad_qsa.h` 的 `QsaIndexer::step` 里加 env 门控转储 `RADIANCE_QSA_DUMP=<file>`（未设不做事）：每个 QSA 层对 prefill 末行（T>16 时只 dump 最后一行）、decode 的 8 个 verify 行，sync 后打印 `QSA layer= T= row= pos= nsel= sequ= S= bt=0,1,2,3 <sel 列表>`。用 ms8-ckf32（8097，max-model-len 32768，i4r）跑 `exp70-niah-variants.ps1 -Variant code -Corpus topics -Target 32000 -Depths ...`，两次各 1 题、1 发。
+
+**重建 needle 的块号**：hay0=54,612 字符；`exp70` 的深度位置 pos 往后到换行再插 `编号：ZK-4827-QM。\n`。用 `/tokenize` 数前缀：
+- depth 0.05（MISS，prompt_n 30605）：needle token 1557..1569（13 tok）→ 块 389..392。
+- depth 0.90（HIT，prompt_n 30607）：needle token 27377..27389 → 块 6844..6847。
+（冷缓存：bt 前 4 项是 0,1,2,3，块号即池内页号。）
+
+**结果**（按 nsel 截断后 `sel ∋ 块` 计数；每层 4 块中命中几块）：
+
+| | depth 0.05 · MISS (`答：LRLink LR-PE4X16S-20，PCIe 4 …`) | depth 0.90 · HIT (`答：ZK-4827-QM。`) |
+|---|---|---|
+| 末个 prefill chunk 末行 (pos 30604, T=1933) | 10/10 层都含，2..4 块 | 只有 L3、L11 含 1 块，其余 8 层 0 |
+| decode step 0 anchor (pos 30605) | 10/10 层含，2..4 块 | 10 层中 7 层含 1..2 块 |
+| decode step 0..11 anchors | 2–10 层含（多数 5 层以上） | 0–3 层含 |
+| decode 后段 (step 12..16) | 0–1 层含 | — |
+
+**结论**：不命中的那次，在**产出第一个答案 token 的状态**（末个 prompt 行 pos 30604 与 step0 anchor）上，10 个 QSA 层的选块**全部包含** needle 块；反而命中的 0.90 那次只含 1–2 层（1–2 块）仍答对。→ “选块把 needle 漏掉”不是 32K 低命中的原因（至少不是必要的解释）；一次样本下选块包含度与命中不相关。与 §425 的非单调一起，更支持是模型在 32K 下的质量/近似注意力现象。样本只有 2 题，不能做显著性结论。
+
+**样本**：`E:\software\radiance-qwen4\exp73-qsa-dump-d05.txt` / `…-d90.txt`（各 1487 / ~2600 行，3.86MB），`exp73-dump-run*.json`。dump 埋点在 rad_qsa.h（env 门控，默认无输出）。**状态**：测完即停 ms8-ckf32，恢复生产 8099（tree9@1.5）并 Enable RadianceWatchdog。
