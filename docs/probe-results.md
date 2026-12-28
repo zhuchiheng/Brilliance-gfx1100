@@ -23946,3 +23946,17 @@ max_model_len 409600）；RadianceWatchdog 已 Enable（Ready）。试验期用 
 Δ = 0.04 ms/step = **+0.26% tok/s**（门 ≥3%）→ **E5 判负**。两臂 draft_n 313 / acc_n 77 完全相同（贪心输出与接受率一致），对比有效。注意本轮 acc 24.6%（tok/step 2.46）低于 §418 的 34.4%（4.13）——切片差异，tok/s 不可跨轮比，只比同轮 A/B。日志 `exp87-e5ab-with.log` / `exp87-e5ab-base.log`。
 
 **收尾**：E5 判负 → 三文件 diff 只留在分支 exp/e2e5-20261228（f753e4d6），**不进 main**。E2（§437，−3.98% prefill）已过门 → kernel commit cherry-pick 进 main。RadianceWatchdog Ready。
+---
+
+## §441 E2 merge 进 main（2026-12-28 21:46）：main 重建 + 三门全过，生产切 main build
+
+用户令 m21653「（原话已脱敏）」。做法：main 先 ff 到 ff545b81，cherry-pick `305b12b1`（E2 kernel，r3d_attn_decode_h256.hip +99 行）→ 新 main `1702464d`；再 `4f2b9891/9c0179c7/39f6c75f`（HANDOVER + §438/§439 docs）；`f753e4d6` 只取文档部分（cherry-pick -n 后 restore 三个 libr3d 代码文件），E5 代码不进 main → docs commit `932a0745`。已推 origin/main（ff545b81..932a0745）。
+
+**验证（main build）**：
+- `git diff main exp/e2e5-20261228 -- libr3d/r3d_attn_decode_h256.hip` = 空（E2 kernel 两边逐字节一致）；E5 三文件在 main 上无 `dflash_conv_had_quant_i8g`（git grep 确认）。
+- ninja libr3d.dll（21:42:06）→ `rad-kbench --op gemm_nt_q` **417/417**，worst rel_l2 3.442e-03。
+- 生产 8099 重启（PID 23308，21:43:35 起，加载的正是 build-win 的 main dll，模块路径核实）；det-check 双臂 6/6 **782BD37FD282D7C7**/3821（fixed 527.0 / nonce 524.0 tok/s）。
+- exp29 400K chain7 5 发：**15.62 ms/step | 157.6 tok/s | 2.46 tok/step | acc 24.6%**（draft_n 313 / acc_n 77 与 E5 A/B 两臂逐字段相同 → decode 侧无回归，符合预期——E2 的收益在 prefill：§437 warm 65.5→62.9 s）。
+- 日志 exp88-e2main-det.log / exp88-e2main-exp29.log；RadianceWatchdog Ready。
+
+E5 的代码留在分支 exp/e2e5-20261228（f753e4d6），已推 origin 分支。
