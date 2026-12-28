@@ -23388,3 +23388,28 @@ libr4d 的 geometry/约束，libr3d gfx1100 上无对应行，不能外推。
 - **rad-kbench.exe --op gemm_nt_q**（停引擎后跑；exp61-c4-kbench.log）：**417 checked / 417 passed / 0 failed**，worst rel_l2 3.442e-03，exit 0，92.43 s wall。
 - **exp29-prod400k-pinned.ps1 -Size 400000 -GenTokens 128 -TailTokens 1200 -Runs 5**（exp61-c4-exp29-5runs.log；warm 68.8 s，cache_n 397312）：**230.1 / 220.7 / 229.3 / 233.6 / 226.9 → MEDIAN 229.3 tok/s**，18.00 ms/step，4.13 tok/step，acc 34.4%；kv_tokens_used 399360 / total 409692。
 - → C4 回归门通过；生产已恢复（8099，PID 78228）。§417 之后的 C4 项已在 docs/TODO.md 勾选。
+## §419 2026-12-28 11:09–11:16 A2 KV/内存预算语义；C3 /admin/hotswap 坏请求 fuzz
+
+**A2** —— `--kv-streaming N` → 内部 kv_resident：流式（稀疏注意力）组在 VRAM 的 ring 大小。`--kv-host-tokens N` 是**所有序列合计**的 host mirror token 预算（默认 max-num-seqs × max-model-len）；core/mem/vram_budget.cpp 的 ceiling_budgeted()/ceiling_sessions() 直接拿它算 "N.0 sessions at L"。`--checkpoint-slots N` 也是**总量**，不是 per-seq：core/config.cpp:1253-1254 "A total, not per sequence: the snapshot store is one pool of N slots"。
+
+- 实测（启动日志）：生产 1×409600 → kv cache 2.36 GiB / 409692 tokens / 1.0 sessions @409600 / **5.70 KiB per token**（i4r）/ 每序列 state 125.97 MiB。ms8（8×32768）→ 2.45 GiB / 262272 tokens / **8.0 sessions @32768** / 5.70 KiB/token / 每序列 state 999.93 MiB（×8）；weights 18.40 GiB；kv-streaming 262144、kv-host-tokens 264192；checkpoint-slots 32 = 32×34.96 MiB = 1.09 GiB pinned host（f16 快照）。
+- 主机 RAM 29.81 GiB：ms8 boot 11.27 GiB available，生产 boot 10.18 GiB；生产进程 WS 2.28 GB / PM 2.98 GB / PeakWS 6.79 GB；FreeGB 5.37。
+- 结论：**token 预算与 VRAM 都是总量共享**。8×32K 可行；8×400K 需约 18.8 GiB KV 不可行；N 路必须 N×L ≤ token 预算（且 VRAM/RAM 够）。
+
+**C3** —— 脚本 `E:\software\radiance-qwen4\exp62-c3-fuzz.ps1`，21 例，每例前后比较指纹（describe 截 160 字 + /health + /stats kv 值）。19 例符合预期；2 个"FAIL"是预期写错：
+
+- case18 `POST /admin/hotswap?op=rope&restore=1`（以为没有快照）→ 200，因为前面非法的 mode-1 请求已经记下了快照；
+- case21 无 key 的 GET → 401（所有 hotswap 路由都要 key：`X-Api-Key: radiance-op-20261227` 或 `Authorization: Bearer`）。
+
+**发现**：快照是在校验**之前**记录的 —— core/engine_draft.cpp:1961-1962 `if (!hot_swap_snapshot_[ri].count(req.op)) hot_swap_snapshot_[ri][req.op] = oi.bands;` 在 band 范围/plugin 校验之前 → 一个被拒的 400 请求会把 has_snapshot 从 false 变 true，之后 restore 会 200（恢复回 declare 表）。用 attn_paged（has_snapshot=false）复验：restore → 400 `no declare-time table recorded for op 'attn_paged' (never swapped)`。kernel 表本身没有变（指纹相同）。400 响应例：band 越界 `band 999 is out of range for op 'rope' (1 bands)`；未知 row `row 'no_such_row' does not serve op 'rope' in band 0: not the named kernel row`；未知 plugin `'rope' in plugin 'no_such_plugin' does not cover every band`；`domain= must be host or device`；`band= must be a band index`；`op 'no_such_op' not in the program`。fuzz 后引擎正常出字。
+
+## §420 2026-12-28 11:17–11:25 C2 hot-swap soak（50 cycles ×2）：修掉 hot_swap 的等待竞态
+
+- 脚本 `E:\software\radiance-qwen4\exp63-c2-soak.ps1`：每 cycle `POST /admin/hotswap?op=rope&band=0&domain=host&row=ref_rope` → describe 确认 host_row=ref_rope/libref → `POST ...&restore=1` → describe 回 avx_rope/libavx。记录每次状态码、每 cycle ms、进程 WS/PM。
+- 102 个 cycle 的第一轮（脚本在结尾打日志时自己有个 PS format 错误，引擎无关）：50 个 cycle 已全过。
+- 修后改正脚本重跑：第 1 个 restore 就回 `400 hot-swap refused: withdrawn`，**但 describe 显示 host_row=ref_rope → 被拒的请求已经生效**。
+- 根因：`Engine::hot_swap()` 的等待是 `wait_for(..., [&]{ return job->state != 0; })`，把 `state==1`（step loop 已取走、正在换）当作完成，然后 `return "withdrawn"`。hot_swap_service 取走 job 后先 `state=1`，同步做完 swap，最后才 `state=2 + notify`。HTTP 线程若在 worker 开始后还没做完时看到 state==1 就返回"withdrawn"，而 swap 照样完成。`retune()` 写的是 `while (job->state != 2) { if state==0 wait_until; else wait; }` —— 对的。
+- 修（core/engine_draft.cpp Engine::hot_swap）：改成 `while (job->state != 2) {...}`；state==0 时 wait_until(until) 超时（只有这个 job 还挂着才 reset hot_swap_job_），state==1 时 wait；完成返回 job->err。rebuild bin/radiance.exe（35 步），restart（trim→计划任务，PID 73904，11:24:11）。
+- 修后 soak（exp63-c2-soak.log 是第二发，第一发输出在会话记录）：50 cycles 全部 200、状态正确；每 cycle 中位 **97.9 ms**（89.5–126.3）。WS 36,290,560 → 113,090,560（+76.8 MB），PM 2,982,006,784 → 2,982,789,120（+0.78 MB）。再跑 50 cycles：全部 200；WS +196,608、PM +24,576 → **没有持续增长**（第一次的 77MB 是首次走 swap 路径的页常驻）。
+- 之后 det-check（exp63-c2-det.log，8000/800/3）：**6/6 同哈希 782BD37FD282D7C7 / 3821 字符**，fixed 中位 424.5 / nonce 416.6 tok/s。
+- 另：第一次"withdrawn"把 host_row 留在 ref_rope；重新 POST restore → 200 回 avx_rope，然后才停引擎重编。生产 8099 = **PID 73904**（11:24:11 起，tree9@1.5）。

@@ -1863,14 +1863,23 @@ std::string Engine::hot_swap(const HotSwapRequest& req, std::string* what, int64
     }
     if (wait_ms >= 0) {
         std::unique_lock<std::mutex> lk(hot_swap_mu_);
-        if (!hot_swap_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms),
-                                   [&] { return job->state != 0; })) {
-            hot_swap_job_.reset();
-            hot_swap_posted_ = false;
-            return "timeout";
+        const auto until = std::chrono::steady_clock::now() +
+                           std::chrono::milliseconds(std::max<int64_t>(wait_ms, 0));
+        while (job->state != 2) {
+            if (job->state == 0 && std::chrono::steady_clock::now() >= until) {
+                if (hot_swap_job_ == job) {
+                    hot_swap_job_.reset();
+                    hot_swap_posted_ = false;
+                }
+                return "timeout";
+            }
+            /* Taken (state 1): the step loop is changing the table and will say so. Waiting on
+             * "state != 0" here used to return "withdrawn" while the swap was being applied, so
+             * a 400 could follow a table that had in fact changed. */
+            if (job->state == 0) hot_swap_cv_.wait_until(lk, until);
+            else                 hot_swap_cv_.wait(lk);
         }
-        if (job->state == 2) return job->err.empty() ? "" : job->err;
-        return "withdrawn";
+        return job->err.empty() ? "" : job->err;
     }
     return "";
 }

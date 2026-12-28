@@ -16,9 +16,9 @@
 - [x] **A1 门槛 smoke**：`max-num-seqs: 2` + ctx 16K/32K，两条并发请求 → 能不能起、能不能跑。
       顺带看 verify 行数 `max_seqs×(spec+1)` 的 row/band 覆盖（8 流 = 64 行）。
       → §399：ms8 yaml（port 8097 / max-num-seqs 8 / 32768 ctx / kv 262272）起得来；2 并发通（冷 93.7、热 348.1 tok/s wall agg）。
-- [ ] **A2 KV / 内存预算**：`kv-streaming: 409600` 是总量（`/stats` kv_tokens_total 409688），
+- [x] **A2 KV / 内存预算**：`kv-streaming: 409600` 是总量（`/stats` kv_tokens_total 409688），
       N 条要按 N 分；`checkpoint-slots: 32` 是否 per-seq。先看 host RAM 余量：
-      28 GB / RSS 26.9 GiB 已经很紧。
+      28 GB / RSS 26.9 GiB 已经很紧。 → §419：kv-host-tokens 与 VRAM 都是总量共享（i4r 5.70 KiB/token）；checkpoint-slots 也是总量不是 per-seq；实测 1×409600 = 2.36 GiB（1.0 sessions），8×32768 = 2.45 GiB（8.0 sessions，per-seq state 999.93 MiB）；8×400K 需 ~18.8 GiB KV 不可行。
 - [x] **A3 吞吐阶梯**：1/2/4/8 × 14K prompt + 400 gen → 每路 tok/s、聚合 tok/s、ms/step、acc；
       与 t4072（463–470 → ~1600）对表。
       → §399：wall agg 278.4/348.1/389.1/388.9；decode-only 聚合 N=8 ~1114（逐请求 tps 和）vs t4072 1598
@@ -54,10 +54,10 @@
 
 - [ ] **C1 基线 soak**：100–200 条 400K 请求，采 `/stats`（RSS、kv_util、prefix_evictions、
       ckpt_refused、in_flight）+ 步时分布，看泄漏/漂移。
-- [ ] **C2 hot-swap soak**：swap → restore 反复 50–100 次，det-check 仍
-      `782BD37FD282D7C7`/3821，内存不涨。
-- [ ] **C3 坏请求 fuzz**：`/admin/hotswap` 非法 band/domain/row、无快照 restore →
-      400 且状态不变。
+- [x] **C2 hot-swap soak**：swap → restore 反复 50–100 次，det-check 仍
+      `782BD37FD282D7C7`/3821，内存不涨。 → §420：50 cycles×2 全 200/状态正确，每 cycle 中位 97.9 ms；WS 首个 50 发 +77MB、第二个 +0.2MB；det-check 6/6 同哈希。顺带修了 hot_swap 的 state==1→withdrawn 竞态。
+- [x] **C3 坏请求 fuzz**：`/admin/hotswap` 非法 band/domain/row、无快照 restore →
+      400 且状态不变。 → §419：21 例；发现快照在校验前记录，400 拒绝也会把 has_snapshot 置真（无害）；其余状态不变。
 - [x] **C4 回归门**：det-check 双臂 6/6 + kbench 417/417 + 400K exp29 pinned 5 发。 → §418（tree9@1.5）：det-check 6/6 782BD37FD282D7C7/3821，kbench 417/417，exp29 5 发 230.1/220.7/229.3/233.6/226.9 中位 229.3 tok/s / 18.00 ms/step / 4.13 tok/step / acc 34.4%。
 - [ ] **C5 观察名单**（现在 N/A，多序列后可能有载体）：Strata top-k 135168 窗 bug、
       KV switch park 65,536 崩溃、llama.cpp hipGraphExecUpdate 泄漏 #35807。
