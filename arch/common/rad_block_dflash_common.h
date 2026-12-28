@@ -174,12 +174,16 @@ inline rad_op dflash_decl_select(RadBuilder* b, const Geom& g, int64_t steps, in
                  RAD_WEIGHTS(w_pred, w_succ)), reads, {tokens});
 }
 
+/* `ca`/`cb` (ca > 0) weight each tree edge by its Platt-calibrated log acceptance instead of the
+ * raw log conditional (`dflash_tree` schema; TreeSpark arXiv 2609.22098). `maxsib` > 0 caps each
+ * expansion at that many best-scored children. All off: byte-identical to the plain tree. */
 inline rad_op dflash_decl_tree(RadBuilder* b, const Geom& g, int64_t steps, int64_t top_k,
                                int64_t rank, int64_t stride, int64_t nodes, double temp,
                                int64_t chain_nodes,
                                rad_weight w_pred, rad_weight w_succ,
                                std::initializer_list<rad_buf> reads,
-                               rad_buf tokens, rad_buf parents) {
+                               rad_buf tokens, rad_buf parents,
+                               double ca = 0.0, double cb = 0.0, int64_t maxsib = 0) {
     const rad_op h = RAD_OP(b, "dflash_tree",
                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs), RAD_INT("steps", steps),
                                        RAD_INT("top_k", top_k), RAD_INT("rank", rank),
@@ -187,7 +191,9 @@ inline rad_op dflash_decl_tree(RadBuilder* b, const Geom& g, int64_t steps, int6
                                        RAD_INT("anchor_stride", stride),
                                        RAD_INT("nodes", nodes), RAD_F64("temp", temp),
                                        RAD_STR("dtype", g.dtype),
-                                       RAD_INT("chain_nodes", chain_nodes)),
+                                       RAD_INT("chain_nodes", chain_nodes),
+                                       RAD_F64("ca", ca), RAD_F64("cb", cb),
+                                       RAD_INT("maxsib", maxsib)),
                             RAD_WEIGHTS(w_pred, w_succ));
     return (h && rad_op_resolved(b, h)) ? rw(b, h, reads, {tokens, parents}) : (rad_op)0;
 }

@@ -443,6 +443,16 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         dc.tree       = true;
         dc.tree_nodes = ctx->max_spec;
         dc.tree_temp  = 1.25;
+        /* Experiment knobs (all default off = today's behaviour). Edge calibration follows
+         * TreeSpark (arXiv 2609.22098): TS_CA/TS_CB Platt-calibrate each edge's acceptance before
+         * it is added to the path score; TS_SIB caps the children of one expansion. */
+        if (const char* s = std::getenv("RADIANCE_QWEN4_TREE_TEMP")) dc.tree_temp   = std::atof(s);
+        if (const char* s = std::getenv("RADIANCE_QWEN4_TS_CA"))     dc.tree_ca     = std::atof(s);
+        if (const char* s = std::getenv("RADIANCE_QWEN4_TS_CB"))     dc.tree_cb     = std::atof(s);
+        if (const char* s = std::getenv("RADIANCE_QWEN4_TS_SIB"))    dc.tree_maxsib = std::atoll(s);
+        std::fprintf(stderr, "qwen4_ktq: tree nodes=%lld temp=%g ca=%g cb=%g maxsib=%lld\n",
+                     (long long)dc.tree_nodes, dc.tree_temp, dc.tree_ca, dc.tree_cb,
+                     (long long)dc.tree_maxsib);
     }
     if (dc.block < 2 || (dc.block & (dc.block - 1))) {
         std::fprintf(stderr,

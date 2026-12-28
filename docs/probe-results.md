@@ -23988,3 +23988,29 @@ E5 的代码留在分支 exp/e2e5-20261228（f753e4d6），已推 origin 分支�
 
 **归口队列（待用户定档）**：P1 = Strata#12062 两步移植（第一步纯打分 tau/beta A/B 低成本；第二步自适应 T 宽，与 tree9/E2 叠加，HIP 自建奇偶自测）；P2 = drafter 换装 A/B（tokspur Q8 / agentic 几何同 7 行——接受率是 §260 判定的唯一剩余杠杆）；P3 = Phoenix1x HC_WRITE_VEC + QSA_COALESCE 移植探针 + graph C1 矛盾复测；P4 = greedy argmax SIMD 化核查（ik #3344 口径先测我方 248k argmax 实测成本）；P5 = 自查审计项（hipHostRegister 设备地址、无第二 stream 早退、conv fusion T 守卫、session restore PLE 历史、accept histogram 顶格诊断）。
 **§442 补录（2026-12-28 22:20，用户令复核 plasm PR#116/#173 是否值得马上动手）**：ROCm/plasm 亲验——#116（gfx1103，meancrazy，12 commits，12-27 仍在响应 review）、#173（KV8，28 commits，stacked on **同样未并的 #154**）、#174（作者 12-26 自述「not supposed to come out of draft」= 实质 draft）三个 PR 全部 open 未 merge，plasm main 最新 3b03768f4（12-27 20:52，gfx1250 SWA prefill kernel，与我们无关）→ **§392 重评触发条件（合入）未具备**。且即便合入也无搬点：#116 是 APU 目标适配（gfx1100 ISA/WMMA 对照表 §392 已摘走）；#173 的 int8 KV「1.97×vsFP16」我们已在树（400K QSA K/V = int8 字节行，dot8s_sat + row8；8.125-bit 分组尺度=同经济；exact-KLD=我们 KL 门禁等价物；数字口径是 gfx1201/1151 APU）；#174 WMMA-i8 并发 decode 的前提是 compute-bound，我方 M≤8 decode 是带宽/指令数地板（§385），不成立。改判条件唯一：plasm 在 RDNA3 桌面卡 M≥10 实测 WMMA-i8 per-row 成本低于 trellis——到前维持 §392「等合入再看」。判决：**不动手，维持监视**。
+---
+
+## §443 P1 TreeSpark 边校准 / sib 上限：tree9@1.5 400K 下均判负（cal −10~13%，sib2 −35%）；自适应 T 宽未做（2026-12-29 00:19，分支 exp/ts-tree-cal-20261228）
+
+按用户 m22184 批准的新规格（TreeSpark arXiv 2609.22098，不再用 Strata damp 版）实现并 A/B 了 P1 的「打分校准」一半；**全 env-gated，默认关 = 旧行为**。代码（8 文件，未合 main，分支顶）：
+- abi/rad_op_schemas.h：dflash_tree 加 `ca` `cb` `maxsib`（kRadSp_48，RAD_SP_FO/RAD_SP_IO），描述加 Platt 公式。
+- libgeneric/gen_dflash_tree_bf16.hip + libref/ref_quant.cpp：`gen_dflash_tree_body(..., int chain_prefix, float ca, float cb, int maxsib)`；d=log q0 →（ca>0）z=ca·(d−log(−expm1(fminf(d,−1e−7f))))+cb → w=−log1p(exp(−z))；maxsib>0 时同分保 c 序、前 maxsib 个按分序 push（`short ordr[DTR_MAX_K]`，≤64）。
+- arch/common/rad_block_dflash2.h（Dflash2::Config 加 tree_ca/tree_cb/tree_maxsib；Dflash2MetaOpts 同三字段 + from_meta 的 `if (o.tree&&*o.tree)` 块里从 o 拷到 dc）；arch/common/rad_block_dflash_common.h（dflash_decl_tree 三形参 + RAD_PARAMS）；plugin/ktq/common/ktq_arch/rad_block_dflash2_ktq.h（Config 三字段 + 两处 decl 调用）；plugin/ktq/plugins/qwen4_ktq/qwen4_ktq.cpp（env 读 RADIANCE_QWEN4_TS_CA/CB/SIB）；**arch/qwen4exp_fp8/qwen4exp_fp8.cpp**（真生产路径：declare_dflash2 的 Dflash2MetaOpts 也读同三 env，并 fprintf `qwen4exp: tree cal ca=%g cb=%g maxsib=%lld` —— 最初只改了 ktq 侧，qwen4exp 不读 env，两次「cal」实测其实都是基线，已补）。
+- 环境变量：RADIANCE_QWEN4_TS_CA / _TS_CB / _TS_SIB（默认 0/0/0 = 旧行为）。
+
+构建：停引擎 + watchdog disabled → `ninja ... radiance_home/architectures/qwen4exp_fp8.dll`。**kbench gemm_nt_q = 417/417 worst 3.442e-3**；`rad-kbench --op dflash_tree` 与 `dflash_tree_bf16` = 0 case（该核无 kbench case，正确性靠 det + 文本）。
+正确性（det-check.ps1 -PromptTokens 8000 -GenTokens 800 -Runs 3）：chain7 默认 6/6 782BD37FD282D7C7/3821；tree9@1.5 6/6 同；tree9@1.5+TS_CA .67/TS_CB −.46 6/6 同。
+
+400K exp29 pinned（Size 400000, Tail 1200, GenTokens 128, Runs 5, 同引擎同 prompt，每臂 5 run；tree 采样 temp1.5 → run 间方差大）：
+
+| 臂 | 5 run 中位 tok/s | 中位 | ms/step | tok/step | acc |
+|---|---|---|---|---|---|
+| tree9@1.5 r1 | 225.0 219.2 231.0 159.4 216.0 | 219.2 | 17.69 | 3.88 | 31.6% |
+| tree9@1.5 r2 | 231.1 105.7 241.7 168.7 230.8 | 230.8 | 17.89 | 4.13 | 36.2% |
+| + CA=.67 CB=−.46 r1 | 183.7 207.8 198.6 196.3 210.0 | 198.6 | 18.42 | 3.66 | 29.2% |
+| + CA=.67 CB=−.46 r2 | 186.4 201.7 191.6 129.8 199.8 | 191.6 | 18.06 | 3.46 | 27.0% |
+| + TS_SIB=2 r1 | 130.0 124.4 160.8 143.8 155.0 | 143.8 | 19.35 | 2.78 | 20.5% |
+
+→ 校准两轮 198.6/191.6 vs 基线 219.2/230.8（−9~−13% 中位，acc 同向低）；sib=2 更糟（−35%，acc 20.5%）。**判负：三个开关全关，不启用**（默认 ca=0→旧公式、maxsib=0→旧枚举）。**未做**：PR#12062 的第二步「自适应 T 宽」（上游称收益主要来自砍 verify 行，mean_T 7.98→4.51）；本树 tree_nodes 是 declare 期固定值，要另起设计，未纳入本次。
+
+文件：exp88-tree9base-400k.log、exp88-tree9cal-400k.log、exp88-tree9base-400k-r2.log、exp88-tree9cal-400k-r2.log、exp88-tree9sib2-400k.log（E:\software\radiance-qwen4\）。

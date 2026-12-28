@@ -1231,6 +1231,12 @@ int ref_dflash_tree(const RadArgs* a, RadStream) {
     RAD_REF_TRY(dflash_cand_setup(a, true, &C));
     const float temp = p_f32(a, "temp", 1.0f);
     if (!(temp > 0.0f)) return RAD_E_SHAPE;
+    const float ca   = p_f32(a, "ca", 0.0f);
+    const float calb = p_f32(a, "cb", 0.0f);   /* not `cb`: the row base inside expand owns that name */
+    const bool  cal  = ca > 0.0f;
+    int64_t maxsib   = p_int(a, "maxsib", 0);
+    if (maxsib < 0) maxsib = 0;
+    if (maxsib > C.K) maxsib = C.K;
 
     REF_PAR_FOR(C.M * C.N * C.K * C.R)
     for (int64_t m = 0; m < C.M; ++m) {
@@ -1260,10 +1266,34 @@ int ref_dflash_tree(const RadArgs* a, RadStream) {
             for (int64_t c = 0; c < C.K; ++c)
                 if (x[(size_t)c] > -INFINITY) sum += std::exp(x[(size_t)c] - mx);
             const float lse = mx + std::log(sum);
-            for (int64_t c = 0; c < C.K; ++c) {
-                if (!(x[(size_t)c] > -INFINITY)) continue;
-                front.push_back({ nd.lp + (x[(size_t)c] - lse), n, l,
+            /* Push order: c order without a sibling cap; descending score with one (ties to the
+             * lower c, so equal scores keep c order). With cal each edge carries the
+             * Platt-calibrated log acceptance of q0 = exp(x - lse) instead of the raw log q0.
+             * Same expression as the device kernel (gen_dflash_tree_bf16.hip). */
+            auto push = [&](int64_t c) {
+                float d = x[(size_t)c] - lse;
+                if (cal) {
+                    const float dd = std::min(d, -1.0e-7f);
+                    const float z  = ca * (d - std::log(-std::expm1(dd))) + calb;
+                    d = -std::log(1.0f + std::exp(-z));
+                }
+                front.push_back({ nd.lp + d, n, l,
                                   ld_int(C.cand->dtype, C.cand->data, cb + c * C.cs), false });
+            };
+            if (maxsib <= 0) {
+                for (int64_t c = 0; c < C.K; ++c)
+                    if (x[(size_t)c] > -INFINITY) push(c);
+            } else {
+                int64_t keep[64]; int64_t nor = 0;   /* maxsib <= K is clamped above; cap holds */
+                for (int64_t c = 0; c < C.K && nor < 64; ++c) {
+                    if (!(x[(size_t)c] > -INFINITY)) continue;
+                    int64_t i = nor;
+                    while (i > 0 && x[(size_t)keep[i - 1]] < x[(size_t)c]) { keep[i] = keep[i - 1]; --i; }
+                    keep[i] = c;
+                    ++nor;
+                }
+                const int64_t lim = (maxsib < nor) ? maxsib : nor;
+                for (int64_t u = 0; u < lim; ++u) push(keep[(size_t)u]);
             }
         };
 

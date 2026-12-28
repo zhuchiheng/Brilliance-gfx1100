@@ -140,6 +140,12 @@ struct Dflash2 {
          * over the same lattice (its depth is still at most `steps()`); the proposal buffers, the
          * drafter's declared depth and the verify are this wide. */
         int64_t tree_nodes = 0;
+        /* TreeSpark-style edge calibration (docs `dflash_tree`): with tree_ca > 0 each pushed edge
+         * carries log sigmoid(tree_ca * logit(q0) + tree_cb) on its path instead of log q0, and
+         * tree_maxsib > 0 caps the children of one expansion. 0: the plain tree. */
+        double  tree_ca = 0.0;
+        double  tree_cb = 0.0;
+        int64_t tree_maxsib = 0;
         int64_t window   = 0;     /* sliding attention width, 0 for none */
         uint32_t full_mask    = 0; /* bit l set: layer l uses kv_full (window 0) */
         uint32_t no_rope_mask = 0; /* bit l set: layer l skips q/k rotary */
@@ -1229,7 +1235,8 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     if (cfg.tree) {
         op_sel = dflash_decl_tree(b, g, cfg.steps(), cfg.sel_topk, cfg.sel_rank, cfg.block,
                                   cfg.nodes(), cfg.tree_temp, cfg.tree_chain_nodes, w_pred, w_succ,
-                                  {w.cand, w.unary, w.hp}, w.tokens, w.parents);
+                                  {w.cand, w.unary, w.hp}, w.tokens, w.parents,
+                                  cfg.tree_ca, cfg.tree_cb, cfg.tree_maxsib);
         if (!op_sel) {
             rad_note(b, "DFlash2: no library serves dflash_tree here; the drafter proposes its "
                         "selector's chain");
@@ -1243,7 +1250,8 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
         sel_lo_nodes = std::min<int64_t>(cfg.nodes(), block_lo - 1);
         op_sel_lo = dflash_decl_tree(b, g, block_lo - 1, cfg.sel_topk, cfg.sel_rank, block_lo,
                                      sel_lo_nodes, cfg.tree_temp, cfg.tree_chain_nodes, w_pred, w_succ,
-                                     {w.cand, w.unary, w.hp}, w.tokens, w.parents);
+                                     {w.cand, w.unary, w.hp}, w.tokens, w.parents,
+                                     cfg.tree_ca, cfg.tree_cb, cfg.tree_maxsib);
         if (!op_sel_lo) {
             rad_note(b, "DFlash2: no library serves dflash_tree at the short block; the tree keeps "
                         "its own block under load");
@@ -1630,6 +1638,9 @@ struct Dflash2MetaOpts {
     bool*       tree         = nullptr;  /* in/out: requested tree mode, updated to df->cfg.tree */
     double      tree_temp    = 0.0;      /* > 0: the tree selector's softmax temperature (default 1.25) */
     int64_t     tree_chain_nodes = 0;    /* > 0: leading tree nodes that follow the greedy chain */
+    double      tree_ca      = 0.0;      /* TreeSpark edge calibration: 0 = the plain tree */
+    double      tree_cb      = 0.0;
+    int64_t     tree_maxsib  = 0;        /* > 0: cap the children of one expansion */
     int (*on_wire)(RadBuilder*, const Geom&, int64_t qr, int64_t sr,
                    Dflash2&, Dflash2::Wire&, void*) = nullptr;
     void*       on_wire_ctx  = nullptr;
@@ -1911,6 +1922,9 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
         dc.tree      = true;
         dc.tree_temp = o.tree_temp > 0.0 ? o.tree_temp : 1.25;
         dc.tree_chain_nodes = o.tree_chain_nodes;
+        dc.tree_ca = o.tree_ca;
+        dc.tree_cb = o.tree_cb;
+        dc.tree_maxsib = o.tree_maxsib;
         dw.parents   = decl_b(b, nm.f("dflash_parents"), RAD_I32, {dg.max_seqs, nodes});
         if (o.short_half_on_tree16 && dc.block >= 16 && (dc.block & (dc.block - 1)) == 0) {
             dc.short_block = 1;

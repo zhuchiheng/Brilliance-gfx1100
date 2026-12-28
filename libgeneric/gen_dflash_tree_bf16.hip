@@ -14,6 +14,12 @@
 // (ties to the one pushed first), until `nodes` are taken; the taken nodes, in order, are the
 // proposal, each with its parent's node index. A parent is always taken before its child.
 //
+// `ca` > 0 calibrates each edge first (TreeSpark, arXiv 2609.22098 Sec. 4): with d the raw log q0,
+// the edge carries log sigmoid(ca * logit(q0) + cb) -- the Platt-calibrated log acceptance, which
+// the raw conditional overestimates -- summed along the path instead of d. `maxsib` > 0 pushes only
+// that many best-scored children of an expansion (ties to the lower candidate id), in score order.
+// Both off (ca = 0, maxsib = 0): byte-identical to the plain tree.
+//
 // The same latency-kernel shape as the walk: `nodes` expansions of K dot products of R each, and a
 // reduction over a frontier of at most nodes * K entries per round, all in LDS.
 #include <hip/hip_runtime.h>
@@ -39,7 +45,8 @@ __device__ __forceinline__ void gen_dflash_tree_body(
     const gen_u16* __restrict__ hp, const int* __restrict__ anchor,
     const gen_u16* __restrict__ pred, const gen_u16* __restrict__ succ,
     int* __restrict__ tok_out, int* __restrict__ par_out, int steps, int K, int R, int V, int N,
-    float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride, int chain_prefix)
+    float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride, int chain_prefix,
+    float ca, float cb, int maxsib)
 {
   const int s    = blockIdx.x;
   const int tid  = threadIdx.x;
@@ -114,10 +121,34 @@ __device__ __forceinline__ void gen_dflash_tree_body(
         float sum = 0.0f;
         for (int c = 0; c < K; ++c) if (ssc[c] > -INFINITY) sum += expf(ssc[c] - mx);
         const float lse = mx + logf(sum);
-        int f = n_front;
-        for (int c = 0; c < K && f < DTR_FRONT; ++c) {
+        // push order: candidate (c) order without a sibling cap; by descending score with one, so
+        // the kept `maxsib` are the best and ties keep the lower c first (equal scores stay in c
+        // order). With ca > 0 each edge weight is the calibrated log acceptance of q0 = exp(d).
+        short ordr[DTR_MAX_K];
+        int nor = 0;
+        for (int c = 0; c < K; ++c) {
           if (!(ssc[c] > -INFINITY)) continue;
-          f_lp[f]  = n_lp[n] + (ssc[c] - lse);
+          if (maxsib > 0) {
+            int i = nor;
+            while (i > 0 && ssc[(int)ordr[i - 1]] < ssc[c]) { ordr[i] = ordr[i - 1]; --i; }
+            ordr[i] = (short)c;
+          } else {
+            ordr[nor] = (short)c;
+          }
+          ++nor;
+        }
+        const int lim = (maxsib > 0 && maxsib < nor) ? maxsib : nor;
+        const bool cal = ca > 0.0f;
+        int f = n_front;
+        for (int u = 0; u < lim && f < DTR_FRONT; ++u) {
+          const int c = (int)ordr[u];
+          float d = ssc[c] - lse;
+          if (cal) {
+            const float dd = fminf(d, -1.0e-7f);           // q0 < 1: the logit stays finite
+            const float z  = ca * (d - logf(-expm1f(dd))) + cb;
+            d = -logf(1.0f + expf(-z));                    // logsigmoid, -inf at the far tail
+          }
+          f_lp[f]  = n_lp[n] + d;
           f_tok[f] = cand[row * cand_ld + c];
           f_par[f] = (short)n;
           f_l[f]   = (short)l;
@@ -180,19 +211,21 @@ __global__ __launch_bounds__(DTR_THREADS) void gen_dflash_tree_kernel(
     const gen_u16* __restrict__ hp, const int* __restrict__ anchor,
     const gen_u16* __restrict__ pred, const gen_u16* __restrict__ succ,
     int* __restrict__ tok, int* __restrict__ par, int steps, int K, int R, int V, int N,
-    float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride, int chain_prefix) {
+    float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride, int chain_prefix,
+    float ca, float cb, int maxsib) {
   gen_dflash_tree_body(cand, unary, hp, anchor, pred, succ, tok, par, steps, K, R, V, N, inv_temp,
-                       cand_ld, hp_ld, out_ld, anchor_stride, chain_prefix);
+                       cand_ld, hp_ld, out_ld, anchor_stride, chain_prefix, ca, cb, maxsib);
 }
 __global__ __launch_bounds__(DTR_THREADS) void r4dchain_dflash_tree(
     const int* __restrict__ cand, const float* __restrict__ unary,
     const gen_u16* __restrict__ hp, const int* __restrict__ anchor,
     const gen_u16* __restrict__ pred, const gen_u16* __restrict__ succ,
     int* __restrict__ tok, int* __restrict__ par, int steps, int K, int R, int V, int N,
-    float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride, int chain_prefix) {
+    float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride, int chain_prefix,
+    float ca, float cb, int maxsib) {
   gen_chain_wait();
   gen_dflash_tree_body(cand, unary, hp, anchor, pred, succ, tok, par, steps, K, R, V, N, inv_temp,
-                       cand_ld, hp_ld, out_ld, anchor_stride, chain_prefix);
+                       cand_ld, hp_ld, out_ld, anchor_stride, chain_prefix, ca, cb, maxsib);
   gen_chain_done();
 }
 
@@ -228,6 +261,12 @@ extern "C" int gen_rad_dflash_tree(const RadArgs* a, RadStream st) {
      * best), the rest of the tree is best-first over what is left. 0 is the plain tree. */
     const long long cn    = gen_geti_or(a, "chain_nodes", 0);
     const int       cpre  = (int)(cn < 0 ? 0 : cn > N ? N : cn);
+    /* Edge calibration (TreeSpark Platt) and the per-expansion sibling cap; both off by default. */
+    const float     ca    = (float)rad_args_getf_or(a, "ca", 0.0);
+    const float     cb    = (float)rad_args_getf_or(a, "cb", 0.0);
+    long long       msb   = gen_geti_or(a, "maxsib", 0);
+    if (msb < 0) msb = 0;
+    if (msb > K) msb = K;
     /* M from the output plane, as dflash_select: the parameter is the band's bound. */
     if (tok->rank != 2 || par->rank != 2) return GEN_NO(RAD_E_SHAPE);
     const long long M = tok->shape[0];
@@ -261,6 +300,6 @@ extern "C" int gen_rad_dflash_tree(const RadArgs* a, RadStream st) {
                        (const gen_u16*)pr->data, (const gen_u16*)sc->data,
                        (int*)tok->data, (int*)par->data, (int)steps, (int)K, (int)R, (int)V, (int)N,
                        (float)(1.0 / temp), (int)cand_ld, (int)hp_ld, (int)out_ld, (int)astr,
-                       cpre);
+                       cpre, ca, cb, (int)msb);
     return GEN_RAW((int)hipGetLastError());
 }

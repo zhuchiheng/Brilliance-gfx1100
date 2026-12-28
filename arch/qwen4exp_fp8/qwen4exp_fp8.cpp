@@ -461,6 +461,21 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         if (tc && tc[0]) o.tree_chain_nodes = std::atoll(tc);
     }
     {
+        const char* s = std::getenv("RADIANCE_QWEN4_TS_CA");
+        if (s && s[0]) o.tree_ca = std::atof(s);
+    }
+    {
+        const char* s = std::getenv("RADIANCE_QWEN4_TS_CB");
+        if (s && s[0]) o.tree_cb = std::atof(s);
+    }
+    {
+        const char* s = std::getenv("RADIANCE_QWEN4_TS_SIB");
+        if (s && s[0]) o.tree_maxsib = std::atoll(s);
+    }
+    if (m.tree && (o.tree_ca != 0.0 || o.tree_cb != 0.0 || o.tree_maxsib > 0))
+        std::fprintf(stderr, "qwen4exp: tree cal ca=%g cb=%g maxsib=%lld\n",
+                     o.tree_ca, o.tree_cb, (long long)o.tree_maxsib);
+    {
         const char* re = std::getenv("RADIANCE_DF2_REPL");
         const bool repl_ok = !(re && re[0] == '0' && !re[1]);
         if (repl_ok && m.g.world > 1 && m.g.n_embd <= 2048) o.repl_layers = true;
