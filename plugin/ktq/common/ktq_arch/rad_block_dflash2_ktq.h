@@ -229,6 +229,9 @@ struct Dflash2 {
          * `tree_temp`. False: the greedy walk. */
         bool    tree      = false;
         double  tree_temp = 1.0;
+        /* A chain prefix of the tree: the first nodes take the greedy walk's child (the
+         * previous node's best). 0 is the plain best-first tree. */
+        int64_t tree_chain_nodes = 0;
         /* A tree's draft nodes a step, 0 for `steps()`. More than the block drafts is a wider tree
          * over the same lattice (its depth is still at most `steps()`); the proposal buffers, the
          * drafter's declared depth and the verify are this wide. */
@@ -1443,7 +1446,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     }
     if (cfg.tree) {
         op_sel = dflash_decl_tree(b, g, cfg.steps(), cfg.sel_topk, cfg.sel_rank, cfg.block,
-                                  cfg.nodes(), cfg.tree_temp, w_pred, w_succ,
+                                  cfg.nodes(), cfg.tree_temp, cfg.tree_chain_nodes, w_pred, w_succ,
                                   {w.cand, w.unary, w.hp}, w.tokens, w.parents);
         if (!op_sel) {
             rad_note(b, "DFlash2: no library serves dflash_tree here; the drafter proposes its "
@@ -1457,7 +1460,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     if (block_lo && cfg.tree) {
         sel_lo_nodes = std::min<int64_t>(cfg.nodes(), block_lo - 1);
         op_sel_lo = dflash_decl_tree(b, g, block_lo - 1, cfg.sel_topk, cfg.sel_rank, block_lo,
-                                     sel_lo_nodes, cfg.tree_temp, w_pred, w_succ,
+                                     sel_lo_nodes, cfg.tree_temp, cfg.tree_chain_nodes, w_pred, w_succ,
                                      {w.cand, w.unary, w.hp}, w.tokens, w.parents);
         if (!op_sel_lo) {
             rad_note(b, "DFlash2: no library serves dflash_tree at the short block; the tree keeps "

@@ -133,6 +133,9 @@ struct Dflash2 {
          * `tree_temp`. False: the greedy walk. */
         bool    tree      = false;
         double  tree_temp = 1.0;
+        /* A chain prefix of the tree: the first `tree_chain_nodes` nodes take the greedy walk's
+         * child (the previous node's best). 0 is the plain best-first tree. */
+        int64_t tree_chain_nodes = 0;
         /* A tree's draft nodes a step, 0 for `steps()`. More than the block drafts is a wider tree
          * over the same lattice (its depth is still at most `steps()`); the proposal buffers, the
          * drafter's declared depth and the verify are this wide. */
@@ -1225,7 +1228,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     }
     if (cfg.tree) {
         op_sel = dflash_decl_tree(b, g, cfg.steps(), cfg.sel_topk, cfg.sel_rank, cfg.block,
-                                  cfg.nodes(), cfg.tree_temp, w_pred, w_succ,
+                                  cfg.nodes(), cfg.tree_temp, cfg.tree_chain_nodes, w_pred, w_succ,
                                   {w.cand, w.unary, w.hp}, w.tokens, w.parents);
         if (!op_sel) {
             rad_note(b, "DFlash2: no library serves dflash_tree here; the drafter proposes its "
@@ -1239,7 +1242,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     if (block_lo && cfg.tree) {
         sel_lo_nodes = std::min<int64_t>(cfg.nodes(), block_lo - 1);
         op_sel_lo = dflash_decl_tree(b, g, block_lo - 1, cfg.sel_topk, cfg.sel_rank, block_lo,
-                                     sel_lo_nodes, cfg.tree_temp, w_pred, w_succ,
+                                     sel_lo_nodes, cfg.tree_temp, cfg.tree_chain_nodes, w_pred, w_succ,
                                      {w.cand, w.unary, w.hp}, w.tokens, w.parents);
         if (!op_sel_lo) {
             rad_note(b, "DFlash2: no library serves dflash_tree at the short block; the tree keeps "
@@ -1625,6 +1628,8 @@ struct Dflash2MetaOpts {
     bool        allow_logits = false;    /* accept non-default output_multiplier / final_logit_softcapping */
     bool        allow_couple = false;    /* wire --draft-coupling buffers when ctx->draft_coupling */
     bool*       tree         = nullptr;  /* in/out: requested tree mode, updated to df->cfg.tree */
+    double      tree_temp    = 0.0;      /* > 0: the tree selector's softmax temperature (default 1.25) */
+    int64_t     tree_chain_nodes = 0;    /* > 0: leading tree nodes that follow the greedy chain */
     int (*on_wire)(RadBuilder*, const Geom&, int64_t qr, int64_t sr,
                    Dflash2&, Dflash2::Wire&, void*) = nullptr;
     void*       on_wire_ctx  = nullptr;
@@ -1904,7 +1909,8 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
     dw.tokens = decl_b(b, nm.f("dflash_tokens"), RAD_I32, {dg.max_seqs, nodes});
     if (o.tree && *o.tree) {
         dc.tree      = true;
-        dc.tree_temp = 1.25;
+        dc.tree_temp = o.tree_temp > 0.0 ? o.tree_temp : 1.25;
+        dc.tree_chain_nodes = o.tree_chain_nodes;
         dw.parents   = decl_b(b, nm.f("dflash_parents"), RAD_I32, {dg.max_seqs, nodes});
         if (o.short_half_on_tree16 && dc.block >= 16 && (dc.block & (dc.block - 1)) == 0) {
             dc.short_block = 1;

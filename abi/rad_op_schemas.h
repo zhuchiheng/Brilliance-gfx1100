@@ -88,7 +88,7 @@ static const RadParamSpec kRadSp_44[] = { RAD_SP_I("N"), RAD_SP_I("K"), RAD_SP_I
 static const RadParamSpec kRadSp_45[] = { RAD_SP_I("T"), RAD_SP_I("hidden_size"), RAD_SP_I("taps"), RAD_SP_I("group_size"), RAD_SP_I("NG"), RAD_SP_I("block_size"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_46[] = { RAD_SP_I("M"), RAD_SP_I("steps"), RAD_SP_I("rank"), RAD_SP_I("n_vocab"), RAD_SP_IO("anchor_stride"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_47[] = { RAD_SP_I("M"), RAD_SP_I("steps"), RAD_SP_I("top_k"), RAD_SP_I("rank"), RAD_SP_I("n_vocab"), RAD_SP_IO("anchor_stride"), RAD_SP_S("dtype") };
-static const RadParamSpec kRadSp_48[] = { RAD_SP_I("M"), RAD_SP_I("steps"), RAD_SP_I("top_k"), RAD_SP_I("rank"), RAD_SP_I("n_vocab"), RAD_SP_IO("anchor_stride"), RAD_SP_I("nodes"), RAD_SP_FO("temp"), RAD_SP_S("dtype") };
+static const RadParamSpec kRadSp_48[] = { RAD_SP_I("M"), RAD_SP_I("steps"), RAD_SP_I("top_k"), RAD_SP_I("rank"), RAD_SP_I("n_vocab"), RAD_SP_IO("anchor_stride"), RAD_SP_I("nodes"), RAD_SP_FO("temp"), RAD_SP_S("dtype"), RAD_SP_I("chain_nodes") };
 static const RadParamSpec kRadSp_49[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("merge"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_50[] = { RAD_SP_I("M"), RAD_SP_I("n_head"), RAD_SP_I("head_dim"), RAD_SP_I("rot"), RAD_SP_I("off"), RAD_SP_S("mode"), RAD_SP_I("inverse"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_51[] = { RAD_SP_I("n"), RAD_SP_S("dtype") };
@@ -356,6 +356,7 @@ static const RadParamSpec kRadSp_303[] = { RAD_SP_I("M"), RAD_SP_I("heads"), RAD
 static const RadParamSpec kRadSp_304[] = { RAD_SP_I("M"), RAD_SP_I("heads"), RAD_SP_I("head_dim"), RAD_SP_I("block"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_305[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_F("eps"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_306[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("mult"), RAD_SP_S("dtype") };
+static const RadParamSpec kRadSp_307[] = { RAD_SP_I("rows"), RAD_SP_I("ratio"), RAD_SP_I("topk"), RAD_SP_I("blocks") };
 
 static const RadOperandSpec kRadSo_0[] = { RAD_SO_IN("a"), RAD_SO_IN("b"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_1[] = { RAD_SO_IO("x"), RAD_SO_IN("a"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
@@ -795,6 +796,7 @@ static const RadOperandSpec kRadSo_wres_r[] = { RAD_SO_IN("s"), RAD_SO_WGT("r"),
 static const RadOperandSpec kRadSo_wres_w[] = { RAD_SO_IN("u"), RAD_SO_INO("u2"), RAD_SO_WGT("w"), RAD_SO_WGT("ret"), RAD_SO_IO("s") };
 static const RadOperandSpec kRadSo_341[] = { RAD_SO_IN("x"), RAD_SO_WGT("w"), RAD_SO_WGT("b"), RAD_SO_IN("cu_seqlens"), RAD_SO_INO("mask"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_342[] = { RAD_SO_IN("x"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
+static const RadOperandSpec kRadSo_343[] = { RAD_SO_IN("sel"), RAD_SO_IN("nsel"), RAD_SO_IN("bt"), RAD_SO_IN("used"), RAD_SO_OUT("out"), RAD_SO_OUT("out_used") };
 static const RadParamSpec kRadSp_fsq[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_F("scale"), RAD_SP_S("dtype") };
 static const RadOperandSpec kRadSo_cfg_zero_euler[] = { RAD_SO_IN("x"), RAD_SO_IN("vel"), RAD_SO_IN("cfg"), RAD_SO_WGT("dt"), RAD_SO_OUT("y") };
 static const RadParamSpec kRadSp_maxpool[] = { RAD_SP_I("M"), RAD_SP_I("cin"), RAD_SP_I("k"), RAD_SP_I("stride"), RAD_SP_S("dtype") };
@@ -1157,6 +1159,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "qsa_score", RAD_SCH_ARR(kRadSp_175), RAD_SCH_ARR(kRadSo_193), "score[m][b] = (sum over heads of relu(q[m][h] . bk[bt[seq(m)][b]])) / sqrt(n) for the sequence's first min(nc, width) blocks; the relu is per (block, head) and the sum over heads, and a negative page id scores -inf. Columns past the bound are not written." },
     { "qsa_select", RAD_SCH_ARR(kBrlSp_315), RAD_SCH_ARR(kBrlSo_351), "The topk highest-scoring complete blocks a query has passed, as page ids: ties to the lower block index, the blocks above the threshold first and the tied ones after, then the partial page when (pos + 1) % ratio != 0, then -1 to topk + 1. nsel counts the entries and seqused is the attention's length over them." },
     { "qsa_tail_store", RAD_SCH_ARR(kRadSp_177), RAD_SCH_ARR(kRadSo_195), "state[sidx[s][0]][pos[t] % ring] = k[t] for the last `ring` tokens of each sequence; the other rows of the tail keep what they held." },
+    { "qsa_tree_table", RAD_SCH_ARR(kRadSp_307), RAD_SCH_ARR(kRadSo_343), "The dense block list one QSA tree verify reads: `sel`'s first `nsel` entries (the anchor row's selection), then the blocks this step's `rows` rows occupy (`bt[ctx / ratio + 1 ...]`), and `out_used` = (nsel - 1) * ratio + ctx % ratio + 1 + rows, the flat length the attention's causal and spec_parent mask uses. One sequence's anchor row." },
     { "qsa_work", RAD_SCH_ARR(kRadSp_178), RAD_SCH_ARR(kRadSo_196), "The blocks completing in this batch: per block its `ratio` raw keys (this step's rows, or the tail's at q % ring) staged contiguously, its block-key page and its first-token position; slots past the count get page -1. nc is each sequence's complete-block count." },
     { "qsa_work_bkey_tail", RAD_SCH_ARR(kRadSp_261), RAD_SCH_ARR(kRadSo_296), "Fused QSA indexer key side: qsa_work + qsa_block_key (f32 mean rounded once to bf16, RMSNorm with gain (w + wadd) and NeoX/M-RoPE/IM-RoPE rotation with optional YaRN kept in f32, stored to cache[page[w]]) + bounded qsa_tail_store into state for sequences with t1 - t0 <= ring - ratio + 1." },
     { "qsa_work_pool_tail", RAD_SCH_ARR(kRadSp_288), RAD_SCH_ARR(kRadSo_324), "qsa_work, idx_pool_gated and qsa_tail_store over one step in one launch, for the exact (bf16) key path." },

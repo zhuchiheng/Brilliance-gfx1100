@@ -108,6 +108,12 @@ struct GdnHcKTQ {
     rad_op  op_conv_prep = 0, op_kkt = 0, op_scan = 0, op_gnorm = 0;
     rad_op  op_conv_update = 0, op_recur = 0, op_cr = 0;
     int64_t cr_rows = 0;
+    /* A tree verify (rad_drafter_tree): the decode rows' block is a tree whose parents are in
+     * RadBatch::spec_parent (gdn_conv_recurrent_update[_had]_tree). `tree` is the caller's
+     * request; op_cr_tree / cr_tree_rows stay zero where no library serves it. */
+    bool    tree = false;
+    rad_op  op_cr_tree = 0;
+    int64_t cr_tree_rows = 0;
     rad_op  op_out = 0, op_ar = 0, op_ar_ov = 0;
     int     ar_overlap = 0;
     rad_op  op_pf_out = 0, op_pf_out_v = 0;
@@ -392,6 +398,35 @@ inline int GdnHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
         }
     }
 
+    if (tree && g.max_spec > 0) {
+        /* The chain fold's codes and `group` (cr_codes above): the rotated form where the chain's
+         * is, `group` 256 where the chain's pairs value heads. */
+        const bool had = cfg.trunk_i8 && w.o.q8_rot && cr_codes;
+        const bool wide = had && w.o.g8 == RAD_I8_GROUP_WIDE && cfg.n_head_v % 2 == 0;
+        const char* name = had ? "gdn_conv_recurrent_update_had_tree"
+                               : "gdn_conv_recurrent_update_tree";
+        const int64_t thi = g.max_tok < 16 ? g.max_tok : 16;
+        const RadParam tp[] = { RAD_RANGE("q_len", 1, thi), RAD_INT("head_k", cfg.head_k),
+                                RAD_INT("head_v", cfg.head_v),
+                                RAD_INT("conv_width", cfg.conv_width),
+                                RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
+                                RAD_F64("eps", g.eps), RAD_STR("act", cfg.act),
+                                RAD_STR("state_form", "anchor"),
+                                RAD_INT("group", RAD_I8_GROUP_WIDE) };
+        const rad_weight tw[] = { w_conv, w_a_log, w_dt_bias, w_out_norm };
+        if (rad_op_declared(b, name) && g.max_spec + 1 <= thi)
+            op_cr_tree = rw(b, rad_decl_op(b, name, tp,
+                                           (int)(sizeof tp / sizeof *tp) - (wide ? 0 : 1), tw, 4),
+                            fused_ab ? std::initializer_list<rad_buf>{w.in, w.ab, z_buf}
+                                     : std::initializer_list<rad_buf>{w.in, w.a, w.b, z_buf},
+                            {w.o.x});
+        if (op_cr_tree && cr_codes) {
+            const rad_buf oq[2] = { w.o.cq(), w.o.cs() };
+            RAD_ARCH_TRY(rad_op_writes(b, op_cr_tree, oq, 2));
+        }
+        if (op_cr_tree) cr_tree_rows = thi;
+    }
+
     if (cfg.trunk_i8) {
         RAD_ARCH_TRY(q_o.declare(b, g, w.o, v_dim));
         RAD_ARCH_TRY(out_lin.declare(b, nm, g, nm.f("blk.%d.ssm_out", l), g.n_embd, v_dim,
@@ -502,7 +537,21 @@ inline void GdnHcKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         prefetch_beside(c, pf, pf_out_weight(), T);
     }
 
-    if (D > 0 && op_cr && qd <= cr_rows) {
+    if (D > 0 && op_cr_tree && batch->spec_parent && batch->draft_pass == 0 &&
+        qd <= cr_tree_rows) {
+        RAD_ISSUE_N(c, op_cr_tree, qd,
+                    gqkv(DT), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
+                    praw(cv_idx, RAD_I32, D),
+                    ga(DT), gb(DT),
+                    RAD_W(w_a_log), RAD_W(w_dt_bias), kv_cache(kv_state, layer),
+                    praw2(st_idx, RAD_I32, D, st_w), praw(batch->num_accepted, RAD_I32, D),
+                    praw(batch->cu_seqlens, RAD_I32, D + 1),
+                    gz(DT), RAD_W(w_out_norm), brows(w.o.x, DT),
+                    cr_codes ? brows(w.o.cq(), DT) : RAD_NONE,
+                    cr_codes ? brows(w.o.cs(), DT) : RAD_NONE,
+                    praw(batch->spec_parent, RAD_I32, DT));
+        if (cfg.trunk_i8 && w.o.cq() && !cr_codes) q_o.step(c, T, 0, DT);
+    } else if (D > 0 && op_cr && qd <= cr_rows) {
         RAD_ISSUE_N(c, op_cr, qd,
                     gqkv(DT), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
                     praw(cv_idx, RAD_I32, D),

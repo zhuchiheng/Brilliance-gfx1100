@@ -1357,6 +1357,27 @@ static const RadConstraint cAttnDecodeH256G12I6r[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
     C_GE("causal", 0), C_LE("q_len", 5), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i6r"),
 };
+/* gqa 8 through the gqa-4 kernel's two query groups a cache head (O_KVREP, rep 2): the workgroup
+ * row count is q_len * 4, so the same MAXR 64 that bounds the gqa-8 row at q_len 8 serves
+ * q_len 16. The band (8, 16] of Qwen4-35B-A3B's dense QSA pages takes this row. */
+static const RadConstraint cAttnDecodeH256G8Rep2I4r[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i4r"),
+};
+static const RadConstraint cAttnDecodeH256G8Rep2I6r[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i6r"),
+};
+/* the same two rows over a tree verify (attn_paged_tree): O_TREE on the rep2 build, parents from
+ * spec_parent; causal only (the tree mask reads causal's block of ancestors). */
+static const RadConstraint cAttnDecodeH256G8Rep2TreeI4r[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i4r"),
+};
+static const RadConstraint cAttnDecodeH256G8Rep2TreeI6r[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i6r"),
+};
 /* The gated-attention prologue with the rotated store folded in (Qwen3.5-class models store K
  * through it, never through kv_store). */
 static const RadConstraint cQkNormRopeGateKvI4r[] = {
@@ -3939,6 +3960,30 @@ ROW_DEV_NOTUNE("attn_decode_h256_gqa12_i6r", "attn_paged", "attn",
     "head_dim 256, 12 queries per kv head, paged block 4, q_len*gqa <= 64 (q_len <= 5), no window; the partials are f16, in the rotated basis, and sized by the scratch hook from n_head, max_seqs and max_ctx",
     "bf16 query (rotated at load), i6r kv cache (6-bit K and V rotated, one f16 scale each per token and head), bf16 out (the merge un-rotates), f16 partials",
     R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G12I6r, r3d_rad_attn_decode_h256_gqa12_i6r, r3d_rad_attn_decode_h256_gqa12_i6r_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("attn_decode_h256_gqa8_rep2_i4r", "attn_paged", "attn",
+    "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
+    "head_dim 256, 8 queries per kv head as two groups of 4 over a cache head (O_KVREP), paged block 4, q_len*gqa <= 64 with gqa 4 (q_len <= 16), no window; the partials are f16, in the rotated basis, and sized by the scratch hook from n_head, max_seqs and max_ctx",
+    "bf16 query (rotated at load), i4r kv cache (4-bit K and V rotated, one f16 scale each per token and head), bf16 out (the merge un-rotates), f16 partials",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G8Rep2I4r, r3d_rad_attn_decode_h256_gqa8_rep2_i4r, r3d_rad_attn_decode_h256_gqa8_rep2_i4r_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("attn_decode_h256_gqa8_rep2_i6r", "attn_paged", "attn",
+    "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
+    "head_dim 256, 8 queries per kv head as two groups of 4 over a cache head (O_KVREP), paged block 4, q_len*gqa <= 64 with gqa 4 (q_len <= 16), no window; the partials are f16, in the rotated basis, and sized by the scratch hook from n_head, max_seqs and max_ctx",
+    "bf16 query (rotated at load), i6r kv cache (6-bit K and V rotated, one f16 scale each per token and head), bf16 out (the merge un-rotates), f16 partials",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G8Rep2I6r, r3d_rad_attn_decode_h256_gqa8_rep2_i6r, r3d_rad_attn_decode_h256_gqa8_rep2_i6r_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("attn_tree_decode_h256_gqa8_rep2_i4r", "attn_paged_tree", "attn",
+    "paged causal attention over a tree verify (attn_paged_tree), split-KV",
+    "head_dim 256, 8 queries per kv head as two groups of 4 over a cache head (O_KVREP), i4r block 4, q_len <= 16 (gqa 4 rows), up to 16 rows a sequence, causal only, spec_parent (9th operand), tree verify",
+    "bf16 query (rotated at load), i4r kv cache (4-bit K and V rotated, one f16 scale each per token and head), i32 spec_parent, bf16 out (the merge un-rotates), f16 partials",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G8Rep2TreeI4r, r3d_rad_attn_tree_decode_h256_gqa8_rep2_i4r, r3d_rad_attn_tree_decode_h256_gqa8_rep2_i4r_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("attn_tree_decode_h256_gqa8_rep2_i6r", "attn_paged_tree", "attn",
+    "paged causal attention over a tree verify (attn_paged_tree), split-KV",
+    "head_dim 256, 8 queries per kv head as two groups of 4 over a cache head (O_KVREP), i6r block 4, q_len <= 16 (gqa 4 rows), up to 16 rows a sequence, causal only, spec_parent (9th operand), tree verify",
+    "bf16 query (rotated at load), i6r kv cache (6-bit K and V rotated, one f16 scale each per token and head), i32 spec_parent, bf16 out (the merge un-rotates), f16 partials",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G8Rep2TreeI6r, r3d_rad_attn_tree_decode_h256_gqa8_rep2_i6r, r3d_rad_attn_tree_decode_h256_gqa8_rep2_i6r_scratch, nullptr, nullptr, nullptr),
 
 ROW_DEV_NOTUNE("attn_prefill_h256_gqa6_bs4_i4r", "attn_paged", "attn",
     "paged causal attention, query-tiled (prefill / chunked prefill)",

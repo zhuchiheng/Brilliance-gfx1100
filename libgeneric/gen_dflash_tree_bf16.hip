@@ -39,7 +39,7 @@ __device__ __forceinline__ void gen_dflash_tree_body(
     const gen_u16* __restrict__ hp, const int* __restrict__ anchor,
     const gen_u16* __restrict__ pred, const gen_u16* __restrict__ succ,
     int* __restrict__ tok_out, int* __restrict__ par_out, int steps, int K, int R, int V, int N,
-    float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride)
+    float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride, int chain_prefix)
 {
   const int s    = blockIdx.x;
   const int tid  = threadIdx.x;
@@ -132,10 +132,13 @@ __device__ __forceinline__ void gen_dflash_tree_body(
   expand(0);
   for (int j = 1; j <= N; ++j) {
     // the round: the largest untaken log probability, the earliest pushed among equals
+    // A chain prefix takes the greedy walk's child (the parent is the previous node) first.
+    const bool chain = j <= chain_prefix;
     float best = -INFINITY;
     int   bix  = -1;
     const int nf = n_front;
     for (int f = tid; f < nf; f += DTR_THREADS) {
+      if (chain && f_par[f] != j - 1) continue;
       const float v = f_lp[f];
       if (v > best) { best = v; bix = f; }      // ascending f: the first of equals stays
     }
@@ -177,19 +180,19 @@ __global__ __launch_bounds__(DTR_THREADS) void gen_dflash_tree_kernel(
     const gen_u16* __restrict__ hp, const int* __restrict__ anchor,
     const gen_u16* __restrict__ pred, const gen_u16* __restrict__ succ,
     int* __restrict__ tok, int* __restrict__ par, int steps, int K, int R, int V, int N,
-    float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride) {
+    float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride, int chain_prefix) {
   gen_dflash_tree_body(cand, unary, hp, anchor, pred, succ, tok, par, steps, K, R, V, N, inv_temp,
-                       cand_ld, hp_ld, out_ld, anchor_stride);
+                       cand_ld, hp_ld, out_ld, anchor_stride, chain_prefix);
 }
 __global__ __launch_bounds__(DTR_THREADS) void r4dchain_dflash_tree(
     const int* __restrict__ cand, const float* __restrict__ unary,
     const gen_u16* __restrict__ hp, const int* __restrict__ anchor,
     const gen_u16* __restrict__ pred, const gen_u16* __restrict__ succ,
     int* __restrict__ tok, int* __restrict__ par, int steps, int K, int R, int V, int N,
-    float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride) {
+    float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride, int chain_prefix) {
   gen_chain_wait();
   gen_dflash_tree_body(cand, unary, hp, anchor, pred, succ, tok, par, steps, K, R, V, N, inv_temp,
-                       cand_ld, hp_ld, out_ld, anchor_stride);
+                       cand_ld, hp_ld, out_ld, anchor_stride, chain_prefix);
   gen_chain_done();
 }
 
@@ -221,6 +224,10 @@ extern "C" int gen_rad_dflash_tree(const RadArgs* a, RadStream st) {
     const long long V     = gen_geti_or(a, "n_vocab", 0);
     const long long N     = gen_geti_or(a, "nodes", steps);
     const double    temp  = rad_args_getf_or(a, "temp", 1.0);
+    /* A chain prefix: the first nodes follow the greedy walk's child (the previous node's
+     * best), the rest of the tree is best-first over what is left. 0 is the plain tree. */
+    const long long cn    = gen_geti_or(a, "chain_nodes", 0);
+    const int       cpre  = (int)(cn < 0 ? 0 : cn > N ? N : cn);
     /* M from the output plane, as dflash_select: the parameter is the band's bound. */
     if (tok->rank != 2 || par->rank != 2) return GEN_NO(RAD_E_SHAPE);
     const long long M = tok->shape[0];
@@ -253,6 +260,7 @@ extern "C" int gen_rad_dflash_tree(const RadArgs* a, RadStream st) {
                        has_hp ? (const gen_u16*)hp->data : nullptr, (const int*)anc->data,
                        (const gen_u16*)pr->data, (const gen_u16*)sc->data,
                        (int*)tok->data, (int*)par->data, (int)steps, (int)K, (int)R, (int)V, (int)N,
-                       (float)(1.0 / temp), (int)cand_ld, (int)hp_ld, (int)out_ld, (int)astr);
+                       (float)(1.0 / temp), (int)cand_ld, (int)hp_ld, (int)out_ld, (int)astr,
+                       cpre);
     return GEN_RAW((int)hipGetLastError());
 }

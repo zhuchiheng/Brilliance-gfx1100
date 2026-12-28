@@ -174,6 +174,13 @@ extern "C" int gen_shape_kv_len_trim(const RadParam* p, int n_p, int operand, Ra
     GEN_RET(opd(kI32, n, 1), opd(kI32, trim, 1), opd(kI32, n, 1));
 }
 
+extern "C" int gen_shape_qsa_tree_table(const RadParam* p, int n_p, int operand,
+                                        RadOpdDesc* out) {
+    const int64_t blocks = PI("blocks"), topk = PI("topk");
+    GEN_RET(opd(kI32, 1, topk + 1), opd(kI32, 1), opd(kI32, 1, blocks), opd(kI32, 1),
+            opd(kI32, 1, blocks), opd(kI32, 1));
+}
+
 extern "C" int gen_shape_ssd_update(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     if (!std::strcmp(PS("state_form", ""), "anchor")) return RAD_E_UNSUPPORTED;
     const int64_t M = PI("M"), H = PI("heads"), P = PI("head_dim");

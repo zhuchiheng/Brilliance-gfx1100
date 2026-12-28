@@ -99,6 +99,11 @@ struct QsaIndexer {
         rad_buf sel   = 0;   /* [max_tok, topk + 1]   i32 */
         rad_buf nsel  = 0;   /* [max_tok]             i32 */
         rad_buf sequ  = 0;   /* [max_tok]             i32 */
+        /* The sparse tree verify's widened block list (attn_qsa_tree_table): the anchor row's
+         * selection plus the pages this step's rows occupy, and the flat length the tree
+         * attention reads. Used only with a DFlash2 tree (arch/common/rad_block_attn_gated_q.h). */
+        rad_buf tt      = 0;   /* [1, tt_w] i32 */
+        rad_buf tt_used = 0;   /* [1]       i32 */
         /* The model's cos/sin plane, [rope_table_rows, rot], or 0 if it builds none. Filled once a
          * step by `rope_table` for the attention block; the indexer rotates at the same `rot`,
          * `theta` and `scale`. Without it the unfused per-head norms run. */

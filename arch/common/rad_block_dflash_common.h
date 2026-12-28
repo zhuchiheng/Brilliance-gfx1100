@@ -176,6 +176,7 @@ inline rad_op dflash_decl_select(RadBuilder* b, const Geom& g, int64_t steps, in
 
 inline rad_op dflash_decl_tree(RadBuilder* b, const Geom& g, int64_t steps, int64_t top_k,
                                int64_t rank, int64_t stride, int64_t nodes, double temp,
+                               int64_t chain_nodes,
                                rad_weight w_pred, rad_weight w_succ,
                                std::initializer_list<rad_buf> reads,
                                rad_buf tokens, rad_buf parents) {
@@ -185,7 +186,8 @@ inline rad_op dflash_decl_tree(RadBuilder* b, const Geom& g, int64_t steps, int6
                                        RAD_INT("n_vocab", g.n_vocab_all),
                                        RAD_INT("anchor_stride", stride),
                                        RAD_INT("nodes", nodes), RAD_F64("temp", temp),
-                                       RAD_STR("dtype", g.dtype)),
+                                       RAD_STR("dtype", g.dtype),
+                                       RAD_INT("chain_nodes", chain_nodes)),
                             RAD_WEIGHTS(w_pred, w_succ));
     return (h && rad_op_resolved(b, h)) ? rw(b, h, reads, {tokens, parents}) : (rad_op)0;
 }

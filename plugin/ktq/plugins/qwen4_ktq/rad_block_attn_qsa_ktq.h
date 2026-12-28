@@ -87,6 +87,12 @@ struct AttnQsaKTQ {
     static constexpr int64_t kMultiMaxM = 16;
     rad_op  op_q_norm = 0, op_k_norm = 0, op_rope_q = 0, op_rope_k = 0;
     rad_op  op_attn = 0, op_attn_gq = 0, op_kv_store = 0;
+    /* A tree verify (rad_drafter_tree): the dense verify block's attention is attn_paged_tree
+     * (op_attn_tree), whose ninth operand is RadBatch::spec_parent. QSA's sparse selection
+     * (per-row block tables) has no tree mask, so the tree path only serves the dense form. */
+    bool    tree = false;
+    rad_op  op_attn_tree = 0;
+    int64_t tree_rows = 0;
     rad_op  op_kv_stream = 0, op_resolve = 0;
     rad_op  op_qk_kv = 0, op_qk_stream = 0;
     int64_t qk_rows  = 0;
@@ -271,6 +277,25 @@ inline int AttnQsaKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
         const rad_buf rd[4] = { w.q, qsa_sel, qsa_sequ, qsa_nsel };
         rad_op_reads(b, op_attn, rd, (qsa_sel && qsa_sequ) ? (qsa_nsel ? 4 : 3) : 1);
         rad_op_writes(b, op_attn, &w.attn.x, 1);
+    }
+
+    if (tree && op_attn && g.max_spec > 0 && rad_op_declared(b, "attn_paged_tree")) {
+        const int64_t thi = g.max_tok < g.max_spec + 1 ? g.max_tok : g.max_spec + 1;
+        op_attn_tree = RAD_OP(b, "attn_paged_tree",
+                              RAD_PARAMS(RAD_RANGE("q_len", 1, thi), RAD_INT("head_dim", g.head_dim),
+                                         RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),
+                                         RAD_INT("window", 0), RAD_INT("n_head", g.n_head),
+                                         RAD_INT("block_size", kv_block),
+                                         RAD_INT("max_seqs", attn_seqs),
+                                         RAD_INT("max_ctx", g.max_ctx),
+                                         RAD_STR("q_dtype", g.dtype),
+                                         RAD_STR("kv_dtype", g.kv_dtype)),
+                              RAD_NOWEIGHTS);
+        if (op_attn_tree) {
+            rad_op_reads(b, op_attn_tree, &w.q, 1);
+            rad_op_writes(b, op_attn_tree, &w.attn.x, 1);
+            tree_rows = thi;
+        }
     }
 
     if (qsa_sel && qsa_nsel)
@@ -736,7 +761,22 @@ inline void AttnQsaKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         batch_split(batch, &D, &DT);
         const int32_t qp = batch->max_q_len_prefill > 0
                                ? batch->max_q_len_prefill : batch->max_q_len;
-        if (batch->phase == RAD_PHASE_MIXED && D > 0 && D < batch->n_seq &&
+        const bool tree_step = op_attn_tree && batch->spec_parent && batch->draft_pass == 0 &&
+                               D > 0;
+        const int32_t qd = batch->phase == RAD_PHASE_MIXED && batch->max_q_len_decode > 0
+                               ? batch->max_q_len_decode : batch->max_q_len;
+        auto tree_rows = [&]() {
+            RAD_ISSUE_N(c, op_attn_tree, qd,
+                        brows(w.q, DT), kv_cache(kv, layer),
+                        praw2(table, RAD_I32, D, pitch), praw(used, RAD_I32, D),
+                        RAD_NONE, RAD_NONE, praw(batch->cu_seqlens, RAD_I32, D + 1),
+                        brows(w.attn.x, DT), praw(batch->spec_parent, RAD_I32, DT));
+        };
+        if (tree_step && !(D == batch->n_seq))
+            rad_step_fail(c, "QSA tree verify: a mixed step has no tree path in this block");
+        if (tree_step && D == batch->n_seq) {
+            tree_rows();
+        } else if (batch->phase == RAD_PHASE_MIXED && D > 0 && D < batch->n_seq &&
             batch->max_q_len_decode > 0 && qp > batch->max_q_len_decode) {
             const int64_t P = batch->n_seq - D;
             RAD_ISSUE_N(c, op_attn, batch->max_q_len_decode,

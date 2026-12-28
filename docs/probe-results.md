@@ -23066,3 +23066,317 @@ kernel 初筛不必上 400K：8K 上下文的 ms/step 与 400K 几乎同（15.08
 
 **资产**：`exp42-b2-chunk.ps1` / `exp42-b2-chunk.log` / `exp43-b3-protocol.ps1` / `exp43-b3-protocol.log` / `qwen4-unc.b2c{2048,4096,8192}.yaml` / `start-b2c{...}.bat`（均在 `E:\software\radiance-qwen4\`）。
 
+
+## §403 2026-12-27 夜 tree verify 复提：Qwen4 的四道门全在 kernel 层 → 未开工（静态分析）
+
+用户 m12041「（原话已脱敏）」→ 建分支 `exp/tree-verify-20261227`（自 130ebc19，不动生产）。
+§293 关过此事（当时写「接线三重堵死 + QSA 挡路」）；这次逐条落行号确认：更硬——**qwen4_ktq 整个插件 0 处 "tree"**，
+`qwen4_ktq.cpp:3587-3588` 的 probe 只设 `draft_depth`，不设 `tree_pays`。
+
+**已具备（不是障碍）**
+- ktq DFlash2 自带树：`rad_block_dflash2_ktq.h` `Dflash2::Config{tree,tree_nodes,tree_temp,...}`、`nodes()`；
+  `Dflash2::declare` 里 `cfg.tree` → `dflash_decl_tree(...)`（失败自动回 `cfg.tree=false`）；`Wire.parents` [max_seqs,nodes] i32。
+- 通用块有树：`arch/common/rad_block_attn_gated_q.h:664-680` 声明 `attn_paged_tree`，`:1284-1302` tree_step 条件；
+  `arch/common/rad_block_gdn_q.h:496-522` 的 `gdn_conv_recurrent_update[_had]_tree` 声明，`:738-754` 发起。
+- 调度：`core/sched/batch.cpp:1348-1370` 已按 `spec_is_tree` 填 `h_parent`/`h_pos`（树行位置=深度）；
+  `engine_bringup.cpp:3089` `draft_tree_ = cfg_.n_spec > 0 && pb.tree_pays != 0`；与 `--draft-suffix` 互斥 `:3116`。
+
+**Qwen4 挡路的四条（全是 kernel / 块层）**
+1. **QSA 层不声明树**：`rad_block_attn_gated_q.h:664` 的条件是
+   `if (tree && op_attn && !(qsa_sel && qsa_sequ) && rad_op_declared(b, "attn_paged_tree"))`（注释：a layer with a QSA
+   selection keeps the chain）。Qwen4 的 10 个注意力层全在 `rad_block_attn_qsa_ktq.h`（`:262` op_attn、`:338` op_attn_gq，
+   全文 0 处 "tree"）→ 10 层没有树注意力 op。QSA 是 sel/sequ/nsel 的按行选块 union，树 mask 要叠在这条稀疏路上。
+2. **GDN 层不声明树**：ktq `rad_block_gdn_hc_ktq.h` 0 处 "tree"（op_cr 只有 `gdn_conv_recurrent_update[_had]`）；
+   有树的 `rad_block_gdn_q.h` 是 qwen35 的另一支（状态形不同）。→ 30 层没有树 op。
+3. **i4r decode 没有 O_TREE 入口**：`libr3d/r3d_rows.cpp:4397-4406` 的 `attn_paged_tree` 行只有
+   `attn_tree_decode_h256_gqa6_i8` / `_bf16kv`（约束 `C_LE("q_len",10)`、block 16、i8/bf16）；
+   `r3d_attn_decode_h256.hip:1830/1844` 的 O_TREE 入口也只有 i8 与 bf16 两行（`decode_rot` 的 i4r 没有）。
+   生产是 i4r、block 4、gqa 8 → 一个匹配的树 kernel 都没有。
+4. **verify 行宽**：`r3d_attn_decode_h256.hip:1605` static_assert（h256 ds=2 → MAXR 不能 128）；`rows ≤ MAXR=64`，
+   `q_len ≤ 64/gqa`（`:1613`）。`r3d_rows.cpp:1344-1347` 的 `cAttnDecodeH256G8Bs4I4r` 正是 `C_LE("q_len",8)`：
+   gqa8 一次 verify 最多 q_len 8 行；链 7 = 1(anchor)+7=8 行已打满，树节点再加就没有路径。
+   改宽要重写 decode 的行分片（h256 走 split-D，MAXR=128 被禁）。
+
+**结论**：§293 的「接线堵死」已过时（ktq DFlash2 的树、通用块的树都在），但 Qwen4 的 block/kernel
+（QSA 树、GDN-HC 树、i4r O_TREE、行宽）四样都缺，不是接线能试的；本轮未写代码，分支留着等指示。
+旁边参照（`qwen35_fp8.cpp:2148-2152`）：R9700 (libr4d)、i8 KV 下一 R9700 链 7 = 71.1 tok/s、13 节点树 87.4——
+libr4d 的 geometry/约束，libr3d gfx1100 上无对应行，不能外推。
+
+**补一**：树的构建 dflash_tree 在 libr3d 的行里没有注册（cDflashTree 定义在 3d_rows.cpp:2000 但无引用）；libgeneric/gen_rows.cpp:773 有 dflash_tree_bf16（build-win/hip/radiance_home/kernels/libgeneric.dll 存在）→ 建树落 generic 内核，速度未量。ad_block_dflash2_ktq.h:1445 的 dflash_decl_tree 也因此只有一个 libgeneric 候选。
+
+## §404 2026-12-27 夜 verify 行宽：gqa8 走 rep2（O_KVREP × gqa4）把 dense decode q_len 开到 16（§403 #4，selftest 过）
+
+用户 m12812「（原话已脱敏）」。
+第 4 条 = §403 的 verify 行宽（h256 ds=2 → MAXR 64 → q_len ≤ 8）。
+
+**设计（不改 decode 行分片，不重写 kernel 体）**：h256 split-D 的 MAXR=64 已到 64 行档（128 行被 `:1605` static_assert 禁，ds=2 一个 workgroup 8 waves）。
+用库内现成的 `O_KVREP`（`HaloArgs::kv_rep`，qrow h128 gqa8 rep2 的同一机制）：给 **gqa-4 kernel** 的 kv_heads ×2，一个 cache head 服务 2 个 query group（4+4=8 头）。
+`decode_launch` 的 `rows = a->q_len * GQA` 里的 GQA 从 8 变 4 → **q_len 16 × 4 = 64 行**正满 MAXR。qhead=kvh·4+hi 覆盖 0..31、kvc=kvh/2 覆盖 0..3（`:212` / `:249` 前几轮已接好，只等 KVREP 打开）。
+
+- `libr3d/r3d_attn_decode_h256.hip:1801-1820`：新 `decode_rot_rep2<BITS>` + 四个 extern（`…_gqa8_rep2_i4r/_i6r` 及 `_scratch`）。scratch/common 用 `<256,4,4,R3DH_D_OPT>`（row=A_I4R_ROW / A_I6R_ROW，**rep=2**），launch 用 `<256,4,4, R3DH_D_OPT|O_KVI4R(或O_KVI6R)|O_KVREP, 0>`；rot mask 校验同 `decode_rot`。public 函数名仍叫 gqa8（模型几何），约束也按模型 gqa 8。
+- `libr3d/r3d_rows.cpp:1363-1372` 新约束 `cAttnDecodeH256G8Rep2I{4,6}r` = 旧 gqa8 i4r/i6r 约束，唯 q_len ≤ 16（window 0 / head_dim 256 / gqa 8 / block 4 / causal ≥0 / q_dtype bf16 / kv_dtype i4r|i6r）；`:3954-3964` 两个 ROW，priority 仍是 `R3D_PRIO_ATTN_DECODE` 70，**声明在旧 gqa8 行之后**。
+  `select.cpp` 同 priority 取先声明 → band (0,8] 仍旧行（生产路径一字不变），band (8,16] 新行 70 压过 prefill 60。band 边界 16 本已由 gqa4 行存在（bands 按约束全局切）。
+- `libr3d/r3d_plugin.h:575-578` 四个 extern。
+- `libr3d/r3d_selftest.cpp:10089-10091` CaseR 加 3 条：i4r q_len 9、16；i6r 16（harness 以 gqa 8、nkv 2、nh 16 喂，wrapper 的 rep2 后 rows=q_len·4）。
+- **验证**（22:36 编译，22:37 跑）：ninja 编 `radiance_home/kernels/libr3d.dll` + `bin/r3d_selftest.exe`；`r3d_selftest … --case kv_i4r` = **132 ok / 0 fail**。新 6 条全过：i4r q9 / q16、i6r q16 各 ctx 100 与 ctx 2500（2500 走 chained 径），rel_l2 1.77–1.83e-3。
+- **未做 / 边界**：只解了 §403 #4 行宽，**没动 tree**（#1 QSA 树、#2 GDN-HC 树、#3 i4r O_TREE 仍缺）。**没跑 e2e**：要用到 q_len 16 得 `num-speculative-tokens: 15`（`dc.block = max_spec+1 = 16`；模型 trained block_size 8 → declare 会 note "trained at block_size 8 (7 drafts), running at 16"）；且只有 `qsa_exact_to`(2051) 以内的 dense 路会选中新行（更长上下文 QSA 稀疏路 q_len=1，本来就不过这道门）。生产 8099 当前没在跑（日志停在 17:58），本轮没起也没停。
+- **上游核对**：origin 与 upstream（adamczhang/Brilliance）都没有这组 rep2 行（我们领先的就那 21 行 O_TREE 补丁）；libr4d 不用 split-D（ds=1），没有可沿用的实现。此法是 l3 gfx1100 h256 几何专属。
+- commit `61fec753`，branch `exp/tree-verify-20261227`。
+
+## §405 2026-12-27 夜 §404 verify 行宽 e2e 冒烟：n_spec 15（16 行）vs 7（8 行）— 同 ctx 同文，+30.6% tok/s，acc 78.3→63.9%
+
+生产 yaml（qwen4-unc.dflash2.yaml）→ 试配置 qwen4-unc.spec15.yaml（port 8098、max-model-len 4096、kv-host-tokens 6144、kv-streaming 4096、num-speculative-tokens 15、draft-depth fixed、draft-suffix off、max-num-seqs 1）；基线 qwen4-unc.spec7.yaml（只改 num-speculative-tokens 7）。同一 prompt：`E:\software\lcz-cache\topics` 排序第一文件前 2300 字符（/tokenize 967 tok），max_tokens 400、temperature 0、ignore_eos、reasoning_effort none。两配置都起在 8098（生产 8099 暂停）。
+
+| n_spec | block 行 | prompt_n | predicted_ms | tok/s | draft_steps | ms/step | tok/step | acc |
+|---|---|---|---|---|---|---|---|---|
+| 7 | 8 | 967 | 1024.81 | 389.34 | 62 | 16.53 | 6.45 | 78.34% |
+| 15 | 16 | 967 | 784.86 / 809.41 | 508.37 / 492.95 | 38 | 20.65 / 21.30 | 10.53 | 63.86% |
+
+- 同 ctx：**tok/s +30.6%**（508.37 vs 389.34；首测 492.95 = +26.6%）；tok/step 6.45 → 10.53（×1.63）；ms/step 16.53 → 20.65（+24.9%）；acc 78.34 → 63.86%。两臂 draft_n 均 570、accepted 364。
+- **两配置输出逐字相同（1583 字符，equal=True）** → §404 rep2 行 e2e 正确（dense 路，reach≈983 ≤ qsa_exact_to 2051）。启动日志：「speculation: 'dflash2' proposes 15 token(s) in ONE block pass over 16 row(s) (mask id 248077, window 2048)」；loaded 13.3 s；19.18 GiB。没有 no device kernel → 新 gqa8 rep2 i4r 行被选中，q_len 16（≤MAXR 64）。
+- 复测（同样 spec15）：predicted 784.86 (508.37) 与 809.41 (492.95)；第一发的 prompt_ms 2410.77 vs 1080.04（cache_n 0，首请求有一次性的额外工作）。无强烈波动。
+- **操作坑**：pwsh 7 给 `schtasks /tr` 传带引号的命令会走样（`Invalid argument/option - '8098'`，powershell 5.1 包一层也一样）。正解 = 无空格 wrapper `run-spec15.cmd`（`@echo off` + `call "…\start-spec15.bat" 8098 low detach`），`schtasks /create /tn … /tr E:\…\run-spec15.cmd` 直接传无引号路径 → 成功。run-prod.cmd / run-spec7.cmd 同。
+- spec7/spec15 的 /v1/models 轮询有几次 120–200 s 都 up=False，但随后直接 /health 200；日志 loaded 早完成（13 s）。轮询超时别当没起，再单发一次。
+- 收尾：**生产 8099 已恢复**（PID 68964，23:33:35 起，loaded 14.4 s，holding 22.24 GiB，/v1/models 200）。
+- **资产**：`E:\software\radiance-qwen4\{qwen4-unc.spec15.yaml, qwen4-unc.spec7.yaml, start-spec15.bat, start-spec7.bat, run-{spec15,spec7,prod}.cmd, schtask-start.ps1, exp47-spec7.json, exp47-spec15.json}`。
+
+**下一步仍是 tree 三门槛**：① GDN-HC 树 ② i4r O_TREE ③ QSA 树，另要 dc.tree/tree_nodes、probe tree_pays、draft-suffix 关。§404 行宽只是把 dense verify 行从 8 开到 16（e2e 已证）。
+## §406 2026-12-28 深夜 tree verify 端到端：三门槛接上，2032 短上下文 dense 路可跑（同配置 +37% tok/s）；400K sparse 路仍缺 kernel
+
+**代码**（分支 exp/tree-verify-20261227）：
+- GDN-HC 树：`plugin/ktq/plugins/qwen4_ktq/rad_block_gdn_hc_ktq.h` 加 `tree` / `op_cr_tree` / `cr_tree_rows`；draft_pass==0 且有 spec_parent 的一步走 `gdn_conv_recurrent_update_had_tree`（anchor 行 fold，尾部 spec_parent i32），否则原 `op_cr`。
+- i4r O_TREE：`libr3d/r3d_attn_decode_h256.hip` 新增 `decode_rot_rep2_tree<BITS>`（decode_rot_rep2 + O_TREE，4 个 extern）；`r3d_rows.cpp` 新增约束 `cAttnDecodeH256G8Rep2TreeI4r/I6r`（q_len ≤ 16）与 rows；`r3d_plugin.h` 加了 4 个原型。selftest `kv_i4r`：108 ok / 1 个既有 fail。
+- QSA 树：`plugin/ktq/plugins/qwen4_ktq/rad_block_attn_qsa_ktq.h` 加 `tree` / `op_attn_tree` / `tree_rows`，dense 分支发 `op_attn_tree`（q, kv, table, used, NONE, NONE, cu_seqlens, out, spec_parent）。
+- `arch/qwen4exp_fp8/qwen4exp_fp8.cpp`（生产走的是这个 arch，不是 qwen4_ktq 插件）：`Model::tree`；`tree_chain = meta draft block - 1 (7)`；`tree_want = ctx->draft_tree && ctx->max_spec > tree_chain && m.n_taps > 0`；逐层 `lay.attn.tree = lay.gdn.tree = tree_want`，声明后确认 `op_attn_tree/op_cr_tree` 存在，`m.tree = tree_all`；`o.tree = &m.tree` → DFlash2 from_meta：block 回到 trained 8 行、tree_nodes = max_spec、tree_temp 1.25、parents buffer、rad_drafter_tree；probe `out->tree_pays = env RADIANCE_QWEN4_TREE`。
+- `core/sched/advance.h:100` kAdvMaxPools 6→12（8 个 KV group：kv_attn/kv_gdn_state/kv_gdn_conv/kv_qsa_tail/kv_ple_tok/kv_ple_conv/kv_qsa_bkey/kv_draft）。
+- `arch/common/rad_block_attn_gated_q.h`：解除 QSA 层对 tree 声明的封锁；sparse 分支保留 guard（报 `no sparse attention form`），只有 `reach = max_ctx_len + max_q_len ≤ qsa_exact_to (2051)` 的 dense 路能用。
+
+**e2e（2032 短上下文 dense 路；`qwen4-unc.tree-short.yaml` = spec15 yaml 改 max-model-len 2032 / kv-host-tokens 4080 / kv-streaming 2032；prompt 1265 tok，400 gen，temp 0；warm）**
+
+| arm | predicted_ms | tok/s | steps | ms/step | tok/step | acc |
+|---|---|---|---|---|---|---|
+| chain-short（2032, n_spec 15, block 16） | 2454.56 | 162.55 | 133 | 18.45 | 3.01 | 13.63% (272/1995) |
+| tree 15 nodes（2032, block 8） | 1789.71 | 222.94 | 104 | 17.21 | 3.85 | 18.97% (296/1560) |
+| spec15（4096, sparse 链） | 1978.21 | 201.70 | 105 | 18.84 | 3.81 | 19.30% (304/1575) |
+
+- **首请求冷启动很慢**：tree 3748.67 ms → warm 1789.71（×2.1）；chain 3336.13 → 2454.56；spec15 2767.12 → 1978.21。比较只认 warm。同臂两次 warm 的 draft 数一致（1560/296/104；1995/272/133；1575/304/105）。
+- tree 15 nodes vs 同配置 chain（2032）：tok/s +37%，tok/step 3.01→3.85（+28%），ms/step 18.45→17.21（tree 反而略快）。但 tree 因树模式 block=8 行（trained block），绝对只有 3.85 tok/step，和 4096 sparse 链差不多（3.81）——**2032 短上下文绝对吞吐 223 tok/s，与 400K 生产没有可比性**。
+- tree 的 per-position acc 86.5/73.3/71.2/66.0/83.9/76.9/80.0%（reach 104→16，最大深度 8），平均 accepted 2.85/step。
+- **文本不一致**：同 prompt 下 tree / chain-short / spec15 三者输出各不相同（chain-short 与 tree 第 5 字符起分歧，spec15 与 tree 第 6 字符起）；各臂自身两次重复 deterministic（逐字相同）。不同 batch 形状的 logits 近 tie 可能造成分化——不能作为正确性门，但 tree 文本与 chain 不逐字相同这件事要记在案。
+- **限制**：tree 只在 dense 路（ctx ≤ 2032）可用；400K 的 sparse QSA 路还需要一个 sparse-attn tree kernel（sel/sequ + spec_parent mask），本轮未做。`--draft-suffix on` 与 tree 互斥（engine_bringup.cpp:3111，engine 直接报错）；`draft-hybrid` 在 tree 下自动关。
+- 资产：`qwen4-unc.tree-short.yaml`、`start-tree-short.bat`、`start-chain-short.bat`、`_tree-smoke.ps1`、`exp48-tree-spec15.json`、`exp48-chain-short.json`、`exp48-spec15-p1265-{a,b}.json`。
+- 分支 exp/tree-verify-20261227。收尾：已停 8098 实验引擎并恢复生产 8099（run-prod.cmd → schtasks；PID 71956，01:46:17 起，/health 200 model resident）。
+
+## §407 2026-12-28 凌晨 sparse QSA 路 tree verify 的勘查：不是只差一个 mask kernel
+
+目标：400K（sparse QSA）下也做 15-node tree verify。读代码结论（未改代码）：
+
+- 稀疏 QSA attention 的形状（`arch/common/rad_block_attn_gated_q.h:1132-1258`，docs/OPS.md:788-794）：`attn_paged` 以 `sel`（每行 `topk+1` 个块号）当 block_table、`sequ` 当长度；每个 query 行一个 sequence（`q_len=1`），按 chunk 发行（≤ qsa_rows()=256 / qsa_gq_rows()）。`attn_paged_gate_had_quant`（gated 变体）同形。
+- `r3d_attn_decode_h256.hip:292-321` 的 TREE 掩码是行内的：`tbase=ctx-qlen`、`tmask` 由 `s_tpar[qrow]` 沿父链生成，`qrow=row/GQA`、`q_len` 是该 sequence 的行数。sparse 路 `q_len=1`（每行一个 seq）→ 现成 TREE 掩码用不上，需要新 mask（遍历 `sel` 的 ordinal key + 每行祖先位图）。
+- 更根本的是 QSA indexer 的 block 语义（`libgeneric/gen_qsa_work_bf16.hip`、`gen_qsa_select_bf16.hip`）：block key 以「位置块」为单位（4 个连续 position）。
+  * `qsa_work`: `nc[w]=(pos[last]+1)/ratio`；`lo=p0/ratio, hi=(p1+1)/ratio-1`；块 b 的 4 个 key 取 `k[t0+(q-p0)]`（q=b*ratio+i）。
+  * `qsa_select`: `own=(p+1-ownq)/ratio`；`n=min(nc,nb,own)`；`seqused=(out-1)*ratio+p%ratio+1`。
+  * tree verify 的 `positions=ctx_len+depth`（depth 重复：同层多个候选）→ block key 会把不同分支的候选混在一起；`qsa_work` 在 depth≥3 时会把 block (ctx/4) 从 rows 0..3 建出来（它们不是一条链）。chain verify 的线性前提（pos 随行号 +1）在 tree 下不成立。
+- 结论：**稀疏路 tree verify 不是补一个「sparse-attn tree kernel」就行**，还要给 QSA indexer 定义 tree 语义（block 构造 / 选择 / 回滚），或走近似路线（如 tree 步共享 anchor 的选块 + 把 verify 页补进 table，再按 spec_parent 掩码）——那要新的实验设计。
+- 当前仍只有 dense 路（ctx ≤ qsa_exact_to=2051）可 tree；400K 仍是 chain verify。
+- 生产 8099 正常（/health ok, resident），分支 exp/tree-verify-20261227 停在 4a34b4e0，工作树无改动。
+
+
+## §408 2026-12-28 晨 tree verify @ 400K（B 方案）的边界与下一步
+
+用户 m15327 选 B（近似：anchor 选块共享 + verify 页补 sel + spec_parent 掩码）。读稀疏路径与调度推进后，B 至少要做三件事，都不是「补一个 mask kernel」：
+
+1) **indexer 的 block 语义（位置）**。QSA 的 block = 4 个连续 position（ratio 4）。`libgeneric/gen_qsa_work_bf16.hip:62-108` 的 `qsa_work` 按 `pos[last]` 求 `nc`，按 `lo=pos[t0]/ratio, hi=(pos[t1-1]+1)/ratio-1` 枚举「本步完成的 block」；块 b 的 4 个 key 从 `k[t0+(q-p0)]`（q≥p0）或 tail `q%ring` 取。tree 步的 positions 是 depth（`core/sched/batch.cpp:1348-1369` 的 h_pos = ctx_len + depth，同层重复），而 `qsa_work` / `qsa_tail_store`（`pos % ring`，`gen_qsa_tail_store_bf16.hip:59`）/ `qsa_select`（`own=(p+1-ownq)/ratio`；`sequ=(out-1)*ratio+p%ratio+1`）都假设 pos 线性递增 ⇒ tree 下必须重新定义（或走别的途径）。
+2) **QSA 状态在 tree accept 后怎么修**。`core/engine_draft.cpp:460-541` 的 `tree_compact` 把 LINEAR 且 `state_copies==2` 的组走 `ADV_POOL_ANCHOR`、FULL 组走 `ADV_POOL_PAGED`；qwen4exp 的 `kv_qsa_tail`（LINEAR, 2 slots, ring=19，47.5 KiB @10 层）和 `kv_qsa_bkey`（FULL, block 4，250 MiB@400K）会按 token 级 compact 的规则被搬。`core/sched/advance_impl.h:421-495` 的 PAGED 按 `base=ctx-acc; src=base+path[t]; dst=base+t+1` 搬 16B KB 行，ANCHOR 按 `rec_elems` 的记录搬 —— 都不是 block key / tail ring 的语义。**走 tree 需要为 indexer 状态定义 tree 语义（重算 / 修复 / 新池类型），不能直接用 tree_compact。**
+3) **sparse attention 的 mask 形式**。稀疏 decode 用 `attn_paged` 的 sel 形：每个 query row 自己是一个 sequence（q_len=1），block_table 的一行 = 该 row 的 `sel`（块号表），`sequ` = 长度；gqa8 走 union 发射（`r3d_attn_decode_h256.hip:1379-1508`：7 行一个 workgroup 取页并集，`umask` 每页每行 4-bit 计数 = 该行在此页的有效 token 数；`r3d_qsa_union::page_bits`）。既有 TREE 掩码（`:300-319, 722-731`）是 dense decode 的：`tbase=ctx-qlen`，`tmask` 沿 `s_tpar`（spec_parent）链，`key<tbase` 全部可见 + bit mask 限于 tbase 后的行；这里 q_len 是「一个 sequence 的行数」。稀疏行 q_len=1，TREE 用不上；union 的每页计数只表达前缀，表达不了任意祖先集合。
+
+**若要继续 B（建议顺序）**：
+- B1：设计并加一个 sparse+tree 的 attention 形（例如 sel 形 + `spec_parent` 的第 9 操作数 / 独立 op）：verify 页（tbase 后的 4 页）用 spec_parent 推出的逐行祖先掩码，past 块沿用 anchor 的 sel；必须新增 rows 约束与 selftest（先看现有 union 的 selftest 如何喂 sel）。
+- B2：indexer 的 tree 语义：例如 anchor 的选择派生 verify 页 block key，tail / block key 的回滚另写一条重建路径（或新 compact 池类型）。
+- B3：e2e @400K；注意 dense 段（ctx≤2051）tree 与 chain 的文本不同（§406：token 级 tie 分歧），不能以逐字对拍作门。
+
+状态：分支 `exp/tree-verify-20261227`，HEAD 43cbb9a3（本节之前）。生产 8099 正常。短上下文（≤qsa_exact_to=2051）dense tree 可用；以上未改代码。
+
+## §409 2026-12-28 晨 方案 B @400K：可实现形状与仍缺的两块
+
+接 §408。本轮把 B 的「sparse 路怎么落」读到了可写代码的形状，未改代码。
+
+1. **verify 步本来就只算一次选择。** `AttnGatedQ::qsa_use`（arch/common/rad_block_attn_gated_q.h:251-304）对 n_tok != n_seq（verify / tree）且 reach > qsa_exact_to 的步返回 kQsaOnce：QsaIndexer::step（arch/qwen4exp_fp8/rad_qsa.h:444-590）在 kQsaOnce 的第一步把 use 改成 kQsaSelect，其余步 kQsaUnread（复用同一 sel）。所以「共享一次选块」已是 chain verify 的现状，B 只新增「verify 页进表 + 祖先掩码」。
+2. **sparse 的 sel 就是压缩块表。** sparse issue 的 q_len 恒为 1（rad_block_attn_gated_q.h:1236, 1252）→ decode_common 里 num_seqs = block_table->shape[0]（libr3d/r3dh_attn_args.h:130）= 行数，每 query row 自成一「序列」；`gen_qsa_select_bf16.hip:1-16` 明确：输出即 paged attention 的 page-id 表，尾部部分页最后放、按 `(nsel-1)*ratio+pos%ratio` 的有效位置做因果。所以 kernel 看到的是压缩序号，不是真实 pos。
+3. **union 的 mask 表达不了树。** `r3d_g8_union_launch`（libr3d/r3d_attn_decode_h256.hip:1697-1735）只在 gq + i4r gqa8 + q_len==1 + num_seqs>=kR3dG8UnionMinRows 时接管；7 行一组取页并集，`r3d_qsa_union::page_bits`（r3d_qsa_union.h:8-22）是每页每行的 4-bit 前缀计数（高 4 位是并集槽位），只能表达前缀，表达不了「祖先+自己」的任意子集。
+4. **候选出路：把 B 做成「压缩块表 + dense tree」**，用 §404 已通过 selftest 的 rep2 i4r tree 行（dense attn_paged_tree，q_len≤16）：
+   - 按步（每层）合成公共块表 C = 该层 qsa_sel 的 anchor 行（nsel 个 page id） ++ verify 页（序列块表尾部与本步 verify 的页）；
+   - q_len=T，seqused = |C_ctx|*4 + T ⇒ tbase=|C_ctx|*4 = verify 在 C 的起点；kernel 现有掩码（:300-319、722-731）对 key<tbase 全开（B 的共享近似）、key≥tbase 只认 tmask（祖先+自己）——正好是 B；
+   - 需要：a) 建 C 的小 kernel（自 anchor 的 sel 行拷 page id + 补 verify 页）；b) 合成 seqused；c) `r3d_shape_attn_paged_tree` 的 max_blocks 从 ctx 推（r3d_shapes.cpp）与压缩表长度不符：要绕过/另声明带 max_blocks 的形。
+5. **还欠的 (indexer 语义)**：tree 步仍会走 kQsaOnce→kQsaSelect，即真的跑 qsa_work/qsa_score/qsa_select；`gen_qsa_work_bf16.hip:62-108` 用 pos[t0]/pos[t1-1] 的线性 span、尾环用 pos%ring、`qsa_select` 用 (p+1-ownq)/ratio —— tree 步 positions 是 depth（core/sched/batch.cpp:1348-1369 h_pos），这些都会算错。且 accept 后 kv_qsa_tail/kv_qsa_bkey 走 tree_compact 的 ANCHOR/PAGED 搬运（§408-2）。这两块未解，是 B 的 400K 主障碍。
+
+状态：分支 exp/tree-verify-20261227，HEAD 386c517b+本节；生产 8099 正常；本轮只读代码。
+## §410 2026-12-28 07:22 B 的落地设计：压缩块表 + dense tree（只写设计，未改代码）
+
+用户 m15327 选 B（近似）：tree 步共享 anchor 行的 QSA 选块 + verify 页补进表 + spec_parent 逐行掩码。
+
+### 1. 现有 attn_paged_tree 可以直接吃压缩块表，mask 不用改
+记 r=4（QSA ratio）、c=anchor 位置（验证前 token 数）、anchor 的 qsa sel = s[0..n-1]
+（末项是含 c 的 partial page）。令
+    V = (n-1)*r + c%r
+    C = s[0..n-1] ++ bt[c/r+1 .. ceil((V+T)/r)-1]     (bt = 逐层 kv_attn 组 BlockTable 的那一行)
+发 attn_paged_tree，q_len=T、block_table=C（[1,max_blocks] 宽）、seqused=V+T、spec_parent=原样。
+- kernel 算 tbase = seqused - q_len = V；mask 对 key<tbase 全开、key>=tbase 只看 tmask（r3d_attn_decode_h256.hip:300-319,722-731）
+  → 正好是 B 的近似：所有行共享 anchor 的上下文选块；[V, V+T) 的 bit 下标就是行号 j
+  （row j 的 KV 槽 = ctx+j，压缩序号 = V+j，因为 (n-1)*r + c%r + j = c+j 的块/偏移一致）。
+- 行 j 的 RoPE 位置走 wpos = tbase + tdep（depth）→ 与 batch.cpp:1364 的 h_pos 契约一致。
+- 例：c=10,r=4,T=16,n=3 → V=10；C 追加 bt[3..6]（4 页）；tbase=10 恰是 block2 offset2=pos 10 ✓。
+  若 c%r==0，V=(n-1)*r 是 partial page 的开头（r3d_qsa 的 sel 末项就是本块），同样对齐。
+- 缺口：新 op 造 C 与 used（device 上读 nsel）：输入 sel[1,topk+1]、nsel[1]、bt 行、标量 c,r,T；
+  输出 C[1,blocks] i32 与 used[1] i32（+ 需要的 npg 可以不回传）。要新 RAD_OP 名：abi/rad_op_schemas.h 新条目、
+  libgeneric 行 + shape fn + rad_plugin 原型；块里声明并把 step 的 tree+sparse 分支接 attn_paged_tree（现有 dense 的 tree_rows 发射即可用）。
+  待确认：r3d_shape_attn_paged_tree 对 max_blocks 用哪个参数（max_ctx/块大小）——C 必须按它分配够宽。
+
+### 2. indexer 状态（qsa_work/tail/bkey）仍未解（B 的主要障碍）
+- tree 步 positions 是 depth（h_pos=ctx+depth）而 qsa_work（gen_qsa_work_bf16.hip:62-108）假定 pos 线性跨度；
+  qsa_select 的 (p+1-ownq)/r 期限、seqused 都按 pos 算；tree 步会算错 nc / 块 / tail 槽。
+- tree_compact 会把 kv_qsa_tail（ANCHOR）与 kv_qsa_bkey（PAGED）也按 pool 搬（kv dump 第 3/5 组），
+  而这两个是位置键的状态，不是按序列重建的定长 pool 语义 → 需另定「tree 接受后 QSA 状态怎么来」。
+- 若要让 400K 树端到端，必须先给这两块一个语义（例如：tree 步不更新 block 键、接受后从 anchor 的
+  tail 快照回滚重建；或接受后重算受影响 block 的 bkey）。此节只记设计，未选。
+## §411 2026-12-28 07:25 QSA 状态在 verify / tree 下怎么活（rad_qsa.h:342-436, advance_impl.h:400-496）
+
+1. **没有回滚**：qsa_work 每步由 positions 重算 nc（nc[w]=(pos[t1-1]+1)/ratio）；「本步完成的块」lo=p0/ratio..hi=(p1+1)/ratio-1；块键用 tail（环 ratio+max_spec，rad_qsa.h:46-52）+ 本步 raw key 现算。chain verify 猜宽 T 只接受 k 时：下一步 nc 由新 pos 变小 → 未完成块不被选；那些块以后再完成时用 tail 重算、覆盖旧块键。**块键不是一次性状态，是可被后面完成事件覆盖的。**
+2. **tree 的 depth 位置打破这套**（batch.cpp:1364 h_pos=ctx+depth）：
+   - lo/hi 跨度只到 ctx+max_depth（1~4）→ qsa_work 只完成 1~2 个块；且「本步 k 行」映射 k[t0+(q-p0)] 按线性行号不是父链 → 写出的块键 token 集合错配；
+   - 尾环写 pos%ring，同 depth 多节点写同一槽互相覆盖，之后重算也错；
+   - score/select 的 (p+1)/ratio 期限只看极短历史（对 tree 行无意义；anchor 行 pos=ctx 本来是对的）。
+3. **adv_compact 的 qsa_tail**：tree 接受后 adv_compact 对 state 组按 ADV_POOL_ANCHOR 做「record 沿 path 搬」（advance_impl.h:474-495）；qsa_tail 是 linear + state_copies=2 会落进 ANCHOR，但 qsa_tail 是环缓冲不是每节点 record → 搬运无意义；kv_qsa_bkey 是 paged 组，按 PAGED 搬，也不对（块语义不能逐行搬）。
+4. **一条可试的状态规则（未实现）**：tree 步给 indexer 线性 positions（ctx+j，行序），当 chain verify 算状态：
+   - qsa_work/nc/尾环/块键都按 chain 语义（tail 不碰撞）；选块只取 anchor 行（pos=ctx 正确）；
+   - 接受路径若行号连续 1..k，下一步状态与 chain verify 完全同构（上面的重算机制）；
+   - dflash_tree 的接受路径一般行号不连续（父索引可跳）→ adv_compact 会把 KV 重排成新序，但按行序写出的块键对新序不对。可行修法：**让 dflash_tree 节点编号就是父链前缀连续（DFS 序）**，接受路径=行号连续前缀；或接受后重算受影响块。
+5. 结论：B 的 attention 侧可直接用压缩块表（§410）；状态侧的关键是「行序是否等于接受路径」——要么树节点按父链连续编号（改 dflash_tree），要么 accept 后重算 QSA 状态。均未动手。
+## §412 2026-12-28 08:10 稀疏 QSA tree verify v1：E2E 跑通，但输出不可重复、且比 chain 慢
+
+**做了什么**（分支 exp/tree-verify-20261227；HEAD 45faceda + 本次未提交改动）：
+- `libgeneric/gen_qsa_tree_table.hip` 新 op `qsa_tree_table`（params ratio=4, topk=512, blocks=517）：读 anchor 行 sel [1,513]、nsel [1]、该层 attention 的块表 bt [1,pitch]、used（当前长度=anchor 的 seqused）；写 tt [1,517] i32（anchor 的 n 个 page id ++ 从 bt[V/4+1] 起的块）与 tt_used[1]=V+T。
+- `arch/common/rad_block_attn_gated_q.h`：AttnGatedQ 新增 qsa_tt/qsa_tt_used/qsa_tt_width/op_qsa_tree_table；`tree_sparse = sparse && op_attn_tree && batch->spec_parent && batch->draft_pass==0`；tree_sparse 分支每层先发 qsa_tree_table 再发 attn_paged_tree（q_len 取 max_q_len_decode，16 行，spec_parent mask），并令 gated=false（不走 op_attn_gq）。
+- `arch/qwen4exp_fp8/rad_qsa.h` Wire 增 tt/tt_used；`qwen4exp_fp8.cpp` 声明（tt width = 512+1+(15+3)/4=517）并在主层与 MTP 两处接线。
+- 构建：ninja 通过（既有 tests/pred_draft_test.cpp 'suffix.h' 除外）；r3d_selftest kv_i4r 108 ok / 1 既有 FAIL。
+- spec15 yaml：4096 上下文的配置（spec 15、draft-suffix off、embedding-placement vram）；日志 draft trees asked、a tree of 15 node(s)、attn_paged_tree -> attn_tree_decode_h256_gqa8_rep2_i4r。
+
+**数值**（同 1265-token prompt、400 gen、T=0、ignore_eos）:
+- dense 2032 tree（exp48-tree-short3）：17.2 ms/step、222.9 tok/s、3.85 tok/step、acc 19.0%
+- dense 2032 chain（exp48-chain-short2）：18.5 ms/step、162.6 tok/s、3.01 tok/step、acc 13.6%
+- sparse 4096 tree（exp49-tree-r1..r8）：32.0-38.3 ms/step、85-118 tok/s、2.96-3.88 tok/step、acc 13.2-19.4%
+- sparse 4096 chain（exp49-chain-r1..r3）：26.8（r1 冷）/18.88/18.79 ms/step → 202 tok/s、3.81 tok/step、acc 19.3%
+
+**问题 1：tree 输出不可重复**。chain 5 次（含 profiled 一次）全同一文本 sha 0C4C6E9271/725 字符；tree 8 次出 5 个 hash（长度 743/676/779/728/658）：r1,r4=C99161851C；r2,r5=6D4A892FD8；r3,r6=B93F21F275；r7=FD04E28359；r8=BB8ED04745。greedy 下不应可变 → 树验证路径有 bug（或验收后的状态处理不一致）。未定位。
+
+**问题 2：稀疏 tree 每步比 chain 慢 ~15 ms**（32-38 vs 18.8）而 dense 下 tree 反而快（17.2 vs 18.5）。profile（yaml 的 model 下加 profile-ops: true；--profile-ops 不能直接上命令行——会被当成 YAML 配置）显示 tree 的 attn_paged_tree 10 层 ~1.0 ms/step、qsa_tree_table ~0.45、qsa_score ~0.11、qsa_select ~0.10（profiled 值）；profiled 总值 tree 42.7 vs chain 57.9 ms/step——失真大（chain 的 embed_lookup_q host 14.4 vs tree 4.9 ms/step，page cache 状态），不可据此下结论。
+
+**状态**：8098 上跑着 spec15 引擎（chain，树关）；8099 生产自实验起停着。改动了 8 个文件 + gen_qsa_tree_table.hip（本 commit）。
+
+**下一步**：(1) 先确认 2032 dense tree 的输出是否同样不可重复（是 → 树实现本身，不是我们的稀疏表）；(2) 找那 ~15 ms；(3) 修好后做 400K 对照。
+
+## §413 2026-12-28 08:28 稀疏 tree 的 seqused 差一：qsa_tree_table 的 used 应为 v + rows - 1；修后确定性恢复且快于 chain
+
+**根因**：§412 的 qsa_tree_table 写 `out_used[0] = v + rows`（v = anchor 的 qsa_select seqused；在扁平选块表里 anchor 的 key 是 v-1）。attn_paged_tree 的 causal 用 `pos(r) = ctx - qlen + r = used - rows + r`：used = v+rows → pos(r) = v + r，比树行 r 的真实扁平 key（v-1+r）多 1；且 `tbase = ctx - qlen = v`，tmask 第 i 位对应的 key 应自 tbase=v-1 起才对齐 → 掩码整体偏一格：每行看到「多出来的下一行」，最后一行看到 verify block 外的陈旧 slot（随历史变化）→ 输出随运行漂移。
+**修复**：`out_used[0] = v + rows - 1`（libgeneric/gen_qsa_tree_table.hip 一行 + 注释）。
+**修后实测**（4096 yaml / spec15 / branch build，1265-token prompt，400 gen，T=0 ignore_eos）：
+- exp51-tree-r1..r3：3/3 同一文本 sha256 前 16 hex **782B8776A8**（706 chars）；r1 冷 3456 ms，r2/r3 predicted_ms 1744.4/1742.8 → **17.44 ms/step，4.0 tok/step，acc 20.1%（302/1500），228.7 tok/s**。修前（§412）32-38 ms/step、每次 hash 不同。
+- 同配置 chain 复跑（§412 无 profile）：18.79/18.88 ms/step，202 tok/s，3.81 tok/step，acc 19.3% → 修后 sparse tree 快约 7%（17.44 vs 18.8 ms/step）。
+- dense tree @2032 仍确定（§412 后 exp50：3/3 E85D19A3F2C6BD01）。
+**说明**：树步 attention 走 attn_paged_tree（spec_parent 行掩码），QSA indexer 选块仍按 anchor 一行的 qsa_score/qsa_select 做（§410/§411 设计）；chain/branch/accept 未改。
+**状态**：8098 跑 spec15 tree 引擎；8099 生产未起。下一步：400K tree 对照（sparse QSA）→ 报数 → 恢复 8099。
+## §414 2026-12-28 08:45 400K sparse QSA tree verify：修好 prefill 误入树路，E2E 与 chain15 同 ms/step 下 +58% tok/s
+
+**代码**（branch `exp/tree-verify-20261227`）：
+- 400K 第一次跑在 step 1（prefill chunk 2048）就炸：`a sparse tree verify serves one sequence's verify block (anchor row 0)`。因 `spec_is_tree` 对每个 plan 都是 true（scheduler.cpp:2475/3555），prefill chunk 也带 `spec_parent`，且 reach>2051 → sparse → 误入 `tree_sparse`；而 prefill 的 `batch_split` 给 D=0、a0=n_tok-1-15≠0。
+- 修：`arch/common/rad_block_attn_gated_q.h` `tree_sparse` 加 `trD > 0`（先 `batch_split(batch,&trD,&trDT)`），树分支的 D/DT 复用 trD/trDT；prefill chunk 落回原 `gated` 稀疏路。commit 94bc4271。
+- 400K 运行资产：`qwen4-unc.tree-400k.yaml`（生产 yaml 改 port 8098 / num-speculative-tokens 15 / draft-depth fixed / draft-suffix off）+ start-tree-400k.bat（RADIANCE_QWEN4_TREE=1）; chain 参照：同 yaml 无 tree env：start-chain15-400k.bat。都跑 8098，走 schtasks one-shot。
+- 主机内存：每次起 400K（embedding-placement ram）前要先 trim 所有进程 working set（EmptyWorkingSet，free 8.4→9.7 GB），否则 startup OOM（§412 已记）。
+
+**400K 实测**（exp29-prod400k-pinned.ps1 -Size 400000 -GenTokens 128 -TailTokens 1200，1 warm + 3 runs；`exp52-tree400k-r3.log`、`exp52-chain15-400k-r3.log`）：
+| 配置 | tok/s (3 runs) | ms/step | tok/step | acc | draft_n/acc_n |
+|---|---|---|---|---|---|
+| tree15 | 113.6 / **215.1** / 215.1 → 中位 215.1 | 28.17 / **21.25** / 20.52 → 20.52 | 3.20 / 4.57 / 4.41 | 14.7 / 24.0 / 23.0% | 600/88, 420/101, 435/100 |
+| chain15 | 124.5 / **136.3** / 136.9 → 中位 136.3 | 22.35 / **20.42** / 20.32 | 2.78 三次相同 | 11.7% 三次相同 | 690/81 |
+- 中位对比：**tree15 215.1 tok/s vs chain15 136.3 → +58%**；ms/step 相同（20.52 vs 20.42）；tok/step 4.41 vs 2.78（acc 23.0 vs 11.7%）。
+- 生产 chain7 基线（§384-F）：15.71 ms/step、203.7 tok/s、acc 36.3% → tree15 稳态 tok/s 略高（+5.6%），但每步贵 31%。
+- 另一次单独 400K tree run（`exp52-tree400k.log`，紧接启动后）：138.6 tok/s、23.68 ms/step、3.28 tok/step、acc 15.0%。**冷启动后的第一次 decode 三次都偏低**（tree 113.6/138.6、chain 124.5），第二三次才到稳态；cold prefill ttft：tree 66.1 s（另一次 118.7 s 异常）、chain 67.9 s。
+- 4096 对照（§413）：tree 17.44 vs chain 18.8 ms/step（同 spec15）。
+- 树 draft 带随机性（dflash_tree tree_temp 1.25）→ 每次 draft_n 600/420/435 不同；样本少（3 次），只作方向性结论。
+**结论**：400K sparse QSA tree verify 端到端跑通（与 chain 同 ms/step、tok/s +58%），但稳态只略高于生产 chain7；生产基线仍是 chain7 的方案（tree 未改默认）。下一步可选：num-speculative-tokens 8-15 扫 tree 宽度、把 400K tree 与 chain7 同轮对照；或停在这里把生产恢复。
+## §415 2026-12-28 09:27 tree 宽度扫描（num-speculative-tokens 8..15）→ 候选 tree9，尚未定论
+
+资产：`exp53-tree-width-scan.ps1`（4096 yaml 不变，只改 num-speculative-tokens；每档 stop→trim→start 8098→exp29 400K pinned 1200 tail / 128 gen / 3 runs）；`exp53b-confirm.ps1`（对 9/10/15 与 chain7 各 +6 runs）。
+日志：`exp53-tree-w{8..15}.log`、`exp53b-tree-w{9,10,15}.log`、`exp53-chain7.log`、`exp53b-chain7.log`。所有档 stderr 都有 `proposes a tree of N node(s)`，实测宽度正确。
+
+第一轮 n=3（中位）：
+| width | tok/s | ms/step | tok/step | acc |
+|---|---|---|---|---|
+| 8 | 166.0 | 17.93 | 2.98 | 24.7% |
+| 9 | 206.4 | 17.72 | 3.66 | 30.2% |
+| 10 | 205.7 | 18.86 | 3.88 | 28.8% |
+| 11 | 186.5 | 19.06 | 3.56 | 24.2% |
+| 12 | 155.8 | 19.57 | 3.05 | 16.9% |
+| 13 | 182.5 | 21.26 | 3.88 | 22.8% |
+| 14 | 190.4 | 21.69 | 4.13 | 23.7% |
+| 15 | 215.0 | 20.53 | 4.41 | 23.0% |
+| chain7 生产 (同轮) | 197.4 | 15.82 | 3.12 | 36.4% |
+
+第二轮 n=6（复测前三 + chain7）：tree9 223.0 tok/s（16.88 ms/step, 3.76 tok/step, 30.7%）；tree10 209.9（17.94, 3.76, 27.6%）；tree15 198.2（20.18, 4.00, 20.8%）；chain7 198.0（15.77, 3.12, 36.4%）。
+合并 n=9：tree9 中位 218.8 / 均 201.6（134.3–230.9）；tree10 207.8 / 204.7（181.2–221.8）；tree15 198.2 / 196.3（147.7–219.7）；chain7 中位 197.4 / 均 197.0（194.1–198.7，极稳）。
+- **候选 tree9**：合并中位 +10.8% vs chain7，但均值只 +2.3%（两次冷启首发 134.3/136.3）；n=9 方差大（树 draft 有随机性 tree_temp 1.25）。tree10 +5% 左右；tree15 拉平（第一轮 215 是噪声）；8/11/12/13/14 只测了 3 发。
+- chain7 9 发：3.12 tok/step、acc 36.4% 每发完全一致（greedy 链确定性）；树各档 acc 16.6–36%。每步耗时 tree9 17.7 vs chain7 15.85（+12%），靠 tok/step 3.53 vs 3.12 抵消。
+- 结论：没有一档宽度能稳定赢 chain7；tree9 值得再做一轮更多样本（或调低 tree_temp 后重扫）才能定。生产 yaml 未改（chain7）；yaml 已还原 num-spec 15。
+## §416 2026-12-28 10:15 tree 温度扫描 0.8..2.0 与 chain-prefix tree（两项便宜实验）
+
+脚本：`exp54-tree-temp-scan.ps1`（0.8/1.0/1.25/1.5；1.25/1.5 首轮 400K prefill 后 OOM，未计）、`exp56-tree-temp-retry.ps1`（1.25、1.5 重试）、`exp57-tree-temp-hi.ps1`（1.75、2.0）。全部 w=9（`num-speculative-tokens: 9`）、400K exp29-pinned 协议（-Size 400000 -GenTokens 128 -TailTokens 1200 -Runs 3），每档 start/stop/trim，日志 `exp54/56/57-tree-temp-*.log`。
+
+### 温度扫描（`RADIANCE_QWEN4_TREE_TEMP`，默认 1.25；经 `Dflash2MetaOpts::tree_temp` → dflash_tree `temp`）
+
+| temp | 3 runs tok/s | 中位 tok/s | ms/step | tok/step | acc |
+|---|---|---|---|---|---|
+| 0.8 | 118.2 / 147.3 / 141.7 | 141.7 | 19.64 | 2.78 | 19.6% |
+| 1.0 | 136.2 / 144.9 / 142.9 | 142.9 | 19.91 | 2.84 | 20.2% |
+| 1.25 (exp53) | 136.3 / 206.4 / 223.3 | 206.4 | 17.72 | 3.66 | 30.2% |
+| 1.25 (exp56 重测) | 203.6 / 198.8 / 230.0 | 203.6 | 18.49 | 3.76 | 32.0% |
+| 1.5 | 214.1 / 225.0 / 220.5 | 220.5 | 18.14 | 4.00 | 33.0% |
+| 1.75 | 139.9 / 148.8 / 218.8 | 148.8 | 18.70 | 2.78 | 19.6% |
+| 2.0 | 180.4 / 214.2 / 209.4 | 209.4 | 17.98 | 3.76 | 30.7% |
+
+- 0.8/1.0 明显差（~142 tok/s，acc ~20%）；1.25–2.0 三发内部方差也大（如 1.75 的 140→219），中位 148.8–220.5。**唯一可说的是低 temp 变差**；1.5 中位最高（220.5，4.00 tok/step、33.0% acc、draft_n 288/279/288）但三发内仍剩 ~7% 波动，且 n=3 不能排序 1.25/1.5/2.0。
+- 采样温度是草案随机源：`draft_n` 随 temp 变化（1.5: 288/279/288；1.25: 306/333/297 等），树形不同 → 接受率不同。1.25 两轮（206.4 / 203.6）与默认值一致地落在 ~205。
+
+### chain-prefix tree（`RADIANCE_QWEN4_TREE_CHAIN` → `dflash_tree` 第 10 参数 `chain_nodes`，`Dflash2::Config::tree_chain_nodes`）
+
+实现：gen_dflash_tree_bf16 `chain_prefix`：前 `chain_prefix` 个节点只沿 greedy 链（同一父的子）取，其后照旧 best-first 全 frontier（`gen_dflash_tree_body` 循环里 `const bool chain = j <= chain_prefix`，frontier 扫描过滤 `f_par[f] != j-1`）；schema kRadSp_48 尾加 `chain_nodes`；`dflash_decl_tree` / Config / MetaOpts 加参数；qwen4exp 读 env 进 `o.tree_chain_nodes`。schema 改了 → **必须全量重编 83 个 radiance_home DLL + bin/radiance.exe**，否则 `op 'dflash_tree' has two different schemas: libavx ... 9 parameters vs 10`。
+
+实测（w=9、temp=1.25、chain_nodes=7，`exp55-chain-prefix.ps1`，start-treechain-400k.bat）：3 runs **165.0 / 155.0 / 180.5 → 中位 165.0 tok/s，18.47 ms/step，3.05 tok/step，acc 23.0%**（draft_n 378/396/360）。对照 plain tree9@1.25：203.6–206.4 tok/s、3.66–3.76 tok/step、30–32%。**chain-prefix 7 没带来提升（掉在噪声下沿），不留作默认；env 默认 0 = plain tree。**
+
+- 代码提交：`dflash_tree: tree temperature env + optional chain prefix`。两个开关均默认原行为（temp 1.25、chain_nodes 0），生产 yaml 未改，生产 8099 已恢复（10:10:42 up，chain7）。
+- 备注：exp54 的 1.25/1.5 OOM 重试成功（同配置、同机）；原因未明，重试可以恢复。
+## §417 2026-12-28 正式 A/B：tree9@1.5 vs 生产 chain7 —— 预注册判据通过，切生产
+
+- 预注册（`exp59-ab-prod-tree.ps1` 头，跑前写定）：3 臂 × 3 轮拉丁方 × 3 runs，判据 = median(tree9@1.5) ≥ 1.05 × median(prodchain7) 且 tree9@1.5 的轮中位在 ≥2/3 轮里更高。
+  - `prodchain7`：生产 qwen4-unc.dflash2.yaml（8099；num-speculative-tokens 7、draft-depth adaptive、draft-suffix on）。
+  - `tree9t125` / `tree9t15`：qwen4-unc.tree-400k.yaml（8098；num-spec 9、draft-depth fixed、draft-suffix off）+ RADIANCE_QWEN4_TREE=1、RADIANCE_QWEN4_TREE_TEMP=1.25 / 1.5。
+  - 每臂实例：stop → EmptyWorkingSet trim → 计划任务起引擎 → health → `exp29-prod400k-pinned.ps1 -Size 400000 -GenTokens 128 -TailTokens 1200 -Runs 3`。10:24:51–10:42:08，27 runs；`exp59-<arm>-r<n>.log` / `.stderr.log`。
+- 结果：
+
+| arm | n | tok/s min–max | median | ms/step | tok/step | accept |
+|---|---|---|---|---|---|---|
+| prodchain7 | 9 | 190.0–198.6 | 197.5 | 15.81 | 3.12 | 36.4% |
+| tree9 t1.25 | 9 | 127.7–227.4 | 212.2 | 17.70 | 3.76 | 32.0% |
+| tree9 t1.5 | 9 | 176.1–229.3 | 208.6 | 18.61 | 3.76 | 31.6% |
+
+轮中位（拉丁方 r1 prod,t125,t15；r2 t125,t15,prod；r3 t15,prod,t125）：
+
+| round | prodchain7 | tree9 t1.25 | tree9 t1.5 |
+|---|---|---|---|
+| 1 | 197.5 | 220.3 | 222.3 |
+| 2 | 195.8 | 210.9 | 198.6 |
+| 3 | 197.7 | 212.2 | 219.5 |
+
+- 判定：208.6 ≥ 1.05×197.5 = 207.375（+5.6%）✓；轮 3/3 胜 ✓ → **PASS**。t1.25 也过（+7.4%，3/3），其中位 212.2 略高 3.6 tok/s（噪声内）；按预注册用 1.5。tree9@1.5 8/9 个 run 超过 chain7 的最大值 198.6（唯一 176.1 挂低）。
+- 教训（exp58 作废）：首版 A/B 把 chain7 臂跑在 tree-400k.yaml（fixed / suffix off）→ 仅 153.9 tok/s / acc 20.6%，而生产 chain7 是 197.5 / 36.4%。**draft-depth adaptive + draft-suffix on 在 chain7 上值 ~25%**；对照臂必须用生产 cfg，不能拿 tree 臂的 yaml 当 chain 基线。
+- 切生产（10:43–10:44；备份 *.pre-tree9）：qwen4-unc.dflash2.yaml：num-speculative-tokens 7→9、draft-depth adaptive→fixed、draft-suffix 'on'→'off'；start-radiance-qwen4.bat 在 KVDEPTH 后加 RADIANCE_QWEN4_TREE=1、RADIANCE_QWEN4_TREE_TEMP=1.5。10:44:11 起 health OK，日志 "draft trees: asked" + "proposes a tree of 9 node(s)"。
+- OOM 插曲（切后第一次 400K 验证）：prefill 末 72.9 s 报 `the step loop failed with out of memory`（health 503），boot 日志 `RAM 29.81 GiB, 6.95 GiB available`。重启并在起动前 EmptyWorkingSet trim → 9.26 GiB available 仍 OOM（69.5 s）。再次强 trim（>30 MB 进程 ×2，FreeGB 11.35）→ boot `10.21 GiB available` → 400K warm 69.3 s 成功：run 195.2 tok/s / 18.73 ms/step / 3.66 tok/step / acc 30.5%（`exp60-prod-tree9-verify.log`）。**经验：起前 trim 到 boot available ≥ ~10 GiB**。exp59 各成功臂的 boot available 为 8.46–10.48（8.46 的 chain7 也过了）——边界依赖配置，别再带主机内存余量不足启动 400K。生产现为 tree9@1.5（8099，PID 76132）。
