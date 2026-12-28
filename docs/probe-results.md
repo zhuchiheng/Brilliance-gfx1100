@@ -23439,3 +23439,4 @@ libr4d 的 geometry/约束，libr3d gfx1100 上无对应行，不能外推。
 - 确定性：8 个相同 32K prompt 并发 → **2 个不同哈希**：idx0（prompt_n 30667, cache_n 0）D5418E95C6FC61CE len 60；idx1..7（prompt_n 4043, cache_n 26624）48390BEF4D7770AE len 46；之后顺序重发（cache 命中）也是 4839…。
 - 单流复现（非并发）：同一 32K prompt 冷算（prompt_n 30691, cache_n 0，len 49）再命中 cache（prompt_n 4067, cache_n 26624，len 53）→ 文本不同。⇒ 是 **prefix cache restore 改变输出**，不是并发本身。det-check fixed 臂（8K）此前 6/6 同哈希；32K 触发。
 - 结论：**A5 仍开**（不勾）；多序列 NIAH/det 需调查；测完恢复生产 8099（PID 72004，11:53:28），Enable-ScheduledTask RadianceWatchdog。
+**§423 补：同格式 32K prompt 生产对照** — 11:56 在 8099 (tree9@1.5，num-spec 9 / fixed / suffix off / max-num-seqs 1) 单流：r1 prompt_n 30691 cache_n 0 len 47；r2 prompt_n 4067 cache_n 26624 len 47 → **equal=True**（tps 125.8 / 125.3）。⇒ prefix cache 命中改输出不是在产配置的一般行为；差异只在 ms8 配置出现（num-spec 7、draft-depth adaptive、draft-suffix on、max-num-seqs 8、max-model-len 32768、kv-streaming 262144）。下一步怀疑：draft-suffix on / adaptive depth / num-spec 7 / 8-seq 预算。
