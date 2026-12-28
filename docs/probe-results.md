@@ -23826,3 +23826,4 @@ total 319 ms，含 `dflash` 权重路径的 op 28.5 ms → **3.56 ms/step = 8.94
 `ffn_down` 各 ~0.08、`gemm_nt_q_multi` 各 ~0.07、`gemm_nt` conv_proj 各 ~0.06。
 无单项 ≥3%；要拿就必须成组做（Pyroclast §429 那批：register-direct f_mul_bf16 / coalesce-fuse sx / MC=16 draft_mul / DSPLIT=12）。
 下一步（若继续 E5）：看 DFlash2 drafter 的 M=8 GEMM 走哪条 row / 能不能整组砍 us；或回 union kernel。
+**§435 门禁**（探针代码入库后、生产 8099 chain7）：det-check 6/6 → 782BD37FD282D7C7 / 3821 chars（fixed 中位 527.9，nonce 526.2）；`rad-kbench --op gemm_nt_q` → 417/417，worst rel_l2 = 3.442e-03。docs 与 HANDOVER 已 push（dc2b2cf1 + 本段）。
