@@ -23713,3 +23713,42 @@ qsa_score 随窗口涨（~0 → 334 ms/窗 末段）；w24 是 transition，w25.
 **⚠ 冷表污染（prefill 数不要用）**：本次 prefill section 的 embed_lookup_q（51.2 GB file-backed ngram 表，host site）w1–23 累计 **43.5 s**（3088/2673/3215/2203/1981/2495/3315/1035… ms 每窗），prompt_ms 129.9 s；exp76 同 op 全 run 才 0.62 s（prompt_ms 70.6 s）。§269 早已判它 steady-state 0.4%（§371 也见过冷→暖 12.4→1.2 ms/call）→ file page cache 冷/暖差，不是新杠杆。**prefill 份额继续用 §427；decode 里 embed_lookup_q 的 3.8% 同理不采信**（稳态 ~0.4%）。
 
 **判决**：S0 完成。chain7 400K decode 侧无 ≥3% 新候选（top 全是已收口家族）。下一步按 §429 计划做便宜的 E1（gemm_nt_q K=2048 2 KB 行 stride 探针）。
+## §431 E1 — 2 KB 行 stride 探针：效应是真的，但 decode GEMM 不吃这条（stride_probe，2026-12-28 15:15–15:21）
+
+**为什么**：§429 候选 #1 / S0 后的第一步 —— Bekhouche 的 devcommunity 帖说 2 KiB row stride 会让 decode GEMV 带宽砍半（16 B pad / StaggerU 可修）。我们 `gemm_nt_q` K=2048、i8 行恰 2048 B，§43 时代量过 one-lane-row 435 GB/s vs 峰值 887。若有 GEMM 还在读 2048 B pitch 的行，这是最便宜的大靶。预注册判据：真实形状 ≥3% → 上实现；否则归档。
+
+**探针**：`deploy/windows-launchers/probe/stride_probe.hip`（新，hipcc --offload-arch=gfx1100 -O2，96 blocks × 256）。24 MiB buffer = 12288 rows × 2048 B（ssm_inz 的 N×K）；地址 `src + r0*pitch + cc*16`，只读每行 2048 B 的有用字节（pitch 是行间距，GB/s 按有用字节算）。两种 pattern：TPR1（1 lane/row＝老 one-lane-row）/ TPR8（8 lanes/row）；另加 rot（每行起始列轮转＝staggered-K 廉价版）。
+
+**结果**（三次运行波动 5–15%，主表取一次完整输出；括号内为另两次同格）：
+
+| pattern | pitch | GB/s |
+|---|---|---:|
+| coalesced | – | 870.5 |
+| TPR1 | 2048 | 397.9 (465.0, 465.2) |
+| TPR1 | 2064 | 449.3 (508.1, 508.1) |
+| TPR1 | 2080 | 605.4 |
+| TPR1 | 2112 | 705.4 |
+| TPR1 | 2176 | 718.5 |
+| TPR1 | 2304 | 900.5 (755.5, 783.7) |
+| TPR1 | 2560 | 589.8 |
+| TPR1 | 3072 | 504.6 |
+| TPR1 | 4096 | 448.8 (449.0) |
+| TPR8 | 2048 | 717.2 (667.8, 679.6) |
+| TPR8 | 2064 | 872.5 (852.8, 865.6) |
+| TPR8 | 2080 | 880.6 |
+| TPR8 | 2112 | 801.1 |
+| TPR8 | 2176 | 858.6 |
+| TPR8 | 2304 | 837.2 (866.5) |
+| TPR8 | 2560 | 848.3 |
+| TPR8 | 3072 | 705.4 |
+| TPR8 | 4096 | 639.9 (661.3) |
+
+Staggered-K（pitch 2048，rot＝每行起始 16B 列轮转）：TPR1 1→473.2 / 4→699.5 / 16→815.5（824.7）；TPR8 1→787.6 / 4→823.4 / 16→365.7（r2 862.2，r1 不可重复，低信任）。
+
+**解读**：
+1. 效应复现且大：同一 24 MiB、同一 96×256，TPR1 398→(2064) 449→(2304) 900 GB/s；TPR8 717→2064 872（+22%）。§43 的 one-lane-row 435 与今天 baseline 465 一致。
+2. **但生产 decode 的 `gemm_nt_q` 不读 row-major [N][K] 平面。** §377 census：gemm_nt_q 由两族构成 —— `gemm_nt_q_iqr_m64`（trellis，55% MAC）与 `gemm_nt_q_i8a8_halo_m16`（plain i8，45%）。两者权重都是 stored form：i8a8 是 fragment order（`r4d.i8.w.frag64`，kernelcommon/rad_gpu_fp8_layout.h:349-351；libr4d/r4d_gemm_i8a8.hip:80-87「In fragment order … the bytes are contiguous」，kFKNarrow=256、8 lanes a row）；iqr 是 trellis 码（r3dh_gemm_iqr.hip 头注释：M≤2 GEMV，16-row tile，wave 沿 K 分，sudot4 解容器自带码）。2048 B 行 pitch 在这两条读法里不存在。
+3. 已实测 gemm 路径 827 GB/s = 887 峰值的 93%（§43），天花板只剩 7%。
+4. 还在读 row-major 的只剩 libhalo 的 bf16 m16 批（49M MAC，约 gemm_nt_q 的 3%）：若以后回头，TPR8 的 +22% 可当线索，今天不动。
+
+**判决**：E1 判负归档（不实现）。2 KB pitch 的修法（pad / stagger K）在我们的存储布局下不适用。资产 `stride_probe.hip` / `.exe` / `stride_probe.out{,2,3}.txt`。下一步 E2（prefill attention，§427 最大非 GEMM 桶 13.9%）或 E3（QSA 11.7%）。
