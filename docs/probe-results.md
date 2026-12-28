@@ -23447,3 +23447,12 @@ libr4d 的 geometry/约束，libr3d gfx1100 上无对应行，不能外推。
 - tree9 生产 8099 再测两次（新 nonce，depth 0.3/0.7）：均 not equal。⇒ 11:56 的 equal 只是偶然，冷热分歧与 ms8/suffix/max-num-seqs 无关，所有配置都可能出现。
 - 因果：`qwen4-unc.ms8.yaml` + `checkpoint-dtype: f32`（ms8-ckf32）= 冷/热 F41EB50A7EBD19CF len54，**equal=True**。
 - ⇒ 定论：cold 与 prefix-cache 命中输出不同来自 **checkpoint-dtype f16 的 recurrent 快照舍入**（§279，Brilliance 0.4.3 起既有行为）；设 `checkpoint-dtype: f32` 得逐字一致（slot 翻倍）。与 tree/并发无关。A5 剩下：同语料同格式下 NIAH 4/16（8 并发）vs 3/4（顺序）是否统计显著 —— 需更多样本（尚不能判并发有无影响）。
+
+## §424 2026-12-28 A5 配对复核：并发本身不影响 NIAH；32K 低命中单流同样（ms8-ckf32, 8097）
+
+- 配对设计 `exp68-a5-niah-paired.ps1`：同一批 8 个 depth 的 32K needle prompt 各做一遍「8 并发」和「顺序单发」；Rounds=3，交替先后（轮 1/3 并发先，轮 2 顺序先）；引擎 ms8-ckf32（ms8 + checkpoint-dtype f32，冷热逐字等价）。
+- 结果：**并发 6/24，顺序 6/24**；24 对里 hit 结果 0 对不同；23/24 对文本哈希一致。按 depth（6 条合并两臂）：0.05 0/6、0.2 2/6、0.35 0/6、0.5 2/6、0.65 2/6、0.8 0/6、0.9 6/6、0.95 0/6。
+- 同脚本 Target=8000 / Target=2000（各 1 轮，8 对）：并发 8/8、顺序 8/8（两者都全中）。→ 32K 掉到 25% 是上下文长度相关（单流也这样），不是并发/多序列。
+- 语料里「编号」出现 411 次（论坛流水号等）→ 32K 下「问：编号？」歧义可能是低命中原因之一（未验证）。旧 27/27 用的是小说语料。
+- ⇒ **A5 多序列正确性（并发路径）结论：通过（无回归）**。并发与顺序逐对一致；冷热差异 = f16 快照舍入（§423 补二）。32K 命中率本身（同单流）留作语料/长上下文质量的观察项；C5 仍 N/A。
+- 资产：exp68-a5-niah-paired.ps1/.log/.json、exp68-a5-niah-8k.json/-.log、exp68-a5-niah-2k.json/-.log。
