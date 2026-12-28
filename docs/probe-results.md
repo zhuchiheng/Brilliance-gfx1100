@@ -23327,3 +23327,30 @@ libr4d 的 geometry/约束，libr3d gfx1100 上无对应行，不能外推。
 - **候选 tree9**：合并中位 +10.8% vs chain7，但均值只 +2.3%（两次冷启首发 134.3/136.3）；n=9 方差大（树 draft 有随机性 tree_temp 1.25）。tree10 +5% 左右；tree15 拉平（第一轮 215 是噪声）；8/11/12/13/14 只测了 3 发。
 - chain7 9 发：3.12 tok/step、acc 36.4% 每发完全一致（greedy 链确定性）；树各档 acc 16.6–36%。每步耗时 tree9 17.7 vs chain7 15.85（+12%），靠 tok/step 3.53 vs 3.12 抵消。
 - 结论：没有一档宽度能稳定赢 chain7；tree9 值得再做一轮更多样本（或调低 tree_temp 后重扫）才能定。生产 yaml 未改（chain7）；yaml 已还原 num-spec 15。
+## §416 2026-12-28 10:15 tree 温度扫描 0.8..2.0 与 chain-prefix tree（两项便宜实验）
+
+脚本：`exp54-tree-temp-scan.ps1`（0.8/1.0/1.25/1.5；1.25/1.5 首轮 400K prefill 后 OOM，未计）、`exp56-tree-temp-retry.ps1`（1.25、1.5 重试）、`exp57-tree-temp-hi.ps1`（1.75、2.0）。全部 w=9（`num-speculative-tokens: 9`）、400K exp29-pinned 协议（-Size 400000 -GenTokens 128 -TailTokens 1200 -Runs 3），每档 start/stop/trim，日志 `exp54/56/57-tree-temp-*.log`。
+
+### 温度扫描（`RADIANCE_QWEN4_TREE_TEMP`，默认 1.25；经 `Dflash2MetaOpts::tree_temp` → dflash_tree `temp`）
+
+| temp | 3 runs tok/s | 中位 tok/s | ms/step | tok/step | acc |
+|---|---|---|---|---|---|
+| 0.8 | 118.2 / 147.3 / 141.7 | 141.7 | 19.64 | 2.78 | 19.6% |
+| 1.0 | 136.2 / 144.9 / 142.9 | 142.9 | 19.91 | 2.84 | 20.2% |
+| 1.25 (exp53) | 136.3 / 206.4 / 223.3 | 206.4 | 17.72 | 3.66 | 30.2% |
+| 1.25 (exp56 重测) | 203.6 / 198.8 / 230.0 | 203.6 | 18.49 | 3.76 | 32.0% |
+| 1.5 | 214.1 / 225.0 / 220.5 | 220.5 | 18.14 | 4.00 | 33.0% |
+| 1.75 | 139.9 / 148.8 / 218.8 | 148.8 | 18.70 | 2.78 | 19.6% |
+| 2.0 | 180.4 / 214.2 / 209.4 | 209.4 | 17.98 | 3.76 | 30.7% |
+
+- 0.8/1.0 明显差（~142 tok/s，acc ~20%）；1.25–2.0 三发内部方差也大（如 1.75 的 140→219），中位 148.8–220.5。**唯一可说的是低 temp 变差**；1.5 中位最高（220.5，4.00 tok/step、33.0% acc、draft_n 288/279/288）但三发内仍剩 ~7% 波动，且 n=3 不能排序 1.25/1.5/2.0。
+- 采样温度是草案随机源：`draft_n` 随 temp 变化（1.5: 288/279/288；1.25: 306/333/297 等），树形不同 → 接受率不同。1.25 两轮（206.4 / 203.6）与默认值一致地落在 ~205。
+
+### chain-prefix tree（`RADIANCE_QWEN4_TREE_CHAIN` → `dflash_tree` 第 10 参数 `chain_nodes`，`Dflash2::Config::tree_chain_nodes`）
+
+实现：gen_dflash_tree_bf16 `chain_prefix`：前 `chain_prefix` 个节点只沿 greedy 链（同一父的子）取，其后照旧 best-first 全 frontier（`gen_dflash_tree_body` 循环里 `const bool chain = j <= chain_prefix`，frontier 扫描过滤 `f_par[f] != j-1`）；schema kRadSp_48 尾加 `chain_nodes`；`dflash_decl_tree` / Config / MetaOpts 加参数；qwen4exp 读 env 进 `o.tree_chain_nodes`。schema 改了 → **必须全量重编 83 个 radiance_home DLL + bin/radiance.exe**，否则 `op 'dflash_tree' has two different schemas: libavx ... 9 parameters vs 10`。
+
+实测（w=9、temp=1.25、chain_nodes=7，`exp55-chain-prefix.ps1`，start-treechain-400k.bat）：3 runs **165.0 / 155.0 / 180.5 → 中位 165.0 tok/s，18.47 ms/step，3.05 tok/step，acc 23.0%**（draft_n 378/396/360）。对照 plain tree9@1.25：203.6–206.4 tok/s、3.66–3.76 tok/step、30–32%。**chain-prefix 7 没带来提升（掉在噪声下沿），不留作默认；env 默认 0 = plain tree。**
+
+- 代码提交：`dflash_tree: tree temperature env + optional chain prefix`。两个开关均默认原行为（temp 1.25、chain_nodes 0），生产 yaml 未改，生产 8099 已恢复（10:10:42 up，chain7）。
+- 备注：exp54 的 1.25/1.5 OOM 重试成功（同配置、同机）；原因未明，重试可以恢复。
