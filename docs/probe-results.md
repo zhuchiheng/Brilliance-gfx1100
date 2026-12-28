@@ -23671,3 +23671,45 @@ qsa_score 随窗口涨（~0 → 334 ms/窗 末段）；w24 是 transition，w25.
 ### E. 判决
 
 无「直接搬」的新靶（plasm §392 已全对账；其余是 technique 级）。最有希望单件 = **2 KB 行 stride 探针**（直击 gemm_nt_q 435 vs 827 GB/s 实测差，一次探针即可判）；次选 = Strata BF16_MAP_WIDE（verify 9–16 行带）与 Pyroclast DFlash2 draft 对表。**下一步：gemm_stages 探针扫 K=2048 stride 敏感性，再决定 stagger/pad 投入。**
+
+## §430 S0 — chain7 400K decode op profile 重锚（exp78，2026-12-28 15:03–15:07）
+
+**为什么**：§428 生产回退 chain7 后，§427 的 tree9@1.5 profile 不再代表生产。§429 计划 S0：重采 chain7 400K decode 的 op 份额，定 decode 侧还有没有 ≥3% 候选。
+
+**怎么采**：`qwen4-unc.chain7-profile.yaml` = 生产 `qwen4-unc.dflash2.yaml`（chain7：num-spec 7 / draft-depth adaptive / draft-suffix on / max-num-seqs 1）+ 插 `profile-ops: true`（109 行）；`start-chain7-profile.bat` 从 `start-tree9-profile.bat` 改（CFG/log/errlog/pid 改名、删 `RADIANCE_QWEN4_TREE` / `RADIANCE_QWEN4_TREE_TEMP`、留 `RADIANCE_PROFILE_EVERY=8`）；`exp78-chain7-profile.ps1` 沿 exp76 流程（disable watchdog → 停生产 → EmptyWorkingSet trim → ScheduledTasks 起 profile 引擎 → 400K sizing → 单请求 256 gen → copy stderr → finally 起回生产 8099）。
+请求：prompt_n **400,514**（cache_n 0）、max_tokens 256、temperature 0、ignore_eos；prompt_ms 129,857（profiled）、predicted_ms 8,153.3（31.4 tok/s）、draft_n 621 / accepted 160 / draft_steps 97。36 个 dump（35 窗口，每窗 8 step）：w1–23 prefill、w24 混合、**w25–35 decode（11 窗 = 88 step）**。资产 `E:\software\radiance-qwen4\exp78-chain7-profile.stderr.log`（6.15 MB）/ `exp78-chain7-profile.log`。
+
+**口径**：解码窗按 op 名聚合，差值总和 **3,543.1 ms / 88 step = 40.26 ms/step（profiled）**；未 profiled §417 基准 15.81 ms/step（2.55× 膨胀，profile-ops 的同步只比份额不比绝对）。
+
+| op | ms/step | 份额 |
+|---|---:|---:|
+| moe_gemm_q（N1024K2048 + N2048K512） | 9.26 | 23.0% |
+| gemm_nt_q（全形状） | 7.50 | 18.6% |
+| hc_write_read | 4.46 | 11.1% |
+| gdn_conv_recurrent_update_had | 3.03 | 7.5% |
+| logits_gemm | 1.96 | 4.9% |
+| embed_lookup_q (host) | 1.52 | 3.8% ⚠ 冷表 |
+| gated_had_quant_i8g | 1.31 | 3.2% |
+| qsa_score | 1.29 | 3.2% |
+| router_gemm_topk_scatter | 1.29 | 3.2% |
+| attn_paged_gate_had_quant | 1.16 | 2.9% |
+| gemm_nt | 1.16 | 2.9% |
+| qsa_select | 0.81 | 2.0% |
+| dflash_conv | 0.75 | 1.9% |
+| had_quant_act_i8g | 0.60 | 1.5% |
+| qk_norm_rope_gate_kv_store | 0.50 | 1.2% |
+| gemm_nt_q_multi | 0.48 | 1.2% |
+| qsa_work_bkey_tail | 0.48 | 1.2% |
+| add_rmsnorm | 0.44 | 1.1% |
+| qkv_norm_rope_kv_store | 0.35 | 0.9% |
+| attn_paged | 0.35 | 0.9% |
+| hc_read | 0.30 | 0.7% |
+| row_topk | 0.28 | 0.7% |
+| qk_norm_rope_gate | 0.27 | 0.7% |
+| 其余 50+ 行 | 0.71 | 1.8% |
+
+**对照 §427（tree9@1.5，43.36 ms/step profiled）**：骨架一样 —— moe 22.9 → 23.0、gemm_nt_q 16.7 → 18.6、hc_write_read 11.4 → 11.1、gdn-tree 8.4 → gdn chain 7.5、router 5.8 → 3.2、logits 4.5 → 4.9；tree 专属 op（`gdn_conv_recurrent_update_had_tree` / `attn_paged_tree`）消失，换回 chain 的 `gdn_conv_recurrent_update_had` / `attn_paged_gate_had_quant`。**没有新的 ≥3% 项目**；≥3% 的全在已判负清单（moe/gemm §377–381、hc §375/376、gdn §382）。
+
+**⚠ 冷表污染（prefill 数不要用）**：本次 prefill section 的 embed_lookup_q（51.2 GB file-backed ngram 表，host site）w1–23 累计 **43.5 s**（3088/2673/3215/2203/1981/2495/3315/1035… ms 每窗），prompt_ms 129.9 s；exp76 同 op 全 run 才 0.62 s（prompt_ms 70.6 s）。§269 早已判它 steady-state 0.4%（§371 也见过冷→暖 12.4→1.2 ms/call）→ file page cache 冷/暖差，不是新杠杆。**prefill 份额继续用 §427；decode 里 embed_lookup_q 的 3.8% 同理不采信**（稳态 ~0.4%）。
+
+**判决**：S0 完成。chain7 400K decode 侧无 ≥3% 新候选（top 全是已收口家族）。下一步按 §429 计划做便宜的 E1（gemm_nt_q K=2048 2 KB 行 stride 探针）。
