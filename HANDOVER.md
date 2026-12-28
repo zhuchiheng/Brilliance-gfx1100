@@ -12,7 +12,11 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2026-12-28 21:47，§441 后）
+## 0. 当前接手点（2026-12-29 00:44，§444 后）
+
+**§443（2026-12-29 00:19）P1 TreeSpark 边校准 / sib 上限判负**（分支 exp/ts-tree-cal-20261228，commit 0396d71f；docs main 5ac962f7）：tree9@1.5 400K exp29 基线 219.2/230.8 tok/s（17.69/17.89 ms/step，acc 31.6/36.2%）；+CA .67 / CB −.46 → 198.6/191.6（−9~13%）；TS_SIB=2 → 143.8（−35%）。det 6/6 782BD37FD282D7C7；kbench 417/417。env 默认关（RADIANCE_QWEN4_TS_CA/CB/SIB）。**自适应 T 宽未做**。日志 exp88-*。
+**§444（2026-12-29 00:41）P3 Phoenix1x PR#61 三 env-gated 核全负**（分支 exp/p3-phx-20261229，commit 2b84b902；docs main 710f4de0）：HC_WRITE_VEC / W2A8_FAST / QSA_COALESCE 上机后 kbench 417/417、det 6/6；400K exp29 基线 157.1/156.5 tok/s、15.67/15.73 ms/step，hc 156.4 (15.74)、w2a8 155.7 (15.81)、qsa 152.7 (16.12)、三开 154.2/146.0 (15.97/16.86) → 全负，全默认关、分支停；graph C1 不可搬；HC_SLICE2048 未复测。
+**状态**：main HEAD 710f4de0 已推 origin；生产 8099 = env-off 基线 PID 18064，health 200，RadianceWatchdog Ready。goal-3a19d36c（P1+P3）收口。
 
 **§442（2026-12-28 22:15）社区侦察轮已落 docs（全表见 docs/probe-results.md §442）**：5 只读子代理（brilliance/crimson/llama-hip/strata-dflash/community）。归口否决了 scout-brilliance 的最高优先候选（上游 12-25「greedy DFlash2 只验 1 draft」修复——本树 engine_draft.cpp:230 + draft_depth.h:629 自 b2ac5117/11-25 起即全块行为，无此病；本地 yaml 亦无 sched-policy）。开放队列 P1–P5：P1 Strata PR#12062（校准 Tree-16 selector + 自适应 T 宽，mean_T 7.98→4.51、+23.4%、逐 token 无损，RTX3090 实测 HIP 未验证，与 tree9/E2 可叠加；先打分 A/B 再移植）；P2 drafter 换装 A/B（san-digital tokspur Q8_0 GGUF / Avifenesh agentic safetensors 均推定 7 行兼容——接受率是唯一剩余杠杆）；P3 Phoenix1x PR#61 内核束（HC_WRITE_VEC +1.1–3.5%、QSA_COALESCE 随 ctx 涨、W2A8 barriers −68%；其 graph 收益与我方 C1 NEGATIVE 矛盾，32CU 卡，须本机复测）；P4 greedy argmax SIMD（ik #3344：248k 词表 ~330 µs/token 口径）；P5 审计项（hipHostRegister 设备地址、第二 stream 早退、conv fusion T 守卫、session restore PLE 历史、accept histogram 顶格诊断）。上游合并窗口冲突点已记（draft-hybrid 默认开/SDK 重编/专家晋升默认开→det gate 必重跑）。新对标：krater NVFP4 ~370（Win 原生 HIP，口径不同）、Carnelian UD-IQ4_XS 270.7（Linux 短 ctx）。生产未动：8099 = main build PID 23308，watchdog Ready。
 
