@@ -23439,4 +23439,11 @@ libr4d 的 geometry/约束，libr3d gfx1100 上无对应行，不能外推。
 - 确定性：8 个相同 32K prompt 并发 → **2 个不同哈希**：idx0（prompt_n 30667, cache_n 0）D5418E95C6FC61CE len 60；idx1..7（prompt_n 4043, cache_n 26624）48390BEF4D7770AE len 46；之后顺序重发（cache 命中）也是 4839…。
 - 单流复现（非并发）：同一 32K prompt 冷算（prompt_n 30691, cache_n 0，len 49）再命中 cache（prompt_n 4067, cache_n 26624，len 53）→ 文本不同。⇒ 是 **prefix cache restore 改变输出**，不是并发本身。det-check fixed 臂（8K）此前 6/6 同哈希；32K 触发。
 - 结论：**A5 仍开**（不勾）；多序列 NIAH/det 需调查；测完恢复生产 8099（PID 72004，11:53:28），Enable-ScheduledTask RadianceWatchdog。
-**§423 补：同格式 32K prompt 生产对照** — 11:56 在 8099 (tree9@1.5，num-spec 9 / fixed / suffix off / max-num-seqs 1) 单流：r1 prompt_n 30691 cache_n 0 len 47；r2 prompt_n 4067 cache_n 26624 len 47 → **equal=True**（tps 125.8 / 125.3）。⇒ prefix cache 命中改输出不是在产配置的一般行为；差异只在 ms8 配置出现（num-spec 7、draft-depth adaptive、draft-suffix on、max-num-seqs 8、max-model-len 32768、kv-streaming 262144）。下一步怀疑：draft-suffix on / adaptive depth / num-spec 7 / 8-seq 预算。
+**§423 补：同格式 32K prompt 生产对照** — 11:56 在 8099 (tree9@1.5，num-spec 9 / fixed / suffix off / max-num-seqs 1) 单流：r1 prompt_n 30691 cache_n 0 len 47；r2 prompt_n 4067 cache_n 26624 len 47 → **equal=True**（tps 125.8 / 125.3）。⇒ prefix cache 命中改输出不是在产配置的一般行为；差异只在 ms8 配置出现（num-spec 7、draft-depth adaptive、draft-suffix on、max-num-seqs 8、max-model-len 32768、kv-streaming 262144）。下一步怀疑：draft-suffix on / adaptive depth / num-spec 7 / 8-seq 预算。（已被 §423 补二推翻：是 f16 快照舍入。）
+
+**§423 补二（12-28 12:04，隔离实验）— 冷热分歧 = f16 快照舍入（§279 既有），与并发/ms8 配置无关**
+- 单变量：ms8-nosuf（draft-suffix off）→ 冷 F7E7D502BB9A57F2 vs 热 6FEF50463D4CDDE9；ms8-ns1（max-num-seqs 1）→ 4DE9720E962B824C vs 57C5FB1F73B801F3。均仍 different。
+- pre-tree9 生产配置（7/adaptive/suffix on/409600/1 seq），8099：冷 C1BA2F1F87F5E99C len50 vs 热 B97D64D827C93E7E len48 → different。
+- tree9 生产 8099 再测两次（新 nonce，depth 0.3/0.7）：均 not equal。⇒ 11:56 的 equal 只是偶然，冷热分歧与 ms8/suffix/max-num-seqs 无关，所有配置都可能出现。
+- 因果：`qwen4-unc.ms8.yaml` + `checkpoint-dtype: f32`（ms8-ckf32）= 冷/热 F41EB50A7EBD19CF len54，**equal=True**。
+- ⇒ 定论：cold 与 prefix-cache 命中输出不同来自 **checkpoint-dtype f16 的 recurrent 快照舍入**（§279，Brilliance 0.4.3 起既有行为）；设 `checkpoint-dtype: f32` 得逐字一致（slot 翻倍）。与 tree/并发无关。A5 剩下：同语料同格式下 NIAH 4/16（8 并发）vs 3/4（顺序）是否统计显著 —— 需更多样本（尚不能判并发有无影响）。

@@ -31,7 +31,7 @@
       多流要重看（另 C5）。
       → §423 初测（ms8 8097）：32K NIAH 8 并发 4/16（顺序对照 3/4；旧 27/27 是另一语料）。
       8 个同 prompt 并发出 2 个哈希（冷算 vs prefix-cache 命中）；单流冷 vs cache 也差异
-      → **仍开着，待查**（prefix cache restore 改变输出）。
+      → §423 补二：冷热不同原是 checkpoint-dtype f16 快照舍入（§279 既有）；f32 则逐字一致。A5 只剩并发 NIAH 4/16 vs 顺序 3/4 的统计显著性未定。
 
 ## B. Prefill · 第二优先（只有一处还没测）
 
