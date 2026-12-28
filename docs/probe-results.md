@@ -23285,3 +23285,22 @@ libr4d 的 geometry/约束，libr3d gfx1100 上无对应行，不能外推。
 - dense tree @2032 仍确定（§412 后 exp50：3/3 E85D19A3F2C6BD01）。
 **说明**：树步 attention 走 attn_paged_tree（spec_parent 行掩码），QSA indexer 选块仍按 anchor 一行的 qsa_score/qsa_select 做（§410/§411 设计）；chain/branch/accept 未改。
 **状态**：8098 跑 spec15 tree 引擎；8099 生产未起。下一步：400K tree 对照（sparse QSA）→ 报数 → 恢复 8099。
+## §414 2026-12-28 08:45 400K sparse QSA tree verify：修好 prefill 误入树路，E2E 与 chain15 同 ms/step 下 +58% tok/s
+
+**代码**（branch `exp/tree-verify-20261227`）：
+- 400K 第一次跑在 step 1（prefill chunk 2048）就炸：`a sparse tree verify serves one sequence's verify block (anchor row 0)`。因 `spec_is_tree` 对每个 plan 都是 true（scheduler.cpp:2475/3555），prefill chunk 也带 `spec_parent`，且 reach>2051 → sparse → 误入 `tree_sparse`；而 prefill 的 `batch_split` 给 D=0、a0=n_tok-1-15≠0。
+- 修：`arch/common/rad_block_attn_gated_q.h` `tree_sparse` 加 `trD > 0`（先 `batch_split(batch,&trD,&trDT)`），树分支的 D/DT 复用 trD/trDT；prefill chunk 落回原 `gated` 稀疏路。commit 54db3d01（"sparse tree: tree_sparse only when the step has decode rows (prefill chunk was tripping the verify-block guard)"）。
+- 400K 运行资产：`qwen4-unc.tree-400k.yaml`（生产 yaml 改 port 8098 / num-speculative-tokens 15 / draft-depth fixed / draft-suffix off）+ start-tree-400k.bat（RADIANCE_QWEN4_TREE=1）; chain 参照：同 yaml 无 tree env：start-chain15-400k.bat。都跑 8098，走 schtasks one-shot。
+- 主机内存：每次起 400K（embedding-placement ram）前要先 trim 所有进程 working set（EmptyWorkingSet，free 8.4→9.7 GB），否则 startup OOM（§412 已记）。
+
+**400K 实测**（exp29-prod400k-pinned.ps1 -Size 400000 -GenTokens 128 -TailTokens 1200，1 warm + 3 runs；`exp52-tree400k-r3.log`、`exp52-chain15-400k-r3.log`）：
+| 配置 | tok/s (3 runs) | ms/step | tok/step | acc | draft_n/acc_n |
+|---|---|---|---|---|---|
+| tree15 | 113.6 / **215.1** / 215.1 → 中位 215.1 | 28.17 / **21.25** / 20.52 → 20.52 | 3.20 / 4.57 / 4.41 | 14.7 / 24.0 / 23.0% | 600/88, 420/101, 435/100 |
+| chain15 | 124.5 / **136.3** / 136.9 → 中位 136.3 | 22.35 / **20.42** / 20.32 | 2.78 三次相同 | 11.7% 三次相同 | 690/81 |
+- 中位对比：**tree15 215.1 tok/s vs chain15 136.3 → +58%**；ms/step 相同（20.52 vs 20.42）；tok/step 4.41 vs 2.78（acc 23.0 vs 11.7%）。
+- 生产 chain7 基线（§384-F）：15.71 ms/step、203.7 tok/s、acc 36.3% → tree15 稳态 tok/s 略高（+5.6%），但每步贵 31%。
+- 另一次单独 400K tree run（`exp52-tree400k.log`，紧接启动后）：138.6 tok/s、23.68 ms/step、3.28 tok/step、acc 15.0%。**冷启动后的第一次 decode 三次都偏低**（tree 113.6/138.6、chain 124.5），第二三次才到稳态；cold prefill ttft：tree 66.1 s（另一次 118.7 s 异常）、chain 67.9 s。
+- 4096 对照（§413）：tree 17.44 vs chain 18.8 ms/step（同 spec15）。
+- 树 draft 带随机性（dflash_tree tree_temp 1.25）→ 每次 draft_n 600/420/435 不同；样本少（3 次），只作方向性结论。
+**结论**：400K sparse QSA tree verify 端到端跑通（与 chain 同 ms/step、tok/s +58%），但稳态只略高于生产 chain7；生产基线仍是 chain7 的方案（tree 未改默认）。下一步可选：num-speculative-tokens 8-15 扫 tree 宽度、把 400K tree 与 chain7 同轮对照；或停在这里把生产恢复。

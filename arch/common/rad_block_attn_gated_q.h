@@ -1196,7 +1196,12 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * widened by the pages this step's rows occupy (`qsa_tree_table`), and attn_paged_tree walks
      * that list with its spec_parent mask. Needs the tree attention op and the shared tree-table
      * buffers (`qsa_tt`). */
-    const bool tree_sparse = sparse && op_attn_tree && batch->spec_parent && batch->draft_pass == 0;
+    /* A prefill chunk carries the tree plan's fields too (spec_parent and draft_pass 0) but has
+     * no decode rows: the tree verify form is for the decode half only. */
+    int64_t trD = 0, trDT = 0;
+    batch_split(batch, &trD, &trDT);
+    const bool tree_sparse = sparse && op_attn_tree && batch->spec_parent && batch->draft_pass == 0 &&
+                             trD > 0;
     if (tree_sparse && (!op_qsa_tree_table || !qsa_tt || !qsa_tt_used)) {
         rad_step_fail(c, "a sparse tree verify needs attn_paged_tree and qsa_tree_table (the "
                          "widening of the anchor selection)");
@@ -1265,8 +1270,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
          * which is zero for a verify block of the anchor and its n_spec drafts). Its selection
          * widens to the pages holding this step's rows; attn_paged_tree masks the rows by
          * spec_parent over the flat length qsa_tree_table writes. */
-        int64_t D = 0, DT = 0;
-        batch_split(batch, &D, &DT);
+        const int64_t D = trD, DT = trDT;
         const int64_t a0 = batch->n_tok - 1 - batch->n_spec;
         const int32_t qdt = batch->phase == RAD_PHASE_MIXED && batch->max_q_len_decode > 0
                                 ? batch->max_q_len_decode : batch->max_q_len;
