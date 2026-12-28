@@ -12,7 +12,9 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2026-12-28 20:42，§438 后）
+## 0. 当前接手点（2026-12-28 20:53，§439 后）
+
+**§439（2026-12-28 20:52）400K decode drafter GPU = 1.82 ms/step（10.9%）**：临时 step_mid_ event（PH_SAVE 后、issue_block_drafter 前 record；step_end_ sync 后 elapsed）→ 三个纯 decode 窗 16.64/16.69/16.68 ms，drafter GPU 1.82/1.81/1.83；窗外混合窗 2.25/1.88。§435 的 3.56 是 profiler 放大 1.96×。E5 打折 drafter 30% = +3.3% tok/s。instrument 已 checkout 回滚。
 
 **§438（2026-12-28 20:42）400K decode phase 计时**（log: debug；yaml 的 log: info 覆盖 RADIANCE_LOG=debug env，必须改 yaml）：纯 decode 128 步窗 18.75 / 17.70 ms = ranks 0.40 / 1.92 + collect 17.91 / 14.29 + draft 0.42 / 1.44。step_end_ 事件把 drafter passes 也罩进去（engine.cpp:3190-3193），drafter 的 GPU 时间仍在 collect → 相位表只量到 host 侧 draft 尾（≤1.44ms），**不能给 E5 定量**；要定量须加第二个 event 或做 draft-off A/B。生产回 8099 chain7（PID 10460），watchdog Ready；debug 资产 start-radiance-dbg.bat / qwen4-unc.dflash2-dbg.yaml。
 

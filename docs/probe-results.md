@@ -23911,3 +23911,20 @@ max_model_len 409600）；RadianceWatchdog 已 Enable（Ready）。试验期用 
 **要定量 E5 的路**：(a) 在 target 最后一次 kernel 后、drafter 第一次 launch 前加第二个 event（临时 instrument）量差；(b) draft-off A/B（num-speculative-tokens: 0）拿 M=1 步 —— 但 verify M=8 比 M=1 贵的部分会混进来，仍要 (a) 才干净。
 
 **库存**：生产 8099 回 chain7（PID 10460，20:40:00 起，max_model_len 409600），RadianceWatchdog Enabled(Ready)。debug 资产：start-radiance-dbg.bat、qwen4-unc.dflash2-dbg.yaml、radiance-dbg.stderr.log、exp85-dbgphase.log。
+---
+
+## §439 400K decode 的 drafter GPU 时间 = 1.82 ms/step（10.9%）：step_mid_ event 直接量
+
+2026-12-28 20:52。§438 说明 phase 表量不到 drafter 的 GPU 时间（step_end_ 罩住 drafter passes）。本轮加了一个**临时** event：`step_mid_` 在 `phase_mark(PH_SAVE)` 之后、`issue_block_drafter` 之前 `rad_event_record(step_mid_, ranks_[0]->ctx.stream())`；在 `step_end_` sync 完成后（so.early 的 :3428 分支和 collect_step 的 :4669 分支）`rad_event_elapsed_ms(step_mid_, step_end_)` 累加，每 128 步 phase 打印之后多打一行 `step: drafter GPU %.2f ms/step over %d steps`。改动只在 engine.h（step_mid_ / draft_gpu_us_ / draft_gpu_n_）、engine_draft.cpp（create/destroy）、engine.cpp（3 个切点 + print），全带 `TEMP-E5-INSTRUMENT` 注释；量完即 `git checkout`（未提交）。debug 构建 radiance.exe + `start-radiance-dbg.bat`（yaml log: debug）。
+
+**实测（400K prompt，chain7 生产配置）**
+
+- run1：prompt_n 400530，prompt_ms 66030.7，1400 gen → predicted_ms 4541.4（308.3 tok/s），wall 70.65 s。
+  - 窗 1（混合，61 个 decode 步）：212.93 ms = plan 1.82 + ranks 198.62 + collect 10.50 + commit 1.54 + draft 0.42；**drafter GPU 2.25 ms/step over 61**
+  - 窗 2（纯 decode 128 步）：**17.09 ms = plan 0.02 + ranks 1.71 + collect 13.84 + commit 0.02 + draft 1.49；drafter GPU 1.83 ms/step over 128**
+- run2（fresh 400529 prompt）：prompt_ms 63281.1，3000 gen → predicted_ms 9257.8（324.0 tok/s），wall 72.68 s；混合窗 48.64 ms（drafter 1.88/118），之后三个纯 decode 窗：
+  **16.64 / 16.69 / 16.68 ms** = ranks 1.97/2.16/1.95 + collect 12.85/12.63/12.85 + draft 1.77/1.85/1.83；**drafter GPU 1.82 / 1.81 / 1.83 ms/step**。
+- 结论：**drafter GPU = 1.82 ms/step = 10.9% of 16.68 ms decode**。其余 14.86 ms 是 target（verify 8 行）的算 + 等待。`step_mid_→step_end_` 还含排在 drafter 之后的 stream_probe_issue / tgate_pid_probe_issue（很小）。§435 的 per-op attribution 3.56 ms/step 是 profiler 同步放大约 1.96×。
+- 要价：E5 若打折 drafter 30%（−0.55 ms）→ +3.3% tok/s。下步看 drafter 的 op 构成（§435 drafter-only：gemm_nt_q 10.00、dflash_conv 5.58、gemm_nt_q_multi 3.69、add_rmsnorm 3.17、gemm_nt 3.15、qkv_norm_rope_kv_store 2.92，ms/8 步）能否"成组"。
+
+**收尾**：临时 instrument 已 git checkout+重建回干净 radiance.exe；生产 8099 回 chain7、RadianceWatchdog Enabled(Ready)。
