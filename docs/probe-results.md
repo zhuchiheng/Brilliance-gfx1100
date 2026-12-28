@@ -24088,3 +24088,24 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 1) #1 先导：tree 节点 f_lp dump → 400K exp29 采分布 → 离线算 θ/mean nodes/Σδ。
 2) 若离线有利 → 实现 per-round 停止（kernel + host）→ A/B（tree9@1.5 400K 基线 219.2/230.8）。
 3) 判据 ≥3%；不到就 #2 n-gram。
+
+## §446 2026-12-29 07:16 §445 #1 自适应验证宽度：现有 draft-window adaptive 对 tree 负（167.1 / 171.0 / 134.7 vs 固定 tree9@1.5 219–231 tok/s）— 判负
+
+**触发**：m23042「继续」→ goal-ab1774c6（§445 候选 1）。**结论：判负，此线停（#2 n-gram 可接着做）。**
+
+**做法**：tree9@1.5（num-speculative-tokens 9、RADIANCE_QWEN4_TREE=1、TREE_TEMP=1.5）上开 `draft-window: adaptive`（复用 core/sched/draft.cpp 的 stop_of(a) 与 plan_step），400K exp29-pinned、1 发、128 gen。阈值 kDraftMinChance 临时加 env 旋钮 RADIANCE_DRAFT_MIN_CHANCE（draft.cpp `draft_min_chance()`，默认仍 0.1）。
+
+| 配置 | tok/s | ms/step | tok/step | acc | 备注 |
+|---|---:|---:|---:|---:|---|
+| 固定 tree9@1.5（§415/§416，exp88） | 219.2 / 230.8 | 17.69 / 17.89 | 3.88 / 4.13 | 31.6 / 36.2% | 基线 |
+| adaptive，阈值 0.1（默认） | 167.1 | 15.64 | 2.61 | 40.7% | stop 9→6；另一请求 9→5→4 |
+| adaptive，阈值 0.05 | 171.0 | 16.63 | 2.84 | 39.0% | stop 9→8→6→5→6→7 |
+| adaptive，阈值 0.0 | 134.7 | 16.97 | 2.29 | 27.6% | 无 per-seq 截断；plan_step 仍把 step 深度 5→3→5 |
+
+日志：E:\software\radiance-qwen4\exp90-tree9adapt-400k.log、exp91-tree9adaptv.log（server.log: debug；a[] 的 "draft window" 行）、exp92-tree9adapt-thr0.log、exp92-tree9adapt-thr005.log；配置 qwen4-unc.tree9adapt[yaml]/tree9adaptv.yaml（server.log: debug）、start-tree9adapt[v].bat。注意 config.cpp 里 `-v`/verbose 不支持 yaml 键；要 debug 用 `server: log: debug`。
+
+**机制**：adaptive 用 a[]（逐位条件接受率 EWMA，先验 0.8）的 ∏ 判 stop_of，再 plan_step 用 E(d)=1+Σ∏a 除以实测 step_cost(n_rows+drafts) 选 step 深度。tree 上两者一起把节点数砍到 4–6；截断出来的树只值 2.3–2.8 tok/step（固定 9 = 3.88）。a[] 还有循环偏差：截断后更深位置不再有观测（j>last 被拉向 edge）、先验 0.8 起作用、且 8–16 步才更新一次（kHold=8）样本太少。阈值 0 时不截 per-seq，step 深度仍被 plan_step 砍到 3–5 → 同样输。「在线成本收益」这套对单序列 tree 不成立。
+**CaDDTree 式 f_lp 阈值**（§445 原意）需节点 f_lp：dflash_tree 只输出 tokens/parents（dflash_decl_tree），不吐 f_lp → 要改 kernel/ABI；而且每步决策要 device→host 读回（同步）→ 未做，成本未知。
+**判据**：≥3%；三条全负（−23 ~ −39%）→ §445 #1 判负。下一步 §445 #2（n-gram 补全）。
+
+**状态**：实验代码（draft.cpp 的 env 旋钮）已回退；生产 8099 回生产配置（chain7）；watchdog 重新启用。
