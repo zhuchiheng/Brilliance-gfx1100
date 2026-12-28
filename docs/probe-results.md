@@ -23775,3 +23775,10 @@ Staggered-K（pitch 2048，rot＝每行起始 16B 列轮转）：TPR1 1→473.2 
 - prefill 24 window 的 attn 累计 8016.9 ms。E2 的杠杆是「少读 / 多行共享同一 block 的 KV」，
   不是简单 tile 调参。下一步：读 `attn_decode_ghq_h256_gqa8_i4r` gfx11 kernel 的 block 读法，
   评估「同 block 供多行复用」是否可行；若不可行转 E3（qsa_score 8.2%）。
+**补记（15:32，读 kernel 之后）**：这个 geometry 已经走 **g8 union** 路径（`libr3d/r3d_attn_decode_h256.hip:1693-1735`；
+条件 q_len==1、num_seqs≥64、max_blocks≤520、splits≤1 全满足；`r3d_g8_union_scratch`（:1498-1508）在 declare 时已按
+max_seqs=2048 备了 union scratch）。7 行一组、共享 union 页、每页 4 bit/行 mask。
+→ 上面的 464 GB/s 是「每行各读 513 块、无去重」的**上界**，真实 DRAM 读量被 union 去重（可低数倍）。
+FLOP 口径近似不变（union 页对组内每行都带 mask 计算）→ ~15 TFLOP/s 仍只有峰值 12%。两个上界都远离峰值 →
+还不能断定是带宽受限。下一步：确认 union 命中（无日志，按条件推断；可看 profiler kernel 名或加计数器）、
+instrument union plan 的 union 页数（avg/max），再决定杠杆。若 union 页数 ~600 而只有 15 TF/s，可疑的是 mask 处理/每页循环 overhead。
