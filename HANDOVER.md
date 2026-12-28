@@ -1,6 +1,6 @@
 # HANDOVER — Radiance/Brilliance gfx1100 + Qwen4-35B-A3B
 
-截至 2026-12-27 傍晚。git main（已推 origin；文档同步另计）。docs/probe-results.md 到 **§402**（§402 B2/B3 prefill chunk 大小 2048/4096/8192 判负 + §401 B1 真冷 400K prefill op profile + §400 多序列 A4 cap 试验判负（12 路归不了本）+ §399 多序列 A 线（A1 smoke + A3 阶梯） + §398 hot-swap 积木粒度（per band/domain/row + 快照 restore）+ §397 hot-swap kernel 上线（引擎热换 kernel，不重启）+ §396 hot-swap 评估 + §395 离线静态门禁落地（plasm amdgpu.py --strict，libr3d 116 obj 全过）+ 含 F 收口实测 + C3-1 判负 + Crimson 源码彻查双探针 + MTP drafter A/B 判负 + 残差② AHEAD 移植判负 + §389 B v2 源码核证 + §390/§391 t4036 对账与 2.13.0 判决 + §392 plasm 全仓调研归口 + §393 head screen 探针判负 + §394 三项可行性核对全关 → 单流 decode 收线）。
+截至 2026-12-28 上午。git main 已推 origin（99b5cb39）。docs/probe-results.md 到 **§418**（§402 B2/B3 prefill chunk 大小 2048/4096/8192 判负 + §401 B1 真冷 400K prefill op profile + §400 多序列 A4 cap 试验判负（12 路归不了本）+ §399 多序列 A 线（A1 smoke + A3 阶梯） + §398 hot-swap 积木粒度（per band/domain/row + 快照 restore）+ §397 hot-swap kernel 上线（引擎热换 kernel，不重启）+ §396 hot-swap 评估 + §395 离线静态门禁落地（plasm amdgpu.py --strict，libr3d 116 obj 全过）+ 含 F 收口实测 + C3-1 判负 + Crimson 源码彻查双探针 + MTP drafter A/B 判负 + 残差② AHEAD 移植判负 + §389 B v2 源码核证 + §390/§391 t4036 对账与 2.13.0 判决 + §392 plasm 全仓调研归口 + §393 head screen 探针判负 + §394 三项可行性核对全关 → 单流 decode 收线）。
 **下一阶段 TODO（prefill / 多序列吞吐 / 稳定性）= `docs/TODO.md`**（2026-12-27 用户 m09698 定）。
 本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs/probe-results.md`（§1–§400）
 与 `AGENTS.md`（工作约定/铁律）。先读 AGENTS.md，再读本文件，再按需跳 §。（§1–§400）
@@ -12,7 +12,16 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2026-12-27 夜，§405 e2e 冒烟 后）
+## 0. 当前接手点（2026-12-28 上午，§418 C4 回归门 后）
+
+**§418（最新，2026-12-28 11:07）C4 回归门（生产 tree9@1.5）全过**：`det-check.ps1 -PromptTokens 8000 -GenTokens 800 -Runs 3` 双臂 6/6 同哈希 **782BD37FD282D7C7** / 3821 字符（fixed 425.0、nonce 424.0 tok/s）；`rad-kbench.exe --op gemm_nt_q`（停引擎跑）**417/417**，worst rel_l2 3.442e-03；`exp29-prod400k-pinned.ps1 -Size 400000 -GenTokens 128 -TailTokens 1200 -Runs 5`：230.1/220.7/229.3/233.6/226.9 → 中位 **229.3 tok/s** | 18.00 ms/step | 4.13 tok/step | acc 34.4%（warm 68.8 s，cache_n 397312）。日志 exp61-c4-*.log。生产 8099 PID 78228（11:06:09 起，boot available 10.18 GiB）。
+
+**§417（2026-12-28 上午，已 merge main = `99b5cb39`）tree verify 正式 A/B 通过 → 生产默认切 tree9@1.5**：`exp/tree-verify-20261227` 17 commits（§404 行宽 → §411 GDN-HC tree → §412 i4r O_TREE → §413-§415 QSA sparse tree + qsa_tree_table 差一修 → §416 温度 env/chain-prefix → §417 A/B）已 merge main 并推 origin（分支也推了）。exp59 3 臂×3 轮拉丁方×3 runs（400K pinned tail-1200）：prodchain7 中位 197.5 tok/s / 15.81 ms/step / 3.12 tok/step / acc 36.4%；tree9@1.25 212.2 / 17.70 / 3.76 / 32.0%；**tree9@1.5 208.6 / 18.61 / 3.76 / 31.6%**；预注册判据（≥1.05×197.5=207.375 且 ≥2/3 轮胜）→ 3/3 轮胜 → PASS。生产配置：qwen4-unc.dflash2.yaml num-speculative-tokens **9**、draft-depth **fixed**、draft-suffix **'off'**；start-radiance-qwen4.bat + `RADIANCE_QWEN4_TREE=1`、`RADIANCE_QWEN4_TREE_TEMP=1.5`（备份 *.pre-tree9）。⚠ 起 400K 前必须 EmptyWorkingSet trim 到 boot available ≥ ~10 GiB（6.95/9.26 GiB 两次 prefill OOM，10.21 才过）。docs §417，commit 5ca335fc。
+'
+
+<!-- 旧接手点（历史） -->
+
+### 2026-12-27 夜 §405（历史）
 
 **§405（最新，2026-12-27 23:34）§404 verify 行宽 e2e 冒烟**：同 prompt（967 tok、max_tokens 400、temp 0、ignore_eos）同 ctx：spec7 389.34 tok/s / 16.53 ms/step / 6.45 tok/step / acc 78.34%；**spec15 508.37（再测 492.95）tok/s / 20.65 ms/step / 10.53 tok/step / acc 63.86% → +30.6% tok/s，两配置输出逐字相同（1583 字符）**。资产 qwen4-unc.spec15.yaml / qwen4-unc.spec7.yaml / start-spec15.bat / start-spec7.bat / run-*.cmd / exp47-spec{7,15}.json（radiance-qwen4）。**生产 8099 已恢复**（PID 68964，23:33:35，14.4 s，22.24 GiB）。tree 三门槛（GDN-HC 树、i4r O_TREE、QSA 树）未动。
 

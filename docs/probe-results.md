@@ -23380,3 +23380,11 @@ libr4d 的 geometry/约束，libr3d gfx1100 上无对应行，不能外推。
 - 教训（exp58 作废）：首版 A/B 把 chain7 臂跑在 tree-400k.yaml（fixed / suffix off）→ 仅 153.9 tok/s / acc 20.6%，而生产 chain7 是 197.5 / 36.4%。**draft-depth adaptive + draft-suffix on 在 chain7 上值 ~25%**；对照臂必须用生产 cfg，不能拿 tree 臂的 yaml 当 chain 基线。
 - 切生产（10:43–10:44；备份 *.pre-tree9）：qwen4-unc.dflash2.yaml：num-speculative-tokens 7→9、draft-depth adaptive→fixed、draft-suffix 'on'→'off'；start-radiance-qwen4.bat 在 KVDEPTH 后加 RADIANCE_QWEN4_TREE=1、RADIANCE_QWEN4_TREE_TEMP=1.5。10:44:11 起 health OK，日志 "draft trees: asked" + "proposes a tree of 9 node(s)"。
 - OOM 插曲（切后第一次 400K 验证）：prefill 末 72.9 s 报 `the step loop failed with out of memory`（health 503），boot 日志 `RAM 29.81 GiB, 6.95 GiB available`。重启并在起动前 EmptyWorkingSet trim → 9.26 GiB available 仍 OOM（69.5 s）。再次强 trim（>30 MB 进程 ×2，FreeGB 11.35）→ boot `10.21 GiB available` → 400K warm 69.3 s 成功：run 195.2 tok/s / 18.73 ms/step / 3.66 tok/step / acc 30.5%（`exp60-prod-tree9-verify.log`）。**经验：起前 trim 到 boot available ≥ ~10 GiB**。exp59 各成功臂的 boot available 为 8.46–10.48（8.46 的 chain7 也过了）——边界依赖配置，别再带主机内存余量不足启动 400K。生产现为 tree9@1.5（8099，PID 76132）。
+
+## §418 2026-12-28 11:07 C4 回归门（tree9@1.5 生产）—— 全过
+
+- 生产 8099 = §417 的 tree9@1.5（num-spec 9 / draft-depth fixed / draft-suffix 'off'；bat `RADIANCE_QWEN4_TREE=1`、`RADIANCE_QWEN4_TREE_TEMP=1.5`），PID 78228（11:06:09 起，trim 后 boot available 10.18 GiB）。
+- **det-check.ps1**（-PromptTokens 8000 -GenTokens 800 -Runs 3；exp61-c4-detcheck.log）：fixed 3 发 + nonce 3 发 = **6/6 同哈希 782BD37FD282D7C7 / 3821 字符**；median fixed 425.0、nonce 424.0 tok/s。
+- **rad-kbench.exe --op gemm_nt_q**（停引擎后跑；exp61-c4-kbench.log）：**417 checked / 417 passed / 0 failed**，worst rel_l2 3.442e-03，exit 0，92.43 s wall。
+- **exp29-prod400k-pinned.ps1 -Size 400000 -GenTokens 128 -TailTokens 1200 -Runs 5**（exp61-c4-exp29-5runs.log；warm 68.8 s，cache_n 397312）：**230.1 / 220.7 / 229.3 / 233.6 / 226.9 → MEDIAN 229.3 tok/s**，18.00 ms/step，4.13 tok/step，acc 34.4%；kv_tokens_used 399360 / total 409692。
+- → C4 回归门通过；生产已恢复（8099，PID 78228）。§417 之后的 C4 项已在 docs/TODO.md 勾选。

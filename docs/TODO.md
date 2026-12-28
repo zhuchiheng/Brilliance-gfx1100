@@ -1,5 +1,7 @@
 # TODO — prefill / 多序列吞吐 / 稳定性
 
+> 2026-12-28：§417 tree verify 已合 main 并切生产 tree9@1.5（400K C4 门 229.3 tok/s）。A/B 线旧数（12-27）是切换前测量。
+
 2026-12-27，用户 m09698 定的下一阶段方向（§398 单流 decode 收线之后）。
 三组可勾选候选；判据不变：≥3% 移植/保留，<3% 判负；一切先测后算（铁律一），
 引用数字前先查 `docs/probe-results.md` 的最新权威节。
@@ -56,7 +58,7 @@
       `782BD37FD282D7C7`/3821，内存不涨。
 - [ ] **C3 坏请求 fuzz**：`/admin/hotswap` 非法 band/domain/row、无快照 restore →
       400 且状态不变。
-- [ ] **C4 回归门**：det-check 双臂 6/6 + kbench 417/417 + 400K exp29 pinned 5 发。
+- [x] **C4 回归门**：det-check 双臂 6/6 + kbench 417/417 + 400K exp29 pinned 5 发。 → §418（tree9@1.5）：det-check 6/6 782BD37FD282D7C7/3821，kbench 417/417，exp29 5 发 230.1/220.7/229.3/233.6/226.9 中位 229.3 tok/s / 18.00 ms/step / 4.13 tok/step / acc 34.4%。
 - [ ] **C5 观察名单**（现在 N/A，多序列后可能有载体）：Strata top-k 135168 窗 bug、
       KV switch park 65,536 崩溃、llama.cpp hipGraphExecUpdate 泄漏 #35807。
 - [ ] **C6 恢复**：8099 挂了现在只有 schtasks 重启脚本、没有自动 watchdog ——
