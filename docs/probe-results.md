@@ -23289,7 +23289,7 @@ libr4d 的 geometry/约束，libr3d gfx1100 上无对应行，不能外推。
 
 **代码**（branch `exp/tree-verify-20261227`）：
 - 400K 第一次跑在 step 1（prefill chunk 2048）就炸：`a sparse tree verify serves one sequence's verify block (anchor row 0)`。因 `spec_is_tree` 对每个 plan 都是 true（scheduler.cpp:2475/3555），prefill chunk 也带 `spec_parent`，且 reach>2051 → sparse → 误入 `tree_sparse`；而 prefill 的 `batch_split` 给 D=0、a0=n_tok-1-15≠0。
-- 修：`arch/common/rad_block_attn_gated_q.h` `tree_sparse` 加 `trD > 0`（先 `batch_split(batch,&trD,&trDT)`），树分支的 D/DT 复用 trD/trDT；prefill chunk 落回原 `gated` 稀疏路。commit 54db3d01（"sparse tree: tree_sparse only when the step has decode rows (prefill chunk was tripping the verify-block guard)"）。
+- 修：`arch/common/rad_block_attn_gated_q.h` `tree_sparse` 加 `trD > 0`（先 `batch_split(batch,&trD,&trDT)`），树分支的 D/DT 复用 trD/trDT；prefill chunk 落回原 `gated` 稀疏路。commit 94bc4271。
 - 400K 运行资产：`qwen4-unc.tree-400k.yaml`（生产 yaml 改 port 8098 / num-speculative-tokens 15 / draft-depth fixed / draft-suffix off）+ start-tree-400k.bat（RADIANCE_QWEN4_TREE=1）; chain 参照：同 yaml 无 tree env：start-chain15-400k.bat。都跑 8098，走 schtasks one-shot。
 - 主机内存：每次起 400K（embedding-placement ram）前要先 trim 所有进程 working set（EmptyWorkingSet，free 8.4→9.7 GB），否则 startup OOM（§412 已记）。
 
