@@ -29,6 +29,9 @@
       （wall 28.7s，prefill 168K tokens 占 26s）→ 不如 8 路，**cap 维持 8**。
 - [ ] **A5 正确性**：多序列下 NIAH / det-check；Strata 的 135168 槽 top-k 窗 bug 单流没载体，
       多流要重看（另 C5）。
+      → §423 初测（ms8 8097）：32K NIAH 8 并发 4/16（顺序对照 3/4；旧 27/27 是另一语料）。
+      8 个同 prompt 并发出 2 个哈希（冷算 vs prefix-cache 命中）；单流冷 vs cache 也差异
+      → **仍开着，待查**（prefix cache restore 改变输出）。
 
 ## B. Prefill · 第二优先（只有一处还没测）
 
@@ -52,8 +55,9 @@
 
 ## C. 稳定性 · 贯穿，不占主序
 
-- [ ] **C1 基线 soak**：100–200 条 400K 请求，采 `/stats`（RSS、kv_util、prefix_evictions、
-      ckpt_refused、in_flight）+ 步时分布，看泄漏/漂移。
+- [x] **C1 基线 soak**：100–200 条 400K 请求，采 `/stats`（RSS、kv_util、prefix_evictions、
+      ckpt_refused、in_flight）+ 步时分布，看泄漏/漂移。→ §421：100/100 成功，tps 中位 225.7、
+      ms/step 17.39、acc 33.0%；kv_util 0.975 恒、evictions 5888 恒、PM +4 MB/100 条 → 无泄漏。
 - [x] **C2 hot-swap soak**：swap → restore 反复 50–100 次，det-check 仍
       `782BD37FD282D7C7`/3821，内存不涨。 → §420：50 cycles×2 全 200/状态正确，每 cycle 中位 97.9 ms；WS 首个 50 发 +77MB、第二个 +0.2MB；det-check 6/6 同哈希。顺带修了 hot_swap 的 state==1→withdrawn 竞态。
 - [x] **C3 坏请求 fuzz**：`/admin/hotswap` 非法 band/domain/row、无快照 restore →
@@ -61,8 +65,11 @@
 - [x] **C4 回归门**：det-check 双臂 6/6 + kbench 417/417 + 400K exp29 pinned 5 发。 → §418（tree9@1.5）：det-check 6/6 782BD37FD282D7C7/3821，kbench 417/417，exp29 5 发 230.1/220.7/229.3/233.6/226.9 中位 229.3 tok/s / 18.00 ms/step / 4.13 tok/step / acc 34.4%。
 - [ ] **C5 观察名单**（现在 N/A，多序列后可能有载体）：Strata top-k 135168 窗 bug、
       KV switch park 65,536 崩溃、llama.cpp hipGraphExecUpdate 泄漏 #35807。
-- [ ] **C6 恢复**：8099 挂了现在只有 schtasks 重启脚本、没有自动 watchdog ——
+- [x] **C6 恢复**：8099 挂了现在只有 schtasks 重启脚本、没有自动 watchdog ——
       要不要加一个（health 轮询 + 脚本重启）。
+      → §422：`watch-radiance-qwen4.ps1` + 计划任务 RadianceWatchdog（每 2 min /health，
+      2 次失败 → stop + 一次性任务 start，300 s 冷却）；实测停后 ~20 s 拉起；
+      做停生产实验前先 Disable-ScheduledTask RadianceWatchdog。
 
 ## 建议顺序
 

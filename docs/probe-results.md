@@ -23413,3 +23413,29 @@ libr4d 的 geometry/约束，libr3d gfx1100 上无对应行，不能外推。
 - 修后 soak（exp63-c2-soak.log 是第二发，第一发输出在会话记录）：50 cycles 全部 200、状态正确；每 cycle 中位 **97.9 ms**（89.5–126.3）。WS 36,290,560 → 113,090,560（+76.8 MB），PM 2,982,006,784 → 2,982,789,120（+0.78 MB）。再跑 50 cycles：全部 200；WS +196,608、PM +24,576 → **没有持续增长**（第一次的 77MB 是首次走 swap 路径的页常驻）。
 - 之后 det-check（exp63-c2-det.log，8000/800/3）：**6/6 同哈希 782BD37FD282D7C7 / 3821 字符**，fixed 中位 424.5 / nonce 416.6 tok/s。
 - 另：第一次"withdrawn"把 host_row 留在 ref_rope；重新 POST restore → 200 回 avx_rope，然后才停引擎重编。生产 8099 = **PID 73904**（11:24:11 起，tree9@1.5）。
+
+## §421 2026-12-28 C1 基线 soak — 400K × 100 条，无泄漏
+
+- 脚本 `exp64-c1-soak.ps1`：warm 1 条（32 token）把 399,933-token prompt 的 prefix 送进 cache，然后 100 条同一 400K prompt（exp29 同款语料 + /tokenize 定尺），max_tokens 128、temperature 0、ignore_eos、reasoning none；每条后读 /stats 与 radiance 进程 WS/PM，写 `exp64-c1-soak.jsonl`。
+- 引擎：生产 8099 tree9@1.5（§417），PID 78228，started 11:06:09；soak 11:28:40–11:32:31。
+- 100/100 成功。100 条：tok/s 中位 **225.7**（190.8–249.7）；ms/step 中位 **17.39**；tok/step 中位 3.9；acc 中位 **33.0%**；cache_n 全程 397,312。
+- 每 10 条均值：tps 首10 219.7 → 末10 227.4；ms/step 18.31 → 17.25；tok/step 4.02 → 3.92；acc 0.33 → 0.33 → 无漂移。
+- 资源：kv_util 恒 0.975；kv_tokens_used 399,360 恒；prefix_evictions 5888 恒（无新增）；ckpt_refused 0；checkpoints_written 210 → 309（~1/条，正常）；PrivateMemorySize 3.202 GB → 3.206 GB（+4 MB / 100 条）。WorkingSet 首10 avg 6.64 GB → 末10 4.74 GB（峰值 6.67 GB，Windows 收缩，不是泄漏）。in_flight 全程 0。
+- 判据结论：400K × 100 条（约 3.9 min wall）无泄漏、无驱逐增长、KV util/ckpt 稳；C1 基线记录完毕，长时（数小时）留给 watchdog/后观察。
+## §422 2026-12-28 C6 自动 watchdog — RadianceWatchdog（每 2 min /health，挂了自己拉起）
+
+- 脚本 `E:\software\radiance-qwen4\watch-radiance-qwen4.ps1`（纯 ASCII；PS5.1 读无 BOM 的 .ps1）。日志 `radiance-watchdog.log`，状态 `radiance-watchdog.state.json`。
+- 计划任务 `RadianceWatchdog`：每 2 min 一次（powershell -NoProfile -ExecutionPolicy Bypass -File …），MultipleInstances IgnoreNew、ExecutionTimeLimit 15 min、StartWhenAvailable、AllowStartIfOnBatteries、DontStopIfGoingOnBatteries。
+- 判定：GET :8099/health → 200 清零（不写日志）；非 200：radiance 进程 age < 90 s（还在加载）→ 等下一轮；有进程且连续 2 次失败 → 先 stop-radiance-qwen4.bat；然后一次性任务 `radiance-watchdog-start`（cmd.exe /c ""E:\software\radiance-qwen4\start-radiance-qwen4.bat" 8099 low detach"）→ Start-ScheduledTask → 删任务；轮询 /health 最多 180 s；300 s 冷却。
+- 实测：健康 → 不写日志；stop-radiance-qwen4.bat 停掉后 Start-ScheduledTask → 11:42:27 restarting → 11:42:46 restarted and healthy（20 s，PID 82404，LastTaskResult 0）。之后 11:53 再经过一次相同的 watchdog 生效（生产 PID 72004，11:53:28，health 200）。
+- 教训：`schtasks /create` 的 /tr 引号在任务上下文里被拆（ERROR: Invalid argument/option - '8099'）→ 改用 ScheduledTasks 模块 Register-ScheduledTask / Start-ScheduledTask 才可靠；一次失败曾让生产断了 ~6 min（11:35–11:41）。
+- 做会停生产的实验之前先 `Disable-ScheduledTask -TaskName RadianceWatchdog`，做完 `Enable-`（否则 2 min 内会把生产拉起来）。
+
+## §423 2026-12-28 A5 多序列正确性初测（ms8, 8097）— NIAH 4/16；prefix cache 命中与冷算输出不同
+
+- 环境：`qwen4-unc.ms8.yaml`（max-num-seqs 8、max-model-len 32768、kv-streaming 262144、kv-host-tokens 264192、num-spec 7、draft-depth adaptive、draft-suffix on、port 8097）。
+- `exp65-a5-correctness.ps1`：语料 E:\software\lcz-cache\topics（4,020,675 chars = 2,351,513 tok → 1.710 chars/tok）；probe「编号：ZK-4827-QM。」、问「问：编号？」（与 niah-test3 同格式）；NIAH 8 并发 × 8 深度（0.05…0.95）× 2 轮 = 16 条 @ target 32000，每条 prompt 唯一 nonce。结果 **4/16 命中**（round1 2/8，round2 2/8），prompt_n 30663–30666、ttft 4.34–4.40 s（首条 11.96 s）、cache_n 0。
+- 顺序对照 `exp66-a5-seq-control.ps1`（同引擎同 32K 同格式，一次一条新 nonce）：50% MISS / 90% HIT / 20% HIT / 80% HIT → **3/4**。旧单流 27/27 用的是另一语料（小说章节）；所以本次两数字不能直接比，并发 4/16 vs 顺序 3/4 是否显著需要更多样本。
+- 确定性：8 个相同 32K prompt 并发 → **2 个不同哈希**：idx0（prompt_n 30667, cache_n 0）D5418E95C6FC61CE len 60；idx1..7（prompt_n 4043, cache_n 26624）48390BEF4D7770AE len 46；之后顺序重发（cache 命中）也是 4839…。
+- 单流复现（非并发）：同一 32K prompt 冷算（prompt_n 30691, cache_n 0，len 49）再命中 cache（prompt_n 4067, cache_n 26624，len 53）→ 文本不同。⇒ 是 **prefix cache restore 改变输出**，不是并发本身。det-check fixed 臂（8K）此前 6/6 同哈希；32K 触发。
+- 结论：**A5 仍开**（不勾）；多序列 NIAH/det 需调查；测完恢复生产 8099（PID 72004，11:53:28），Enable-ScheduledTask RadianceWatchdog。
