@@ -24014,3 +24014,34 @@ E5 的代码留在分支 exp/e2e5-20261228（f753e4d6），已推 origin 分支�
 → 校准两轮 198.6/191.6 vs 基线 219.2/230.8（−9~−13% 中位，acc 同向低）；sib=2 更糟（−35%，acc 20.5%）。**判负：三个开关全关，不启用**（默认 ca=0→旧公式、maxsib=0→旧枚举）。**未做**：PR#12062 的第二步「自适应 T 宽」（上游称收益主要来自砍 verify 行，mean_T 7.98→4.51）；本树 tree_nodes 是 declare 期固定值，要另起设计，未纳入本次。
 
 文件：exp88-tree9base-400k.log、exp88-tree9cal-400k.log、exp88-tree9base-400k-r2.log、exp88-tree9cal-400k-r2.log、exp88-tree9sib2-400k.log（E:\software\radiance-qwen4\）。
+---
+
+## §444 P3 收口：Phoenix1x PR#61 三个 env-gated 核（HC_WRITE_VEC / W2A8_FAST / QSA_COALESCE）移植上机；三项均未见 ≥3%（decode 14.9~16.9 ms/step 对基线 15.67/15.73）；默认关，分支停
+
+2026-12-29 00:41，分支 `exp/p3-phx-20261229`（off main 5ac962f7）。子代理交来的 E:\software\_phx_patch\（REPORT.md、recon.md、verdict-graph.md、adapted\、series-*.patch）已读；三个 patch `git apply --check` 全 0 后在分支上 apply：
+- `series-hc-write-vec.patch`：libr3d/r3dh_hc_bf16.hip + r3dh_hc_read.hip；开关 RADIANCE_R3D_HC_WRITE_VEC（hc_write/hc_enter 的 vec4 路径；gate hc==4 && n%8==0 && row%8==0 && 16B 对齐）与 RADIANCE_R3D_HC_SLICE2048（hc_read chunk 2048，默认关）。
+- `series-w2a8-fast.patch`：libr3d/r3d_gemm_nt_q_w2a8.hip；RADIANCE_R3D_W2A8_FAST（per-chunk barrier 1+3n→n + sA 双缓冲）。
+- `series-qsa-coalesce.patch`：libhalo/halo_qsa_score_bf16.hip（该 .obj 在 libr3d.dll 里）；RADIANCE_HALO_QSA_COALESCE（独立 coalesced mx 核，qf 仍现取；默认 kMxWavesTarget / kMxMinTiles 不动）。
+- 全部默认关=旧行为；graph C1 差异复核=verdict-graph.md（不可搬，已由子代理定案，不出 patch）。
+
+构建：停引擎（watchdog disabled）→ `ninja radiance_home/kernels/libr3d.dll`（00:23:41）→ `rad-kbench --op gemm_nt_q`：**417/417, worst rel_l2 3.442e-03**。
+正确性：三开关全开 det-check（8000 prompt / 800 gen / 3 runs）**6/6 782BD37FD282D7C7 / 3821 chars**；8K decode fixed 526.1 / nonce 520.9 tok/s。
+
+400K exp29 pinned（chain7 生产配置 num-spec 7 / adaptive / suffix on；Size 400000 / Tail 1200 / GenTokens 128 / Runs 5；每臂都重启引擎；ttft 是本次引擎的 cold prefill）：
+
+| 臂 | ttft s | 中位 tok/s | ms/step | tok/step | acc |
+|---|---:|---:|---:|---:|---:|
+| 基线 r1 | 63.6 | 157.1 | 15.67 | 2.46 | 24.6% |
+| 基线 r2 | 71.0 | 156.5 | 15.73 | 2.46 | 24.6% |
+| 三开 r1 | 61.9 | 154.2 | 15.97 | 2.46 | 24.6% |
+| 三开 r2 | 64.2 | 146.0 | 16.86 | 2.46 | 24.6% |
+| HC_WRITE_VEC r1 | 64.3 | 156.4 | 15.74 | 2.46 | 24.6% |
+| W2A8_FAST r1 | 63.8 | 155.7 | 15.81 | 2.46 | 24.6% |
+| QSA_COALESCE r1 | 67.7 | 152.7 | 16.12 | 2.46 | 24.6% |
+
+→ **decode 三项全负/持平**：hc −0.45%、w2a8 −0.9%、qsa −2.9%（ms/step vs 基线 r1 15.67），三开 −1.9/−7.2%。**没有一项过 3% 门**。
+→ 各臂 acceptance/tok-step 与基线逐位相同（24.6% / 2.46）→ 输出与基线同一文本（det 也过）。
+→ prefill（ttft）噪声大：基线 63.6/71.0，三开 61.9/64.2，各单臂 63.8~67.7（qsa 反慢）。仅凭这些样本**不能给任何一项记 ≥3% 收益**；三开两次都比同轮基线小 2.7%/9.6% 但不单调、单臂也不支持，疑为噪声。
+**判定**：三项均默认关（按 house 规则：没到 3% 就不开）；分支 `exp/p3-phx-20261229` 停（不 merge，留档）。`RADIANCE_R3D_HC_SLICE2048` 未上机复测（保留作后续）。
+**未做/后续**：子代理报告里提到 PR#61 还改的 moe_iqr kDotRows 2→4（moe 24% 大靶，无 env 门）等 files 未动，列 backlog。
+重测/复算：exp89-p3all-400k.log、exp89-p3base-400k.log、exp89-p3all-400k-r2.log、exp89-p3base-400k-r2.log、exp89-p3hc-400k.log、exp89-p3w2a8-400k.log、exp89-p3qsa-400k.log（E:\software\radiance-qwen4\）。
