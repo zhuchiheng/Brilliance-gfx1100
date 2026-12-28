@@ -1368,6 +1368,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                               { g.max_tok, m.qsacfg.topk + 1 });
         m.qsaw.nsel  = decl_b(b, nm.f("qsa_nsel"),  RAD_I32, { g.max_tok });
         m.qsaw.sequ  = decl_b(b, nm.f("qsa_sequ"),  RAD_I32, { g.max_tok });
+        /* The sparse tree verify's widened block list: the anchor's topk + 1 entries, then
+         * ceil(rows / ratio) pages for the rows the tree attention reads (qsa_tree_table). */
+        const int64_t tt_w = m.qsacfg.topk + 1 + (g.max_spec + m.qsacfg.ratio - 1) / m.qsacfg.ratio;
+        m.qsaw.tt      = decl_b(b, nm.f("qsa_tree_tbl"), RAD_I32, { 1, tt_w });
+        m.qsaw.tt_used = decl_b(b, nm.f("qsa_tree_len"), RAD_I32, { 1 });
         if (m.qsaw.qk && m.qsaw.stage && m.qsaw.page && m.qsaw.bpos && m.qsaw.nc) {
             /* What store_keys reads and writes is in use behind the attention's launches when a
              * layer's keys are deferred behind them (QsaSide), past the last use the linear order
@@ -1382,7 +1387,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         if (!m.qsaw.qk || !m.qsaw.q || !m.qsaw.stage || !m.qsaw.page ||
             !m.qsaw.bpos || !m.qsaw.nc || !m.qsaw.score || !m.qsaw.sel || !m.qsaw.nsel ||
-            !m.qsaw.sequ)
+            !m.qsaw.sequ || !m.qsaw.tt || !m.qsaw.tt_used)
             return RAD_E_INVAL;
     }
 
@@ -1757,6 +1762,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 lay.attn.qsa_sel      = m.qsaw.sel;
                 lay.attn.qsa_nsel     = m.qsaw.nsel;
                 lay.attn.qsa_sequ     = m.qsaw.sequ;
+                lay.attn.qsa_tt       = m.qsaw.tt;
+                lay.attn.qsa_tt_used  = m.qsaw.tt_used;
+                lay.attn.qsa_tt_width = m.qsacfg.topk + 1 +
+                                        (g.max_spec + m.qsacfg.ratio - 1) / m.qsacfg.ratio;
                 lay.attn.qsa_topk     = m.qsacfg.topk;
                 /* The exactness bound, at or below which a step of several rows a sequence
                  * (prefill, a verify) issues the cheaper dense attention. Plain decode keeps the
@@ -2224,6 +2233,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.mtp.attn.qsa_sel      = m.qsaw.sel;
             m.mtp.attn.qsa_nsel     = m.qsaw.nsel;
             m.mtp.attn.qsa_sequ     = m.qsaw.sequ;
+            m.mtp.attn.qsa_tt       = m.qsaw.tt;
+            m.mtp.attn.qsa_tt_used  = m.qsaw.tt_used;
+            m.mtp.attn.qsa_tt_width = m.qsacfg.topk + 1 +
+                                      (g.max_spec + m.qsacfg.ratio - 1) / m.qsacfg.ratio;
             m.mtp.attn.qsa_topk     = m.qsacfg.topk;
             m.mtp.attn.qsa_exact_to = m.qsacfg.budget + m.qsacfg.ratio - 1;
             /* As the trunk's layers: a round's row is the head's context's last position

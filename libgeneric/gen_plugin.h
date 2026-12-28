@@ -20,6 +20,7 @@ int gen_rad_dflash_markov_greedy_f32(const RadArgs* a, RadStream stream);
 int gen_rad_sample_ngram_ban(const RadArgs* a, RadStream stream);
 int gen_rad_sample_chain(const RadArgs* a, RadStream stream);
 int gen_rad_kv_len_trim(const RadArgs* a, RadStream stream);
+int gen_rad_qsa_tree_table(const RadArgs* a, RadStream stream);
 int gen_rad_ssd_update(const RadArgs* a, RadStream stream);
 int gen_rad_gdn_gated_rmsnorm(const RadArgs* a, RadStream stream);
 int gen_rad_dequant_w4(const RadArgs* a, RadStream stream);
@@ -167,6 +168,7 @@ int gen_shape_dflash_markov(const RadParam* p, int n_p, int operand, RadOpdDesc*
 int gen_shape_dflash_markov_f32(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_sample_chain(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_kv_len_trim(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int gen_shape_qsa_tree_table(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_ssd_update(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_gdn_gated_rmsnorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_dequant_w4(const RadParam* p, int n_p, int operand, RadOpdDesc* out);

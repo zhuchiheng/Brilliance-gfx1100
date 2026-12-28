@@ -111,6 +111,9 @@ static const RadConstraint cMoeGemmIqrGen[] = {
     C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8h"), C_IN("a_group", "128 256"),
 };
 static const RadConstraint cKvLenTrim[] = { C_GE("trim", 0), C_LE("max_seqs", 64) };
+static const RadConstraint cQsaTreeTable[] = {
+    C_GE("rows", 1), C_LE("rows", 64), C_GE("ratio", 1), C_LE("ratio", 64),
+};
 static const RadConstraint cDflashMarkov[] = {
     C_GE("steps", 1), C_DIV("rank", 32), C_LE("rank", 512),
     C_GE("n_vocab", 1), C_IN("dtype", "bf16"),
@@ -553,6 +556,12 @@ ROW_DEV_NOTUNE("kv_len_trim", "kv_len_trim", "misc",
     "at most 64 sequences; the trim is the extent of `tail`",
     "int32 in, int32 out, clamped at zero",
     GEN_PRIO_ONLY, cKvLenTrim, gen_rad_kv_len_trim, nullptr, nullptr, nullptr, gen_shape_kv_len_trim, nullptr),
+
+ROW_DEV_NOTUNE("qsa_tree_table", "qsa_tree_table", "qsa",
+    "the block list of a QSA tree verify: the anchor row's selection, then the pages this step's rows occupy, and the flat length the attention's tree mask uses",
+    "one sequence's anchor row; blocks at least the anchor prefix plus rows/R pages",
+    "i32 sel, nsel, block table, used; i32 out block list and used",
+    GEN_PRIO_ONLY, cQsaTreeTable, gen_rad_qsa_tree_table, nullptr, nullptr, nullptr, gen_shape_qsa_tree_table, nullptr),
 
 ROW_DEV_NOTUNE("dflash_markov_greedy_bf16", "dflash_markov_greedy", "dflash",
     "Full-vocabulary DSpark Markov bias and serial greedy argmax; dependent positions each follow a complete scan of the draft-head vocabulary",

@@ -23252,3 +23252,25 @@ libr4d 的 geometry/约束，libr3d gfx1100 上无对应行，不能外推。
    - 接受路径若行号连续 1..k，下一步状态与 chain verify 完全同构（上面的重算机制）；
    - dflash_tree 的接受路径一般行号不连续（父索引可跳）→ adv_compact 会把 KV 重排成新序，但按行序写出的块键对新序不对。可行修法：**让 dflash_tree 节点编号就是父链前缀连续（DFS 序）**，接受路径=行号连续前缀；或接受后重算受影响块。
 5. 结论：B 的 attention 侧可直接用压缩块表（§410）；状态侧的关键是「行序是否等于接受路径」——要么树节点按父链连续编号（改 dflash_tree），要么 accept 后重算 QSA 状态。均未动手。
+## §412 2026-12-28 08:10 稀疏 QSA tree verify v1：E2E 跑通，但输出不可重复、且比 chain 慢
+
+**做了什么**（分支 exp/tree-verify-20261227；HEAD 45faceda + 本次未提交改动）：
+- `libgeneric/gen_qsa_tree_table.hip` 新 op `qsa_tree_table`（params ratio=4, topk=512, blocks=517）：读 anchor 行 sel [1,513]、nsel [1]、该层 attention 的块表 bt [1,pitch]、used（当前长度=anchor 的 seqused）；写 tt [1,517] i32（anchor 的 n 个 page id ++ 从 bt[V/4+1] 起的块）与 tt_used[1]=V+T。
+- `arch/common/rad_block_attn_gated_q.h`：AttnGatedQ 新增 qsa_tt/qsa_tt_used/qsa_tt_width/op_qsa_tree_table；`tree_sparse = sparse && op_attn_tree && batch->spec_parent && batch->draft_pass==0`；tree_sparse 分支每层先发 qsa_tree_table 再发 attn_paged_tree（q_len 取 max_q_len_decode，16 行，spec_parent mask），并令 gated=false（不走 op_attn_gq）。
+- `arch/qwen4exp_fp8/rad_qsa.h` Wire 增 tt/tt_used；`qwen4exp_fp8.cpp` 声明（tt width = 512+1+(15+3)/4=517）并在主层与 MTP 两处接线。
+- 构建：ninja 通过（既有 tests/pred_draft_test.cpp 'suffix.h' 除外）；r3d_selftest kv_i4r 108 ok / 1 既有 FAIL。
+- spec15 yaml：4096 上下文的配置（spec 15、draft-suffix off、embedding-placement vram）；日志 draft trees asked、a tree of 15 node(s)、attn_paged_tree -> attn_tree_decode_h256_gqa8_rep2_i4r。
+
+**数值**（同 1265-token prompt、400 gen、T=0、ignore_eos）:
+- dense 2032 tree（exp48-tree-short3）：17.2 ms/step、222.9 tok/s、3.85 tok/step、acc 19.0%
+- dense 2032 chain（exp48-chain-short2）：18.5 ms/step、162.6 tok/s、3.01 tok/step、acc 13.6%
+- sparse 4096 tree（exp49-tree-r1..r8）：32.0-38.3 ms/step、85-118 tok/s、2.96-3.88 tok/step、acc 13.2-19.4%
+- sparse 4096 chain（exp49-chain-r1..r3）：26.8（r1 冷）/18.88/18.79 ms/step → 202 tok/s、3.81 tok/step、acc 19.3%
+
+**问题 1：tree 输出不可重复**。chain 5 次（含 profiled 一次）全同一文本 sha 0C4C6E9271/725 字符；tree 8 次出 5 个 hash（长度 743/676/779/728/658）：r1,r4=C99161851C；r2,r5=6D4A892FD8；r3,r6=B93F21F275；r7=FD04E28359；r8=BB8ED04745。greedy 下不应可变 → 树验证路径有 bug（或验收后的状态处理不一致）。未定位。
+
+**问题 2：稀疏 tree 每步比 chain 慢 ~15 ms**（32-38 vs 18.8）而 dense 下 tree 反而快（17.2 vs 18.5）。profile（yaml 的 model 下加 profile-ops: true；--profile-ops 不能直接上命令行——会被当成 YAML 配置）显示 tree 的 attn_paged_tree 10 层 ~1.0 ms/step、qsa_tree_table ~0.45、qsa_score ~0.11、qsa_select ~0.10（profiled 值）；profiled 总值 tree 42.7 vs chain 57.9 ms/step——失真大（chain 的 embed_lookup_q host 14.4 vs tree 4.9 ms/step，page cache 状态），不可据此下结论。
+
+**状态**：8098 上跑着 spec15 引擎（chain，树关）；8099 生产自实验起停着。改动了 8 个文件 + gen_qsa_tree_table.hip（本 commit）。
+
+**下一步**：(1) 先确认 2032 dense tree 的输出是否同样不可重复（是 → 树实现本身，不是我们的稀疏表）；(2) 找那 ~15 ms；(3) 修好后做 400K 对照。

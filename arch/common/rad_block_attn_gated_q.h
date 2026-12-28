@@ -156,6 +156,14 @@ struct AttnGatedQ {
      * library serves it, which the architecture reads as "no trees". */
     bool       tree = false;
     rad_op     op_attn_tree = 0;
+    /* Sparse tree verify over a QSA layer: the widened block list the tree attention reads
+     * (`qsa_tree_table`): the anchor row's selection plus the pages this step's rows occupy.
+     * The buffers are the architecture's (its shared QSA wire); `qsa_tt_width` is the list's
+     * width. 0 where no architecture fills them. */
+    rad_buf    qsa_tt = 0;
+    rad_buf    qsa_tt_used = 0;
+    int64_t    qsa_tt_width = 0;
+    rad_op     op_qsa_tree_table = 0;
     /* kv_store_streamed: the host mirror always, the ring slot when `res` says the block is resident
      * (docs/OPS.md). Zero when no row serves it; a streamed group then fails the step. */
     rad_op     op_kv_stream = 0;
@@ -680,6 +688,28 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
         }
     }
 
+    /* The sparse tree verify's block list (qsa_tree_table), for a QSA layer that was given the
+     * shared buffer (qsa_tt) and a tree. The geometry is the indexer's: kv_block is its ratio and
+     * qsa_topk its selection width. */
+    if (tree && op_attn_tree && qsa_sel && qsa_nsel && qsa_tt && qsa_tt_used &&
+        qsa_tt_width > 0 && rad_op_declared(b, "qsa_tree_table")) {
+        const int64_t thi = std::min<int64_t>(g.max_tok, std::max<int64_t>(1, g.max_spec + 1));
+        op_qsa_tree_table = rad_decl_op(b, "qsa_tree_table",
+                             RAD_PARAMS(RAD_RANGE("rows", 1, thi),
+                                        RAD_INT("ratio", kv_block > 0 ? kv_block : (int64_t)RAD_KV_BLOCK),
+                                        RAD_INT("topk", qsa_topk),
+                                        RAD_INT("blocks", qsa_tt_width)),
+                             RAD_NOWEIGHTS);
+        if (op_qsa_tree_table) {
+            rad_op_reads(b, op_qsa_tree_table, &qsa_sel, 1);
+            rad_op_reads(b, op_qsa_tree_table, &qsa_nsel, 1);
+            rad_op_writes(b, op_qsa_tree_table, &qsa_tt, 1);
+            rad_op_writes(b, op_qsa_tree_table, &qsa_tt_used, 1);
+            rad_op_reads(b, op_attn_tree, &qsa_tt, 1);
+            rad_op_reads(b, op_attn_tree, &qsa_tt_used, 1);
+        }
+    }
+
     /* The resolve belongs here rather than in the indexer: it must follow this layer's store,
      * since a block copied in from the mirror has to carry this step's tokens. Its band is the
      * step's widest launch and its row `qsa_topk + 1` wide, as the attention declares. */
@@ -1162,11 +1192,14 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     const bool    sparse = qsa_sel && qsa_sequ &&
                            (ring_bound || T == batch->n_seq || qsa_exact_to <= 0 ||
                             reach > qsa_exact_to);
-    /* A tree verify step has no sparse form yet: the sparse attention's mask is by row slot
-     * order (seqused), not by spec_parent. Refuse it rather than read a sibling's tokens. */
-    if (sparse && op_attn_tree && batch->spec_parent && batch->draft_pass == 0) {
-        rad_step_fail(c, "a tree verify step has no sparse attention form: its mask is by row "
-                         "slot, not by spec_parent (use a context below qsa_exact_to)");
+    /* A tree verify step on the sparse path (rad_drafter_tree): the anchor row's QSA selection is
+     * widened by the pages this step's rows occupy (`qsa_tree_table`), and attn_paged_tree walks
+     * that list with its spec_parent mask. Needs the tree attention op and the shared tree-table
+     * buffers (`qsa_tt`). */
+    const bool tree_sparse = sparse && op_attn_tree && batch->spec_parent && batch->draft_pass == 0;
+    if (tree_sparse && (!op_qsa_tree_table || !qsa_tt || !qsa_tt_used)) {
+        rad_step_fail(c, "a sparse tree verify needs attn_paged_tree and qsa_tree_table (the "
+                         "widening of the anchor selection)");
         return;
     }
     /* At or below the bound a step of one row a sequence has no selection (qsa_use): the sparse
@@ -1182,7 +1215,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     auto sequ_rows = [&](int64_t off, int64_t rows) {
         return by_table ? praw(used + off, RAD_I32, rows) : brow_slice(qsa_sequ, off, rows, 1);
     };
-    const bool gated = sparse && op_attn_gq;
+    const bool gated = sparse && op_attn_gq && !tree_sparse;
     bool dense_gated = false;
     /* A streamed group's selection, per launch: make the rows' blocks resident and rewrite `sel`
      * as ring slots, after this layer's store (a block copied in from the mirror must carry this
@@ -1227,7 +1260,40 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         if (kvb && kvb->stream) kv_stage_next(c, kv, layer);
         return;
     }
-    if (gated) {
+    if (tree_sparse) {
+        /* One sequence's verify block: the anchor is row 0 (batch.cpp: a0 = n_tok - 1 - n_spec,
+         * which is zero for a verify block of the anchor and its n_spec drafts). Its selection
+         * widens to the pages holding this step's rows; attn_paged_tree masks the rows by
+         * spec_parent over the flat length qsa_tree_table writes. */
+        int64_t D = 0, DT = 0;
+        batch_split(batch, &D, &DT);
+        const int64_t a0 = batch->n_tok - 1 - batch->n_spec;
+        const int32_t qdt = batch->phase == RAD_PHASE_MIXED && batch->max_q_len_decode > 0
+                                ? batch->max_q_len_decode : batch->max_q_len;
+        if (D != 1 || batch->n_seq != 1 || a0 != 0) {
+            rad_step_fail(c, "a sparse tree verify serves one sequence's verify block (anchor row 0)");
+            return;
+        }
+        if (ring_bound) {
+            rad_step_fail(c, "kv streaming: a sparse tree verify on a ring has no resolved block list");
+            return;
+        } else if (kvb && kvb->stream) {
+            (void)kv_stage_layer(c, kv, kvb, layer);
+        }
+        RAD_ISSUE_N(c, op_qsa_tree_table, DT,
+                    brow_slice(qsa_sel, a0, 1, qsa_topk + 1),
+                    brow_slice(qsa_nsel, a0, 1, 1),
+                    praw2(table, RAD_I32, 1, tpitch),
+                    praw(used, RAD_I32, 1),
+                    brow_slice(qsa_tt, 0, 1, qsa_tt_width),
+                    brow_slice(qsa_tt_used, 0, 1, 1));
+        RAD_ISSUE_N(c, op_attn_tree, qdt,
+                    brows(w.q, DT), kv_cache(kv, layer),
+                    brow_slice(qsa_tt, 0, 1, qsa_tt_width),
+                    brow_slice(qsa_tt_used, 0, 1, 1),
+                    RAD_NONE, RAD_NONE, praw(batch->cu_seqlens, RAD_I32, D + 1),
+                    brows(w.attn.x, DT), praw(batch->spec_parent, RAD_I32, DT));
+    } else if (gated) {
         const int64_t chunk = qsa_gq_rows();
         const int64_t qw = g.q_dim(), hd = g.head_dim;
         for (int64_t off = 0; off < T; off += chunk) {
