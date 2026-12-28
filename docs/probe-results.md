@@ -23858,3 +23858,30 @@ max_model_len 409600）；RadianceWatchdog 已 Enable（Ready）。试验期用 
 （checkpoint-slots=2）+ `start-e2c.bat` 绕过 host 内存不足：8.11 GiB free 时生产起得来，
 7.28 GiB 时 OOM（要 ~8.15 GiB + 970 MiB embedding + 6 GiB spare）；EmptyWorkingSet trim 可拉到 ~8.5 GiB。
 新脚本：`exp-e2-logprob.ps1`（top-10 logprobs 抓取，raw string 存盘）、`exp-e2-sens2.ps1`（带 nonce 的 50-token 文本 hash）。
+
+---
+
+## §437 E2 收口：union per-tile（2 行一块）三处修好 → 400K prefill 65.52→62.91 s（−3.98%，n=4/4），det 6/6 782BD37FD282D7C7
+
+2026-12-28 20:10。**修的三处**（libr3d/r3d_attn_decode_h256.hip，g8 union plan pass 3）：
+1. guard nibble：每 tile 的 word 不再照抄 union 的 OR 掩码，写 `(1<<max(c0,c1))-1`（V 守卫按该 tile 两行最大 count）。
+2. 尾垫：tile 页表补齐到 8 页（TILE=32/4）的倍数，否则解 kernel 读到的最后一个 32-key tile 掩码是上一组残留。
+3. t=3（只服务第 7 行）的第二个 nibble 是 union 的 guard 位，必须当 c1=0；否则 live 判定让 tile3 页表长度涨到 union 全量（3591）> stride（1040）→ 越界写 → step 报 out of memory。
+
+**实测**（exp83-e2-400k.ps1，每次唯一 nonce 的 ~400K prompt，e2c 配置 409600 上下文，cache_n=0）：
+
+| 构建 | warm prompt_ms（n=4） | 平均 |
+|---|---|---|
+| baseline HEAD | 65,436.8 / 65,583.6 / 65,552.4 / 65,511.7 | 65,521.1 |
+| E2 | 62,949.8 / 62,881.0 / 62,899.4 / 62,906.8 | 62,909.3 |
+
+→ −2,611.8 ms = **−3.98%**（≥3% 门，余量小）。首个 cold 请求不计（baseline 72.7/92.8；E2 95.5/108.2，机器状态噪声大）。decode 8 token 的 predicted_ms 29.6–30.6 ms（两边相同）：E2 只动 prefill union 路径（单流 decode num_seqs=1<64 不走 union）。
+
+**正确性**：
+- det-check.ps1 -PromptTokens 8000 -GenTokens 800 -Runs 3：fixed+nonce 6/6 → 782BD37FD282D7C7 / 3821 chars。
+- logprobs（同一 14396-token prompt，max_tokens=1，logprobs=10）：baseline e −2.264974e−06，E2 e −7.9869906e−06，union 禁用参考（E2_TEST_NO_UNION）e −5.9604467e−06。三者 tail 排序在 1e−5 量级互有先后（FP 结合序差异，不是判等证据）。
+- **教训**：早先 E2 有错时 det-check 也给 6/6 —— 文字 hash 对 mask 错误不敏感。正确性靠逐 nibble/guard/pad 的推导 + 与 union 禁用参考的 tail 一致性；未做 KL 级分布对比。
+
+**主机内存 OOM 插曲**：修好后连测 2 次成功（95.5/62.95 s）；换回 baseline 再换回 E2 后，同一二进制两次在 84.1/81.5 s 报 `step loop failed with out of memory`（当时 Free 7.8 GB、swap 3.2 GB）。用户 19:55 重启机器（Free 19.1 GB）后 E2 连测 4/4 成功 → 归因主机内存压力（e2c checkpoint-slots=2 已少 1 GiB），不是新越界；**跑 400K 前先确认 Free ≥10 GB**。
+
+**改动**：libr3d/r3d_attn_decode_h256.hip（+85/−14）；分支 exp/e2e5-20261228。
