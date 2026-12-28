@@ -23885,3 +23885,29 @@ max_model_len 409600）；RadianceWatchdog 已 Enable（Ready）。试验期用 
 **主机内存 OOM 插曲**：修好后连测 2 次成功（95.5/62.95 s）；换回 baseline 再换回 E2 后，同一二进制两次在 84.1/81.5 s 报 `step loop failed with out of memory`（当时 Free 7.8 GB、swap 3.2 GB）。用户 19:55 重启机器（Free 19.1 GB）后 E2 连测 4/4 成功 → 归因主机内存压力（e2c checkpoint-slots=2 已少 1 GiB），不是新越界；**跑 400K 前先确认 Free ≥10 GB**。
 
 **改动**：libr3d/r3d_attn_decode_h256.hip（+85/−14）；分支 exp/e2e5-20261228。
+---
+
+## §438 400K decode 的 engine phase 计时（log: debug）：draft 相 0.42–1.44 ms 只是 host 尾，drafter GPU 仍在 collect
+
+2026-12-28 20:42。**动机**：§435 的 drafter-only 账（3.56 ms/step = 8.9% decode）是 profiler 的 per-op 同步放大，想知道真实数。engine 带零成本开关：`t_on = log_level()>=Debug`（core/engine.cpp:2751），每 128 步打一行相位表（:3504-3519）：
+`step decode: 18.75 ms = plan 0.00 begin 0.00 build 0.00 pre 0.00 ranks 0.40 save 0.00 collect 17.91 commit 0.01 draft 0.42 (mean/128)`。
+
+**坑：yaml 的 `log: info` 会覆盖 `RADIANCE_LOG=debug` 环境变量**（start 脚本加 env 无效，必须把 qwen4-unc.dflash2.yaml 的 `log: info` 改成 `log: debug`；副本 `qwen4-unc.dflash2-dbg.yaml` + `start-radiance-dbg.bat`）。
+
+**实测**（exp83-e2-400k.ps1，~400K prompt，chain7 生产配置，同一 radiance.exe）：
+- 600 gen ×2：prompt_ms 64007.7 / 63454.1；predicted_ms 2099.1 / 1588.9。
+- 1400 gen（重起引擎后 fresh）：prompt_ms 64022.4；predicted_ms 6164.8 → /stats steps=533 prefill=196 decode=337 → `step_ns_decode` 6.208 s → 18.42 ms/step 平均。
+- 相位表（纯 decode 的 128 步窗）：
+
+| 步窗 | step ms | plan | ranks | save | collect | commit | draft |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 257–384 | 18.75 | 0.00 | 0.40 | 0.00 | 17.91 | 0.01 | 0.42 |
+| 385–512 | 17.70 | 0.03 | 1.92 | 0.00 | 14.29 | 0.02 | 1.44 |
+
+（前两窗是混合：128 行 prefill 窗 313.68 ms；68 prefill + 60 decode 窗 195.43 ms。）
+
+**解读（关键）**：`draft` 相 = PH_COMMIT（:3420，sched_.commit 之后）到 loop 底（:3505）：只有 `so.early` 的 rad_event_sync(step_end_) 和 finish_block_drafter 的 host 收尾。**drafter 的 GPU passes 在 issue_block_drafter（:3196）里排在 step 之后、mark_step_end 之前进同一条 stream**（注释 :3190-3193「one wait covers the whole step」），`step_end_` 事件（:3742）同时罩住 target 与 drafter passes，时间都落在 collect（17.91/14.29）。→ 相位表只说明 host 侧 draft 尾 ≤1.44 ms，**给不出 drafter 的 GPU 时间，不能拿它判 E5**。
+
+**要定量 E5 的路**：(a) 在 target 最后一次 kernel 后、drafter 第一次 launch 前加第二个 event（临时 instrument）量差；(b) draft-off A/B（num-speculative-tokens: 0）拿 M=1 步 —— 但 verify M=8 比 M=1 贵的部分会混进来，仍要 (a) 才干净。
+
+**库存**：生产 8099 回 chain7（PID 10460，20:40:00 起，max_model_len 409600），RadianceWatchdog Enabled(Ready)。debug 资产：start-radiance-dbg.bat、qwen4-unc.dflash2-dbg.yaml、radiance-dbg.stderr.log、exp85-dbgphase.log。

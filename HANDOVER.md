@@ -12,7 +12,9 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2026-12-28 20:12，§437 后）
+## 0. 当前接手点（2026-12-28 20:42，§438 后）
+
+**§438（2026-12-28 20:42）400K decode phase 计时**（log: debug；yaml 的 log: info 覆盖 RADIANCE_LOG=debug env，必须改 yaml）：纯 decode 128 步窗 18.75 / 17.70 ms = ranks 0.40 / 1.92 + collect 17.91 / 14.29 + draft 0.42 / 1.44。step_end_ 事件把 drafter passes 也罩进去（engine.cpp:3190-3193），drafter 的 GPU 时间仍在 collect → 相位表只量到 host 侧 draft 尾（≤1.44ms），**不能给 E5 定量**；要定量须加第二个 event 或做 draft-off A/B。生产回 8099 chain7（PID 10460），watchdog Ready；debug 资产 start-radiance-dbg.bat / qwen4-unc.dflash2-dbg.yaml。
 
 **§437 最新（2026-12-28 20:12）E2 收口**：union per-tile（2 行一 tile）三修（guard nibble / 尾垫 / t=3 ghost）完成：400K prefill warm **65,521→62,909 ms（−3.98%，n=4+4）**，det-check 6/6 → 782BD37FD282D7C7（3821 chars）。commit 305b12b1 在分支 exp/e2e5-20261228（未 merge main；§436 的 tmp diff 作废）。host 内存 <8 GB 时 400K prefill 会 `step loop failed with out of memory`（重启后 Free 19 GB 全过）→ 跑 400K 前确认 ≥10 GB。生产 8099 已回 dflash2 prod 配置（PID 12124，20:13:43），RadianceWatchdog 已 Enable。**剩余：E5（drafter M=8 GEMM/conv 成组，§435 drafter-only = 8.9% decode）**。
 
