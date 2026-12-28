@@ -23274,3 +23274,14 @@ libr4d 的 geometry/约束，libr3d gfx1100 上无对应行，不能外推。
 **状态**：8098 上跑着 spec15 引擎（chain，树关）；8099 生产自实验起停着。改动了 8 个文件 + gen_qsa_tree_table.hip（本 commit）。
 
 **下一步**：(1) 先确认 2032 dense tree 的输出是否同样不可重复（是 → 树实现本身，不是我们的稀疏表）；(2) 找那 ~15 ms；(3) 修好后做 400K 对照。
+
+## §413 2026-12-28 08:28 稀疏 tree 的 seqused 差一：qsa_tree_table 的 used 应为 v + rows - 1；修后确定性恢复且快于 chain
+
+**根因**：§412 的 qsa_tree_table 写 `out_used[0] = v + rows`（v = anchor 的 qsa_select seqused；在扁平选块表里 anchor 的 key 是 v-1）。attn_paged_tree 的 causal 用 `pos(r) = ctx - qlen + r = used - rows + r`：used = v+rows → pos(r) = v + r，比树行 r 的真实扁平 key（v-1+r）多 1；且 `tbase = ctx - qlen = v`，tmask 第 i 位对应的 key 应自 tbase=v-1 起才对齐 → 掩码整体偏一格：每行看到「多出来的下一行」，最后一行看到 verify block 外的陈旧 slot（随历史变化）→ 输出随运行漂移。
+**修复**：`out_used[0] = v + rows - 1`（libgeneric/gen_qsa_tree_table.hip 一行 + 注释）。
+**修后实测**（4096 yaml / spec15 / branch build，1265-token prompt，400 gen，T=0 ignore_eos）：
+- exp51-tree-r1..r3：3/3 同一文本 sha256 前 16 hex **782B8776A8**（706 chars）；r1 冷 3456 ms，r2/r3 predicted_ms 1744.4/1742.8 → **17.44 ms/step，4.0 tok/step，acc 20.1%（302/1500），228.7 tok/s**。修前（§412）32-38 ms/step、每次 hash 不同。
+- 同配置 chain 复跑（§412 无 profile）：18.79/18.88 ms/step，202 tok/s，3.81 tok/step，acc 19.3% → 修后 sparse tree 快约 7%（17.44 vs 18.8 ms/step）。
+- dense tree @2032 仍确定（§412 后 exp50：3/3 E85D19A3F2C6BD01）。
+**说明**：树步 attention 走 attn_paged_tree（spec_parent 行掩码），QSA indexer 选块仍按 anchor 一行的 qsa_score/qsa_select 做（§410/§411 设计）；chain/branch/accept 未改。
+**状态**：8098 跑 spec15 tree 引擎；8099 生产未起。下一步：400K tree 对照（sparse QSA）→ 报数 → 恢复 8099。

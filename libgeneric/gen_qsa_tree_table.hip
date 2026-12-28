@@ -37,7 +37,10 @@ __global__ __launch_bounds__(256) void qsa_tree_table_kernel(
         const int b = cp + 1 + k;
         out[n + k] = b < pitch ? bt[b] : -1;
     }
-    if (threadIdx.x == 0) out_used[0] = v + rows;
+    /* The flat index of the anchor is v - 1 (qsa_select's seqused for that row is v), so the last
+     * row's own index is v + rows - 2 and the attention's seqused is one less than the token
+     * count: pos(r) = seqused - rows + r = v - 1 + r, the row's index in this list. */
+    if (threadIdx.x == 0) out_used[0] = v + rows - 1;
 }
 
 }  // namespace
