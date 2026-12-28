@@ -23796,3 +23796,19 @@ instrument union plan 的 union 页数（avg/max），再决定杠杆。若 unio
   W = 12288×2048 B + bf16 scale 0.39 MB ≈ 25.55 MB → ≈15.6 GB/s（跨全 run 平均）。decode 段独立 per-call 要切窗，不能拿它与
   「decode GEMM access 435 GB/s」的旧基线直接对比；E4 不作判据。
 - 下一步：E2 的 union 页数仪器（`r3d_attn_decode_h256.hip` g8 union plan）；或 E3（qsa_score 8.2%）。
+## §434 E2 收口 — g8 union 页数实测：均值 1538 页/组（占 7×513 的 43%），读 ~199 GB/s → 不是带宽受限，瓶颈是 union 的掩码计算放大（3.0×，44 TF/s）
+
+2026-12-28 15:52。E2（prefill `attn_paged_gate_had_quant`，13.9% / 6.96 s）加 env-gated 探针：
+`libr3d/r3d_attn_decode_h256.hip` 的 `r3d_g8_union_probe`（`RADIANCE_G8_UNION_PROBE=N`：每 N 次 union launch
+把 sel/seqused 从 device 拷回 host，按组数 distinct 页数，往 stderr 打一行）。用生产 400K chain7 配置发了一个
+399,933 prompt token 的请求（gen 段在约 192/195 个 prefill 块时因 host 内存不足而 `out of memory` 停住 — 与探针
+无关，生产已恢复）。54 个样本（call=32..1728）：rows=2048，G=293 组，sp=513。
+
+- union 页/组：均值 **1537.6**，最小 846.6，最大 2021.7；组内 max 均值 2538；union/row（占 7×512.8）均值 **0.428**（0.24–0.56）。
+- 每 call 的 KV 读：293 组 × 1537.6 页 × 2048 B/页（4 token × 2 kv-head × 256 dim × 0.5 B i4r × 2(K,V)）= **923 MB**。
+  ÷ 4.64 ms/call（§432）= **199 GB/s**（887 流峰 22%）→ 不是带宽的活。
+- union 的掩码计算：每组 7 × 1537.6 = 10763 row-page，而单 row 调用的 7×513 = 3584 → **3.0× 放大**。
+  一次 call 的 QK+PV ≈ 68.8 GFLOP × 3.0 = **206 GFLOP** ÷ 4.64 ms = **44 TF/s**（bf16 峰 ~123 TF 的 36%）。
+- 结论：E2 那个「少读 / 多行共享 block」的共享已经做在 union 里（页数只 row-pair 的 43%，带宽 22% 峰）；
+  瓶颈是 **union 掩码计算的 3× 放大 + 44 TF/s** 的 kernel 效率。下一步要么动 union kernel（按 mask 跳过空页 /
+  按行分 work），要么转 E3（prefill qsa_score 8.2%）。E2 以量化数据收口。

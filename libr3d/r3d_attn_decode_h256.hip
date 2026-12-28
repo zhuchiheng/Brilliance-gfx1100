@@ -12,6 +12,9 @@
 #include <algorithm>
 #include <cmath>
 #include <type_traits>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
 #include "r3dh_launch.h"
 #include "r3dh_args.h"
 #include "r3dh_common.h"
@@ -1690,6 +1693,55 @@ static int decode_launch(const HaloArgs* a, hipStream_t s, const HaloGateQuant* 
     return e == hipSuccess ? 0 : -100 - (int)e;
 }
 
+/* RADIANCE_G8_UNION_PROBE=N: every N-th union launch, copy the rows' block tables back and
+ * report the union's page count (one line on stderr per sample).  A diagnostic only: with the
+ * variable unset this is one cached getenv per launch. */
+static void r3d_g8_union_probe(const HaloArgs* a, long long rows, long long G, int sp) {
+    static const int every = [] {
+        const char* e = std::getenv("RADIANCE_G8_UNION_PROBE");
+        return e ? std::atoi(e) : 0;
+    }();
+    if (every <= 0) return;
+    static long long calls = 0;
+    if ((++calls % every) != 0) return;
+    std::vector<int> sel((size_t)(rows * sp)), su((size_t)rows);
+    if (hipMemcpy(sel.data(), a->block_table, sel.size() * sizeof(int),
+                  hipMemcpyDeviceToHost) != hipSuccess) return;
+    if (hipMemcpy(su.data(), a->seqused_k, su.size() * sizeof(int),
+                  hipMemcpyDeviceToHost) != hipSuccess) return;
+    std::vector<int> dist((size_t)G), all;
+    long long rowp = 0;
+    for (long long g = 0; g < G; ++g) {
+        all.clear();
+        for (int r = 0; r < kR3dG8UnionR; ++r) {
+            const long long row = g * kR3dG8UnionR + r;
+            if (row >= rows) break;
+            const int c = su[(size_t)row];
+            const int n = c > 0 ? std::min((c + 3) / 4, sp) : 0;
+            rowp += n;
+            for (int j = 0; j < n; ++j) {
+                const int pg = sel[(size_t)row * sp + j];
+                if (pg >= 0) all.push_back(pg);
+            }
+        }
+        std::sort(all.begin(), all.end());
+        all.erase(std::unique(all.begin(), all.end()), all.end());
+        dist[(size_t)g] = (int)all.size();
+    }
+    long long sum = 0;
+    int mn = dist[0], mx = dist[0];
+    for (int v : dist) { sum += v; mn = std::min(mn, v); mx = std::max(mx, v); }
+    std::vector<int> ds = dist;
+    std::sort(ds.begin(), ds.end());
+    fprintf(stderr,
+            "[g8union] call=%lld rows=%lld G=%lld sp=%d union: avg=%.1f min=%d p50=%d p90=%d max=%d"
+            " | row pages avg=%.1f | union/row=%.2f\n",
+            calls, rows, G, sp, (double)sum / (double)G, mn, ds[(size_t)(ds.size() / 2)],
+            ds[(size_t)((ds.size() * 9) / 10)], mx,
+            (double)rowp / (double)rows, (double)sum / (double)(rowp ? rowp : 1));
+    fflush(stderr);
+}
+
 /* QSA sparse prefill, the gqa8 / 4-token-page form: seven rows over the union of their selected
  * pages, then the ordinary gated merge with `fs` giving every row its one partial.  Returns 1
  * when the launch is not a union shape, so the caller keeps the per-row decode. */
@@ -1707,6 +1759,7 @@ static int r3d_g8_union_launch(const HaloArgs* a, long long scratch_bytes, hipSt
     const long long rows = a->num_seqs;
     const long long G = (rows + kR3dG8UnionR - 1) / kR3dG8UnionR;
     const int up = (kR3dG8UnionR * a->max_blocks + 7) & ~7;
+    r3d_g8_union_probe(a, rows, G, a->max_blocks);
     const long long part = rows * a->q_heads * (256 * 2 + 8);
     const long long off = (part + 255) & ~255LL;
     if (!a->scratch || off + r3d_g8_union_plan(nullptr, rows, up).bytes > scratch_bytes)
