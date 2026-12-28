@@ -23752,3 +23752,26 @@ Staggered-K（pitch 2048，rot＝每行起始 16B 列轮转）：TPR1 1→473.2 
 4. 还在读 row-major 的只剩 libhalo 的 bf16 m16 批（49M MAC，约 gemm_nt_q 的 3%）：若以后回头，TPR8 的 +22% 可当线索，今天不动。
 
 **判决**：E1 判负归档（不实现）。2 KB pitch 的修法（pad / stagger K）在我们的存储布局下不适用。资产 `stride_probe.hip` / `.exe` / `stride_probe.out{,2,3}.txt`。下一步 E2（prefill attention，§427 最大非 GEMM 桶 13.9%）或 E3（QSA 11.7%）。
+
+---
+
+## §432 E2 起手：prefill `attn_paged_gate_had_quant` 是 QSA sparse top-513 读（~470 GB/s / 15 TFLOP/s，带宽受限）
+
+2026-12-28 15:30。§427 的 prefill 13.9%（6,957.4 ms，w4–w23）不是 dense attention：几何
+`q_len=1 head_dim=256 gqa=8 causal=1 window=0 n_head=16 block_size=4 max_seqs=2048 max_ctx=409600 q_dtype=bf16 kv_dtype=i4r group=128 act=sigmoid`
+就是 §409 的 QSA sparse gated 行：prefill 的 2048-token chunk 里每一行 token 各算一条 q_len=1 序列，
+带自己的 sel（513 块 ≈ 2052 token）和 sequ（§409 的 su 公式）。
+
+证据（`exp76-tree9-profile.stderr.log`，按 `per-op timing, rank 0.` 切 33 段，w1..w24）：
+- 每 window 的 attn 增量是平的：w5..w24 313–385 ms（均值 ~348）；w4 累计 1059.5 ms 含 w1–3；
+  w25 后停（decode 换 op）。若 dense causal 应二次增长（w24 应 ~w1 的 50 倍），实测 1.15×
+  → 每行只看固定的 ~2052-token 预算（top-512 块 + 自身 partial 页）。
+- 9 个 layer 实例（#1293 #1003 #1148 #133 #858 #568 #713 #423 #278）；calls 共 1728（w4–w24）
+  = 每 window 72 = 8 步 × 9 → 每 layer 每 step 1 个 call（chunk 2048 行）。平均 **4.64 ms/call**。
+- 算术（每 call）：2048 行 × 2052 keys × 16 头 × 256 dim；QK+AV = 4 FLOP/element
+  → 68.8 GFLOP / 4.64 ms = **14.8 TFLOP/s**（bf16 峰 ~123 TF 的 12%）。
+  KV 读：2052 token × 2 kv-head × 256 × 0.5 B（i4r）× 2(K,V) ≈ 1.05 MB/行 → 2.15 GB/call
+  → **464 GB/s**（887 GB/s 实测流峰 → ~52%）。→ **带宽受限、约在半峰**（未扣 L2 命中与解包）。
+- prefill 24 window 的 attn 累计 8016.9 ms。E2 的杠杆是「少读 / 多行共享同一 block 的 KV」，
+  不是简单 tile 调参。下一步：读 `attn_decode_ghq_h256_gqa8_i4r` gfx11 kernel 的 block 读法，
+  评估「同 block 供多行复用」是否可行；若不可行转 E3（qsa_score 8.2%）。
