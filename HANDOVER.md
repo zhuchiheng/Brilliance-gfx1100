@@ -12,7 +12,9 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2026-12-28 20:53，§439 后）
+## 0. 当前接手点（2026-12-28 21:35，§440 后）
+
+**§440 最新（2026-12-28 21:35）E5 判负**：drafter conv 融合行上 libr3d（`halo_dflash_conv_fused.hip` → `dflash_conv_had_quant_i8g` + `dflash_conv_add_rmsnorm`，libr3d 三文件 +79 行）→ 400K chain7 A/B（exp29，5 发）：15.67→15.63 ms/step = **+0.26% tok/s**（<3% 门）→ 判负；det-check 6/6 `782BD37FD282D7C7`。profile drafter 3.56→3.35 ms/step（8.94→8.3%）。日志 exp87-e5ab-{with,base}.log。**E2+E5 目标收口：E2（§437 −3.98% prefill，commit 1702464d 起）已 cherry-pick 进 main；E5 代码只留在分支 `exp/e2e5-20261228`（f753e4d6），不进 main。**
 
 **§439（2026-12-28 20:52）400K decode drafter GPU = 1.82 ms/step（10.9%）**：临时 step_mid_ event（PH_SAVE 后、issue_block_drafter 前 record；step_end_ sync 后 elapsed）→ 三个纯 decode 窗 16.64/16.69/16.68 ms，drafter GPU 1.82/1.81/1.83；窗外混合窗 2.25/1.88。§435 的 3.56 是 profiler 放大 1.96×。E5 打折 drafter 30% = +3.3% tok/s。instrument 已 checkout 回滚。
 
