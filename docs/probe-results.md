@@ -23572,3 +23572,43 @@ qsa_score 随窗口涨（~0 → 334 ms/窗 末段）；w24 是 transition，w25.
 - 口径：profile-ops 每 call 附加同步 → 小 op 的 µs/call 显著膨胀（例：router 63 µs/call，§381 真实 ~1.3 µs）。份额仅作择向；绝对值不能当真实耗时。
 
 **决定**：先看 tree GDN op 与 QSA prefill 两个候选；未写结论前不动生产。
+
+## §428 2026-12-28 晚 DSH 真实会话 A/B：tree9@1.5 在真实工作负载里是负收益（exp77a/b）
+
+**为什么**：用户拿来公司侧 token-monitor 导出（`token-monitor-dsh-export-20261228-132909_013019.json`，`detail` 里 `provider=homelab`、`model=qwen4-unc` 共 135 条：12-25 有 113 条，12-28 13:xx 有 22 条），要拿真实会话输入复核 tree9@1.5 到底赚不赚。本机有 DSH 会话历史，可造出真实 prompt 做受控 A/B。
+
+**方法**（`exp77-dsh-ab.ps1` + `exp77-dsh-replay.py`，prompt 在 `_dsh_replay_prompts.json`）：
+- 从本机会话（`~/.dsh/sessions/**/session.v4.jsonl.zstd`，多帧 zstd）挑 6 条真实 assistant 文本前缀：zh-mixed 775c / zh-code 889c / en 900c / en2 504c / zh-code2 845c / zh-long 773c → /tokenize 326/484/321/168/351/340 tokens。
+- `/v1/completions`：`max_tokens 1500`、`temperature 0`、`ignore_eos`。每条都生成满 1500 token（覆盖 900–2000 长输出区）。
+- 两臂：**chain7** = `qwen4-unc.dflash2.yaml.pre-tree9`（num-spec 7、draft-depth adaptive、draft-suffix on）；**tree9@1.5** = 生产 yaml（num-spec 9、fixed、suffix off、`RADIANCE_QWEN4_TREE=1`、`TEMP=1.5`）。
+- 2 个独立 run（a 14:16–14:21，b 14:26–14:32），每个 run 2 轮，臂序交替：r1 chain7→tree9；r2 tree9→chain7。每轮 StopEngine → TrimHost → 起臂 → warmup 1 发 → 6 条。共 4 个同轮成对。
+- 结果 json：`exp77[a/b]-{chain7,tree9}-r{1,2}.json`；日志 `exp77-ab.log` / `exp77b-ab.log`。
+
+**结果：成对 tok/s = tree9 / chain7（4 对的几何均值）**
+
+| prompt（输入 tok） | chain tok/step | tree tok/step | tree/chain tps 几何均值 | 4 个比值 |
+|---|---:|---:|---:|---|
+| zh-mixed (326) | 3.39 | 3.50 | **0.874** | .804/.934/.800/.972 |
+| zh-code (484) | 3.04 | 3.25 | **0.996** | .890/1.242/.883/1.008 |
+| en (321) | 7.11 | 4.30 | **0.493** | .423/.576/.430/.564 |
+| en2 (168) | 5.95 | 4.89 | **0.712** | .639/.816/.638/.771 |
+| zh-code2 (351) | 2.82 | 3.35 | **1.107** | .974/1.367/1.007/1.122 |
+| zh-long (340) | 4.93 | 3.89 | **0.724** | .673/.803/.678/.751 |
+| **全 24 对** | | | **0.791** | |
+
+- 只有 zh-code / zh-code2 两脉 tree9 赢（zh-code2 平均 +11%），其余 4 脉明显输（en −51%、en2 −29%、zh-long −28%、zh-mixed −13%）；24 对里 4 对赢。
+- **tok/step** 是主因：en 在 chain7 下 7.11 tok/step（接受率 87.3%），tree9 仅 4.30（36.6%）；en2 5.95→4.89；zh-long 4.93→3.89。接受率高的 prompt，7 个 chain token 已吃满，9 节点树反被摊薄（同样 8 行 block pass，15 宽的 tree 只到 4.30）。tree 能赢的 zh-code2 是 chain 接受率低（26.3%）的 prompt，0.2 的每步成本换来 +19% token/step。
+- **ms/step**：同轮里 tree 通常只比 chain 贵 0.6–1 ms（b r2：zh-code 15.84 vs 14.97、en 16.00 vs 14.92；a r1：19.25→23.08 这个大差值同轮 chain 也慢 12%）——不是 kernel 慢，是接受结构输了。
+
+**同轮内的「快/慢态」**：两次 run 的绝对值都出现了整臂级 ±20–30% 的漂移（a r1 两臂都慢：chain 约 158–180、tree 140–145；a r2/b r2 都快：chain 190–225、tree 177–218；b r1 又慢）。**但同一轮内的 tree/chain 比值在两态里稳定（如 .80/.93/.80/.97；.89/1.24/.88/1.01）**。所以看同轮成对，别跨轮比绝对值。power plan 已查是高性能（`powercfg` 高性能、PROCTHROTTLEMIN=100），原因未明。**以后做 A/B 必须同轮成对**。
+
+**公司侧（token-monitor，`_tokenmon_stats2.txt` 由 `_tokenmon_analyze2.py` 算出）**：
+- 口径：`tok/s = output_tokens / duration_ms × 1000`（duration_ms 是首 token 之后的时间；若当总时长减 ttft 会算出 500–1100 tok/s 的荒谬值，已剔除）。
+- **12-25（chain7 时代，n=113）**：中位 163.9（p25 150.4 / p75 196.1）；out 300–700 n=40 → 167.0；900–2000 n=6 → 160.9；700–900 n=9 → 164.7。
+- **12-28 10:44 后（tree9@1.5，n=22，全在 13:xx）**：中位 **142.7**（−13%）；out 300–700 n=5 → 130.2；900–2000 n=1 → 124.4；1500–2500 n=3 → 131.4。唯一的 249 tok/s 样本是 out=617（对应我们 13:14 看到的 `out=617 dur=2478 ttft=2037`）。
+- 上下文（input+cache_read）中位 50.8k（12-25）→ 36.7k（12-28），>=8k 全覆盖。按 ctx 分层，12-25：<30k 196.1 (n=21)、30–60k 159.5 (n=44)、60–100k 165.1 (n=40)、>100k 158.6 (n=5)；12-28：30–60k 142.7 (n=18)、60–100k 131.4 (n=3)。**同容量段里 tree9 也低 10–20%**。
+- 12-25 vs 12-28 不是受控实验（天数、样本量不同）——只是方向性的旁证；与家里 A/B（−21%）方向一致。
+
+**结论**：真实 DSH 负载上 tree9@1.5 **是负收益**（家中 −21% 几何均值；公司侧 −13% 中位）。此前 exp59 的 +5.6% 只在 400K 单流、接受率 ~36% 的低接受场景成立；日常上下文（本机 DSH ~300 token，公司 ~30–100K）里 chain 的接受率高得多，tree 的宽度优势反成成本。**改动只在长上下文（且低接受）时才值得**。
+**对策**：生产 8099 回退 chain7 配置（`qwen4-unc.dflash2.yaml.pre-tree9` / `start-radiance-qwen4.bat.pre-tree9` 已备份），tree 代码留在 main；400K 低接受场景想用再 `copy /y` 回 tree 版本 + `RADIANCE_QWEN4_TREE=1 RADIANCE_QWEN4_TREE_TEMP=1.5`。
+**后续可选**：按上下文/接受率自适应选择 tree 宽度（没做）。
