@@ -23827,3 +23827,34 @@ total 319 ms，含 `dflash` 权重路径的 op 28.5 ms → **3.56 ms/step = 8.94
 无单项 ≥3%；要拿就必须成组做（Pyroclast §429 那批：register-direct f_mul_bf16 / coalesce-fuse sx / MC=16 draft_mul / DSPLIT=12）。
 下一步（若继续 E5）：看 DFlash2 drafter 的 M=8 GEMM 走哪条 row / 能不能整组砍 us；或回 union kernel。
 **§435 门禁**（探针代码入库后、生产 8099 chain7）：det-check 6/6 → 782BD37FD282D7C7 / 3821 chars（fixed 中位 527.9，nonce 526.2）；`rad-kbench --op gemm_nt_q` → 417/417，worst rel_l2 = 3.442e-03。docs 与 HANDOVER 已 push（dc2b2cf1 + 本段）。
+## §436 E2 union 2-row tile：400K prefill 67.2 s vs 70.6–71.7 s（~5%），但正确性验证爆雷（文本 hash 全盲；logprobs：shift==zero≠baseline）→ 回退
+
+2026-12-28 18:20。**未 commit 的 E2 diff 存 `E:\software\radiance-qwen4\e2-work-20261228.diff`**（23496 B）。
+改动位置 `libr3d/r3d_attn_decode_h256.hip` 的 g8 union（prefill `attn_paged_gate_had_quant`，q_len=1 per-row）：
+§434 的 7 行一组 union 页表 + 掩码 nibble → 每 2 行一个 tile（4 tile/组）的第三 pass：`l2/m2`
+per-tile 页表，`u.num_seqs=4G, u.q_len=2, cu2, max_blocks=kR3dG8UnionUp2, umask=pl.m2`，
+mask 取 `(word>>(8t))&0xFF`（2 nibble 对 2 行）。目标：去掉 3× 掩码计算放大。
+
+**测量**（exp83-e2-400k.log）：after1 cold 126.1 s（400530 tok），after2 **67.2 s** / 400528 tok（8 gen）
+vs 基线 §427 70.6 s / §401 71.7 s → ~5–6% prefill；单次，且 **正确性未过，不采信为收益**。
+
+**正确性（本轮最大教训）**
+- det-check 6/6 → `782BD37FD282D7C7`（3821 chars）过了。但**这个门禁对 mask 改动完全无鉴别力**：
+  把 mask 写成 0（全部屏蔽）、错 shift、甚至把 union 整条禁用（`E2_TEST_NO_UNION`）都给出同一文字
+  `1F7E456569F20B7D`（nonce prompt，prompt_n=14396，50 token，temp 0，ignore_eos）。
+- logprobs（`/v1/completions`，`logprobs=10`，max_tokens=1，同一 14396-token prompt）才敏感：
+  - 基线 HEAD，fresh prefill：`e -2.264974e-06`，top2 `E -13.7018`，`c -15.3049`。
+  - E2 shift：`e -2.203937e-04`，top2 `" e" -10.1498`，`"-e" -10.2516`。
+  - E2 zero-mask：**与 shift 完全相同**（16 位全部相同）。
+  - 同一基线 engine 重发同请求（前缀缓存命中 prompt_n=2108 / cache_n=12288）：`e -3.4093e-05`、`E -12.1098` →
+    **缓存/分块路径本身就改浮点值，logprobs 也必须同条件（fresh、同 cache 状态）才可比。**
+- 结论：shift==zero → E2 build 里 mask 没起作用（或走不到 mask 分支）；E2 ≠ 基线。
+  **E2 正确性不成立，回退**：`git checkout -- libr3d/r3d_attn_decode_h256.hip`，工作树回 HEAD（6790661c）。
+- 待查：E2 的 `u.q_len=2` union 路径为什么 mask 不生效（`um` 指针 / `max_blocks` / `qrow` / cosel？）；
+  下轮用 `[e2h]` 读回 per-tile m2 + 观察实际读到的 mask 值。文件 `e2-work-20261228.diff` 可重放。
+
+**库存状态**：生产 8099 已回 chain7 / HEAD（PID 84164，18:17:23 起，checkpoint-slots 32，
+max_model_len 409600）；RadianceWatchdog 已 Enable（Ready）。试验期用 `qwen4-unc.e2c.yaml`
+（checkpoint-slots=2）+ `start-e2c.bat` 绕过 host 内存不足：8.11 GiB free 时生产起得来，
+7.28 GiB 时 OOM（要 ~8.15 GiB + 970 MiB embedding + 6 GiB spare）；EmptyWorkingSet trim 可拉到 ~8.5 GiB。
+新脚本：`exp-e2-logprob.ps1`（top-10 logprobs 抓取，raw string 存盘）、`exp-e2-sens2.ps1`（带 nonce 的 50-token 文本 hash）。
