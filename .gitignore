@@ -22,6 +22,7 @@ deploy/windows-launchers/probe/dual_stream.exe
 deploy/windows-launchers/probe/launch_overhead.exe
 # DFlash2 experiment scratch
 *.pre-append
+*.pre-pd
 deploy/windows-launchers/probe/i8v_probe.exe
 deploy/windows-launchers/probe/launch_floor.exe
 # rebuilt probes whose sources are already tracked (same rule as the block above)
