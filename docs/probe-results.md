@@ -24143,3 +24143,25 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 **归口判定**：**无一必须移植**。rowprefetch 批处理 = 唯一缺的上游代码但低价值（watch：等我们上 disk tier / ngram 表大于 RAM 时再取）。DSpark/plasm PR/llama.cpp 全部 N/A 或参照。开放队列维持 §445：**下一个可执行 = #2 n-gram 补全**（AdaSpark Table7：Qwen3 accepted 的 25–45%，greed 22%）；其后 P2 drafter 换装（tokspur/agentic）、P4 greedy-argmax SIMD（ik #3344 ~330 µs/token @148k 词表）。
 
 **状态**：main HEAD 795aafef 已推 origin；生产 8099 = chain7 PID 18836（07:17:48 起），watchdog Ready；det gate 782BD37FD282D7C7/3821；kbench 417/417。goal-10f6a688 收口。
+
+## §448 2026-12-29 10:35 §445 #2 n-gram 补全（goal-4c24b3e3）：host 侧 fill 做完实测撞「设备 token 通道」墙，未跑 A/B，已回退（判据未验）
+
+**想法**（§445 #2，AdaSpark §3.3）：DFlash2 tree9@1.5 verify 的 9 个 drafter 节点后再接 K 个 prompt-lookup 命中节点，复用 §416 的树（parents 自指）——verify 行数 10 → 11，每步多 accept。
+
+**做了**（12 文件；diff 存档 E:\software\radiance-qwen4\ngram-fill-attempt-20261229.diff；已 git checkout -- . 回 main d2fd93e3）：
+- core/sched/scheduler.{h,cpp}：`Scheduler::ngram_fill(uint64_t id, int32_t* out, int depth)`（NgramIndex::propose 复用，spec_ngram_min 2 / max 4，LookupGate::kLongMatch）。
+- core/engine.cpp issue_ahead：`expect_draft(seq, block_steps + tree_ngram_)`；core/engine_draft.cpp finish_block_drafter：基础 d/S.par 复制后 ngram_fill 追加 K 个 fill token（fill_par[j]=j），`set_draft(seq, fill_tok, row_nodes+K, fill_par)`（K=RADIANCE_QWEN4_NGRAM，engine_bringup 读 env，1..8）。
+- arch/common/rad_block_attn_gated_q.h：attn_paged_tree / qsa_tree_table 的 thi 上界由 max_spec+1 放宽到 min(16, max_spec+1+8)（q_len ≤16 kernel 约束）。
+- core/sched/advance_impl.h ADV_TRUNK：新分支 staged_tree（n>1 && S.ntree < n-1 && par[k]==-1 && par[k+1]>=0）读 host-staged parent 表、不覆盖 token。
+
+**两个卡点**（det-check 8000/800，tree9ngram1）：
+1. band：`rad_issue: op 'qsa_tree_table' {ratio=4 topk=512 blocks=516} at rows=11 falls outside every band of the op's bucket table` → thi 从 max_spec+1=10 放宽到 18 → 立刻撞 `attn_paged_tree ... q_len <= 16, have 18` → thi 封顶 16。
+2. parity：`drafter 'dflash2': the card accepted 2 draft(s) ... and the host 4`。
+   - staging 的 token 平面全是 0：token_at 的 ctx_len = np+no+n_draft → i−np−no = nd+j ≥ nd → 0（DBG stage：ctx=8106 no=5 tok=0×10 par=-1 0 0 0 0 0 1 0 1 0 9）。
+   - verify 的 token 只来自 device StepSlot：ADV_BTAKE 在 issue_block_drafter（1466 行）由 block drafter 的 proposals 写出 S.tok / S.par；ADV_TRUNK（下次 verify）在 issue_ahead（engine.cpp:3248 → 2140）里、还在 collect_step(3284) / commit(3422) / finish_block_drafter(3468) 之前发出。
+   - 结论：finish_block_drafter 里算出的 fill token 无法进入已发出的 verify。要 fill 须走设备通道（改 drafter proposal / BTAKE 输入或 drafter 的树生成）。关 issued-ahead 亦不可（engine.cpp:2722：tree 只接受 issued-ahead verify）。
+   - host 改 StepSlot 也不能用（verify 已在飞）；staged token 平面保留 0 反而让卡端 token 全 0。
+
+**回退/恢复**：git checkout -- .（main d2fd93e3 干净）；重建 bin/radiance.exe + 76 arch dll（E:\software\radiance-qwen4\build_revert_ngram.bat，exit 0；radiance.exe 10:33:55、qwen4exp_fp8.dll 10:34:00）；生产 8099 = chain7（PID 11492，10:35:08 起），max_model_len 409600，watchdog Ready。
+
+**判据**：未跑 A/B（实现未过 det-check）→ 未证收益。**下一步**（若继续 #2）：n-gram fill 必须做进设备侧（drafter proposal / BTAKE）；或回 §445 队列（#3 depth/utility pruning、P4 greedy argmax SIMD）。

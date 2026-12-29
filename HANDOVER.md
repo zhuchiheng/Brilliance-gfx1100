@@ -1,6 +1,6 @@
 # HANDOVER — Radiance/Brilliance gfx1100 + Qwen4-35B-A3B
 
-截至 2026-12-28 晚。git main 已推 origin（**E2 已 merge，见 §441**）。docs/probe-results.md 到 **§447**（§447 社区扫描第二轮归口「无一必须移植」+ §446 自适应宽度判负 + §445 论文扫描排序 + §444 P3 收口 + §443 P1 校准判负（§402 B2/B3 prefill chunk 大小 2048/4096/8192 判负 + §401 B1 真冷 400K prefill op profile + §400 多序列 A4 cap 试验判负（12 路归不了本）+ §399 多序列 A 线（A1 smoke + A3 阶梯） + §398 hot-swap 积木粒度（per band/domain/row + 快照 restore）+ §397 hot-swap kernel 上线（引擎热换 kernel，不重启）+ §396 hot-swap 评估 + §395 离线静态门禁落地（plasm amdgpu.py --strict，libr3d 116 obj 全过）+ 含 F 收口实测 + C3-1 判负 + Crimson 源码彻查双探针 + MTP drafter A/B 判负 + 残差② AHEAD 移植判负 + §389 B v2 源码核证 + §390/§391 t4036 对账与 2.13.0 判决 + §392 plasm 全仓调研归口 + §393 head screen 探针判负 + §394 三项可行性核对全关 → 单流 decode 收线）。
+截至 2026-12-29 上午。git main 已推 origin（**E2 已 merge，见 §441**）。docs/probe-results.md 到 **§448**（§448 n-gram 补全撞设备 token 通道墙回退 + §447 社区扫描第二轮归口「无一必须移植」+ §446 自适应宽度判负 + §445 论文扫描排序 + §444 P3 收口 + §443 P1 校准判负（§402 B2/B3 prefill chunk 大小 2048/4096/8192 判负 + §401 B1 真冷 400K prefill op profile + §400 多序列 A4 cap 试验判负（12 路归不了本）+ §399 多序列 A 线（A1 smoke + A3 阶梯） + §398 hot-swap 积木粒度（per band/domain/row + 快照 restore）+ §397 hot-swap kernel 上线（引擎热换 kernel，不重启）+ §396 hot-swap 评估 + §395 离线静态门禁落地（plasm amdgpu.py --strict，libr3d 116 obj 全过）+ 含 F 收口实测 + C3-1 判负 + Crimson 源码彻查双探针 + MTP drafter A/B 判负 + 残差② AHEAD 移植判负 + §389 B v2 源码核证 + §390/§391 t4036 对账与 2.13.0 判决 + §392 plasm 全仓调研归口 + §393 head screen 探针判负 + §394 三项可行性核对全关 → 单流 decode 收线）。
 **下一阶段 TODO（prefill / 多序列吞吐 / 稳定性）= `docs/TODO.md`**（2026-12-27 用户 m09698 定）。
 本文是**入口**：现状、开放队列、怎么跑、坑在哪。唯一事实源仍是 `docs/probe-results.md`（§1–§400）
 与 `AGENTS.md`（工作约定/铁律）。先读 AGENTS.md，再读本文件，再按需跳 §。（§1–§400）
@@ -12,7 +12,8 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2026-12-29 08:35，§447 后）
+## 0. 当前接手点（2026-12-29 10:37，§448 后）
+**§448（2026-12-29 10:35）§445 #2 n-gram 补全（goal-4c24b3e3）— 未跑 A/B，撞「设备 token 通道」墙，已回退**：host 侧 Scheduler::ngram_fill + finish_block_drafter 追加 K 个 fill 节点（set_draft）+ ADV_TRUNK staged_tree 分支 + thi 放宽到 16（q_len≤16 上限）。det-check 8000/800 parity 失配：verify 的 token 只来自 device StepSlot（ADV_BTAKE 在 issue_block_drafter 写），而 next verify 的 ADV_TRUNK 在 issue_ahead（早于 collect_step/commit/finish_block_drafter）就已发出；host-staged token 平面本来就是 0。要 fill 必须做进设备侧 proposal/BTAKE 或 drafter 树生成；关 issued-ahead 被 engine.cpp:2722 拒绝。diff 存 E:\software\radiance-qwen4\ngram-fill-attempt-20261229.diff（12 文件）；main d2fd93e3 干净，radiance.exe+76 DLL 已按 main 重建；生产 8099 chain7 PID 11492，max_model_len 409600，watchdog Ready。下一步：想继续 #2 需设备侧；否则回 §445 队列（#3 depth/utility pruning、P4 greedy argmax SIMD）。
 **§447（2026-12-29 08:32）社区扫描第二轮归口（goal-10f6a688）**：上游 1448c21d（DSpark depth modes = deepseek41-only；rowprefetch Windows 批处理 = 我们缺的唯一上游代码，但只服务 disk-tier，全驻留生产无收益 → watch；ckpt_draft_win_ chain-only；qwen4 rows i4fp8 走 ktq 不需要）；plasm #157/#158/#159/#162/#174 全 gfx950 asm（#162 Qwen4 one-persistent-kernel 1193–3428 tok/s = 方向参照）；strata 12-25 后零 commit；llama.cpp disk moe cache / swa-full / sycl gdn 全 N/A；fork-a935 停 12-14。**无一必须移植**；队列维持 §445 #2 n-gram。详见 docs §447。
 
 
