@@ -24314,3 +24314,44 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 - **立项评估更新（待用户拍板）**：WETAP 全形态（kernel 内 joint score：深度项 f_lp − λ·l/steps 可加近似 + expand() 顺手算熵导宽度）**建议立项**，理由：①形状敏感性巨大（chain 单杆在 3–7 间摆 ±20%），离散 env 已扫到顶（c6=196），连续评分面才有剩余空间；②奇偶交替谜恰恰说明缺原则性评分面。风险如实：非单调曲线警告「单调深度 sweep」可能无增益，λ 扫必须按形状而非按深度参数化；且 n_spec_per_depth 需要新 hook（medium kernel 改动，非零编译）。
 - 现场：yaml/bat restore（n_spec 15/TEMP 1.25/无 CHAIN）；生产 11116 ok。日志 chain-fine.log / chain-c46b.log + h2h-{arm}-r{N}.log。作废脚本 chain-c46.ps1 保留作反面教材。
 
+
+## §455 2026-12-29 23:43 WETAP 深度项 λ sweep + H2H：λ∈{0.1,0.2,0.3} 轮胜 11/13 对 λ=0（pooled median +0.6..+3.0%，d02 最稳）— 方向正向、幅度小；λ≥0.6 有害（−7% / −33%）
+
+**触发**：m05311 用户「（原话已脱敏）」= 批准 WETAP 全形态立项；第一步做 §453/§454 建议的 depth_bonus（WETAP §4.2 Score 的加法近似）。
+
+**改动**（fork `exp/wetag-20261229` 工作树，本 § commit 一起入库；7 文件 +55/−17）：
+- 新 op 参数 `depth_bonus`（abi/rad_op_schemas.h kRadSp_48 `RAD_SP_FO("depth_bonus")`）→ `Dflash2::Config.tree_depth_bonus` / `Dflash2MetaOpts.tree_depth_bonus` → `dflash_decl_tree(... int64_t chain_nodes, double depth_bonus, ...)` 声明 `RAD_F64("depth_bonus")`（arch/common/rad_block_dflash2.h、rad_block_dflash_common.h、plugin/ktq/.../rad_block_dflash2_ktq.h 同步）→ `arch/qwen4exp_fp8/qwen4exp_fp8.cpp` 读 env `RADIANCE_QWEN4_TREE_DBONUS`（缺省 0）。
+- kernel（libgeneric/gen_dflash_tree_bf16.hip:149）：frontier 名次 = `lp + lam * (l+1) / steps`（l+1 = 节点深度，steps 归一）；`lam != 0.0f ? f_lp[f] + lam * (float)(f_l[f] + 1) * inv_steps : f_lp[f]`；tie 仍按 f 升序。libref/ref_quant.cpp 同式（float 顺序一致）。
+- chain 固定前缀轮（j ≤ chain_prefix）只有一个父的候选，同 l → λ 不能改序：两旋钮正交（本轮全部固定 CHAIN=6）。
+- 构建：先 stop 引擎（否则 lld-link 写 bin\radiance.exe 被占 EBUSY），再 `. E:\software\_brilliance_probe\win\env.ps1` + `ninja -C build-win\hip radiance_home/kernels/{libgeneric,libref,libr3d,libavx}.dll radiance_home/architectures/{qwen4exp_fp8,qwen4_ktq}.dll` → exit 0（23:01–23:02 六 DLL 全更新）。rad-kbench `--op dflash_tree` 无 oracle 用例 → 正确性靠 det-check + 文本：新构建恢复生产后 det-check 6/6 全中 `782BD37FD282D7C7`（3821 chars，3 fixed + 3 nonce 同 hash；fixed 518.5 / nonce 510.8 tok/s）→ 与旧 gate 同（λ 缺省 0 无行为变化）。
+
+**Sweep（wetap-sweep-1229.ps1，23:03–23:22，8098，tree9@1.5，CHAIN=6，400K，每臂 2 轮×3 次，顺序 asc 再 desc；日志 wetap-sweep.log + wetap-d*-r*.log）**：
+
+| λ | r1 | r2 | round-median | ms/step | tok/step | acc |
+|---|---|---|---|---|---|---|
+| 0 (d0) | 197.5 | 205.0 | 201.3 | 17.35–18.52 | 3.56–3.66 | 28.4–29.5% |
+| 0.1 (d01) | 206.2 | 197.3 | 201.8 | 17.53–17.74 | 3.46–3.66 | 27.0–29.2% |
+| 0.3 (d03) | 204.2 | 207.4 | 205.8 | 18.15–19.00 | 3.76–3.88 | 30.7–32.0% |
+| 0.6 (d06) | 176.0 | 204.1 | 190.1 | 18.44–19.66 | 3.46–3.76 | 27.0–30.7% |
+| 1.0 (d10) | 134.2 | 141.7 | 138.0 | 18.07–19.88 | 2.56–2.67 | 17.3–18.5% |
+
+- λ=0 parity：d0（197.5/205.0）≒ 构建前 c6 锚 196.1（9 轮）→ 新构建无回归。
+- λ 大 → acc 与 tok/step 双降：d10 acc 18.5/17.3%（vs d0 28.4–29.5%），tok/step 2.56–2.67（vs 3.56–3.66）；d06 一轮 27.0% 一轮 30.7% 波动大。λ=1 时深度加分（l+1）/steps ≤ 1/9≈0.111 乘 λ=1 = 0.111 足以盖过 lp 差 → 树被拉成偏深但低概率的链，接受率崩。
+
+**H2H（wetap-h2h-1229.ps1，23:22–23:42，4 臂 × 3 轮 × 3 次 = 12 槽，循环排位 (0,1,2,3)/(1,2,3,0)/(2,3,0,1)；日志 wetap-h2h.log + wh2h-*.log）**：
+
+| round | d0 | d01 | d02 (0.2, 新点) | d03 |
+|---|---|---|---|---|
+| 1 | 202.1 | 204.7 | 213.0 | 195.2 |
+| 2 | 208.9 | 211.2 | 210.2 | 218.0 |
+| 3 | 205.1 | 225.5 | 211.2 | 229.1 |
+| round-median | 205.1 | 211.2 | 211.2 | 218.0 |
+| vs d0 | — | +3.0% | +3.0% | +6.3% |
+| 轮胜 vs 同轮 d0 | — | 3/3 | 3/3 | 2/3 |
+
+- d02 三轮 213.0/210.2/211.2 极稳（acc 30.4/29.2/29.5%，tok/step 3.76/3.66/3.66）；d03 三轮 195.2/218.0/229.1 波动大（acc 29.5/31.6/33.3%）。
+- **合并 5 轮（d0/d01/d03 = sweep 2 + h2h 3；d02 仅 h2h 3 轮）**：d0 中位 205.0 / 均 203.7；d01 206.2 / 209.0（+0.6% med，+2.6% mean）；d02 211.2 / 211.5（+3.0%）；d03 207.4 / 210.8（+1.2% med，+3.5% mean）；d06 190.1（−7.3%）；d10 138.0（−32.7%）。
+- 同轮对上 d0：d01 4/5 胜，d03 4/5 胜，d02 3/3 胜 → 合计 **11/13**；d06 0/2、d10 0/2。
+- **判定**：λ 小正值方向正向（轮胜 11/13 + H2H 全臂轮胜），但幅度小（pooled median +0.6..+3.0%），远小于 λ 大时的伤；峰在 0.1–0.3 平台，**d02=0.2 最稳**。d06/d10 判负。这是概率-深度联合分（WETAP §4.2）的加法近似，不是论文的 min–max 归一化 p̃ + 四阶段 repair + 熵导宽度全形态。
+- 现场：脚本 finally 23:42:42 恢复生产 8099（PID 32344，新构建），yaml/bat 已复原（n_spec 15 / TEMP 1.25 / 无 CHAIN/DBONUS 行）；health ok；det-check 6/6 `782BD37FD282D7C7` ✔。8098 无残留。
+- 状态：`exp/wetag-20261229` 未 merge；默认 λ=0（不设 env 时行为字节不变）；要收益需 env `RADIANCE_QWEN4_TREE_DBONUS=0.2` + `RADIANCE_QWEN4_TREE_CHAIN=6`，仅在 400K 单流 tree9@1.5 测得。下一步（未做）：WETAP 全形态（归一化评分 + S1–S4 repair + 熵导宽度，medium kernel 改动）；或把 depth_bonus 默认为 0.2 + chain 6 做生产化评估。

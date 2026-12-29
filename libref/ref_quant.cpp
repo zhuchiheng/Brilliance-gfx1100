@@ -1231,6 +1231,10 @@ int ref_dflash_tree(const RadArgs* a, RadStream) {
     RAD_REF_TRY(dflash_cand_setup(a, true, &C));
     const float temp = p_f32(a, "temp", 1.0f);
     if (!(temp > 0.0f)) return RAD_E_SHAPE;
+    /* λ (WETAP depth term): rank the frontier by lp + λ·(l+1)/steps; 0 is plain best-first.
+     * Mirrors gen_dflash_tree_bf16.hip; ties keep the earliest pushed, so both knobs are
+     * order-compatible. The chain prefix, like the kernel's, is engine-side selection only. */
+    const float depth_bonus = p_f32(a, "depth_bonus", 0.0f);
 
     REF_PAR_FOR(C.M * C.N * C.K * C.R)
     for (int64_t m = 0; m < C.M; ++m) {
@@ -1270,9 +1274,16 @@ int ref_dflash_tree(const RadArgs* a, RadStream) {
         expand(0);
         for (int64_t j = 1; j <= C.N; ++j) {
             int64_t best = -1;
-            for (size_t f = 0; f < front.size(); ++f)
-                if (!front[f].taken && (best < 0 || front[f].lp > front[(size_t)best].lp))
-                    best = (int64_t)f;
+            const float inv_steps = C.steps > 0 ? 1.0f / (float)C.steps : 0.0f;
+            auto key = [&](size_t f) {
+                return depth_bonus != 0.0f
+                           ? front[f].lp + depth_bonus * (float)(front[f].l + 1) * inv_steps
+                           : front[f].lp;
+            };
+            for (size_t f = 0; f < front.size(); ++f) {
+                if (front[f].taken) continue;
+                if (best < 0 || key(f) > key((size_t)best)) best = (int64_t)f;
+            }
             if (best < 0) {
                 sel.push_back({ C.steps, 0, (int64_t)sel.size() - 1, -INFINITY });
             } else {

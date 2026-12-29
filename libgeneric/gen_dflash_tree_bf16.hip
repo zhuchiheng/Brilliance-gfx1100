@@ -16,6 +16,11 @@
 //
 // The same latency-kernel shape as the walk: `nodes` expansions of K dot products of R each, and a
 // reduction over a frontier of at most nodes * K entries per round, all in LDS.
+//
+// `depth_bonus` (λ): each round ranks the frontier by lp + λ·(l+1)/steps instead of lp alone —
+// WETAP's depth term (arXiv 2511.00606 §4.2 Score_v = α·p̃ + (1−α)·l, additive approximation).
+// λ = 0 is the plain best-first tree. Under a chain prefix the forced rounds are single-parent,
+// so every candidate shares l and λ cannot reorder them: the two knobs are orthogonal.
 #include <hip/hip_runtime.h>
 #include "gen_dflash_conv_body.h"   // gen_bf2f, gen_u16
 #include "gen_chain.h"
@@ -39,7 +44,8 @@ __device__ __forceinline__ void gen_dflash_tree_body(
     const gen_u16* __restrict__ hp, const int* __restrict__ anchor,
     const gen_u16* __restrict__ pred, const gen_u16* __restrict__ succ,
     int* __restrict__ tok_out, int* __restrict__ par_out, int steps, int K, int R, int V, int N,
-    float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride, int chain_prefix)
+    float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride, int chain_prefix,
+    float lam)
 {
   const int s    = blockIdx.x;
   const int tid  = threadIdx.x;
@@ -137,9 +143,10 @@ __device__ __forceinline__ void gen_dflash_tree_body(
     float best = -INFINITY;
     int   bix  = -1;
     const int nf = n_front;
+    const float inv_steps = 1.0f / (float)steps;
     for (int f = tid; f < nf; f += DTR_THREADS) {
       if (chain && f_par[f] != j - 1) continue;
-      const float v = f_lp[f];
+      const float v = lam != 0.0f ? f_lp[f] + lam * (float)(f_l[f] + 1) * inv_steps : f_lp[f];
       if (v > best) { best = v; bix = f; }      // ascending f: the first of equals stays
     }
     for (int d = DTR_WAVE / 2; d > 0; d >>= 1) {
@@ -180,19 +187,21 @@ __global__ __launch_bounds__(DTR_THREADS) void gen_dflash_tree_kernel(
     const gen_u16* __restrict__ hp, const int* __restrict__ anchor,
     const gen_u16* __restrict__ pred, const gen_u16* __restrict__ succ,
     int* __restrict__ tok, int* __restrict__ par, int steps, int K, int R, int V, int N,
-    float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride, int chain_prefix) {
+    float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride, int chain_prefix,
+    float lam) {
   gen_dflash_tree_body(cand, unary, hp, anchor, pred, succ, tok, par, steps, K, R, V, N, inv_temp,
-                       cand_ld, hp_ld, out_ld, anchor_stride, chain_prefix);
+                       cand_ld, hp_ld, out_ld, anchor_stride, chain_prefix, lam);
 }
 __global__ __launch_bounds__(DTR_THREADS) void r4dchain_dflash_tree(
     const int* __restrict__ cand, const float* __restrict__ unary,
     const gen_u16* __restrict__ hp, const int* __restrict__ anchor,
     const gen_u16* __restrict__ pred, const gen_u16* __restrict__ succ,
     int* __restrict__ tok, int* __restrict__ par, int steps, int K, int R, int V, int N,
-    float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride, int chain_prefix) {
+    float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride, int chain_prefix,
+    float lam) {
   gen_chain_wait();
   gen_dflash_tree_body(cand, unary, hp, anchor, pred, succ, tok, par, steps, K, R, V, N, inv_temp,
-                       cand_ld, hp_ld, out_ld, anchor_stride, chain_prefix);
+                       cand_ld, hp_ld, out_ld, anchor_stride, chain_prefix, lam);
   gen_chain_done();
 }
 
@@ -228,6 +237,8 @@ extern "C" int gen_rad_dflash_tree(const RadArgs* a, RadStream st) {
      * best), the rest of the tree is best-first over what is left. 0 is the plain tree. */
     const long long cn    = gen_geti_or(a, "chain_nodes", 0);
     const int       cpre  = (int)(cn < 0 ? 0 : cn > N ? N : cn);
+    /* λ: the frontier ranks by lp + λ·(l+1)/steps. 0 is the plain best-first tree. */
+    const float     lam   = (float)rad_args_getf_or(a, "depth_bonus", 0.0);
     /* M from the output plane, as dflash_select: the parameter is the band's bound. */
     if (tok->rank != 2 || par->rank != 2) return GEN_NO(RAD_E_SHAPE);
     const long long M = tok->shape[0];
@@ -261,6 +272,6 @@ extern "C" int gen_rad_dflash_tree(const RadArgs* a, RadStream st) {
                        (const gen_u16*)pr->data, (const gen_u16*)sc->data,
                        (int*)tok->data, (int*)par->data, (int)steps, (int)K, (int)R, (int)V, (int)N,
                        (float)(1.0 / temp), (int)cand_ld, (int)hp_ld, (int)out_ld, (int)astr,
-                       cpre);
+                       cpre, lam);
     return GEN_RAW((int)hipGetLastError());
 }
