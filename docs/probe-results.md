@@ -24211,3 +24211,61 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 - 18:42:44 生产恢复：PID 16720（radiance.exe，chain7），health ok，watchdog Ready。
 
 **状态**：main 收本节；分支 exp/ngram-fill-v3-20261229 = f17d8af9（未 merge）；exp/ngram-fill-20261229 保留。§445 #2 三连否（§448 未过 det → §449 +3.25% 未达 → §450 无增益）→ 建议回 §445 队列（#3 / P4）。
+## §451 2026-12-29 20:15 社区扫描第三轮（goal-44b815bc）：P4 解封（ik #3344 已 merge）、P1 拿到现成校准常数（Strata #12062）、C1 判负被上游解释（launch-bound）、FLy/DSpine2/LEND 三篇对口论文
+
+**范围**（用户 m04240「（原话已脱敏）」，12-29 ~19:45–20:15）：4 个只读子代理并行（scan-strata / scan-llamacpp / scan-samecard / scan-community）+ 主代理归口核验；锚点 §447（12-29 08:32）/§449/§450。GitHub API core 限额 0（reset ~20:07），search 10/min；web_search 504×3，reddit/DDG/Bing 全挂 → 社区面靠直接 fetch（HF API / arXiv API / GitHub atom / rocm.blogs.amd.com）。
+
+**上游 adamczhang/Brilliance**：12-28 后零新 commit（1448c21d 仍 HEAD）；fork-a935 windows-gfx1100 12-18 后零新 → N-A。
+
+**Strata v0.2.45**（tag 233fe3b3d = engine/control 0.1.97，12-29；锚后 344 引擎 commit，hy4flash 路径 91 + qwen4/core 路径 ~197 + app/tools 141；ngram 零提及、HIP argmax/SIMD 零 → P4 仍是我们独占）：
+- Release headline：「Qwen4 生成最高 +49%（RTX 4090 @128K +77%、R9700 +55%、Strix Halo PP +38%）、100% lossless speculative drafting parity、18+ GPU 零环境变量 OOTB」——无 gfx1100 数字。
+- **PR #12062 OPEN = P1 现成材料**（stuchapin909，活动至 12-29 05:57 UTC）：calibrated DFlash-2 Tree-16 selector——tau=1.5 / beta0=0.5 / beta_deep=0.5 / gamma=1.0（旧基线 tau=1.0/beta=1.0 近乎常数 T=8）+ 自适应 T 调色板 {2,3,4,6,8,12,16} + depth-keyed GPU exp-race tree verify。RTX 3090 Win11：math +19.4%、long_4k +26.5%、tool_1 +41.1%、json_2 +6.2%；接受率 prose 0.14→0.41 / code 0.38→0.63 / structured 0.44→0.74 / math 0.64→0.83 / long_4k 0.47→0.77；PP 554→620。**第一步 = 查 selector 代码是 q4_lite 专属还是可复用到我们路径**。#12041 = Glimmer 变体（同一工作）；#12102 = Glimmer HIP cached prompt tails 一致性（app 层）。
+- **962c0f2e5**（12-22，qwen4 spec+program，opt-in）：Block-3 chaining + 可调 EV/suffix 门（STRATA_SPEC_BLOCK3、B2/B3_EV_GAIN 默认 1.02、SFX_TAIL_MIN_MATCH clamp 2..16 默认 8）→ #3 depth/utility pruning 的现成旋钮。
+- **e1c047ce7**（12-28，CUDA hy4flash）「smart drafting」= match-length 成本定价宽度：C6 digit0_id shadow codec（数字/JSON/diff）、C11 wide_verify（mlen≥10/结构化≥8 → 全量 raw_k，~0.5 ms/tok）、backoff_cap = min(hw_k_cap, ssd_active?1:3)、CostLearner verify_costs.estimate → **P1 step-2 自适应 T 宽度的政策材料**（kernel 是 CUDA 的，搬政策不搬代码）。
+- **f01cc2d9f**（12-27）HIP graphs default-ON：`def_graph = HY4_CUDA ? !vf_block : true`（原 `: false`），env HY4_CUDA_GRAPH/HY4_HIP_GRAPH，注释「WDDM + ROCm safe with cg_cap_oom fallback」；曾因 42 层 MoE 图 hipGraphInstantiate 首捕获 80–150 ms 而关。**解释了我们 §C1 判负而非反驳**：他们的收益 = verify/dev-chain 路径的 launch-overhead 消除，我们 C1 测的是 device 侧串行化 → **C1 判负维持，重新定性为 launch-bound 收益**。
+- c876993b1（#11654）gfx1100 MTP batched prefill 崩溃修复（STRATA_MTP_BATCH_F16=0 decline + hipblasSgemm 回退）→ **归口核验 N-A**：我们 fork 全库 grep 零 hipblas/rocblas（prefill 走自研 rad_* kernel；libr3d/r3d_rows.cpp:3365 = r3d_gemm_f16_nt_m16.hip 自研 F16 NT gemm）→ 引擎内部修复，留一行模式参照（F16 批量 GEMM 崩 → decline 回 f32）。
+- a41fffffb TTM/cgroup pin 封顶（Linux-only：MemAvailable + cgroup memory.stat + ttm pages_limit，4GiB headroom，非 CUDA 0.50×RAM/14GiB；Windows 分支 0.45×RAM 规则不动）→ P5 参照（我们 Win 机器 no-op）。
+- 90eb2a8d4 DFlash2 draft vocab 全量保留（R9700 cap 49152→0；砍 vocab 损 ~5pt 日语接受率、挡住 DF-05 head 与 MTP 共享）→ vocab-cap 教训参照。
+- 63a59b2a0 greedy token-exact repeating-series + advancing-counter wide drafter（draft_copy.hpp +1318，opt-in 0-ULP）→ P2 候选。
+- f3e4f21b3 hy4flash(hip) AMD review findings（TTM-aware pin budget 70%/12GiB、host-expert arena ≤2GiB 分块锁页、GPU_PINNED_MIN_XFER_SIZE=1e6、GPU Top-K + parallel FP32 bitonic-sort dev_chain、spin_us→20000）→ P5 模式参照。3cce6b084/c059f7070 的 WMMA/sdot4-verify 全在 hy4flash 路径 → N-A。
+- 其余 qwen4 路径候选（登记）：2d4830589 AMD HIP issues 关闭集、724a7791b kv-resident/coop sync + gr_parity、493481bd0 QSA selector 修复集、9603e773a BF16 KV 模板化（gfx1151 VGPR spill）、f90b0d333 DF2_OVERLAP_CTX、513c633fe 动态 QSA select stride、afc468308 Q8 HC ssp4 order lock、9ca896b78 sampler chaining/MMVQ_WIDE_EXACT、d0045e8b9 CpuMoeMissPool、5489e2e2d spec verify 期间保留 CPU experts、72632dd5c Q8_0 dense 原地打包 ≤20GiB。
+
+**ik_llama.cpp**（陷阱：默认分支 = main 不是 master；HEAD fe68c89a3e，pushed 12-29T11:53Z）：
+- **#3344 greedy-argmax SIMD → MERGED 12-27T11:58Z**（eukhlg 作者，ikawrakow 08:01Z 评论 → 11:57Z approve；3 commits +32/−3；此后零跟进修复）→ **P4 门禁解除**：移植源 = main @ 8de58eeb9f，bit-exact，~330 µs/token @148k/248k vocab ≈ 我们 step 的 ~2%；16 个新 commit 无一触碰 → 干净窗口。**队列里最便宜的直接收益**。
+- #3342 MERGED（CUDA 用 pinned host experts 的设备地址）→ P5 自查项上游已解。
+- a542e96c6b dsv4 multi-stream batches（#3301）→ 参照；4502d8ede3 共享缓存 gather + LID top-k 驻缓存 owner（#3361）→ 参照（与 DSpark-LID 线同调）；399d3f55cc 小批量按类型选 MMVQ/MMQ（#3384）→ 参照。其余 QSA/iqk/AVX-512/server/jinja → N-A。
+
+**llama.cpp master**：12-29 8 个新 commit，0 触 hip/qwen/dflash/gfx 路径 → N-A。4855beff5 K-EXAONE MTP（#36005）= 参照：MTP 作为 draft-head graph 契约（LLAMA_CONTEXT_TYPE_MTP → LLM_GRAPH_TYPE_DECODER_MTP，22 个模型已在用；最近 Qwen4 类似物 qwen4exp.cpp:400；无树/置信度新东西）→ 与 §387 MTP 历史互证。PR #35096 LiteTree drafting + CPU tree verify（Nemotron-H）OPEN 未 merge → watch（我们的 tree-head 契约仍未上游）；#35769 HIP KV 行 padding DRAFT（gfx1150/1151）→ N-A。
+
+**Pyroclast v0.6.3–0.6.5**（origin/main ef7dcf3；本地 main 3cc55e1 陈旧）：
+- **efa39a0（12-28）DRAFTS 3→5**（src/qwen4/graph.rs:126；VT=6 = 1 真 + 5 猜寄存器帽；越过 3 的门 = 联合概率 `all > 0.35`，src/engine.rs:3050；spill-test 改 flash_group(kv) 启动）。同机类实测（RX 7900 XTX + 9950X3D + ROCm 10.2）：Qwen4 4-bit writes 287.2→305.6 tok/s（+6%）、reads +9–11%、首 token 125→105 ms；3-bit +8%、Unbound +4%。同 bench 也记功 2-waves/group KV look-up + 跳过空专家词 → **候选：同卡证据「深度 3→5 + 0.35 门」值 +4–8%，直接喂 #3 depth/utility 与 P2**；他们的早停门与我们 tree 阈值同类。
+- 2fcd736/88de8c7（12-29，RDNA4）：gfx1201 有 1536 VGPR/SIMD，p_mix 207/214 regs（7 waves）→ `amdgpu_waves_per_eu(8,8)` 帽 ≤192（`#if defined(__GFX12__)`，kernels/prelude.h:23–28）→ 8 waves，Qwen4 IQ3_XXS 8K prefill 3425→3517 tok/s；gfx1100/gfx1030 代码不动 → **候选：审计我们 gfx1100 prefill GEMM 寄存器数，若 >~192 且 occupancy 受限，同样帽是便宜实验**。
+- 8108e49/76a292a（Muse）：prefetch 下一 tile 数字与当前乘法重叠 + 混合格式砍寄存器让第 6 wave 塞进（+1–4% bit-identical）；decode coalescing/Parts/QKGV InPair/ATTN_W6 occupancy/j_flash 0-spill/DPP RoPE → prefill + P5 rowprefetch watch。
+- 14df966/2551b23：CPU i-quants 专家 +25%（sign-shift 替代查表、4 索引同读、24-piece 分发）+ thin-LTO（252→67 µs/expert，5800X3D AVX2）→ N-A（我们专家全 GPU）。
+- Qwen4 tok/s 参考（7900 XTX，0.6.3 BetterBench）：writes 4-bit 305.6 / 3-bit 323.8 / Unbound 311.1；0.6.5 自家 bench UD-Q4_K_XL writes 337.3、reads 8,155@16K——与我们 185–230 不同量化/上下文/spec 方案，勿盲追差距。
+
+**plasm b356bc9**（#144，gfx1151 Muse Glimmer 1.5）：GEMM residency caps——decode/verify GEMM 故意多要 LDS（MG_DOT_LDS 65536 vs 实用 5120；MG_B16_CAP_LDS/MG_PF_CAP_LDS）压每 CU 常驻 WG 数；8060S APU 上 39936 行 GU GEMM 全行在飞 = ~半带宽，k_q4k_dot B=1 1.52→0.72 ms（2.1×）；端到端 decode 6.6→13.4 tok/s（无 dflash）/ 24→31（DFlash-2）。另 k_q4k_dot（Q4_K×Q8_1，B≤4/32，每行一 lane，与 b16/pf float32 顺序 bit-identical）+ k_gqa_dsk_s1（split-KV F16 decode attention，256 位置 chunk 按序 merge）→ **候选但不救我们 decode**：gfx1100 M≤8 是 instruction/bandwidth-bound（~170/887 GB/s，§385）非 contention-bound；参照价值 = bit-identical 顺序 + 每行一 lane 标量设计。PR #116/#173/#174(draft)/#162(gfx950) 全 open，零 merged。
+
+**Crimson**（tag v0.3.1 = 5e87712；tag 后引擎侧仍有货）：a4f1e88（12-28）dual 512K Q8 contexts + 严格 KV 清扫（#33，1M-token 实验路径；room.rs/prefill sweep/spec reservations）；2c8d047 R9700/gfx1201 budget-aware V7 prefill + **opt-in PF_PLE_READAHEAD=1**（IQ4_NL n-gram 表页缺页预取抢在 CPU 读之前，救冷首请求）→ 候选喂 P5 rowprefetch watch；PR#18 CLOSED 未 merge（被 a4f1e88 取代）、issue#33 CLOSED。
+
+**Nibbler**：--ngram-ssd **早已覆盖**（probe-results.md:22130/22177/22207–22209，判「低优先/最自包含可移植/判据不足」；kReaders=32/O_DIRECT/4KiB page cache 已记）；6d07670+9b0d2e1 pins/cudaHostRegister 覆盖于 :21508/:21510。0.4.11–0.4.16 = README/BENCHMARKS/installer churn + 0.4.15 Windows code-page guard + 0.4.16 PORTING.md（「无 portability layer——一模型一芯片」；engine_api.h 接缝）→ 参照（插件布局文档结构）。零新引擎 kernel。
+
+**Strata-rdna3**：40aeb2f..v2.0.2 = 3 个 README commit（末条谢双 7900 XTX 捐赠者）；12-29 的 94dec46c/2e2de3a3/b634f8bf 全在 serve/frontend.py、server.py、dsml.py + tests = tool-call 鲁棒性 → N-A。
+
+**hipfire / qwen4-radeon-500-tok-sec / rdna3-fusions**：零新。**rocm-systems**：develop 头 = rocprofiler-systems/clr/rocprof-sys 修复；hip-version_10.4.63630（edd3abd548）= TheRock ref pin 标记（10.4.63410→63630 连续数日），非 ROCm release；最新 release 仍 therock-10.2（11-06）→ N-A/watch，10.4 列车在途（TheRock ref 3feb215）。
+
+**社区/权重/论文**：lcz.cc = 相机三脚架 SEO 站，/t4257 → nginx 404 → lcz 帖子本轮未决（搜索恢复后重试）。HF：atrezonator/Qwen4-35B-A3B-Dflash2（12-29 08:25 UTC 全新，0 下载，watch）；icefog72 IQ3_XXS-MTP-DFlash2-Basalt（≤3-bit 下 MTP head 与 DFlash2 共存）→ 候选；KyokoTanaami Universal-Qwen4-DFlash2（5 likes）、dari-ai/Qwen4-35B-A3B-DFlash2-Agent（12-09，≥2 下游 finetune 的基座）→ P2 候选；willc0de4food Radiance-IQ5R-V4-DFlash2（12-28 更新，同引擎族）→ 值得 diff；unsloth v0.1.943-beta（12-28）Dynamic v3.5 Qwen4 GGUF（Terminal-Bench 4.1 最强、12–16GB NVIDIA 长 prompt 1.3–1.7×；AMD = RX 9060 XT 训练 ~2× + 半显存）→ 量化选项候选。RadixArk/Qwen 官方：无 DFlash3、无 MTP v2、无 Qwen4 继任 → N-A。
+- **FLy 2511.22972**（ICLR'26，v3 2026-04-29；ROCm 博客 12-15）：training-free 宽松验证 = entropy-level gate（当前 token 允许多解还是近确定）+ token-level deferred window（区分真错与措辞不同语义对）；>99% 目标模型精度、Llama-3.1-70B/405B 平均 2.81×/5.07×、OOD 超 EAGLE-3 1.62×；博客数字：对调优 DFlash2/DFlash/DSpark +2–18% 且增益随草稿深度增长（k=8: τ +17%），已上游 vLLM → **must-port 候选：只改验证规则、零新权重、我们 tree9@1.5 深度正是其有利区**。（注：论文 v1 = 2025-11-28、博客 12-15，均早于 §442 锚但此前未覆盖——grep 确认 probe-results.md 无 FLy/2511.22972 记录。）
+- **DSpine2 2612.42290**（12-25）：parallel block drafter = Dual-Path Memory（共享 target attention cache 直查前缀 + 并行延续 target linear state 携带 query-resolved 上下文）+ Token Spine（上 FFN 前在原生 embedding 空间传稀疏 token 期望）；**在 Qwen4-35B-A3B 本尊上评测**（另 Qwen3.5-9B、GLM-5.3-Flash），全域超 SWA/共享-KV 基线，SGLang 端到端最高 3.65×；261B-token 128K 语料训练把 Qwen4-35B-A3B 接受率 4.25→4.74 MAL（+11.6%）；干净迁移 DeepSeek-V4.1-Flash → **P2 最强候选：唯一在我们确切目标模型上评测过的新 drafter**（需训练）。
+- **LEND 2612.45079**（12-28）：one-reader——草稿层用 target attn heads 的冻结副本读 target KV 借远上下文；DFlash/DSpark 训练不变；4K 训练 → 1M ctx；32K–1M 上 3.1–3.4× decode → **候选：直接打我们 400K 上下文接受率衰减，且 DFlash 兼容免重训**。
+- PASTree 2612.38485 → **已覆盖**（probe-results.md:22157）——重遇非新。DSparse 2612.45354（稀疏 KV 检索增强并行 drafter 局部窗，接受率 vs DFlash2 +14.9–21.2%、decode +11.5–19.2%）→ 候选（长上下文 drafter 升级，同族）。DraftPort 2612.39087（affine hidden-state map + 字符对齐 tokenizer 配对迁移已训 DFlash drafter，87× 便宜于重训）→ 候选（P2 迁移）。FuseSpec 2612.37709（自-spec：LoRA 冻 target 一趟 draft+verify；draft 置信度预测接受；比 DSpark 快 30–51%、增参少 34–64%）→ 候选（无独立 drafter 权重 → 适配 7-row 容器预算）。VECD-MoE 2612.40254 → **已覆盖**（:22157「40254」条：共享 target KV 后 ~90% 接受率差距 = 数值 expert 误差非路由）——重遇非新。PanoSpec 2612.42594（draft-as-prior 短码压缩 verify 期 host→GPU KV 传输，KV offload +37.5–55.9%）→ 候选（与 t4249 PLE-offload 同向）。
+
+**归口判定**：
+1. **P4 解封 = 下一个可执行**：ik #3344 已 merge 且零跟进 → 移植 iqk_argmax SIMD greedy（+32/−3，bit-exact，~330 µs/token @148k ≈ step 的 2%），源 main @ 8de58eeb9f。
+2. **P1 拿到三处独立收敛的现成材料**：Strata #12062 校准 selector（tau 1.5/beta 0.5/gamma 1.0 + T 调色板）+ 962c0f2e5 EV-gain/BLOCK3/SFX 旋钮 + Pyroclast 0.35 联合概率门 → 都在 tree9@1.5 上做 A/B；#12062 先查 selector 是否 q4_lite 专属。
+3. **P2 有了同模型候选**：DSpine2（Qwen4-35B-A3B 本尊，MAL +11.6%，需训练）为最强；LEND（DFlash 兼容免重训、打 400K 衰减）与 FLy（只改验证规则）是更便宜入口；Pyroclast 深度 3→5 证据重定 #3 的价值。
+4. **C1 判负维持、重新定性**：Strata f01cc2d9f 证明其 graph 收益是 launch-bound（verify/dev-chain），我们 C1 测的是串行化 → 不矛盾；若重开 C1 应瞄准 launch 消除而非串行化消除。
+5. **P5 watch 清单加长**：Crimson PF_PLE_READAHEAD + dual-512K、Pyroclast prefetch-overlap、plasm residency cap（参照——我们 instruction-bound）、Strata TTM pin budget、Nibbler ngram-ssd（已覆盖）。
+6. **N-A/噪音**：上游 Brilliance、fork-a935、Strata-rdna3 v2.0.2、rocm-systems 10.4 pin、hipfire、rdna3-fusions、qwen4-radeon、Nibbler 文档 churn、K-EXAONE MTP（参照）、c876993b1（核验：我们零 hipblas）。
+
+**状态**：main = 9857027f（§450 已推）；本节 = §451 commit 推 origin/main；goal-44b815bc 收口。生产 8099 = chain7 PID 16720（18:42:44 起）不动。队列下一可执行 = P4 argmax SIMD 移植（或 P1 校准 selector A/B）。
