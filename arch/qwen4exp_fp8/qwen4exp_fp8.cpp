@@ -465,6 +465,20 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         if (td && td[0]) o.tree_depth_bonus = std::atof(td);
     }
     {
+        /* WETAP full form (arXiv 2612.21876): entropy-guided width + probability-depth joint
+         * pruning. WMAX > 0 switches the tree construction from the best-first frontier to
+         * WETAP; WMIN/WMAX bound the per-layer width, GAMMA shapes the width map and ALPHA is
+         * the pruning weight (alpha*p~ + (1-alpha)*depth/D). */
+        const char* tw = std::getenv("RADIANCE_QWEN4_WETAP_WMIN");
+        if (tw && tw[0]) o.tree_wetap_wmin = std::atoll(tw);
+        tw = std::getenv("RADIANCE_QWEN4_WETAP_WMAX");
+        if (tw && tw[0]) o.tree_wetap_wmax = std::atoll(tw);
+        tw = std::getenv("RADIANCE_QWEN4_WETAP_GAMMA");
+        if (tw && tw[0]) o.tree_wetap_gamma = std::atof(tw);
+        tw = std::getenv("RADIANCE_QWEN4_WETAP_ALPHA");
+        if (tw && tw[0]) o.tree_wetap_alpha = std::atof(tw);
+    }
+    {
         const char* re = std::getenv("RADIANCE_DF2_REPL");
         const bool repl_ok = !(re && re[0] == '0' && !re[1]);
         if (repl_ok && m.g.world > 1 && m.g.n_embd <= 2048) o.repl_layers = true;

@@ -139,6 +139,14 @@ struct Dflash2 {
         /* λ (WETAP depth term): the tree ranks its frontier by lp + λ·(l+1)/steps. 0 is the
          * plain best-first tree. Orthogonal to tree_chain_nodes. */
         double  tree_depth_bonus = 0.0;
+        /* WETAP full form (arXiv 2612.21876), selected by tree_wetap_wmax > 0: layer-by-layer
+         * entropy-guided width in [tree_wetap_wmin, tree_wetap_wmax] (gamma shapes the map), then
+         * probability-depth joint pruning (score = alpha*p~ + (1-alpha)*depth/D) to `tree_nodes`.
+         * All zero: the best-first tree (the default). */
+        int64_t tree_wetap_wmin  = 0;
+        int64_t tree_wetap_wmax  = 0;
+        double  tree_wetap_gamma = 2.0;
+        double  tree_wetap_alpha = 0.5;
         /* A tree's draft nodes a step, 0 for `steps()`. More than the block drafts is a wider tree
          * over the same lattice (its depth is still at most `steps()`); the proposal buffers, the
          * drafter's declared depth and the verify are this wide. */
@@ -1232,7 +1240,8 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     if (cfg.tree) {
         op_sel = dflash_decl_tree(b, g, cfg.steps(), cfg.sel_topk, cfg.sel_rank, cfg.block,
                                   cfg.nodes(), cfg.tree_temp, cfg.tree_chain_nodes,
-                                  cfg.tree_depth_bonus, w_pred, w_succ,
+                                  cfg.tree_depth_bonus, cfg.tree_wetap_wmin, cfg.tree_wetap_wmax,
+                                  cfg.tree_wetap_gamma, cfg.tree_wetap_alpha, w_pred, w_succ,
                                   {w.cand, w.unary, w.hp}, w.tokens, w.parents);
         if (!op_sel) {
             rad_note(b, "DFlash2: no library serves dflash_tree here; the drafter proposes its "
@@ -1247,7 +1256,8 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
         sel_lo_nodes = std::min<int64_t>(cfg.nodes(), block_lo - 1);
         op_sel_lo = dflash_decl_tree(b, g, block_lo - 1, cfg.sel_topk, cfg.sel_rank, block_lo,
                                      sel_lo_nodes, cfg.tree_temp, cfg.tree_chain_nodes,
-                                     cfg.tree_depth_bonus, w_pred, w_succ,
+                                     cfg.tree_depth_bonus, cfg.tree_wetap_wmin, cfg.tree_wetap_wmax,
+                                     cfg.tree_wetap_gamma, cfg.tree_wetap_alpha, w_pred, w_succ,
                                      {w.cand, w.unary, w.hp}, w.tokens, w.parents);
         if (!op_sel_lo) {
             rad_note(b, "DFlash2: no library serves dflash_tree at the short block; the tree keeps "
@@ -1636,6 +1646,10 @@ struct Dflash2MetaOpts {
     double      tree_temp    = 0.0;      /* > 0: the tree selector's softmax temperature (default 1.25) */
     int64_t     tree_chain_nodes = 0;    /* > 0: leading tree nodes that follow the greedy chain */
     double      tree_depth_bonus = 0.0;  /* > 0: WETAP depth bonus λ in the tree frontier key */
+    int64_t     tree_wetap_wmin  = 0;    /* WETAP full form: width floor (0/0: off) */
+    int64_t     tree_wetap_wmax  = 0;    /* > 0: entropy-guided width ceiling, joint prune on */
+    double      tree_wetap_gamma = 2.0;  /* width map exponent */
+    double      tree_wetap_alpha = 0.5;  /* joint prune weight: alpha*p~ + (1-alpha)*depth/D */
     int (*on_wire)(RadBuilder*, const Geom&, int64_t qr, int64_t sr,
                    Dflash2&, Dflash2::Wire&, void*) = nullptr;
     void*       on_wire_ctx  = nullptr;
@@ -1918,6 +1932,10 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
         dc.tree_temp = o.tree_temp > 0.0 ? o.tree_temp : 1.25;
         dc.tree_chain_nodes = o.tree_chain_nodes;
         dc.tree_depth_bonus = o.tree_depth_bonus;
+        dc.tree_wetap_wmin  = o.tree_wetap_wmin;
+        dc.tree_wetap_wmax  = o.tree_wetap_wmax;
+        dc.tree_wetap_gamma = o.tree_wetap_gamma;
+        dc.tree_wetap_alpha = o.tree_wetap_alpha;
         dw.parents   = decl_b(b, nm.f("dflash_parents"), RAD_I32, {dg.max_seqs, nodes});
         if (o.short_half_on_tree16 && dc.block >= 16 && (dc.block & (dc.block - 1)) == 0) {
             dc.short_block = 1;

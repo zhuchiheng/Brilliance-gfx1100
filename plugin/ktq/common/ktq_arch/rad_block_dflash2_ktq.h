@@ -1449,7 +1449,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     if (cfg.tree) {
         op_sel = dflash_decl_tree(b, g, cfg.steps(), cfg.sel_topk, cfg.sel_rank, cfg.block,
                                   cfg.nodes(), cfg.tree_temp, cfg.tree_chain_nodes,
-                                  cfg.tree_depth_bonus, w_pred, w_succ,
+                                  cfg.tree_depth_bonus, 0, 0, 0.0, 0.0, w_pred, w_succ,
                                   {w.cand, w.unary, w.hp}, w.tokens, w.parents);
         if (!op_sel) {
             rad_note(b, "DFlash2: no library serves dflash_tree here; the drafter proposes its "
@@ -1464,7 +1464,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
         sel_lo_nodes = std::min<int64_t>(cfg.nodes(), block_lo - 1);
         op_sel_lo = dflash_decl_tree(b, g, block_lo - 1, cfg.sel_topk, cfg.sel_rank, block_lo,
                                      sel_lo_nodes, cfg.tree_temp, cfg.tree_chain_nodes,
-                                     cfg.tree_depth_bonus, w_pred, w_succ,
+                                     cfg.tree_depth_bonus, 0, 0, 0.0, 0.0, w_pred, w_succ,
                                      {w.cand, w.unary, w.hp}, w.tokens, w.parents);
         if (!op_sel_lo) {
             rad_note(b, "DFlash2: no library serves dflash_tree at the short block; the tree keeps "

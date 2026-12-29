@@ -24355,3 +24355,36 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 - **判定**：λ 小正值方向正向（轮胜 11/13 + H2H 全臂轮胜），但幅度小（pooled median +0.6..+3.0%），远小于 λ 大时的伤；峰在 0.1–0.3 平台，**d02=0.2 最稳**。d06/d10 判负。这是概率-深度联合分（WETAP §4.2）的加法近似，不是论文的 min–max 归一化 p̃ + 四阶段 repair + 熵导宽度全形态。
 - 现场：脚本 finally 23:42:42 恢复生产 8099（PID 32344，新构建），yaml/bat 已复原（n_spec 15 / TEMP 1.25 / 无 CHAIN/DBONUS 行）；health ok；det-check 6/6 `782BD37FD282D7C7` ✔。8098 无残留。
 - 状态：`exp/wetag-20261229` 未 merge；默认 λ=0（不设 env 时行为字节不变）；要收益需 env `RADIANCE_QWEN4_TREE_DBONUS=0.2` + `RADIANCE_QWEN4_TREE_CHAIN=6`，仅在 400K 单流 tree9@1.5 测得。下一步（未做）：WETAP 全形态（归一化评分 + S1–S4 repair + 熵导宽度，medium kernel 改动）；或把 depth_bonus 默认为 0.2 + chain 6 做生产化评估。
+
+## §456 2026-12-30 06:41 WETAP 全形态（熵导宽度 + 归一化联合分 + S1–S4 repair）A/B：**判负** — 全形态 180–181 tok/s 对 best-first 链 200–205（−8~−9.5%），接受率反降
+
+**触发**：m05311 批准 WETAP 全形态立项；§455 已证深度项加法近似（λ=0.2）小幅正向（+3.0%），本 § 做论文 §4.1+§4.2 的**全形态**：熵导动态宽度 + min–max 归一化联合分 + 四阶段 repair。
+
+**算法（papers/2612.21876.txt Alg1/2 + §4.1/4.2，实现于 `libgeneric/gen_dflash_tree_bf16.hip` + `libref/ref_quant.cpp:ref_dflash_tree`）**：
+- **宽度**：W_1=W_min；W_{t+1}=round(W_min+(W_max−W_min)·(H_t^norm)^γ)；H_t = 层 t 累积概率 l1 归一化熵；H^norm=clamp(H/log W_t,0,1)。确定性 top-W（ties by push order），非论文的 multinomial 采样。
+- **评分**：p̃=(p−p_min)/(p_max−p_min+ε)，l_v=d_v/D（D=最大深度），Score=α·p̃+(1−α)·l。
+- **repair（Alg2）**：S1 TopK B by Score → S2 补祖先 → S3 while |V|>B 删最浅叶中 p 最小（无浅叶则 break）→ S4 删 p 最小叶；存活按原索引序写出（父先于子）。
+
+**改动**（同分支 `exp/wetag-20261229`，7 文件 + 约 400 行，未提交）：
+- 新 op 参数 `wetap_wmin/wmax/gamma/alpha`（abi/rad_op_schemas.h kRadSp_48）→ `Dflash2::Config.tree_wetap_*` / `Dflash2MetaOpts.tree_wetap_*` → `dflash_decl_tree(...)` 声明 `RAD_INT("wetap_wmin"/"wetap_wmax")`、`RAD_F64("wetap_gamma"/"wetap_alpha")`（arch/common/rad_block_dflash2.h、rad_block_dflash_common.h、plugin/ktq/.../rad_block_dflash2_ktq.h 同步）→ `arch/qwen4exp_fp8/qwen4exp_fp8.cpp` 读 env `RADIANCE_QWEN4_WETAP_WMIN/WMAX/GAMMA/ALPHA`。
+- kernel：`gen_dflash_wetap_body`（DTRW_MAX_N 63、DTRW_MAX_CAND 1024），层循环内算宽度 → 逐节点 expand（同 best-first score 代码）→ top-W 选择 → append 成新层 → Alg2 剪枝；`gen_rad_dflash_tree` 在 wmax>0 时走 WETAP 分支（否则原 best-first 路径，字节不变）。libref 同式。
+
+**构建 + parity（06:21–06:24）**：stop 引擎 → ninja 六 DLL → libgeneric/libref/qwen4exp_fp8 于 06:22 更新 → 重启产线 8099 → **det-check 6/6 全中 `782BD37FD282D7C7`（3821 chars，fixed+nonce 同 hash）** → best-first 路径无回归；rad-kbench `--op gemm_nt_q` 252/252 passed，worst rel_l2=3.32e-03。
+
+**Sweep（wetap-full-sweep-1230.ps1，06:26–06:41，8098，tree9@1.5，CHAIN=6，400K，4 臂×2 轮×3 次，顺序 asc 再 desc；日志 wetap-full-sweep.log + wetapf-*.log）**：
+
+| 臂 | WMIN | WMAX | γ | α | r1 | r2 | round-median | ms/step | tok/step | acc |
+|---|---|---|---|---|---|---|---|---|---|---|
+| w0（off=best-first） | 0 | 0 | 1.0 | 0.5 | 195.9 | 205.1 | **200.5** | 18.15–18.36 | 3.56–3.76 | 28.4–30.4% |
+| w3 | 1 | 3 | 1.0 | 0.5 | 181.5 | 180.7 | **181.1** | 17.20–17.28 | 3.12 | 24.1% |
+| w4 | 1 | 4 | 1.0 | 0.5 | 181.2 | 181.3 | **181.3** | 17.22–17.23 | 3.12 | 24.1% |
+| w3g | 1 | 3 | 0.7 | 0.5 | 180.0 | 180.8 | **180.4** | 17.27–17.34 | 3.12 | 24.1% |
+
+- w0 对 c6 锚 196.1 = 1.022（构建无回归，同 §455）。
+- **全形态三臂 180–181，比 w0 低 9.4–10.1%，比锚低 7.6–8.1%**；w3/w4/w3g 几乎无差别（宽度 3 vs 4、γ 1.0 vs 0.7 均不改变结果）。
+- **机制**：draft_n 从 w0 的 306–360 升到 369（宽度扩张产生更多候选），但 acc 从 28.4–30.4% 降到 24.1%（归一化联合分 + 剪枝把高概率浅叶换成低概率深链，接受率反降）；tok/step 从 3.56–3.76 降到 3.12。**多花的展开成本没有换回接受率**，净负。
+- 对比 §455：depth_bonus 加法近似（λ=0.2）是 +3.0% 正；全形态的归一化 + 剪枝反而 −8%。说明论文的 min–max 归一化 + S1–S4 repair 在**无训练、无成本模型**的纯 kernel 实现下，把行从浅高概率叶搬向深链的动作过猛，超出本机 400K 单流 tree9@1.5 的接受潜力。
+
+**判定**：**WETAP 全形态判负**，不 merge、不生产化。方向性结论：本机 best-first 链（CHAIN=6 + depth_bonus λ=0.2）已是该形状下的更优解；论文全形态的收益依赖其训练/成本模型，非纯 kernel 可复现。
+**现场**：脚本 finally 06:41:03 恢复生产 8099，yaml/bat 已复原（n_spec 15 / TEMP 1.25 / 无 WETAP 行）；health ok；8098 无残留。
+**状态**：`exp/wetag-20261229` 分支含 §455 depth_bonus（+3.0% 正向）+ §456 WETAP 全形态（−8% 判负）两组改动，均未 merge。默认全关（不设 env 时行为字节不变）。可选后续：把 depth_bonus 默认 0.2 + chain 6 做生产化评估（§455 正向项），全形态代码保留在分支但不建议启用。

@@ -1235,6 +1235,16 @@ int ref_dflash_tree(const RadArgs* a, RadStream) {
      * Mirrors gen_dflash_tree_bf16.hip; ties keep the earliest pushed, so both knobs are
      * order-compatible. The chain prefix, like the kernel's, is engine-side selection only. */
     const float depth_bonus = p_f32(a, "depth_bonus", 0.0f);
+    /* WETAP full form (arXiv 2612.21876): wetap_wmax > 0 switches the construction to
+     * entropy-guided dynamic width + probability-depth joint pruning. Mirrors the HIP kernel. */
+    const int64_t wetap_wmin  = p_int(a, "wetap_wmin", 0);
+    const int64_t wetap_wmax  = p_int(a, "wetap_wmax", 0);
+    const float   wetap_gamma = p_f32(a, "wetap_gamma", 2.0f);
+    const float   wetap_alpha = p_f32(a, "wetap_alpha", 0.5f);
+    const bool    wetap = wetap_wmax > 0;
+    if (wetap && (wetap_wmin < 1 || wetap_wmin > wetap_wmax || wetap_wmax > 32 ||
+                  !(wetap_gamma > 0.0f) || !(wetap_alpha >= 0.0f && wetap_alpha <= 1.0f)))
+        return RAD_E_SHAPE;
 
     REF_PAR_FOR(C.M * C.N * C.K * C.R)
     for (int64_t m = 0; m < C.M; ++m) {
@@ -1244,6 +1254,173 @@ int ref_dflash_tree(const RadArgs* a, RadStream) {
         std::vector<Kid>  front;   /* every child pushed so far, in push order */
         std::vector<float> ax((size_t)C.R), x((size_t)C.K);
         sel.push_back({ -1, ld_int(C.anc->dtype, C.anc->data, offlin(C.anc, m * C.astr)), -1, 0.0f });
+
+        if (wetap) {
+            /* WETAP: layer by layer, the W_t largest cumulative probabilities (ties: earlier
+             * push); W_{t+1} = round(wmin + (wmax-wmin)*clamp(H/log W_t,0,1)^gamma) from the
+             * l1-normalised cumulative probabilities of layer t. Then joint pruning to C.N. */
+            struct WNode { int64_t tok, parent, l; float lp, p; };
+            struct WCand { float lp; int64_t tok, parent; };
+            std::vector<WNode> wn;         /* node 0 the anchor, appended layer by layer */
+            wn.push_back({ sel[0].tok, -1, -1, 0.0f, 1.0f });
+            std::vector<float> wax((size_t)C.R), wx((size_t)C.K);
+            int64_t ls = 0, lc = 1;
+            for (int64_t layer = 0; layer < C.steps && lc > 0; ++layer) {
+                int64_t W = wetap_wmin;
+                if (layer > 0) {
+                    double sum = 0.0;
+                    for (int64_t u = ls; u < ls + lc; ++u) sum += wn[(size_t)u].p;
+                    if (sum > 0.0) {
+                        double H = 0.0;
+                        for (int64_t u = ls; u < ls + lc; ++u) {
+                            const double q = (double)wn[(size_t)u].p / sum;
+                            if (q > 0.0) H -= q * std::log(q);
+                        }
+                        const double hmax = std::log((double)lc);
+                        double hn = hmax > 0.0 ? H / hmax : 0.0;
+                        if (hn < 0.0) hn = 0.0;
+                        if (hn > 1.0) hn = 1.0;
+                        W = (int64_t)std::lround((double)wetap_wmin +
+                                                 (double)(wetap_wmax - wetap_wmin) *
+                                                     std::pow(hn, (double)wetap_gamma));
+                    }
+                }
+                std::vector<WCand> c;
+                for (int64_t u = ls; u < ls + lc; ++u) {
+                    const WNode& nd = wn[(size_t)u];
+                    const int64_t l = nd.l + 1;
+                    if (l >= C.steps) continue;
+                    const int64_t r  = m * C.steps + l;
+                    const int64_t cb = rowoff(C.cand, r, C.K), ub = rowoff(C.un, r, C.K);
+                    C.fill_ax(r, nd.tok, wax.data());
+                    float mx = -INFINITY;
+                    for (int64_t k = 0; k < C.K; ++k) {
+                        const int64_t tok = ld_int(C.cand->dtype, C.cand->data, cb + k * C.cs);
+                        const bool valid = tok >= 0 && tok < C.nv;
+                        wx[(size_t)k] = valid ? C.cand_score(ub, k, tok, wax.data()) / temp : -INFINITY;
+                        if (wx[(size_t)k] > mx) mx = wx[(size_t)k];
+                    }
+                    if (mx == -INFINITY) continue;
+                    float sum = 0.0f;
+                    for (int64_t k = 0; k < C.K; ++k)
+                        if (wx[(size_t)k] > -INFINITY) sum += std::exp(wx[(size_t)k] - mx);
+                    const float lse = mx + std::log(sum);
+                    for (int64_t k = 0; k < C.K; ++k) {
+                        if (!(wx[(size_t)k] > -INFINITY)) continue;
+                        c.push_back({ nd.lp + (wx[(size_t)k] - lse),
+                                      ld_int(C.cand->dtype, C.cand->data, cb + k * C.cs), u });
+                    }
+                }
+                if (c.empty()) break;
+                if (W > (int64_t)c.size()) W = (int64_t)c.size();
+                if (W > 63 - (int64_t)wn.size()) W = 63 - (int64_t)wn.size();
+                if (W <= 0) break;
+                /* the W candidates of largest cumulative probability (ties: earlier push) */
+                std::vector<char> took(c.size(), 0);
+                for (int64_t pick = 0; pick < W; ++pick) {
+                    int64_t bi = -1;
+                    for (size_t f = 0; f < c.size(); ++f) {
+                        if (took[f]) continue;
+                        if (bi < 0 || c[f].lp > c[(size_t)bi].lp) bi = (int64_t)f;
+                    }
+                    took[(size_t)bi] = 1;
+                }
+                const int64_t base = (int64_t)wn.size();
+                for (size_t f = 0; f < c.size(); ++f) {
+                    if (!took[f]) continue;
+                    wn.push_back({ c[f].tok, c[f].parent, wn[(size_t)c[f].parent].l + 1, c[f].lp,
+                                   std::exp(c[f].lp) });
+                }
+                ls = base;
+                lc = (int64_t)wn.size() - base;
+            }
+
+            /* WETAP Algorithm 2: probability-depth joint pruning to the node budget C.N */
+            const int64_t T = (int64_t)wn.size();
+            std::vector<char> keep((size_t)T, 0);
+            if (T - 1 > C.N) {
+                float pmax = -INFINITY, pmin = INFINITY, D = 0.0f;
+                for (int64_t u = 1; u < T; ++u) {
+                    pmax = std::fmax(pmax, wn[(size_t)u].p);
+                    pmin = std::fmin(pmin, wn[(size_t)u].p);
+                    const float d = (float)(wn[(size_t)u].l + 1);
+                    if (d > D) D = d;
+                }
+                if (!(D > 0.0f)) D = 1.0f;
+                const float inv_rng = 1.0f / (pmax - pmin + 1e-12f);
+                int64_t cnt = 0;
+                for (int64_t b = 0; b < C.N; ++b) {            /* S1: top-B by score */
+                    float bs = -INFINITY;
+                    int64_t bu = -1;
+                    for (int64_t u = 1; u < T; ++u) {
+                        if (keep[(size_t)u]) continue;
+                        const float pn = (wn[(size_t)u].p - pmin) * inv_rng;
+                        const float lv = (float)(wn[(size_t)u].l + 1) / D;
+                        const float sc = wetap_alpha * pn + (1.0f - wetap_alpha) * lv;
+                        if (sc > bs) { bs = sc; bu = u; }
+                    }
+                    if (bu < 0) break;
+                    keep[(size_t)bu] = 1; ++cnt;
+                }
+                for (int64_t u = 1; u < T; ++u) {              /* S2: close under ancestors */
+                    if (!keep[(size_t)u]) continue;
+                    int64_t a = wn[(size_t)u].parent;
+                    while (a > 0 && !keep[(size_t)a]) {
+                        keep[(size_t)a] = 1; ++cnt; a = wn[(size_t)a].parent;
+                    }
+                }
+                while (cnt > C.N) {                            /* S3: shallowest leaf, min p */
+                    int64_t bu = -1, bd = 1 << 20;
+                    float bp = 0.0f;
+                    for (int64_t u = 1; u < T; ++u) {
+                        if (!keep[(size_t)u]) continue;
+                        bool leaf = true;
+                        for (int64_t w = 1; w < T; ++w)
+                            if (keep[(size_t)w] && wn[(size_t)w].parent == u) { leaf = false; break; }
+                        if (!leaf) continue;
+                        const int64_t d = wn[(size_t)u].l + 1;
+                        if ((float)d >= D - 1e-6f) continue;
+                        if (bu < 0 || d < bd || (d == bd && wn[(size_t)u].p < bp)) {
+                            bu = u; bd = d; bp = wn[(size_t)u].p;
+                        }
+                    }
+                    if (bu < 0) break;
+                    keep[(size_t)bu] = 0; --cnt;
+                }
+                while (cnt > C.N) {                            /* S4: leaf of least probability */
+                    int64_t bu = -1;
+                    float bp = 0.0f;
+                    for (int64_t u = 1; u < T; ++u) {
+                        if (!keep[(size_t)u]) continue;
+                        bool leaf = true;
+                        for (int64_t w = 1; w < T; ++w)
+                            if (keep[(size_t)w] && wn[(size_t)w].parent == u) { leaf = false; break; }
+                        if (!leaf) continue;
+                        if (bu < 0 || wn[(size_t)u].p < bp) { bu = u; bp = wn[(size_t)u].p; }
+                    }
+                    if (bu < 0) break;
+                    keep[(size_t)bu] = 0; --cnt;
+                }
+            } else {
+                for (int64_t u = 1; u < T; ++u) keep[(size_t)u] = 1;
+            }
+            std::vector<int64_t> newidx((size_t)T, 0);
+            int64_t j = 0;
+            for (int64_t u = 1; u < T; ++u) {
+                if (!keep[(size_t)u]) continue;
+                newidx[(size_t)u] = j + 1;
+                st_int(C.out->dtype, C.out->data, rowoff(C.out, m, C.N) + j * C.os,
+                       wn[(size_t)u].tok);
+                st_int(C.par->dtype, C.par->data, rowoff(C.par, m, C.N) + j * C.pps,
+                       newidx[(size_t)wn[(size_t)u].parent]);
+                ++j;
+            }
+            for (; j < C.N; ++j) {
+                st_int(C.out->dtype, C.out->data, rowoff(C.out, m, C.N) + j * C.os, 0);
+                st_int(C.par->dtype, C.par->data, rowoff(C.par, m, C.N) + j * C.pps, j);
+            }
+            continue;
+        }
 
         auto expand = [&](int64_t n) {
             const Node nd = sel[(size_t)n];
