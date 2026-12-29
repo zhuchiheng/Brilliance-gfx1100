@@ -24186,3 +24186,28 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 - det-check（K=1）6/6 782BD37FD282D7C7（3821）。
 
 **状态**：分支 exp/ngram-fill-20261229 保留（未 merge main）；main = §449 docs commit；生产 8099 回 chain7（watchdog Ready）。verdict: 未达判据，不做默认开启；§445 队列可回 #3/P4。
+
+## §450 2026-12-29 18:50 §445 #2 n-gram 补全第三轮：fill 从 tail 改挂 anchor（node 0）→ 5 发 mean 177.4/median 185.0（噪声内，无增益）；附 Low integrity label 致全部引擎崩溃的根因与修复
+
+**上轮遗留**：§449 v2 的 fill 接在 node row_nodes（block 最后节点）之后。accept_tree 的编号约定是 node 0 = verify 第一行（上一步最后提交的 token），node j = draft[j−1]；只有走完整棵树才到 tail。而 ngram 的 proposal（history_of 已含刚提交的最后 token）按语义应当挂在 **anchor（node 0）的子节点**。
+
+**本轮改动**（分支 `exp/ngram-fill-v3-20261229`，commit f17d8af9，1 文件 8+/1−）：
+- `core/engine_draft.cpp` finish_block_drafter：`fill_par[row_nodes] = 0`，其余 fill 节点仍串链（`fill_par[j] = j`）。其余同 §449 v2（K=1、关 issued-ahead、host-staged verify）。
+
+**实测（exp29 pinned 400K，GenTokens=128，Runs=5，日志 exp29-v3-ngram1.log）**：
+- 179.7 / 185.0 / 191.5 / 195.2 / 135.6 → mean **177.4**，median **185.0** tok/s；ms/step mean 21.40（22.26/20.35/20.88/20.49/23.02）；tok/step mean 3.78；acc 27.4%（102/320）。
+- 对比同 code NGRAM=0 控制（§449：mean 182.7 / median 189.7，ms/step 20.03，tok/step 3.60；sd≈37）→ **噪声内无增益**。关 issued-ahead 的代价（约 +1.4 ms/step）仍在。
+- v2 的 +0.48 tok/step 没有在语义正确的位置复现 → 更可能是 5×128 token 样本的噪声。**判负，不 merge**。
+
+**途中事故：Low Mandatory Level 让全部引擎启动崩溃（17:52–18:36 生产停摆约 45 min）**
+- 停生产跑 v3 窗口后，radiance_v3.exe 与 start-radiance-qwen4.bat 的 radiance.exe 都立即崩溃：APPCRASH，0xc0000005，模块 amdhip64_7.dll 10.0.3686.0 偏移 0x460090。
+- 根因：`E:\software` 与 `E:\software\_brilliance_probe` 整棵树带 **Low Mandatory Level**（白天修沙箱 ACL 留下的，icacls 显示 `Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)`）→ exe 以 Low integrity 启动 → COMGR `create_directory` 写 Medium 的 TEMP 被拒（AMD_COMGR_EMIT_VERBOSE_LOGS：`comgr-compiler: failed to create temporary directory 'comgr-…-0': permission denied`）→ blit kernels 起不来 → hipMemGetInfo invalid → hipStreamCreateWithFlags 0xC0000005。
+- 修复：`icacls "E:\software\_brilliance_probe" /setintegritylevel "(OI)(CI)Medium" /T /C /Q`（101110 files OK）。
+- 判据：同 DLL 在 radiance-qwen4 目录（无 Low 标签）里正常；同一探针 exe 放 `_brilliance_probe\bin` 崩、放 `radiance-qwen4\` 不崩 → 看 exe 所在目录的 integrity label，不是 DLL。教训：修完 ACL 必须同时查 Mandatory Label。
+
+**操作记录**：
+- 二进制：`build-win\hip\bin\radiance_v3.exe`（手工 link：正常 link 被生产占用的 radiance.exe 挡）；`radiance.exe` 仍是 12:02 的 v2 构建。
+- 窗口期间必须 Disable-ScheduledTask RadianceWatchdog；`stop-radiance-qwen4.bat` 只认 radiance.exe 进程名，radiance_v3 停不掉（要 Stop-Process -Id）。
+- 18:42:44 生产恢复：PID 16720（radiance.exe，chain7），health ok，watchdog Ready。
+
+**状态**：main 收本节；分支 exp/ngram-fill-v3-20261229 = f17d8af9（未 merge）；exp/ngram-fill-20261229 保留。§445 #2 三连否（§448 未过 det → §449 +3.25% 未达 → §450 无增益）→ 建议回 §445 队列（#3 / P4）。
