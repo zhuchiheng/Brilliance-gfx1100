@@ -24269,3 +24269,25 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 6. **N-A/噪音**：上游 Brilliance、fork-a935、Strata-rdna3 v2.0.2、rocm-systems 10.4 pin、hipfire、rdna3-fusions、qwen4-radeon、Nibbler 文档 churn、K-EXAONE MTP（参照）、c876993b1（核验：我们零 hipblas）。
 
 **状态**：main = 9857027f（§450 已推）；本节 = §451 commit 推 origin/main；goal-44b815bc 收口。生产 8099 = chain7 PID 16720（18:42:44 起）不动。队列下一可执行 = P4 argmax SIMD 移植（或 P1 校准 selector A/B）。
+
+## §452 2026-12-29 21:25 P4 判 N-A（argmax 热路径本就在 device，ik #3344 无移植面）+ P1 tree_beta=0.5 A/B 判 WORSE（acc 32%→22%，不入 tree）
+
+**本节两条腿都不改引擎**，一个拆队列项，一个关校准项。
+
+**P4 = N-A，不移植、不 A/B、从 §445/§451 队列移除。** §451 说「ik #3344 greedy-argmax SIMD 已 merge = 最便宜的直接收益」，归口精读我方代码后不成立：
+- ik #3344 优化的对象是 llama.cpp **CPU 每步标量 max_element 循环**（eukhlg，merged 12-27T11:58Z，main @ 8de58eeb9f，+32/−5，~330 µs/token @148k/248k 词表）。
+- 我方 decode 每步的 argmax 全在 device kernel：`libgeneric/gen_sample_stages_f32.hip:363` `argmax_kernel`（kArgmaxThreads=1024，模板 vec 分支 float4，发射点 :1194 gen_sample_argmax_f32 / :1435 extern C gen_rad_sample_argmax；`gen_rows.cpp:626` ROW_DEV_NOTUNE "sample_argmax_f32" = "greedy argmax over a logits row, lowest id wins ties"）；drafter 侧 `gen_dflash_select_bf16.hip:122`（K≤32 serial walk 单线程 argmax，tie→低 id）、`gen_dflash_markov_bf16.hip:26`（tile winners 二次归约）、`gen_pair_argmax_f32.hip:74`（pair_argmax op）。
+- 唯一标量实现 `core/sample/host_ref.cpp:536` host_argmax 是 oracle/测试参照（tests/kernel_contract_test.cpp:362、tests/sample_test.cpp:81），不在 per-step 路径。
+- 结论：我方没有那条 ~330 µs 的 CPU 标量循环可省 → P4 的「便宜」前提只适用于 llama.cpp 的结构。P5（host gap）里 CPU 侧确实有 ~2-3 ms/step 的单线程开销，但要走自己的 profile，#3344 帮不上。
+
+**P1 = tree selector beta 校准（Strata #12062 常量 beta0=beta_deep=0.5）实测判负。**
+- 补丁（8 文件 +32/−19，未 merge；存档 E:\software\radiance-qwen4\tree-beta-patch-20261229.diff，268 行）：kRadSp_48 dflash_tree schema 加 "beta" 操作数（abi/rad_op_schemas.h）→ Dflash2::Config.tree_beta / Dflash2MetaOpts.tree_beta / dflash_decl_tree 形参（arch/common/rad_block_dflash2.h、rad_block_dflash_common.h，plugin/ktq/common/ktq_arch/rad_block_dflash2_ktq.h 同步）→ qwen4exp_fp8.cpp 读 env RADIANCE_QWEN4_TREE_BETA → 三处 kernel 权重：libavx/avx_sample.cpp `sc += beta * dot_r(...)`、libref/ref_quant.cpp DflashCandCtx.beta、libgeneric/gen_dflash_tree_bf16.hip `ssc[c]=(beta*acc+unary[at])*inv_temp`。默认 1.0f，1.0f*x 在 IEEE 下逐位恒等 → 构造上位一致。
+- det 门：补丁构建（radiance.exe 21:00:24、libavx/libref/libgeneric/qwen4exp_fp8.dll 21:01-21:02）上生产 8099，det-check 8000/800×3+3 **6/6 全中 782BD37FD282D7C7 / len 3821**（fixed 522.1 / nonce 517.9 tok/s），日志 det-check-beta10.log → 补丁对非 tree 生产路径行为中性得证。
+- A/B（预注册：beta0.5 全体 median ≥1.01× beta1.0 且轮胜 ≥2/3 才升；tree9@1.5、exp29-pinned 400K lcz 语料、GenTokens 128、3 轮×3 run/arm、Latin-square，脚本 beta-ab-1229.ps1，日志 beta-{arm}-r{N}.log）：
+  - beta1.0 轮 median：**205.2** / 182.5 / **226.5** tok/s（全体 median 205.2）；ms/step 18.35–19.48；tok/step 3.56–4.27；acc 29.0–37.4%（acc_n 85–101/306–396）。
+  - beta0.5 轮 median：**165.7** / **143.3**（r1、r2 双败，acc 22.5–24.1% 掉 ~10pt；tok/step 2.84–3.12；draft_n 369–405 反而更高 = 送得更差不是更贵）。
+  - r3-beta05 未跑成（见事故），且判定数学上已闭合：轮胜最多 1/3 < 2/3 门槛；比值 165.7/205.2 = 0.81 ≪ 0.99 → **判 WORSE，维持默认 1.0，不 merge 补丁，不补测**。
+  - 机制读法：beta 减半让 codebook successor-dot 在节点打分里权重不足，tree 选择退化成近 head-logits-only 排序 → 接受率 32%→22%。#12062 的 0.5 是和 tau=1.5 自适应 T 调色板 {2,3,4,6,8,12,16} **联合**校准的，他们的 selector 结构与我们的 dflash_tree 不同 → 常数不可单搬。tau/gamma 腿未做，登记观察。
+- 事故记录（判负结论不受影响）：A/B 父脚本 21:17:31 在 r3-beta05 的 StopEngine/TrimHost 段被**旁边会话的 agent 干扰**（用户确认，已将其杀掉），pwsh exit −1；残留 beta10-r3 引擎占 8098/22.2 GiB（PID 17872）被手工 Stop-Process；qwen4-unc.tree-400k.yaml 与 start-treetemp-400k.bat 被脚本改写过（n_spec 9 / TEMP 1.5），按脚本自身 restore 逻辑复原（n_spec 15、TEMP 1.25、TREE_BETA 行删除）。教训：实验配置改写必须由脚本内 try/finally 兜底，或改用 env 覆盖而非改文件。
+
+**状态**：工作树已 `git checkout -- .` 回 main @ 8d5dcb35（CLEAN）；重建中（ninja 六目标，从干净 main）；重建完成后恢复生产 8099 并做一次 det-check sanity。§445 队列更新：P4 移除；下一个可执行 = **#3 depth/utility pruning**（材料：Strata 962c0f2e5 EV-gain/SFX_TAIL 旋钮 + Pyroclast 0.35 联合概率门）或 P2 drafter 换代（LEND/DSpine2，需训练）。
