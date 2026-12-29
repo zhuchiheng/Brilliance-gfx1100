@@ -24109,3 +24109,37 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 **判据**：≥3%；三条全负（−23 ~ −39%）→ §445 #1 判负。下一步 §445 #2（n-gram 补全）。
 
 **状态**：实验代码（draft.cpp 的 env 旋钮）已回退；生产 8099 回生产配置（chain7）；watchdog 重新启用。
+
+## §447 2026-12-29 08:32 社区扫描第二轮（goal-10f6a688）：上游/plasm/Strata/llama.cpp 逐仓核对 — 归口判定「无一必须移植」，唯一缺的上游代码（rowprefetch 批处理）判低价值 watch
+
+**范围**（用户 m23410「（原话已脱敏）」，12-29 08:00–08:30）：上游 adamczhang/Brilliance 12-27 release、ROCm/plasm 12-27..28、zhuchiheng/strata、llama.cpp 12-27..29、windows-gfx1100 fork。
+
+**上游 adamczhang/Brilliance**（1448c21d "Brilliance 2026.12.27" = aef05534 + 140 files +6684/−1242）：
+- DSpark depth modes（draft_depth.h ema_cut + DraftTrainedConf kDim 5120/kVocab 129280/kPos 5/kStopProd 0.35 + engine_draft.cpp conf_decide/block_depth_decide，BRILLIANCE_DS41_CONF）= **deepseek41-only**，qwen4 不适用。
+- **rowprefetch Windows 批处理**（submit_page_batch / row_prefetch_batched，PrefetchVirtualMemory 批量 kPlanePrefetchBatch；mincore 采样决定 in-front/beside；上游 220 行 vs 我们 main 162 行 = **我们缺的唯一上游代码**）。但只服务 disk-tier 的 row gather（embed_lookup_planes / ngram table on mapped tier）；我们 400K 生产全驻留、无 disk tier → **低价值，判 watch**。brl_plane_prefetch.h / compat_mman.cpp 我们已有（ngram_prefetch_test.cpp 引的就是它）。
+- scheduler.cpp ckpt_draft_win_ + set_draft if (!parents) n = std::min(n, verify_rows_ - 1); = chain-only，tree 不受影响。
+- r4d_moe_iqr.h router_f32 小改（bf16 GlmRouter 投影不标 f32）。
+- plugin/qwen4/make_rows.py 容忍 stock 64-row cap：我们已有（bcb16740，gemm_i8a8_multi M≤64）。
+- r4d_qwen4_rows.cpp +50（i4fp8 dfly 行 + logits_gemm_i8h）= 上游 12-25 加的，我们走 ktq 路径不需要。
+
+**ROCm/plasm**（12-27/28 大更新：b93f4bd one-launch decode DSv4.1-Flash）：
+- open PR **#157** k_df_attn_v3 K/V ring NaN fix（gfx950 asm 专用 rep stosq 零 ring；我们 dflash2 是 ktq/hip，无 DF_RING → 不适用）。
+- **#158** FUSE=1 减 dispatch 787→599，811.6→835.8 tok/s @MI355X（gfx950 asm）。
+- **#159** EXL3 权重 1356 tok/s。
+- **#162** Qwen4-35B-A3B one persistent kernel（4 commits 仍 open；256 workgroups 单 launch，1193–3428 tok/s，方向参照）。
+- **#174** --wmma-i8-decode：INT8 WMMA 仅 decode/B=4..16/2-bit head screen，Qwen4 16K +2.1~3.1%、card agg +7.3%（我们 M≤8 无 compute-bound，§442 已判 watch）。
+- #185 Mistral-5-Nano EXL3 1M ctx、#182 ruff format。
+- 全部 gfx950/gfx1201 asm 引擎 → 与 §442 结论一致：**可移植新靶 0**。
+
+**zhuchiheng/strata**：origin/main 最后 464a7bde8 **12-25** → 12-26 后零新 commit。
+
+**llama.cpp**（12-27..29 共 67 commit）：
+- df263f8d2 disk-backed moe host cache（512 MiB pinned chunks / direct I/O / moe-cache-host-mib）= host tier 参照，我们 experts 全驻留 → 不适用。
+- fb89eb95f swa-full keep（我们无 SWA → 不适用）。
+- 01d62f132 qwen3.5 shared-input 合并转换、6ef95e020 sycl gdn fused prefill（+752 行）、fd36a77cf sampling top-k straight from logits、c551b131c webgpu FA fix、876762ce4 cann AscendC GDN。
+
+**windows-gfx1100 fork**（fork-a935）：停 61ef505b 12-14，落后 3 commit → 无新东西。
+
+**归口判定**：**无一必须移植**。rowprefetch 批处理 = 唯一缺的上游代码但低价值（watch：等我们上 disk tier / ngram 表大于 RAM 时再取）。DSpark/plasm PR/llama.cpp 全部 N/A 或参照。开放队列维持 §445：**下一个可执行 = #2 n-gram 补全**（AdaSpark Table7：Qwen3 accepted 的 25–45%，greed 22%）；其后 P2 drafter 换装（tokspur/agentic）、P4 greedy-argmax SIMD（ik #3344 ~330 µs/token @148k 词表）。
+
+**状态**：main HEAD 795aafef 已推 origin；生产 8099 = chain7 PID 18836（07:17:48 起），watchdog Ready；det gate 782BD37FD282D7C7/3821；kbench 417/417。goal-10f6a688 收口。
