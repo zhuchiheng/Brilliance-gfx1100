@@ -24165,3 +24165,24 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 **回退/恢复**：git checkout -- .（main d2fd93e3 干净）；重建 bin/radiance.exe + 76 arch dll（E:\software\radiance-qwen4\build_revert_ngram.bat，exit 0；radiance.exe 10:33:55、qwen4exp_fp8.dll 10:34:00）；生产 8099 = chain7（PID 11492，10:35:08 起），max_model_len 409600，watchdog Ready。
 
 **判据**：未跑 A/B（实现未过 det-check）→ 未证收益。**下一步**（若继续 #2）：n-gram fill 必须做进设备侧（drafter proposal / BTAKE）；或回 §445 队列（#3 depth/utility pruning、P4 greedy argmax SIMD）。
+## §449 2026-12-29 13:50 §445 #2 n-gram 补全第二轮：绕开设备 token 通道 = 关 issued-ahead 走 host-staged verify；A/B K=1 mean +3.25% / median +1.0%（不达 ≥3% 判据），K=2 判负
+
+**上回 §448 的墙**：issued-ahead 下 verify 的 token 只来自设备 StepSlot（ADV_BTAKE 写的），host staging 平面恒 0，host 端 ngram fill token 进不了设备。
+
+**绕法（本轮实现，分支 `exp/ngram-fill-20261229` commit 5d18918b，16 文件）**：
+- `issue_ahead` 在 `tree_ngram_>0` 时直接返回 → 不再 plan 下一步；下一轮由 `sched_.step()` 出 plan：`e.draft = s.draft`（含 fill）、`e.draft_parent = s.draft_par`、`e.dev=false` → builder 用 host-staged token（token_at 读 prompt|output|e.draft）与 parent 平面。
+- `finish_block_drafter`：`d[0..row_nodes)` + `ngram_fill` 的 K 个 fill token（`fill_par[j]=j`，接在 node 9 的 chain 后）；`set_draft(seq, fill_tok, row_nodes+K, fill_par)`；`draft_ngram_extra_` 放宽 set_draft/step_impl 的 draft_cap 截断；`tree_ngram_` 由 env `RADIANCE_QWEN4_NGRAM`（1..8）读。
+- sample/sampler + rad_arch.geom：max_logit_rows +8 / rows_for +8 / declare_sampler +8（K 的额外行）；rad_block_dflash2 srows += tree?8:0。
+- **新发现（重要）**：`qsa_tree_table` 的 `rows` 参数是 band 解析值（= band 上界），thi 从 10 放宽到 16 后 kernel 的 `rows` 读成 16（不是 10）→ `ctx=total-rows`、`v`、`nblk`、`out_used` 全错 → **det-check 非确定**（varC：fixed run1 1EA4466C16974346、nonce 3 异）。修法：给 qsa_tree_table 加第 7 个 operand（`spec_parent`，同 attn 的 parent 张量），kernel 用 `rows = gen_dim(sp,0)` 取真 rows；`abi/rad_op_schemas.h` 加 operand、gen_shapes/gen_rows 同步、`rad_block_attn_gated_q.h` tree_sparse 传 `praw(batch->spec_parent, RAD_I32, DT)`。该 op 的 rows 约束仍 ≤64，声明 band 仍 1..16。
+- 二分定位（每次 det-check 8000/800）：main 6/6 782BD37FD282D7C7 → core-only（arch 三头回 main）6/6 → +thi=16（both）NOT 确定 → +df2 srows 不稳定 → 只 attn_paged_tree thi=16（qsa_tree_table 回 10）= 6/6 (varD) → 判 qsa_tree_table rows band 是元凶。
+- 附带修：ninja 假死（identity 边输出 `CMakeFiles/brl_identity` 从不被写 → 每次只做 [1/7] 就 exit 0）；手动建该 stamp 后 build 正常。
+
+**A/B（exp29 400K pinned，GenTokens=128，Runs=5；每臂两批；同台 tree9@1.5 配置，warm 后 cache 397312）**：
+- K=1 (RADIANCE_QWEN4_NGRAM=1)：189.3 / 205.6 / 177.8 / 194.2 / 129.6; 186.6 / 125.6 / 235.3 / 193.7 / 248.5 → mean 188.6, median 191.5；mean ms/step 21.85；mean tok/step 4.08；acc 20–49%。
+- 控制（同 code，NGRAM=0 → 仍 issued-ahead）：227.5 / 164.0 / 221.0 / 176.2 / 146.7; 118.4 / 203.1 / 205.0 / 153.5 / 211.4 → mean 182.7, median 189.7；ms/step 20.03；tok/step 3.60；sd≈36–39 → diff t≈0.35。
+- **mean +3.25% / median +0.98% → 不达 ≥3% 判据**；ms/step +9.1%（关 issued-ahead 后 host 串行化：-v phase ngram = plan .28 ranks 10.02 collect 16.10 commit .46 draft 2.28；对照 = collect 21.03）；tok/step +13.6%。
+- K=2：两批 median 131.4 / 156.1 tok/s，acc 19.7% / 20.9%（tok/step 3.20）→ **判负**（acceptance 反而下降，原因未深究）。
+- 参照 §417：tree9@1.5 208.6 tok/s，18.61 ms/step；§418 C4 229.3 tok/s。
+- det-check（K=1）6/6 782BD37FD282D7C7（3821）。
+
+**状态**：分支 exp/ngram-fill-20261229 保留（未 merge main）；main = §449 docs commit；生产 8099 回 chain7（watchdog Ready）。verdict: 未达判据，不做默认开启；§445 队列可回 #3/P4。
