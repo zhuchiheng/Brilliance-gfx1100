@@ -24314,3 +24314,28 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 - **立项评估更新（待用户拍板）**：WETAP 全形态（kernel 内 joint score：深度项 f_lp − λ·l/steps 可加近似 + expand() 顺手算熵导宽度）**建议立项**，理由：①形状敏感性巨大（chain 单杆在 3–7 间摆 ±20%），离散 env 已扫到顶（c6=196），连续评分面才有剩余空间；②奇偶交替谜恰恰说明缺原则性评分面。风险如实：非单调曲线警告「单调深度 sweep」可能无增益，λ 扫必须按形状而非按深度参数化；且 n_spec_per_depth 需要新 hook（medium kernel 改动，非零编译）。
 - 现场：yaml/bat restore（n_spec 15/TEMP 1.25/无 CHAIN）；生产 11116 ok。日志 chain-fine.log / chain-c46b.log + h2h-{arm}-r{N}.log。作废脚本 chain-c46.ps1 保留作反面教材。
 
+## §457 2026-12-30 08:45 E2 是回归：union per-tile 改了 prefill 数值 → chain7 400K 接受率 36.4→24.6%（196→157 tok/s）；main 回滚 libr3d 的 E2 文件后恢复 195.7
+
+**触发**：复核「生产 chain7 400K 怎么是 157 而不是 §417 的 197.5」。§441–§456 的所有基线都是 157 / acc 24.6%；§441 当时已看到 157.6 / 24.6%，但拿「与 E5 A/B 两臂逐字段相同」判成「decode 无回归」。
+
+**取证（同机同 prompt 同 exp29-pinned，400000 size / 128 gen / 5 发）**：
+
+| build（源码） | exp29 MEDIAN | ms/step | tok/step | acc | draft_n / acc_n | log |
+|---|---|---:|---:|---:|---|---|
+| 5ca335fc（§417 时的工作树） | **198.1**（195.4–199.6） | 15.76 | 3.12 | **36.4%** | 250 / 91 | exp29-prod400k-pinned-oldtree.log |
+| main 2585d89c | **157.3**（156.6–158.9） | 15.65 | 2.46 | **24.6%** | 313 / 77 | exp29-prod400k-pinned-main0835.log |
+| main + 只回滚 libr3d E2 文件 | **195.7**（194.8–199.2） | 15.95 | 3.12 | **36.4%** | 250 / 91 | exp29-prod400k-pinned-main-e2reverted.log |
+| 今晨 06:22 build（main+WETAP 分支） | 157.9 | 15.59 | 2.46 | 24.6% | 313 / 77 | exp29-prod400k-pinned-0816.log |
+
+1. 先把工作树 checkout 回 5ca335fc（§417 docs 提交，main 的祖先）→ 重建 7 个目标 → exp29 = 198.1 / 36.4% = §417 水平。此时才发现 HEAD 是分支 **exp/wetag-20261229（3cae3961，WETAP 全形态 NEGATIVE）**，不是 main。→ `git checkout -f main`（2585d89c）重建 → 157.3 / 24.6%。
+2. main（2585d89c）相对 5ca335fc 的**代码**差异只有 3 个文件：`arch/qwen4exp_fp8/rad_qsa.h`（1a79c0b4，RADIANCE_QSA_DUMP getenv+dump lambda，默认关）、`core/engine_draft.cpp`（04c61e0c，hot_swap 等 state==2，只 API 路径）、`libr3d/r3d_attn_decode_h256.hip`（1702464d，E2）。WETAP 两把在分支上、不在 main。99b5cb39 merge 的树与 5ca335fc 逐字节相同。
+3. **单文件 A/B**：`git checkout 5ca335fc -- libr3d/r3d_attn_decode_h256.hip` → 只 ninja libr3d.dll（其余不动）→ 重启 → exp29 = **195.7 / 3.12 tok/step / 36.4%（250/91）**。→ 归因 = E2 一个文件。E2 的 prefill −3.98%（§437：65.52→62.91 s）还在，但 chain7 400K 接受率 36.4→24.6%、tok/s 196→157（−19.5%）；step 时间只差 2%（15.95→15.65 ms），全差在 tok/step 3.12→2.46。
+4. **为什么原先没发现**：E2 的验证只跑了 det-check（6/6，782BD37FD282D7C7）和一次 14396-token prompt 的 logprobs（e 差 1e−5 级，当时记为「FP 结合序差异，不是判等证据」）。当时的结论是「E2 只动 prefill union 路径（单流 decode num_seqs=1<64 不走 union）」——**漏掉的是 prefill 的数值改动会改 KV/上下文状态 → 后面 decode 的贪心轨迹变 → draft 接受率是轨迹的函数**；这不是 decode 内核回归，但 tok/s 的账一样要算。§441 的对拍两臂都是带 E2 的 build，当然一样。
+5. **机理**：E2 把 union 的 7 行一组（共一张并集页表，q_len=7 / num_seqs=G / NW=4）改成 4 个 2 行 tile 各自的压缩页表（q_len=2 / num_seqs=4G / cu2,ctx2,l2,m2；`nw==1` 的 union 由 NW1=2 改 1 wave，GPREV 扩到 union VREGS≤8）。per-tile 列表长度与 union 不同 → 32-key m-tile 的边界/online-softmax 的 rescale 切点变 → 逐 key FP 求和与 softmax 结合序变 → prefill logits 1e−5 级漂移 → greedy 轨迹改变。原注释「same pages in the same order, hence the same sums」不成立；要在保留旧 tile 边界的前提下做压缩才可能数值不动（未做）。
+6. **恢复**：main 工作树 = main + 回滚该文件（git checkout 5ca335fc -- <file>，已 staged），ninja 重建 libr3d.dll → 起引擎 → exp29 = 195.7 / 36.4%。本 commit 把回滚 + §457 docs 进 main。**origin/main 在本次 push 前仍带 E2。**
+
+**连带记账**：
+- §441–§456 的 400K 数字全部在 E2 在位的 build 上测（chain7 基线 157 / acc 24.6%；tree9@1.5 219–231；WETAP sweep c0 183.3 / c6 196.1 / full form 180–181）。它们**内部同 build 同轮的对照仍有效**，但绝对值不能与 §417 的 198 或今天 196 比；tree9@1.5 的 c6 方向在无 E2 build 上需复测。
+- 今后任何碰 union prefill 数值的改动，判据须加 exp29 acceptance 门（draft_n/acc_n 逐字段不变，或前后各一发 exp29）；det-check/logprobs 对这类改动不够。
+- 这也给 §428「快慢态 ±20–30%」一个可能来源：acceptance 是轨迹函数，对 1e−5 级的数值扰动敏感。同轮同 build 才会一致（这解释为什么 5 发 intra-build 完全稳定、build 间可以差 12pp）。
+- 资产：上面 4 个 exp29 日志；构建产物为 main + E2 回滚的 libr3d.dll（08:37 前后重建）。
