@@ -24434,3 +24434,16 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 - T3 的 vllm #37435 嫌疑（drafter 不继承目标 YaRN）：**排除**。docs/YARN.md 明言 DFlash2/DSpark 读自己的 draft.rope_* 不继承目标；生产 target `model: qwen4exp 40 layers 1048576 ctx`，drafter `E:\software\models\df2\dari-ai-drafter\config.json` max_position_embeddings 1048576、rope_theta 1e7、rope_type `default`（5 层 sliding_window 2048，库窗口也只 2048）；两边原生 1M、无缩放，部署 409600 < 1M → 不适用。
 - T6（zhuchiheng/Brilliance-gfx1100 的「七处改动」）：clone 证实我们仓库的 `origin` 就是它，clone HEAD == `8001067`（本分支 ours 父提交）→ 并非另一个 fork；README-gfx1100.md / GFX1100-CHANGES.txt 已在仓内。clone 在 `E:\software\_refs\brilliance-zhuchiheng`。
 - 下一步候选：T4 prefill kernel（Strata #12090 六刀 / carnelian wide-batch）、T5 多序列 × spec7 的 recurrent-state 留 device（llama.cpp #28118）；情报文件 intel-round4-prefill.md / intel-20261230-multiseq-stability.md（在 _brilliance_probe/docs/ 或 E:\software\docs\ 下）。
+
+## §463 2026-12-30 14:52 2.13 首跑「prefill 回归」是冷态假象：热态 400K 空缓存预填 69.1s（5788 tok/s），与 2.12 clean 66.0s 持平；decode 192.8 tok/s / acc 36.4%
+
+**触发**：§462 后第一次 400K 基准（`exp29-prod400k-round4.log`）warm prompt_n=399933 cache_n=0 **ttft=124.1s**，对照 08:31 的 2.12 clean（`exp29-prod400k-pinned-oldtree.log`，66.0s）看着像 −47% 回归；于是先做旧二进制 A/B 与配置诊断。
+
+- **旧 2.12 备份臂**（`E:\software\radiance-qwen4\bin-backup-main-fe45c1f6` → 复制到 `_ab212home` + 8 个 ROCm DLL；`start-radiance-old212.bat` / `qwen4-unc.old212.yaml` 把 radiance-home 指过去；PID 11668）跑同一脚本（`exp29-prod400k-old212-ab.log`）：warm ttft=100.8s，run 144.4 tok/s / 17.04 ms / 2.46 tok/step / **acc 24.6%**（draft_n 313 acc_n 77）→ 备份是 E2 验收退化态（24.6%），**不是 clean 基线**；它的 prefill 数也偏冷，不作代码质量结论。
+- **诊断对比**（`/diagnostics` 需 `Authorization: Bearer <operator key>`；`old212.diag.json` vs `new213.diag.json`，脚本 `_diagdiff.py`/`_diagdiff2.py`/`_diagksel.py`）：configuration 只多 5 个新选项（`--kld-progress none`、`--per-card-budget off`、`--place-shadow-slots 0`、`--place-turnover-floor -1`、`--process-per-card auto`），无默认值变化；kernel selection 计数 old=libavx 2470 / libgeneric 440 / libr3d 2243 / spechub 2 → new 2472/440/2235/2，差的仅是 `attn_paged -> attn_decode_h256_gqa8_rep2_i4r`（decode）与 `qsa_work_bkey_tail -> qsa_work_bkey_tail_bf16`（尾部极少块），与 prefill 无关。→ 不是配置或内核选择造成的。
+- **复测新 2.13**（`_sched-start.ps1 -Bat start-radiance-qwen4.bat -Port 8099 -Effort low`，PID 34500，14:41:26 起）：
+  - `exp29-prod400k-round4b.log`：cache_n=0 全量 400K → **ttft=69.1s**（399933/69.1 = 5788 tok/s），runs 188.1/192.7/192.2 → MEDIAN **192.2 tok/s** 16.25 ms/step 3.12 tok/step acc 36.4%；
+  - `exp29-prod400k-round4c.log`（前缀已缓存 397312）：warm prompt_n=2621 cache_n=397312 ttft=0.5s，runs 190.1/193.1/192.8/192.9/189.3 → MEDIAN **192.8 tok/s** 16.19 ms/step。
+- **结论**：2.13 无 prefill 回归。第一次 124.1s 是构建/缓存更新后首次 400K 预填的**一次性冷态代价**（内核编译缓存 / 权重页缓存未热），同一进程第二次以及进程重启后的第一次都回到 ~69s；66.0 → 69.1s（+4.7%）和 198.1 → 192.8 tok/s（−2.7%）都在跨时段热漂移范围内，acc 同为 36.4%。**生产保留 2.13；不回滚。**
+- **运维含义**：引擎/构建缓存刚换后第一个 400K 请求会多付 ~55s；之后稳定。若看重首请求延迟，可在重启/更新后立即发一次 ≤400K 的暖机预填，让后续请求回到 69s 档。是否写进重启脚本待定。
+- 临时件（都在 `E:\software\radiance-qwen4\`）：`_ab212home/`、`start-radiance-old212.bat`、`qwen4-unc.old212.yaml`、`old212.diag.json`、`new213.diag.json`、`_diagdiff*.py`、`_diagksel.py`、`_append463.py`。
