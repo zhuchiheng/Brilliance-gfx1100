@@ -397,6 +397,14 @@ int64_t halo_qsa_score_scratch(const RadArgs*);
 /* --- r3d_qsa_work_bkey_tail_bf16.hip: fused QSA indexer key side (work list, block key, tail). */
 int r3d_rad_qsa_work_bkey_tail(const RadArgs* a, RadStream s);
 
+/* --- r3d_attn_qsa3.hip: QSA3's sparse prefill attention (B arm): each group of 4 query rows
+ * unions its top-k cell ids, the natural cache views are repacked into the WMMA F16 block
+ * layouts, and each query attends its group's block union with online softmax and an f32 output
+ * stage (no gate -- the gate-fuse epilogue is milestone 2). Prefill-only: n_q >= 128, D=256,
+ * gqa 8 or 12. */
+int r3d_rad_attn_qsa3(const RadArgs* a, RadStream s);
+int64_t r3d_attn_qsa3_scratch(const RadArgs* a);
+
 
 /* --- r3d_shapes.cpp --- */
 int r3d_shape_rmsnorm         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
@@ -405,6 +413,7 @@ int r3d_shape_hc_write        (const RadParam* p, int n_p, int operand, RadOpdDe
 int r3d_shape_hc_project      (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_qsa_score       (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_qsa_work_bkey_tail(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_attn_qsa3       (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_hc_read         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_hc_write_read   (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_mtp_enter       (const RadParam* p, int n_p, int operand, RadOpdDesc* out);

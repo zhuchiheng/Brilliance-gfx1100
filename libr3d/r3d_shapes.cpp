@@ -162,6 +162,48 @@ int r3d_shape_qsa_score(const RadParam* p, int n_p, int operand, RadOpdDesc* out
     R3D_PICK(list);
 }
 
+/* QSA3's sparse prefill attention. Row-major views of ggml's F-order operands: q [gqa*nh_kv,
+ * n_q, 256] f32; k/v and the natural cache views pk/pv [nh_kv, nk, 256] at the pack's dtype
+ * (q8_0: the row is 8 block_q8_0 = 272 physical bytes, its elements being those bytes, as at
+ * the i4r caches); ids [n_q, ns] i32 cell ids in [0, nk); mask [n_q, nk] f16; out [n_q,
+ * gqa*nh_kv, 256] f32 -- the output transposes q's head/query roles (ggml's dst is [256,
+ * n_head, n_q] F-order). cell_vis [n_q, nk] / q_vis [n_q] / q_vis_col [n_q] i32 are the
+ * derived-visibility planes (the mask path does not read them); pool is the VEC kernel's and
+ * never described here. */
+int r3d_shape_attn_qsa3(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t n_q   = gi(p, n_p, "n_q", 0);
+    const int64_t ns    = gi(p, n_p, "ns", 0);
+    const int64_t nk    = gi(p, n_p, "nk", 0);
+    const int64_t nh_kv = gi(p, n_p, "nh_kv", 0);
+    const int64_t gqa   = gi(p, n_p, "gqa", 8);
+    if (n_q <= 0 || ns <= 0 || nk <= 0 || nk % 4 || nh_kv <= 0 || (gqa != 8 && gqa != 12)) {
+        return RAD_E_UNSUPPORTED;
+    }
+    const char* ds = gs(p, n_p, "dtype");
+    uint32_t dt;
+    int64_t pkw;                      /* the pack view's row width, in elements */
+    if (!ds || !strcmp(ds, "f16"))    { dt = RAD_F16;  pkw = 256; }
+    else if (!strcmp(ds, "bf16"))     { dt = RAD_BF16; pkw = 256; }
+    else if (!strcmp(ds, "q8_0"))     { dt = RAD_I8;   pkw = 272; }   /* 8 block_q8_0 */
+    else return RAD_E_UNSUPPORTED;
+    const int64_t nh = gqa * nh_kv;
+    const RadOpdDesc list[] = {
+        opd(RAD_F32, nh, n_q, 256),
+        opd(dt, nh_kv, nk, pkw),      /* k: a shape reference only, the kernel never reads it */
+        opd(dt, nh_kv, nk, pkw),      /* v: ditto */
+        opd_idx(n_q, nk, -1, 0, ns),  /* ids: cell ids in [0, nk) */
+        opd(RAD_F16, n_q, nk),
+        opd(RAD_I32, n_q, nk),        /* cell_vis, per-query sequence column */
+        opd(RAD_I32, n_q),            /* q_vis */
+        opd(dt, nh_kv, nk, pkw),      /* pk */
+        opd(dt, nh_kv, nk, pkw),      /* pv */
+        opd_none(),                   /* pool: the VEC kernel's */
+        opd(RAD_I32, n_q),            /* q_vis_col */
+        opd(RAD_F32, n_q, nh, 256),
+    };
+    R3D_PICK(list);
+}
+
 /* Fused QSA key-side pass: k [M, n], pos [M], cu [seqs+1], state [seqs, 1, ring, n], sidx [seqs],
  * bt [seqs, blocks], w [n] f32/bf16, rope [3, M] (optional), page [work], bpos [work] or
  * [work, 3], nc [seqs], cache [blocks, n]. */

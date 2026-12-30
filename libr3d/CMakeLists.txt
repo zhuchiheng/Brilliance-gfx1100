@@ -120,6 +120,9 @@ set(R3D_UNITS
   "r3d_attn_decode_h256|"
   # Paged causal prefill at head_dim 256 over the int8 KV cache, libhalo's body (r3dh_ headers).
   "r3d_attn_prefill_h256|"
+  # QSA3's sparse prefill attention (B arm): the top-k cell-id union, the cache repack and the
+  # WMMA attention over the union, ported from fattn-qsa3.cu. F32 output, no gate (milestone 2).
+  "r3d_attn_qsa3|"
   # libhalo's windowed paged attention (scalar split-KV and wave-matrix), head_dim 256 / gqa 2 and
   # 512 / gqa 8, bf16 and int8 caches.
   "r3dh_attn_window|"

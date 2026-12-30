@@ -2481,6 +2481,15 @@ static const RadConstraint cQsaWorkBkeyTail[] = {
     C_GE("ring", 4), C_GE("seqs", 1), C_IN("dtype", "bf16"),
 };
 
+/* QSA3's sparse prefill attention: prefill-only (n_q >= 128), D=256 fixed by the WMMA tiles,
+ * gqa 8 or 12 (the predicate checks), the cache a multiple of 4 keys. The selftest geometry:
+ * 128 queries, 64 top-k cell ids, a 128-key cache, one kv head, gqa 8, f16. */
+static const RadConstraint cAttnQsa3[] = {
+    C_GE("n_q", 128), C_GE("ns", 64), C_LE("ns", 2560),
+    C_GE("nk", 128), C_DIV("nk", 4), C_GE("nh_kv", 1), C_GE("gqa", 8),
+    C_IN("dtype", "f16 bf16 q8_0"),
+};
+
 /* hc_read and mtp_enter: libhalo's constraints (r3dh_hc_fp8.h sets the E4M3 row geometry). */
 static const RadConstraint cHcRead[] = {
     C_GE("M", 1), C_DIV("n", 128), C_LE("n", 7552), C_GE("hc", 2), C_LE("hc", 4),
@@ -4643,6 +4652,15 @@ ROW_DEV_NOTUNE("qsa_score_bf16", "qsa_score", "attn",
     "n a multiple of 32 up to 256, at most 8 heads, any block count and any M",
     "bf16 queries and block keys, an i32 page-id table, f32 scores; a negative table entry scores -inf and not zero",
     R3D_PRIO_ONLY, cQsaScore, halo_rad_qsa_score, nullptr, nullptr, nullptr, r3d_shape_qsa_score),
+/* QSA3's sparse prefill attention (B arm): the per-4-query-group union of the top-k cell ids, the
+ * natural cache views repacked into the WMMA F16 block layouts, and the online-softmax attention
+ * over the union with an f32 output stage. The gate rides in the split-KV merge's gate_had_quant
+ * rows today; fusing it into this epilogue is milestone 2. */
+ROW_DEV_NOTUNE("attn_qsa3", "attn_qsa3", "attn",
+    "QSA3's sparse prefill attention: per-group union of the top-k cell ids, cache repacked into the WMMA F16 block layouts, online-softmax attention with an f32 output",
+    "n_q >= 128 (prefill-only), ns in [1, 2560], nk a multiple of 4 and >= 128, gqa 8 or 12, D=256, one sequence",
+    "f32 query and f32 output, i32 ids, f16/bf16/q8_0 natural cache views, an f16 mask or the derived visibility",
+    R3D_PRIO_ONLY, cAttnQsa3, r3d_rad_attn_qsa3, r3d_attn_qsa3_scratch, nullptr, nullptr, r3d_shape_attn_qsa3),
 /* ---- The 4-token-page lattice (bs4): gqa 6 and 4, plain, ghq and gate_quant; the gate_quant
  * companions of #870's gqa8 bs4 pair and #860's gqa12 bs4 pair; and the gate_quant companion of
  * the block-16 gqa8 int8 pair. ---- */
