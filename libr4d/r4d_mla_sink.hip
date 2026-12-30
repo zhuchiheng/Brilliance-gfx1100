@@ -65,6 +65,7 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -123,7 +124,8 @@ static_assert(sizeof(SinkMeta) == 13 * 8 + 8 + 8 + 20 * 4 + 2 * 4, "SinkMeta is 
 
 /* r4d_mla_sink_pin_form: 0 the launcher's rule, 1 sixteen heads a workgroup, 2 thirty-two, 3 the
  * element-wise key load, 4 unsplit (not the law), 5 sixty-four heads a workgroup, 6 the fused
- * form (the law in one workgroup a row). A test hook (r4d_selftest, r4d_emu); nothing else sets it. */
+ * form (the law in one workgroup a row), 7 Hy4.1 prefill in emulation.
+ * A test hook (r4d_selftest, r4d_emu); nothing else sets it. */
 int g_sink_form = 0;
 
 __device__ __forceinline__ int sink_seq(const int* cu, int seqs, int r) {
@@ -240,11 +242,12 @@ __device__ __forceinline__ void sink_spans(const SinkPro& p, const SinkMeta& m, 
  * the other forms' schedule. KB: key buffers in LDS (`kb` axis). 2 double-buffers the
  * fetched chunk so its store never waits for the chunk being read; 1 stores in place and costs a
  * third barrier a chunk, for half the LDS (a second workgroup a WGP). */
-template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, int KB = 2, bool LAST_REDUCE = false>
+template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, int KB = 2, bool LAST_REDUCE = false,
+          bool SHARE = false>
 __device__ __forceinline__ void mla_sink_rows_body(
     const uint16_t* q, const uint16_t* qrot, const uint16_t* kv, const int* bt, const int* used,
     const int* cu, const int* len, const float* sinks, uint16_t* out, float* scratch,
-    unsigned* ctr, SinkMeta m, SinkPro pro, int* span_pages) {
+    unsigned* ctr, SinkMeta m, SinkPro pro, int* span_pages, float* p_share) {
     constexpr int NT = HG * 128;
     /* A staged piece is 16 bytes: eight bf16 columns of a bf16 row, or sixteen codes of an int8
      * one (its 656 bytes are 41 whole pieces, so a piece never straddles a part of the row). */
@@ -253,6 +256,7 @@ __device__ __forceinline__ void mla_sink_rows_body(
     constexpr int LOADS = (kChunkPieces + NT - 1) / NT;
     static_assert(LOADS <= 32, "staged mask bits");
     static_assert(KB == 1 || KB == 2, "one key buffer or two");
+    static_assert(!SHARE || (KB == 1 && !FUSED), "shared probabilities require single-buffer prefill");
     /* The buffer a chunk reads and the one its successor is stored into: the same buffer when
      * there is only one, hence the mask on the chunk's slot index. */
     constexpr int KMASK = KB - 1;
@@ -523,10 +527,44 @@ __device__ __forceinline__ void mla_sink_rows_body(
         const float next_max = fmaxf(run_max, chunk_max);
         const float alpha = isfinite(next_max) ? expf(run_max - next_max) : 1;
         float p[8], sum = 0;
+        if constexpr (SHARE) {
+            /* Prefill: the four quarter waves of a head group hold the same scores, so each
+             * computes two of the eight probabilities and all four reload the exact f32 values
+             * after one barrier. The arithmetic and sum order are unchanged. */
+            float pe0, pe1;
+            const int e0 = quarter << 1;
+            switch (quarter) {
+            case 0:
+                pe0 = isfinite(score[0]) ? expf(score[0] - next_max) : 0;
+                pe1 = isfinite(score[1]) ? expf(score[1] - next_max) : 0;
+                break;
+            case 1:
+                pe0 = isfinite(score[2]) ? expf(score[2] - next_max) : 0;
+                pe1 = isfinite(score[3]) ? expf(score[3] - next_max) : 0;
+                break;
+            case 2:
+                pe0 = isfinite(score[4]) ? expf(score[4] - next_max) : 0;
+                pe1 = isfinite(score[5]) ? expf(score[5] - next_max) : 0;
+                break;
+            default:
+                pe0 = isfinite(score[6]) ? expf(score[6] - next_max) : 0;
+                pe1 = isfinite(score[7]) ? expf(score[7] - next_max) : 0;
+                break;
+            }
+            p_share[(group * 8 + e0) * 32 + lane] = pe0;
+            p_share[(group * 8 + e0 + 1) * 32 + lane] = pe1;
+            __syncthreads();
 #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            p[e] = isfinite(score[e]) ? expf(score[e] - next_max) : 0;
-            sum += p[e];
+            for (int e = 0; e < 8; ++e) {
+                p[e] = p_share[(group * 8 + e) * 32 + lane];
+                sum += p[e];
+            }
+        } else {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                p[e] = isfinite(score[e]) ? expf(score[e] - next_max) : 0;
+                sum += p[e];
+            }
         }
         /* Both halves add tokens 0-7 before 8-15, so the sixteen lanes of a head agree. */
         const float other = swap16(sum);
@@ -778,7 +816,8 @@ __device__ __forceinline__ void merge_sink_body(const float* scratch, const floa
  * is the vector-cache one; the paged form's range and table slice are read in front of it.
  * The int8 row's scales are read as the one 16-byte piece they are, from the address the row's
  * thread holds, and dequantised at the LDS stash; the audit's zero holds for that form too. */
-template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, class CH, int KB = 2, bool LAST_REDUCE = false>
+template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, class CH, int KB = 2, bool LAST_REDUCE = false,
+          bool SHARE = false>
 __global__ __launch_bounds__(HG * 128) void mla_sink_rows(
     const uint16_t* q, const uint16_t* qrot, const uint16_t* kv, const int* bt, const int* used,
     const int* cu, const int* len, const float* sinks, uint16_t* out, float* scratch,
@@ -794,9 +833,15 @@ __global__ __launch_bounds__(HG * 128) void mla_sink_rows(
         __syncthreads();
     }
     if (CH::on) r4d_chain_wait_vec();
-    mla_sink_rows_body<HG, WIDE, KV8, SEL, FUSED, KB, LAST_REDUCE>(q, qrot, kv, bt, used, cu, len,
-                                                                   sinks, out, scratch, ctr, m, pro,
-                                                                   span_pages);
+    if constexpr (SHARE) {
+        __shared__ __align__(16) float p_share[HG * 8 * 32];
+        mla_sink_rows_body<HG, WIDE, KV8, SEL, FUSED, KB, LAST_REDUCE, SHARE>(
+            q, qrot, kv, bt, used, cu, len, sinks, out, scratch, ctr, m, pro, span_pages,
+            p_share);
+    } else {
+        mla_sink_rows_body<HG, WIDE, KV8, SEL, FUSED, KB, LAST_REDUCE, SHARE>(
+            q, qrot, kv, bt, used, cu, len, sinks, out, scratch, ctr, m, pro, span_pages, nullptr);
+    }
     if (CH::on) r4d_chain_done();
 }
 
@@ -866,7 +911,9 @@ int sink_body(const RadArgs* a, RadStream stream) {
     const long long heads = r4d_geti_or(a, "heads", 0), bs = r4d_geti_or(a, "block_size", 0),
                window = SEL ? 0 : r4d_geti_or(a, "window", 0);
     const float scale = (float)r4d_getf(a, "scale", 0);
-    const long long stable = r4d_geti_or(a, "stable", 0), kb = r4d_geti_or(a, "kb", 2);
+    long long stable = 0;
+    const bool has_stable = r4d_geti(a, "stable", &stable);
+    const long long kb = r4d_geti_or(a, "kb", 2);
     heads_view(q, heads, D);
     heads_view(qr, heads, RD);
     heads_view(o, heads, D);
@@ -997,6 +1044,19 @@ int sink_body(const RadArgs* a, RadStream stream) {
             splits = 1;
         }
     }
+    /* Opt in only for tall, unsplit Hy4.1 prefill. One key buffer frees LDS for more
+     * workgroups to hide the extra barrier. Require explicit stable=0. Both target
+     * models pass stable=1 for verification and omit the key for DFly draft rows. */
+#ifdef R4D_EMU_HOST
+    const bool prefill_opt = form == 7; // compare with ordinary dispatch in the same test
+#else
+    static const bool prefill_opt = [] {
+        const char* s = std::getenv("RADIANCE_HY41_MLA_PREFILL");
+        return s && std::strcmp(s, "1") == 0;
+    }();
+#endif
+    const bool tall_prefill = prefill_opt && has_stable && !stable && !fused && splits == 1 &&
+                              rows > sink_rows_cap(SEL, window, false);
     const bool wide = kv8 ? !((uintptr_t)kv.data & 15) && !(kv.stride[0] % 16) &&
                                     !(kv.stride[2] % 16)
                           : form != 3 && !((uintptr_t)kv.data & 15) && !(kv.stride[0] % 8) &&
@@ -1079,10 +1139,15 @@ int sink_body(const RadArgs* a, RadStream stream) {
     unsigned* ctr = nullptr;
     const bool last_reduce = false;
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && rows <= 64;   /* decode heights */
-#define SINK_EMIT4(HG, WD, K8, FU, CH, KB, LR)                                                     \
-    R4D_EMIT(stream, (mla_sink_rows<HG, WD, K8, SEL, FU, CH, KB, LR>),                             \
+#ifdef R4D_EMU_HOST
+    // An explicit form pin must exercise the intended kernel or fail the test.
+    if (form == 7 && (!tall_prefill || chain)) return RAD_E_UNSUPPORTED;
+#endif
+#define SINK_EMIT5(HG, WD, K8, FU, CH, KB, LR, SH)                                                  \
+    R4D_EMIT(stream, (mla_sink_rows<HG, WD, K8, SEL, FU, CH, KB, LR, SH>),                         \
              dim3((unsigned)rows, (unsigned)((heads + 16 * HG - 1) / (16 * HG)), (unsigned)splits), \
              dim3(HG * 128), 0, qp, rp, kp, bp, up, cp, lp, sp, op, scr, ctr, m)
+#define SINK_EMIT4(HG, WD, K8, FU, CH, KB, LR) SINK_EMIT5(HG, WD, K8, FU, CH, KB, LR, false)
 #define SINK_EMIT3(HG, WD, K8, FU, KB, LR)                                                         \
     (chain ? SINK_EMIT4(HG, WD, K8, FU, r4dchain, KB, LR)                                          \
            : SINK_EMIT4(HG, WD, K8, FU, R4dUnchained, KB, LR))
@@ -1091,7 +1156,10 @@ int sink_body(const RadArgs* a, RadStream stream) {
            : (last_reduce ? SINK_EMIT3(HG, WD, K8, false, KB, true)                                \
                           : SINK_EMIT3(HG, WD, K8, false, KB, false)))
 /* `kb`: one key buffer (a second workgroup a WGP) or two (a barrier a chunk fewer). */
-#define SINK_EMIT(HG, WD, K8) (kb == 1 ? SINK_EMIT2(HG, WD, K8, 1) : SINK_EMIT2(HG, WD, K8, 2))
+/* Instantiate the shared softmax only for unsplit, unchained, one-buffer prefill. */
+#define SINK_EMIT(HG, WD, K8)                                                                      \
+    (tall_prefill && !chain ? SINK_EMIT5(HG, WD, K8, false, R4dUnchained, 1, false, true)           \
+                            : (kb == 1 ? SINK_EMIT2(HG, WD, K8, 1) : SINK_EMIT2(HG, WD, K8, 2)))
     int rc;
     if (kv8) {
         if (hg == 4) rc = SINK_EMIT(4, true, true);
@@ -1107,6 +1175,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
 #undef SINK_EMIT2
 #undef SINK_EMIT3
 #undef SINK_EMIT4
+#undef SINK_EMIT5
     if (rc == RAD_OK && splits > 1 && !last_reduce)
         rc = chain ? R4D_EMIT(stream, (merge_sink<r4dchain>), dim3((unsigned)rows, (unsigned)heads),
                               dim3(128), 0, (const float*)scr, sp, op, m)

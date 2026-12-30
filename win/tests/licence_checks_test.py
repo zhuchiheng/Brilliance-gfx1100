@@ -13,8 +13,9 @@ from unittest.mock import patch
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
 from gate_check_lib import run_checks
-from package_audit import (COMGR_LICENCE, HIP_DLLS, INDEX, MODELS, TEXT_RE, THIRD, Report, check_internal, check_licences,
-                           check_plugins, expected_plugins)
+from package_audit import (COMGR_LICENCE, GOOSE_ACP_FILES, GOOSE_LICENSE_SHA256, HIP_DLLS, INDEX, MODELS, TEXT_RE,
+                           THIRD, Report, accepted_vendor_paths, check_goose_scheduler, check_internal,
+                           check_licences, check_plugins, expected_plugins)
 
 SCOPE = "win/tools/profile-scope.json"
 PROFILE = "win/profiles/tiny.yaml"
@@ -119,25 +120,52 @@ class LicenceChecksTest(unittest.TestCase):
                 self.assertEqual({k: v["verdict"] for k, v in results.items()},
                                  {"profile-scope": "pass", "runtime-licences": "pass"}, results)
 
+    def test_repository_profile_terms_and_notices(self):
+        # Exercise the release gates on real inputs too, before staging a ZIP.
+        root = TOOLS.parents[1]
+        paths = {SCOPE, TERMS, SUPPORT, "win/cmake/RadWindows.cmake",
+                 "win/package.ps1", "win/app/stage-betterbench.ps1"}
+        for folder in ("win/licenses", "win/model-licenses", "win/profiles"):
+            paths.update(p.relative_to(root).as_posix() for p in (root / folder).iterdir() if p.is_file())
+        ctx = SimpleNamespace(zip="", source=str(root), source_names=lambda: paths,
+                              source_read=lambda path: (root / path).read_bytes())
+        results = {name: result for name, _, result in run_checks(TOOLS / "gate_checks", ctx, pre_snapshot=True)}
+        for name in ("profile-scope", "runtime-licences"):
+            self.assertEqual(results[name]["verdict"], "pass", results[name])
+
+    def test_quant_subfolder_keeps_the_repo_owner(self):
+        for path in (SCOPE, PROFILE):
+            self.source[path] = self.source[path].replace(b"owner/tiny/tiny.rad", b"owner/tiny/v1-next/tiny.rad")
+        self.assertEqual(self.checks()["profile-scope"]["verdict"], "pass")
+        self.source[PROFILE] = self.source[PROFILE].replace(b"owner/tiny/", b"other/tiny/")
+        self.assert_failure(self.checks(), "profile-scope", "expected model routes")
+
     def test_repeated_scope_section_cannot_hide_routes(self):
         self.source[SCOPE] = b'{"profiles": {},' + self.source[SCOPE].lstrip()[1:]
         result = self.checks()["profile-scope"]
         self.assertEqual(result["verdict"], "fail")
         self.assertIn("duplicate JSON key 'profiles'", result["reason"])
 
-    def test_experimental_route_uses_licence_checks_without_a_support_label(self):
+    def test_profile_in_retired_subfolder_fails(self):
+        self.source["win/profiles/experimental/other.yaml"] = self.source[PROFILE]
+        package = package_fixture(self.source, hip=False)
+        for result in (self.checks(), self.checks(package)):
+            self.assert_failure(result, "profile-scope", "move the profile into")
+
+    def test_flat_preview_profile_is_checked(self):
         scope = json.loads(self.source[SCOPE])
-        scope["experimental"] = {"opt-in": {"models": {"tiny-route": "tiny-model"}}}
+        scope["profiles"]["second"] = {"support": "Preview", "models": {"tiny-route": "tiny-model"}}
         self.source[SCOPE] = json.dumps(scope).encode()
-        path = "win/profiles/experimental/opt-in.yaml"
+        self.source[SUPPORT] += b"| Second model | **Preview**. Profile: `second` |\n"
+        path = "win/profiles/second.yaml"
         self.source[path] = self.source[PROFILE]
         package = package_fixture(self.source, hip=False)
         self.assertEqual(self.checks()["profile-scope"]["verdict"], "pass")
         self.assertEqual(self.checks(package)["profile-scope"]["verdict"], "pass")
         self.source[path] = self.source[path].replace(b"tiny.rad", b"wrong.rad")
         self.assert_failure(self.checks(), "profile-scope", "expected model routes")
-        del package[path.removeprefix("win/")]
-        self.assert_failure(self.checks(package), "profile-scope", "experimental/opt-in.yaml is missing")
+        del package["profiles/second.yaml"]
+        self.assert_failure(self.checks(package), "profile-scope", "missing from shipped profiles")
 
     def test_missing_model_licence(self):
         del self.source[MODEL_LICENCE]
@@ -330,9 +358,89 @@ class NativePathAuditTest(unittest.TestCase):
         self.assertNotIn("accepted vendor path", "\n".join(changed.notes))
         self.assertIn(f"FixtureVendor appears in 1 files ({path})", "\n".join(changed.warnings))
 
-    def test_vendor_path_regex_requires_exact_literal_location_and_bytes(self):
+    def test_optional_goose_requires_launcher_and_installer_without_full_cli(self):
         path = "tools/goose/goose.exe"
-        other = "tools/goose/goose-acp.exe"
+        pin = accepted_vendor_paths()[path]
+        source = {key: pin[key] for key in ("source", "archive", "archive_sha256")}
+        manifest = {"goose_scheduler": source}
+        files = {path: pin["sha256"], "tools/goose/LICENSE.txt": pin["license_sha256"]}
+        for dll in pin["dlls"]:
+            files["tools/goose/" + dll] = files["bin/" + dll] = "a" * 64
+
+        def errors():
+            report = Report()
+            check_goose_scheduler(manifest, files, report)
+            return report.errors
+
+        self.assertFalse(errors())  # Older bundled package.
+        source.update(delivery="optional", executable_sha256=pin["sha256"], launcher_sha256="b" * 64)
+        files[path] = source["launcher_sha256"]
+        self.assertTrue(errors())
+        files["dashboard/goose_cli.py"] = "c" * 64
+        self.assertFalse(errors())
+        files["tools/duplicate.exe"] = pin["sha256"]
+        self.assertTrue(errors())
+        del files["tools/duplicate.exe"]
+        files[path] = "d" * 64
+        self.assertTrue(errors())
+
+    def test_bundled_acp_requires_native_modules_and_launcher_without_cli(self):
+        path = "tools/goose/goose.exe"
+        pins = accepted_vendor_paths()
+        pin = pins.get(path, {})
+        acp_sha = pins.get("tools/goose/goose-acp.exe", {}).get("sha256", "e" * 64)
+        launcher_sha = "b" * 64
+        manifest = {"brilliance": "0.4.5",
+                    "goose_scheduler": {"delivery": "bundled-acp", "runtime": "native-acp",
+                                        "launcher_sha256": launcher_sha}}
+        files = {path: launcher_sha, "tools/goose/LICENSE.txt": pin.get("license_sha256", GOOSE_LICENSE_SHA256),
+                 "tools/goose/goose-acp.exe": acp_sha}
+        for name in GOOSE_ACP_FILES:
+            if name != "tools/goose/goose-acp.exe":
+                files[name] = "c" * 64
+        for dll in pin.get("dlls", ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"]):
+            files["tools/goose/" + dll] = files["bin/" + dll] = "a" * 64
+
+        def errors():
+            report = Report()
+            check_goose_scheduler(manifest, files, report)
+            return report.errors
+
+        self.assertEqual(errors(), [])
+        for extra in ({"executable_sha256": pin.get("sha256", "f" * 64)},
+                      {"archive": "goose.zip"}, {"source": "https://example.invalid"}):
+            saved = dict(manifest["goose_scheduler"])
+            manifest["goose_scheduler"].update(extra)
+            self.assertTrue(errors(), extra)
+            manifest["goose_scheduler"] = saved
+
+        files["dashboard/goose_cli.py"] = "c" * 64
+        self.assertTrue(errors())
+        del files["dashboard/goose_cli.py"]
+
+        if pin.get("sha256"):
+            files["tools/full-cli.exe"] = pin["sha256"]
+            self.assertTrue(errors())
+            del files["tools/full-cli.exe"]
+
+        for name in ("dashboard/goose_native_mcp.py", "dashboard/goose_memory.py",
+                     "dashboard/goose_tutorial.py", "tools/goose/goose-acp.exe"):
+            saved = files.pop(name)
+            self.assertTrue(errors(), name)
+            files[name] = saved
+
+        manifest["goose_scheduler"]["runtime"] = "acp"
+        self.assertTrue(errors())
+        manifest["goose_scheduler"]["runtime"] = "native-acp"
+        manifest["goose_scheduler"]["launcher_sha256"] = "0" * 64
+        self.assertTrue(errors())
+        manifest["goose_scheduler"]["launcher_sha256"] = launcher_sha
+        files["tools/goose/msvcp140.dll"] = "9" * 64
+        self.assertTrue(errors())
+
+    def test_vendor_path_regex_requires_exact_literal_location_and_bytes(self):
+        path = "tools/goose/goose-acp.exe"
+        other = "tools/goose/msvcp140.dll"
         pattern = r"C:\\Users\\[^\\\s]+"
         expression = pattern.encode("ascii") + b"\0"
         partial = expression[:-1] + b"unexpected\0"
@@ -368,12 +476,14 @@ class PluginAuditTest(unittest.TestCase):
         if copy_stock:
             stock = root / "share/radiance/architectures/qwen4exp_fp8.dll"
             (root / "share/radiance-looper/architectures/qwen4exp_fp8.dll").write_bytes(stock.read_bytes())
-        (root / "profiles/experimental").mkdir(parents=True)
+        (root / "profiles").mkdir(parents=True)
+        (root / "profiles/ds-v4-pro-qwen35-9b-heretic-1card.yaml").write_text(
+            "server:\n  kernels: libr3d,libavx\n", encoding="utf-8")
         (root / "profiles/ling.yaml").write_text("server:\n  kernels: libr4d,libavx,ktqi  # ranked\nmodels:\n  a:\n"
                                                  "    model: x.rad\n", encoding="utf-8")
         (root / "profiles/ernie.yaml").write_text("server:\n  kernels: libr4d_ernie55,libr4d\nmodels:\n  a:\n"
                                                   "    model: x.rad\n", encoding="utf-8")
-        (root / "profiles/experimental/loop.yaml").write_text(
+        (root / "profiles/loop.yaml").write_text(
             "models:\n  a:\n    model: x.rad\n    plugin-options:\n      qwen4exp_fp8:\n        looper-mode: hc-cascade\n",
             encoding="utf-8")
         rep = Report()

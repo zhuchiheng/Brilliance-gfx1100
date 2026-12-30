@@ -297,7 +297,7 @@ def check_docs(pkg, root, rep):
 
 def vendor_native(rel):
     if rel.startswith("runtime/python/") or rel in {
-        "tools/goose/goose-acp.exe", "tools/goose/goose.exe", "tools/goose/msvcp140.dll",
+        "tools/goose/goose-acp.exe", "tools/goose/msvcp140.dll",
         "tools/goose/vcruntime140.dll", "tools/goose/vcruntime140_1.dll",
     }:
         return True
@@ -346,7 +346,11 @@ def check_internal(pkg, rep):
             continue
         with open(full, "rb") as f:
             data = f.read()
-        if ext in NATIVE_EXT and not vendor_native(rel.lower()):
+        # The same path held a vendor CLI on older releases. Only the pinned
+        # binary gets the vendor rules. Scan the new notice as our own build.
+        legacy_cli = (rel == "tools/goose/goose.exe" and
+                      hashlib.sha256(data).hexdigest() == vendor_paths.get(rel, {}).get("sha256"))
+        if ext in NATIVE_EXT and not legacy_cli and not vendor_native(rel.lower()):
             paths = native_builder_paths(data)
             if paths:
                 rep.err("native paths", "%s contains %d absolute builder path(s), including %.200r"
@@ -407,7 +411,7 @@ def check_manifest(pkg, rep):
     if os.path.isabs(m.get("build_tree", "")):
         rep.err("manifest", "build_tree exposes an absolute build-machine path")
     files = m.get("files", {})
-    check_goose_scheduler(m, files, rep)
+    check_goose_scheduler(m, files, rep, pkg)
     runtime = {k for k in files if k.startswith("runtime/brt/")}
     if m.get("package") == prefix or runtime or "brilliance_runtime" in m:
         host, rank = "runtime/brt/radiance.exe", "bin/radiance.exe"
@@ -575,10 +579,8 @@ def check_plugins(pkg, rep):
         return
     have = {plugin_stem(path).lower() for path in expected & actual if PLUGIN_FILES[path]["kind"] == "kernels"}
     profiles, named = 0, set()
-    for sub in ("profiles", "profiles/experimental"):
-        folder = os.path.join(pkg, sub)
-        if not os.path.isdir(folder):
-            continue
+    folder = os.path.join(pkg, "profiles")
+    if os.path.isdir(folder):
         for f in sorted(os.listdir(folder)):
             if not f.endswith(".yaml"):
                 continue
@@ -589,31 +591,102 @@ def check_plugins(pkg, rep):
             for name in (m.group(1).split(",") if m else []):
                 if not name.strip():
                     continue
+                # The RX 7900 source-build profile also ships as a configuration example.
+                # Only its gfx11 kernel is absent from a gfx12-only package.
+                if (f == "ds-v4-pro-qwen35-9b-heretic-1card.yaml" and name.strip() == "libr3d"
+                        and not any(chip.startswith("gfx11") for chip in docs_check.PACKAGE_GPU_TARGETS)):
+                    continue
                 named.add(name.strip())
                 if plugin_stem(name).lower() not in have:
                     rep.err("plugins", "%s/%s names the kernel plugin %s in kernels:, and no plugin home in the "
-                            "package has it" % (sub, f, name.strip()))
+                            "package has it" % ("profiles", f, name.strip()))
     if len(rep.errors) == before:
         rep.ok("plugins", "%d profiles name %d kernel plugins (%s), all present; %d expected plugin files present"
                % (profiles, len(named), ", ".join(sorted(named)), len(expected)))
 
 
-def check_goose_scheduler(manifest, files, rep):
+GOOSE_LICENSE_SHA256 = "44459b86c2e96fdbfd8a6b5c33d30d4b04b5293fcb2ec96fe4dcc4e0f90b8962"
+GOOSE_DLLS = ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
+GOOSE_ACP_FILES = (
+    "dashboard/goose_runtime_contract.py", "dashboard/goose_scheduler_runtime.py",
+    "dashboard/goose_scheduler_relay.py", "dashboard/goose_cron.py",
+    "dashboard/goose_schedule_store.py", "dashboard/goose_scheduled_run.py",
+    "dashboard/goose_native_mcp.py", "dashboard/goose_memory.py", "dashboard/goose_tutorial.py",
+    "tools/goose/goose-acp.exe",
+)
+
+
+def check_goose_scheduler(manifest, files, rep, pkg=None):
     version = re.match(r"^(\d+)\.(\d+)\.(\d+)", str(manifest.get("brilliance", "")))
-    has_scheduler = "goose_scheduler" in manifest or "tools/goose/goose.exe" in files
+    path = "tools/goose/goose.exe"
+    has_scheduler = "goose_scheduler" in manifest or path in files
     if not has_scheduler and (not version or tuple(map(int, version.groups())) < (0, 4, 3)):
         return
-    path = "tools/goose/goose.exe"
-    pin = accepted_vendor_paths()[path]
+    vendor = accepted_vendor_paths()
+    pin = vendor.get(path)
+    scheduler = manifest.get("goose_scheduler") or {}
+    delivery = scheduler.get("delivery")
+
+    if delivery == "bundled-acp":
+        expected = {"delivery": "bundled-acp", "runtime": "native-acp",
+                    "launcher_sha256": files.get(path)}
+        if manifest.get("goose_scheduler") != expected or (
+                not isinstance(expected["launcher_sha256"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", expected["launcher_sha256"])):
+            rep.err("Native scheduler", "goose_scheduler must name only delivery bundled-acp, "
+                    "runtime native-acp and the tiny launcher's launcher_sha256")
+        for name in GOOSE_ACP_FILES:
+            if not files.get(name):
+                rep.err("Native scheduler", "missing " + name)
+        acp_sha = vendor.get("tools/goose/goose-acp.exe", {}).get("sha256")
+        if acp_sha and files.get("tools/goose/goose-acp.exe") != acp_sha:
+            rep.err("Native scheduler", "goose-acp.exe differs from the pinned ACP executable")
+        if "dashboard/goose_cli.py" in files or (pkg and os.path.exists(os.path.join(pkg, "dashboard/goose_cli.py"))):
+            rep.err("Goose CLI", "dashboard/goose_cli.py must not ship")
+        if pin and (pin["sha256"] in files.values() or files.get(path) == pin["sha256"]):
+            rep.err("Goose CLI", "the full Goose CLI executable must not ship")
+        launcher = os.path.join(pkg, path) if pkg else None
+        if launcher and (not os.path.isfile(launcher)
+                         or not 0 < os.path.getsize(launcher) < 1024 * 1024):
+            rep.err("Native scheduler", "missing or oversized compatibility launcher")
+        license_sha = (pin or {}).get("license_sha256", GOOSE_LICENSE_SHA256)
+        if files.get("tools/goose/LICENSE.txt") != license_sha:
+            rep.err("Goose CLI", "LICENSE.txt is missing or differs from the pinned license")
+        for dll in (pin or {}).get("dlls", GOOSE_DLLS):
+            digest = files.get("tools/goose/" + dll)
+            if not digest or digest != files.get("bin/" + dll):
+                rep.err("Goose CLI", "%s must match the app-local redistributable in bin" % dll)
+        return
+
+    # Earlier packages (bundled full CLI or the retired on-demand optional CLI) stay
+    # verifiable so old installs and rollback targets keep passing validation.
+    if not pin:
+        rep.err("Goose CLI", "no pinned Goose CLI record to validate this older package")
+        return
     expected = {key: pin[key] for key in ("source", "archive", "archive_sha256")}
+    optional = delivery == "optional"
+    if optional:
+        if scheduler.get("runtime") == "native-acp":
+            expected["runtime"] = "native-acp"
+            for name in ("dashboard/goose_cron.py", "dashboard/goose_schedule_store.py",
+                         "dashboard/goose_scheduled_run.py", "tools/goose/goose-acp.exe"):
+                if not files.get(name):
+                    rep.err("Native scheduler", "missing " + name)
+        expected.update(delivery="optional", executable_sha256=pin["sha256"], launcher_sha256=files.get(path))
+        if not files.get("dashboard/goose_cli.py") or not files.get(path) or pin["sha256"] in files.values():
+            rep.err("Goose CLI", "expected the CLI installer and launcher without the full CLI")
+        if pkg:
+            launcher = os.path.join(pkg, path)
+            if not os.path.isfile(launcher) or not 0 < os.path.getsize(launcher) < 1024 * 1024:
+                rep.err("Goose CLI", "missing or oversized CLI launcher")
     if manifest.get("goose_scheduler") != expected:
-        rep.err("Goose scheduler", "archive provenance does not match the pinned release")
-    if files.get(path) != pin["sha256"] or files.get("tools/goose/LICENSE.txt") != pin["license_sha256"]:
-        rep.err("Goose scheduler", "executable or license is missing or differs from its pin")
+        rep.err("Goose CLI", "archive provenance does not match the pinned release")
+    if (not optional and files.get(path) != pin["sha256"]) or files.get("tools/goose/LICENSE.txt") != pin["license_sha256"]:
+        rep.err("Goose CLI", "executable or license is missing or differs from its pin")
     for dll in pin["dlls"]:
         digest = files.get("tools/goose/" + dll)
         if not digest or digest != files.get("bin/" + dll):
-            rep.err("Goose scheduler", "%s must match the app-local redistributable in bin" % dll)
+            rep.err("Goose CLI", "%s must match the app-local redistributable in bin" % dll)
 
 
 def main():

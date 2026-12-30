@@ -12,6 +12,11 @@
 
 #include "ktqi_dev.h"
 
+/* MoE decode/verify chain ceiling stays at 64 so BM=128, CBG=2, and SSUH prefill stay unchained. */
+#ifndef KTQI_MOE_CHAIN_MAX_M
+#define KTQI_MOE_CHAIN_MAX_M 64
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -162,13 +167,16 @@ typedef struct KtqiMoe {
     uint8_t     gate_up;    /* 1 gate_up (two matrices a workgroup, h out), 0 otherwise */
     uint8_t     up;         /* 1 moe_ktq_up (one matrix, relu2, f16 h out), 0 otherwise */
     uint8_t     rot;        /* the op rotates its input (0: down with h_rot = 1, xr is h itself) */
-    uint8_t     chain;      /* kernel chaining (1: emit r4dchain forms at decode/verify heights) */
+    uint8_t     chain : 1;  /* kernel chaining (1: emit r4dchain forms at decode/verify heights); the host reads it */
+    uint8_t     one_row_dot2 : 1; /* Brilliance: moe_pass sums a one-row unit with v_dot2_f32_f16 (upstream r0.7.5), not
+                             * the f16 WMMA every other row count takes (moe.c, BRILLIANCE_KTQI_FAST_ONE_ROW). It shares
+                             * chain's byte: the block is full at 512 B and ew_pitch must stay at 504. */
     uint8_t     moe_mode;   /* KTQI_MOE_MODE_* (from KTQI_MOE_MODE env var) */
     uint8_t     h_a8;       /* 1: down reads fused compact a8g128 directly from h and skips moe_prep */
     uint8_t     acc_gather; /* 1: moe_ktq_down_gather deterministic int32 fixed-point gather mode */
-    uint8_t     ew_f32;     /* down_gather: 1=f32 ew, 0=bf16; gate_up/up prefill (M > KTQI_CHAIN_MAX_M): 1=allow SSUH */
+    uint8_t     ew_f32;     /* down_gather: 1=f32 ew, 0=bf16; gate_up/up prefill (M > KTQI_MOE_CHAIN_MAX_M): 1=allow SSUH */
     const void* ew;         /* down_gather: routing weights [M, top_k]; gate_up/up prefill: ssuh_flag device slot */
-    int32_t     ew_pitch;   /* down_gather: row pitch of ew; SSUH active: ssuh_gen, else 0 (replay stability) */
+    int32_t     ew_pitch;   /* down_gather: row pitch of ew; non-down_gather: always 0 (graph-replay byte 504 invariance) */
     int32_t     M_tok;      /* token count M for down_gather */
 } KtqiMoe;
 
@@ -192,9 +200,6 @@ static KTQI_MOE_HD inline int ktqi_moe_shared_suh(const KtqiMoe* a) {
 }
 static KTQI_MOE_HD inline unsigned* ktqi_moe_ssuh_flag(const KtqiMoe* a) {
     return a->acc_gather ? (unsigned*)0 : (unsigned*)a->ew;
-}
-static KTQI_MOE_HD inline uint32_t ktqi_moe_ssuh_gen(const KtqiMoe* a) {
-    return a->acc_gather ? 0u : (uint32_t)a->ew_pitch;
 }
 #undef KTQI_MOE_HD
 

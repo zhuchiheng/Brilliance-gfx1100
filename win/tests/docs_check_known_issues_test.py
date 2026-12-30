@@ -35,6 +35,10 @@ def validate(text):
 
 
 class KnownIssuesTest(unittest.TestCase):
+    def test_open_row_needs_an_outstanding_check(self):
+        for resolution in ("Fixed in 0.4.2", "Fixed: retested"):
+            self.assertTrue(findings(ROW[:-1] + [resolution]))
+
     def test_valid_rows(self):
         rows = [
             ROW,
@@ -82,6 +86,47 @@ class KnownIssuesTest(unittest.TestCase):
         self.assertEqual(report.errors + report.warnings, [])
         docs_check.check_link(ROOT, "win/SUPPORT.md", 3, "../README.md", report)
         self.assertIn("does not resolve to the same document in the package", report.warnings[0])
+
+
+class ReleaseConsistencyTest(unittest.TestCase):
+    def test_table_width_ignores_escaped_pipes_and_code_blocks(self):
+        table = "| A | B |\n|---|---|\n| a \\| b | c |\n| a | b | c |\n"
+        report = docs_check.Report()
+        docs_check.check_table_widths("guide.md", enumerate((table + "```\n" + table + "```").splitlines(), 1), report)
+        self.assertEqual(report.errors, ["guide.md:4: table has 3 columns, expected 2"])
+
+    def test_sizing_table_follows_profile(self):
+        profile = "    max-model-len: 8192\n    max-num-batched-tokens: 512\n    weights-disk-tier: true"
+        table = ("| Profile | Context tokens | Batch tokens | Disk tier |\n"
+                 "|---|---:|---:|---|\n| `example` | 8,192 | 512 | On |\n")
+        for before, after in (("8192", "32768"), ("512", "1024"), ("true", "false"), ("true", "true")):
+            with self.subTest(after=after):
+                report = docs_check.Report()
+                docs_check.check_profile_examples(enumerate(table.splitlines(), 1),
+                                                  {"example": profile.replace(before, after)}, report)
+                self.assertEqual(bool(report.errors), before != after)
+
+    def test_plugin_inventory(self):
+        report = docs_check.Report()
+        docs_check.check_plugin_notices("ktq\tdll\tgfx12\thome\troot\tkernels\ta.dll b.dll",
+                                        "a.dll and obsolete_b.dll", report)
+        self.assertEqual(len(report.errors), 1)
+        self.assertIn("b.dll", report.errors[0])
+
+    def test_recommendations_ignore_alternatives(self):
+        preview = "| `one` | **Recommended** |\n| `two` | Preview |"
+        report = docs_check.Report()
+        docs_check.check_recommendations(preview, [{"recommended": "one"}], report)
+        self.assertFalse(report.errors)
+        docs_check.check_recommendations(preview, [{"recommended": "two"}], report)
+        self.assertTrue(report.errors)
+
+    def test_bundle_version_is_distinct_from_history_and_next(self):
+        report = docs_check.Report()
+        support = "Upgraded from `ktq-2.12.0-r0.7.4`\n| radiance-ktq (`ktq-2.13.0-r0.7.8`) |"
+        docs_check.check_ktq_versions(support, {"NOTICE": "ktq-2.13.0-r0.7.8-next",
+                                               "index": "ktq-2.13.0-r0.7.8"}, report)
+        self.assertEqual(report.errors, ["NOTICE: missing current KTQ tag ktq-2.13.0-r0.7.8"])
 
 
 class ReleasePlaceholderTest(unittest.TestCase):

@@ -35,7 +35,9 @@ EMU_GUARDS = {
     "libr4d/r4d_attn_rel.hip": 4,
     "libr4d/r4d_ds41_ggml.hip": 1,
     "libr4d/r4d_ds41_ggml_mr.hip": 5,
-    "libr4d/r4d_mla_sink.hip": 1,
+    # 3: one retained `s_dcache_inv` host-emulation skip plus two host-emulator-only Hy4.1
+    # prefill form-7 checks (f69f675be / f65ff4768). Shapes verified strictly below.
+    "libr4d/r4d_mla_sink.hip": 3,
     "libhalo/halo_chain.h": 1,
     "libhalo/halo_gemm_fp8a8.hip": 1,
     "libgeneric/gen_common.h": 1,
@@ -197,6 +199,57 @@ def find_dim3_args(line: str) -> list[list[str]]:
     return out
 
 
+def audit_mla_sink_emu_guards(root: pathlib.Path, fails: list[str]) -> None:
+    """Rule 2 (strict): verify the three R4D_EMU_HOST branches in libr4d/r4d_mla_sink.hip.
+
+    One is the retained `s_dcache_inv` host-emulation skip; the other two are the
+    host-emulator-only Hy4.1 prefill form-7 checks added in f69f675be / f65ff4768: the
+    `form == 7` prefill_opt pin and the forced-pin fallback refusal. Reject any other
+    guard shape or extra branch, not just a wrong count.
+    """
+    p = root / "libr4d/r4d_mla_sink.hip"
+    if not p.is_file():
+        return
+    lines = strip_comments_preserve_lines(p.read_text(errors="replace")).splitlines()
+    re_open = re.compile(r"^\s*#\s*(ifdef|ifndef)\s+R4D_EMU_HOST\s*$")
+    re_if = re.compile(r"^\s*#\s*(?:ifdef|ifndef|if)\b")
+    re_endif = re.compile(r"^\s*#\s*endif\b")
+    guards = []
+    for i, line in enumerate(lines, 1):
+        m = re_open.match(line)
+        if not m:
+            continue
+        body = [line]
+        depth = 1
+        for raw in lines[i:]:
+            body.append(raw)
+            if re_if.match(raw):
+                depth += 1
+            elif re_endif.match(raw):
+                depth -= 1
+                if depth == 0:
+                    break
+        guards.append((i, m.group(1), "\n".join(body)))
+    expected = [
+        ("ifndef", ('asm volatile("s_dcache_inv', "s_wait_kmcnt 0x0")),
+        ("ifdef", ('const bool prefill_opt = form == 7;',
+                   'std::getenv("RADIANCE_HY41_MLA_PREFILL")')),
+        ("ifdef", ("if (form == 7 && (!tall_prefill || chain)) return RAD_E_UNSUPPORTED;",)),
+    ]
+    if len(guards) != len(expected):
+        fails.append(
+            f"libr4d/r4d_mla_sink.hip: R4D_EMU_HOST guards at "
+            f"{[ln for ln, _, _ in guards]}; expected {len(expected)} retained/test-only guards"
+        )
+        return
+    for (ln, kind, body), (want_kind, needles) in zip(guards, expected):
+        if kind != want_kind:
+            fails.append(f"libr4d/r4d_mla_sink.hip:{ln}: expected #{want_kind} R4D_EMU_HOST, got #{kind}")
+        for needle in needles:
+            if needle not in body:
+                fails.append(f"libr4d/r4d_mla_sink.hip:{ln}: R4D_EMU_HOST guard missing `{needle}`")
+
+
 def main() -> int:
     root = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(".")
     fails: list[str] = []
@@ -274,6 +327,7 @@ def main() -> int:
             fails.append(f"{path}: R4D_EMU_HOST guard lines {lines}; expected {expected} retained guard(s)")
 
     audit_r3d_halo_odr(root, fails)
+    audit_mla_sink_emu_guards(root, fails)
 
     if fails:
         for f in fails:

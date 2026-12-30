@@ -1,7 +1,7 @@
 # Brilliance as a Windows service (preview)
 
-`serve.ps1 -Install` runs the server as a Windows service under LocalSystem. It is a **preview** in
-Brilliance 0.4.1: the parts below that need an elevated install have not been run on a release.
+`serve.ps1 -Install` runs the server as a Windows service under LocalSystem. This is a **preview**.
+The steps that need an elevated install have not been verified on a release.
 
 | Checked by host tests | Not yet verified on an installed service |
 |---|---|
@@ -104,9 +104,9 @@ exercises this console path.
 These are the intended settings and permissions. Review the dry run first and verify the
 settings and ACLs on any service you install.
 
-    .\win\serve.ps1 <profile> [-Bus N | -Device N] [-Listen ADDR] [-Port N] [-ApiKey off|env:NAME]
+    .\serve.ps1 <profile> [-Bus N | -Device N] [-Listen ADDR] [-Port N] [-ApiKey off|env:NAME|file:PATH]
                     -Install [-Name NAME] [-Manual] [-NoRestart] [-StopTimeoutS S] [-Log FILE] [-Exe PATH] [-WhatIf]
-    .\win\serve.ps1 <profile> -Uninstall [-Name NAME] [-WaitS S] [-WhatIf]
+    .\serve.ps1 <profile> -Uninstall [-Name NAME] [-WaitS S] [-WhatIf]
 
 (In the package it is `.\serve.ps1`, beside `bin\`.)
 
@@ -121,9 +121,10 @@ settings and ACLs on any service you install.
   environment as `BRILLIANCE_SERVER_HOST`, `BRILLIANCE_SERVER_PORT` and `BRILLIANCE_SERVER_API_KEY`
   (`off` or `env:NAME`), which radiance applies over the YAML's `server:` block at the start and at
   every reload. `-WhatIf` and `-Install` print the host, port and key radiance reads that way.
-- `-ApiKey env:NAME` copies the value of `NAME` in the installing shell into
+- `-ApiKey file:PATH` reads the key from a file. `-ApiKey env:NAME` reads it from the installing
+  shell. The installer copies the value into
   `%ProgramData%\Brilliance\keys\<Name>.key`, readable by SYSTEM and Administrators only, and the
-  service gets `--env-from-file NAME=<that file>` and `BRILLIANCE_SERVER_API_KEY=env:NAME`.
+  service reads it with `--env-from-file`. With `file:PATH` the variable is `BRILLIANCE_SETTINGS_API_KEY`.
   `-ApiKey off` serves without a key. A profile with a literal `api-key:` is refused, with or without
   `-ApiKey`: its copy would hold the key, readable by every local user. A profile that already says `api-key-env: NAME`, installed with no
   `-ApiKey`, needs `NAME` twice: in the installing PowerShell, for the install's `--check`, and in
@@ -236,8 +237,8 @@ port opened to the network needs a firewall rule, which is the administrator's t
 unpacked under `C:\Program Files`: `-Install` refuses a build in a source tree you can write to. Note
 the GPU tuning in force when you record results.
 
-0. **Open an elevated PowerShell** (Run as administrator) in the package's folder, where the script is
-   `.\serve.ps1` rather than `.\win\serve.ps1`.
+0. **Open an elevated PowerShell** (Run as administrator) in the package folder,
+   where the script is `.\serve.ps1`. The example uses PCI bus 3. Substitute your card's bus number.
 
        $svc = 'Brilliance-qwen27-preview'
        $dir = "$env:ProgramData\Brilliance\$svc"
@@ -246,11 +247,11 @@ the GPU tuning in force when you record results.
    create` line, the recovery actions and the environment (`HIP_VISIBLE_DEVICES` should be the
    card on bus 3).
 
-       .\win\serve.ps1 qwen27-preview -Bus 3 -Install -WhatIf
+       .\serve.ps1 qwen27-preview -Bus 3 -Install -WhatIf
 
 2. **Install.**
 
-       .\win\serve.ps1 qwen27-preview -Bus 3 -Install
+       .\serve.ps1 qwen27-preview -Bus 3 -Install
 
    Expect `radiance ... --check` to print the model line, then `sc.exe` `[SC] CreateService SUCCESS`,
    and the `qfailure` printout: `RESTART -- Delay = 120000 milliseconds` then `-- Delay = 0`. Check:
@@ -341,7 +342,7 @@ the GPU tuning in force when you record results.
 9. **Uninstall, while it runs.**
 
        Start-Service $svc; Start-Sleep 60
-       .\win\serve.ps1 qwen27-preview -Uninstall   # stops (the drain), waits, then deletes
+       .\serve.ps1 qwen27-preview -Uninstall   # stops (the drain), waits, then deletes
        Get-Service $svc -ErrorAction SilentlyContinue   # nothing
        Get-ChildItem $dir                          # the YAML and the logs are still there
 

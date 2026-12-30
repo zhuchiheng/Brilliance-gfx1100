@@ -21,7 +21,11 @@ static int geom(const RadParam* p, int n_p, int64_t* M, int64_t* R, KtqiGeom* g,
     *M = rad_param_getdim(p, n_p, "M", 0);
     *R = rad_param_geti(p, n_p, "R", 0);
     *voff = rad_param_geti(p, n_p, "vocab_off", 0);
-    if (*M < 1 || *R < 1 || *R > KTQI_RERANK_MAX_R || *voff < 0) return RAD_E_SHAPE;
+    if (*M < 1 || *R < 1 || *R > KTQI_RERANK_MAX_R || *voff < 0 || *voff > INT32_MAX ||
+        g->N > INT32_MAX - *voff) return RAD_E_SHAPE;
+    const int64_t first = rad_param_geti(p, n_p, "own_off", *voff);
+    const int64_t count = rad_param_geti(p, n_p, "own_n", g->N);
+    if (first < *voff || count < 1 || count > g->N - (first - *voff)) return RAD_E_SHAPE;
     if (g->act.kind != KTQ_ACT_F16) return RAD_E_DTYPE;   /* the op has no act: the decode form's f16 rows */
     return RAD_OK;
 }
@@ -119,6 +123,8 @@ static int fill(const RadArgs* a, KtqiRerankCall* c) {
     c->N = g.N;
     c->K = g.K;
     c->voff = voff;
+    c->own_off = rad_param_geti(a->p, a->n_p, "own_off", voff);
+    c->own_n = rad_param_geti(a->p, a->n_p, "own_n", g.N);
     c->m = g.m;
     c->cb = g.cb;
     c->r16 = tr->dtype == KTQI_DT_TILES_R16;

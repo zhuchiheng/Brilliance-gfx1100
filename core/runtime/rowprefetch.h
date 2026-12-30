@@ -24,9 +24,11 @@
  * so with rad_kernel_fetches_rows (rad_abi.h) and is left alone: the page cache would read each of
  * its rows a second time.
  *
- * A hint costs a syscall a page whether or not the page is resident (~0.5 us alone, ~0.8 us with
- * every rank asking at once: the ranks share one mapping, and the asking does not scale across
- * threads). That is nothing beside a decode step's ~50 pages, but a prefill chunk's gather names
+ * A hint costs a syscall a page on Linux whether or not the page is resident (~0.5 us alone,
+ * ~0.8 us with every rank asking at once: the ranks share one mapping, and the asking does not
+ * scale across threads). On Windows the coalesced page runs go to PrefetchVirtualMemory in
+ * batches of brl::kPlanePrefetchBatch ranges, so one call asks for many pages at once.
+ * That is nothing beside a decode step's ~50 pages, but a prefill chunk's gather names
  * hundreds of thousands (8192 tokens x 24 rows x 2 planes = 393k pages, ~240 ms of hints a rank),
  * and asked in front of the kernel they hold up the card at the first Engram layer for all of it,
  * even when a repeated prompt's pages are all resident and the kernel itself takes about a quarter
@@ -158,8 +160,10 @@ private:
 /* The id at linear index `i`, row-major over shape and strides. False for a dtype it cannot read. */
 bool row_id_at(const RadTensor& ids, int64_t i, int64_t* out);
 
-/* Sort the runs and merge the ones that overlap or touch, in place. */
-void row_runs_merge(std::vector<PageRun>* runs);
+/* Sort the runs and merge the ones that overlap or touch, in place; the array overload returns
+ * the new count (skipping empty runs) and lets a stack batch reuse the same merge. */
+size_t row_runs_merge(PageRun* runs, size_t n);
+void   row_runs_merge(std::vector<PageRun>* runs);
 
 template <class Emit>
 int64_t row_page_runs(const RowPrefetch& rp, const RadTensor& ids, int64_t m, const RadTensor* t,

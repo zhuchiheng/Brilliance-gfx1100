@@ -33,9 +33,23 @@ OUT = ROOT / "plugin" / "qwen4" / "libr4d_qwen4" / "r4d_qwen4_rows.cpp"
 UNITS = ["r4d_hc_bf16.hip", "r4d_gemm_i8a8.hip"]
 
 # The fork's row-table edits (RadianceQwen4 bcb16740, libr4d/r4d_rows.cpp), applied to the copy.
+# Stock libr4d now carries this M <= 64 cap too (TP4 Lab DeepSeek 1214 V2 port); when the old 16-row
+# anchor is gone, verify the 64-row anchor is present and leave the row as is (output unchanged).
 FORK_EDITS = [
     ('static const RadConstraint cGemmNtQMultiI8[] = {\n    C_GE("M", 1), C_LE("M", 16),',
      'static const RadConstraint cGemmNtQMultiI8[] = {\n    C_GE("M", 1), C_LE("M", 64),'),
+    # Qwen4's own r4d_rad_gemm_i8a8_multi accepts group 128 only, so its row must not advertise
+    # the group-256 IQ8R form stock libr4d added for DeepSeek 1214 V2 (otherwise this delta
+    # library claims the row and stock libr4d never gets to serve it).
+    ('static const RadConstraint cGemmNtQMultiI8[] = {\n    C_GE("M", 1), C_LE("M", 64), C_DIV("K", 128), C_DIV("N0", 16),\n'
+     '    C_IN("group", "128 256"),',
+     'static const RadConstraint cGemmNtQMultiI8[] = {\n    C_GE("M", 1), C_LE("M", 64), C_DIV("K", 128), C_DIV("N0", 16), C_EQ("group", R4D_I8_GROUP),'),
+    ('    "M <= 64; K a multiple of group (128 or 256); each N a multiple of 16; every y 16-byte aligned",\n'
+     '    "gemm_iq8r_nt_m16\'s: i8 A with an f32 scale per (row, group K), i8 W with a bf16 scale per ROW per group K, bf16 C",\n'
+     '    R4D_PRIO_ONLY, cGemmNtQMultiI8,',
+     '    "M <= 16; K a multiple of 128; each N a multiple of 16; every y 16-byte aligned",\n'
+     '    "gemm_i8a8_nt_m16\'s: i8 A with an f32 scale per (row, 128 K), i8 W with a bf16 scale per ROW per 128 K, bf16 C",\n'
+     '    R4D_PRIO_ONLY, cGemmNtQMultiI8,'),
 ]
 
 # Brilliance's edits, so the library links without the units it doesn't build (plugin/ernie55's rows file
@@ -225,9 +239,12 @@ def row_name_op(ent):
 def generate():
     rows = read(SHARED / "r4d_rows.cpp")
     for old, new in FORK_EDITS:
-        if rows.count(old) != 1:
-            raise SystemExit(f"make_rows: the fork edit no longer applies: {old!r}")
-        rows = rows.replace(old, new)
+        if rows.count(old) == 1:
+            rows = rows.replace(old, new)
+        elif rows.count(new) == 1:
+            pass    # stock already has the fork's 64-row cap
+        else:
+            raise SystemExit(f"make_rows: neither the 16-row edit anchor nor the 64-row anchor applies: {old!r}")
     have = set()
     for n in UNITS:
         have |= defined(src(n))

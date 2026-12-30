@@ -41,10 +41,31 @@ TEST(selected_handle_wins_over_a_loaded_namesake_and_private_exports) {
         CHECK_EQ(hooks->defaults[0](0, 0, 0, 0), 3);
         CHECK_EQ(hooks->defaults[1](0, 0, 0, 0), 1);
         CHECK_EQ(hooks->open_gates(), 1);
+        /* A plugin's own gates: every kernel plugin's, in load order. */
+        REQUIRE_EQ(hooks->plugin_gates.size(), 2u);
+        CHECK_EQ(hooks->plugin_gates[0](), 13);
+        CHECK_EQ(hooks->plugin_gates[1](), 11);
         CHECK_EQ(hooks->abort_ref(), 4);
         CHECK_EQ(hooks->ranges(nullptr, 0), 1);
         CHECK_EQ(hooks->dump(nullptr, 0), 1);
         CHECK_EQ(hooks->counters(nullptr, 0), 1);
+        /* The optional engine link-probe hook is selected from libr4d.dll and can clear a group. */
+        REQUIRE(hooks->engine_links);
+        const int ranks[] = { 0, 1, 2, 3 };
+        const int buses[] = { 6, 3, 9, 32 };
+        const double gbs[] = { 25.0, 25.0, 13.0, 13.0 };
+        CHECK_EQ(hooks->engine_links(4096, 4, ranks, buses, gbs), 1);
+        CHECK_EQ(hooks->engine_links(4096, 0, nullptr, nullptr, nullptr), 1);
+    }
+    {
+        const HMODULE full = loaded(FULL_DLL);
+        const auto last_group = reinterpret_cast<long long (*)()>(
+            GetProcAddress(full, "r4d_ar4_engine_links_last_group"));
+        const auto last_n = reinterpret_cast<int (*)()>(
+            GetProcAddress(full, "r4d_ar4_engine_links_last_n"));
+        REQUIRE(last_group && last_n);
+        CHECK_EQ(last_group(), 4096);
+        CHECK_EQ(last_n(), 0);
     }
     other.close();
     CHECK(!loaded(PARTIAL_DLL));
@@ -64,7 +85,8 @@ TEST(selected_handle_wins_over_a_loaded_namesake_and_private_exports) {
     CHECK_EQ(transport::poll(nullptr, 0), 2);
     CHECK(!hooks->traffic && hooks->defaults.empty());
     CHECK(!hooks->capture && !hooks->ranges && !hooks->dump && !hooks->counters);
-    CHECK(!hooks->open_gates && !hooks->abort_ref);
+    CHECK(!hooks->open_gates && !hooks->abort_ref && hooks->plugin_gates.empty());
+    CHECK(!hooks->engine_links);
 }
 
 TEST(host_reference_only_has_no_device_hooks) {
@@ -74,7 +96,7 @@ TEST(host_reference_only_has_no_device_hooks) {
     const transport::View hooks;
     REQUIRE(hooks->abort_ref);
     CHECK_EQ(hooks->abort_ref(), 4);
-    CHECK(!hooks->open_gates && !hooks->counters && !hooks->traffic);
+    CHECK(!hooks->open_gates && !hooks->counters && !hooks->traffic && !hooks->engine_links);
     CHECK_EQ(transport::poll(nullptr, 0), 0);
 }
 }

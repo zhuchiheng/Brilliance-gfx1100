@@ -310,6 +310,9 @@ struct MoeQ {
          * A packed 4-bit row is K/2 bytes, so a width shard must fall on a scale group; declare()
          * checks this per rank. */
         int     expert_w4    = 0;
+        /* Unrotated W4A8 with one dynamic E4M3 scale per input row, repeated on the
+         * GEMMs' 128-column grid. The gated intermediate must span the whole expert. */
+        bool    expert_token_fp8 = false;
         /* OCP E2M1 codes with E8M0 scales per 32 of K; kept canonical for host-tier reads. */
         int     expert_mx    = 0;
         /* Rotated: a 128-wide Walsh-Hadamard along K baked into the stored expert weight and the
@@ -573,8 +576,8 @@ struct MoeQ {
      * router GEMM, sigmoid top-k and stable counting sort into one launch. */
     rad_op  op_sigmoid_gemm_scatter = 0;
     int64_t sigmoid_gemm_scatter_rows = 0;
-    /* The rotated re-quantisation of the block input, declared only when `expert_rot` is set and
-     * the caller does not already write `w.hr`. */
+    /* Quantise the expert input when the caller supplies no codes of the required form.
+     * This writes `w.hr` for rotated experts or `w.h` for unrotated MXFP4 and per-token W4A8. */
     rad_op op_hq = 0;
     /* The caller's read writes the rotated pair (HyperConn::Config::rotate), so this block declares
      * no quantiser for it. Set before declare. */
@@ -1194,6 +1197,16 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     /* The routed arm's activations (see `a8`), known before the layer's formats are resolved:
      * which forms may share a model depends on the codes they read. */
     a8 = w.eff.q8_fed && !act_bf16();
+    if (c.expert_token_fp8 &&
+        (!ext_in || shared || fmt_from_config(c) != 1 || a8 || w.h.q8_fed ||
+         w.h.ue8m0 || w.eff.ue8m0 || w.h.group != RAD_SCALE_GROUP || w.eff.group != RAD_SCALE_GROUP ||
+         c.n_ff_exp != g.n_ff_all || (g.world > 1 && c.n_expert == c.n_expert_all) ||
+         c.ungated || c.situ || !(act_limit > 0) || c.swiglu_step || c.swiglu_alpha != 0.0 ||
+         !rad_op_declared(b, "quant_act_fp8_token"))) {
+        fprintf(stderr, "radiance: layer %d's per-token FP8 experts need whole unrotated w4a8 "
+                        "experts, clamped SwiGLU and quant_act_fp8_token\n", l);
+        return RAD_E_UNSUPPORTED;
+    }
     prot.clear();
     cohorts.clear();
     label_ids.clear();
@@ -1262,6 +1275,12 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             int fe[2];
             const char* names[2];
             fmt_of(e, enc, fe, names);
+            if (c.expert_token_fp8 && (fe[0] != 1 || fe[1] != 1 ||
+                                       !enc[0].n_planes || !enc[1].n_planes)) {
+                fprintf(stderr, "radiance: layer %d expert %lld requires unrotated w4a8 "
+                                "for both gate_up and down with per-token FP8\n", l, gid(e));
+                return RAD_E_DTYPE;
+            }
             int64_t eff_full = 0;
             if (fe[0] == 8 && fe[1] == 8) {
                 int64_t sh0[8]{}, sh1[8]{};
@@ -1563,7 +1582,20 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         const GlmRouter::Src rs{ src.router, src.router_bias, src.router_bias_vl };
         Geom rg = g;
         if (c.router_k) rg.n_embd = c.router_k;
-        RAD_ARCH_TRY(glm_router.declare(b, nm, rg, l, nm.f("blk.%d.glm_router", l), rc, wire, rs));
+        /* GlmRouter::declare scopes `name` via nm.f("%s.weight", name), so pass an unscoped stem
+         * to get canonical single-scoped `mtp.blk.<l>.glm_router.*` on v2.11.0+ containers, while
+         * falling back to the legacy doubled-scope name (`mtp.mtp.blk.<l>.glm_router.*`) when only
+         * that encoding exists in an older container. */
+        const char* rstem = nm.ckpt("blk.%d.glm_router", l);
+        {
+            RadEncoding re{};
+            if (!weight_enc(b, nm.f("%s.weight", rstem), &re)) {
+                const char* legacy = nm.f("blk.%d.glm_router", l);
+                if (std::strcmp(legacy, rstem) != 0 && weight_enc(b, nm.f("%s.weight", legacy), &re))
+                    rstem = legacy;
+            }
+        }
+        RAD_ARCH_TRY(glm_router.declare(b, nm, rg, l, rstem, rc, wire, rs));
         w_router = glm_router.projection;
         if (!label_ids.empty()) {
             if ((int64_t)label_ids.size() != c.n_expert_all) return RAD_E_INVAL;
@@ -2071,7 +2103,11 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
     }
     if (!gin_q || !gin_s || g.n_embd % gin_g) return RAD_E_INVAL;
-    if (c.quantize_expert_input && c.expert_mx) {
+    if (c.expert_token_fp8) {
+        op_hq = decl_quant_act_ex(b, "quant_act_fp8_token", c.rows, g.n_embd, gin_g, g.dtype,
+                                  false, w.h.x, gin_q, gin_s);
+        if (!op_hq) return RAD_E_UNSUPPORTED;
+    } else if (c.quantize_expert_input && c.expert_mx) {
         if (rot || a8 || !w.h.ue8m0) return RAD_E_INVAL;
         op_hq = decl_trunk_quant(b, c.rows, g.n_embd, w.h);
         if (!op_hq) return RAD_E_UNSUPPORTED;
@@ -2171,7 +2207,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     /* The down projection's input can be rotated in place: `w.eff` is read only by the down GEMM,
      * which takes the codes alone (no bf16 product is written), so the gated quantiser resolves to
      * the rotated op at no extra launch. */
-    gq_exp.fuse_clamped = c.swiglu_quant != 0;
+    gq_exp.token_fp8 = c.expert_token_fp8;
+    gq_exp.fuse_clamped = c.swiglu_quant != 0 && !c.expert_token_fp8;
     gq_exp.fuse_clamped_i8 = c.swiglu_quant_i8 != 0 && !c.calib;
     /* Gate_up and down are separate GEMMs. A trellis gate uses int8 input while a codebook (W5NL,
      * W6NL) down reads rotated E4M3: select the latter pair only for the gated intermediate. */
@@ -2535,11 +2572,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                     ? src.shared_mlp_up
                                     : nm.ckpt("%s.up_proj.weight", src.shared);
         /* An architecture that sized the gate's code pair from this weight has probed it. */
-        /* qwen4exp_lora: mlp.shared_expert.down_proj is a LoRA module kind. The plain bf16
-         * view is taken only when a runtime adapter targets this source (see the gated attn
-         * block). Probing it as the view (reads_x, not probed_i8) makes the SwiGLU producer write
-         * the bf16 plane below; with no adapter the probe stays the int8 one. */
-        sh_down.plain_bf16_view = shared_down && rad_lora_source_targeted(b, shared_down);
+        /* mlp.shared_expert.down_proj is a LoRA module kind, carried on its own i8a8h GEMM (see
+         * the gated attention block). */
         if (!sh_down.mapped) RAD_ARCH_TRY(sh_down.probe(b, nm, g, down_base, { shared_down }));
         /* The code pair the gate writes, E4M3 or int8 (ActQ::q8_fed); an int8 down projection
          * that quantises for itself also writes the int8 pair on this lane. */
@@ -2609,7 +2643,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                              : std::initializer_list<rad_buf>{ w.sff.q8, w.sff.s8 },
                 &sh_gated_rows);
         else if (sh_limit <= 0 && !c.situ && !sh_lossless && sh_gate_up.i8 && sh_gate_up.i8_rot &&
-                 !sh_gate_up.iqr && !sh_gate_up.w4 && !sh_gate_up.plain_bf16_view &&
+                 !sh_gate_up.iqr && !sh_gate_up.w4 &&
                  sh_gate_up.ws && w.h.q8_fed && w.h.q8_rot && w.h.g8 == RAD_SCALE_GROUP &&
                  w.sff.q8_fed && w.sff.q8_rot && w.sff.g8 == RAD_SCALE_GROUP)
             op_sh_gated = decl_gated_fold_i8(
@@ -2746,10 +2780,13 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * declared index, which is safe only with `sgate` out of the sharing pool. Its other outputs
      * and its input are also declared by the ops it replaces, so their planned lifetimes cover it.
      * Undeclared or unresolved, the separate ops serve. */
-    /* The fused scatter row only serves score-space bias; a logit-space router keeps the separate
-     * selection + scatter pair (Brilliance, bias_space=logit). */
-    if (c.sigmoid_router && c.router_fuse && (!c.router_score || !*c.router_score) &&
-        !c.router_bias_logit) {
+    /* The fused scatter rows take a logit-space bias as `logit_bias` where router_score asks for
+     * it (Radiance 2.13.0). A router that states its bias's space instead (Brilliance,
+     * router_bias_logit: bias_space=logit) keeps the separate selection + scatter pair. */
+    const bool router_logit_bias =
+        c.router_score && std::strcmp(c.router_score, "sigmoid_logit") == 0;
+    if (c.sigmoid_router && c.router_fuse && !c.router_bias_logit &&
+        (!c.router_score || !*c.router_score || (router_logit_bias && c.n_group <= 1))) {
         const bool grouped = c.n_group > 1;
         const char* const op_name = grouped ? "router_sigmoid_group_topk_scatter"
                                             : "router_sigmoid_topk_scatter";
@@ -2769,7 +2806,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                 "sharing pool, and it is not\n", l);
                 return RAD_E_STATE;
             }
-            RadParam sp[11];
+            RadParam sp[12];
             int n_sp = 0;
             sp[n_sp++] = RAD_RANGE("M", 1, sigmoid_scatter_rows);
             sp[n_sp++] = RAD_INT("n_expert", c.n_expert_all);
@@ -2784,6 +2821,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             sp[n_sp++] = RAD_STR("dtype", "f32");
             sp[n_sp++] = RAD_INT("expert_base", c.expert_base);
             if (prot_list) sp[n_sp++] = RAD_STR("protect", prot_list);
+            if (router_logit_bias) sp[n_sp++] = RAD_INT("logit_bias", 1);
             op_sigmoid_scatter = rad_decl_op(b, op_name, sp, n_sp, &glm_router.correction, 1);
             if (op_sigmoid_scatter) {
                 const rad_buf rd[1] = { w.logits };
@@ -2798,7 +2836,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
     }
 
-    if (op_sigmoid_scatter && !sigmoid_scatter_gate && glm_router.w_bf16 && !c.router_score &&
+    if (op_sigmoid_scatter && !sigmoid_scatter_gate && glm_router.w_bf16 &&
+        (!c.router_score || !*c.router_score || router_logit_bias) &&
         c.n_group <= 1 && !glm_router.masked() && (glm_router.g.n_embd % 16 == 0) &&
         rad_op_declared(b, "router_sigmoid_gemm_topk_scatter")) {
         /* Fused BF16 router GEMM + sigmoid top-k + scatter across the decode band (M <= 64):
@@ -2807,19 +2846,19 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         const int64_t cap = kMoeRouterFusedRows < 64 ? kMoeRouterFusedRows : 64;
         sigmoid_gemm_scatter_rows = sigmoid_scatter_rows < cap ? sigmoid_scatter_rows : cap;
         if (sigmoid_gemm_scatter_rows > 0) {
-            const RadParam sgp[] = {
-                RAD_RANGE("M", 1, sigmoid_gemm_scatter_rows),
-                RAD_INT("K", glm_router.g.n_embd),
-                RAD_INT("n_expert", c.n_expert_all),
-                RAD_INT("n_local", c.n_expert),
-                RAD_INT("top_k", c.top_k),
-                RAD_INT("norm", c.norm_topk),
-                RAD_F64("route_scale", c.route_scale),
-                RAD_STR("dtype", "bf16"),
-                RAD_INT("expert_base", c.expert_base),
-                RAD_STR("protect", prot_list),
-            };
-            const int n_sgp = (int)(sizeof(sgp) / sizeof(sgp[0])) - (prot_list ? 0 : 1);
+            RadParam sgp[11];
+            int n_sgp = 0;
+            sgp[n_sgp++] = RAD_RANGE("M", 1, sigmoid_gemm_scatter_rows);
+            sgp[n_sgp++] = RAD_INT("K", glm_router.g.n_embd);
+            sgp[n_sgp++] = RAD_INT("n_expert", c.n_expert_all);
+            sgp[n_sgp++] = RAD_INT("n_local", c.n_expert);
+            sgp[n_sgp++] = RAD_INT("top_k", c.top_k);
+            sgp[n_sgp++] = RAD_INT("norm", c.norm_topk);
+            sgp[n_sgp++] = RAD_F64("route_scale", c.route_scale);
+            sgp[n_sgp++] = RAD_STR("dtype", "bf16");
+            sgp[n_sgp++] = RAD_INT("expert_base", c.expert_base);
+            if (prot_list) sgp[n_sgp++] = RAD_STR("protect", prot_list);
+            if (router_logit_bias) sgp[n_sgp++] = RAD_INT("logit_bias", 1);
             const rad_weight sgw[2] = { glm_router.projection, glm_router.correction };
             /* Optional: rad_op_declared also says yes for libref's row, and a card without the
              * fused kernel (gfx11) runs the pair. */
@@ -2880,8 +2919,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     /* The layer as the prefetch sees it, indexed by what the router ranks: the router's label. That
      * is the model's expert number, unless the layer relabels its experts by rate (declare()), in
      * which case the router's rows are read in that order and label == place + expert_base. */
-    /* A plain sigmoid router (no named score, no groups, GlmRouter's f32 projection and
-     * correction) is ranked by the prefetch as it selects: sigmoid + correction. */
+    /* A plain sigmoid router (no named score, no groups, GlmRouter's projection in bf16 or f32 and
+     * its correction) is ranked by the prefetch as it selects: sigmoid + correction. */
     const bool xp_sig = c.sigmoid_router && !c.router_score && c.n_group <= 1 && glm_router.projection &&
                         !glm_router.correction_vl_w;
     if ((!c.sigmoid_router || xp_sig) && !c.ext_router && !act_bf16() && c.n_expert_all > 0 && n_reg > 0) {
@@ -2902,7 +2941,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         xp.layer = layer;
         xp.router = w_router;
         xp.sigmoid = xp_sig ? 1 : 0;
-        xp.router_f32 = xp_sig ? 1 : 0;
+        xp.router_f32 = xp_sig && !glm_router.w_bf16 ? 1 : 0;
         xp.score_bias = xp_sig ? glm_router.correction : 0;
         xp.n_expert = na;
         xp.top_k = c.top_k;
@@ -3089,8 +3128,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                         brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt);
     }
 
-    /* The rotated quantisation of the input, when the experts are rotated and the caller did not
-     * write it. Unrotated, the GEMM reads `h`'s pair. */
+    /* Prepare the gate_up codes for this pass, including the unrotated per-token form. */
     const bool rot = c.expert_rot != 0;
     if (op_hq)
         RAD_ISSUE_N(c_, op_hq, rows, brow_slice(w.h.x, r0, rows, g.n_embd),

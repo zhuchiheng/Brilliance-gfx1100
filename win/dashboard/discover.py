@@ -84,6 +84,7 @@ MIN_CARD = 4 * GIB  # smaller adapters (integrated GPUs) never count as a card f
 # of its plugins is in this build. Pairing a community container with a shipped profile needs the
 # same family, not only the same plugin (Qwen4-35B and Flash-Next share one).
 FAMILIES = (
+    ("ornith-1.5", "Ornith 1.5", r"ornith[-_. ]?1[._-]?5", ("qwen35_fp8", "qwen35_bf16")),
     ("relicy2k", "Relic-Y2K-20B-Chat", r"(?:relic|chat)[-_. ]?y2k", ("relicy2k",)),
     ("flashnext", "Qwen3.8-Flash-Next", r"qwen[-_. ]?3\.?8[-_. ]?(?:next[-_. ]?flash|flash[-_. ]?next)|flash[-_. ]?next",
      ("qwen4exp_fp8",)),
@@ -119,6 +120,9 @@ FAMILIES = (
     ("llama", "LLaMA", r"llama", ("llama_fp8",)),
     ("spark", "Spark X2.6", r"spark[-_. ]?x?2", ("spark25_bf16",)),
     ("lfm", "LFM", r"lfm[-_. ]?[23]", ("lfm2_bf16", "lfm3_bf16")),
+    # Same architecture, different weights and drafting support. Never offer Hy4's DFly preset for Hy4.1.
+    ("hy41-ktq", "Hy4.1 Flash KTQ", r"^(?=.*ktq).*(?<![a-z])(?:hy[-_. ]?v?|hunyuan[-_. ]?)4[-_. ]?1(?!\d)", ("hyv4flash_ktq",)),
+    ("hy41", "Hy4.1 Flash", r"(?<![a-z])(?:hy[-_. ]?v?|hunyuan[-_. ]?)4[-_. ]?1(?!\d)", ("hyv4flash",)),
     ("hy4", "Hy4-flash", r"(?<![a-z])hy[-_. ]?v?4|hunyuan[-_. ]?4", ("hyv4flash",)),
     ("hy-memory", "Hy-Memory", r"hy[-_. ]?memory|hyv3", ("hyv3",)),
     ("hunyuan3d", "Hunyuan3D", r"hunyuan[-_. ]?3d", ("hunyuan3d2",)),
@@ -339,7 +343,9 @@ def profile_fit(item, adapters, host_total=None):
     smaller = (f"Made for smaller cards: uses up to {round(cap / GIB)} GiB of each {round(smallest / GIB)} GiB card."
                if cap is not None and smallest >= 1.5 * cap else "")
     size = item.get("download_gib")
-    pool = item.get("host_pool_mib")
+    pool = item.get("host_pool_mib") or 0
+    if type(pool) is int:
+        pool += item.get("prefix_cache_mib", 0)
     room = item.get("pin_room")
     note = "Host memory estimated: machine report unavailable." if item.get("host_estimated") else ""
     if type(pool) is int and pool > 0:
@@ -367,14 +373,19 @@ def profile_fit(item, adapters, host_total=None):
         size = detected / GIB if type(detected) is int and detected > 0 else None
     if size is None:
         return {**result, "reason": ("Download size unknown. " + result["reason"]).strip()}
-    need = size * GIB / tp
-    result["need_bytes"] = int(size * GIB)
-    if need > 1.5 * smallest:
+    # Disk-backed Engram tables can be larger than all the GPU weights together.
+    # Match the local size, or the pinned revision and filename before download.
+    disk = entry.get("disk_ngram_bytes", 0)
+    weight_bytes = (entry.get("detected_bytes") or entry["container_bytes"]) - disk if disk else int(size * GIB)
+    need = weight_bytes / tp
+    result["need_bytes"] = weight_bytes
+    if need > (smallest if disk else 1.5 * smallest):
         return {**result, "state": "short",
                 "reason": f"Needs more GPU memory: about {round(need / GIB)} GiB of weights per card on {round(smallest / GIB)} GiB cards."}
     if result.get("pin_unknown"):
         return result
-    return {**result, "state": "fits", "reason": smaller}
+    note = f"{disk / GIB:.1f} GiB of lookup tables stay on disk." if disk else ""
+    return {**result, "state": "fits", "reason": " ".join(filter(None, (smaller, note)))}
 
 
 def best_profile(entries, adapters, host_total=None, cards_needed=None):
@@ -396,7 +407,7 @@ def best_profile(entries, adapters, host_total=None, cards_needed=None):
         too_few = cards_needed is not None and tp < cards_needed
         return (bool(entry.get("pipeline")), too_many, fit["state"] == "short", too_few,
                 entry["source"] != "Built-in", not sized_for_card, not entry.get("recommended"), -room,
-                tp, entry["profile"])
+                -tp if entry.get("recommended") and 0 < tp <= cards else tp, entry["profile"])
     return min(entries, key=key)
 
 
@@ -405,12 +416,22 @@ def shipped_plugins(win):
     checkout's arch/ tree. None when neither is there (then support is shown as unknown)."""
     packaged = win / "share/radiance/architectures"
     if packaged.is_dir():
-        return {path.stem.lower() for path in packaged.glob("*.dll")}
+        plugins = {path.stem.lower() for path in packaged.glob("*.dll")}
+        # The pruned Flash graph and kernels must come from the same opt-in home.
+        mesh = win / "share/radiance-mesh"
+        if (mesh / "architectures/mistrallarge5.dll").is_file() and (mesh / "kernels/libr4d_mesh.dll").is_file():
+            plugins.add("radiance-mesh")
+        return plugins
     tree = win.parent / "arch"
     if tree.is_dir():
         plugins = {path.name.lower() for path in tree.iterdir() if path.is_dir() and path.name != "common"}
-        # Only stock architectures are visible here. Overlay homes are opt-in.
-        for folder, arch in (("nemochonk/arch", "mistrallarge5"), ("ktq/plugins", "nemochonk_ktq")):
+        if (win.parent / "plugin/radiance-mesh/arch/mistrallarge5").is_dir():
+            plugins.add("radiance-mesh")
+        if (win.parent / "plugin/nemosand/sand.cpp").is_file():
+            plugins.add("nemosand")
+        # Overlay homes are opt-in.
+        for folder, arch in (("nemochonk/arch", "mistrallarge5"), ("ktq/plugins", "nemochonk_ktq"),
+                             ("ktq/plugins", "hyv4flash_ktq")):
             if (win.parent / "plugin" / folder / arch).is_dir():
                 plugins.add(arch)
         return plugins
@@ -431,6 +452,7 @@ def profile_facts(entry):
             "unavailable": model.get("unavailable") if model else None,
             # A renamed repository's profile matches the Hub's listing under either name (repo_aliases).
             "repo": repo_aliases.canonical(model["repo"]).casefold() if model else None, "file": model["file"] if model else None,
+            "mesh": entry.get("mesh", False),
             "family": found["key"] if found else None, "scale": scale(text),
             "companions": {(d["repo"].casefold(), d["file"]) for d in entry.get("downloads", [])
                            if d["kind"] in ("draft", "sidecar")}}
@@ -468,8 +490,12 @@ def describe(repo, profiles, plugins, adapters, host_total=None, *, _index=None)
     usable = [c for c in models if c["joinable"]] or models or repo["containers"]
     shown = None
     if exact:
-        files = {p["file"] for p in exact if p["file"]}
-        shown = next((c for c in repo["containers"] if c["file"] in files), None)
+        candidates = [p for p in exact if p["file"]]
+        if repo["gated"]:
+            candidates = [p for p in candidates if p["detected"]] or candidates
+        best = choose_profile(candidates, by_name, adapters, host_total, None)
+        if best:
+            shown = next(c for c in repo["containers"] if c["file"] == best["file"])
     if shown is None and len(usable) == 1:
         shown = usable[0]
     if shown is None:
@@ -481,7 +507,11 @@ def describe(repo, profiles, plugins, adapters, host_total=None, *, _index=None)
                  min(sized, key=lambda c: c["bytes"]) if sized else usable[0])
     fam = repo_family(repo)
     nemo_opt_in = fam and fam["key"] in ("nemochonk-nano-ktq", "nemochonk-flash")
-    if exact and (not nemo_opt_in or plugins is None):
+    needs_mesh = any(p["mesh"]
+                     and p["file"] == shown["file"] for p in exact)
+    if needs_mesh and plugins is not None:
+        architecture = "supported" if "radiance-mesh" in plugins else "unsupported"
+    elif exact and (not nemo_opt_in or plugins is None):
         architecture = "supported"
     elif fam is None or plugins is None:
         architecture = "unknown"
@@ -490,7 +520,11 @@ def describe(repo, profiles, plugins, adapters, host_total=None, *, _index=None)
     sizing = {**fit(shown["bytes"], adapters), "source": "rule"}
     action = {"mode": None, "reason": ""}
     exact_for_file = [p for p in exact if p["file"] in (None, shown["file"])]
-    if exact_for_file and architecture != "unsupported":
+    if repo["gated"]:
+        exact_for_file = [p for p in exact_for_file if p["detected"]]
+    if repo["gated"] and not exact_for_file:
+        action["reason"] = "This repo is gated on Hugging Face. Brilliance Desktop downloads only open repos."
+    elif exact_for_file and architecture != "unsupported":
         chosen = choose_profile(exact_for_file, by_name, adapters, host_total, sizing["cards_needed"])
         action = {"mode": "profile", "profile": chosen["profile"], "title": chosen["title"],
                   "detected": chosen["detected"]}
@@ -502,22 +536,23 @@ def describe(repo, profiles, plugins, adapters, host_total=None, *, _index=None)
         if shared["state"] != "unknown" or shared.get("pin_unknown"):
             sizing = {**sizing, "state": shared["state"], "cards_needed": shared["cards_needed"],
                       "source": "profile", "reason": shared["reason"]}
+    elif needs_mesh:
+        action["reason"] = "This file needs the radiance-mesh architecture and kernels for this NemoChonk profile."
     elif architecture != "supported":
         action["reason"] = ("This Brilliance has no architecture plugin for this model." if architecture == "unsupported"
                             else "The architecture could not be recognised from the repo, so no profile can load it.")
     elif fam and fam["key"] == "relicy2k":
         action["reason"] = "Use the published Relic-Y2K IQ8R-V4 file in the one-card profile or select a compatible local conversion."
     elif nemo_opt_in:
-        action["reason"] = f"Use the pinned file from the experimental {fam['label']} profile."
+        action["reason"] = f"Use the pinned file from the {fam['label']} profile."
     elif fam and fam["key"] == "nemochonk-nano":
         # The same repo also offers BF16. Only fetch the profile’s pinned IQ8R file.
-        action["reason"] = "Use nemochonk-nano-iq8r.rad from the two-card profile or select a compatible local file."
+        action["reason"] = ("Choose nemochonk-nano-iq8r.rad for native Nano or "
+                            "nemochonk-nano-iq2r-xl-df2.rad for Nano DFlash2.")
     elif not models:
         action["reason"] = "This repo holds a drafter or sidecar for another model, not a model to load."
     elif not shown["joinable"]:
         action["reason"] = "The parts of this split container cannot be joined (SHA256SUMS missing or a part is missing)."
-    elif repo["gated"]:
-        action["reason"] = "This repo is gated on Hugging Face. Brilliance Desktop downloads only open repos."
     elif not repo["sha"]:
         action["reason"] = "The Hub did not report this repo's commit. Refresh Discover and try again."
     else:

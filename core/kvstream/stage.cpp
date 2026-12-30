@@ -166,15 +166,18 @@ static int wipe_maps(Ctx* c, const RadKVStream* ks, int64_t layers, int64_t bloc
     return RAD_OK;
 }
 
-static void remember_stage(KVPoolBinding& kb, uint64_t pass_id) {
+static void remember_stage(KVPoolBinding& kb, uint64_t pass_id, const RadBatch* b) {
     if (kb.handoff_pass_id != pass_id) {
         kb.handoff_runs = kb.stage_runs;
+        /* A drafter pass that outputs nothing leaves the trunk's answer standing. */
+        if (!b || b->draft_pass == 0 || b->n_out > 0) kb.handoff_valid = b && b->n_out > 0;
         kb.handoff_pass_id = pass_id;
     }
     kb.stage_dirty = true;
 }
 
-static int begin_stage_write(Ctx* c, KVPoolBinding& kb, const RadKVStream* ks, uint64_t pass_id) {
+static int begin_stage_write(Ctx* c, KVPoolBinding& kb, const RadKVStream* ks, uint64_t pass_id,
+                             const RadBatch* b) {
     if (!kb.stage_dirty) {
         const int64_t blocks = ks->block_bytes > 0 ? ks->host_layer_stride / ks->block_bytes : 0;
         const int64_t layers = ks->host_layer_stride > 0 ? ks->host_bytes / ks->host_layer_stride : 0;
@@ -187,7 +190,7 @@ static int begin_stage_write(Ctx* c, KVPoolBinding& kb, const RadKVStream* ks, u
             kb.handoff_runs.clear();
         }
     }
-    remember_stage(kb, pass_id);
+    remember_stage(kb, pass_id, b);
     return RAD_OK;
 }
 }  /* namespace */
@@ -237,6 +240,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
              * pre-existing prefix blocks (if any) at block-id identity. Fresh prompts (ctx == 0)
              * copy zero bytes from the host mirror. */
             kb->handoff_runs.clear();
+            kb->handoff_valid = false;
             if (blocks > 0 && layers > 0 && ks->slots > 0 && ks->slots < blocks) {
                 stage_pipe_drain(c, st, /*sync_stream=*/false);
                 bool ok = wipe_maps(c, ks, layers, blocks) >= 0;
@@ -287,7 +291,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                 int64_t filled = 0;
                 bool ok = wipe_maps(c, ks, layers, blocks) >= 0;
                 kb->stage_dirty = !ok;
-                if (ok) {
+                if (ok && kb->handoff_valid) {
                     ok = ring_prefill_from_mirror(c, kb, ks, b->kv[i].block_size,
                                                   &partial, &filled, &ident);
                     if (!ok && partial && wipe_maps(c, ks, layers, blocks) < 0)
@@ -306,6 +310,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                 kb->stage_dirty = false;
             }
             kb->handoff_runs.clear();
+            kb->handoff_valid = false;
         } else if (kb->depth == 1 && b->draft_pass == 0) {
             /* Leave untouched groups alone. A zero-history pass still clears at its first store. */
             if (dma_stage(c)) {
@@ -318,7 +323,9 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                     st.src.bytes > 0) {
                     /* GFX1100-FORK: this branch came in with upstream's single-pipe rewrite; with
                      * the shipped dual stripe it must take the stripe `first` lands on, the same
-                     * parity kvstage_run uses below, and skip when that stripe is already busy. */
+                     * parity kvstage_run uses below, and skip when that stripe is already busy.
+                     * The b parameter threads through the pass_id-keyed handoff lists (upstream's
+                     * drafter-pass fix); the slot picks which stripe this layer arms. */
                     const int64_t li0 = c->kv_layer_index((int)b->kv[i].group, first);
                     const bool dual = kb->stage.depth >= 2;
                     const int slot = (dual && li0 >= 0) ? (int)(li0 % kb->stage.depth) : 0;
@@ -330,11 +337,11 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                          * Once cleared we owe a refill even if the ride fails. An already dirty
                          * group keeps the prior pass's runs until a new list is submitted. */
                         if (q.done && !kb->stage_dirty &&
-                            begin_stage_write(c, *kb, ks, st.pass_id) < 0) continue;
+                            begin_stage_write(c, *kb, ks, st.pass_id, b) < 0) continue;
                         void* mark = nullptr;
                         if (q.done && rad_ride(c->stream(), &mark) == RAD_OK) {
                             if (arm_and_submit(c, st, (int)b->kv[i].group, first, st.src, mark, slot))
-                                remember_stage(*kb, st.pass_id);
+                                remember_stage(*kb, st.pass_id, b);
                             else
                                 rad_ride_release(mark, nullptr, 0);
                         }
@@ -1018,7 +1025,7 @@ int kvstage_run(Ctx* c, int group, int layer, bool after) {
         /* The MTP history-only store (layer -1) needs an empty res but no copy. If the
          * trunk already cleared it, preserve the trunk's hand-off and pending copy. */
         if (layer < 0 && kb->stage_dirty) return 1;
-        RAD_TRY(begin_stage_write(c, *kb, kvb->stream, st.pass_id));
+        RAD_TRY(begin_stage_write(c, *kb, kvb->stream, st.pass_id, b));
         if (b && b->draft_pass != 0)
             if (IKVManager* kv = c->kv_iface()) kv->set_stream_gate(group, false);
         if (layer < 0) return 1;

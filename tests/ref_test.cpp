@@ -29,6 +29,7 @@
 #include "rad_yarn.h"
 #include "gdp_golden.h"
 #include "sdsa_golden.h"   /* tests/gen/mk_sdsa_golden.py */
+#include "anima_er_golden.h"   /* ComfyUI-derived beta schedule + er_sde / euler_ancestral goldens */
 
 #include <algorithm>
 #include <cmath>
@@ -465,6 +466,44 @@ TEST(router_sigmoid_logit_bias_space_weights_unbiased_sigmoid_scores) {
     A bad; bad.t(lg).t(bias).t(ids).t(w).i("M", 2).i("n_expert", 5).i("top_k", 3).i("norm", 1)
         .d("route_scale", 1.5).s("bias_space", "rank").s("dtype", "f32");
     CHECK_EQ(run("router_sigmoid_topk", bad), RAD_E_UNSUPPORTED);
+}
+
+/* Brilliance: upstream names the same switch `logit_bias` (int). Either name alone gives the same
+ * picks and weights, both may say the same, and a call whose names disagree is refused before it
+ * writes anything. */
+TEST(router_sigmoid_reads_the_bias_switch_by_either_name) {
+    T lg(RAD_F32, {2, 5});
+    lg.f({0.3f, -1.0f, 2.0f, 25.0f, -30.0f, 1.0f, 1.0f, -2.0f, 0.5f, 0.0f});
+    T bias(RAD_F32, {5}); bias.f({0, 0.5f, 0, 0, 0});
+    struct Said { int rc; std::vector<int64_t> ids; std::vector<double> w; };
+    auto route = [&](const char* space, int logit_bias) {
+        T ids(RAD_I32, {2, 3}), w(RAD_F32, {2, 3});
+        ids.n({-7, -7, -7, -7, -7, -7});
+        A a; a.t(lg).t(bias).t(ids).t(w).i("M", 2).i("n_expert", 5).i("top_k", 3).i("norm", 1)
+            .d("route_scale", 1.5).s("dtype", "f32");
+        if (space) a.s("bias_space", space);
+        if (logit_bias >= 0) a.i("logit_bias", logit_bias);
+        Said r;
+        r.rc = run("router_sigmoid_topk", a);
+        for (int j = 0; j < 6; ++j) { r.ids.push_back(ids.iat(j)); r.w.push_back(w.at(j)); }
+        return r;
+    };
+    const Said logit = route("logit", -1), score = route("score", -1);
+    REQUIRE_EQ(logit.rc, RAD_OK);
+    REQUIRE_EQ(score.rc, RAD_OK);
+    CHECK(logit.ids != score.ids);          /* the switch matters here, so the pairs below prove it */
+    for (const Said& r : { route(nullptr, 1), route("logit", 1) }) {
+        REQUIRE_EQ(r.rc, RAD_OK);
+        CHECK(r.ids == logit.ids && r.w == logit.w);
+    }
+    for (const Said& r : { route(nullptr, -1), route(nullptr, 0), route("score", 0) }) {
+        REQUIRE_EQ(r.rc, RAD_OK);
+        CHECK(r.ids == score.ids && r.w == score.w);
+    }
+    for (const Said& r : { route("logit", 0), route("score", 1) }) {
+        CHECK_EQ(r.rc, RAD_E_INVAL);
+        CHECK_EQ(r.ids[0], (int64_t)-7);
+    }
 }
 
 /* stop_status (Ming-3.0-tts): a lane that stopped at its previous frame ends now; a stop counts
@@ -1824,6 +1863,42 @@ TEST(gdp_decay_lower_bound_clamps_the_log_decay) {
         CHECK_NEAR(out.at(0), s0 * q0, 1e-6);
         CHECK_NEAR(state.at(0), s0, 1e-6);
         CHECK_NEAR(state.at(1), s1, 1e-6);
+    }
+}
+
+/* KTQ declares the decay floor under the canonical `lower_bound` key; Nano's older callers use
+ * the compatible alias `decay_lower_bound`. Both names must select the same -20 clamp on
+ * gdp_update and gdp_chunk, or a bounded Flash graph silently loses its floor. */
+TEST(gdp_decay_floor_honours_canonical_and_alias_names) {
+    const GdpCase c = { 12345ull, 1, 16, 8, 1, 1, { 1 }, { 1 } };
+    const float al[1] = { 2.5f }, dtb[1] = { 0.0f };
+    const int64_t ns = c.H * c.Dv * c.Dk;
+    auto run_with = [&](const char* op, const char* key1, const char* key2,
+                        std::vector<float>& state) {
+        GdpIn in(c, al, dtb);
+        for (int64_t i = 0; i < in.tok * c.H; ++i) in.a.set(i, 4.0f);   /* g far below -20 */
+        for (int64_t i = 0; i < ns; ++i) in.state.set(i, 1e9f);          /* make exp(g) visible */
+        A a = in.args(op, in.q, in.k, in.v, in.a, in.b, 64);
+        if (key1) a.d(key1, -20.0);
+        if (key2) a.d(key2, -30.0);  // canonical value takes precedence
+        REQUIRE_EQ(run(op, a), RAD_OK);
+        state.resize((size_t)ns);
+        std::memcpy(state.data(), in.state.mem.data(), (size_t)ns * 4);
+    };
+    auto maxdiff = [](const std::vector<float>& x, const std::vector<float>& y) {
+        double m = 0.0;
+        for (size_t i = 0; i < x.size(); ++i) m = std::max(m, std::fabs((double)x[i] - y[i]));
+        return m;
+    };
+    for (const char* op : { "gdp_update", "gdp_chunk" }) {
+        std::vector<float> plain, canon, alias, both;
+        run_with(op, nullptr, nullptr, plain);
+        run_with(op, "lower_bound", nullptr, canon);
+        run_with(op, "decay_lower_bound", nullptr, alias);
+        run_with(op, "lower_bound", "decay_lower_bound", both);
+        CHECK(maxdiff(canon, alias) < 1e-5);
+        CHECK(maxdiff(canon, both) < 1e-5);
+        CHECK(maxdiff(canon, plain) > 0.5);   /* the clamp changed the retained state */
     }
 }
 
@@ -3422,7 +3497,7 @@ TEST(op_vocabulary) {
         "embed_lookup_q", "cast",
         "scale_rows",
         "softmax",
-        "quant_act_i8", "quant_act_i8g", "quant_act_fp8", "quant_cols_fp8", "had_quant_act_i8",
+        "quant_act_i8", "quant_act_i8g", "quant_act_fp8", "quant_act_fp8_token", "quant_cols_fp8", "had_quant_act_i8",
         "had_quant_act_i8g", "had_quant_act_fp8",
         "gram_accum",
         /* The fused fp8 forms. A host run needs every op covered, so these keep a host-backend run
@@ -3469,7 +3544,7 @@ TEST(op_vocabulary) {
         /* The image generator's (arch/qwenimage21): a DiT's modulation and gates, the per-lane
          * sampler state, the VAE's convolutions and shortcuts, attention over a cached prefix. */
         "ln_mod", "gate_add", "timestep_embed", "gather_rows2", "lane_gather", "lane_store",
-        "randn_lanes", "flow_euler", "chan_affine", "conv2d_nhwc", "im2col_nhwc", "l2norm_chan",
+        "randn_lanes", "flow_euler", "flow_sampler", "chan_affine", "conv2d_nhwc", "im2col_nhwc", "l2norm_chan",
         "d2s_add", "s2d_avg_add", "to_rgba8", "gelu_tanh", "scatter_add_rows", "attn_prefix_self",
         /* SDXL's (arch/sdxl): CLIP-L's activation and the k-diffusion sampler over a
          * discrete-time denoiser. */
@@ -4620,6 +4695,59 @@ TEST(mqa_attn_sparse_rounds_p_to_bf16_before_pv) {
         }
     /* Most outputs must tell rd(p) from p, or the case would not catch a dropped rounding. */
     CHECK(discriminating >= 8);
+}
+
+/* mqa_attn_sparse's optional fused epilogue (operands 5, 6) writes width-128-rotated int8 codes
+ * and per-128 or per-256 f32 scales of `out`, byte-identical to a separate had_quant_act_i8g.
+ * A kernel that ignored the operands would leave both buffers untouched. */
+TEST(mqa_attn_sparse_fused_oq_matches_separate_quantiser) {
+    const int64_t M = 2, H = 2, D = 256, bs = 4, pages = 2, S = 3;
+    T q(RAD_BF16, { M, H, D }), kv(RAD_BF16, { pages, 1, bs, 2 * D });
+    T slots(RAD_I32, { M, S }), len(RAD_I32, { M });
+    for (int64_t i = 0; i < M * H * D; ++i) q.set(i, 0.1f * (float)((i * 7) % 19 - 9));
+    for (int64_t i = 0; i < pages * bs * 2 * D; ++i)
+        kv.set(i, 0.02f * (float)((i * 5) % 23 - 11));
+    slots.n({ 0, 2, 5,   3, 1, -1 });
+    len.n({ 3, 2 });
+    for (int64_t qgroup : { 128, 256 }) {
+        T out(RAD_BF16, { M, H, D });
+        T oq(RAD_I8, { M, H * D }), os(RAD_F32, { M, H * (D / qgroup) });
+        oq.f(std::vector<float>((size_t)(M * H * D), 42.0f));
+        os.f(std::vector<float>((size_t)(M * H * (D / qgroup)), 42.0f));
+        A a;
+        a.t(q).t(kv).t(slots).t(len).t(out).t(oq).t(os)
+         .i("M", M).i("heads", H).i("head_dim", D).i("block_size", bs)
+         .d("scale", 0.0625).s("dtype", "bf16").s("kv_dtype", "bf16");
+        REQUIRE_EQ(run("mqa_attn_sparse", a), RAD_OK);
+        int written = 0;
+        for (int64_t i = 0; i < M * H * (D / qgroup); ++i)
+            if (os.at(i) != 42.0f) ++written;
+        CHECK_EQ(written, (int)(M * H * (D / qgroup)));
+
+        T out2(RAD_BF16, { M, H, D });
+        A u;
+        u.t(q).t(kv).t(slots).t(len).t(out2)
+         .i("M", M).i("heads", H).i("head_dim", D).i("block_size", bs)
+         .d("scale", 0.0625).s("dtype", "bf16").s("kv_dtype", "bf16");
+        REQUIRE_EQ(run("mqa_attn_sparse", u), RAD_OK);
+        T oq2(RAD_I8, { M * H, D }), os2(RAD_F32, { M * H, D / qgroup });
+        T ov(RAD_BF16, { M * H, D }), oqv(RAD_I8, { M * H, D }),
+            osv(RAD_F32, { M * H, D / qgroup });
+        ov.t.data = out2.t.data;
+        oqv.t.data = oq2.t.data;
+        osv.t.data = os2.t.data;
+        CHECK_OK(run("had_quant_act_i8g", A().t(ov).t(oqv).t(osv)
+                     .i("n", D).i("group", qgroup).s("dtype", "bf16")));
+        for (int64_t i = 0; i < M * H * D; ++i) CHECK_EQ(oq.at(i), oq2.at(i));
+        for (int64_t i = 0; i < M * H * (D / qgroup); ++i) CHECK_NEAR(os.at(i), os2.at(i), 1e-7);
+    }
+    /* Passing only one of the pair is an invalid call, not a partial write. */
+    T out(RAD_BF16, { M, H, D }), oq(RAD_I8, { M, H * D });
+    A bad;
+    bad.t(q).t(kv).t(slots).t(len).t(out).t(oq).tnull()
+       .i("M", M).i("heads", H).i("head_dim", D).i("block_size", bs)
+       .d("scale", 0.0625).s("dtype", "bf16").s("kv_dtype", "bf16");
+    CHECK_EQ(run("mqa_attn_sparse", bad), RAD_E_INVAL);
 }
 
 namespace {
@@ -11974,6 +12102,28 @@ TEST(randn_lanes_is_the_seed_stream_independent_of_lane_and_batch) {
     for (int64_t i = 0; i < st * n; ++i) CHECK_EQ(d1.at(i), dst.at(st * n + i));
 }
 
+/* randn_lanes with flag 32 and the lanes' picture latents: a first step from a picture is that
+ * picture noised to the entry's sigma with the seed's stream; a plain first step is the stream. */
+TEST(randn_lanes_starts_a_lane_from_its_picture_noised_to_sigma) {
+    const int64_t n = 2, st = 1;
+    const uint64_t seed = 0x2468ace0ull;
+    T fl(RAD_I32, {2}); fl.n({1 | 32, 1});
+    T sd(RAD_U32, {2, 2}); sd.n({(int64_t)seed, 0, (int64_t)seed, 0});
+    T lane(RAD_I32, {2}); lane.n({0, 1});
+    T cu(RAD_I32, {3}); cu.n({0, 1, 2});
+    T dst(RAD_BF16, {2 * st, n});
+    T sg(RAD_F32, {2}); sg.f({0.25f, 0.75f});
+    T inp(RAD_BF16, {2 * st, n}); inp.f({2, -1, 5, 5});
+    CHECK_OK(run("randn_lanes", A().t(fl).t(sd).t(lane).t(cu).t(dst).t(sg).t(inp).i("M", 2)
+                 .i("n", n).i("stride", st).s("dtype", "bf16")));
+    const float src[2] = { 2, -1 };
+    for (int64_t c = 0; c < n; ++c) {
+        const float z = rad_philox_normal(seed, (uint64_t)c);
+        CHECK_EQ(dst.at(c), round_dt(RAD_BF16, 0.75f * src[c] + 0.25f * z));
+        CHECK_EQ(dst.at(n + c), round_dt(RAD_BF16, z));
+    }
+}
+
 /* flow_euler: entry 0 is guided by entry 1 (pair 1) and previews, entry 1 is a negative
  * conditioning (pair -2) that moves no lane, entry 2 is unguided and repaints its kept region
  * (mask 0) at the last step (sigma_next 0), which is its source latent exactly. */
@@ -15383,6 +15533,64 @@ TEST(had_quant_act_i8g_rotates_before_the_absmax) {
     CHECK_EQ(q.at(2), 0.0f); CHECK_EQ(q.at(3), 127.0f);
 }
 
+TEST(w4a8_fp8_reads_expert_pointer_tables) {
+    constexpr int K = 256;
+    T x(RAD_BF16, {2, K}), q(RAD_F8E4M3, {2, K}), s(RAD_F32, {2, 2});
+    x.set(0, 448.0f);
+    x.set(128, 2.0f);
+    x.set(K, -224.0f);
+    x.set(K + 128, 3.0f);
+    CHECK_OK(run("quant_act_fp8_token", A().t(x).t(q).t(s)
+                 .i("M", 2).i("n", K).i("group", 128).s("dtype", "bf16")));
+    T even(RAD_I4, {1, 1, K}), odd(RAD_I4, {1, 1, K});
+    T se(RAD_BF16, {1, 1, 2}), so(RAD_BF16, {1, 1, 2});
+    even.mem[0] = 1; even.mem[64] = 8;  /* +1, -8 */
+    odd.mem[0] = 15; odd.mem[64] = 7;   /* -1, +7 */
+    se.f({ 0.5f, 1.0f }); so.f({ 0.25f, 2.0f });
+    void *we[] = { even.t.data }, *wo[] = { odd.t.data };
+    void *wse[] = { se.t.data }, *wso[] = { so.t.data };
+    T sorted(RAD_I32, {2}), off(RAD_I32, {3}), y(RAD_BF16, {2, 1});
+    sorted.n({1, 0}); off.n({0, 1, 2});
+    for (bool down : { false, true }) {
+        A a;
+        a.t(q).t(s).t(even).t(se).t(sorted).t(off).t(odd).t(so).t(y)
+         .i("M", 2).i("N", 1).i("K", K).i("n_expert", 2).i("top_k", 1).i("group", 128)
+         .s("a_order", down ? "sorted" : "token").s("dtype", "w4a8");
+        a.ts[2].data = we; a.ts[3].data = wse; a.ts[6].data = wo; a.ts[7].data = wso;
+        for (int i : { 2, 3, 6, 7 }) a.ts[(size_t)i].stride[0] = 0;
+        REQUIRE_EQ(run("moe_gemm_q", a), RAD_OK);
+        CHECK_EQ(y.at(0), down ? 208.0f : -136.0f);
+        CHECK_EQ(y.at(1), down ? 98.0f : -84.0f);
+    }
+}
+
+TEST(quant_act_fp8_token_repeats_one_full_row_scale) {
+    constexpr int K = 1536, G = K / 128;
+    T x(RAD_BF16, {3, K}), q(RAD_F8E4M3, {3, K}), s(RAD_F32, {3, G});
+    /* A maximum in the last TP4 slice scales the first slice too. The second row has a
+     * different maximum and the last one is zero. Include ties either side of a group cut. */
+    x.set(127, 1.0625f);
+    x.set(128, 1.1875f);
+    x.set(K - 1, -896.0f);
+    x.set(K, 224.0f);
+    x.set(K + 384, -1.0f);
+    A a; a.t(x).t(q).t(s).i("M", 3).i("n", K).i("group", 128).s("dtype", "bf16");
+    CHECK_OK(run("quant_act_fp8_token", a));
+    for (int i = 0; i < G; ++i) {
+        CHECK_EQ(s.at(i), 2.0f);
+        CHECK_EQ(s.at(G + i), 0.5f);
+        CHECK_EQ(s.at(2 * G + i), 1.0f);
+    }
+    CHECK_EQ(q.at(127), 0.5f);
+    CHECK_EQ(q.at(128), 0.625f);
+    CHECK_EQ(q.at(K - 1), -448.0f);
+    CHECK_EQ(q.at(K), 448.0f);
+    CHECK_EQ(q.at(K + 384), -2.0f);
+    for (int i = 2 * K; i < 3 * K; ++i) CHECK_EQ(q.at(i), 0.0f);
+    A bad; bad.t(x).t(q).t(s).i("M", 3).i("n", K).i("group", 64).s("dtype", "bf16");
+    CHECK(run("quant_act_fp8_token", bad) < 0);
+}
+
 /* had_quant_act_fp8 is the same at E4M3 codes: the 128-wide rotation, then amax / 448 a group, the
  * factor of 128 left to the weight. A group other than 128 (the rotated experts' scale grid) is
  * refused. */
@@ -16172,6 +16380,7 @@ std::vector<Geo> geometries() {
         G("quant_act_i8", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),
         G("quant_act_i8g", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),
         G("quant_act_fp8", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),
+        G("quant_act_fp8_token", "M", 3, a.i("M", R).i("n", 256).i("group", 128).s("dtype", "bf16")),
         G("quant_cols_fp8", "M", 3, a.i("M", R).i("n", 32).s("dtype", "f32")),
         G("had_quant_act_i8g", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),
         G("had_quant_act_fp8", "M", 3, a.i("M", R).i("n", 256).i("group", 128).s("dtype", "f32")),
@@ -16415,6 +16624,7 @@ std::vector<Geo> geometries() {
         G("randn_lanes", "M", 4, a.i("M", R).i("n", 8).i("stride", 4).s("dtype", "bf16")),
         G("flow_euler", "M", 4, a.i("M", R).i("n", 8).i("stride", 4).s("dtype", "bf16")),
         G("flow_euler", "M", 4, a.i("M", R).i("n", 8).i("stride", 4).s("dtype", "bf16").i("renorm", 1)),
+        G("flow_sampler", "M", 4, a.i("M", R).i("n", 8).i("stride", 4).s("dtype", "bf16")),
         G("kd_input", "M", 4, a.i("M", R).i("n", 4).i("stride", 4).s("dtype", "bf16")),
         G("kd_step", "M", 4, a.i("M", R).i("n", 4).i("stride", 4).s("pred", "eps")
                              .s("dtype", "bf16")),
@@ -16729,7 +16939,13 @@ bool undrawable(const char* op) {
            !std::strcmp(op, "lili_cand") ||
            /* Whole raster grids with segment boundaries: the window_order cases here and in
             * avx_check_hand.cpp build them. */
-           !std::strcmp(op, "window_order");
+           !std::strcmp(op, "window_order") ||
+           /* flow_sampler refuses sampler id 2 and the inpaint flag, both of which a random
+            * draw of its sampler / flags operands would produce; the hand-built er_sde and
+            * euler_ancestral parity cases build its operands. The exclusion is not free: it
+            * leaves the op's shape and geometry checks to those same hand-built cases plus the
+            * one fixed entry in geometries(). */
+           !std::strcmp(op, "flow_sampler");
 }
 
 uint32_t lcg(uint32_t* s) { *s = *s * 1664525u + 1013904223u; return *s >> 8; }
@@ -17875,6 +18091,173 @@ TEST(op_moe_gemm_q_relu2_fp8_is_the_pair) {
                 }
             }
         }
+    }
+}
+
+/* ================================================================== anima sampler parity
+ *
+ * The beta schedule is checked against a golden computed from ComfyUI's own code, and the er_sde /
+ * euler_ancestral update rules against goldens computed from transcriptions of its inner loops
+ * (tests/gen/mkanimaer_golden.py -> tests/anima_er_golden.h, with the noise sequence dumped by
+ * tests/gen/animaer_noise_dump.cpp). The schedule must match ComfyUI bit for bit; the trajectories
+ * match within a small tolerance because radiance computes in f32 where the golden computes in f64
+ * -- the noise is radiance's own Philox stream, so the update rule is exercised with identical
+ * noise. Euler is checked bit for bit against flow_euler, so routing the default path through
+ * flow_sampler provably changes nothing. */
+
+/* gen.cpp's beta schedule and er_sde first-sigma offset. ref_test links rad_core, which defines
+ * these; the declarations are repeated here so the case does not pull in all of core/gen/gen.h. */
+namespace rad { namespace gen {
+std::vector<float> schedule_flow_beta(const RadGeneratorDecl& d, int32_t steps);
+float flow_percent_to_sigma(double shift, double percent);
+int32_t sampler_id(const std::string& name);
+}}
+
+/* The beta schedule, for every step count the golden covers, is bit for bit ComfyUI's
+ * beta_scheduler: the same rint indices (the bisection beta_ppf reaches adjacent f64 values of
+ * scipy's, and none of these products lands on a .5 boundary) and the same f32 table reads. */
+TEST(flow_sampler_beta_schedule_matches_comfyui) {
+    RadGeneratorDecl decl{};
+    decl.shift = 3.0;
+    decl.sigma_grid = 1000;
+    const int nrows = (int)(sizeof(anima_er_golden::kSchedSteps) /
+                           sizeof(anima_er_golden::kSchedSteps[0]));
+    int off = 0;
+    for (int r = 0; r < nrows; ++r) {
+        const int steps = anima_er_golden::kSchedSteps[r];
+        const int len = anima_er_golden::kSchedLen[r];
+        std::vector<float> sig = rad::gen::schedule_flow_beta(decl, steps);
+        REQUIRE_EQ((int)sig.size(), len);
+        for (int i = 0; i < len; ++i)
+            CHECK_EQ(sig[i], anima_er_golden::kSchedules[off + i]);
+        off += len;
+    }
+}
+
+/* ComfyUI spells euler_ancestral both ways; the API accepts both, and an unknown
+ * name still resolves to no sampler. */
+TEST(sampler_id_accepts_euler_a_alias) {
+    REQUIRE(rad::gen::sampler_id("euler_ancestral") >= 0);
+    REQUIRE_EQ(rad::gen::sampler_id("euler_a"), rad::gen::sampler_id("euler_ancestral"));
+    REQUIRE_EQ(rad::gen::sampler_id("dpmpp_2m_sde"), -1);
+}
+
+/* Sampler 0 (Euler) is flow_euler's arithmetic bit for bit, so the default path is unchanged:
+ * the same inputs give the same state and preview through either op. */
+TEST(flow_sampler_euler_is_bit_identical_to_flow_euler) {
+    const int64_t n = 2, len = 2, st = len;
+    T v(RAD_BF16, {2 * len, n});
+    v.f({1.0f, -0.5f, 0.25f, 0.5f, -0.5f, 0.25f, 0.75f, -0.25f});
+    T sg(RAD_F32, {2});  sg.f({0.8f, 0.8f});
+    T sgn(RAD_F32, {2}); sgn.f({0.4f, 0.4f});
+    T sgp(RAD_F32, {2}); sgp.f({0.0f, 0.0f});
+    T spp(RAD_F32, {2}); spp.f({0.0f, 0.0f});
+    T cfg(RAD_F32, {2}); cfg.f({4.0f, 0.0f});
+    T pair(RAD_I32, {2}); pair.n({1, -2});
+    T lane(RAD_I32, {2}); lane.n({0, 0});
+    T fl(RAD_I32, {2}); fl.n({4, 0});
+    T seed(RAD_U32, {4}); seed.n({0x1234ABCD, 0x5678EF01, 0, 0});
+    T smp(RAD_I32, {2}); smp.n({0, 0});
+    T stp(RAD_I32, {2}); stp.n({0, 0});
+    T cu(RAD_I32, {3}); cu.n({0, len, 2 * len});
+    T hist(RAD_F32, {2 * len, n});
+    T state_e(RAD_BF16, {len, n}); state_e.f({0.5f, -0.5f, 0.25f, 0.75f});
+    T prev_e(RAD_BF16, {len, n});
+    CHECK_OK(run("flow_euler", A().t(v).t(sg).t(sgn).t(cfg).t(pair).t(lane).t(fl).t(seed).t(cu)
+                 .tnull().tnull().t(state_e).t(prev_e)
+                 .i("M", 2).i("n", n).i("stride", st).s("dtype", "bf16")));
+    T state_s(RAD_BF16, {len, n}); state_s.f({0.5f, -0.5f, 0.25f, 0.75f});
+    T prev_s(RAD_BF16, {len, n});
+    CHECK_OK(run("flow_sampler", A().t(v).t(sg).t(sgn).t(sgp).t(spp).t(cfg).t(pair).t(lane)
+                 .t(fl).t(seed).t(smp).t(stp).t(cu).t(state_s).t(hist).t(prev_s)
+                 .i("M", 2).i("n", n).i("stride", st).s("dtype", "bf16")));
+    for (int64_t i = 0; i < len * n; ++i) {
+        CHECK_EQ(state_s.at(i), state_e.at(i));
+        CHECK_EQ(prev_s.at(i), prev_e.at(i));
+    }
+}
+
+/* er_sde over the four golden steps, with the first-sigma offset the driver applies, matching
+ * ComfyUI's sample_er_sde given the dumped noise. f32 against f64 leaves the state within 1e-3. */
+TEST(flow_sampler_er_sde_matches_comfyui) {
+    const int64_t n = anima_er_golden::kN, len = anima_er_golden::kLen, st = len;
+    const int N = anima_er_golden::kSteps;
+    T v(RAD_F32, {2 * len, n});
+    T state(RAD_F32, {len, n});
+    for (int64_t i = 0; i < len * n; ++i) {
+        v.set(i, anima_er_golden::kVc[i]);
+        v.set(len * n + i, anima_er_golden::kVn[i]);
+        state.set(i, anima_er_golden::kX0[i]);
+    }
+    T hist(RAD_F32, {2 * len, n});
+    T sg(RAD_F32, {2}), sgn(RAD_F32, {2}), sgp(RAD_F32, {2}), spp(RAD_F32, {2});
+    T cfg(RAD_F32, {2}); cfg.f({(float)anima_er_golden::kCfg, 0.0f});
+    T pair(RAD_I32, {2}); pair.n({1, -2});
+    T lane(RAD_I32, {2}); lane.n({0, 0});
+    T fl(RAD_I32, {2}); fl.n({0, 0});
+    T seed(RAD_U32, {4});
+    seed.n({(int64_t)anima_er_golden::kSeedLo, (int64_t)anima_er_golden::kSeedHi, 0, 0});
+    T smp(RAD_I32, {2}); smp.n({3, 3});
+    T stp(RAD_I32, {2});
+    T cu(RAD_I32, {3}); cu.n({0, len, 2 * len});
+    RadGeneratorDecl decl{};
+    decl.shift = 3.0;
+    decl.sigma_grid = 1000;
+    std::vector<float> sig = rad::gen::schedule_flow_beta(decl, N);
+    /* The driver's er_sde offset: a schedule starting at 1 steps from percent_to_sigma(1e-4). */
+    if (sig[0] >= 1.0f) sig[0] = rad::gen::flow_percent_to_sigma(decl.shift, 1.0e-4);
+    for (int i = 0; i < N; ++i) {
+        sg.f({sig[i], sig[i]});
+        sgn.f({sig[i + 1], sig[i + 1]});
+        sgp.f({i > 0 ? sig[i - 1] : 0.0f, 0.0f});
+        spp.f({i > 1 ? sig[i - 2] : 0.0f, 0.0f});
+        stp.n({i, i});
+        CHECK_OK(run("flow_sampler", A().t(v).t(sg).t(sgn).t(sgp).t(spp).t(cfg).t(pair).t(lane)
+                     .t(fl).t(seed).t(smp).t(stp).t(cu).t(state).t(hist).tnull()
+                     .i("M", 2).i("n", n).i("stride", st).s("dtype", "f32")));
+        for (int64_t j = 0; j < len * n; ++j)
+            CHECK_NEAR(state.at(j), anima_er_golden::kErSde[i * len * n + j], 1e-3);
+    }
+}
+
+/* euler_ancestral over the same four steps, on the raw (unoffset) beta schedule -- its ComfyUI
+ * sampler never offsets -- matching ComfyUI's sample_euler_ancestral_RF given the same noise. */
+TEST(flow_sampler_euler_ancestral_matches_comfyui) {
+    const int64_t n = anima_er_golden::kN, len = anima_er_golden::kLen, st = len;
+    const int N = anima_er_golden::kSteps;
+    T v(RAD_F32, {2 * len, n});
+    T state(RAD_F32, {len, n});
+    for (int64_t i = 0; i < len * n; ++i) {
+        v.set(i, anima_er_golden::kVc[i]);
+        v.set(len * n + i, anima_er_golden::kVn[i]);
+        state.set(i, anima_er_golden::kX0[i]);
+    }
+    T hist(RAD_F32, {2 * len, n});
+    T sg(RAD_F32, {2}), sgn(RAD_F32, {2}), sgp(RAD_F32, {2}), spp(RAD_F32, {2});
+    T cfg(RAD_F32, {2}); cfg.f({(float)anima_er_golden::kCfg, 0.0f});
+    T pair(RAD_I32, {2}); pair.n({1, -2});
+    T lane(RAD_I32, {2}); lane.n({0, 0});
+    T fl(RAD_I32, {2}); fl.n({0, 0});
+    T seed(RAD_U32, {4});
+    seed.n({(int64_t)anima_er_golden::kSeedLo, (int64_t)anima_er_golden::kSeedHi, 0, 0});
+    T smp(RAD_I32, {2}); smp.n({1, 1});
+    T stp(RAD_I32, {2});
+    T cu(RAD_I32, {3}); cu.n({0, len, 2 * len});
+    RadGeneratorDecl decl{};
+    decl.shift = 3.0;
+    decl.sigma_grid = 1000;
+    std::vector<float> sig = rad::gen::schedule_flow_beta(decl, N);   /* no offset */
+    for (int i = 0; i < N; ++i) {
+        sg.f({sig[i], sig[i]});
+        sgn.f({sig[i + 1], sig[i + 1]});
+        sgp.f({i > 0 ? sig[i - 1] : 0.0f, 0.0f});
+        spp.f({i > 1 ? sig[i - 2] : 0.0f, 0.0f});
+        stp.n({i, i});
+        CHECK_OK(run("flow_sampler", A().t(v).t(sg).t(sgn).t(sgp).t(spp).t(cfg).t(pair).t(lane)
+                     .t(fl).t(seed).t(smp).t(stp).t(cu).t(state).t(hist).tnull()
+                     .i("M", 2).i("n", n).i("stride", st).s("dtype", "f32")));
+        for (int64_t j = 0; j < len * n; ++j)
+            CHECK_NEAR(state.at(j), anima_er_golden::kEulerAnc[i * len * n + j], 1e-3);
     }
 }
 

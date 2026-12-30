@@ -65,7 +65,8 @@ static void run(const Case& c, const std::vector<int>& Ms, bool time_it) {
     std::vector<uint16_t> suh((size_t)K), svh((size_t)N);
     for (auto& q : suh) q = ktq_half_from_double((rnd() & 1 ? -1.0 : 1.0) * (0.5 + (rnd() & 1023) / 1024.0));
     for (auto& q : svh) q = ktq_half_from_double((rnd() & 1 ? -1.0 : 1.0) * (0.25 + (rnd() & 1023) / 2048.0));
-    const int Mx = 16;
+    int Mx = 16;
+    for (int m_rows : Ms) if (m_rows > Mx) Mx = m_rows;
     std::vector<uint16_t> x((size_t)Mx * K);
     for (auto& q : x) { const float f = ((int)(rnd() & 0xFFFF) - 32768) / 8192.0f; q = c.x_f16 ? ktq_half_from_double(f) : f2bf(f); }
     // the stored form, by the row's own hook (= ktqi_dense's)
@@ -128,13 +129,26 @@ static void run(const Case& c, const std::vector<int>& Ms, bool time_it) {
             }
         std::vector<int32_t> hidx((size_t)M * R);
         std::vector<float> hval((size_t)M * R), hpair((size_t)M * R * 2);
-        ktqi_rerank_ref(x.data(), K, c.x_f16, rec.data(), suh.data(), svh.data(), in.data(), hidx.data(), hval.data(),
-                         hpair.data(), M, R, N, K, 0, m, cb, c.r16);
+        // Exercise both padded ends and a nonzero global offset. The full
+        // head below is indexed by stored row, not global candidate ID.
+        const bool clipped = !time_it && M > 1;
+        const int64_t voff = clipped ? 1024 : 0;
+        const int64_t first = clipped ? voff + 32 : 0;
+        const int64_t count = clipped ? N - 96 : N;
+        if (clipped)
+            for (auto& id : in) if (id >= 0) id += (int32_t)voff;
+        ktqi_rerank_ref_own(x.data(), K, c.x_f16, rec.data(), suh.data(), svh.data(), in.data(), hidx.data(), hval.data(),
+                         hpair.data(), M, R, N, K, voff, first, count, m, cb, c.r16);
         int32_t *din = dput(in), *dix; float *dva, *dpr;
         HIPCHECK(hipMalloc(&dix, (size_t)M * R * 4)); HIPCHECK(hipMalloc(&dva, (size_t)M * R * 4)); HIPCHECK(hipMalloc(&dpr, (size_t)M * R * 8));
         auto launch = [&](int32_t* idx_in, int32_t* idx, bool pairs) {
             std::vector<RadParam> p = { RAD_INT("M", M), RAD_INT("R", R), RAD_INT("N", N), RAD_INT("K", K),
                                         RAD_STR("rate", c.rate), RAD_STR("codebook", c.cb) };
+            if (clipped) {
+                p.push_back(RAD_INT("vocab_off", voff));
+                p.push_back(RAD_INT("own_off", first));
+                p.push_back(RAD_INT("own_n", count));
+            }
             RadTensor t[KTQI_RR_N_OPD]{};
             t[0] = tensor(dx, c.x_f16 ? RAD_F16 : RAD_BF16, M, K);
             t[1] = tensor(drec, recdt, N / 16, rw);
@@ -201,7 +215,7 @@ static void run(const Case& c, const std::vector<int>& Ms, bool time_it) {
         for (int mi = 0; mi < M; ++mi) {
             ktqi_rerank_ref_rotate(x.data() + (size_t)mi * K, c.x_f16, suh.data(), K, xr.data());
             for (int o = 0; o < R; ++o) {
-                const int32_t g = didx[(size_t)mi * R + o];
+                const int32_t g = didx[(size_t)mi * R + o] - (int32_t)voff;
                 if (g < 0) continue;
                 const int64_t s = ktqi_rerank_row(g, N, c.r16), b0 = s / 128 * 128;
                 ktqi_decode_what_rows(&v, b0, 128, blk.data());
@@ -272,7 +286,7 @@ int main(int argc, char** argv) {
                            { 4096, 1024, "0.5", "mad", 1, 0 }, { 2048, 1024, "6.5", "mad", 1, 0 } };
     if (!small_only)
         for (const Case& c : big) run(c, quick ? std::vector<int>{ 7 } : std::vector<int>{ 1, 7, 16 }, true);
-    for (const Case& c : small) run(c, { 1, 7 }, false);
+    for (const Case& c : small) run(c, { 1, 2, 7, 24 }, false);
     std::printf("%s (%d failures)\n", FAILS ? "TEST_RERANK FAIL" : "TEST_RERANK PASS", FAILS);
     return FAILS ? 1 : 0;
 }

@@ -59,8 +59,8 @@ void check_probe(void* h) {
     text_meta.build();
     RadArchProbe p_text{};
     check(probe_fn(&text_meta.m, &p_text) == RAD_OK && p_text.shape_probe_ok == 0 &&
-          p_text.chain_pays == RAD_CHAIN_ALWAYS && p_text.draft_depth == 0 &&
-          p_text.draft_depth_fixed == 0 && p_text.enc_merge == 0,
+          p_text.chain_pays == RAD_CHAIN_ALWAYS && p_text.ar_slots_bounded == 1 &&
+          p_text.draft_depth == 0 && p_text.draft_depth_fixed == 0 && p_text.enc_merge == 0,
           "rad_arch_probe text-only fields");
 
     MetaPack v10_meta = text_meta;
@@ -81,7 +81,7 @@ void check_probe(void* h) {
     check(probe_fn(&v15_meta.m, &p_v15) == RAD_OK && p_v15.enc_merge == 16 &&
           p_v15.draft_depth == 15 && p_v15.draft_depth_fixed == 1 &&
           p_v15.tree_pays == 0 && p_v15.chain_pays == RAD_CHAIN_ALWAYS &&
-          p_v15.shape_probe_ok == 0,
+          p_v15.ar_slots_bounded == 1 && p_v15.shape_probe_ok == 0,
           "rad_arch_probe Muse 1.5 vision vcr=4 (enc_merge=16) + DFlash2 (depth=15 fixed, tree_pays=0 default)");
 
     setenv("RADIANCE_MUSE_DRAFT_TREE", "1", 1);
@@ -121,6 +121,31 @@ void check_chat_format(void* h) {
     check(f->reasoning_in_prompt == RAD_CHAT_THINK_NEVER, "chat format reasoning_in_prompt");
 }
 
+/* Issue #64: the plugin's boolean swa-kv-bf16 option must be exported for the ABI option
+ * loader under museglimmer_ktq's own scope, defaulting to false. */
+void check_plugin_options(void* h) {
+    const auto cnt_fn = reinterpret_cast<int (*)()>(dlsym(h, "rad_plugin_option_count"));
+    const auto at_fn =
+        reinterpret_cast<const RadOptionSpec* (*)(int)>(dlsym(h, "rad_plugin_option_at"));
+    check(cnt_fn != nullptr && at_fn != nullptr,
+          "rad_plugin_option_{count,at} present (issue #64)");
+    if (!cnt_fn || !at_fn) return;
+    check(cnt_fn() == 1, "rad_plugin_option_count == 1");
+    const RadOptionSpec* s = at_fn(0);
+    check(s != nullptr, "rad_plugin_option_at(0) present");
+    if (s) {
+        check(s->key != nullptr && std::strcmp(s->key, "swa-kv-bf16") == 0,
+              "option key == swa-kv-bf16");
+        check(s->type == RAD_OPT_BOOL, "option type == RAD_OPT_BOOL");
+        check(s->deflt != nullptr && std::strcmp(s->deflt, "false") == 0,
+              "option default == false");
+        check(s->values == nullptr && s->n_values == 0, "bool option has no enum values");
+        check(s->help != nullptr && std::strstr(s->help, "i8") != nullptr,
+              "option help states the i8 requirement");
+    }
+    check(at_fn(-1) == nullptr && at_fn(1) == nullptr, "rad_plugin_option_at bounds");
+}
+
 void claims(const std::string& so) {
     void* h = dlopen(so.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!h) {
@@ -157,6 +182,7 @@ void claims(const std::string& so) {
     check(dlsym(h, "rad_arch_step") != nullptr, "rad_arch_step");
     check_probe(h);
     check_chat_format(h);
+    check_plugin_options(h);
     dlclose(h);
 }
 

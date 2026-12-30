@@ -243,8 +243,7 @@ release scripts that live beside the plan:
 - **The release kit**, one versioned kit used for every release. Each candidate has a run folder whose
   `candidate.json` holds everything that changes per candidate (version, snapshot commit, previous
   release, model files, limits); the model list comes from README through
-  `win/tools/recommended_quants.py` and the test machine's bus 32 VRAM limit from
-  `run_conditions.bus32_vram_limit_gib` in `win/tools/perf-criteria.json`. Its jobs print one
+  `win/tools/recommended_quants.py`. Its jobs print one
   `RESULT <arm> pass|fail|skip` line per arm and keep their logs in the run folder; those logs, the
   ZIP and its `.sha256` are what the inputs file names.
 - **The release-shaped main check**, run on the private `main` between releases. It builds the host
@@ -346,11 +345,6 @@ by naming an `evaluator` module, which returns the same verdict dict as a check.
   in the measurements file, and they must equal the criteria's set. A missing or different set
   fails. `cases.<id>.rank_buses`, the rank-to-bus order the engine logged, is copied into the
   record when given.
-- **Bus 32's link** (four-card cases with a `bus32_link` entry in the criteria). The measurements
-  must give the arm's link probe as `cases.<id>.bus32_link`: `gbps` (a number) and, where known,
-  `gen`. A missing or non-numeric value fails. A link below 0.8 of the criteria's
-  `bus32_link.reference.gbps` is said in the details, so a shortfall there gets a written verdict;
-  it is not a fail by itself. The case row records both links.
 - **Tuning.** `conditions.tuning` must match `run_conditions.tuning` key by key, and is required.
 - **Written verdicts.** A written verdict is `cases.<id>.written_verdict`, with a `reviewer`, a
   `reason` and `evidence` paths. Every evidence file must exist; the record hashes them.

@@ -9,7 +9,7 @@ server, the person or organisation that runs it, sets them and is responsible fo
 > models you do not serve, add your own terms, and set `terms-file:` under `server:` to your copy.
 > Then remove this note. Some model licences require whoever serves the model to other people to
 > pass the licence's use restrictions on to them as enforceable terms. The sections below carry
-> those restrictions for the models Brilliance 0.4.1 lists. Other licences set conditions on you,
+> those restrictions for the models listed here. Other licences set conditions on you,
 > the operator, before you serve the model commercially: Qwen3.8-Flash-Next's licence is one
 > (its section below). Read those conditions before you serve the model to anyone.
 
@@ -36,7 +36,7 @@ The full text of each licence is at `/terms/licenses` on this server.
 | Qwen3.8-27B | Apache 2.0 | None |
 | Qwen3.8-Flash-Next | Qwen Community License 1.0 | Yes, below: lawful use that infringes no one's intellectual property; commercial-use and attribution conditions on the operator |
 | MiniCPM5-2B | Apache 2.0 | None |
-| Inkling 2 Mini | Apache 2.0 | None |
+| Inkling 2 Mini | Apache 2.0 | Thinking Machines' Model Acceptable Use Policy applies (https://thinkingmachines.ai/model-acceptable-use-policy/). |
 | Qwen3-ASR 1.7B (transcription) | Apache 2.0 | None |
 | Relic-Y2K-20B-Chat | Apache 2.0 | None |
 | GPT-OSS 120B | Apache 2.0 | None |
@@ -56,7 +56,8 @@ The full text of each licence is at `/terms/licenses` on this server.
 | Ideogram 4.6 Dev (pictures) | Ideogram Non-Commercial Model Agreement | Yes, below: non-commercial and limited small-business use, redistribution conditions and the Acceptable Use Policy |
 | Qwen-Image 2.1 (pictures) | Qwen RESEARCH LICENSE AGREEMENT | Yes, below: non-commercial use only |
 | DeepSeek-V4.1-Flash-1214 | MIT | None |
-| Hy4-flash | Tencent Hy License 1.0 | Yes, below: a separate licence for large Model-as-a-Service businesses; the licence and notices kept with copies |
+| Hy4-flash | Tencent Hy License 1.0 | See the Hy4-flash section for commercial conditions and notices. |
+| Hy4.1 Flash | Tencent Hy License 1.0 | See the Hy4-flash section for commercial conditions and notices. |
 | ERNIE-5.5-Flash-Preview | Apache 2.0 | None |
 | GLM-5.3-Flash | MIT | None |
 | NemoSand Nano H385 Q8_0 | Mistral 5 Ecosystem, DeepSeek MIT and MITNC-1.0 | See the component restrictions below |
@@ -64,8 +65,14 @@ The full text of each licence is at `/terms/licenses` on this server.
 | NemoChonk Flash 422B-A24B Preview | Mistral 5 Ecosystem Open-Weight License | See below for commercial licensing and notice requirements |
 | Mistral Medium 3.5 | Modified MIT License (Mistral AI) | Yes, below: no rights for a company whose monthly revenue exceeds US$20 million; the attribution and permission notice kept with copies |
 | Ministral 3 3B | Apache 2.0 | None |
+| DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic | Apache 2.0 | None |
 
 Relic-Y2K-20B-Chat is copyright 2026 General Reasoning. Keep the source LICENSE and NOTICE with redistributed copies and identify modifications.
+
+## Inkling 2 Mini
+
+The model uses Apache 2.0 (`/terms/licenses/apache-2.0`). Thinking Machines' Model
+Acceptable Use Policy also applies. See https://thinkingmachines.ai/model-acceptable-use-policy/.
 
 ## LTX-2.5 (video)
 
@@ -470,6 +477,12 @@ What it means in practice:
 - **The notices.** Copies of the model or of derivative works keep the licence, the copyright and
   attribution notices, and a readable copy of the NOTICE file's attribution notices.
 
+Dyluhn's Hy4.1 Flash KTQ is a quantized version of Tencent's Hy4.1 Flash.
+It carries the same Tencent Hy License 1.0 at https://huggingface.co/Dyluhn/Hy4.1-flash-KTQ-3.5bpw-radiance.
+The dad-vibes INT4 conversion with DFly2.1 carries the same licence at https://huggingface.co/dad-vibes/Hy4.1-Flash-INT4-W4A8-FP8-rad-DFLY2.
+Pearcenator's IQR-V4 4.66 bpw conversion uses the same licence. See https://huggingface.co/Pearcenator/Hy4.1-flash-IQR-V4-4.66bpw-RAD.
+By using Hy4.1 Flash here you agree to its licence.
+
 By using Hy4-flash here you agree to its licence.
 
 ## NemoSand Nano H385 Q8_0
@@ -482,7 +495,8 @@ Anthropic, its affiliates and specified parties acting on their behalf. See the 
 
 ## NemoChonk Nano and Flash
 
-The Mistral 5 Ecosystem Open-Weight License applies to Nano (IQ8R and KTQ) and Flash (IQ8R and IQ3R-S). Read the full licence at
+The Mistral 5 Ecosystem Open-Weight License applies to NemoChonk Nano (including IQ2R-XL, IQ8R and KTQ)
+and Flash (including IQ8R, IQ3R-S and pruned IQ3R GPTQ). Read the full licence at
 `/terms/licenses/mistral-5-ecosystem` before serving it. Sections 1 to 3 set out when you must
 keep the notices and when you need a separate commercial licence from Mistral.
 

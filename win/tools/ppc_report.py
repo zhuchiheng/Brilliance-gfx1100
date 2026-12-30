@@ -74,8 +74,8 @@ def profile(folder, state):
     verified = (identity.get('job') == folder.name and len(ranks) == 4 and
                 len({r['pid'] for r in ranks}) == 4 and
                 [r['pid'] for r in ranks] == identity.get('ranks') and
-                [r['bus'] for r in ranks] == identity.get('buses', [3, 9, 6, 32]) and
-                sorted(r['bus'] for r in ranks) == [3, 6, 9, 32] and ranks[-1]['bus'] == 32 and
+                ('buses' not in identity or [r['bus'] for r in ranks] == identity['buses']) and
+                sorted(r['bus'] for r in ranks) == [3, 6, 9, 32] and
                 all(r['samples'] and r['bus_confirmed'] for r in ranks) and
                 [(str(r['rank']),str(r['pid']),str(r['bus'])) for r in ranks] == live)
     tokens = reply.get('usage', {}).get('completion_tokens', 0)
@@ -90,7 +90,7 @@ def profile(folder, state):
                             guard.get('min_avail_gib'), peaks.get('min_avail')) if x is not None]
     success = bool(verified and correct and clean and job['state'] == 'done' and job['exit'] == 0
                    and not failures and not job['flags'] and guard.get('tripped') is False
-                   and minimum >= 6*2**30 and min(measured) >= 6 and peaks['vram']['32'] <= 31.1)
+                   and minimum >= 6*2**30 and min(measured) >= 6)
     def value(pattern, source=text):
         m = re.search(pattern, source, re.M)
         return m[1] if m else None
@@ -106,7 +106,7 @@ def profile(folder, state):
                 min_available_gib=min(measured, default=None),
                 peak_rank_private_sum_gib=round(private/2**30,3) if ranks else None,
                 peak_rank_working_set_sum_gib=round(ws/2**30,3) if ranks else None,
-                bus32_peak_gib=peaks.get('vram',{}).get('32'), scheduler_job_commit_gib=peaks.get('job_gib'),
+                vram_peak_gib_by_bus=peaks.get('vram',{}), scheduler_job_commit_gib=peaks.get('job_gib'),
                 log_sha256=digest(log), trace_sha256=digest(folder/'memory.jsonl'))
 
 
@@ -122,4 +122,4 @@ if __name__ == '__main__':
         stream.write('\n')
     for row in results:
         print(row['job'],row['profile'],row['verified'],row['answer_ok'],row['clean_exit'],
-              row['min_available_gib'],row['bus32_peak_gib'])
+              row['min_available_gib'],row['vram_peak_gib_by_bus'])

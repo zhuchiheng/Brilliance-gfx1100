@@ -37,6 +37,7 @@ void bind(const std::vector<Plugin>& plugins) {
         if (!hooks.traffic) hooks.traffic = optional<TrafficFn>(plugin, "r4d_ar_traffic_rank");
         if (plugin.kind != RAD_PLUGIN_KERNEL) continue;
         if (auto fn = optional<DefaultFn>(plugin, "r4d_win_mailbox_default")) hooks.defaults.push_back(fn);
+        if (auto fn = optional<GateFn>(plugin, "rad_ppc_open_gates")) hooks.plugin_gates.push_back(fn);
         const auto* file = plugin.path.c_str() + (plugin.path.find_last_of("/\\") + 1);
         if (_stricmp(file, "libr4d.dll") == 0) {
             poll_fn = optional<TextFn>(plugin, "r4d_ar_fault_poll");
@@ -45,6 +46,7 @@ void bind(const std::vector<Plugin>& plugins) {
             hooks.capture = optional<CaptureFn>(plugin, "r4d_win_capture_ranges");
             hooks.dump = optional<TextFn>(plugin, "r4d_win_mailbox_dump");
             hooks.open_gates = optional<GateFn>(plugin, "r4d_ar_open_gates");
+            hooks.engine_links = optional<EngineLinksFn>(plugin, "r4d_ar4_engine_links");
         } else if (_stricmp(file, "libref.dll") == 0) {
             hooks.abort_ref = optional<GateFn>(plugin, "ref_collective_abort");
         }

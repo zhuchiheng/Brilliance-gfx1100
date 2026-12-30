@@ -149,7 +149,57 @@ static void run(int64_t N, int64_t K, const char* rate, const char* cbn, int r16
     free(what); free(wfull); free(A); free(L); free(B); free(BL); free(xr);
 }
 
+static void test_tp2_seam_clip(void) {
+    /* TP2 padded natural-order head seam: total real vocab = 2112 (1056 per rank), padded to 2304.
+     * Rank 0 spans [0, 1152) and owns [0, 1056); Rank 1 spans [1024, 2176) and owns [1056, 2112).
+     * Overlap [1024, 1152) and tail padding [2112, 2176) must be scored by at most one rank. */
+    const int64_t N = 1152, K = 256, M = 2, R = 16;
+    const int m = ktqi_rate_parse("4"), cb = KTQI_CB_MAD;
+    const int64_t rw = ktqi_row_words(K, m);
+    uint32_t* rec = malloc((size_t)(N / 16) * rw * 4);
+    uint16_t *suh = malloc((size_t)K * 2), *svh = malloc((size_t)N * 2), *x = malloc((size_t)M * K * 2);
+    int32_t in[32], idx0[32], idx1[32];
+    float val0[32], val1[32], pr0[64], pr1[64];
+    for (int64_t i = 0; i < (N / 16) * rw; ++i) rec[i] = rnd() ^ (rnd() << 16);
+    for (int64_t k = 0; k < K; ++k) suh[k] = ktq_half_from_double(1.0);
+    for (int64_t n = 0; n < N; ++n) svh[n] = ktq_half_from_double(0.5);
+    for (int64_t i = 0; i < M * K; ++i) x[i] = f2bf(0.25f);
+    const int32_t seam_ids[16] = {
+        0, 511, 1023, 1024, 1040, 1055, 1056, 1057,
+        1088, 1119, 1151, 1152, 1600, 2111, 2112, 2175
+    };
+    for (int64_t mi = 0; mi < M; ++mi)
+        for (int64_t r = 0; r < R; ++r) in[mi * R + r] = seam_ids[r];
+
+    if (ktqi_rerank_ref_own(x, K, 0, rec, suh, svh, in, idx0, val0, pr0, M, R, N, K,
+                            0, 0, 1056, m, cb, 0) != 0 ||
+        ktqi_rerank_ref_own(x, K, 0, rec, suh, svh, in, idx1, val1, pr1, M, R, N, K,
+                            1024, 1056, 1056, m, cb, 0) != 0) {
+        printf("tp2 seam ref refused  FAIL\n");
+        ++FAILS;
+    } else {
+        long bad = 0;
+        for (int64_t mi = 0; mi < M; ++mi) {
+            for (int q = 0; q < 16; ++q) {
+                const int32_t gid = seam_ids[q];
+                int c0 = 0, c1 = 0;
+                for (int r = 0; r < R; ++r) {
+                    if (idx0[mi * R + r] == gid && isfinite(val0[mi * R + r])) ++c0;
+                    if (idx1[mi * R + r] == gid && isfinite(val1[mi * R + r])) ++c1;
+                }
+                const int want0 = (gid >= 0 && gid < 1056) ? 1 : 0;
+                const int want1 = (gid >= 1056 && gid < 2112) ? 1 : 0;
+                if (c0 != want0 || c1 != want1 || (c0 + c1) > 1) ++bad;
+            }
+        }
+        printf("TP2 seam clip [0,1152)/[1024,2176) own 1056: %ld bad%s\n", bad, bad ? "  FAIL" : "");
+        FAILS += bad != 0;
+    }
+    free(rec); free(suh); free(svh); free(x);
+}
+
 int main(void) {
+    test_tp2_seam_clip();
     run(1024, 512, "4.125", "mad", 1, 3, 32, 0);
     run(1024, 512, "2.5", "mad", 0, 2, 32, 0);
     run(1024, 384, "4", "mad", 1, 3, 32, 0);

@@ -3087,6 +3087,33 @@ TEST(a_non_overdue_preempted_prefill_reclaims_cache_blocks_beside_a_runner_when_
     f.commit_plain();
 }
 
+TEST(overdue_recompute_does_not_charge_a_new_waiter_for_an_old_admission) {
+    Fixture f(/*blocks=*/26, /*states=*/64);
+    f.cfg.preempt_wait_ms = 0;
+    f.cfg.max_seqs = 3;
+    CHECK_OK(f.start());
+
+    const uint64_t b = f.submit(287, 64, /*priority=*/0);
+    const uint64_t a = f.submit(128, 64, /*priority=*/5);
+    f.step_commit();
+    f.step_commit();  /* preempts B and skips the admission walk */
+    REQUIRE_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
+    CHECK_OK(f.sch.cancel(a));
+    CHECK_OK(f.sch.reap(a));
+
+    /* Positions 0 and 1 were admitted together. Both indices are in range
+     * again, but now name B and a picture still waiting for its encoder.
+     * B fits alone. Charging the picture too would needlessly evict cache. */
+    std::shared_ptr<mm::Item> image;
+    REQUIRE(f.submit_unencoded(160, 8, &image) != 0);
+    const auto before = f.pc.evict_calls;
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Running);
+    CHECK_EQ(f.pc.evict_calls, before);
+    CHECK(f.sch.encodes_pending());
+    f.commit_plain();
+}
+
 /* A leaked state slot (held by nobody, missing from the free list) would make can_grow false
  * forever once nothing was running. The overdue pass puts the slot back and admits. */
 TEST(an_idle_overdue_prefill_reclaims_a_leaked_state_slot) {
@@ -4803,6 +4830,108 @@ TEST(a_prefix_hit_whose_window_snapshot_carries_the_drafters_window_drafts_at_on
         CHECK_EQ(f.sch.metrics().draft_refills, (int64_t)0);
         CHECK_EQ(n_rows, with_drafter ? 1 : 0);
     }
+}
+
+namespace {
+struct ColdRun {
+    std::vector<int64_t> committed;   /* checkpoints a later hit can resume from */
+    int64_t stale = 0;                /* planned, then dropped for want of a context pass */
+    int chunks = 0, passes = 0;       /* prefill steps, and drafter context passes behind them */
+};
+/* A cold prompt alone on the server, prefilled in 512-token chunks (or, under --prefix-resume
+ * exact, in chunks of `exact_chunk`) beside a block drafter with a 512-token window. The scheduler
+ * is driven in the engine's order, the context pass ahead of the commit; no engine runs, so the
+ * loop applies Engine::issue_block_drafter's rule itself: a checkpoint with no pass behind it is
+ * reported stale. `linear`: a trunk with linear state, whose slots do not carry the drafter's
+ * window; otherwise a trunk with a sliding window, whose slots do. */
+ColdRun cold_prefill(int n_prompt, int64_t interval, bool linear, const char* policy = nullptr,
+                     int64_t checkpoint_at = 0, int64_t exact_chunk = 0) {
+    Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/exact_chunk ? exact_chunk : 512,
+              /*max_ctx=*/8192, /*windowed=*/!linear, linear);
+    f.cfg.prefix_exact = exact_chunk > 0;
+    f.cfg.n_spec = 7;
+    f.cfg.checkpoint_interval = interval;
+    if (policy) f.cfg.checkpoint_policy = policy;
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    f.prog.drafter.depth = 7;
+    f.prog.drafter.window = 512;
+    f.add_draft_window("draft", 512, /*drafter_flag=*/true);
+    if (!linear) f.kv.snap = { 1, 2 };            /* the trunk's window and the drafter's */
+    CHECK_OK(f.start());
+    ColdRun r;
+    auto rq = f.request(n_prompt, 64);
+    rq->checkpoint_at = checkpoint_at;
+    const uint64_t a = f.add(std::move(rq));
+    Scheduler::BlockRow rows[4];
+    for (int st = 0; st < 40 && f.sch.find(a)->output.empty(); ++st) {
+        CHECK(f.sch.step() != nullptr);
+        (void)f.sch.block_begin(8, 7, 512, 99, rows, 4, /*on_card=*/true);
+        const bool pass = f.sch.block_context(st) != nullptr;
+        ++r.chunks;
+        r.passes += pass;
+        for (const StepEntry& e : f.sch.plan().e)
+            if (!linear && !pass && e.ckpt_slot >= 0 && e.ckpt_tok >= 0)
+                f.sch.skip_ckpt_commit(e.seq, (int64_t)e.ctx_len + e.ckpt_tok + 1);
+        f.commit_plain(11);
+        f.sch.block_end();
+    }
+    r.committed = f.pc.committed;
+    r.stale = f.sch.metrics().draft_window_stale_ckpts;
+    return r;
+}
+}  /* namespace */
+
+/* Where the drafter's window rides in the snapshot, a long cold prompt keeps every checkpoint it
+ * plans: the context pass runs behind the chunks a checkpoint's window covers, not only behind the
+ * prompt's last ones. A request that shares part of the prompt resumes from them. */
+TEST(a_cold_prefill_commits_every_checkpoint_that_carries_the_drafters_window) {
+    const ColdRun r = cold_prefill(4000, 512, /*linear=*/false);
+    const std::vector<int64_t> want = { 512, 1024, 1536, 2048, 2560, 3072, 3584, 3984 };
+    CHECK(r.committed == want);
+    CHECK_EQ(r.stale, (int64_t)0);
+    CHECK_EQ(r.chunks, 8);
+    CHECK_EQ(r.passes, 8);
+}
+
+/* Chunks no checkpoint's window reaches still skip the pass: with an interval of four chunks, those
+ * ending 512 and 1024 tokens into each interval (the margin is a window and 64 tokens), and
+ * under tip-only all but the prompt's last ones and those behind a requested checkpoint. */
+TEST(a_cold_prefill_skips_the_drafters_context_pass_where_no_checkpoint_reads_it) {
+    const ColdRun r = cold_prefill(6100, 2048, /*linear=*/false);
+    const std::vector<int64_t> want = { 2048, 4096, 6080 };
+    CHECK(r.committed == want);
+    CHECK_EQ(r.stale, (int64_t)0);
+    CHECK_EQ(r.chunks, 12);
+    CHECK_EQ(r.passes, 6);
+
+    const ColdRun t = cold_prefill(6100, 512, /*linear=*/false, "tip-only");
+    CHECK(t.committed == std::vector<int64_t>{ 6080 });
+    CHECK_EQ(t.stale, (int64_t)0);
+    CHECK_EQ(t.passes, 2);
+
+    const ColdRun k = cold_prefill(6100, 512, /*linear=*/false, "tip-only", /*checkpoint_at=*/2048);
+    const std::vector<int64_t> kept = { 2048, 6080 };
+    CHECK(k.committed == kept);
+    CHECK_EQ(k.stale, (int64_t)0);
+    CHECK_EQ(k.passes, 4);
+
+    /* --prefix-resume exact takes the tail where the last chunk starts, which with a chunk past the
+     * drafter's window is more than a window before the prompt's end. */
+    const ColdRun x = cold_prefill(7000, 512, /*linear=*/false, "tip-only", 0, /*exact_chunk=*/2048);
+    CHECK(x.committed == std::vector<int64_t>{ 6144 });
+    CHECK_EQ(x.stale, (int64_t)0);
+    CHECK_EQ(x.chunks, 4);
+    CHECK_EQ(x.passes, 2);
+}
+
+/* A model with linear state keeps the drafter's window out of its slots (no
+ * --checkpoint-draft-window): its checkpoints need no context pass, and only the chunks the
+ * drafter will read run one. */
+TEST(a_cold_prefill_of_a_linear_state_model_runs_the_context_pass_for_the_last_window_only) {
+    const ColdRun r = cold_prefill(4000, 512, /*linear=*/true);
+    CHECK_EQ((int)r.committed.size(), 8);
+    CHECK_EQ(r.stale, (int64_t)0);
+    CHECK_EQ(r.passes, 3);
 }
 
 /* Linear state, a windowed trunk group, and a split drafter (RadDrafterDecl::window 0)
@@ -8596,6 +8725,53 @@ TEST(a_built_batch_names_its_own_sequences_in_row_order) {
     CHECK(f.sch.step_seqs(nullptr) == nullptr);
 }
 
+/* Under uncovered KV streaming, mixing decode rows into a prefill step forces the whole batch onto
+ * KVView::Stage and re-stages every decoding sequence's history on every layer. The scheduler must
+ * keep prefill chunks and decode steps separate (never RAD_PHASE_MIXED), hold step_next() while
+ * decoders sat out a prefill step, and fall back to decoding if a waiter cannot be admitted. */
+TEST(uncovered_kv_streaming_separates_prefill_from_decode_steps) {
+    Fixture f(/*blocks=*/4096, /*states=*/64);
+    f.cfg.max_tok = 64;
+    alignas(16) uint8_t mirror[0x100]{};
+    alignas(16) int32_t dummy[16]{};
+    f.kv.streams = true;
+    f.kv.stream.host        = mirror;
+    f.kv.stream.res         = dummy;
+    f.kv.stream.slot_block  = dummy;
+    f.kv.stream.slot_state  = dummy;
+    f.kv.stream.ctl         = dummy;
+    f.kv.stream.block_bytes = 64;
+    f.kv.stream.slots       = 8;  /* FakeKV::held_top_blocks returns INT64_MAX -> uncovered */
+    CHECK_OK(f.start());
+
+    /* Bring request 1 into steady decode. */
+    f.submit(32, 20);
+    const RadBatch* b = f.sch.step();
+    REQUIRE(b != nullptr);
+    CHECK_EQ(b->phase, RAD_PHASE_PREFILL);
+    CHECK_OK(f.commit(0, 0));
+
+    /* Submit a multi-chunk prompt (160 tokens at max_tok=64 -> 3 chunks) beside decoder 1. */
+    f.submit(160, 10);
+    int prefill_steps = 0, decode_steps = 0, mixed_steps = 0;
+    for (int step = 0; step < 30; ++step) {
+        b = f.sch.step();
+        if (!b) break;
+        if (b->phase == RAD_PHASE_MIXED) ++mixed_steps;
+        else if (b->phase == RAD_PHASE_PREFILL) {
+            ++prefill_steps;
+            /* Decoder 1 sat out this prefill step, so step_next() must not issue ahead without it. */
+            CHECK(f.sch.step_next() == nullptr);
+        } else {
+            ++decode_steps;
+        }
+        CHECK_OK(f.commit(0, 0));
+    }
+    CHECK_EQ(mixed_steps, 0);
+    CHECK(prefill_steps >= 3);
+    CHECK(decode_steps >= 10);
+}
+
 /* A streamed group's residency map and ring bookkeeping live in each rank's KV pool,
  * but the manager the builder is given is rank 0's, so its pointers are rank 0's addresses. A
  * two-rank batch must name rank r's own copies or device r resolves through device 0's memory
@@ -10892,6 +11068,112 @@ TEST(a_mid_prompt_chunk_is_issued_ahead) {
     CHECK(mixed >= 2);                       /* the chunk's steps ran beside decode rows */
 }
 
+TEST(ahead_restore_and_save_survive_the_boundary_until_their_own_commit) {
+    Fixture f;
+    f.cfg.checkpoint_interval = 64;
+    CHECK_OK(f.start());
+    const auto d = f.submit(8);
+    f.step_commit();
+    f.sch.find(d)->speculation_fixed = true;
+    REQUIRE(f.step_req());
+    f.pc.seed(64);
+    f.pc.lin = 64;
+    f.pc.src = 3;
+    f.pc.restore_holds = 1;   /* an older lookup must expire at this boundary */
+    const auto w = f.submit(128);
+    REQUIRE(f.sch.step_next());
+    REQUIRE_EQ(f.sch.next_plan().e.size(), 2u);
+    const StepEntry& hit = f.sch.next_plan().e.back();
+    CHECK_EQ(hit.seq, w);
+    REQUIRE_EQ(hit.ckpt_restore, 3);
+    REQUIRE(hit.ckpt_slot >= 0);
+    CHECK(f.sch.step_next() == nullptr);
+    f.commit_plain();
+    f.sch.step_boundary();
+    CHECK_EQ(f.pc.restore_holds, 1u);
+    CHECK_EQ(f.pc.save_holds, 1u);
+    f.sch.promote_next();
+    /* A failed disk restore is cancelled after the rank join, before commit. */
+    CHECK_OK(f.sch.cancel(w));
+    f.commit_plain();
+    REQUIRE_EQ(f.pc.aborted_checkpoints.size(), 1u);
+    CHECK_EQ(f.pc.aborted_checkpoints.front().first, w);
+    CHECK_EQ(f.pc.save_holds, 0u);
+    CHECK_EQ((int)f.sch.find(w)->state, (int)ReqState::Cancelled);
+    REQUIRE(f.step_req());
+    CHECK_EQ(f.pc.restore_holds, 0u);
+    REQUIRE_EQ(f.sch.plan().e.size(), 1u);
+    CHECK_EQ(f.sch.plan().e.front().seq, d);
+    f.commit_plain();
+}
+
+TEST(failed_ahead_upload_returns_the_card_blocks_and_checkpoint_to_the_waiter) {
+    for (bool cached : {false, true}) {
+        Fixture f;
+        f.cfg.checkpoint_interval = 64;
+        f.cfg.max_seqs = 2;
+        CHECK_OK(f.start());
+        const auto d = f.submit(8);
+        f.step_commit();
+        f.sch.find(d)->speculation_fixed = true;
+        REQUIRE(f.step_req());
+        if (cached) {
+            f.pc.seed(64);
+            f.pc.lin = 64;
+            f.pc.src = 3;
+        }
+        const auto w = f.submit(128);
+        const auto before = f.sch.metrics();
+        REQUIRE(f.derived("seq_start"));
+        g_fake_copy_fail_dst = f.derived("seq_start");
+        const RadBatch* failed = f.sch.step_next();
+        g_fake_copy_fail_dst = nullptr;
+        CHECK(failed == nullptr);
+        CHECK(f.sch.next_plan().e.empty());
+        REQUIRE_EQ(f.pc.aborted_checkpoints.size(), 1u);
+        CHECK_EQ(f.pc.aborted_checkpoints.front().first, w);
+        CHECK_EQ(f.pc.save_holds, 0u);
+        CHECK_EQ(f.sch.metrics().checkpoints_written, before.checkpoints_written);
+        CHECK_EQ(f.sch.metrics().admitted, before.admitted);
+        CHECK_EQ(f.sch.metrics().prompt_tokens, before.prompt_tokens);
+        CHECK_EQ((int)f.sch.find(w)->state, (int)ReqState::Waiting);
+        CHECK_EQ(f.sch.find(w)->n_cached, 0);
+        CHECK(f.kv.block_table(w, 0).empty());
+        f.commit_plain();
+        REQUIRE(f.step_req());
+        REQUIRE_EQ(f.sch.plan().e.size(), 2u);
+        CHECK_EQ(f.sch.plan().e.back().seq, w);
+        CHECK_EQ(f.sch.plan().e.back().ckpt_restore, cached ? 3 : -1);
+        f.commit_plain();
+    }
+}
+
+TEST(refused_ahead_admission_aborts_only_the_continuing_chunks_next_save) {
+    Fixture f(32);
+    f.cfg.prefill_room_gate = true;
+    f.cfg.checkpoint_interval = 64;
+    f.cfg.prefill_span = 1;
+    CHECK_OK(f.start());
+    const auto d = f.submit(8);
+    f.step_commit();
+    f.sch.find(d)->speculation_fixed = true;
+    const auto p = f.submit(256);
+    REQUIRE(f.step_req());
+    REQUIRE_EQ(f.sch.plan().e.size(), 2u);
+    REQUIRE(f.sch.plan().e.back().ckpt_slot >= 0);
+    const auto w = f.submit(500);
+    CHECK(f.sch.step_next() == nullptr);
+    REQUIRE_EQ(f.pc.aborted_checkpoints.size(), 1u);
+    CHECK_EQ(f.pc.aborted_checkpoints.front().first, p);
+    CHECK_EQ(f.pc.aborted_checkpoints.front().second, 128);
+    CHECK_EQ(f.pc.save_holds, 1u);
+    CHECK_EQ((int)f.sch.find(w)->state, (int)ReqState::Waiting);
+    f.commit_plain();
+    REQUIRE_EQ(f.pc.committed.size(), 1u);
+    CHECK_EQ(f.pc.committed.front(), 64);
+    CHECK_EQ(f.sch.find(p)->n_computed, 64);
+}
+
 /* A newcomer carried ahead: a request arriving while the step before it flies is admitted into the
  * step issued ahead (media ready, the context fits), so its first chunk is planned, staged and
  * launched without waiting for the commit. The run then carries that prompt's next chunks beside
@@ -11270,6 +11552,48 @@ TEST(a_verify_step_at_the_max_tokens_edge_streams_exactly_max_tokens) {
     const Request* r = f.sch.find(id);
     CHECK_EQ((int)r->output.size(), 3);
     CHECK_EQ(r->finish_reason, std::string("length"));
+}
+
+/* A reply whose end-of-generation token is the last one max_tokens or the context allows is
+ * complete, and says so: the server claims a tool call only from a stop. A verify step the limit
+ * cut before its end token was emitted, and a reply with no end token, are cut. */
+TEST(a_reply_that_ends_on_its_last_allowed_token_is_a_stop) {
+    struct Case { int n_prompt, max_tokens, n_accept; uint8_t eos; bool ignore; int n_out; bool stop; };
+    for (const Case& c : {
+             Case{40, 1, 0, 1, false, 1, true},     /* the prefill's own token is the end */
+             Case{40, 1, 0, 0, false, 1, false},
+             Case{40, 1, 0, 1, true, 1, false},     /* ignore_eos: a token like any other */
+             Case{40, 4, 2, 1, false, 4, true},     /* 5, two drafts, the end as the 4th */
+             Case{40, 4, 2, 0, false, 4, false},
+             Case{40, 4, 2, 1, true, 4, false},
+             Case{40, 3, 2, 1, false, 3, false},    /* the end token is one past the limit */
+             Case{40, 4, 4, 1, false, 4, false},    /* the drafts alone pass it */
+             Case{166, 0, 2, 1, false, 4, true},    /* the same three on the context's edge, 170 */
+             Case{166, 0, 2, 0, false, 4, false},
+             Case{167, 0, 2, 1, false, 3, false} }) {
+        server::Sink sink;
+        Fixture f;
+        f.cfg.max_ctx = 170;
+        f.start_spec(4);
+        auto r = f.request(c.n_prompt, c.max_tokens);
+        r->sink = &sink;
+        r->ignore_eos = c.ignore;
+        const uint64_t id = f.add(std::move(r));
+        REQUIRE(id != 0);
+        if (c.max_tokens == 1) {
+            f.step_commit(9, c.eos);
+        } else {
+            f.step_commit(5);
+            CHECK_OK(f.set_draft(id, { 21, 22, 23, 24 }));
+            /* The planner cuts the window to the room left, so the accept count is held to it. */
+            f.step_commit(9, c.eos, [&](const StepEntry& e) { return std::min(c.n_accept, e.n_spec); });
+        }
+        REQUIRE(sink.done());
+        CHECK_EQ(sink.n_produced(), (int64_t)c.n_out);
+        CHECK_EQ(f.sch.find(id)->finish_reason, std::string(c.stop ? "stop" : "length"));
+        CHECK_EQ((int)sink.finish_reason(),
+                 (int)(c.stop ? server::Finish::Stop : server::Finish::Length));
+    }
 }
 
 /* The context bounds the stream the same way, with no max_tokens at all. */
@@ -12165,6 +12489,38 @@ TEST(media_rows_are_staged_by_chunk_at_the_tokens_that_take_them) {
     }
 }
 
+/* Process per card: a follower has the builder's replica and no scheduler, so what the draft passes'
+ * advances need to know of a serial head must come with the builder's own arguments. A head without
+ * a cache of its own (rad_drafter_shared_kv) puts its rows elsewhere, on every card alike. */
+TEST(a_followers_advance_knows_the_serial_heads_shape) {
+    for (int shape = 0; shape < 3; ++shape) {
+        Fixture f;
+        f.prog.drafter_shared_kv = shape > 0;
+        f.prog.drafter_pos_offset = shape == 2 ? 1 : 0;
+        f.start_serial_drafter(3);
+        BatchBuilder replica;
+        f.init_batch_builder(replica);
+        CHECK_OK(f.kv.add_sequence(1));
+        CHECK_OK(f.kv.ensure(1, 80));
+        StepPlan p;
+        p.reset();
+        StepEntry e;
+        e.seq = 1;
+        e.card = 0;
+        e.n_tokens = 1;
+        e.ctx_len = 79;
+        p.e.push_back(e);
+        p.n_tok = 1;
+        REQUIRE(replica.build(p, f.kv, 0) != nullptr);
+        const AdvanceArgs lead = f.sch.advance_args(0), follow = replica.advance_args(0);
+        CHECK_EQ(lead.shared_kv, shape > 0 ? 1 : 0);
+        CHECK_EQ(lead.rot_shift, shape == 2 ? 1 : 0);
+        CHECK_EQ(follow.shared_kv, lead.shared_kv);
+        CHECK_EQ(follow.rot_shift, lead.rot_shift);
+        replica.fini();
+    }
+}
+
 /* DeepStack features belong to each request's encoded item, not to the last
  * vision pass. Chunk A, chunk B, then A again; every TP rank receives the taps,
  * while only rank zero contributes the base rows before vocabulary reduction. */
@@ -12703,6 +13059,32 @@ TEST(the_tp1_draft_trace_preserves_the_first_chunks_on_overflow) {
 
 /* The count a step issued ahead was planned with is binding: a proposal of another length for it is
  * refused (the card verifies the planned rows), under a fixed window as under any other. */
+/* A drafter that proposes past the records an anchor state keeps (a DFlash2 block of 16 on
+ * NemoChonk): the step issued ahead is cut like one built after the commit, and the longer proposal
+ * published for it is cut to the same drafts. */
+TEST(a_step_issued_ahead_is_cut_to_the_records_a_gdp_anchor_state_keeps) {
+    Fixture f;
+    OpInfo op;
+    op.op = "gdp_update";
+    op.base.set_i("head_k", 128);
+    op.base.set_i("head_v", 64);
+    op.base.set_i("householder", 3);
+    op.base.set_s("state_form", "anchor");
+    std::vector<uint64_t> ids;
+    AheadScript sc;
+    sc.tweak = [&](Fixture& setup) { setup.prog.ops.push_back(op); };
+    ahead_setup(f, 15, ids, sc);
+    f.step_req();
+    for (uint64_t id : ids) f.sch.expect_draft(id, 15);
+    const RadBatch* nb = f.sch.step_next();
+    REQUIRE(nb != nullptr);
+    for (int64_t i = 0; i < nb->n_seq; ++i) CHECK_EQ(nb->q_lens[i], 14);
+    CHECK_OK(ahead_commit(f, 0));
+    const std::vector<int32_t> proposal(15, 11);
+    CHECK_OK(f.sch.set_draft(ids[0], proposal.data(), 15));
+    CHECK_EQ(f.sch.find(ids[0])->n_draft, 13);
+}
+
 TEST(a_draft_of_another_depth_than_the_step_issued_ahead_was_planned_with_is_refused) {
     Fixture f;
     std::vector<uint64_t> ids;
@@ -13852,6 +14234,31 @@ TEST(a_suffix_chain_is_cut_to_the_rows_an_anchor_state_keeps) {
         CHECK_OK(f.sch.set_draft(a, kHeadDraft, 3));
         const RadBatch* b = f.step_req();
         const int want = anchor ? 15 : 24;
+        CHECK_EQ(b->n_spec, want);
+        CHECK_EQ(b->n_tok, (int64_t)want + 1);
+        CHECK(f.sch.plan().e[0].suffix);
+    }
+}
+
+/* A gated DeltaProduct head (head_k 128, head_v 64, 3 householder steps) holds 14 replay records:
+ * the next step replays no more, so a longer accepted chain loses state updates. */
+TEST(a_suffix_chain_is_cut_to_the_records_a_gdp_anchor_state_keeps) {
+    for (const bool anchor : { false, true }) {
+        Fixture f;
+        suffix_setup(f, 3, 24);
+        OpInfo op;
+        op.op = "gdp_update";
+        op.base.set_i("head_k", 128);
+        op.base.set_i("head_v", 64);
+        op.base.set_i("householder", 3);
+        op.base.set_s("state_form", anchor ? "anchor" : "per_candidate");
+        f.prog.ops.push_back(op);
+        CHECK_OK(f.start());
+        const uint64_t a = ngram_cycle_request(f);
+        f.step_commit(100);
+        CHECK_OK(f.sch.set_draft(a, kHeadDraft, 3));
+        const RadBatch* b = f.step_req();
+        const int want = anchor ? 13 : 24;
         CHECK_EQ(b->n_spec, want);
         CHECK_EQ(b->n_tok, (int64_t)want + 1);
         CHECK(f.sch.plan().e[0].suffix);
@@ -15820,6 +16227,81 @@ TEST(pipe_stage0_remote_drafter_allows_batch_split_and_relays_15_drafts) {
     }
 }
 
+TEST(short_media_tail_only_in_nearest_and_only_for_a_complete_item) {
+    for (int mode = 0; mode < 4; ++mode) {
+        Fixture f; // interval 256, quantum 64
+        f.cfg.prefix_exact = mode == 1;
+        f.cfg.prefill_tail_snapshot = mode != 2;
+        f.cfg.prefix_cache = mode != 3;
+        CHECK_OK(f.start());
+        auto r = f.request(207, 1);
+        auto it = std::make_shared<mm::Item>();
+        r->media = std::make_shared<mm::PromptMedia>();
+        r->media->items.push_back(mm::Placed{it, 4});
+        mm::RopeLayout::Run run{};
+        run.item = 0;
+        run.tok = 4;
+        run.n = 124;
+        r->media->rope.runs.push_back(run);
+        int64_t ck = -1;
+        CHECK_EQ(f.sch.plan_chunk(0, 207, 512, &ck, 0, r.get()), mode == 0 ? 128 : 207);
+        CHECK_EQ(ck, mode == 0 ? 128 : -1);
+        run.tok = 128;
+        run.n = 1;
+        r->media->rope.runs.push_back(run);
+        CHECK_EQ(f.sch.plan_chunk(0, 207, 512, &ck, 0, r.get()), 207);
+        CHECK_EQ(ck, -1);
+    }
+}
+
+TEST(media_tail_after_an_interval_can_skip_the_next_encode) {
+    // Flash's 32K geometry and reported turn lengths. The image extent is
+    // synthetic: it crosses 8192 and ends before the assistant suffix.
+    for (bool exact : {false, true}) {
+        Fixture f(4096, 64, 2048, 32768);
+        f.prog.ops.resize(1); // linear state without the fixture's 64-row scan
+        f.prog.buffers.resize(1);
+        f.cfg.checkpoint_interval = 2048;
+        f.cfg.prefix_exact = exact;
+        CHECK_OK(f.start());
+        REQUIRE_EQ(f.sch.geometry().quantum, 16);
+        auto r = f.request(8579, 1);
+        auto item = std::make_shared<mm::Item>();
+        r->media = std::make_shared<mm::PromptMedia>();
+        r->media->items.push_back(mm::Placed{item, 8000});
+        mm::RopeLayout::Run run{};
+        run.item = 0;
+        run.tok = 8000;
+        run.n = 560;
+        r->media->rope.runs.push_back(run);
+        int64_t ck = -1;
+        auto last_chunk = [&] {
+            return f.sch.plan_chunk(8192, 8579, 2048, &ck, 0, r.get());
+        };
+        r->media->rope.runs[0].n = 192; // the interval already covers it
+        CHECK_EQ(last_chunk(), 387);
+        CHECK_EQ(ck, -1);
+        r->media->rope.runs[0].n = 561; // crosses the proposed cut
+        CHECK_EQ(last_chunk(), 387);
+        CHECK_EQ(ck, -1);
+        r->media->rope.runs[0].n = 560;
+        CHECK_EQ(last_chunk(), exact ? 387 : 368);
+        CHECK_EQ(ck, exact ? -1 : 8560);
+        const int64_t saved = ck > 0 ? ck : 8192;
+        if (!exact) {
+            CHECK_EQ(f.sch.plan_chunk(saved, 8579, 2048, &ck, 0, r.get()), 19);
+            CHECK_EQ(ck, -1);
+        }
+        auto follow = f.request(8966, 1);
+        follow->media = r->media;
+        f.seed_pc(8560, saved, 0);
+        REQUIRE(f.add(std::move(follow)) != 0);
+        CHECK((f.sch.step() != nullptr) == !exact);
+        CHECK(f.sch.encodes_pending() == exact);
+        CHECK(item->prefix_covered == !exact);
+    }
+}
+
 TEST(prefix_cache_skips_covered_media_and_encodes_uncovered_items) {
     /* Pure paged model (linear=false) with prefix cache seeded at 64 tokens. */
     Fixture f(4096, 64, 512, 4096, /*windowed=*/false, /*linear=*/false);
@@ -15926,4 +16408,105 @@ TEST(idle_reset_prefix_cache_expires_step_epoch_before_clearing) {
     f.commit_plain(1);
     CHECK_EQ(f.sch.reset_prefix_cache(), 0ll);
     CHECK_EQ(f.pc.begin_steps_at_reset, after_step + 1);
+}
+
+/* Non-final prefill chunks do not wait on the device in collect_step(). Crediting them at
+ * enqueue time piled K chunks onto the 0.5 s window floor (K * chunk / 0.5) and froze that
+ * inflated rate while the final chunk waited on the GPU. With async completion events, chunks
+ * enter prefill_tps only as their device events complete (polled live by observed_metrics())
+ * or when a subsequent synced step drains the stream. */
+TEST(async_prefill_chunks_credit_prefill_tps_only_when_events_complete) {
+    struct FakeEv { bool done = false; };
+    struct QueryGuard {
+        QueryGuard() {
+            g_fake_event_query_fn = [](RadEvent e) -> int {
+                return e && static_cast<const FakeEv*>(e)->done ? 1 : 0;
+            };
+        }
+        ~QueryGuard() { g_fake_event_query_fn = nullptr; }
+    } guard;
+
+    Fixture f(4096, 64, /*max_tok=*/512, /*max_ctx=*/4096);
+    CHECK_OK(f.start());
+    REQUIRE(f.submit(1024, 4) != 0);   /* four 256-token chunks */
+
+    FakeEv evs[3];
+    for (int i = 0; i < 3; ++i) {
+        f.step_commit();
+        f.sch.step_finished(&evs[i], /*synced=*/false);
+    }
+    f.sch.publish(/*idle=*/false);
+
+    /* All three non-final chunks are still queued on the GPU: prefill_tps must not spike. */
+    CHECK_EQ(f.sch.metrics().prefill_tps, 0.0f);
+    CHECK_EQ(f.sch.observed_metrics().prefill_tps, 0.0f);
+    RadEvent retired[8] = {};
+    CHECK_EQ(f.sch.take_retired_tps_events(retired, 8), 0);
+
+    /* Open the final chunk (simulates collect_step blocking on step_end_). While no event has
+     * completed, observed_metrics() still reads 0. */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.observed_metrics().prefill_tps, 0.0f);
+
+    /* Chunk 1 completes on the GPU while the final chunk is still open: observed_metrics()
+     * polls it live, credits only chunk 1's 256 tokens, and retires evs[0] for reclamation. */
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    evs[0].done = true;
+    const float after_c1 = f.sch.observed_metrics().prefill_tps;
+    CHECK(after_c1 > 0.0f);
+    CHECK(after_c1 <= 256.0f / 0.5f + 1.0f);
+    CHECK_EQ(f.sch.take_retired_tps_events(retired, 8), 1);
+    CHECK(retired[0] == static_cast<RadEvent>(&evs[0]));
+
+    /* Final chunk commits and syncs: remaining pending chunks (evs[1], evs[2]) fold in with
+     * chunk 4 and retire together. */
+    f.commit_plain();
+    f.sch.step_finished();
+    CHECK_EQ(f.sch.take_retired_tps_events(retired, 8), 2);
+    CHECK(retired[0] == static_cast<RadEvent>(&evs[1]));
+    CHECK(retired[1] == static_cast<RadEvent>(&evs[2]));
+    CHECK(f.sch.observed_metrics().prefill_tps > 0.0f);
+}
+
+TEST(async_prefill_flush_clear_and_zero_step_allocs) {
+    struct FakeEv { bool done = false; int queries = 0; };
+    struct QueryGuard {
+        QueryGuard() {
+            g_fake_event_query_fn = [](RadEvent e) -> int {
+                auto* fe = static_cast<FakeEv*>(e);
+                if (!fe) return 0;
+                ++fe->queries;
+                return fe->done ? 1 : 0;
+            };
+        }
+        ~QueryGuard() { g_fake_event_query_fn = nullptr; }
+    } guard;
+
+    Fixture f(4096, 64, /*max_tok=*/512, /*max_ctx=*/4096);
+    CHECK_OK(f.start());
+    REQUIRE(f.submit(1024, 4) != 0);
+
+    FakeEv ev0, ev1;
+    f.step_commit();
+    g_allocs = 0;
+    g_counting = true;
+    f.sch.step_finished(&ev0, /*synced=*/false);
+    (void)f.sch.observed_metrics();
+    f.sch.flush_tps_pending();
+    RadEvent retired[4] = {};
+    const int n_ret = f.sch.take_retired_tps_events(retired, 4);
+    g_counting = false;
+    CHECK_EQ(g_allocs, 0l);
+    CHECK_EQ(n_ret, 1);
+    CHECK(retired[0] == static_cast<RadEvent>(&ev0));
+    CHECK(f.sch.observed_metrics().prefill_tps > 0.0f);
+
+    /* clear_tps_pending() drops handles without querying them (used before event teardown). */
+    f.step_commit();
+    f.sch.step_finished(&ev1, /*synced=*/false);
+    const int queries_before = ev1.queries;
+    f.sch.clear_tps_pending();
+    (void)f.sch.observed_metrics();
+    CHECK_EQ(ev1.queries, queries_before);
+    CHECK_EQ(f.sch.take_retired_tps_events(retired, 4), 0);
 }

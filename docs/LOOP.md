@@ -37,7 +37,7 @@ from the stock home.
 so in its startup lines. A profile without them runs exactly as before. The Desktop app starts
 servers through `serve.ps1`, so it lists and starts Looper profiles the same way.
 
-In Desktop, open **Models → All** and search for `looper` or `hc-cascade`. GPU launches require RDNA4.
+In Desktop, open **Local Models → All** and search for `looper` or `hc-cascade`. GPU launches require RDNA4.
 The adapter is a download of its own. Each Looper profile says where it comes from, inside the
 model's entry:
 
@@ -118,8 +118,9 @@ model in that process uses the Looper's build. This has some consequences:
   plugin declares no options, so the engine reports that `qwen4exp_fp8` is not a plugin that
   declares options. `serve.ps1` instead stops with a message if the package has no
   `share\radiance-looper`.
-- **The Desktop Sandbox leaves out the Looper profiles.** Its one process serves every other shipped
-  profile with the stock plugins. Start a Looper profile on its own.
+- **The multi-model `sandbox` profile** runs one process. It excludes Looper profiles,
+  profiles that need one process per card and those that require a separate plugin home.
+  Launch a Looper profile on its own from Desktop or `serve.ps1`.
 - Models of other architectures in the same process are not affected: they use their stock plugins
   as usual.
 
@@ -135,7 +136,7 @@ model in that process uses the Looper's build. This has some consequences:
 
 ## How the port fits the engine
 
-Both stock and Looper DLLs use Radiance ABI 52 and Brilliance Windows SDK ABI 2.
+Both stock and Looper DLLs use Radiance ABI 53 and Brilliance Windows SDK ABI 2.
 The original Looper fork calls its ABI 51, but adds a field to `RadBatch`. Its binaries
 are incompatible with Brilliance. Use both DLLs from the same Brilliance package.
 

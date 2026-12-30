@@ -2183,6 +2183,52 @@ void gen_cases(std::vector<Hand>& hs) {
              .pi("M", 17).pi("n", n).pi("stride", 6).ps("dtype", dn).pi("renorm", 1);
             hs.push_back(std::move(h));
         }
+
+        /* ---- flow_sampler: the flow step, each entry by its own sampler. Four entries of four rows:
+         * Euler, Euler ancestral on its last step (sigma_next 0, the step lands on the clean
+         * estimate), and er_sde at its third and at its second stage, each over two earlier sigmas.
+         * Entries 0 and 2 are guided against entries 1 and 3, which are parked. The two refusals the
+         * schema names run over the same operands. */
+        {
+            const int64_t S = 4, st = 24;
+            static const uint32_t kSeeds[8] = { 11u, 1u, 12u, 0u, 13u, 3u, 7u, 0x55u };
+            const std::vector<float> sg  = { 0.8f, 0.1f, 0.6f, 0.5f };
+            const std::vector<float> sgn = { 0.55f, 0.0f, 0.35f, 0.25f };
+            const std::vector<float> sgp = { 0.9f, 0.2f, 0.7f, 0.6f };
+            const std::vector<float> spp = { 0.95f, 0.3f, 0.8f, 0.7f };
+            /* Entry 0's sampler id and flag are what varies; the rest is the same operands. A case
+             * the op refuses must leave every buffer untouched, which is what refuses() checks. */
+            const auto one = [&](const char* name, int64_t n, int32_t s0, int32_t f0, int rc) {
+                Hand h(name, "flow_sampler", 0.0);
+                h.df(dt, { 16, n }, 221)
+                 .dense(RAD_F32, { S }, [&](int64_t i) { return sg[(size_t)i]; })
+                 .dense(RAD_F32, { S }, [&](int64_t i) { return sgn[(size_t)i]; })
+                 .dense(RAD_F32, { S }, [&](int64_t i) { return sgp[(size_t)i]; })
+                 .dense(RAD_F32, { S }, [&](int64_t i) { return spp[(size_t)i]; })
+                 .dense(RAD_F32, { S }, [](int64_t) { return 3.5f; })
+                 .idx({ 1, -2, 3, -2 })
+                 .idx({ 0, 1, 2, 3 })
+                 .idx({ f0, 0, 4, 4 })
+                 .raw(RAD_U32, { 8 }, kSeeds)
+                 .idx({ s0, 1, 3, 3 })
+                 .idx({ 0, 0, 2, 1 })
+                 .idx({ 0, 4, 8, 12, 16 })
+                 .df(dt, { st, n }, 222, true)
+                 .df(RAD_F32, { 2 * st, n }, 225, true)
+                 .df(dt, { st, n }, 223, true)
+                 .pi("n", n)
+                 .pi("stride", 6)
+                 .ps("dtype", dn);
+                if (rc != RAD_OK) h.refuses(rc);
+                hs.push_back(std::move(h));
+            };
+            one(("euler/euler_ancestral/er_sde x2, every entry previewed, n 64" + sfx).c_str(), 64,
+                0, 5, RAD_OK);
+            one(("euler_ancestral last step, entries 0 and 1 unpreviewed, n 37" + sfx).c_str(), 37,
+                1, 0, RAD_OK);
+            one(("dpmpp_2m refused" + sfx).c_str(), 64, 2, 0, RAD_E_UNSUPPORTED);
+            one(("repaint refused" + sfx).c_str(), 64, 0, 2, RAD_E_UNSUPPORTED);
+        }
         {
             Hand h(("non-i8 q refused" + sfx).c_str(), "rms_mod_had_quant_i8g", 0.0);
             h.none().none()
@@ -5331,6 +5377,53 @@ void mqa_sparse_fp8_cases(std::vector<Hand>& hs) {
      .pi("M", 2).pi("heads", 2).pi("head_dim", 4).pi("block_size", 4)
      .pf("scale", 0.0009765625).ps("dtype", "bf16").ps("kv_dtype", "bf16");
     hs.push_back(std::move(r));
+
+    /* Optional fused o_q/o_scale epilogue (operands 5, 6): width-128 Hadamard rotation and
+     * per-128 int8 codes of `out`, byte-identical to a separate had_quant_act_i8g. Both plugin
+     * copies must write these buffers; a kernel that ignored them fails on these outputs. */
+    {
+        const int64_t M = 2, H = 2, D = 256, bs = 4, pages = 2, S = 3;
+        Hand f("fused o_q/o_scale, group 128", "mqa_attn_sparse", 2e-5);
+        f.df(RAD_BF16, { M, H, D }, 901, 0.2f)
+         .df(RAD_BF16, { pages, 1, bs, 2 * D }, 902, 0.5f)
+         .dense(RAD_I32, { M, S }, [](int64_t i) {
+             const int64_t v[] = { 0, 2, 5, 3, 1, -1 }; return (float)v[i];
+         })
+         .idx({ 3, 2 })
+         .z(RAD_BF16, { M, H, D })
+         .z(RAD_I8, { M, H * D })
+         .z(RAD_F32, { M, H * (D / 128) })
+         .pi("M", M).pi("heads", H).pi("head_dim", D).pi("block_size", bs)
+         .pf("scale", 0.0625).ps("dtype", "bf16").ps("kv_dtype", "bf16");
+        hs.push_back(std::move(f));
+    }
+}
+
+/* gdp_chunk's decay floor under both parameter names: KTQ sends canonical `lower_bound`, Nano's
+ * older callers send the compatible alias `decay_lower_bound`. Both must select the same -20
+ * clamp, so the state kept from a large initial value agrees between libref and libavx. */
+void gdp_decay_alias_cases(std::vector<Hand>& hs) {
+    const int64_t H = 1, K = 16, V = 8, n = 1, T = 1, S = 1;
+    for (const char* key : { "lower_bound", "decay_lower_bound" }) {
+        Hand h(key, "gdp_chunk", 1e-5);
+        h.df(RAD_BF16, { T, H, K }, 911, 0.25f)
+         .df(RAD_BF16, { T, H, n, K }, 912, 0.25f)
+         .df(RAD_BF16, { T, H, n, V }, 913, 0.25f)
+         .fc(RAD_BF16, { T, H }, 4.0f)
+         .fc(RAD_BF16, { T, H, n }, 0.5f)
+         .fc(RAD_F32, { H }, 2.5f)
+         .fc(RAD_F32, { H }, 0.0f)
+         .fc(RAD_F32, { S, H, V, K }, 1e9f, true)
+         .fc(RAD_I32, { 1, 1 }, 0.0f)
+         .idx({ 0, T })
+         .idx({ 1 })
+         .z(RAD_BF16, { T, H, V })
+         .pi("M", T).pi("heads", H).pi("head_k", K).pi("head_v", V)
+         .pi("householder", n).pi("chunk", 64)
+         .pf("scale", 0.25).pf("l2_eps", 1e-6).pf(key, -20.0)
+         .ps("dtype", "bf16");
+        hs.push_back(std::move(h));
+    }
 }
 
 }  // namespace
@@ -5867,6 +5960,7 @@ bool hand_cases(const Check& ck) {
     mla_latent_cases(hs);
     mla_sparse_i8_cases(hs);
     mqa_sparse_fp8_cases(hs);
+    gdp_decay_alias_cases(hs);
     format_cases(hs);
     anchor_cases(hs);
     gdn_tree_cases(hs);

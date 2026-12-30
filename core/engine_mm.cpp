@@ -151,8 +151,13 @@ int Engine::run_encodes() {
 
     /* Pick the encoder of the first unencoded item and run at most one pass so concurrent decode
      * sequences are not stalled across a multi-item or multi-segment backlog. */
+    const bool muse = meta_.arch_id && std::strcmp(meta_.arch_id, "museglimmer") == 0;
     const bool reuse = ds41vision::budget() && !(dump_dir && *dump_dir) &&
-                       prog.encoder.span_rows && prog.encoder.patch_dim == 592;
+                       (muse
+#ifdef RAD_HAVE_VISION_DIGEST
+                        || (prog.encoder.span_rows && prog.encoder.patch_dim == 592)
+#endif
+                       );
     if (reuse && !vision_cache_) {
         try { vision_cache_ = std::make_shared<ds41vision::Cache>(ds41vision::budget()); }
         catch (const std::bad_alloc&) { /* Continue with the normal encoder. */ }
@@ -161,7 +166,8 @@ int Engine::run_encodes() {
         int64_t hits = 0;
         for (auto& ip : items)
             if (vision_cache_->restore(ip, prog.encoder)) ++hits;
-        if (hits) RAD_INFO("DS41 vision cache reused %lld image(s), %zu bytes retained",
+        if (hits) RAD_INFO("%s vision cache reused %lld image(s), %zu bytes retained",
+                           muse ? "Muse Glimmer" : "DS41",
                            (long long)hits, vision_cache_->bytes());
     }
     mm::Item* first_unencoded = nullptr;
@@ -376,7 +382,15 @@ int Engine::run_encodes() {
             return RAD_E_STATE;
         }
         /* PPC followers replay this pass at its arena level and stage. */
-        if (seam_) RAD_TRY(seam_write(ppc::kCmdModel, b));
+        if (seam_) {
+            if (ppc_) {
+                ppc::SecEncoder e{};
+                RAD_TRY(rows_media());
+                RAD_TRY(sched_.encoder_record(&e));
+                for (size_t i = 1; i < seam_links_.size(); ++i) seam_links_[i]->pending.encoder(e);
+            }
+            RAD_TRY(seam_write(ppc::kCmdModel, b));
+        }
         /* kIssueModel: the pass only, with no sampler and no tiering tick. */
         issue_what_.store(kIssueModel, std::memory_order_release);
         step_batch_.store(b, std::memory_order_release);

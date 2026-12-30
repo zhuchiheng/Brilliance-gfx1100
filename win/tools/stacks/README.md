@@ -5,7 +5,7 @@ stall:
 
 - `/health` answers `"status":"stuck"` only after a thread has waited on a card for a minute with
   nothing completing. Through other stalls it can keep answering `ok`.
-- The process is never ended for a stall (`SUPPORT.md`, "Hang detection").
+- The process is never ended for a stall (`docs\SUPPORT.md`, "Hang detection").
 - The engine's step watchdog (`W step: nothing has been logged ...`) prints only the step thread's
   stack.
 
@@ -16,7 +16,7 @@ LocalSystem, run it from an elevated PowerShell.
 From the unpacked package's folder, in PowerShell:
 
     .\bin\brl-stacks.exe <pid> | Out-File -Encoding utf8 stacks.txt
-    python -I libexec\brilliance\resolve-stacks.py stacks.txt bin\radiance.map > stacks-resolved.txt
+    .\runtime\python\python.exe -I libexec\brilliance\resolve-stacks.py stacks.txt bin\radiance.map | Out-File -Encoding utf8 stacks-resolved.txt
 
 Use `Out-File -Encoding utf8`: in Windows PowerShell 5.1, `>` writes UTF-16, which
 `resolve-stacks.py` does not read. In `cmd`, `bin\brl-stacks.exe <pid> > stacks.txt` is fine.
@@ -33,12 +33,12 @@ Attach `stacks-resolved.txt` to a bug report.
 - **HIP frames.** `amdhip64_7.dll` frames show the nearest exported name, which for the runtime's
   internals is only a landmark (`hipEventSynchronize+0x29` is real; `hipProfiler...+0x3677a` is not).
 - **Example.** On Flash-Next at TP2, in a package that hangs instead of re-sending a lost write
-  (`SUPPORT.md`, known issue 1), it showed:
+  (`docs\SUPPORT.md`, known issue 1), it showed:
   - both rank threads in `hipEventSynchronize` under `Ctx::host_join_wait`;
   - the step thread at the drafter's rank barrier;
   - every GPU engine of the process idle in Windows' GPU counters (which cannot show every kind of
     HIP work, so "idle" there is a hint, not proof).
-- **Python.** `resolve-stacks.py` needs Python 3 (no packages); `brl-stacks.exe` does not.
+- **Python.** The ZIP includes Python 3 for `resolve-stacks.py`. The resolver uses only the standard library.
 - **Building it.** It is plain Win32 with no HIP, and is built in every Windows build. To build it
   alone:
 

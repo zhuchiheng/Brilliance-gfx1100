@@ -311,6 +311,75 @@ struct Fixture {
 
 /* ================================================================== tests */
 
+static uint16_t* g_vis_cap[2] = { nullptr, nullptr };
+static int g_vis_idx = 0;
+static int k_vis_cap(const RadArgs* a, RadStream s) {
+    const int i = g_vis_idx++;
+    if (i < 2 && g_vis_cap[i])
+        rad_memcpy_async(g_vis_cap[i], a->t[1].data, 32 * sizeof(uint16_t), s);
+    return record("vis_cap", a, s);
+}
+
+TEST(vision_gemm_stages_a_pinned_matrix_only_when_scratch_is_free_and_large_enough) {
+    constexpr int64_t bytes = 32 * sizeof(uint16_t);
+    auto* data = (uint16_t*)rad_dev_alloc(4 * bytes, RAD_MEM_HOST_PINNED);
+    REQUIRE(data != nullptr);
+    for (int i = 0; i < 32; ++i) {
+        data[i] = (uint16_t)(i + 1);
+        data[32 + i] = (uint16_t)(1000 + i);
+    }
+    g_vis_cap[0] = data + 64;
+    g_vis_cap[1] = data + 96;
+    for (int mode = 0; mode < 8; ++mode) {
+        Fixture f;
+        const int64_t rows = mode == 4 ? 255 : 256;
+        const auto w0 = f.add_weight("v.proj0", RAD_BF16, 8, 4, data);
+        const auto w1 = f.add_weight("v.proj1", RAD_BF16, 8, 4, data + 32);
+        const auto x = f.add_buffer("x", RAD_BF16, 256, 4, 0);
+        const auto y = f.add_buffer("y", RAD_BF16, 256, 8, 2048);
+        for (rad_weight w : { w0, w1 }) {
+            auto& weight = f.P.weights[w];
+            weight.decl.access = RAD_ACCESS_PER_REQUEST;
+            weight.tier = mode == 1 ? rad::Tier::VRAM : rad::Tier::HostPinned;
+            weight.stored_bytes = bytes;
+            if (mode == 6) weight.align = 6;   /* does not divide RAD_ALIGN_UNIT */
+        }
+        const rad_op op0 = f.add_gemm(w0, k_vis_cap, "vis_cap");
+        const rad_op op1 = f.add_gemm(w1, k_vis_cap, "vis_cap");
+        f.P.ops[op0].bands[0].dom[RAD_DOMAIN_DEVICE].scratch_bytes = mode == 2 ? 128 : 0;
+        f.P.ops[op1].bands[0].dom[RAD_DOMAIN_DEVICE].scratch_bytes = 0;
+        if (mode == 3) f.P.scratch_bytes = 32;
+        CHECK_OK(f.start());
+        f.batch.enc = mode == 5 ? 0 : RAD_MM_IMAGE;
+        std::memset(g_vis_cap[0], 0, bytes);
+        std::memset(g_vis_cap[1], 0, bytes);
+        g_vis_idx = 0;
+        g_rec.clear();
+        const int64_t n = mode == 7 ? 256 : rows;
+        CHECK_OK(f.step(n, 1, [&](Ctx& c) {
+            RadOperand opd0[3] = { RAD_B_N(x, 0, n), RAD_W(w0), RAD_B_N(y, 0, n) };
+            CHECK_OK(c.issue(op0, opd0, 3, n));
+            if (mode == 0) {
+                RadOperand opd1[3] = { RAD_B_N(x, 0, n), RAD_W(w1), RAD_B_N(y, 0, n) };
+                CHECK_OK(c.issue(op1, opd1, 3, n));
+            }
+        }));
+        const bool staged = (mode == 0 || mode == 7);
+        REQUIRE_EQ(g_rec.size(), mode == 0 ? 2u : 1u);
+        CHECK(g_rec[0].t[1].data == (staged ? f.ctx.scratch() : data));
+        if (mode == 0) {
+            /* Two back-to-back staged GEMMs on the same stream must each observe
+             * their own copied weight before the next copy overwrites scratch. */
+            CHECK(g_rec[1].t[1].data == f.ctx.scratch());
+            CHECK_OK(rad_stream_sync(g_rec[1].stream));
+            CHECK_EQ(std::memcmp(g_vis_cap[0], data, bytes), 0);
+            CHECK_EQ(std::memcmp(g_vis_cap[1], data + 32, bytes), 0);
+        }
+    }
+    g_vis_cap[0] = g_vis_cap[1] = nullptr;
+    rad_dev_free(data, RAD_MEM_HOST_PINNED);
+}
+
 /* Bucket boundaries are the constraint values and a band is inclusive at its upper bound (spec
  * §2.2). Off by one here means a prefill kernel running at M=1, a loss invisible in the output. */
 TEST(bucket_table_indexes_at_band_boundaries) {
@@ -2634,6 +2703,7 @@ struct StageRing {
         group.stream = &view;
         f.batch.kv = &group;
         f.batch.n_kv_groups = 1;
+        f.batch.n_out = 1;   /* the pass answers, so its blocks are decoded next */
         for (int i = 0; i < 8; ++i) std::memset(host + i * bb, 0x40 + i, bb);
         for (int i = 0; i < 4; ++i)
             std::memcpy(pool + i * bb, host + (4 * (i / 2) + owner[i]) * bb, bb);
@@ -2763,6 +2833,41 @@ TEST(stage_copy_alone_invalidates_and_the_last_writer_selects_the_refill) {
     CHECK_OK(s.f.step(1, 2, [](Ctx&) {}));
     s.sync();
     s.only_block(3, 0);
+}
+
+/* Radiance 2.13.0: a piece of a prompt that outputs nothing is not decoded next, so the ring comes back
+ * empty instead of filled with its blocks. */
+TEST(a_piece_of_a_prompt_that_outputs_nothing_leaves_the_ring_empty) {
+    if (!rad::device_is_host()) SKIP("uses host arrays for KV maps and pool");
+    StageRing s;
+    REQUIRE_OK(s.f.start());
+    s.f.batch.n_out = 0;
+    CHECK_OK(s.f.step(2, 0, [&](Ctx& c) {
+        CHECK_EQ(rad_kv_stage_layer(&c, 1, &s.group, 0), 1);
+    }));
+    CHECK(s.binding().stage_dirty);
+    CHECK_OK(s.f.step(1, 1, [](Ctx&) {}));
+    s.sync();
+    s.empty_maps();
+    CHECK(!s.binding().stage_dirty);
+    CHECK(s.binding().handoff_runs.empty());
+}
+
+/* A drafter's pass after it, with no output of its own, does not take back that the prompt answered. */
+TEST(a_drafters_pass_without_output_keeps_the_prompts_refill) {
+    if (!rad::device_is_host()) SKIP("uses host arrays for KV maps and pool");
+    StageRing s;
+    REQUIRE_OK(s.f.start());
+    const auto stage = [&](Ctx& c) { CHECK_EQ(rad_kv_stage_layer(&c, 1, &s.group, 0), 1); };
+    s.binding().copy_runs = s.binding().stage_runs;
+    CHECK_OK(s.f.step(2, 0, stage));
+    s.f.batch.draft_pass = -1;
+    s.f.batch.n_out = 0;
+    CHECK_OK(s.f.step(2, 1, stage));
+    s.f.batch.draft_pass = 0;
+    CHECK_OK(s.f.step(1, 2, [](Ctx&) {}));
+    s.sync();
+    s.only_block(0, 0);
 }
 
 TEST(mtp_store_only_clears_resident_aliases_without_copying_history) {
@@ -3907,6 +4012,34 @@ TEST(row_read_ahead_deduplicates_ids_across_flushes_within_one_gather) {
     std::vector<int32_t> shuffled;
     for (int i = 0; i < 32768; ++i) shuffled.push_back(7 + ((i * 3571) % 32768));
     CHECK_EQ(walk(recent, shuffled, &pages).size(), (size_t)192);
+}
+
+TEST(row_runs_merge_array_coalesces_valid_runs) {
+    /* The Windows batch walks a fixed array of page runs and merges it in place with this
+     * overload; empty or reversed intervals must never survive into a prefetch entry. */
+    constexpr uintptr_t b = 0x10000;
+    constexpr uintptr_t pg = 4096;
+    rad::PageRun runs[7] = {
+        { b + 5 * pg, b + 7 * pg },   /* overlaps the next two */
+        { b + pg,     b + 2 * pg },
+        { b + 2 * pg, b + 6 * pg },   /* touches the first */
+        { b + 9 * pg, b + 9 * pg },   /* empty */
+        { b + 12 * pg, b + 11 * pg }, /* reversed */
+        { b + 8 * pg, b + 9 * pg },   /* separate, one page */
+        { b,          b + pg }
+    };
+    std::vector<rad::PageRun> vec(runs, runs + 7);
+    rad::row_runs_merge(&vec);
+    const size_t n = rad::row_runs_merge(runs, 7);
+    REQUIRE_EQ(n, vec.size());
+    REQUIRE_EQ(n, (size_t)2);
+    CHECK(runs[0] == vec[0]);
+    CHECK(runs[1] == vec[1]);
+    CHECK(runs[0].first == b && runs[0].second == b + 7 * pg);
+    CHECK(runs[1].first == b + 8 * pg && runs[1].second == b + 9 * pg);
+    CHECK_EQ(rad::row_runs_merge(runs, 0), (size_t)0);
+    rad::PageRun one[1] = { { b + pg, b + pg } };
+    CHECK_EQ(rad::row_runs_merge(one, 1), (size_t)0);
 }
 
 #if !defined(_WIN32)

@@ -5,8 +5,59 @@
 #include <unistd.h>
 
 #include <algorithm>
+#if defined(_WIN32)
+#include <brl_plane_prefetch.h>   /* kPlanePrefetchBatch, prefetch_ranges_from_runs */
+#endif
 
 namespace rad {
+
+#if defined(_WIN32)
+namespace {
+
+/* One batch's coalesced page runs, converted to {addr, end - start} entries and handed to
+ * PrefetchVirtualMemory in a single call. On a refusal, fall back to one hint per range as on
+ * the original madvise path. */
+int64_t submit_page_batch(PageRun* buf, size_t* n) {
+    *n = row_runs_merge(buf, *n);
+    if (!*n) return 0;
+    brl_prefetch_range ranges[brl::kPlanePrefetchBatch];
+    const uint64_t bytes =
+        brl::prefetch_ranges_from_runs(buf, *n, ranges, brl::kPlanePrefetchBatch);
+    char why[160] = "";
+    if (brl_prefetch_ranges(ranges, *n, why, sizeof why) != 0) {
+        for (size_t i = 0; i < *n; ++i)
+            (void)::madvise(ranges[i].addr, ranges[i].bytes, MADV_WILLNEED);
+    }
+    const int64_t pages = (int64_t)(bytes / (uint64_t)row_prefetch_page());
+    *n = 0;   /* never leave stale ranges behind */
+    return pages;
+}
+
+/* The Windows embed_lookup_planes path: walk the same ids, bounds and merges as row_page_runs,
+ * but batch the runs into at most kPlanePrefetchBatch coalesced ranges per PrefetchVirtualMemory
+ * call instead of one syscall per run. The 16 KiB batch is on the stack, so there is no extra
+ * scratch and no stale state after cancellation (-1 for an unsupported dtype submits nothing). */
+int64_t row_prefetch_batched(const RowPrefetch& rp, const RadTensor& ids, int64_t m,
+                             const RadTensor* t, RowPrefetchScratch* s,
+                             const std::atomic<bool>* stop = nullptr) {
+    PageRun buf[brl::kPlanePrefetchBatch];
+    size_t n = 0;
+    int64_t pages = 0;
+    const int64_t emitted = row_page_runs(rp, ids, m, t, row_prefetch_page(), s,
+        [&](const PageRun& r) {
+            if (stop && stop->load(std::memory_order_relaxed)) return false;
+            if (r.first >= r.second) return true;
+            if (n == brl::kPlanePrefetchBatch) pages += submit_page_batch(buf, &n);
+            buf[n++] = r;
+            return true;
+        });
+    if (emitted < 0) return -1;
+    if (!(stop && stop->load(std::memory_order_relaxed))) pages += submit_page_batch(buf, &n);
+    return pages;
+}
+
+}   // namespace
+#endif  /* _WIN32 */
 
 bool row_gather_op(const std::string& op) {
     return op == "embed_lookup" || op == "embed_lookup_q" || op == "embed_lookup_planes" ||
@@ -42,28 +93,36 @@ bool row_id_at(const RadTensor& ids, int64_t i, int64_t* out) {
     }
 }
 
-void row_runs_merge(std::vector<PageRun>* runs) {
-    std::vector<PageRun>& v = *runs;
-    if (v.size() < 2) return;
-    std::sort(v.begin(), v.end());
+size_t row_runs_merge(PageRun* v, size_t n) {
+    if (n < 2) return (n && v[0].first < v[0].second) ? n : 0;
+    std::sort(v, v + n);
     size_t w = 0;
-    for (size_t r = 1; r < v.size(); ++r) {
-        if (v[r].first <= v[w].second) {
-            if (v[r].second > v[w].second) v[w].second = v[r].second;
+    for (size_t r = 0; r < n; ++r) {
+        if (v[r].first >= v[r].second) continue;
+        if (w && v[r].first <= v[w - 1].second) {
+            if (v[r].second > v[w - 1].second) v[w - 1].second = v[r].second;
         } else {
-            v[++w] = v[r];
+            v[w++] = v[r];
         }
     }
-    v.resize(w + 1);
+    return w;
+}
+
+void row_runs_merge(std::vector<PageRun>* runs) {
+    runs->resize(row_runs_merge(runs->data(), runs->size()));
 }
 
 int64_t row_prefetch(const RowPrefetch& rp, const RadTensor& ids, int64_t m, const RadTensor* t,
                      RowPrefetchScratch* s) {
+#if defined(_WIN32)
+    return row_prefetch_batched(rp, ids, m, t, s);
+#else
     return row_page_runs(rp, ids, m, t, row_prefetch_page(), s, [](const PageRun& r) {
         /* The table is read-only and mapped; a failure (a range the kernel will not read ahead)
          * leaves the read to the fault, as without the hint. */
         (void)::madvise((void*)r.first, (size_t)(r.second - r.first), MADV_WILLNEED);
     });
+#endif
 }
 
 /* ------------------------------------------------------------------ beside the kernel */
@@ -145,12 +204,16 @@ void RowPrefetchWorker::loop() {
             if (quit_) return;
             have_ = false;
         }
+#if defined(_WIN32)
+        const int64_t pages = row_prefetch_batched(rp_, ids_, m_, t_, &s_, &stop_);
+#else
         const int64_t pages = row_page_runs(rp_, ids_, m_, t_, row_prefetch_page(), &s_,
                                             [&](const PageRun& r) {
             if (stop_.load(std::memory_order_relaxed)) return false;
             (void)::madvise((void*)r.first, (size_t)(r.second - r.first), MADV_WILLNEED);
             return true;
         });
+#endif
         pages_ = pages > 0 ? pages : 0;
         /* Release: pages_ is published, and the ids are no longer read. */
         busy_.store(false, std::memory_order_release);
@@ -168,8 +231,8 @@ int64_t RowPrefetchWorker::finish() {
             return 0;
         }
     }
-    /* The helper checks stop_ before every hint, so this waits at most one madvise plus the walk
-     * to the next flush of the scratch (a few thousand ids of page arithmetic). */
+    /* The helper checks stop_ before every batch (every hint on Linux), so this waits at most one
+     * bulk prefetch plus the walk to the next flush of the scratch (a few thousand ids). */
     while (busy_.load(std::memory_order_acquire)) std::this_thread::yield();
     return pages_;
 }

@@ -66,6 +66,8 @@ static inline const RadOpSchema* ktqi_rerank_schema(void) {
         { "rate",      RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE },
         { "codebook",  RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE },
         { "vocab_off", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "own_off",   RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "own_n",     RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
     };
     static const RadOperandSpec o[KTQI_RR_N_OPD] = {
         { "x",      RAD_OPD_IN,     0 },
@@ -80,7 +82,7 @@ static inline const RadOpSchema* ktqi_rerank_schema(void) {
     static const RadOpSchema s = {
         KTQI_OP_RERANK, p, (int)(sizeof p / sizeof p[0]), o, KTQI_RR_N_OPD,
         "logit_rerank against a ktqi head read in ktqi_dense's stored form: R candidate ids a row (GLOBAL, vocab_off "
-        "this rank's first row; outside its rows a pad) scored as ktqi_dense's decode form scores that row (x x suh "
+        "first stored row, own_off and own_n restrict the logical slice) scored as ktqi_dense's decode form scores that row (x x suh "
         "rotated to f16, the candidate's 128-row output-Hadamard block decoded and dotted, its element of the output "
         "rotation x 1/sqrt(128) x svh; R16 rows by the record's dtype), re-sorted descending, ties to the lower id. "
         "include/ktqi_rerank.h." };

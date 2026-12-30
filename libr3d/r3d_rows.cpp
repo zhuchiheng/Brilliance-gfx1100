@@ -56,6 +56,7 @@
 
 #ifndef _WIN32
 #include <dirent.h>
+#include <unistd.h>
 #endif
 
 #include <cstddef>
@@ -1211,6 +1212,11 @@ static const RadConstraint cGemmQW4A8M16[]  = { C_IN("dtype", "w4a8"),
 static const RadConstraint cGemmQW8A8M16[]  = { C_IN("dtype", "w8a8"),
                                                 C_GE("M", 1), C_LE("M", 16),
                                                 C_DIV("K", 128), C_GE("N", 1) };
+/* The w4a8 decode band again, for the bandwidth kernel (r3d_gemm_w4a8_skinny.hip): the same
+ * constraints as cGemmQW4A8M16, ranked above it. */
+static const RadConstraint cGemmQW4A8Skinny[] = { C_IN("dtype", "w4a8"),
+                                                  C_GE("M", 1), C_LE("M", 16),
+                                                  C_DIV("K", 128), C_GE("N", 1) };
 
 /* The w8a8 wave-matrix arm at prefill heights. 17 <= M <= 127 complements cGemmQW8A8M16's
  * M <= 16, so the two rows never compete for a band. K % 128 is the scale group. */
@@ -1240,17 +1246,6 @@ static const RadConstraint cGemmW8A8Tiled[] = {
     C_EQ("group", 128), C_IN("dtype", "w8a8"),
 };
 
-
-/* The int8 weight grid with a BF16 per-group scale -- what `rtn codes=i8 group=128 scale=bf16`
- * writes, and what DFlash2's draft head is (a copy of the target's `output.weight`). The w8a8 rows
- * above serve the same codes but require an F16 scale, so a head stored with bf16 scales was
- * matched by them and then refused inside the kernel; r3d_gemm_i8a8.hip's own entry
- * (r3d_rad_gemm_nt_q_i8a8) checks exactly I8 codes / F32 row scale / I8 weight / BF16 group scale /
- * bf16 out, which is this head. No row exposed it. K % 128 is the scale group. */
-static const RadConstraint cGemmQI8Bf16Scale[] = { C_IN("dtype", "i8a8"),
-                                                   C_EQ("group", 128),
-                                                   C_GE("M", 1), C_LE("M", 64),
-                                                   C_DIV("K", 128), C_GE("N", 1) };
 
 /* The tiled bf16 GEMM at prefill heights. M >= 17 complements cGemmM16's M <= 16, so the two rows
  * never compete for a band: the skinny shape (a wave a run of columns, the weight streamed through
@@ -1356,27 +1351,6 @@ static const RadConstraint cAttnDecodeH256G8Bs4I6r[] = {
 static const RadConstraint cAttnDecodeH256G12I6r[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
     C_GE("causal", 0), C_LE("q_len", 5), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i6r"),
-};
-/* gqa 8 through the gqa-4 kernel's two query groups a cache head (O_KVREP, rep 2): the workgroup
- * row count is q_len * 4, so the same MAXR 64 that bounds the gqa-8 row at q_len 8 serves
- * q_len 16. The band (8, 16] of Qwen4-35B-A3B's dense QSA pages takes this row. */
-static const RadConstraint cAttnDecodeH256G8Rep2I4r[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i4r"),
-};
-static const RadConstraint cAttnDecodeH256G8Rep2I6r[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i6r"),
-};
-/* the same two rows over a tree verify (attn_paged_tree): O_TREE on the rep2 build, parents from
- * spec_parent; causal only (the tree mask reads causal's block of ancestors). */
-static const RadConstraint cAttnDecodeH256G8Rep2TreeI4r[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 4),
-    C_EQ("causal", 1), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i4r"),
-};
-static const RadConstraint cAttnDecodeH256G8Rep2TreeI6r[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 4),
-    C_EQ("causal", 1), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i6r"),
 };
 /* The gated-attention prologue with the rotated store folded in (Qwen3.5-class models store K
  * through it, never through kv_store). */
@@ -1486,14 +1460,6 @@ static const RadConstraint cAttnDecodeH128G4Bf16[] = {
 static const RadConstraint cAttnDecodeH128G4I8[] = {
     C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 4), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-/* DFlash2's drafter (RadixArk/Qwen4-35B-A3B-Dflash2): head_dim 128, 16 query heads over 2 KV
- * (gqa 8), a 2048-token sliding window, verifying a block of 8 rows a step. The templates and the
- * launcher already carry gqa 8 and the window, but no row exposed the pair, so its instantiations
- * were unreachable. q_len 8 * gqa 8 = 64 is the decode band's bound exactly. */
-static const RadConstraint cAttnDecodeH128G8Bf16[] = {
-    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnDecodeH128G8I8[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
@@ -1946,8 +1912,9 @@ static const RadConstraint cAttnDecodeGqH256G12I6r[] = {
  * unbounded gqa band wins the tie and the step dies at issue (Nemotron-H's 32 over 2 bf16 prefill
  * did). C_LE 8 is the tightest band the constraint language allows on an int parameter (a C_IN
  * list matches nothing on one, as at cMoeGemmW4nl); it leaves gqa 3, 5, 6 and 7 inside, which the
- * kernel also refuses -- a pre-existing gap no arch hits. The i8 cache has no native generic row
- * to tie with, and no fp8 gqa-16 row exists, so neither dtype is banded here. */
+ * kernel also refuses -- a pre-existing gap no arch hits. The fp8 lists carry the same limit: no fp8
+ * gqa-16 row exists, so past 8 the op is refused at declare instead of at issue. The i8 cache has no
+ * native generic row to tie with and is not banded here. */
 static const RadConstraint cAttnBf16Decode[]  = { C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
                                                   C_EQ("head_dim", 128), C_LE("q_len", 16),
                                                   C_LE("gqa", 8) };
@@ -1959,13 +1926,13 @@ static const RadConstraint cAttnBf16Prefill[] = { C_IN("q_dtype", "bf16"), C_IN(
                                                   C_EQ("head_dim", 128), C_GE("q_len", 17),
                                                   C_LE("gqa", 8) };
 static const RadConstraint cAttnFp8Decode[]   = { C_IN("q_dtype", "bf16"),
-                                                   C_IN("kv_dtype", "fp8_e4m3"),
-                                                   C_EQ("head_dim", 128), C_LE("q_len", 16),
-                                                   C_LE("gqa", 8) };
+                                                  C_IN("kv_dtype", "fp8_e4m3"),
+                                                  C_EQ("head_dim", 128), C_LE("q_len", 16),
+                                                  C_LE("gqa", 8) };
 static const RadConstraint cAttnFp8Prefill[]  = { C_IN("q_dtype", "bf16"),
-                                                   C_IN("kv_dtype", "fp8_e4m3"),
-                                                   C_EQ("head_dim", 128), C_GE("q_len", 17),
-                                                   C_LE("gqa", 8) };
+                                                  C_IN("kv_dtype", "fp8_e4m3"),
+                                                  C_EQ("head_dim", 128), C_GE("q_len", 17),
+                                                  C_LE("gqa", 8) };
 
 /* `row_topk` is banded on dtype, so it has two rows. The candidate stages are banded on `n_cand`,
  * capped at the kernel's ceiling: five f32 arrays of n_cand in LDS is 20 KiB of the 64 KiB, and the
@@ -2358,6 +2325,9 @@ static const RadConstraint cHaloLogitsGemm[] = { C_GE("M", 1), C_GE("n_vocab", 1
  * band the way the halo pair does. */
 extern "C" int r3dh_rad_logits_gemm_cols(const RadArgs*, RadStream);
 static const RadConstraint cLogitsGemmCols[] = { C_EQ("n_embd", 4096), C_IN("dtype", "bf16") };
+/* r3d_logits_verify_bf16.hip: the head streamed once for up to 16 activation rows, activations in LDS. */
+static const RadConstraint cLogitsVerify[] = { C_GE("M", 2), C_LE("M", 16), C_GE("n_vocab", 65536),
+                                               C_DIV("n_embd", 8), C_IN("dtype", "bf16") };
 /* libhalo's moe_scatter and moe_gather (../libhalo/halo_moe.hip); the native rows stay. */
 extern "C" int halo_rad_moe_scatter(const RadArgs*, RadStream);
 extern "C" int64_t halo_rad_moe_scatter_scratch(const RadArgs*);
@@ -2479,13 +2449,6 @@ static const RadConstraint cHcProject[] = {
 static const RadConstraint cQsaScore[] = {
     C_DIV("n", 32), C_GE("n", 32), C_LE("n", 256), C_GE("heads", 1), C_LE("heads", 8),
     C_GE("blocks", 1), C_IN("dtype", "bf16"),
-};
-
-/* The fused QSA key-side pass. Same indexer geometry as cQsaScore's, plus the work-list kernel's
- * own contract: ratio pinned to 4, a ring at least that wide, and the activation dtype bf16. */
-static const RadConstraint cQsaWorkBkeyTail[] = {
-    C_GE("M", 1), C_GE("n", 128), C_LE("n", 256), C_EQ("ratio", 4),
-    C_GE("ring", 4), C_GE("seqs", 1), C_IN("dtype", "bf16"),
 };
 
 /* hc_read and mtp_enter: libhalo's constraints (r3dh_hc_fp8.h sets the E4M3 row geometry). */
@@ -2767,6 +2730,13 @@ static const RadConstraint cDs41PostCollapseNorm[] = {
 
 /* DeepSeek-V4.1's sparse indexer (libr4d's r4d_ds41_sparse.inc): the launch checks of
  * r3d_ds41_sparse.hip. */
+/* The 512-wide latent, at most 1024 window and 2048 selected keys a row (the scalar form keeps
+ * every key in LDS; wider geometries fall to the next smaller head group or are refused). */
+static const RadConstraint cDs41AttnSparseSink[] = {
+    C_GE("M", 1),       C_GE("heads", 1), C_EQ("dim", 512), C_GE("window", 1), C_LE("window", 1024),
+    C_GE("ratio", 0),   C_LE("ratio", 64), C_GE("topk", 0),  C_LE("topk", 2048),
+    C_IN("dtype", "bf16"),
+};
 /* 128-wide index keys held in registers, a slot dim/ratio wide read 16 bytes at a time. */
 static const RadConstraint cDs41IndexScore[] = {
     C_GE("M", 1),     C_GE("heads", 1), C_EQ("dim", 128),      C_GE("ratio", 1), C_LE("ratio", 16),
@@ -3290,9 +3260,9 @@ ROW_DEV_NOTUNE("gated_had_quant_i8g_bf16", "gated_had_quant_i8g", "quant",
 
 ROW_DEV_NOTUNE("gated_had_quant_i8g_g128_bf16", "gated_had_quant_i8g", "quant",
     "the gated product, a 128-wide Hadamard, then int8 per 128 columns, for any n a multiple of 128 from 256 (libhalo's kernel)",
-    "group 128, n % 128 == 0 and n >= 256 (n == 128 is the other row); one wave a (row, 128-column group), the FWHT in straight-line code (DPP stays out of a loop); the product rounded to bf16 once and handed back unrotated in out_bf16; the optional rot_f16 receives the rotated values before the quantiser as f16, the w8a16h GEMM's lossless activation -- unbound, byte-identical to silu_mul + had_quant_act_i8g",
-    "bf16 gate_up [M,2n], int8 codes (row-major), f32 scale per 128 columns, optional bf16 product, optional f16 rotated plane [M,n]",
-    R3D_PRIO_ONLY, cGatedHadQuantI8gMg, r3dh_rad_gated_had_quant_i8g, nullptr, nullptr, nullptr, r3d_shape_gated_had_quant_i8g_rot),
+    "group 128, n % 128 == 0 and n >= 256 (n == 128 is the other row); one wave a (row, 128-column group), the FWHT in straight-line code (DPP stays out of a loop); the product rounded to bf16 once and handed back unrotated in out_bf16; byte-identical to silu_mul + had_quant_act_i8g",
+    "bf16 gate_up [M,2n], int8 codes (row-major), f32 scale per 128 columns, optional bf16 product",
+    R3D_PRIO_ONLY, cGatedHadQuantI8gMg, r3dh_rad_gated_had_quant_i8g, nullptr, nullptr, nullptr, r3d_shape_gated_had_quant_i8g),
 
 ROW_DEV_NOTUNE("gated_had_quant_iq8r", "gated_had_quant_i8g", "quant",
     "gated_had_quant_i8g at IQ8R's group: one int8 scale per 256 columns, each 128-wide half rotated on its own",
@@ -3793,24 +3763,17 @@ ROW_DEV_NOTUNE("gemm_nt_q_w4a8_m16", "gemm_nt_q", "gemm",
     "I8 a in the step order with an f32 scale per row, I4 codes b (two a byte) with an f16 scale per (row, 128 of K), bf16 y, fp32 accumulation; the sub-sums are exact integers under 2^24, and the store is the only narrowing; no zero point, so no a_sum",
     R3D_PRIO_GEMM_FP8, cGemmQW4A8M16, r3d_rad_gemm_nt_q_w4a8_m16, nullptr, nullptr, nullptr, r3d_shape_gemm_nt_q_w4a8),
 
+ROW_DEV_NOTUNE("gemm_nt_q_w4a8_skinny", "gemm_nt_q", "gemm",
+    "the symmetric 4-bit weight grid at decode: signed int4 codes against int8 activations, the group's integer sub-sum scaled once by the activation's row scale and the weight's group scale",
+    "M <= 16, K a multiple of 128; a wave two weight columns, 32 codes a lane from one 16-byte load, the weight read once for all M rows, x staged in LDS 512 codes a step; the group sub-sum an exact i32 (sudot4), each lane adds its group terms in K-step order (one f32 fma a step), the 16 lanes of a half are summed by a fixed xor tree, and a split-K launch adds its slices in slice order",
+    "I8 a in the step order with an f32 scale per row, I4 codes b (two a byte) with an f16 scale per (row, 128 of K), bf16 y, fp32 accumulation; the sub-sums are exact integers under 2^24, and the store is the only narrowing; no zero point, so no a_sum",
+    R3D_PRIO_GEMM_FP8 + 5, cGemmQW4A8Skinny, r3d_rad_gemm_nt_q_w4a8_skinny, nullptr, nullptr, nullptr, r3d_shape_gemm_nt_q_w4a8),
+
 ROW_DEV("gemm_nt_q_w8a8_m16", "gemm_nt_q", "gemm",
     "the symmetric 8-bit weight grid at decode: signed int8 codes against int8 activations, the group's integer sub-sum scaled once by the activation's row scale and the weight's group scale",
     "M <= 16, K a multiple of 128; one wave a weight row, 64 codes a lane from four 16-byte loads, the pair fold at the group boundary, the group terms scaled in the epilogue",
     "I8 a in the step order with an f32 scale per row, I8 codes b with an f16 scale per (row, 128 of K), bf16 y, fp32 accumulation; the sub-sums are exact integers under 2^24, and the store is the only narrowing; no zero point, so no a_sum; M > 16 is declared out. The tune's impl axis picks the arm: 0 = the dot2 pair path, 1 = the 16x16x16 wave matrix",
     R3D_PRIO_GEMM_FP8, cGemmQW8A8M16, tImpl2, NELEM(tImpl2), impl_tune_valid, nullptr, nullptr, r3d_rad_gemm_nt_q_w8a8_m16, nullptr, nullptr, nullptr, r3d_shape_gemm_nt_q_w8a8),
-
-/* DFlash2's draft head: int8 codes with a BF16 group scale, at the block's height. Ranked above
- * libhalo's i8a8 rows (r3d_i8_gemm_rows.h, R3D_PRIO_GEMM_FP8 + 10) because those read the weight
- * in libhalo's stored form -- a 64-byte fragment order their relayout hook writes -- while a
- * container's `output.weight`, which this head copies, is a plain affine plane pair. Those rows
- * still serve `i8a8h`, whose declaration goes through the had_quant_act path that produces that
- * form; this one serves the plain `i8a8` a draft head asks for. */
-ROW_DEV_NOTUNE("gemm_nt_q_i8_bf16scale", "gemm_nt_q", "gemm",
-    "the int8 weight grid with a bf16 group scale at decode and draft-block heights",
-    "M <= 64, K a multiple of 128, group 128; one wave a weight row",
-    "I8 a in the step order with an f32 scale per row, I8 codes b with a bf16 scale per (row, 128 of K), bf16 y, fp32 accumulation; the sub-sums are exact integers under 2^24",
-    R3D_PRIO_GEMM_FP8 + 20, cGemmQI8Bf16Scale, r3d_rad_gemm_nt_q_i8a8, nullptr, nullptr, nullptr,
-    nullptr, nullptr, nullptr),
 
 /* libhalo's wa8 tiled family above (constraints and tables): below the m16/m64 rows, which keep
  * the decode and mid bands. Weight in libr3d's stored form, so no layout hook and the m16 rows'
@@ -3837,7 +3800,6 @@ ROW_DEV("gemm_w8a8_tiled", "gemm_nt_q", "gemm",
     r3d_i8_gemm::halo_iq8r_m16,
     r3d_i8_gemm::halo_iq8r_tiled,
     r3d_i8_gemm::halo_i8a8_m16,
-    r3d_i8_gemm::halo_w8a16h_m64,
     r3d_i8_gemm::halo_i8a8_tiled,
     r3d_i8_gemm::halo_i8a8_rb8,
     r3d_i8_gemm::halo_i8a8_rb32,
@@ -3960,30 +3922,6 @@ ROW_DEV_NOTUNE("attn_decode_h256_gqa12_i6r", "attn_paged", "attn",
     "head_dim 256, 12 queries per kv head, paged block 4, q_len*gqa <= 64 (q_len <= 5), no window; the partials are f16, in the rotated basis, and sized by the scratch hook from n_head, max_seqs and max_ctx",
     "bf16 query (rotated at load), i6r kv cache (6-bit K and V rotated, one f16 scale each per token and head), bf16 out (the merge un-rotates), f16 partials",
     R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G12I6r, r3d_rad_attn_decode_h256_gqa12_i6r, r3d_rad_attn_decode_h256_gqa12_i6r_scratch, nullptr, nullptr, nullptr),
-
-ROW_DEV_NOTUNE("attn_decode_h256_gqa8_rep2_i4r", "attn_paged", "attn",
-    "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
-    "head_dim 256, 8 queries per kv head as two groups of 4 over a cache head (O_KVREP), paged block 4, q_len*gqa <= 64 with gqa 4 (q_len <= 16), no window; the partials are f16, in the rotated basis, and sized by the scratch hook from n_head, max_seqs and max_ctx",
-    "bf16 query (rotated at load), i4r kv cache (4-bit K and V rotated, one f16 scale each per token and head), bf16 out (the merge un-rotates), f16 partials",
-    R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G8Rep2I4r, r3d_rad_attn_decode_h256_gqa8_rep2_i4r, r3d_rad_attn_decode_h256_gqa8_rep2_i4r_scratch, nullptr, nullptr, nullptr),
-
-ROW_DEV_NOTUNE("attn_decode_h256_gqa8_rep2_i6r", "attn_paged", "attn",
-    "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
-    "head_dim 256, 8 queries per kv head as two groups of 4 over a cache head (O_KVREP), paged block 4, q_len*gqa <= 64 with gqa 4 (q_len <= 16), no window; the partials are f16, in the rotated basis, and sized by the scratch hook from n_head, max_seqs and max_ctx",
-    "bf16 query (rotated at load), i6r kv cache (6-bit K and V rotated, one f16 scale each per token and head), bf16 out (the merge un-rotates), f16 partials",
-    R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G8Rep2I6r, r3d_rad_attn_decode_h256_gqa8_rep2_i6r, r3d_rad_attn_decode_h256_gqa8_rep2_i6r_scratch, nullptr, nullptr, nullptr),
-
-ROW_DEV_NOTUNE("attn_tree_decode_h256_gqa8_rep2_i4r", "attn_paged_tree", "attn",
-    "paged causal attention over a tree verify (attn_paged_tree), split-KV",
-    "head_dim 256, 8 queries per kv head as two groups of 4 over a cache head (O_KVREP), i4r block 4, q_len <= 16 (gqa 4 rows), up to 16 rows a sequence, causal only, spec_parent (9th operand), tree verify",
-    "bf16 query (rotated at load), i4r kv cache (4-bit K and V rotated, one f16 scale each per token and head), i32 spec_parent, bf16 out (the merge un-rotates), f16 partials",
-    R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G8Rep2TreeI4r, r3d_rad_attn_tree_decode_h256_gqa8_rep2_i4r, r3d_rad_attn_tree_decode_h256_gqa8_rep2_i4r_scratch, nullptr, nullptr, nullptr),
-
-ROW_DEV_NOTUNE("attn_tree_decode_h256_gqa8_rep2_i6r", "attn_paged_tree", "attn",
-    "paged causal attention over a tree verify (attn_paged_tree), split-KV",
-    "head_dim 256, 8 queries per kv head as two groups of 4 over a cache head (O_KVREP), i6r block 4, q_len <= 16 (gqa 4 rows), up to 16 rows a sequence, causal only, spec_parent (9th operand), tree verify",
-    "bf16 query (rotated at load), i6r kv cache (6-bit K and V rotated, one f16 scale each per token and head), i32 spec_parent, bf16 out (the merge un-rotates), f16 partials",
-    R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G8Rep2TreeI6r, r3d_rad_attn_tree_decode_h256_gqa8_rep2_i6r, r3d_rad_attn_tree_decode_h256_gqa8_rep2_i6r_scratch, nullptr, nullptr, nullptr),
 
 ROW_DEV_NOTUNE("attn_prefill_h256_gqa6_bs4_i4r", "attn_paged", "attn",
     "paged causal attention, query-tiled (prefill / chunked prefill)",
@@ -4466,17 +4404,9 @@ ROW_DEV_NOTUNE("attn_decode_h128_gqa4_i8", "attn_paged", "attn",
     D_3,
     R3D_PRIO_ATTN_DECODE + 5, cAttnDecodeH128G4I8, r3d_rad_attn_decode_h128_gqa4_i8, r3d_rad_attn_decode_h128_gqa4_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
 
-/* DFlash2's drafter. A separate row from gqa 4 because a case's geometry picks exactly one: the
- * constraint pins gqa 8, so the gqa-4 rows above are never asked to serve it. */
-ROW_DEV_NOTUNE("attn_decode_h128_gqa8w_bf16kv", "attn_paged", "attn",
-    "paged causal attention with a sliding window, split-KV (decode / draft block)",
-    "head_dim 128, 8 queries per kv head (DFlash2), paged block 16, q_len*gqa <= 64, window taken from the launch argument (0 = full attention)",
-    D_7,
-    R3D_PRIO_ATTN_DECODE + 5, cAttnDecodeH128G8Bf16, r3d_rad_attn_decode_h128_gqa8_bf16, r3d_rad_attn_decode_h128_gqa8_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged),
-
 ROW_DEV_NOTUNE("attn_decode_h128_gqa8w_i8", "attn_paged", "attn",
     "paged causal attention with a sliding window, split-KV (decode / draft block)",
-    "head_dim 128, 8 queries per kv head (DFlash2), paged block 16, 1 to 8 query positions, positive window",
+    "head_dim 128, 8 queries per kv head, paged block 16, 1 to 8 query positions, positive window",
     D_3,
     R3D_PRIO_ATTN_DECODE + 5, cAttnDecodeH128G8I8, r3d_rad_attn_decode_h128_gqa8_i8, r3d_rad_attn_decode_h128_gqa8_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
 
@@ -4652,7 +4582,7 @@ ROW_DEV_NOTUNE("qsa_score_bf16", "qsa_score", "attn",
     "the QSA indexer's block score: relu per (block, head), summed over heads, over 1/sqrt(n)",
     "n a multiple of 32 up to 256, at most 8 heads, any block count and any M",
     "bf16 queries and block keys, an i32 page-id table, f32 scores; a negative table entry scores -inf and not zero",
-    R3D_PRIO_ONLY, cQsaScore, halo_rad_qsa_score, halo_qsa_score_scratch, nullptr, nullptr, r3d_shape_qsa_score),
+    R3D_PRIO_ONLY, cQsaScore, halo_rad_qsa_score, nullptr, nullptr, nullptr, r3d_shape_qsa_score),
 /* ---- The 4-token-page lattice (bs4): gqa 6 and 4, plain, ghq and gate_quant; the gate_quant
  * companions of #870's gqa8 bs4 pair and #860's gqa12 bs4 pair; and the gate_quant companion of
  * the block-16 gqa8 int8 pair. ---- */
@@ -4887,15 +4817,6 @@ ROW_DEV_NOTUNE("attn_decode_gq_h256_gqa12_i6r", "attn_paged_gate_quant", "attn",
     "bf16 query (rotated at load), i6r kv cache (6-bit K and V rotated, one f16 scale each per token and head), the merged row un-rotated before the gate, bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
     R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G12I6r, r3d_rad_attn_decode_gq_h256_gqa12_i6r, r3d_rad_attn_decode_gq_h256_gqa12_i6r_scratch, nullptr, nullptr, r3d_shape_attn_paged_gate_quant),
 
-/* The fused QSA key-side pass: qsa_work, qsa_block_key and bounded qsa_tail_store in one launch,
- * keeping the staging buffer on chip. The arch plugin (rad_qsa.h) declares it optional after
- * qsa_block_key, so this row replaces the three generic launches whenever it resolves. */
-ROW_DEV_NOTUNE("qsa_work_bkey_tail_bf16", "qsa_work_bkey_tail", "attn",
-    "the fused QSA key-side pass: the work list, the block key and the bounded tail store in one launch",
-    "the fused kernel's geometry: n 128 or 256, ratio 4, ring at least 4, rotary_dim even and at most n",
-    "bf16 queries, state and cache; i32 positions, page ids and counts; f32 or bf16 weights",
-    R3D_PRIO_ONLY, cQsaWorkBkeyTail, r3d_rad_qsa_work_bkey_tail, nullptr, nullptr, nullptr, r3d_shape_qsa_work_bkey_tail),
-
 ROW_DEV_NOTUNE("mla_project_bf16", "mla_project", "attn",
     "per-head absorbed MLA projections",
     "head_dim 128 or 256, latent_dim=512; pitched tensors",
@@ -5010,6 +4931,11 @@ ROW_DEV_NOTUNE("logits_gemm_bf16_wmma", "logits_gemm", "vocab",
     "17 <= M <= 64, dense rows, n_embd a multiple of 16",
     "bf16 x and lm_head, F32 LOGITS OUT, fp32 accumulate. NOT byte-identical to logits_gemm_bf16: the WMMA summation order differs (opt-in row, off by default)",
     R3D_PRIO_LOGITS_WMMA, cLogitsGemmWmma, halo_rad_logits_gemm_bf16_wmma, nullptr, nullptr, nullptr, r3d_shape_logits_gemm_bf16),
+ROW_DEV_NOTUNE("logits_gemm_bf16_verify", "logits_gemm", "vocab",
+    "the lm_head projection at the verify step: C[M, n_vocab] f32 = x[M, n_embd] @ lm_head[n_vocab, n_embd]^T",
+    "M from 2 to 16, n_vocab >= 65536, n_embd a multiple of 8. A wave a vocabulary column, 4 columns at once, the activation staged to LDS in 512-k chunks and read as 16 B vectors, each weight byte read once for every row",
+    "bf16 x and lm_head, v_dot2_f32_bf16 (two products a rounding), fp32 accumulate k ascending a lane then a 32-lane butterfly, F32 LOGITS OUT; against the halo row about 1e-6 relative",
+    R3D_PRIO_VOCAB_M1 + 12, cLogitsVerify, r3d_rad_logits_gemm_verify_bf16, nullptr, nullptr, nullptr, r3d_shape_logits_gemm_bf16),
 
 ROW_DEV_NOTUNE("logits_gemm_i8", "logits_gemm", "vocab",
     "the lm_head projection over an int8 head: C[M, n_vocab] f32 = x[M, n_embd] @ dequant(W)^T, i8 codes and each row's own bf16 scale per 128 columns in the row's tail",
@@ -5634,6 +5560,17 @@ ROW_DEV_NOTUNE("dspark_walk_step_f32", "dspark_walk_step", "dflash",
 /* ---------------------------------- DeepSeek-V4.1's sparse indexer (r3d_ds41_sparse.hip) -------
  * R3D_PRIO_ONLY. The rows' r4d prose names the WMMA prefill form for index_score; r3d runs the
  * scalar kernel at every height (libref's bits everywhere -- see r3d_ds41_sparse.hip). */
+{ "ds41_attn_sparse_sink_d512_bf16", "attn_sparse_sink", "attn",
+  "latent attention (key = value) over the window keys and selected compressed entries, per-head "
+  "sinks; libref's key order and roundings, so libref's bits at every height",
+  "dim 512, any heads, window <= 1024, topk <= 2048, ratio 0..64; the scalar workgroup form, "
+  "head group 1/2/4/8 by row count, one or two d halves",
+  "bf16 q, caches and out, or an E4M3 compressed cache (latent_format e4m3_e4m3_16: widened as "
+  "read to the bf16 cache's words, its bits in every form); f32 sinks; i32 tables, positions, "
+  "selections",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, ROW(cDs41AttnSparseSink), NOTUNE,
+  nullptr, nullptr, r3d_rad_ds41_attn_sparse_sink, nullptr, nullptr, nullptr,
+  r3d_shape_attn_sparse_sink },
 { "ds41_index_score_d128_bf16", "index_score", "attn",
   "indexer score sum_h relu(q_h.k_j) w_h over a paged index cache, libref's roundings and order",
   "dim 128, any heads, ratio 1..16, row_part; a thread an entry (1, 2, 4 or 8 waves an entry "
@@ -6023,16 +5960,11 @@ extern "C" int rad_plugin_uses_generic(void) { return 1; }
  * open, so a container without /dev/kfd sees the CPU node alone; with no topology at all there is
  * no card, and the library declines too. */
 extern "C" int rad_plugin_open(void) {
-    /* Brilliance/Windows: this test reads the Linux KFD topology under /sys/class/kfd, which does
-     * not exist on Windows, so opendir() fails and the library declined every machine -- the reason
-     * Brilliance was built for gfx1201 (libr4d) only. Windows has no KFD topology to read: the
-     * engine has already enumerated the cards through HIP and only opens a kernel library whose
-     * code objects cover them (core/plugin/loader.cpp, target_covers). Accept here and let that
-     * check decide; a gfx12-only machine still never loads this library, because its device rows
-     * resolve to nothing. */
 #ifdef _WIN32
+    // Windows has no KFD. The loader matches R3D_BUILD_TARGET to each selected HIP device.
     return RAD_OK;
 #else
+    if (::access("/dev/kfd", R_OK | W_OK) != 0) return RAD_E_UNSUPPORTED;
     const char* root = "/sys/class/kfd/kfd/topology/nodes";
     DIR* d = opendir(root);
     if (!d) return RAD_E_UNSUPPORTED;

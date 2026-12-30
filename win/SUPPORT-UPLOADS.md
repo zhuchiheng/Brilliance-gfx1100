@@ -84,7 +84,7 @@ it into a code block with the exact error, model and settings. [Open the Brillia
 Attach the redacted copies and manifest, or the ZIP. Keep the helper's
 `report.json` in the local folder.
 
-Private upload is coming later and is unavailable in 0.4.2.
+Private upload is unavailable in this release.
 
 ## Privacy review
 

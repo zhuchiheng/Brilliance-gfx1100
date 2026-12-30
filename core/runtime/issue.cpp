@@ -1016,6 +1016,13 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
      * operand is resolved; a refusal on the way dispatches what was gathered (abort_step_msg), so
      * the device arrays hold what `cur` says they do. */
     wtab_gather_ = rec_ == nullptr;
+#if defined(_WIN32)
+    // Mapped vision matrices otherwise cross PCIe again for each output tile.
+    // Keep one live matrix per launch. The copy, kernel and next overwrite
+    // are ordered on the same stream. Never publish this address to a tape.
+    bool stage_matrix = vision_window_ && batch_ && batch_->enc && lane_ == 0 &&
+                        dom == RAD_DOMAIN_DEVICE && !rec_ && !oracle_;
+#endif
     for (int i = 0; i < n_opd; ++i) {
         const RadOperand& o = opd[i];
         RadTensor&        tt = t[i];
@@ -1101,6 +1108,19 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                               2 * gen_lora_slot_ * slot.rows;
                 }
             }
+#if defined(_WIN32)
+            if (stage_matrix && tt.data && !o.offset) {
+                const auto& weight = program_->weights[wh];
+                const int64_t bytes = weight.stored_bytes;
+                if (weight.decl.access == RAD_ACCESS_PER_REQUEST && !weight.alias_of &&
+                    bytes >= (1ll << 18) && bytes <= vision_window_bytes) {
+                    const int copy = rad_memcpy_async(vision_window_, tt.data, bytes, cur_stream());
+                    if (copy < 0) return abort_step_msg(h, copy, "vision matrix staging failed");
+                    tt.data = vision_window_;
+                    stage_matrix = false;
+                }
+            }
+#endif
             w_direct_[wh] = 1;
             if (!tt.data)
                 return abort_step_msg(h, RAD_E_STATE,
@@ -1348,6 +1368,23 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         }
     }
 
+    /* A tall vision GEMM can read B repeatedly across row tiles. With the
+     * tower in pinned RAM, borrow unused kernel scratch for one stream-ordered
+     * copy of the stored layout so those tiles hit device memory. Encoder passes
+     * are never recorded. Keep the original pointer for slices, small launches,
+     * non-dividing alignments and kernels with their own workspace. */
+    int64_t stage_bytes = 0;
+    if (!rec_ && batch_ && batch_->enc == RAD_MM_IMAGE && dom == RAD_DOMAIN_DEVICE &&
+        n >= 256 && !ip.args.scratch_bytes && n_opd == 3 && opd[1].kind == RAD_OPK_WEIGHT &&
+        !opd[1].offset && !opd[1].rows && !opd[1].cols && p.info->op == "gemm_nt") {
+        const WeightInfo& w = program_->weights[opd[1].handle];
+        if (w.decl.access == RAD_ACCESS_PER_REQUEST && w.tier == Tier::HostPinned &&
+            t[1].data == w.ptr && w.stored_bytes > 0 &&
+            w.stored_bytes <= arena_.scratch_bytes(lane_) &&
+            (w.align <= 1 || (RAD_ALIGN_UNIT % w.align) == 0))
+            stage_bytes = w.stored_bytes;
+    }
+
     /* A scratch region belongs to one stream. Kernels on a lane get consecutive slices
      * (scratch_take); a recorded pass orders any pair whose slices meet (haz_mark). Scratch users
      * on two unjoined lanes would overwrite each other's partials (e.g. split-K router GEMM on
@@ -1371,8 +1408,9 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                     (long long)ip.args.scratch_bytes, lane_, (long long)arena_.scratch_bytes(lane_)));
         }
         ip.args.scratch = scratch_take(lane_, ip.args.scratch_bytes);
-    } else if (ip.args.scratch_bytes > 0 && dom != RAD_DOMAIN_HOST) {
-        ip.args.scratch = scratch_take(0, ip.args.scratch_bytes);
+    } else if ((ip.args.scratch_bytes > 0 && dom != RAD_DOMAIN_HOST) ||
+               (stage_bytes && arena_.scratch_regions() == 1)) {
+        if (!stage_bytes) ip.args.scratch = scratch_take(0, ip.args.scratch_bytes);
         const int other = lane_ ^ 1;
         if (scratch_open_[other]) {
             if (!scratch_join_warned_) {
@@ -1452,6 +1490,17 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         if (pace_push) rad_dev_submit(cur_stream());
     }
 #endif
+    // Keep the copy inside the same profiling interval and stream as its
+    // consumer. A failed copy goes through the usual issue cleanup.
+    auto launch = [&]() -> int {
+        if (stage_bytes) {
+            void* staged = arena_.scratch(lane_);
+            const int rc = rad_memcpy_async(staged, t[1].data, stage_bytes, cur_stream());
+            if (rc < 0) return rc;
+            t[1].data = staged;
+        }
+        return ip.launch(la, cur_stream());
+    };
     if (peer) rad_dev_peer_launch(1);
     int s;
     if (profiling_ && dom == RAD_DOMAIN_HOST) {
@@ -1460,7 +1509,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
          * measure nothing. It includes page faults and link reads, which can make a host op (e.g.
          * the PLE gather) the most expensive thing in the step. */
         const auto t0 = std::chrono::steady_clock::now();
-        s = ip.launch(la, cur_stream());
+        s = launch();
         const auto t1 = std::chrono::steady_clock::now();
         prof_ms_[(size_t)h] +=
             std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1474,17 +1523,17 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
             ps.op = (int32_t)h;
             ps.lane = (uint8_t)lane_;
             rad_event_record(ps.a, cur_stream());
-            s = ip.launch(la, cur_stream());
+            s = launch();
             rad_event_record(ps.b, cur_stream());
         } else {
             prof_overflowed_ = true;
-            s = ip.launch(la, cur_stream());
+            s = launch();
         }
     /* Rank 0 only: per-Ctx accumulators avoid cross-context races, and reporting only on rank 0
      * keeps tensor-parallel ranks from duplicating stderr output. */
     } else if (g_dbg_issue && rank() == 0) {
         const auto ta = std::chrono::steady_clock::now();
-        s = ip.launch(la, cur_stream());
+        s = launch();
         const auto tb = std::chrono::steady_clock::now();
         using us = std::chrono::duration<double, std::micro>;
         dbg_iss_own_ += us(ta - t_iss0).count();
@@ -1531,7 +1580,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
             dbg_iss_lau_p_ = dbg_iss_lau_;
         }
     } else {
-        s = ip.launch(la, cur_stream());
+        s = launch();
     }
     if (peer) rad_dev_peer_launch(0);
 #if defined(_WIN32)
@@ -1860,6 +1909,11 @@ int rad_step_fail(RadCtx* c, const char* what) {
 }
 
 const RadBatch* rad_batch(RadCtx* c)      { return c ? static_cast<rad::Ctx*>(c)->batch() : nullptr; }
+
+const RadVideoGenCont* rad_video_gen_cont(RadCtx* c) {
+    const RadBatch* b = rad_batch(c);
+    return b && b->vgen_b ? &rad::VideoGenPass::of(b->vgen_b)->cont : nullptr;
+}
 
 int64_t rad::Ctx::kv_layer_index(rad_kvgroup g, int layer) const {
     if (g >= kv_.size() || !kv_[g].base || layer < 0) return -1;

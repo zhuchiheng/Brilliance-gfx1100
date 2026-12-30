@@ -2,11 +2,11 @@
 # trunk, the vision tower) on FOUR Radeon AI PRO R9700s, tensor parallel (TP4), one process: every
 # rank runs attention and holds 72 whole experts of each layer's 288. The 158.94 GiB container does
 # not fit four cards: the routed experts that do not fit sit in a pinned host pool and then in
-# ordinary RAM; none is read from the file while serving. The profile for pictures and the
-# Sandbox; for text, glm53-flash-4card-ppc (one process a card) decodes about 1.7 times as fast.
+# ordinary RAM; none is read from the file while serving. Use this layout for the Sandbox.
+# The profiles with one process per card also accept pictures.
 #
 # Preview: it loads, serves chat (thinking at each effort), raw completions, tools, streaming and a
-# picture, gives the same greedy text twice, and stops cleanly on Ctrl-Break; no soak,
+# picture and stops cleanly on Ctrl-Break. Greedy text may vary. No soak,
 # stop-under-load or concurrency checks have run on it. The experts a decode step routes to most are
 # kept on the cards (expert-profile); a step still waits for the rest, copied from ordinary RAM.
 #
@@ -15,7 +15,7 @@
 # this profile pins 18 GiB and holds the rest of the off-card experts in ordinary RAM.
 # glm53-flash-4card-ppc pins every off-card expert with one process a card.
 #
-# Greedy text differs from glm53-flash-4card-ppc's (both repeat exactly): with the file tier on
+# Greedy text differs from glm53-flash-4card-ppc's: with the file tier on
 # (weights-disk-tier, below) glm5next gives each rank whole experts; without it, as there, every rank
 # holds every expert at a quarter of the width. The two splits round their int8 activations and
 # their sums differently. glm53-flash-4card-ppc's split is the container card's.
@@ -30,7 +30,7 @@
 #     glm53-expert-profile.json   relative path is read from the profile's folder): the decode
 #                                 routing counts of 40 chat, code, maths, Chinese and tool prompts
 #                                 (11,973 decode tokens) recorded with expert-stats on this layout.
-#                                 Placement only: greedy output is bit-identical to index order.
+#                                 This order stays fixed while serving.
 #   host-pool-mib: 18432          then to its share of the 18 GiB pinned host pool (3.95 GiB a rank,
 #                                 336 units, read by the cards in place). One process seeing four
 #                                 cards may pin about 21.9 GiB in all; the pool, the prefix cache's
@@ -49,14 +49,9 @@
 #   prefix-cache-mib: 2048        a 2 GiB prefix cache in host memory (the latent cache is the same on
 #                                 every rank and held once).
 #   num-speculative-tokens: 0     the container has no MTP layer (converted with --max-spec 0).
-#   deterministic: true           placement is fixed at load.
-#   prefill-stage: on             runs the prefill stager on this fixed placement (since 0.4.2): a ring
-#                                 of two layers' pooled experts, out of the experts' VRAM, into which a
-#                                 prompt step longer than the largest arena level copies each routed
-#                                 layer's pooled experts ahead of it instead of the GEMMs reading them
-#                                 in place over the link. Output is bit-identical with it off; with the
-#                                 file tier on, the pool holds the experts the ring displaces. As in
-#                                 ernie55-4card (one process), where it sped up prefill by about 60%.
+#   deterministic: true           keep the profiled placement. Dynamic promotion can evict pinned
+#                                 experts to the file tier and block later requests on reads.
+#   prefill-stage: on             temporarily stage experts for long prompts without changing residency.
 #   tp-wire: exact, p2p: off      the collectives carry exact bf16 through pinned host memory (no
 #                                 peer-to-peer on Windows).
 #   The vision tower (1.05 GiB a card) stays on the cards: the pin limit leaves no room to pin it

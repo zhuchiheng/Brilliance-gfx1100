@@ -62,8 +62,8 @@ __device__ __forceinline__ float value_of(unsigned state) {
 }
 
 __device__ __forceinline__ bool rr_valid(int64_t g, const KtqiRerankCall& c) {
-  const int64_t l = g - c.voff;
-  return g >= 0 && l >= 0 && l < c.N;
+  // fill() validated the owned interval against the stored rows.
+  return g >= c.own_off && g - c.own_off < c.own_n;
 }
 
 // Row mi's rotated activation into xr (f16 bits, K): wave w takes blocks w, w + 8, ..; lane holds features 4 lane ..

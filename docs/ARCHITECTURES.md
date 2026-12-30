@@ -1,6 +1,6 @@
 # Supported Architectures
 
-Radiance loads architecture `.so` plugins from `$RADIANCE_HOME/architectures/` (current ABI: **52**). Every plugin is selected by `(arch_id, quant_descriptor)` from the container or checkpoint metadata.
+Radiance loads architecture `.so` plugins from `$RADIANCE_HOME/architectures/` (current ABI: **53**). Every plugin is selected by `(arch_id, quant_descriptor)` from the container or checkpoint metadata.
 
 Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers are refused at startup (`linear_retired` in `arch/common/rad_linear.h`). Serve BF16, IQ8R, IQR-V4, EXL3-V3, W4A8 or GGUF containers instead.
 
@@ -707,6 +707,14 @@ and, against transformers, the harness of the plugin's work directory (`ref/run_
 mini`, `--tp 2` on fake host ranks; `--preset mini4`, twice mini's heads and experts, at `--tp 4`).
 
 ## DFly2, the Hy4-flash drafter
+
+Hy4.1 Flash INT4 files that include **DFly2.1** use a separate FP8 draft head.
+The first proposal comes from the anchor row. Each proposal adds a signed INT4
+low-rank correction to the draft logits. The seven correction slots allow
+one through seven proposals. Set `num-speculative-tokens` explicitly and
+look for `'dfly2.1' proposes` in the startup log. An INT4 file converted
+without the draft tensors cannot enable them through a setting.
+The original Hy4 Flash drafter below uses a different block layout.
 
 The release's `dfly_layers` (`dfly_num_hidden_layers` 5 in the release) are served as a block
 drafter (`RAD_DRAFT_BLOCK` "dfly2", `arch/hyv4flash/hyv4flash_dfly.h`; the design is

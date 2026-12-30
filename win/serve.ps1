@@ -70,13 +70,17 @@
   the GPU package's card kernels cannot run there) and every model's num-speculative-tokens 0 (the
   CPU kernels cannot run every drafter; plain decoding). Like -Listen, these reach radiance's own
   YAML reader as variables, at the start and at every reload, and its startup report names them.
-  -Cpu takes neither -Bus nor -Device. It works the same from the GPU package and the CPU package.
+  -Cpu takes neither -Bus nor -Device, and serves in one process whatever -Ppc or the profile says. It works the same from the GPU package and the CPU package.
   NEVER UNASKED: without -Cpu, a start that would leave radiance no card (HIP shows none, or the
   mask hides them all) is refused, so a card that has failed does not quietly become a CPU server.
 
-  PROCESS PER CARD (-Ppc, or server.process-per-card: true in the profile): radiance becomes a
-  supervisor that never loads HIP and starts one process a card (the cards -Bus chose, in order),
-  each seeing only its own card, so each may pin up to that card's shared-memory budget less 2 GiB
+  PROCESS PER CARD: without a word from the profile (server.process-per-card: auto, the default),
+  radiance serves in one process when it can pin the host memory the model asks for, and with one
+  process a card when it cannot. Where the settings do not say, it plans the model once first, with
+  no weight loaded. -Ppc, or true in the profile, asks for one process a card; false keeps one.
+  With one process a card radiance becomes a supervisor that never loads HIP and starts one process a
+  card (the cards -Bus chose, in order), each seeing only its own card, so each may pin up to that
+  card's shared-memory budget less 2 GiB
   instead of the budget divided by the cards one process sees (win\MEMORY-MANAGEMENT.md). Rank 0
   serves and logs to -Log; rank r logs to <log without .log>.rank<r>.log. server.ppc-pin-limit-gib
   and BRILLIANCE_PPC_PIN_LIMIT_GIB lower the job's pinned total (the lower wins). Stop it as any
@@ -89,9 +93,9 @@
   (BRILLIANCE_PPC=1; a profile that job refuses as written is listed with what to change), then
   prints each rank's experts by tier (the cards, the pinned pool, the RAM store, the drive), what the
   pools pin against the one-process cap, the job's pins against the job pin limit, its host peak
-  against the floor, and a recommendation with the host-pool-mib that would pin every off-card
-  expert. The plans' logs and figures go to -AdviseDir (default
-  %LOCALAPPDATA%\Brilliance\advise\<profile>); radiance --ppc-advise reads them there.
+  against the floor, and a recommendation. Among admitted plans it prefers fewer file-backed
+  expert bytes, then fewer total unpinned expert bytes. Both layouts allow streaming. Auto does
+  not resize host-pool-mib. Recheck suggested sizes. Plans go to -AdviseDir (%LOCALAPPDATA%\Brilliance\advise\<profile>).
 
   THE MODEL FILE (-Model, -Fetch): -Model PATH serves that file (or checkpoint folder) in place of
   the profile's model: line, which stays as it is (BRILLIANCE_MODEL_PATH, applied by radiance's
@@ -183,7 +187,7 @@
   -Install, go into the service's environment beside the cards.
 
   AS A SERVICE (docs/SERVICE.md in the ZIP has the whole story and the qualification steps). -Install copies the
-  profile to %ProgramData%\Brilliance\<Name>\<Name>.yaml (the experimental DeepSeek expert
+  profile to %ProgramData%\Brilliance\<Name>\<Name>.yaml (the DeepSeek expert
   profile path becomes absolute in this copy). Edit that YAML before a reload. The original is
   not read again. -Install registers the service <Name>
   (default Brilliance-<profile>) to run, as LocalSystem,
@@ -247,7 +251,7 @@ param(
   [string]$ApiKey = '',
   [switch]$Check,
   [switch]$Background,
-  # PROCESS PER CARD (below): BRILLIANCE_PPC=1 for this start, over the profile's process-per-card.
+  # PROCESS PER CARD (above): BRILLIANCE_PPC=1 for this start, over the profile's process-per-card.
   [switch]$Ppc,
   [string]$Log = '',
   [string]$Exe = '',      # the radiance.exe to run (default: bin\ beside this script, else build-win\hip\bin)
@@ -733,6 +737,25 @@ function Assert-ServiceCode($code) {
   $issues = @(Get-ServicePathIssues $code.Trees $code.Folders)
   if ($issues.Count) { throw "refusing to register the service: $(Format-ServiceIssues $issues)" }
 }
+# The service's Environment MultiString, in Set-RunEnv's order of precedence: the shell's
+# BRILLIANCE_HF_CACHE ($hfCache, a LocalSystem service has none of this shell's variables of its own),
+# then the profile's lines and -Env ($envSet), then $serverEnv (-Ppc, RADIANCE_HOME, listener, ...).
+# Names are unique case-insensitively; a $null in $serverEnv masks a lower value (console Set-RunEnv
+# removes it for radiance), and a masked or empty value is omitted rather than written as NAME=.
+function Get-ServiceEnvList($envSet, [string[]]$envOrder, $serverEnv, [string]$mask, [string]$hfCache) {
+  $map = [System.Collections.Specialized.OrderedDictionary]::new([StringComparer]::OrdinalIgnoreCase)
+  # Keep the card mask first in the printed install command. Assign its final value last.
+  $map['HIP_VISIBLE_DEVICES'] = $null
+  if ($hfCache) { $map['BRILLIANCE_HF_CACHE'] = $hfCache }
+  foreach ($n in $envOrder) { $map[$n] = $envSet[$n] }
+  foreach ($n in $serverEnv.Keys) { $map[$n] = $serverEnv[$n] }
+  $map['HIP_VISIBLE_DEVICES'] = $mask
+  $out = New-Object System.Collections.Generic.List[string]
+  foreach ($n in @($map.Keys)) {
+    if ($null -ne $map[$n] -and "$($map[$n])" -ne '') { $out.Add("$n=$($map[$n])") }
+  }
+  return $out.ToArray()
+}
 # A service that is registered already: the same check, on what the SCM has for it.
 function Get-InstalledServiceIssues([string]$key, [string]$configDir) {
   $reg = Get-ItemProperty -LiteralPath $key
@@ -863,7 +886,7 @@ foreach ($n in 'flashnext', 'flashnext-standard', 'flashnext-uncensored') { $rem
 foreach ($n in 'flashnext-tp4', 'flashnext-tp2x2') { $removedProfiles[$n] = "it $old022 Use instead StillDeadcode/qwen3.8-next-flash-iqr-v4 (113.32 GiB) with the profile flashnext-4card (four cards)." }
 $removedProfiles['deepseek41'] = "it $old022 Use instead the profile deepseek41-2card, with Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD (deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad)."
 foreach ($n in 'deepseek41-4card', 'deepseek41-4card-heat', 'deepseek41-4card-b32') {
-  $removedProfiles[$n] = 'The 16 GiB DeepSeek pool was retired. Choose deepseek41-4card-wave4 (44 GiB, DSpark) or deepseek41-4card-heat36 (36 GiB, BF16).'
+  $removedProfiles[$n] = 'The 16 GiB DeepSeek pool was retired. Choose deepseek41-4card-wave4 (52 GiB, DSpark) or deepseek41-4card-heat36 (42 GiB, BF16).'
 }
 foreach ($n in 'deepseek41-tp4', 'deepseek41-tp2x2') { $removedProfiles[$n] = "it $old022 Use instead the profile deepseek41-4card-wave4, with Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD (deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad)." }
 $removedProfiles['glm53-flash-tp4'] = "it $old022 GLM-5.3-Flash is served from glm53-flash-iqr-v4.rad (animusnull/glm-5.3-flash-iqr-v4) with the profile glm53-flash-4card."
@@ -987,6 +1010,11 @@ function Get-ProfileModels([string[]]$text) {
 # The user's own profiles (user\profiles) come before the distributed profiles. A private checkout
 # may also hold the test machine's bus-32 variants, which stay out of the package.
 function Find-BrlProfile([string]$Name) {
+  # Older scripts used a subfolder. Its Hy4 layout was text-only.
+  if ($Name -match '^experimental[\\/]([a-z0-9][a-z0-9._-]*)$') {
+    $Name = $Matches[1]
+    if ($Name -eq 'hy4-2card-m300-batch2048') { $Name += '-legacy' }
+  }
   $mine = Join-Path $userDir "profiles\$Name.yaml"
   $packaged = Join-Path $PSScriptRoot "profiles\$Name.yaml"
   if (Test-Path -LiteralPath $mine -PathType Leaf) {
@@ -996,13 +1024,7 @@ function Find-BrlProfile([string]$Name) {
   if (Test-Path -LiteralPath $packaged -PathType Leaf) { return $packaged }
   $red = Join-Path $PSScriptRoot "profiles\red\$Name.yaml"
   if (Test-Path -LiteralPath $red -PathType Leaf) { return $red }
-  # Only these opt-in names also work without the experimental\ prefix.
-  if ($Name -in 'deepseek41-2card-wave4', 'deepseek41-4card-pool36', 'deepseek41-2card-pearcenator', 'deepseek41-4card-pearcenator', 'deepseek41-4card-bakon3', 'flashnext-coder-gguf-1card',
-                'nemochonk-nano-ktq-2card', 'nemochonk-flash-4card',
-                'nemochonk-nano-ktq-2card-mtp', 'nemochonk-flash-4card-mtp') {
-    $experiment = Join-Path $PSScriptRoot "profiles\experimental\$Name.yaml"
-    if (Test-Path -LiteralPath $experiment -PathType Leaf) { return $experiment }
-  }
+
 }
 
 $yaml = if (Test-Path -LiteralPath $Profile -PathType Leaf) { $Profile } else { Find-BrlProfile $Profile }
@@ -1033,8 +1055,16 @@ $lines = [IO.File]::ReadAllLines($yaml)
 
 # Match the settings, since Desktop can copy the profile under another name.
 if (($lines -match '^\s+deepseek-v4\.1-flash:\s*$') -and ($lines -match '^\s+tp:\s*4\s*$') -and
-    ($lines -match '^\s+host-pool-mib:\s*(36864|45056)\s*$')) {
-  if ($lines -match '^\s+host-pool-mib:\s*45056\s*$') {
+    ($lines -match '^\s+host-pool-mib:\s*(32768|36864|43008|45056|53248)\s*$')) {
+  if ($lines -match '^\s+host-pool-mib:\s*32768\s*$') {
+    if ($lines -match '^\s+model:.*deepseek-v4\.1-flash-1214-tp4-phaseb-b5-mxfp4\.rad') {
+      Write-Host 'DeepSeek TP4 V2 32 GiB host pool. Allow 78 GiB available RAM.'
+    }
+  } elseif ($lines -match '^\s+host-pool-mib:\s*43008\s*$') {
+    Write-Host 'DeepSeek TP4 42 GiB host pool. Allow 80 GiB available RAM.'
+  } elseif ($lines -match '^\s+host-pool-mib:\s*53248\s*$') {
+    Write-Host 'DeepSeek TP4 52 GiB host pool. Allow 90 GiB available RAM.'
+  } elseif ($lines -match '^\s+host-pool-mib:\s*45056\s*$') {
     Write-Host 'DeepSeek TP4 44 GiB host pool. Allow 90 GiB available RAM.'
   } else {
     Write-Host 'DeepSeek TP4 36 GiB host pool. Allow 98 GiB available RAM.'
@@ -1043,22 +1073,18 @@ if (($lines -match '^\s+deepseek-v4\.1-flash:\s*$') -and ($lines -match '^\s+tp:
 
 # This routing profile ships with the YAML. Check it before any model transfer.
 # Desktop writes the absolute path in a tuned copy. Fleet resolves the original beside its YAML.
-$dsExpertLine = $null; $expertPath = ''
+$expertFiles = @()
 foreach ($line in $lines) {
-  if ($line -match '^\s+expert-profile:\s*"?((?:\.\.?/|[A-Za-z]:/.*/)ds41-1214-live-expert-profile-43l\.json)"?\s*$') {
-    $expertPath = $Matches[1]
+  if ($line -match '^\s+expert-profile:\s*(?:"([^"]+)"|''([^'']+)''|([^#''"]+?))\s*(?:#.*)?$') {
+    $expertPath = ([string]$Matches[1] + [string]$Matches[2] + [string]$Matches[3]).Trim()
+    if (-not $expertPath) { continue }
     if (-not [IO.Path]::IsPathRooted($expertPath)) {
-      $dsExpertLine = $line
       $expertPath = [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $yaml) $expertPath))
     }
-    Write-Host "serve: using the DeepSeek 1214 expert recording"
+    $expertFiles += [pscustomobject]@{ Line = $line; Path = $expertPath }
+    Write-Host "serve: using expert recording $expertPath"
     if (-not (Test-Path -LiteralPath $expertPath -PathType Leaf)) {
       throw "Missing expert-profile for $yaml at $expertPath. Restore the file from the matching package."
-    }
-    # A service starts bin/radiance.exe directly. Only the runtime supervisor
-    # can lock this recording for all ranks before they read the model.
-    if ($Install -and ($Ppc -or ($lines -match '^\s*process-per-card:\s*(true|on|1)\b'))) {
-      throw 'This DeepSeek profile needs the bound Brilliance Runtime supervisor. Use the packaged serve.ps1 without -Install.'
     }
   }
 }
@@ -1078,10 +1104,13 @@ $serverFrom = @{ BRILLIANCE_SERVER_HOST = '-Listen'; BRILLIANCE_SERVER_PORT = '-
                  BRILLIANCE_PPC = '-Ppc'; BRILLIANCE_MODEL_DRAFT = $(if ($Draft) { '-Draft and the drafter check' } else { 'the drafter check' })
                  BRILLIANCE_MODEL_SIDECAR = $(if ($Sidecar) { '-Sidecar and the sidecar check' } else { 'the sidecar check' })
                  BRILLIANCE_MODEL_TEMPLATE = 'the chat template check'; BRILLIANCE_MODEL_ADAPTER = 'the Looper adapter check' }
-if ($Ppc) {
-  if ($Cpu) { throw '-Ppc and -Cpu: one process a card needs cards' }
-  $serverEnv['BRILLIANCE_PPC'] = '1'
-}
+if ($Cpu) {
+  # Process per card divides the pinned memory of cards: with none, there is nothing to divide.
+  if ($Ppc -or ($lines -match '^\s*process-per-card:\s*(true|on|1)\b')) {
+    $serverEnv['BRILLIANCE_PPC'] = '0'; $serverFrom['BRILLIANCE_PPC'] = '-Cpu'
+    Write-Host 'serve: process per card is for cards; -Cpu serves in one process'
+  }
+} elseif ($Ppc) { $serverEnv['BRILLIANCE_PPC'] = '1' }
 if ($Listen) { $serverEnv['BRILLIANCE_SERVER_HOST'] = $Listen }
 if ($Port -gt 0) { $serverEnv['BRILLIANCE_SERVER_PORT'] = "$Port" }
 if ($ApiKey) {
@@ -1450,13 +1479,48 @@ if ($Cpu -or $null -ne $seen) {
   }
 }
 
+function Resolve-ModelActivation([string]$pluginHome) {
+  $pluginFolder = Join-Path $PSScriptRoot "share\radiance-$pluginHome"
+  # A bundled shadow home (plugin/tp4lab) also runs from a source build, where
+  # its home is the catalog row's build folder beside bin\'s parent.
+  $bundled = @($catalog | Where-Object { $_.type -eq 'shadow-architecture' -and $_.install_home -eq "radiance-$pluginHome" })
+  if ($bundled.Count -eq 1) {
+    foreach ($candidate in @($pluginFolder, (Join-Path $bin "..\share\radiance-$pluginHome"), (Join-Path $bin "..\$($bundled[0].build_home)"))) {
+      if (Test-Path -LiteralPath (Join-Path $candidate "$($bundled[0].kind)\$($bundled[0].files)") -PathType Leaf) {
+        $pluginFolder = (Resolve-Path -LiteralPath $candidate).Path
+        break
+      }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $pluginFolder "$($bundled[0].kind)\$($bundled[0].files)") -PathType Leaf)) {
+      $why = "the model plugin $pluginHome needs share\radiance-$pluginHome\$($bundled[0].kind)\$($bundled[0].files). Extract the whole Brilliance ZIP again into a new folder"
+      if (-not ($WhatIf -or $Check)) { throw $why }
+      Write-Warning "$why; a start would stop here"
+    }
+  }
+  # Use only the selected developer home for a private kernel with the same
+  # stem as a bundled override. Stock remains last for all other operators.
+  $selection.Prepend = @()
+  if ($pluginFolder.Contains(';')) { throw 'The plugin home path cannot contain a semicolon.' }
+  $customHomes = @($pluginFolder)
+  if ($env:RADIANCE_HOME) { $customHomes += $env:RADIANCE_HOME }
+  else {
+    $baseSelection = Select-BrlActivation @() $catalog $false
+    $customHomes += (Resolve-BrlActivation $baseSelection $bin '' $Profile $true).Homes
+  }
+  Resolve-BrlActivation $selection $bin ($customHomes -join ';') $Profile ($WhatIf -or $Check)
+}
+
 # Check the separate home before fetching the model or its adapter. The
 # profile has already selected the architecture, even without a kernels list.
 if ($selection.Looper) {
   $looperActivation = Resolve-BrlActivation $selection $bin $env:RADIANCE_HOME $Profile ($WhatIf -or $Check)
 } elseif ($Fetch -and -not ($WhatIf -or $Check) -and $selection.Kernels -contains 'nano_r4d') {
-  # Check the stock architecture and kernels before a large download.
-  $null = Resolve-BrlActivation $selection $bin $env:RADIANCE_HOME $Profile $false
+  # Validate the same overlay and stock homes that will serve this file.
+  if ($Plugin -eq 'mesh' -or (-not $Plugin -and ($lines -match '^\s*#\s*brilliance-plugin:\s*mesh\s*$'))) {
+    $null = Resolve-ModelActivation 'mesh'
+  } else {
+    $null = Resolve-BrlActivation $selection $bin $env:RADIANCE_HOME $Profile $false
+  }
 }
 
 # ---- the environment: the profile's `# brilliance-env:` lines, then -Env (ENVIRONMENT above).
@@ -1479,6 +1543,7 @@ function Add-EnvSpec([string]$spec, [string]$from) {
     if ($n -eq 'BRILLIANCE_MODEL_DRAFT') { throw "${from}: ${n}: the drafter check sets it (THE DRAFTER: -NoPrompt, -Fetch)" }
     if ($n -eq 'BRILLIANCE_MODEL_SIDECAR') { throw "${from}: ${n}: -Sidecar and the sidecar check set it (THE SIDECAR: -Fetch)" }
     if ($n -eq 'BRILLIANCE_MODEL_ADAPTER') { throw "${from}: ${n}: the Looper adapter check sets it (THE LOOPER ADAPTER: -Fetch); point looper-adapter: at your file instead" }
+    if ($from -eq '-Env' -and $n -ieq 'BRILLIANCE_DS41_CONF' -and $v -ieq 'adjacent') { throw "${from}: $n=adjacent is the profile's marker for a verified dspark-conf.bin beside the model; give its full path with -Env" }
     if ($n -eq 'BRILLIANCE_MODEL_TEMPLATE') { throw "${from}: ${n}: the chat template check sets it (THE CHAT TEMPLATE: -Fetch); point override-chat-template: at your file instead" }
     if ($n -match 'KEY|TOKEN|SECRET|PASSWORD') { throw "${from}: $n looks like a secret, and these values are printed and (with -Install) readable by local users. A key goes through -ApiKey env:NAME" }
     if (-not $v) { throw "${from}: $n has no value" }
@@ -1492,7 +1557,12 @@ foreach ($l in $lines) {
   if ($l -match '^\s*#\s*brilliance-env\s*:(.*)$') { Add-EnvSpec $Matches[1] "the profile $profileLeaf" }
 }
 foreach ($e in $Env) { Add-EnvSpec $e '-Env' }
-foreach ($n in $envOrder) { Write-Host "serve: environment $n=$($envSet[$n]) (from $($envFrom[$n]))" }
+foreach ($n in $envOrder) {
+  # The profile's adjacent marker is a launcher instruction, not a value for radiance: it is
+  # resolved to a verified path (or removed) after -Model/-Fetch and printed there.
+  if ($n -ieq 'BRILLIANCE_DS41_CONF' -and $envSet[$n] -ieq 'adjacent' -and $envFrom[$n] -match '^the profile ') { continue }
+  Write-Host "serve: environment $n=$($envSet[$n]) (from $($envFrom[$n]))"
+}
 
 # -Fetch. The profile's `# brilliance-fetch: <owner/repo> <revision> [<file>]` line names what; the
 # store (-ModelDir, BRILLIANCE_HF_CACHE, radiance's own cache) where. hfget.ps1 runs in this console,
@@ -2261,6 +2331,39 @@ foreach ($s in $served) {
   if ($hit.Entry.Act -eq 'refuse' -and ($served.Count -eq 1 -or $s.PSObject.Properties['From'])) { throw $msg }
   Write-Host "serve: note: $msg"
 }
+# The tuned DeepSeek 4.1 V2 profiles (equal and uneven PCIe links) opt in to the trained DSpark
+# confidence head with `# brilliance-env: BRILLIANCE_DS41_CONF=adjacent`. That exact profile marker
+# is resolved here, after -Model/-Fetch, to the verified dspark-conf.bin beside the effective single
+# model; radiance and a service get the path, never the marker. Missing or mismatched: warn and
+# remove it, so radiance uses its built-in confidence. An explicit -Env path override stands.
+$ds41Key = @($envOrder | Where-Object { $_ -ieq 'BRILLIANCE_DS41_CONF' }) | Select-Object -First 1
+if ($ds41Key -and $envSet[$ds41Key] -ieq 'adjacent' -and $envFrom[$ds41Key] -match '^the profile ') {
+  $ds41Path = $(if ($served.Count -eq 1) { Find-BesideModel $served[0].Name 'dspark-conf.bin' } else { $null })
+  $ds41Ok = $false
+  $ds41Len = 0
+  if ($ds41Path) {
+    $ds41Len = (Get-Item -LiteralPath $ds41Path).Length
+    if ($ds41Len -eq 537616 -and
+        (Get-FileHash -Algorithm SHA256 -LiteralPath $ds41Path).Hash -ieq '17c15eada98032d3f87f1a34f71309a300958577066318ff1ea1f3fa12b23837') {
+      $ds41Ok = $true
+    }
+  }
+  if ($ds41Ok) {
+    $envSet[$ds41Key] = $ds41Path
+    $envFrom[$ds41Key] = "the profile $profileLeaf's dspark-conf.bin"
+    Write-Host "serve: environment $($ds41Key)=$ds41Path (from $($envFrom[$ds41Key]); SHA-256 verified)"
+  } else {
+    $ds41Why = $(if (-not $ds41Path) { 'no dspark-conf.bin is beside the model' }
+                 elseif ($ds41Len -ne 537616) { "it is $ds41Len bytes, not 537616" }
+                 else { 'its SHA-256 does not match the verified head' })
+    Write-Host "serve: WARNING: $($ds41Key) in $profileLeaf needs the verified dspark-conf.bin beside the model; $ds41Why. Removing the setting; built-in confidence is used."
+    $null = $envOrder.Remove($ds41Key)
+    $envSet.Remove($ds41Key)
+    $envFrom.Remove($ds41Key)
+    # Mask any BRILLIANCE_DS41_CONF left in the caller's shell so the child uses built-in confidence.
+    $serverEnv['BRILLIANCE_DS41_CONF'] = $null
+  }
+}
 # Resolve after file and companion overrides so estimates and starts see the
 # same container. The normal engine still owns architecture claims and ABI checks.
 $directive = @($lines -match '^\s*#\s*brilliance-plugin:')
@@ -2307,34 +2410,7 @@ if (-not $openCast -and -not $service -and -not $Cpu -and $served.Count -eq 1 -a
   } elseif ($Plugin -or $directive.Count) { throw 'Model patch selection requires a local .rad file and the packaged resolver.' }
 }
 if ($pluginHome) {
-  $pluginFolder = Join-Path $PSScriptRoot "share\radiance-$pluginHome"
-  # A bundled shadow home (plugin/tp4lab) also runs from a source build, where
-  # its home is the catalog row's build folder beside bin\'s parent.
-  $bundled = @($catalog | Where-Object { $_.type -eq 'shadow-architecture' -and $_.install_home -eq "radiance-$pluginHome" })
-  if ($bundled.Count -eq 1 -and -not (Test-Path -LiteralPath $pluginFolder -PathType Container)) {
-    foreach ($candidate in @((Join-Path $bin "..\share\radiance-$pluginHome"), (Join-Path $bin "..\$($bundled[0].build_home)"))) {
-      if (Test-Path -LiteralPath (Join-Path $candidate "$($bundled[0].kind)\$($bundled[0].files)") -PathType Leaf) {
-        $pluginFolder = (Resolve-Path -LiteralPath $candidate).Path
-        break
-      }
-    }
-    if (-not (Test-Path -LiteralPath (Join-Path $pluginFolder "$($bundled[0].kind)\$($bundled[0].files)") -PathType Leaf)) {
-      $why = "the model plugin $pluginHome needs share\radiance-$pluginHome\$($bundled[0].kind)\$($bundled[0].files). Extract the whole Brilliance ZIP again into a new folder"
-      if (-not ($WhatIf -or $Check)) { throw $why }
-      Write-Warning "$why; a start would stop here"
-    }
-  }
-  # Use only the selected developer home for a private kernel with the same
-  # stem as a bundled override. Stock remains last for all other operators.
-  $selection.Prepend = @()
-  if ($pluginFolder.Contains(';')) { throw 'The plugin home path cannot contain a semicolon.' }
-  $customHomes = @($pluginFolder)
-  if ($env:RADIANCE_HOME) { $customHomes += $env:RADIANCE_HOME }
-  else {
-    $baseSelection = Select-BrlActivation @() $catalog $false
-    $customHomes += (Resolve-BrlActivation $baseSelection $bin '' $Profile $true).Homes
-  }
-  $activation = Resolve-BrlActivation $selection $bin ($customHomes -join ';') $Profile ($WhatIf -or $Check)
+  $activation = Resolve-ModelActivation $pluginHome
   $activation.Reason = "model plugin $pluginHome"
 } elseif ($selection.Looper) {
   $activation = $looperActivation
@@ -2423,12 +2499,16 @@ if ($Install) {
     }
     throw "a service $Name is installed already: remove it first (.\serve.ps1 $Profile -Uninstall$(if ($PSBoundParameters.ContainsKey('Name')) { " -Name $Name" }))"
   }
-  # The plugin homes the service will have: set for it, else the machine's, else the package's own.
-  $svcHomes = @($serverEnv['RADIANCE_HOME'], $envSet['RADIANCE_HOME'], [Environment]::GetEnvironmentVariable('RADIANCE_HOME', 'Machine')) |
-    Where-Object { $_ } | Select-Object -First 1
-  $svcHomes = @(if ($svcHomes) { $svcHomes -split ';' } elseif (-not $env:RADIANCE_HOME) { $activation.Homes })
+  # The service's environment (cards, model store, profile/-Env lines and -Listen/-Port/-ApiKey/-Ppc/
+  # RADIANCE_HOME), deduplicated in Set-RunEnv's precedence order. Computed first so the ACL check
+  # below covers the RADIANCE_HOME the service will actually run with: set for it, else the
+  # machine's, else the package's own.
+  $svcEnv = @(Get-ServiceEnvList $envSet $envOrder $serverEnv $mask $env:BRILLIANCE_HF_CACHE)
+  $svcHomeEntry = @($svcEnv | Where-Object { $_ -like 'RADIANCE_HOME=*' }) | Select-Object -First 1
+  $svcHomeVal = $(if ($svcHomeEntry) { $svcHomeEntry.Substring(14) } else { [Environment]::GetEnvironmentVariable('RADIANCE_HOME', 'Machine') })
+  $svcHomes = @(if ($svcHomeVal) { $svcHomeVal -split ';' } elseif (-not $env:RADIANCE_HOME) { $activation.Homes })
   $svcCode = Get-ServiceCode $exePath $svcHomes
-  if ($expertPath) { $svcCode.Trees += $expertPath }
+  foreach ($recording in $expertFiles) { $svcCode.Trees += $recording.Path }
   if ($WhatIf) {
     $unsafe = @(Get-ServicePathIssues $svcCode.Trees $svcCode.Folders)
     if ($unsafe.Count) { Write-Host "serve: WARNING: -Install would refuse this: $(Format-ServiceIssues $unsafe)" }
@@ -2463,16 +2543,6 @@ if ($Install) {
   $srv = @{ host = $view.Host; port = $view.Port }
   if ($fromSettings.Count) { Write-Host "serve: the service takes these as this start would ($settingsFile and the environment), into its own environment: $($fromSettings -join '; ')" }
 
-  # The service's own environment: the cards, and where a repo-id model is fetched to (a LocalSystem
-  # service has none of this user's variables, and its own %LOCALAPPDATA% is on C:).
-  $svcEnv = New-Object System.Collections.Generic.List[string]
-  if ($mask) { $svcEnv.Add("HIP_VISIBLE_DEVICES=$mask") }
-  if ($env:BRILLIANCE_HF_CACHE -and -not $envSet.ContainsKey('BRILLIANCE_HF_CACHE')) { $svcEnv.Add("BRILLIANCE_HF_CACHE=$env:BRILLIANCE_HF_CACHE") }
-  # The profile's `# brilliance-env:` lines and -Env (ENVIRONMENT above).
-  foreach ($n in $envOrder) { $svcEnv.Add("$n=$($envSet[$n])") }
-  # -Listen, -Port and -ApiKey, which radiance's reader applies over the YAML's server: block.
-  foreach ($n in $serverEnv.Keys) { if ($serverEnv[$n]) { $svcEnv.Add("$n=$($serverEnv[$n])") } }
-
   $svcYaml = Join-Path $svcDir "$Name.yaml"
   $svcLog = if ($Log) { [IO.Path]::GetFullPath($Log) } else { Join-Path $svcDir "$Name.log" }
   $cmd = "$(Quote-Arg $exePath) --service $Name --config $(Quote-Arg $svcYaml)"
@@ -2489,9 +2559,9 @@ if ($Install) {
     Add-ProtectDir $keyDir $false
   }
   $profileText = [IO.File]::ReadAllText($yaml, [Text.Encoding]::UTF8)
-  if ($dsExpertLine) {
+  foreach ($recording in $expertFiles) {
     # The service YAML moves to ProgramData. Keep pointing at the packaged routing file.
-    $profileText = $profileText.Replace($dsExpertLine, ('    expert-profile: "' + $expertPath.Replace('\', '/') + '"'))
+    $profileText = $profileText.Replace($recording.Line, (($recording.Line -replace 'expert-profile:.*$', '') + 'expert-profile: "' + $recording.Path.Replace('\', '/') + '"'))
   }
   Add-Note "the YAML the service runs: a copy of the profile $yaml. Edit this copy and reload (docs/SERVICE.md in the ZIP) to change a model"
   Add-ReplaceFile $svcYaml $profileText '<the profile below>' $profileText
@@ -2524,7 +2594,7 @@ if ($Install) {
     Add-Note "the service's environment (not secret: readable by local users)"
     Add-Ps "Set-ItemProperty -LiteralPath $(Quote-Ps $regKey) -Name Environment -Type MultiString -Value @($shownEnv)" {
       param($d) Set-ItemProperty -LiteralPath $d.Key -Name Environment -Type MultiString -Value $d.Env
-    } @{ Key = $regKey; Env = [string[]]$svcEnv.ToArray() }
+    } @{ Key = $regKey; Env = [string[]]$svcEnv }
   }
   Add-Native $scExe "qfailure $Name"
 
@@ -2588,7 +2658,9 @@ if ($estimating) {
     # retained before the wait. A missing exit code would turn a refusal into exit 0.
     try { $null = $child.Handle } catch { }  # still wait for a child that exited immediately
   } finally { Restore-RunEnv }
-  if (-not $child.WaitForExit(90000)) {
+  # On first use Windows can spend over two minutes loading the packaged
+  # plugins. Keep the companion, browser and native walkthrough waits longer.
+  if (-not $child.WaitForExit(240000)) {
     Write-Host "serve: GPU memory estimation timed out; requesting Ctrl-Break (PID $($child.Id))."
     try {
       & (Join-Path $PSScriptRoot 'tools\stop-server.ps1') -ProcessId $child.Id -Exe $exePath -WaitS 15
@@ -2653,30 +2725,6 @@ if ($Background) {
   $self = (Get-Process -Id $PID).Path
   $bgScript = Join-Path $tools 'serve-bg.ps1'
 }
-# Brilliance Runtime is built into every engine. For a supported PPC
-# layout, launch its HIP-free supervisor. The supervisor rechecks the
-# locked profile, plugin inventory and worker identity before loading.
-$runtimeView = $null
-if ($packageEngine -and -not $Cpu -and -not $activation.Reason -and
-    -not $env:RADIANCE_HOME -and -not $envSet.ContainsKey('RADIANCE_HOME') -and
-    ($Ppc -or ($lines -match 'process-per-card'))) {
-  $runtimeView = Get-ServerView
-  if (-not $runtimeView.Ok) { throw "Brilliance Runtime profile check failed. $($runtimeView.Out)" }
-  if (($runtimeView.Out -split "\r?\n") -ccontains 'brilliance-runtime: bound-ppc') {
-    if ($env:BRL_BRT_PPC_BOUND -or $env:BRL_BRT_PPC_GENERATION -or $env:BRL_BRT_RANK_RUNTIME) {
-      throw 'Cannot start a supervisor with inherited rank settings.'
-    }
-    $bin = Join-Path $PSScriptRoot 'runtime\brt'
-    $exe = Join-Path $bin 'radiance.exe'
-    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
-      throw 'Brilliance Runtime supervisor missing. Re-extract the complete package.'
-    }
-    $serverEnv['BRL_BRT_PPC_BOUND'] = '1'
-    $serverEnv['RADIANCE_HOME'] = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'share\radiance')).Path
-    foreach ($n in 'RADIANCE_HOME','BRL_BRT_PPC_BOUND') { $serverFrom[$n] = 'Brilliance Runtime' }
-    $reloadHint = 'Brilliance Runtime checks each rank. Stop and restart to change this profile.'
-  }
-}
 if ($WhatIf) {
   Write-Host "serve: -WhatIf: nothing was started. A start would set, for radiance only:"
   if ($mask) { Write-Host "     HIP_VISIBLE_DEVICES=$mask" }
@@ -2687,7 +2735,7 @@ if ($WhatIf) {
   if ($Background) { Write-Host "     $(Quote-Arg $self) -NoProfile -ExecutionPolicy Bypass -File $(Quote-Arg $bgScript) -Bin $(Quote-Arg $bin) -Config $(Quote-Arg $yaml) -Log $(Quote-Arg $Log) -Append" }
   else { Write-Host "     $(Quote-Arg $exe) --config $(Quote-Arg $yaml)" }
   # What radiance's own reader makes of the profile with those values (radiance --check).
-  $view = if ($runtimeView) { $runtimeView } else { Get-ServerView }
+  $view = Get-ServerView
   if (-not $view.Ok) {
     Write-Host "  radiance refuses the profile as it would start:"
     $view.Out -split "`n" | ForEach-Object { Write-Host "       | $_" }

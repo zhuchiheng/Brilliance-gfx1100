@@ -289,12 +289,22 @@ int ref_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadStream s) {
         bias_t.shape[0] = ne;
         bias_t.stride[0] = 1;
     }
+    const int64_t logit_bias = p_int(a, "logit_bias", 0);
     const RadTensor st[] = { lg, bias_t, ids, ew };
-    const RadParam  sp[] = { RAD_INT("n_expert", ne), RAD_INT("top_k", k),
-                             RAD_INT("norm", norm), RAD_F64("route_scale", (double)scale),
-                             RAD_STR("dtype", "f32") };
-    const RadArgs   sa{ st, 4, sp, 5, nullptr, 0, nullptr, a->rank, a->world_size };
-    const int rc = ref_router_sigmoid_topk(&sa, s);
+    int rc = RAD_OK;
+    if (logit_bias) {
+        const RadParam sp[] = { RAD_INT("n_expert", ne), RAD_INT("top_k", k),
+                                RAD_INT("norm", norm), RAD_F64("route_scale", (double)scale),
+                                RAD_STR("score", "sigmoid_logit"), RAD_STR("dtype", "f32") };
+        const RadArgs  sa{ st, 4, sp, 6, nullptr, 0, nullptr, a->rank, a->world_size };
+        rc = ref_router_scored_topk(&sa, s);
+    } else {
+        const RadParam sp[] = { RAD_INT("n_expert", ne), RAD_INT("top_k", k),
+                                RAD_INT("norm", norm), RAD_F64("route_scale", (double)scale),
+                                RAD_STR("dtype", "f32") };
+        const RadArgs  sa{ st, 4, sp, 5, nullptr, 0, nullptr, a->rank, a->world_size };
+        rc = ref_router_sigmoid_topk(&sa, s);
+    }
     if (rc != RAD_OK) return rc;
 
     const RadTensor sc_t[] = { ids, sorted, off, cnt };
@@ -928,8 +938,16 @@ static int moe_gemm_w4_impl(const RadArgs* a, bool w4a4) {
         const int64_t cls = e & 1, e2 = e >> 1;
         const uint8_t*  wt  = cls ? wop  : wp;
         const uint16_t* wst = cls ? wosp : wsp;
-        const int64_t wrow0 = (size_t)e2 * (size_t)N * w_ld / 2;
-        const int64_t wsrow0 = (size_t)e2 * (size_t)N * ws_ld;
+        int64_t wrow0 = (size_t)e2 * (size_t)N * w_ld / 2;
+        int64_t wsrow0 = (size_t)e2 * (size_t)N * ws_ld;
+        /* Hy4.1's E4M3 W4A8 graph passes RAD_WTAB arrays, while standalone fixtures
+         * can pass contiguous stacks. Resolve each projection's two planes independently. */
+        if (e4m3 && (!(cls ? WO : W)->stride[0] || !(cls ? WOS : WS)->stride[0])) {
+            wt = (const uint8_t*)expert_entry(cls ? WO : W, e2).data;
+            wst = (const uint16_t*)expert_entry(cls ? WOS : WS, e2).data;
+            if (!wt || !wst) return RAD_E_INVAL;
+            wrow0 = wsrow0 = 0;
+        }
         for (int64_t n = 0; n < N; ++n) {
             const uint8_t*  wrow = wt  + wrow0 + (size_t)n * w_ld / 2;
             const uint16_t* wsrow = wst + wsrow0 + (size_t)n * ws_ld;

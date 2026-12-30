@@ -34,6 +34,10 @@
 #if defined(_WIN32)
 #include "r4d_args.h"
 #include "r4d_ar_wide_host.h"
+#include "r4d_ar_pcn_host.h"
+#include "r4d_log.h"
+#include <atomic>
+#include <cstdlib>
 #endif
 #include "r4d_ar_ti8.h"
 #include "r4d_chain.h"
@@ -167,12 +171,48 @@ __device__ __forceinline__ void ar_mhc_pcn_row(
 }
 
 #if defined(_WIN32)
+// The checked words' LDS counterpart to arw_rehash_slots: one pinned-host load per word, kept in
+// the peer's LDS slice for the fold instead of a VRAM mirror (r4d_archk_keep/r4d_archk_moved).
+// The hash order and words are identical, including the usual all-peers fast path.
+__device__ __forceinline__ void pcn_rehash_lds(const int4* const (&sp)[ARW_NP],
+                                               int4* lds, int slice_words, int start, int end,
+                                               unsigned int mask, unsigned int (&h)[ARW_NP]) {
+    const int tid = threadIdx.x, nt = blockDim.x;
+    if (mask == 7u) {
+        for (int k = start + tid; k < end; k += nt) {
+            const int off = k - start;
+            const int4 a0 = sp[0][k], a1 = sp[1][k], a2 = sp[2][k];
+            lds[off] = a0;
+            lds[slice_words + off] = a1;
+            lds[2 * slice_words + off] = a2;
+            h[0] += r4d_archk_u4(a0, 4u * (unsigned)k);
+            h[1] += r4d_archk_u4(a1, 4u * (unsigned)k);
+            h[2] += r4d_archk_u4(a2, 4u * (unsigned)k);
+        }
+        return;
+    }
+#pragma unroll
+    for (int p = 0; p < ARW_NP; ++p) {
+        if (!(mask & (1u << p))) continue;
+        int4* const lp = lds + p * slice_words;
+        for (int k = start + tid; k < end; k += nt) {
+            const int4 a = sp[p][k];
+            lp[k - start] = a;
+            h[p] += r4d_archk_u4(a, 4u * (unsigned)k);
+        }
+    }
+}
+
 // The Windows host twin always exchanges whole rows in one shot. The same [start,end)
 // covers the push, recheck, resend and fold, even when the block cap is below M.
 // Keep x unreduced until the exchange has finished serving this block's requests.
+// LDS=true caches the pushed local words and the checked peer words in `lds` (four slices of
+// `slice_words` int4); LDS=false keeps the VRAM mirror of the default path.
+template <bool LDS>
 __device__ __forceinline__ void pcn_host_exchange(const ArwArgs& A, bool resend,
                                                   const int4* x, int start, int end,
-                                                  unsigned int hs, unsigned int slot) {
+                                                  unsigned int hs, unsigned int slot,
+                                                  int4* lds, int slice_words) {
     constexpr int WS = ARW_WS, NP = ARW_NP;
     constexpr unsigned int OP = R4D_AR_OP_W_PCN;
     const int b = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
@@ -190,6 +230,7 @@ __device__ __forceinline__ void pcn_host_exchange(const ArwArgs& A, bool resend,
     unsigned int sum = 0u;
     for (int k = start + tid; k < end; k += nt) {
         const int4 v = x[k];
+        if constexpr (LDS) lds[3 * slice_words + (k - start)] = v;
 #pragma unroll
         for (int p = 0; p < NP; ++p) {
             if (A.iw) r4d_arw_inj_put(ij, p, dst[p], k, v, msg);
@@ -201,7 +242,8 @@ __device__ __forceinline__ void pcn_host_exchange(const ArwArgs& A, bool resend,
     unsigned int saved[NP];
     r4d_arw_put_t<WS, NP>(A.peers, b, A.rank, 0u, slot, hashes, hs, saved);
     auto rehash = [&](unsigned int mask, unsigned int (&h)[NP]) {
-        arw_rehash_slots(src, A.md, start, end, mask, h);
+        if constexpr (LDS) pcn_rehash_lds(src, lds, slice_words, start, end, mask, h);
+        else arw_rehash_slots(src, A.md, start, end, mask, h);
     };
     if (!resend) {
         r4d_arw_handshake<WS, NP>(A.peers, A.my_flags, b, A.rank, hs, A.drain, A.acq,
@@ -228,7 +270,7 @@ __device__ __forceinline__ void pcn_host_exchange(const ArwArgs& A, bool resend,
                                     r4d_arw_injx_none(start, end));
 }
 
-template <bool WF32, uint32_t THR, int HCM>
+template <bool WF32, uint32_t THR, int HCM, bool LDS = false>
 __global__ __launch_bounds__(THR) void ar_mhc_pcn_host_kernel(
     ArwArgs A, bool resend, uint16_t* x, const uint16_t* h, long long hp,
     const float* post, long long ptp, const float* comb, long long cbp, uint16_t* out,
@@ -240,31 +282,50 @@ __global__ __launch_bounds__(THR) void ar_mhc_pcn_host_kernel(
     __shared__ unsigned int seq, slot;
     const int b = blockIdx.x, nb = gridDim.x, wpr = (int)(n >> 3);
     const int r0 = b * M / nb, r1 = (b + 1) * M / nb;
+    const int slice_words = ((M + nb - 1) / nb) * wpr;
+    int4* const lds = reinterpret_cast<int4*>(x_lds);
     r4d_ar_seq_take(A.seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, seq, slot);
-    pcn_host_exchange(A, resend, (const int4*)x, r0 * wpr, r1 * wpr, 2u * seq, slot);
+    pcn_host_exchange<LDS>(A, resend, (const int4*)x, r0 * wpr, r1 * wpr, 2u * seq, slot,
+                           lds, slice_words);
 
     // Do not fold a failed check's last copy. Only this block exits. The others
     // still serve their peers, and the engine observes the sticky fault via W1.
+    // The barrier also publishes the LDS slices (including r4d_arw_exchange's last try).
     __shared__ unsigned int failed;
     if (threadIdx.x == 0) failed = r4d_arw_faulted(A.my_flags, ARW_WS, R4D_AR_WIDE_MAX_BLOCKS);
     __syncthreads();
     if (failed) return;
 
-    // Peer operands come exclusively from the VRAM mirror populated by the check.
+    // Peer operands ascend by global rank. LDS: the four slices (three checked peers plus the
+    // pushed local `x`), addressed by the block-local word index i - r0*wpr; default: the VRAM
+    // mirror populated by the check plus `x` for this rank.
     const int4* src[ARW_WS];
 #pragma unroll
-    for (int r = 0; r < ARW_WS; ++r)
-        src[r] = r == A.rank ? (const int4*)x : r4d_archk_moved(arw_slot(A, slot, r), A.md);
+    for (int r = 0; r < ARW_WS; ++r) {
+        if constexpr (LDS) {
+            if (r == A.rank) src[r] = lds + 3 * slice_words;
+            else {
+                const int p = r < A.rank ? r : r - 1;
+                src[r] = lds + p * slice_words;
+            }
+        } else {
+            src[r] = r == A.rank ? (const int4*)x : r4d_archk_moved(arw_slot(A, slot, r), A.md);
+        }
+    }
+    const int start = r0 * wpr;
     for (int row = r0; row < r1; ++row) {
         for (int k = (int)threadIdx.x; k < wpr; k += (int)THR) {
             const int i = row * wpr + k;
-            const int4 v = pcn_fold_word8<ARW_WS>(src, i);
+            const int li = i - start;
+            const int4 v = pcn_fold_word8<ARW_WS>(src, LDS ? li : i);
             ((int4*)x)[i] = v;
-            ((int4*)x_lds)[k] = v;
+            if constexpr (LDS) ((int4*)src[A.rank])[li] = v;
+            else ((int4*)x_lds)[k] = v;
         }
         lds_barrier();
         ar_mhc_pcn_row<WF32, THR, HCM>(
-            x_lds, h + row * hp, post + row * ptp, comb + row * cbp, out + row * op,
+            LDS ? reinterpret_cast<const uint16_t*>(src[A.rank] + (row - r0) * wpr) : x_lds,
+            h + row * hp, post + row * ptp, comb + row * cbp, out + row * op,
             pre + row * pp, pst, xc + (size_t)row * xc_ld, w, y + (size_t)row * y_ld,
             n, hc, eps, wadd, mult, lds_sum);
         if (row + 1 < r1) __syncthreads();
@@ -672,6 +733,47 @@ __global__ __launch_bounds__(512) void r4dchain_ar_mhc_pcn_ti8(
 }  // namespace
 
 #if defined(_WIN32)
+static bool pcn_host_lds_on() {
+    static std::atomic<int> g{-1};
+    int v = g.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const bool on = r4d_pcn_host::env_enabled(std::getenv("BRILLIANCE_PCN_HOST_LDS"));
+        v = on ? 1 : 0;
+        int want = -1;
+        if (g.compare_exchange_strong(want, v)) {
+            r4d_log(2, "r4d: BRILLIANCE_PCN_HOST_LDS=%s: %s", on ? "on" : "off",
+                    on ? "the PCN host twin caches checked words in LDS"
+                       : "the PCN host twin uses the VRAM mirror");
+        } else {
+            v = g.load(std::memory_order_relaxed);
+        }
+    }
+    return v != 0;
+}
+
+// One line on the first launch and, separately, one on the first launch that actually selects
+// the LDS path (a prefill can come first and fall back). Steady state is a single relaxed load.
+static void pcn_host_lds_diag(int M, int n, int nb, bool on, bool lds, size_t dyn) {
+    static std::atomic<unsigned> g_seen{0};
+    unsigned cur = g_seen.load(std::memory_order_relaxed);
+    unsigned bits;
+    do {
+        bits = (!(cur & 1u) ? 1u : 0u) | (lds && !(cur & 2u) ? 2u : 0u);
+        if (!bits) return;
+    } while (!g_seen.compare_exchange_weak(cur, cur | bits, std::memory_order_relaxed));
+    const int rows = r4d_pcn_host::rows_max(M, nb);
+    if (bits & 1u)
+        r4d_log(2, "r4d: pcn host twin first launch: M=%d n=%d nb=%d rows_max=%d dyn=%zu B, "
+                   "BRILLIANCE_PCN_HOST_LDS=%s -> %s",
+                M, n, nb, rows, dyn, on ? "on" : "off",
+                lds ? "LDS-cached exchange" : (on ? "VRAM mirror (shape exceeds LDS cap)"
+                                                  : "VRAM mirror"));
+    if (bits & 2u)
+        r4d_log(2, "r4d: pcn host twin first LDS activation: M=%d n=%d nb=%d rows_max=%d "
+                   "dyn=%zu B (4 slices of %d int4 words)",
+                M, n, nb, rows, dyn, rows * (n >> 3));
+}
+
 // The entry shim validated all nine operands and the W1 instance. Host slots can
 // be registered views, so use the instance's capacities as in r4d_arw_oneshot.
 int arw_mhc_pcn(const ArwArgs& A, bool resend, const RadArgs* a, RadStream stream,
@@ -681,11 +783,16 @@ int arw_mhc_pcn(const ArwArgs& A, bool resend, const RadArgs* a, RadStream strea
     if (M < 1 || M > 96 || nb < 1 || nb > M || nb > R4D_AR_WIDE_MAX_BLOCKS)
         return RAD_E_SHAPE;
     const int thr = r4d_act_threads(M, n);
+    const bool on = pcn_host_lds_on();
+    const bool lds = on && r4d_pcn_host::lds_fits(M, n, nb);
+    const size_t dyn = lds ? r4d_pcn_host::lds_bytes(M, n, nb)
+                           : (size_t)n * sizeof(uint16_t);
+    pcn_host_lds_diag(M, n, nb, on, lds, dyn);
     const float eps = (float)r4d_getf(a, "eps", 1e-6), wadd = (float)r4d_getf(a, "wadd", 0.0);
     const float mult = (float)r4d_getf(a, "mult", 1.0);
-#define PCN_HOST_L(WF, T, HM)                                                                      \
-    hipLaunchKernelGGL((ar_mhc_pcn_host_kernel<WF, T, HM>), dim3(nb), dim3(T),                    \
-                       (size_t)n * sizeof(uint16_t), (hipStream_t)stream, A, resend,              \
+#define PCN_HOST_L(WF, T, HM, LD)                                                                  \
+    hipLaunchKernelGGL((ar_mhc_pcn_host_kernel<WF, T, HM, LD>), dim3(nb), dim3(T), dyn,            \
+                       (hipStream_t)stream, A, resend,                                            \
                        (uint16_t*)t[0].data, (const uint16_t*)t[1].data, (long long)t[1].stride[0],\
                        (const float*)t[2].data, (long long)t[2].stride[0],                        \
                        (const float*)t[3].data, (long long)t[3].stride[0],                        \
@@ -693,15 +800,18 @@ int arw_mhc_pcn(const ArwArgs& A, bool resend, const RadArgs* a, RadStream strea
                        (const float*)t[5].data, (long long)t[5].stride[0], (long long)t[5].stride[1],\
                        (uint16_t*)t[6].data, (uint32_t)t[6].stride[0], (const void*)t[7].data,    \
                        (uint16_t*)t[8].data, (uint32_t)y_ld, M, (uint32_t)n, hc, eps, wadd, mult)
-#define PCN_HOST_T(WF, HM)                                                                         \
-    do { if (thr == 1024) PCN_HOST_L(WF, 1024, HM);                                                \
-         else if (thr == 512) PCN_HOST_L(WF, 512, HM);                                             \
-         else PCN_HOST_L(WF, 256, HM); } while (0)
+#define PCN_HOST_T(WF, HM, LD)                                                                     \
+    do { if (thr == 1024) PCN_HOST_L(WF, 1024, HM, LD);                                            \
+         else if (thr == 512) PCN_HOST_L(WF, 512, HM, LD);                                         \
+         else PCN_HOST_L(WF, 256, HM, LD); } while (0)
+#define PCN_HOST_H(WF, LD)                                                                         \
+    do { if (hc <= 4) PCN_HOST_T(WF, 4, LD); else PCN_HOST_T(WF, 8, LD); } while (0)
 #define PCN_HOST_W(WF)                                                                             \
-    do { if (hc <= 4) PCN_HOST_T(WF, 4); else PCN_HOST_T(WF, 8); } while (0)
+    do { if (lds) PCN_HOST_H(WF, true); else PCN_HOST_H(WF, false); } while (0)
     if (t[7].dtype == RAD_F32) PCN_HOST_W(true);
     else PCN_HOST_W(false);
 #undef PCN_HOST_W
+#undef PCN_HOST_H
 #undef PCN_HOST_T
 #undef PCN_HOST_L
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;

@@ -574,7 +574,9 @@ private:
     static constexpr size_t kMaxVisits    = 65536;
     static constexpr size_t kMaxRules     = 16384;
     static constexpr size_t kMaxRuleBytes = 16 * 1024 * 1024;
+    static constexpr size_t kMaxSchemaRecursion = 128;
     size_t _visit_count = 0;
+    size_t _visit_depth = 0;
     size_t _rule_bytes  = 0;
     bool   _budget_exceeded = false;
 
@@ -1334,6 +1336,19 @@ public:
         return true;
     }
 
+    static uint8_t types_of(const json & type) {
+        if (type.is_string()) return type_of_name(type.get_ref<const std::string &>());
+        if (!type.is_array()) return COMMON_SCHEMA_TYPE_NONE;
+        uint8_t types = COMMON_SCHEMA_TYPE_NONE;
+        for (const auto & entry : type) {
+            if (!entry.is_string()) return COMMON_SCHEMA_TYPE_NONE;
+            const uint8_t mask = type_of_name(entry.get_ref<const std::string &>());
+            if (mask == COMMON_SCHEMA_TYPE_NONE) return COMMON_SCHEMA_TYPE_NONE;
+            types |= mask;
+        }
+        return types;
+    }
+
     // RADIANCE: Some MCP tool schemas use `not: {type: "null"}` for non-null arguments.
     // This is unusual when the expected type is known. Support it with a sibling type or annotations.
     static std::optional<uint8_t> non_null_types(const json & schema) {
@@ -1344,18 +1359,6 @@ public:
             !only_schema_keys(schema, { "not", "type" })) {
             return std::nullopt;
         }
-        const auto types_of = [](const json & type) -> uint8_t {
-            if (type.is_string()) return type_of_name(type.get_ref<const std::string &>());
-            if (!type.is_array()) return COMMON_SCHEMA_TYPE_NONE;
-            uint8_t types = COMMON_SCHEMA_TYPE_NONE;
-            for (const auto & entry : type) {
-                if (!entry.is_string()) return COMMON_SCHEMA_TYPE_NONE;
-                const uint8_t mask = type_of_name(entry.get_ref<const std::string &>());
-                if (mask == COMMON_SCHEMA_TYPE_NONE) return COMMON_SCHEMA_TYPE_NONE;
-                types |= mask;
-            }
-            return types;
-        };
         if (types_of(negated["type"]) != COMMON_SCHEMA_TYPE_NULL) return std::nullopt;
         const uint8_t types = schema.contains("type") ? types_of(schema["type"]) : COMMON_SCHEMA_TYPE_ALL;
         if (types == COMMON_SCHEMA_TYPE_NONE) return std::nullopt;
@@ -1408,14 +1411,49 @@ public:
         return false;
     }
 
+    static bool impossible_not(const json & schema) {
+        return schema.contains("not") &&
+               (is_universal(schema["not"]) || non_null_types(schema) == COMMON_SCHEMA_TYPE_NONE);
+    }
+
+    // A literal true already supplies the one allowed match. Exclude every other
+    // alternative, even when several of them match the same type. A normal union
+    // would admit every value. Share the result with tagged tool argument binding.
+    static std::optional<uint8_t> true_one_of_types(const json & schema) {
+        if (!schema.contains("oneOf") || !schema["oneOf"].is_array()) return std::nullopt;
+        const auto & alts = schema["oneOf"];
+        const auto first = std::find(alts.begin(), alts.end(), json(true));
+        if (first == alts.end()) return std::nullopt;
+
+        uint8_t types = schema.contains("type") ? types_of(schema["type"]) : COMMON_SCHEMA_TYPE_ALL;
+        bool unsupported = !types || !only_schema_keys(schema, { "oneOf", "type" });
+        for (auto it = alts.begin(); it != alts.end(); ++it) {
+            if (it == first) continue;
+            // A second universal branch rules out every value regardless of branch order.
+            if (is_universal(*it)) return COMMON_SCHEMA_TYPE_NONE;
+            if (it->is_boolean() || impossible_not(*it)) continue;
+            const uint8_t excluded = it->contains("type") ? types_of((*it)["type"]) : COMMON_SCHEMA_TYPE_NONE;
+            if (!excluded || !only_schema_keys(*it, { "type" })) {
+                unsupported = true;
+                continue;
+            }
+            types &= ~excluded;
+        }
+        // The number primitive also admits integers, including spellings like 1.0.
+        if (unsupported || ((types & COMMON_SCHEMA_TYPE_NUMBER) && !(types & COMMON_SCHEMA_TYPE_INTEGER))) {
+            throw std::invalid_argument("Unsupported oneOf with true: cannot express this "
+                                        "complement as a union of JSON types");
+        }
+        return types;
+    }
+
     // RADIANCE: the schema no value satisfies. JSON Schema spells it `false`, and TypeBox's
     // Type.Never and Arktype's "never" export it as a `not` of the universal schema above, the
     // latter for an optional property no call may set. Such a `not` makes its whole schema
     // unsatisfiable whatever sits beside it. A null-only type with null excluded is also empty.
     static bool is_unsatisfiable(const json & schema) {
         if (schema.is_boolean()) return !schema.get<bool>();
-        if (!schema.is_object() || !schema.contains("not")) return false;
-        return is_universal(schema["not"]) || non_null_types(schema) == COMMON_SCHEMA_TYPE_NONE;
+        return impossible_not(schema) || true_one_of_types(schema) == COMMON_SCHEMA_TYPE_NONE;
     }
 
     static std::string _generate_constant_rule(const json & value) {
@@ -1427,6 +1465,15 @@ public:
             _fail_budget("exceeded schema visit limit");
             return "";
         }
+        if (_visit_depth >= kMaxSchemaRecursion) {
+            _fail_budget("exceeded schema recursion limit");
+            return "";
+        }
+        struct DepthGuard {
+            size_t & d;
+            DepthGuard(size_t & d_) : d(d_) { ++d; }
+            ~DepthGuard() { --d; }
+        } depth_guard(_visit_depth);
         json schema_type = schema.contains("type") ? schema["type"] : json();
         std::string schema_format = schema.contains("format") ? schema["format"].get<std::string>() : "";
         std::string rule_name = is_reserved_name(name) ? name + "-" : name.empty() ? "root" : name;
@@ -1440,20 +1487,43 @@ public:
             return "";
         }
 
-        if (schema.is_object() && schema.contains("not")) {
-            if (const auto types = non_null_types(schema)) {
-                std::vector<std::string> rules;
-                for (const auto & [type, mask] : JSON_TYPES) {
-                    if ((*types & mask) != mask) continue;
-                    if (mask == COMMON_SCHEMA_TYPE_INTEGER && (*types & COMMON_SCHEMA_TYPE_NUMBER)) continue;
-                    const std::string key(type);
-                    rules.push_back(_add_primitive(key, PRIMITIVE_RULES.at(key)));
-                }
-                return _add_rule(rule_name, string_join(rules, " | "));
+        // RADIANCE: a bare boolean `true` is valid JSON Schema for "any value". `false` is
+        // already handled as unsatisfiable above; `true` used to fall through to the
+        // "Unrecognized schema" error and reject the whole request.
+        if (schema.is_boolean()) {
+            return _add_rule(rule_name, _add_primitive("value", PRIMITIVE_RULES.at("value")));
+        }
+
+        if (const auto types = schema.contains("oneOf") ? true_one_of_types(schema) : non_null_types(schema)) {
+            std::vector<std::string> rules;
+            for (const auto & [type, mask] : JSON_TYPES) {
+                if ((*types & mask) != mask) continue;
+                if (mask == COMMON_SCHEMA_TYPE_INTEGER && (*types & COMMON_SCHEMA_TYPE_NUMBER)) continue;
+                const std::string key(type);
+                rules.push_back(_add_primitive(key, PRIMITIVE_RULES.at(key)));
             }
+            return _add_rule(rule_name, string_join(rules, " | "));
+        }
+        if (schema.is_object() && schema.contains("not")) {
             // Other negations need a grammar complement and must not fall through to a weaker rule.
             _errors.push_back("Unsupported schema keyword \"not\": this converter cannot "
                               "complement a grammar, and accepting the schema without it would "
+                              "silently drop the constraint");
+            return "";
+        }
+
+        /* GBNF cannot express uniqueness between repeated items. Refuse true when this schema is
+         * otherwise array-shaped; accepting it without the constraint would admit duplicates.
+         * Unconstrained pure-JSON tool parameters keep their existing path. */
+        const bool array_keyword = schema.contains("items") || schema.contains("prefixItems") ||
+                                   schema.contains("minItems") || schema.contains("maxItems") ||
+                                   schema.contains("contains");
+        const bool constrained_array = schema_type == "array" ||
+                                       (schema_type.is_null() && array_keyword);
+        if (constrained_array && schema.contains("uniqueItems") &&
+            schema["uniqueItems"].is_boolean() && schema["uniqueItems"].get<bool>()) {
+            _errors.push_back("Unsupported schema keyword \"uniqueItems\": this converter cannot "
+                              "enforce uniqueness, and accepting the schema without it would "
                               "silently drop the constraint");
             return "";
         }
@@ -1477,7 +1547,11 @@ public:
             std::vector<json> schema_types;
             std::unordered_set<std::string> seen_types;
             for (const auto & t : schema_type) {
-                std::string tk = t.dump();
+                if (!t.is_string() || type_of_name(t.get_ref<const std::string &>()) == COMMON_SCHEMA_TYPE_NONE) {
+                    _errors.push_back("Invalid type in schema \"type\" array: " + t.dump());
+                    return "";
+                }
+                const std::string & tk = t.get_ref<const std::string &>();
                 if (!seen_types.insert(tk).second) continue;
                 json schema_copy(schema);
                 schema_copy["type"] = t;
@@ -1523,7 +1597,15 @@ public:
             std::map<std::string, size_t> enum_values;
             const std::string& hybrid_name = name;
             std::unordered_set<std::string> active_refs;
-            std::function<void(const json &, bool)> add_component = [&](const json & comp_schema, bool is_required) {
+            std::function<void(const json &, bool, size_t)> add_component = [&](const json & comp_schema, bool is_required, size_t depth) {
+                if (_budget_exceeded || ++_visit_count > kMaxVisits) {
+                    _fail_budget("exceeded schema visit limit");
+                    return;
+                }
+                if (depth >= kMaxSchemaRecursion) {
+                    _fail_budget("exceeded schema recursion limit in allOf");
+                    return;
+                }
                 if (comp_schema.contains("$ref")) {
                     if (!comp_schema["$ref"].is_string()) {
                         _errors.push_back("allOf $ref must be a string");
@@ -1536,7 +1618,7 @@ public:
                     }
                     auto it = _refs.find(ref_key);
                     if (it != _refs.end()) {
-                        add_component(it->second, is_required);
+                        add_component(it->second, is_required, depth + 1);
                     } else {
                         _errors.push_back("Unresolved $ref in allOf: " + ref_key);
                     }
@@ -1563,10 +1645,10 @@ public:
             for (const auto & t : schema["allOf"]) {
                 if (t.contains("anyOf")) {
                     for (const auto & tt : t["anyOf"]) {
-                        add_component(tt, false);
+                        add_component(tt, false, 0);
                     }
                 } else {
-                    add_component(t, true);
+                    add_component(t, true, 0);
                 }
             }
             if (!enum_values.empty()) {
@@ -1793,8 +1875,9 @@ uint8_t common_schema_info::allowed_types(const rad::Json & schema) const {
     std::unordered_set<std::string> visited_refs;
     size_t visits = 0;
     constexpr size_t kMaxTypeVisits = 4096;
-    std::function<type_res(const json &)> check = [&](const json & s) -> type_res {
-        if (++visits > kMaxTypeVisits) {
+    constexpr size_t kMaxTypeDepth = 128;
+    std::function<type_res(const json &, size_t)> check = [&](const json & s, size_t depth) -> type_res {
+        if (++visits > kMaxTypeVisits || depth >= kMaxTypeDepth) {
             return { COMMON_SCHEMA_TYPE_ALL, COMMON_SCHEMA_TYPE_NONE, true };
         }
         if (s.is_boolean()) {
@@ -1804,6 +1887,9 @@ uint8_t common_schema_info::allowed_types(const rad::Json & schema) const {
         }
         if (!s.is_object() || common_schema_converter::is_unsatisfiable(s)) {
             return { COMMON_SCHEMA_TYPE_NONE, COMMON_SCHEMA_TYPE_NONE, true };
+        }
+        if (const auto types = common_schema_converter::true_one_of_types(s)) {
+            return { *types, COMMON_SCHEMA_TYPE_NONE, true };
         }
         if (const auto types = common_schema_converter::non_null_types(s)) {
             return { *types, COMMON_SCHEMA_TYPE_NONE, true };
@@ -1823,7 +1909,7 @@ uint8_t common_schema_info::allowed_types(const rad::Json & schema) const {
                 return { COMMON_SCHEMA_TYPE_NONE, COMMON_SCHEMA_TYPE_NONE, true };
             }
             visited_refs.insert(ref);
-            const type_res r = check(it->second);
+            const type_res r = check(it->second, depth + 1);
             visited_refs.erase(ref);
             mask &= r.mask;
             hint |= r.hint;
@@ -1850,7 +1936,7 @@ uint8_t common_schema_info::allowed_types(const rad::Json & schema) const {
         if (s.contains("oneOf") && s["oneOf"].is_array()) {
             uint8_t um = COMMON_SCHEMA_TYPE_NONE;
             for (const auto & alt : s["oneOf"]) {
-                um |= resolve(check(alt));
+                um |= resolve(check(alt, depth + 1));
             }
             mask &= um;
             explicit_type = true;
@@ -1859,7 +1945,7 @@ uint8_t common_schema_info::allowed_types(const rad::Json & schema) const {
         if (s.contains("anyOf") && s["anyOf"].is_array()) {
             uint8_t um = COMMON_SCHEMA_TYPE_NONE;
             for (const auto & alt : s["anyOf"]) {
-                um |= resolve(check(alt));
+                um |= resolve(check(alt, depth + 1));
             }
             mask &= um;
             explicit_type = true;
@@ -1871,7 +1957,7 @@ uint8_t common_schema_info::allowed_types(const rad::Json & schema) const {
         // type when nothing sets an explicit one.
         if (s.contains("allOf") && s["allOf"].is_array()) {
             for (const auto & comp : s["allOf"]) {
-                const type_res r = check(comp);
+                const type_res r = check(comp, depth + 1);
                 mask &= r.mask;
                 hint |= r.hint;
                 explicit_type |= r.explicit_type;
@@ -1918,7 +2004,7 @@ uint8_t common_schema_info::allowed_types(const rad::Json & schema) const {
         return { mask, hint, explicit_type };
     };
 
-    return resolve(check(schema));
+    return resolve(check(schema, 0));
 }
 
 // RADIANCE: unused, kept for upstream ports -- use allowed_types() instead.
