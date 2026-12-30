@@ -82,6 +82,66 @@ static __device__ __forceinline__ qsa3_frag_t qsa3_frag_row(const uint16_t * row
 static __device__ __forceinline__ uint16_t qsa3_f2h(const float f) { return __builtin_bit_cast(uint16_t, (_Float16) f); }
 static __device__ __forceinline__ float qsa3_h2f(const uint16_t h) { return (float) __builtin_bit_cast(_Float16, h); }
 
+/* ---- gate-fuse (milestone 2) epilogue helpers -----------------------------------------------
+ * Local copies of the ghq row's device helpers -- r3d_attn_decode_h256.hip's r3dh_gq_gate (:869),
+ * rad_gpu_fwht_part<8,16> (kernelcommon/rad_gpu_fwht_gfx11.h) and r3dh_q8.h's q8_pack4<true> --
+ * reimplemented here because this standalone unit includes neither the r3dh_* nor r3d_common
+ * families (:31).  Bit-identical to the ghq epilogue: the bf16 round-to-nearest-even is
+ * r3dh_common.h's f32_to_bf16, the Hadamard's cross-lane exchange is __shfl_xor (r3dh_q8.h:47-49
+ * documents it as bit-identical to r3dh_fwht.h's DPP butterflies), and the int8 codes are
+ * q8_pack4<true>'s clamp-to-+-127 round-to-nearest.  The Hadamard here is the width-128 form over
+ * VPL=8 values/lane across LPG=16 adjacent lanes -- one 128-column scale group per 16-lane half of
+ * the wave, exactly kHaloGqGroup=128 (r3d_attn_decode_h256.hip:867). */
+static __device__ __forceinline__ uint16_t qsa3_f32_to_bf16(const float f) {
+    const uint32_t u = __float_as_uint(f);
+    return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+static __device__ __forceinline__ float qsa3_bf16_to_f32(const uint16_t h) {
+    return __int_as_float((int32_t)((uint32_t)h << 16));
+}
+/* sigmoid(gate) * x with both operands bf16 and the product rounded to bf16: r3dh_gq_gate verbatim. */
+static __device__ __forceinline__ uint16_t qsa3_gq_gate(const uint16_t gb, const uint16_t xb) {
+    const float    gv = qsa3_bf16_to_f32(gb);
+    const uint16_t ab = qsa3_f32_to_bf16(1.0f / (1.0f + expf(-gv)));
+    return qsa3_f32_to_bf16(qsa3_bf16_to_f32(ab) * qsa3_bf16_to_f32(xb));
+}
+/* One Hadamard butterfly stage across the lanes a mask selects (rad_gpu_fwht_xstage). */
+template <int VPL, int MASK>
+static __device__ __forceinline__ void qsa3_fwht_xstage(float* v, int lane) {
+    const unsigned int sm = (lane & MASK) ? 0x80000000u : 0u;
+#pragma unroll
+    for (int j = 0; j < VPL; ++j) {
+        const float o = __shfl_xor(v[j], MASK, 32);
+        v[j] = __int_as_float(__float_as_uint(v[j]) ^ sm) + o;
+    }
+}
+/* The width-(VPL*LPG) Hadamard of a block VPL contiguous values/lane over LPG adjacent lanes
+ * (rad_gpu_fwht_part).  In-lane stages by ascending stride, then one cross-lane stage per power of
+ * two below LPG; a butterfly's two results do not depend on the lane that holds an index, so any
+ * (VPL, LPG) with the same product gives the same bits. */
+template <int VPL, int LPG>
+static __device__ __forceinline__ void qsa3_fwht_part(float* v, int lane) {
+#pragma unroll
+    for (int h = 1; h < VPL; h <<= 1)
+#pragma unroll
+        for (int j = 0; j < VPL; ++j)
+            if ((j & h) == 0) { const float a = v[j], b = v[j + h]; v[j] = a + b; v[j + h] = a - b; }
+    if constexpr (LPG > 1)  qsa3_fwht_xstage<VPL, 1>(v, lane);
+    if constexpr (LPG > 2)  qsa3_fwht_xstage<VPL, 2>(v, lane);
+    if constexpr (LPG > 4)  qsa3_fwht_xstage<VPL, 4>(v, lane);
+    if constexpr (LPG > 8)  qsa3_fwht_xstage<VPL, 8>(v, lane);
+    if constexpr (LPG > 16) qsa3_fwht_xstage<VPL, 16>(v, lane);
+}
+/* Four values times `inv` as four int8 codes in one dword, value 0 in the low byte: q8_pack4<true>. */
+static __device__ __forceinline__ uint32_t qsa3_q8_pack4(float a, float b, float c, float d, float inv) {
+    const int ia = (int)rintf(fminf(fmaxf(a * inv, -127.0f), 127.0f));
+    const int ib = (int)rintf(fminf(fmaxf(b * inv, -127.0f), 127.0f));
+    const int ic = (int)rintf(fminf(fmaxf(c * inv, -127.0f), 127.0f));
+    const int id = (int)rintf(fminf(fmaxf(d * inv, -127.0f), 127.0f));
+    return ((uint32_t)ia & 0xFFu) | (((uint32_t)ib & 0xFFu) << 8) |
+           (((uint32_t)ic & 0xFFu) << 16) | (((uint32_t)id & 0xFFu) << 24);
+}
+
 // Portable WMMA dispatch: gfx12 renamed the builtin and uses the 8-half fragment above; gfx11 keeps
 // the first-gen builtin and its 16-half fragment.  The entry is gated to RDNA3 (libr3d is gfx11
 // only; fattn-qsa3.cu gated to RDNA3_0/RDNA3_5/RDNA4), so only the matching arm is ever launched.
@@ -521,7 +581,11 @@ static __global__ __launch_bounds__(256) void qsa3_pack_values_q5_1_kernel(
 
 struct qsa3_layout {
     size_t q1, q2, o1, o2, m1;
+    size_t gq1, gq2;                 /* gate  [n_q, nh, 256] bf16: head/query pitch in ELEMENTS   */
+    size_t q81, q82;                 /* q8    [n_q, nh, 256] i8:   head/query pitch in ELEMENTS   */
+    size_t sc1, sc2;                 /* q8_scale [n_q, nh, 2] f32: head/query pitch in ELEMENTS   */
     int nk, n_q, gqa, cap;
+    int fuse;                        /* 1 = gate-fuse epilogue (gated out + q8/q8_scale); 0 = F32 O/li */
     float scale;
 };
 
@@ -530,7 +594,9 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
         const float * __restrict__ q, const uint16_t * __restrict__ pk, const uint16_t * __restrict__ pv,
         const uint16_t * __restrict__ mask,
         const uint32_t * __restrict__ ublk, const uint16_t * __restrict__ umask,
-        const int * __restrict__ ucount, float * __restrict__ out, const qsa3_layout s) {
+        const int * __restrict__ ucount, float * __restrict__ out,
+        const uint16_t * __restrict__ gate, uint8_t * __restrict__ q8, float * __restrict__ q8_scale,
+        const qsa3_layout s) {
     constexpr int NROWS  = QSA3_G * HQ;
     constexpr int NTILES = NROWS / 16;
     static_assert(NROWS % 16 == 0 && NTILES >= 2 && NTILES <= 8, "QSA3_G * HQ must be 32..128 in steps of 16");
@@ -541,6 +607,10 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
     __shared__ uint4  ptile[NTILES][32];
     __shared__ float  alpha_s[NROWS];
     __shared__ float  l_s[NROWS];
+    /* The gate-fuse gather: one tile's 16 output rows at their full 256-dim width, bf16, so a single
+     * wave can own a whole row and run the ghq width-128 Hadamard + int8 quantiser on it.  Only read
+     * when s.fuse; the !fuse path keeps using `part` as its F32 staging (ostage) exactly as before. */
+    __shared__ uint16_t gfull[16][256];
 
     const size_t nblk = (size_t) s.nk / 4;
     const uint16_t * pkg = pk + (size_t) kvh * nblk * 1024;
@@ -764,34 +834,99 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
 
     if (w < NTILES && hi == 0) { l_s[own_row] = l; }
     __syncthreads();
-    // GATE-FUSE (Option A, milestone 2): the output stage below is the planned epilogue's host.
-    // Today it stages O/li as F32 per tile in LDS and writes it coalesced (16-byte float4 stores)
-    // to `out` -- F32, NO gate.  Milestone 2 replaces the `O/li` write with the gated quantiser:
-    // sigmoid(gate) * (O/li) -> rotate -> q8_rot int8 codes + one f32 scale per 128 columns,
-    // mirroring attn_paged_gate_had_quant's epilogue (the ghq rows in r3d_rows.cpp); `out` then
-    // becomes the int8 code plane and a scale plane rides alongside.  The gate operand does not
-    // exist yet -- milestone 1 keeps the port as-is so the row compiles and selftests.
-    // output: per tile, stage [16 rows x 32 dims] F32 per wave in LDS (2 KB), then coalesced 16-byte row stores
-    float * ostage = reinterpret_cast<float *>(&part[0][0][0]) + w * (16 * 32);
+    // GATE-FUSE (Option A, milestone 2): two arms, picked by s.fuse -- the launcher sets it from the
+    // gate operand's presence and RADIANCE_QSA3_GATE (=0 forces the F32 arm for the A/B).  Both arms
+    // write `out`; the fuse arm additionally writes the int8 codes (q8) and their f32 scales
+    // (q8_scale), mirroring attn_paged_gate_had_quant's epilogue (r3d_attn_decode_h256.hip:844-958).
+    if (s.fuse) {
+        // Phase 1: stage this tile's 16 rows at their full 256-dim width into gfull as the gated bf16
+        // product sigmoid(gate) * (O/li).  Each wave stores its own 32-dim slice (fdim = 32*w + d), so
+        // gfull[row][0..255] is the whole row once all eight waves have stored; xb = bf16(O/li) is the
+        // product's x operand exactly as ghq's merge hands over a bf16 row.
+        // Phase 2: one wave owns two whole rows (16 rows / 8 waves) and runs the ghq epilogue on each
+        // -- width-128 Hadamard, group absmax over the 16-lane group, scale = absmax/127 (1 at zero),
+        // int8 codes -- writing q8 / q8_scale and the UNROTATED product to `out`.
+        constexpr int DPL = 8;                       // dims a lane owns in phase 2 (32 lanes * 8 = 256)
+        constexpr int LPG = 128 / DPL;               // 16 lanes per 128-column scale group (kHaloGqGroup)
 #pragma unroll
-    for (int i = 0; i < NTILES; ++i) {
-        const float li = l_s[16*i + r];
+        for (int i = 0; i < NTILES; ++i) {
+            const float li_r = l_s[16*i + r];        // the row's softmax denominator (r = lane & 15)
 #pragma unroll
-        for (int t = 0; t < 2; ++t)
+            for (int t = 0; t < 2; ++t)
 #pragma unroll
-            for (int e = 0; e < 8; ++e) { ostage[r * 32 + 16*t + QSA3_ACC_M(e, hi)] = li > 0.f ? O[i][t][e] / li : 0.f; }
-        __syncthreads();
+                for (int e = 0; e < 8; ++e) {
+                    const int d    = 16*t + QSA3_ACC_M(e, hi);        // dim within this wave's 32-dim slice
+                    const int fdim = 32*w + d;                        // dim within the full 256-wide row
+                    const uint16_t xb = qsa3_f32_to_bf16(li_r > 0.f ? O[i][t][e] / li_r : 0.f);
+                    const int row = 16*i + r, qi = row / HQ, h = row - HQ*qi;
+                    const int query = QSA3_G * g + qi;
+                    uint16_t prod = xb;
+                    if (query < s.n_q) {
+                        const int head = kvh * s.gqa + h;
+                        prod = qsa3_gq_gate(gate[(size_t) query * s.gq2 + (size_t) head * s.gq1 + fdim], xb);
+                    }
+                    gfull[r][fdim] = prod;
+                }
+            __syncthreads();
+            // phase 2: wave w owns rows w and w+8 of the tile (query/head are wave-uniform, so the
+            // shfl butterflies below stay warp-consistent and the skip is taken by all lanes together).
+            for (int rr2 = w; rr2 < 16; rr2 += 8) {
+                const int row = 16*i + rr2, qi = row / HQ, h = row - HQ*qi;
+                const int query = QSA3_G * g + qi;
+                if (query >= s.n_q) continue;
+                const int head = kvh * s.gqa + h;
+                float v[DPL];
+                uint16_t xb[DPL];
 #pragma unroll
-        for (int c = 0; c < 4; ++c) {
-            const int rr = 4*c + (lane >> 3), dq = 4 * (lane & 7);
-            const int row = 16*i + rr, qi = row / HQ, h = row - HQ*qi;
-            const int query = QSA3_G * g + qi;
-            if (query < s.n_q) {
-                float * dst = reinterpret_cast<float *>(reinterpret_cast<char *>(out) + (size_t) query * s.o2 + (size_t) (kvh * s.gqa + h) * s.o1) + 32*w + dq;
-                *reinterpret_cast<float4 *>(dst) = *reinterpret_cast<const float4 *>(ostage + rr * 32 + dq);
+                for (int j = 0; j < DPL; ++j) { xb[j] = gfull[rr2][lane * DPL + j]; v[j] = qsa3_bf16_to_f32(xb[j]); }
+                qsa3_fwht_part<DPL, LPG>(v, lane);                   // the width-128 Hadamard, per 16-lane group
+                float m = 0.f;
+#pragma unroll
+                for (int j = 0; j < DPL; ++j) m = fmaxf(m, fabsf(v[j]));
+                m = fmaxf(m, __shfl_xor(m, 8));                     // absmax over the 16-lane group (LPG=16)
+                m = fmaxf(m, __shfl_xor(m, 4));
+                m = fmaxf(m, __shfl_xor(m, 2));
+                m = fmaxf(m, __shfl_xor(m, 1));
+                const float sc  = m > 0.f ? m * (1.0f / 127.0f) : 1.0f;
+                const float inv = 1.0f / sc;
+                if ((lane % LPG) == 0)
+                    q8_scale[(size_t) query * s.sc2 + (size_t) head * s.sc1 + (lane * DPL) / 128] = sc;
+                uint32_t pk[DPL / 4];
+#pragma unroll
+                for (int q4 = 0; q4 < DPL / 4; ++q4)
+                    pk[q4] = qsa3_q8_pack4(v[4*q4+0], v[4*q4+1], v[4*q4+2], v[4*q4+3], inv);
+                uint8_t * qp = reinterpret_cast<uint8_t *>(reinterpret_cast<char *>(q8) + (size_t) query * s.q82 + (size_t) head * s.q81) + lane * DPL;
+                *reinterpret_cast<uint2 *>(qp) = make_uint2(pk[0], pk[1]);
+                float * op = reinterpret_cast<float *>(reinterpret_cast<char *>(out) + (size_t) query * s.o2 + (size_t) head * s.o1) + lane * DPL;
+#pragma unroll
+                for (int j = 0; j < DPL; ++j) op[j] = qsa3_bf16_to_f32(xb[j]);   // the unrotated product
             }
+            __syncthreads();
         }
-        __syncthreads();
+    } else {
+        // the milestone-1 arm, unchanged: stage O/li as F32 per tile in LDS, then a coalesced
+        // 16-byte store to `out` (F32, no gate).  `part` is this arm's staging; gfull is unused.
+        float * ostage = reinterpret_cast<float *>(&part[0][0][0]) + w * (16 * 32);
+#pragma unroll
+        for (int i = 0; i < NTILES; ++i) {
+            const float li = l_s[16*i + r];
+#pragma unroll
+            for (int t = 0; t < 2; ++t)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) { ostage[r * 32 + 16*t + QSA3_ACC_M(e, hi)] = li > 0.f ? O[i][t][e] / li : 0.f; }
+            __syncthreads();
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const int rr = 4*c + (lane >> 3), dq = 4 * (lane & 7);
+                const int row = 16*i + rr, qi = row / HQ, h = row - HQ*qi;
+                const int query = QSA3_G * g + qi;
+                if (query < s.n_q) {
+                    float * dst = reinterpret_cast<float *>(reinterpret_cast<char *>(out) + (size_t) query * s.o2 + (size_t) (kvh * s.gqa + h) * s.o1) + 32*w + dq;
+                    *reinterpret_cast<float4 *>(dst) = *reinterpret_cast<const float4 *>(ostage + rr * 32 + dq);
+                }
+            }
+            __syncthreads();
+        }
     }
 }
 
@@ -806,6 +941,7 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
 enum {
     OPD_Q = 0, OPD_K = 1, OPD_V = 2, OPD_IDS = 3, OPD_MASK = 4, OPD_CELL_VIS = 5, OPD_Q_VIS = 6,
     OPD_PK = 7, OPD_PV = 8, OPD_POOL = 9, OPD_Q_VIS_COL = 10, OPD_OUT = 11,
+    OPD_GATE = 12, OPD_Q8 = 13, OPD_Q8_SCALE = 14,
 };
 
 // The support predicate, ported from fattn-qsa3.cu :766-854. libr3d compiles for gfx11 only, so
@@ -848,6 +984,18 @@ static int qsa3_supported(const RadArgs* a) {
     if (r3d_dim(q, 2) != 256 || r3d_dim(k, 2) != view_w(k) || r3d_dim(v, 2) != view_w(v) ||
         (gqa != 8 && gqa != 12) || r3d_dim(q, 0) != gqa * nh_kv || r3d_dim(v, 0) != nh_kv) {
         return RAD_E_SHAPE;         // the WMMA tiles and the row map support D=256 with gqa=8 or gqa=12
+    }
+    // The gate-fuse planes (milestone 2), validated only when supplied (gate/q8/q8_scale optional).
+    // gate [n_q, nh, 256] bf16, q8 [n_q, nh, 256] i8, q8_scale [n_q, nh, 2] f32, nh = gqa * nh_kv.
+    {
+        const RadTensor * gate = r3d_opt(a, OPD_GATE), * q8 = r3d_opt(a, OPD_Q8), * q8s = r3d_opt(a, OPD_Q8_SCALE);
+        const int64_t nh = gqa * nh_kv;
+        if (gate != nullptr && (!r3d_is_bf16(gate) || r3d_dim(gate, 0) != n_q || r3d_dim(gate, 1) != nh || r3d_dim(gate, 2) != 256))
+            return RAD_E_DTYPE;
+        if (q8 != nullptr && (!r3d_is_i8(q8) || r3d_dim(q8, 0) != n_q || r3d_dim(q8, 1) != nh || r3d_dim(q8, 2) != 256))
+            return RAD_E_DTYPE;
+        if (q8s != nullptr && (!r3d_is_f32(q8s) || r3d_dim(q8s, 0) != n_q || r3d_dim(q8s, 1) != nh || r3d_dim(q8s, 2) != 2))
+            return RAD_E_DTYPE;
     }
     const int64_t nk = r3d_dim(k, 1);
     if (nk < 4 || nk % 4 || r3d_dim(v, 1) != nk) {
@@ -922,6 +1070,12 @@ extern "C" int r3d_rad_attn_qsa3(const RadArgs* a, RadStream s) {
     const RadTensor * mask = r3d_opt(a, OPD_MASK), * cell_vis = r3d_opt(a, OPD_CELL_VIS);
     const RadTensor * q_vis = r3d_opt(a, OPD_Q_VIS), * q_vis_col = r3d_opt(a, OPD_Q_VIS_COL);
     const RadTensor * pk = r3d_opt(a, OPD_PK), * pv = r3d_opt(a, OPD_PV), * out = r3d_opt(a, OPD_OUT);
+    // The gate-fuse planes (milestone 2), all optional.  RADIANCE_QSA3_GATE=0 forces the F32 arm
+    // (the A/B baseline); otherwise the row fuses iff all three are supplied.
+    const RadTensor * gate = r3d_opt(a, OPD_GATE), * q8 = r3d_opt(a, OPD_Q8), * q8_scale = r3d_opt(a, OPD_Q8_SCALE);
+    const char * gate_env = getenv("RADIANCE_QSA3_GATE");
+    const bool gate_off = gate_env != nullptr && gate_env[0] == '0';
+    const bool fuse = !gate_off && gate != nullptr && q8 != nullptr && q8_scale != nullptr;
 
     const int n_q    = (int) r3d_dim(q, 1);
     const int ns     = (int) r3d_dim(ids, 1);
@@ -1029,17 +1183,30 @@ extern "C" int r3d_rad_attn_qsa3(const RadArgs* a, RadStream s) {
     layout.o1 = (size_t) r3d_stride(out, 1) * 4;
     layout.o2 = (size_t) r3d_stride(out, 0) * 4;
     layout.m1 = mask != nullptr ? (size_t) r3d_stride(mask, 0) * 2 : 0;
+    // The gate-fuse planes use ELEMENT pitches (the kernel indexes them as gate[..*gq2 + head*gq1 +
+    // dim], q8[..*q82 + head*q81 + dim], q8_scale[..*sc2 + head*sc1 + group]); i8/q8 pitches are
+    // bytes already.  Zero when the operand is absent (fuse off), so the unused pointers stay null.
+    layout.gq1 = gate      != nullptr ? (size_t) r3d_stride(gate, 1)      : 0;
+    layout.gq2 = gate      != nullptr ? (size_t) r3d_stride(gate, 0)      : 0;
+    layout.q81 = q8        != nullptr ? (size_t) r3d_stride(q8, 1)        : 0;
+    layout.q82 = q8        != nullptr ? (size_t) r3d_stride(q8, 0)        : 0;
+    layout.sc1 = q8_scale  != nullptr ? (size_t) r3d_stride(q8_scale, 1)  : 0;
+    layout.sc2 = q8_scale  != nullptr ? (size_t) r3d_stride(q8_scale, 0)  : 0;
     layout.nk = nk; layout.n_q = n_q; layout.gqa = hq; layout.cap = cap; layout.scale = scale;
+    layout.fuse = fuse ? 1 : 0;
 
     const uint16_t * mask_p = mask != nullptr ? static_cast<const uint16_t *>(r3d_p(mask)) : nullptr;
     const float * q_p = static_cast<const float *>(r3d_p(q));
     float * out_p = static_cast<float *>(r3d_wp(out));
+    const uint16_t * gate_p = fuse ? static_cast<const uint16_t *>(r3d_p(gate)) : nullptr;
+    uint8_t * q8_p = fuse ? static_cast<uint8_t *>(r3d_wp(q8)) : nullptr;
+    float * q8sc_p = fuse ? static_cast<float *>(r3d_wp(q8_scale)) : nullptr;
     if (hq == 8) {
         hipLaunchKernelGGL(qsa3_attn_kernel<8>, dim3(ngroups, nh_kv), dim3(256), 0, stream,
-                q_p, pk16, pv16, mask_p, ublk, umask, ucount, out_p, layout);
+                q_p, pk16, pv16, mask_p, ublk, umask, ucount, out_p, gate_p, q8_p, q8sc_p, layout);
     } else {
         hipLaunchKernelGGL(qsa3_attn_kernel<12>, dim3(ngroups, nh_kv), dim3(256), 0, stream,
-                q_p, pk16, pv16, mask_p, ublk, umask, ucount, out_p, layout);
+                q_p, pk16, pv16, mask_p, ublk, umask, ucount, out_p, gate_p, q8_p, q8sc_p, layout);
     }
     e = hipGetLastError();
     if (e != hipSuccess) return R3D_NO(RAD_E_DEVICE);

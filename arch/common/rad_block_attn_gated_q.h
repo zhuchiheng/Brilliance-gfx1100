@@ -22,9 +22,24 @@
 #include "rad_linear.h"
 #include "rad_loop_hook.h"   /* LOOP: RAD_LOOP(...), empty outside the looper build (docs/LOOP.md) */
 #include <cstring>
+#include <cstdlib>
 
 namespace rad {
 namespace arch {
+
+/* RADIANCE_QSA3=WIRE (or 1/on/true): the QSA sparse layers issue attn_qsa3 -- the fused
+ * gate+Hadamard+int8-quant prefill attention (libr3d/r3d_attn_qsa3.hip, milestone 2 Option A) --
+ * in place of attn_paged_gate_had_quant. Unset is the default, so the A/B keeps both arms and
+ * flips back. Cached on first read (the engine reads the environment once per declare). */
+inline bool qsa3_wire() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_QSA3");
+        return e != nullptr && (!std::strcmp(e, "WIRE") || !std::strcmp(e, "wire") ||
+                                !std::strcmp(e, "1")    || !std::strcmp(e, "on") ||
+                                !std::strcmp(e, "true"));
+    }();
+    return on;
+}
 
 struct AttnGatedQ {
     struct Wire {
@@ -149,6 +164,9 @@ struct AttnGatedQ {
     rad_op     op_q_norm = 0, op_k_norm = 0, op_qlift = 0, op_rope_q = 0, op_rope_k = 0;
     rad_op     op_attn = 0, op_kv_store = 0, op_gq = 0;
     rad_op     op_attn_gq = 0;          /* attn_paged + gate_quant_fp8 or gate_had_quant_i8g */
+    /* op_attn_gq is the attn_qsa3 arm (RADIANCE_QSA3=WIRE) rather than attn_paged_gate_had_quant:
+     * the gated issue (:step) then uses attn_qsa3's operand order. Set at declare. */
+    bool       op_attn_gq_is_qsa3 = false;
     rad_op     op_attn_gq_dense = 0;    /* dense attn_paged + gate_had_quant_i8g (when supported) */
     int64_t    attn_gq_dense_qmax = 0;  /* max q_len resolved for op_attn_gq_dense */
     /* Tree verification (rad_drafter_tree): `attn_paged_tree` over a step's decode rows, which
@@ -825,20 +843,38 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
      * has no merge. Rotated int8 codes (ActQ::q8_rot) take attn_paged_gate_had_quant, the merge
      * with gate_had_quant_i8g's quantiser. */
     const char* attn_gq = w.attn.q8_rot ? "attn_paged_gate_had_quant" : "attn_paged_gate_quant";
+    /*
+     * RADIANCE_QSA3=WIRE (qsa3_wire) swaps the sparse arm to attn_qsa3 for the A/B. attn_qsa3
+     * wants packed [nh_kv,nk,pkw] cache views (pk/pv) and cell ids that this block's paged-KV QSA
+     * path does not bind yet, so the operands below bind what exists (q, gate, out, q8, q8_scale,
+     * ids from the selection) and leave pk/pv unset; the engine must expose packed QSA cache views
+     * (the qsa3_pack kernels) for a full run. attn_paged_gate_had_quant stays the default. */
+    const bool qsa3_arm = qsa3_wire() && w.attn.q8_rot;
     if (op_attn && qsa_sel && qsa_sequ && !g.w_bf16 && w.attn.cg() == RAD_SCALE_GROUP &&
-        rad_op_declared(b, attn_gq)) {
-        op_attn_gq = RAD_OP(b, attn_gq,
-                            RAD_PARAMS(RAD_INT("q_len", 1), RAD_INT("head_dim", g.head_dim),
-                                       RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),
-                                       RAD_INT("window", 0), RAD_INT("n_head", g.n_head),
-                                       RAD_INT("block_size", rad_kv_block_size(b, kv)),
-                                       RAD_INT("max_seqs", qsa_gq_rows()),
-                                       RAD_INT("max_ctx", g.max_ctx),
-                                       RAD_STR("q_dtype", g.dtype),
-                                       RAD_STR("kv_dtype", g.kv_dtype),
-                                       RAD_INT("group", RAD_SCALE_GROUP),
-                                       RAD_STR("act", "sigmoid")),
-                            RAD_NOWEIGHTS);
+        ((qsa3_arm && rad_op_declared(b, "attn_qsa3")) ||
+         (!qsa3_arm && rad_op_declared(b, attn_gq)))) {
+        if (qsa3_arm) {
+            op_attn_gq = RAD_OP(b, "attn_qsa3",
+                                RAD_PARAMS(RAD_INT("n_q", qsa_gq_rows()), RAD_INT("ns", 1),
+                                           RAD_INT("nk", g.max_ctx),
+                                           RAD_INT("nh_kv", g.n_head / g.gqa()),
+                                           RAD_INT("gqa", g.gqa()), RAD_STR("dtype", g.dtype)),
+                                RAD_NOWEIGHTS);
+            op_attn_gq_is_qsa3 = op_attn_gq != 0;
+        } else {
+            op_attn_gq = RAD_OP(b, attn_gq,
+                                RAD_PARAMS(RAD_INT("q_len", 1), RAD_INT("head_dim", g.head_dim),
+                                           RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),
+                                           RAD_INT("window", 0), RAD_INT("n_head", g.n_head),
+                                           RAD_INT("block_size", rad_kv_block_size(b, kv)),
+                                           RAD_INT("max_seqs", qsa_gq_rows()),
+                                           RAD_INT("max_ctx", g.max_ctx),
+                                           RAD_STR("q_dtype", g.dtype),
+                                           RAD_STR("kv_dtype", g.kv_dtype),
+                                           RAD_INT("group", RAD_SCALE_GROUP),
+                                           RAD_STR("act", "sigmoid")),
+                                RAD_NOWEIGHTS);
+        }
         if (op_attn_gq) {
             const rad_buf rd[4] = { w.q, qsa_sel, qsa_sequ, w.qg };
             const rad_buf wr[3] = { w.attn.x, w.attn.cq(), w.attn.cs() };
@@ -1216,6 +1252,35 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     auto sequ_rows = [&](int64_t off, int64_t rows) {
         return by_table ? praw(used + off, RAD_I32, rows) : brow_slice(qsa_sequ, off, rows, 1);
     };
+    /* The gated sparse launch in either arm's operand order: attn_paged_gate_had_quant's (q, kv,
+     * sel, sequ, three nones, out, gate, cq, cs) or attn_qsa3's (q, k, v, ids, six nones for
+     * mask/cell_vis/q_vis/pk/pv/pool/q_vis_col, out, gate, q8, q8_scale). op_attn_gq_is_qsa3 says
+     * which the declared op is. The qsa3 arm binds ids from the selection and leaves pk/pv unset
+     * (the packed-cache gap); the gate operand is the [q|gate] pairs' second half in both. */
+    auto issue_attn_gq = [&](int64_t off, int64_t rows) {
+        const int64_t qw = g.q_dim(), hd = g.head_dim;
+        if (op_attn_gq_is_qsa3) {
+            RAD_ISSUE_N(c, op_attn_gq, rows,
+                        brow_slice(w.q, off, rows, qw),
+                        kv_cache(kv, layer), kv_cache(kv, layer),
+                        sel_rows(off, rows),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                        brow_slice(w.attn.x, off, rows, qw),
+                        bcol_at(w.qg, off, g.n_head * 2 * hd, hd, hd, rows),
+                        brow_slice(w.attn.cq(), off, rows, qw),
+                        brow_slice(w.attn.cs(), off, rows, qw / w.attn.cg()));
+        } else {
+            RAD_ISSUE_N(c, op_attn_gq, 1,
+                        brow_slice(w.q, off, rows, qw),
+                        kv_cache(kv, layer),
+                        sel_rows(off, rows), sequ_rows(off, rows),
+                        RAD_NONE, RAD_NONE, RAD_NONE,
+                        brow_slice(w.attn.x, off, rows, qw),
+                        bcol_at(w.qg, off, g.n_head * 2 * hd, hd, hd, rows),
+                        brow_slice(w.attn.cq(), off, rows, qw),
+                        brow_slice(w.attn.cs(), off, rows, qw / w.attn.cg()));
+        }
+    };
     const bool gated = sparse && op_attn_gq && !tree_sparse;
     bool dense_gated = false;
     /* A streamed group's selection, per launch: make the rows' blocks resident and rewrite `sel`
@@ -1238,21 +1303,12 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * launch it. */
     if (gated && !own_ar && pieces && pieces->cuts(T) && !op_add) {
         const int64_t chunk = qsa_gq_rows();
-        const int64_t qw = g.q_dim(), hd = g.head_dim;
         for (int64_t p0 = 0; p0 < T; p0 += pieces->rows) {
             const int64_t pn = T - p0 < pieces->rows ? T - p0 : pieces->rows;
             for (int64_t off = p0; off < p0 + pn; off += chunk) {
                 const int64_t rows = (p0 + pn - off) < chunk ? (p0 + pn - off) : chunk;
                 resolve_sel(off, rows);
-                RAD_ISSUE_N(c, op_attn_gq, 1,
-                            brow_slice(w.q, off, rows, qw),
-                            kv_cache(kv, layer),
-                            sel_rows(off, rows), sequ_rows(off, rows),
-                            RAD_NONE, RAD_NONE, RAD_NONE,
-                            brow_slice(w.attn.x, off, rows, qw),
-                            bcol_at(w.qg, off, g.n_head * 2 * hd, hd, hd, rows),
-                            brow_slice(w.attn.cq(), off, rows, qw),
-                            brow_slice(w.attn.cs(), off, rows, qw / w.attn.cg()));
+                issue_attn_gq(off, rows);
             }
             o.step(c, w.attn, w.h.x, T, p0, pn);
             if (p0 + pn < T) pieces->hand(p0, pn);
@@ -1295,19 +1351,10 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                     brows(w.attn.x, DT), praw(batch->spec_parent, RAD_I32, DT));
     } else if (gated) {
         const int64_t chunk = qsa_gq_rows();
-        const int64_t qw = g.q_dim(), hd = g.head_dim;
         for (int64_t off = 0; off < T; off += chunk) {
             const int64_t rows = (T - off) < chunk ? (T - off) : chunk;
             resolve_sel(off, rows);
-            RAD_ISSUE_N(c, op_attn_gq, 1,
-                        brow_slice(w.q, off, rows, qw),
-                        kv_cache(kv, layer),
-                        sel_rows(off, rows), sequ_rows(off, rows),
-                        RAD_NONE, RAD_NONE, RAD_NONE,
-                        brow_slice(w.attn.x, off, rows, qw),
-                        bcol_at(w.qg, off, g.n_head * 2 * hd, hd, hd, rows),
-                        brow_slice(w.attn.cq(), off, rows, qw),
-                        brow_slice(w.attn.cs(), off, rows, qw / w.attn.cg()));
+            issue_attn_gq(off, rows);
         }
     } else if (sparse) {
         const int64_t chunk = qsa_rows();

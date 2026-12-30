@@ -169,7 +169,10 @@ int r3d_shape_qsa_score(const RadParam* p, int n_p, int operand, RadOpdDesc* out
  * gqa*nh_kv, 256] f32 -- the output transposes q's head/query roles (ggml's dst is [256,
  * n_head, n_q] F-order). cell_vis [n_q, nk] / q_vis [n_q] / q_vis_col [n_q] i32 are the
  * derived-visibility planes (the mask path does not read them); pool is the VEC kernel's and
- * never described here. */
+ * never described here. The last three are the gate-fuse (milestone 2) planes, all optional: gate
+ * [n_q, nh, 256] bf16 is the [q|gate] pair's second half, q8 [n_q, nh, 256] i8 the Hadamard-rotated
+ * gated product's int8 codes, q8_scale [n_q, nh, 2] f32 one scale per 128-column group. Without
+ * them (RADIANCE_QSA3_GATE=0) `out` carries O/li and the row is the plain F32 attention. */
 int r3d_shape_attn_qsa3(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t n_q   = gi(p, n_p, "n_q", 0);
     const int64_t ns    = gi(p, n_p, "ns", 0);
@@ -199,7 +202,10 @@ int r3d_shape_attn_qsa3(const RadParam* p, int n_p, int operand, RadOpdDesc* out
         opd(dt, nh_kv, nk, pkw),      /* pv */
         opd_none(),                   /* pool: the VEC kernel's */
         opd(RAD_I32, n_q),            /* q_vis_col */
-        opd(RAD_F32, n_q, nh, 256),
+        opd(RAD_F32, n_q, nh, 256),   /* out: the unrotated gated product (fuse) or O/li (no gate) */
+        opd(RAD_BF16, n_q, nh, 256),  /* gate: the [q|gate] pair's second half, per (query, head) */
+        opd(RAD_I8, n_q, nh, 256),    /* q8: the Hadamard-rotated gated product, int8 codes */
+        opd(RAD_F32, n_q, nh, 2),     /* q8_scale: one f32 scale per 128-column group (256/128 = 2) */
     };
     R3D_PICK(list);
 }

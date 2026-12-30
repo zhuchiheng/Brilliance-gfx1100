@@ -4654,12 +4654,13 @@ ROW_DEV_NOTUNE("qsa_score_bf16", "qsa_score", "attn",
     R3D_PRIO_ONLY, cQsaScore, halo_rad_qsa_score, nullptr, nullptr, nullptr, r3d_shape_qsa_score),
 /* QSA3's sparse prefill attention (B arm): the per-4-query-group union of the top-k cell ids, the
  * natural cache views repacked into the WMMA F16 block layouts, and the online-softmax attention
- * over the union with an f32 output stage. The gate rides in the split-KV merge's gate_had_quant
- * rows today; fusing it into this epilogue is milestone 2. */
+ * over the union. The output stage fuses the gate (milestone 2, Option A): sigmoid(gate)*(O/li) ->
+ * width-128 Hadamard -> int8 codes + f32 scales, mirroring attn_paged_gate_had_quant's epilogue;
+ * RADIANCE_QSA3_GATE=0 (or omitting gate/q8/q8_scale) falls back to the plain f32 O/li output. */
 ROW_DEV_NOTUNE("attn_qsa3", "attn_qsa3", "attn",
-    "QSA3's sparse prefill attention: per-group union of the top-k cell ids, cache repacked into the WMMA F16 block layouts, online-softmax attention with an f32 output",
+    "QSA3's sparse prefill attention: per-group union of the top-k cell ids, cache repacked into the WMMA F16 block layouts, online-softmax attention with a fused gate+Hadamard+int8-quant output epilogue (RADIANCE_QSA3_GATE=0 -> f32)",
     "n_q >= 128 (prefill-only), ns in [1, 2560], nk a multiple of 4 and >= 128, gqa 8 or 12, D=256, one sequence",
-    "f32 query and f32 output, i32 ids, f16/bf16/q8_0 natural cache views, an f16 mask or the derived visibility",
+    "f32 query, bf16 gate, f32 out / i8 q8 codes + f32 scales, i32 ids, f16/bf16/q8_0 natural cache views, an f16 mask or the derived visibility",
     R3D_PRIO_ONLY, cAttnQsa3, r3d_rad_attn_qsa3, r3d_attn_qsa3_scratch, nullptr, nullptr, r3d_shape_attn_qsa3),
 /* ---- The 4-token-page lattice (bs4): gqa 6 and 4, plain, ghq and gate_quant; the gate_quant
  * companions of #870's gqa8 bs4 pair and #860's gqa12 bs4 pair; and the gate_quant companion of
