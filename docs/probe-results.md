@@ -24447,3 +24447,35 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 - **结论**：2.13 无 prefill 回归。第一次 124.1s 是构建/缓存更新后首次 400K 预填的**一次性冷态代价**（内核编译缓存 / 权重页缓存未热），同一进程第二次以及进程重启后的第一次都回到 ~69s；66.0 → 69.1s（+4.7%）和 198.1 → 192.8 tok/s（−2.7%）都在跨时段热漂移范围内，acc 同为 36.4%。**生产保留 2.13；不回滚。**
 - **运维含义**：引擎/构建缓存刚换后第一个 400K 请求会多付 ~55s；之后稳定。若看重首请求延迟，可在重启/更新后立即发一次 ≤400K 的暖机预填，让后续请求回到 69s 档。是否写进重启脚本待定。
 - 临时件（都在 `E:\software\radiance-qwen4\`）：`_ab212home/`、`start-radiance-old212.bat`、`qwen4-unc.old212.yaml`、`old212.diag.json`、`new213.diag.json`、`_diagdiff*.py`、`_diagksel.py`、`_append463.py`。
+
+## §464 2026-12-30 15:05 2.13 clean 的 400K 真冷 prefill op profile：末窗 QSA/attn 31.6% / MoE 23.1% / GEMM 22.6% / HC 17.4%，与 2.12 §401 同构；T4 #9 与 T5 判 N-A（已覆盖）
+
+**怎么来的**：`exp41-prefill-profile.ps1 -Log exp41-prefill-profile-213.log`（2.13 生产同款 probe3 yaml + `profile-ops: true` + `RADIANCE_PROFILE_PREFILL=1`，脚本末尾自动恢复 8099）。`exp41-prefill-profile-213.log`：prompt 400,514 tok（cache_n=0），**prompt_ms 69,189.1 → 5,788.7 tok/s，ttft 69,196.7 ms，wall 69.27 s**；stderr 1,096,057 B，**7 个 dump**（step 0/32/…/192，行 334 起；`total 401.068 (waited 110.134 ms besides)` … 最后 `total 59098.040 (waited 4984.120 ms besides)`，行 7552）。2.12 的旧 log 备份为 `radiance-probe3-212.stderr.log`，新 log = `radiance-probe3.stderr.log`。分析脚本：`_parse213prof.py`（dump6 累计 + dump6−dump5 末窗 + 家族）、`_top213.py`（按 geometry 排）、`_prof213_detail.py`（wait 归因 + MoE/HC shape 分组）。
+
+### 末窗（dump6−dump5，32 step，total 10,807.4 ms）与 §401（2.12）对照
+| op | 2.13 末窗 ms | 占比 | 2.12 §401 占比 |
+|---|---:|---:|---:|
+| gemm_nt_q | 2440.3 | 22.6% | 22.3% |
+| moe_gemm_q | 2371.4 | 21.9% | 22.2% |
+| attn_paged_gate_had_quant | 1448.8 | 13.4% | 13.3% |
+| qsa_score | 1249.2 | 11.6% | 11.5% |
+| hc_read | 1214.9 | 11.2% | 11.2% |
+| qsa_select | 681.9 | 6.3% | 6.3% |
+| hc_write | 669.7 | 6.2% | 6.2% |
+| gdn_chunk_scan | 223.8 | 2.1% | 2.1% |
+| moe_gather | 134.5 | 1.2% | 1.2% |
+| cast | 70.5 | 0.7% | 0.7% |
+| ngram_ids / embed_lookup / embed_lookup_q | 61.7 / 60.9 / 47.9 | 0.6/0.6/0.4% | 0.6 / 0.6 / – |
+| qsa_work / rmsnorm / rope / gdn_conv_prep / gemm_nt / qsa_tail_store / kv_store | 29.1 / 24.2 / 20.3 / 18.6 / 17.7 / 13.9 / 13.2 | ≤0.3% | – |
+
+→ **逐项同构**（差 <0.3 个百分点），2.13 的 prefill 成本结构与 2.12 一样；没有新热点。
+
+### 193 step 累计（dump6，59,098.0 ms，其中 waited 4,984.1 ms）
+- 家族：**MoE+router 15,102.4 ms（25.6%）**（moe_gemm_q 14,277.7 / moe_gather 808.8 / moe_scatter 9.3 / router_topk 6.5）；**GEMM 14,893.2（25.2%）**（gemm_nt_q 14,785.9，34,354 calls，430 µs/call）；**QSA/attn 14,473.7（24.5%）**（attn_paged_gate_had_quant 8,060.2，1,728 calls 4,664 µs/call；qsa_score 4,240.9，2,454 µs/call；qsa_select 1,837.6，1,063 µs/call；qsa_work 165.6；qsa_tail_store 81.3；qsa_block_key 80.4）；**HC 11,342.3（19.2%）**（hc_read 7,303.1 15,247 calls 479 µs/call；hc_write 4,031.3 14,861 calls 271 µs/call）；embed/ngram/PLE 1,649.2（2.8%）；GDN 1,501.4（2.5%）；other 396.4（0.7%）。
+- 体量与形状：`moe_gemm_q` 两种 geometry —— `N=1024 K=2048 n_expert=256 top_k=8 parts=2`（gate_up）7,527 calls 9,333.2 ms；`N=2048 K=512 parts=1 a_order=sorted`（down）7,334 calls 4,944.6 ms。`hc_read` 一种（n=2048 hc=4 lowrank=256 wadd=1 inject=1 rotate=1 mix=e4m3）。`attn_paged_gate_had_quant` 末窗 288 calls（9 个 geometry ×32 step）× ~5031 µs/call（随 ctx 变长，累计均值 4,664）。`qsa_score` 末窗 288 calls × 4,338 µs（`n=128 heads=4 blocks=102400 seqs=1 dtype=bf16 ratio=4`，9 个实例）。`gemm_nt_q` 最大单 geometry = 各层的 `N=12288 K=2048 i8a8h`（40 层每层 193 calls × ~277 ms 累计）。
+- wait 归因（`wait us×calls`，累计 4,984 ms）：gemm_nt 745、gemm_nt_q 610、gated_had_quant_i8g 574、hc_read 376、gdn_conv_prep 337、had_quant_act_i8g 298、gdn_kkt_solve 251、moe_gemm_q 243、gdn_gated_rmsnorm 191、rmsnorm 191、moe_scatter 176、rope 134、qsa_work 109、kv_store 105 → 分散在依赖链上，没有单一可摘的等待点。`embed_lookup_q` 是 host-site（join 等待）。
+
+### 判决（写进 docs，避免下轮重开）
+- **T4 #9（Rapid-MLX #6071 Qwen4 MoE fused permute/combine）= N-A**：Radiance 的排列机件已很轻 —— 193 step 全程 `moe_scatter` 9.3 ms（0.02%）、`router_topk` 6.5 ms（0.01%）、`moe_gather` 808.8 ms（1.37%）；把 scatter+topk+gather 全抹掉的上限也只有 ~1.4% < 3% 判据。真正贵的是 `moe_gemm_q` 14.3 s（24.2%），那是 WMMA 分组 GEMM 本体，不是 permute/combine。与 §401 的旧 profile 读数一致。
+- **T5（llama.cpp #28118 spec decode recurrent state 留 device）= N-A（已覆盖）**：Radiance 已经把 verify 期的状态快照放在卡上 —— `core/engine.cpp:3997 Engine::ckpt_stage_open()` 日志「checkpoint stage: %s a rank on the card」、`ckpt_inside_ = ckpt_snap_ok_` / `sched_.set_ckpt_inside(...)`；`core/engine.cpp:2162` 注释「A checkpoint inside the step: every rank's Ctx copies into its stage (Ctx::set_ckpt_snap)」；`ckpt_stage_arm` 里 `rk.ctx.set_ckpt_snap(rk.kv.ckpt_stage(), ...)`（同 stream，`core/engine.cpp:4027/4045`）。→ 每轮 verify 的 recurrent state 快照/恢复不是 host 往返；#28118 的 73% 开销在我们这里不存在。多序列下是否另有 host 往返要另测（非本项）。
+- 结论：2.13 prefill 的桶分布与 2.12 完全同构，且每个 ≥10% 的桶都已有实测「到极限」依据（§341/§432-§437/§444/HC 9 轮调优）。**下一步应从外部找新算法/新核（社区侦察或论文），而不是从本 profile 里再拆小项。**
