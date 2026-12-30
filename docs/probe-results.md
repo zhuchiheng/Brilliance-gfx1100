@@ -24406,3 +24406,17 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 - **hash**：每个 prompt 的 4 个 run 只有 2 个不同 hash（law4 两轮一致、law7 两轮一致）→ 改 lawless 深度会改输出文本（与 §82 3→7 一样）。greedy 下 verify 精确，但 verify 行数变化改变 kernel/shape → 数值差 → 近似并列 argmax 翻转（推测；与 §457 E2 的机制同类）。
 - **结论**：静态 lawless=4 不是赢家；但存在「按接受率切换 4/7」的空间：观察到的高接受（≥.59）→ 7，低接受（≤.36）→ 4 的边界在 .4–.6 之间。下一步可试 **接受率自适应 lawless**（在 block_depth_decide 里按上周期的实际接受量选 cap）或按上下文长度（但 DSH 日常是 30–60K，接受高，不能用上下文长度）。暂不改生产。
 - 现场：finally 09:45:34 生产 8099 up（PID 未知此时点；/health ok），8098 无残留，dflash2.yaml / start-radiance-qwen4.bat 未改。日志 `lawless-short-ab-1230.log`。
+
+
+## §461 2026-12-30 10:32 接受率自适应 lawless（drafts>=1000 且 acc<30% 才 latch 到 4）判负：短 prompt 12 对 geomean 0.968x（4/12 胜）— static law4 的收益是从第 0 步起的轨迹效应，不是「低接受」状态可切换的红利
+
+- 起因：§460 低接受 prompt 静态 law4 正（zh-mixed 1.174、zh-code2 1.623），高接受负（en .521、en2 .603、zh-long .832）→ 以为可以「按接受率切换 4/7」。
+- 实现（未提交、已回退）：env `RADIANCE_DF2_LAWLESS_ADAPT=<pct>` 需与 `RADIANCE_DF2_LAWLESS=4` 同开；`RADIANCE_DF2_LAWLESS_ADAPT_TRACE` 打每行（seq/n_spec/acc/suffix/ngram/card）。engine.h 加 `df2_lawless_adapt_` 与 `lawless_stat_`（per card：seq/acc/drafts/low）；engine_draft.cpp `depth_rule_setup` 解析 env 并 assign(n_slot)；`couple_settle` 对某 sequence 累计它 verify 过的 n_spec 与 so.accepted[i]（含 suffix/ngram 行，跨 verify 累计），drafts>=kLawlessAdaptMin 且 acc*100 < drafts*pct → `low=true`（latch，永不回头），RAD_INFO 记一行；`block_depth_decide` 加 `lawless_cap(i)`：未 latch → steps（整块长度，由 rule 依 c.max 截），latch → `df2_lawless_`（4）。两处 `draft_depth_block_stop_capped(..., lawless_cap(i))` 替换。
+- 踩坑：最初把累计写在原 `continue` guard 之后 → 只统计 block 行（e.suffix 被跳过）。pct=45/min=28 时 6 条全在 28 draft 就 latch（连 en1：block-only acc .161），因为 suffix 行全被漏掉。修好后（先累计，再走原 guard）仍然 6 条全 latch（28 draft 内总接受都 <45%）。
+- `lawless-adapt-trace-1230`（10:20，trace build）：law7trace 显示 timing 的 acceptance 里含 suffix 行 —— **suffix 行 100% 接受**：en1 179 suffix 步/1253 draft/1253 acc（整体 .873），en2 161 步，zh-long 137 步；block-only 行接受率 en1 .161 / en2 .209 / zh-mixed .316 / zh-code .290 / zh-code2 .218 / zh-long .366。→ §460 说的「高接受 prompt」其实是 suffix lookup 主导。trace 同时确认 so.accepted[i]=接受数、各 prompt tps 与 timings 一致（zh-mixed 224.2 等）。
+- 门槛改 `kLawlessAdaptMin=1000`（~150 步；模拟只有 zh-mixed/zh-code/zh-code2 会 latch）→ `lawless-adapt30-ab-1230`（10:27–10:32，pct=30，8098，6 条 exp77 prompt 1500 tok temp0，2 轮交替 adapt30 vs law7）：
+  - latch：seq2 zh-mixed 1001 drafts 200 acc (19%)、seq3 zh-code 1001/258 (25%)、seq6 zh-code2 1001/175 (17%)；en1/en2/zh-long 未 latch，dn/acc/steps 与 law7 完全一致。
+  - 结果（adapt30 / law7，tok/s）：zh-mixed r1 216.8/224.9=.964 r2 234.6/224.6=1.045；zh-code 180.6/203.4=.888、197.0/203.3=.969；en1 470.8/475.7=.990、477.3/475.6=1.004；en2 383.8/385.0=.997、385.7/384.1=1.004；zh-code2 158.0/188.1=.840、175.1/188.4=.930；zh-long 327.1/327.6=.998、328.1/327.1=1.003。**轮 geomean .944 / .992 → 合计 .968（−3.2%），胜 4/12**（全在 r2）。
+  - 切后不赚：zh-code2 切后 476 步只 2.42 tok/步（law7 全程 2.82，static law4 4.21）；zh-mixed 切后 ~2.83 tok/步（law7 3.39，static law4 3.80）；zh-code 544 步/2642 draft/956 acc（law7 493/3437/1011 更快）。→ **静态 law4 的收益来自「从第 0 步起固定 4」的轨迹效应（输出 hash 变、文本变、之后接受率抬升），不是「低接受」这个可观测状态本身**；中途切 4 没有红利。
+- 结论：自适应 lawless 判负，生产保持 `draft-depth` 默认（lawless=7），`dflash2.yaml` / `start-radiance-qwen4.bat` 未改。§460 留下的「按接受率选 4/7」方向关掉。
+- 现场：10:32:04 起生产 8099 up（adapt30 build，无 env）；10:36 已 `git checkout -- core/engine.h core/engine_draft.cpp` 回退实验改动并重建/重启。
