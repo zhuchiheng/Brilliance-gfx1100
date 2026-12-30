@@ -33,6 +33,7 @@
 #include <cstring>
 
 #include "r4d_args.h"
+#include "../../common/r4d/r4d_ar_abort.h"
 #include "../../common/r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
@@ -84,11 +85,14 @@ static bool w6n_chain_unbounded() {
 }
 
 static uint32_t w6n_max_blocks_cfg(uint32_t dflt) {
-    if (const char* e = std::getenv("RADIANCE_NEMO_WHT6_MAX_BLKS")) {
-        const int n = std::atoi(e);
-        if (n >= 1 && n <= kArMaxBlocks) return (uint32_t)n;
-    }
-    return dflt;
+    static const uint32_t env_blks = []() -> uint32_t {
+        if (const char* e = std::getenv("RADIANCE_NEMO_WHT6_MAX_BLKS")) {
+            const int n = std::atoi(e);
+            if (n >= 1 && n <= kArMaxBlocks) return (uint32_t)n;
+        }
+        return 0u;
+    }();
+    return env_blks ? env_blks : dflt;
 }
 
 /* Query exact GPU co-resident block capacity so cooperative w6n_handshake never deadlocks
@@ -270,9 +274,10 @@ __device__ __forceinline__ void w6n_handshake(const W6PeerTab* __restrict__ ptab
         const unsigned int* const f =
             &my_flags[(size_t)b * (size_t)WS + (size_t)ptab->rank[tid]];
         unsigned long long z = 0ull, t0 = 0ull;
-        while ((int)(__hip_atomic_load(f, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) - val) < 0) {
+        while (ktq_ar::waiting(__hip_atomic_load(f, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM),
+                               val, my_flags + rank)) {
             __builtin_amdgcn_s_sleep(2);
-            if (++z > kW6SpinMax || w6n_spin_late(z, t0)) __builtin_trap();
+            if (++z > kW6SpinMax || w6n_spin_late(z, t0)) ktq_ar::deadline();
         }
     }
     __syncthreads();

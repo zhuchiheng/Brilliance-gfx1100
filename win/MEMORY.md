@@ -7,20 +7,19 @@ Windows 11.
 
 ## 1. In short
 
-The checkpoint reader allows up to 256 MiB per ONNX initializer and 512 MiB across
-all ONNX sidecars in a checkpoint, measured after decoding. It skips a file over
-either limit and logs a warning. A plugin that needs those tensors cannot use it.
-These limits do not apply to the main safetensors weights.
+Start with the recommended profile for your model and GPU count. To understand
+its memory use, answer three questions in order.
 
-Media requests share two allowances per process. The decoder reserves up to 4 GiB in
-total, based on estimated working sizes. Prepared chat media, filter images and
-transcription samples share another 8 GiB. These are accounting limits, not a cap on
-total process memory. When busy, a decode can wait up to 60 seconds before HTTP 429.
-Reduce the input if one decode exceeds its entire allowance.
+1. **Where do the weights fit?** The [weight tiers](#2-where-a-models-weights-can-live)
+   determine whether a GPU reads a weight locally, across PCIe or through a staging buffer.
+2. **Can the hot experts change?** [Dynamic promotion](#how-experts-move-during-a-session)
+   lets the engine keep frequently used experts in VRAM. It works with pinned RAM alone.
+3. **Can Windows pin enough memory?** [One process per card](#4-one-process-a-card)
+   can raise the pin limit. It still needs enough physical RAM and
+   [Windows commit](#windows-commit-and-the-page-file).
 
-One input video can use up to 216,000 frames, 274,877,906,944 decoded pixels,
-3,456,000 packets across the counting and decoding passes, and 2 GiB of sampled RGB
-frames. The first limit reached applies. Trim or downsample a clip that exceeds one.
+Run `.\serve.ps1 <profile> -Advise` with the GPUs you intend to use. The report
+estimates fit. The [running server](#how-to-read-the-evidence) shows actual movement.
 
 | Limit | On the test machine | Where it comes from |
 |---|---|---|
@@ -30,7 +29,7 @@ frames. The first limit reached applies. Trim or downsample a clip that exceeds 
 | RAM left available | at least 6 GiB | the engine's own floor |
 
 - **A process is charged once for every visible card, for every GiB it pins.** That is why a
-  four-card process gets only 22.92 GiB: four times that is already the 99.67 GiB budget.
+  four-card process gets about 22.92 GiB here. Divide 99.67 GiB by four, then subtract the 2 GiB safety margin.
 - **Separate processes each get their own budget.** Four one-card processes pinned 24 GiB each
   (96 GiB in all); only free RAM stopped them. One process a card (section 4) serves a model that way.
 - **Start independent servers one at a time.** During a GPU model load Brilliance reserves
@@ -55,17 +54,90 @@ frames. The first limit reached applies. Trim or downsample a clip that exceeds 
 
 ## 2. Where a model's weights can live
 
-The planner puts each weight in the fastest tier that has room, in this order:
+For a mixture-of-experts model, the router selects a small set of experts
+for each token at each routed layer. An expert is a group of weights. Its
+location determines how the GPU gets those weights when the router asks
+for them. Frequently selected experts are called **hot**.
 
-1. **The card's VRAM** (31.86 GiB on an R9700, less the driver's share, the KV cache and working
-   buffers). Read at full speed.
-2. **The pinned host pool** (`host-pool-mib`). Page-locked RAM the card reads in place over PCIe.
-   Limited by the pin limit above.
-3. **The RAM store** (`expert-ram-mib`, ordinary pageable RAM). Each use is copied through small
-   pinned windows before the card reads it. On ERNIE-5.5 at four cards this staging took about
-   65-70 ms of a 107 ms decode step.
-4. **The drive**: read from the model file on demand. The slowest; the startup report warns about
-   it.
+| Where the expert lives | How the GPU uses it | What limits it |
+|---|---|---|
+| GPU memory (VRAM) | The GPU reads the weights locally. | Room left after the rest of the model, context cache, working buffers and reserves. |
+| Pinned system RAM | The GPU can read the weights in place across PCIe. They can also be copied into VRAM. | `host-pool-mib` and the Windows pin budget. |
+| Ordinary system RAM | Brilliance copies selected weights through small pinned buffers to the GPU. | `expert-ram-mib` and available RAM. |
+| Model file | Brilliance reads missing weights from the file and stages them for the GPU. A blocking read delays the request. | `weights-disk-tier`, the file cache and storage speed. |
+
+**Expert streaming** here means bringing weights from ordinary RAM or the
+model file as needed. A direct GPU read from pinned RAM also uses PCIe,
+but it skips the copy from ordinary RAM into a pinned buffer. A pinned
+pool can therefore speed up decode even when PCIe bandwidth still matters.
+
+### How experts move during a session
+
+Consider a model that uses more expert weights than its GPUs can hold.
+
+1. **Load.** The planner fills the available GPU space. An `expert-profile`
+   can give priority to experts used most often in earlier decode runs.
+   This is a starting estimate. `expert-pin-top` protects the hottest
+   qualifying experts that already fit in VRAM.
+2. **Read the prompt.** A large prompt can use many experts in a layer.
+   The prefill stager can copy the next layer's pooled weights to a
+   temporary GPU buffer. The buffer gets reused as the prompt advances.
+   By default, routing during prefill also contributes to the usage history
+   the engine uses to decide which experts to promote.
+3. **Generate tokens.** Suppose an expert in pinned RAM keeps getting
+   selected. With dynamic placement, the engine can **promote** it into
+   VRAM for reuse. To make room, it can **demote** a colder expert.
+   This can happen within one reply. The engine uses recent routing
+   history and limits how quickly it swaps experts.
+4. **Make room for more context.** Experts can borrow unused space from
+   the key/value (KV) cache and the working memory used for activations.
+   When a longer conversation or another request needs that space, the
+   engine takes it back. A promotion need not last for the whole session.
+
+With `deterministic: false`, the default, the engine can move eligible
+experts. If all routed experts already fit, there may be nothing to move.
+With `deterministic: true`, the initial placements stay fixed and experts
+cannot borrow idle space. `prefill-stage: on` still allows temporary copies
+for long prompts. Both modes can use a pinned pool or stream overflow.
+Neither guarantees identical text across different batches or draft settings.
+
+**When does promotion help?** Repeated use saves transfers once a hot
+expert is on the GPU. The benefit can disappear if the workload keeps
+changing or moving experts forces more reads from the file. With the
+file tier enabled, the engine can free a pinned slot by dropping a cold
+expert whose weights it can recover from the file. That expert can cost
+a blocking read the next time the router selects it.
+
+### How the pinned pool is read
+
+Short prompts and decode can read pinned weights directly. Longer prompts
+may benefit from staging them ahead of each layer. On Windows, native HIP
+can also speed up direct reads from a fixed, read-only expert pool with
+`host-pool-noncoherent: on` (the default). This requires fixed placement,
+no file-backed weights or expert RAM store, and `copyless-residents: false`.
+The startup line `host pool:` shows the allocation. Brilliance keeps dynamic
+pools and GPU-written buffers coherent.
+
+### How to read the evidence
+
+| Where to look | What it tells you |
+|---|---|
+| Startup, `routed experts` on each rank | Actual starting amounts in VRAM, pinned pool, RAM store and drive. Check every GPU. `drive 0 B` at load does not guarantee zero reads later if the file tier is enabled. |
+| Startup, `heat engine: ... movable units` | The placement engine has candidates. It may leave them alone. `placement is static` means the profile fixed their locations. |
+| Startup, `slots can be lent` | Potential space for experts. A slot is room for an expert unit. The actual loan can be smaller or zero. |
+| During serving, `/stats` under `experts.per_rank` | Compare two samples. Rising `promotions` and `demotions` show moves. `lent_bytes` shows current borrowing. `loan_recalls_kv` and `loan_recalls_arena` count recalls. Retry if `fresh` is false. |
+| Shutdown, `file tier: ... demand reads` | Reads that blocked work. Their byte count measures logical reads. Windows can serve some from its file cache. |
+
+The `experts` object appears for models with routed experts. The
+`readmits` count shows how often a previously demoted expert returned.
+If it rises quickly, check whether the moves are saving time.
+
+A high promotion count alone says little about speed. Compare the same
+prompts with each setting, including the first request and later requests.
+Check time to first token, decode tokens per second and time to finish.
+Keep context, drafting, concurrency and cache conditions the same.
+
+### When other programs use VRAM
 
 Windows can attribute the same GPU allocation to several processes. The log lists the
 individual charges for diagnosis. When Windows supplies a valid dedicated-memory total for
@@ -80,28 +152,22 @@ the store is filled, Brilliance uses the drive instead. Experts evicted from the
 can still cause disk reads. An explicit `expert-ram-mib` takes precedence, including zero to
 skip the store.
 
-What sets the speed of a big mixture-of-experts model is how many of the experts each step uses sit
-in tiers 1 and 2. Two levers matter most:
+### Media and checkpoint limits
 
-- **More pinned room** (sections 3 and 4).
-- **Which experts sit where.** A hot-first expert profile (`expert-profile:`) puts the most-used
-  experts on the cards. On ERNIE-5.5 at four cards it doubled decode (9.46 to 18.60 tok/s) with
-  bit-identical output and the same memory.
+The checkpoint reader allows up to 256 MiB per ONNX initializer and 512 MiB across
+all ONNX sidecars in a checkpoint, measured after decoding. It skips a file over
+either limit and logs a warning. A plugin that needs those tensors cannot use it.
+These limits do not apply to the main safetensors weights.
 
-### How the pinned pool is read
+Media requests share two allowances per process. The decoder reserves up to 4 GiB in
+total, based on estimated working sizes. Prepared chat media, filter images and
+transcription samples share another 8 GiB. These are accounting limits, not a cap on
+total process memory. When busy, a decode can wait up to 60 seconds before HTTP 429.
+Reduce the input if one decode exceeds its entire allowance.
 
-- **Decode and short prompts** read the pooled experts in place: a step touches a few experts.
-- **Long prompts** touch nearly every expert at each step. The prefill stager (`prefill-stage: on`,
-  in the shipped `deepseek41-2card`, `ernie55-4card` and `ernie55-4card-ppc`) copies each layer's
-  pooled experts to the card ahead of the layer instead. Output is bit-identical either way.
-- **Windows reads coherent pinned memory in place more slowly than Linux.** Since 0.4.0
-  `host-pool-noncoherent` (on by default) allocates the expert pools of a static profile
-  (`deterministic: true`) as non-coherent memory, which the card reads faster. That applies when
-  the profile's plan puts nothing on the drive or in the RAM store, because then nothing writes those
-  pools after the load. Every buffer the card writes stays coherent, and so do dynamic profiles
-  (Flash-Next), whose pools are rewritten while serving. The startup log's `host pool:` line says
-  how each rank's pool was allocated. `host-pool-noncoherent: off` keeps the whole pool coherent.
-  The remaining gap is a known issue in `SUPPORT.md`.
+One input video can use up to 216,000 frames, 274,877,906,944 decoded pixels,
+3,456,000 packets across the counting and decoding passes, and 2 GiB of sampled RGB
+frames. The first limit reached applies. Trim or downsample a clip that exceeds one.
 
 ## 3. The budget Windows gives pinned memory
 
@@ -152,32 +218,108 @@ once for the largest card in the process rather than once per card.
   that started the server. An unavailable private-commit reading is not an out-of-memory result.
 - `unknown-ram` or `unknown-budget`: Windows did not supply enough information to confirm a fit.
   Check memory reporting. For `no-devices`, check the selected buses and which GPUs are visible.
-- A refusal also lists the other programs holding VRAM on each serving card. They are context,
-  not the reason: the check counts host memory. Closing them, or setting them to Power saving in
-  Windows' graphics settings, gives the cards back VRAM, so fewer experts need host memory.
+- If the refusal names host memory, check Available RAM, commit and the pin
+  budget first. When VRAM runs short, the log can also identify applications
+  using the serving cards. Closing them can make more room for GPU weights.
+
+### Windows commit and the page file
+
+Check **Task Manager → Performance → Memory → Committed** before loading a
+large model. The second figure minus the first is the remaining system commit.
+The page file raises the limit even if Windows has written nothing to it.
+Error 1455 means Windows could not commit memory. A failed pinned staging
+allocation can also mean that too little physical RAM was available.
+
+With one process per card, compare the log's `planned Windows commit` across
+all ranks with the available commit. Ordinary HIP device pools can count
+alongside pinned RAM. For example, a four-card Flash load used 123.40 GiB
+pinned and 29.95 GiB per card. The observed increase was about 243 GB.
+Do not add the device pools again if the plan already includes them.
+Leave room for transient allocations and other programs. A plan cannot
+reserve that room.
+
+Close other applications or reduce context and concurrency. If commit
+is the constraint, check that the page file can grow and its drive has
+free space. Increasing it cannot raise a pin limit or replace RAM.
 
 ## 4. One process a card
 
-Because the budget is per process, one process for each card gives each card the whole budget.
-Brilliance serves a model that way on named profiles (`ernie55-4card-ppc`, `glm53-flash-4card-ppc`,
-`deepseek41-2card`). `SUPPORT.md`'s "One process a card" section has what it carries, what it
-refuses and how it stops.
+Windows limits pinned memory per process according to the number of GPUs
+the process can see. **One process per card (PPC)** gives each GPU a worker
+that sees only that card. Each worker gets the single-card limit. They still
+share one machine's RAM and commit budget.
 
-- **Turning it on:** `server.process-per-card: true` in a profile, or `serve.ps1 <profile> -Ppc`.
-  `BRILLIANCE_PPC=0` keeps one process whatever the profile says.
-- **Each rank's limit** is its one card's budget less 2 GiB (97.67 GiB on the test machine).
-- **The job's limit:** `server.ppc-pin-limit-gib` or `BRILLIANCE_PPC_PIN_LIMIT_GIB`, the lower
-  wins. It only lowers the default: the ranks' limits added up, and Available less the floor and
-  the processes' own allowances. It is checked before any pool is pinned, and again at every pin.
-- **One verdict for every rank:** the job is refused when a rank passes its own limit, the job
-  passes its limit, or the job's combined peak (every rank's pools and other pins, the RAM store,
-  loading, and 8 GiB for the leader and 2 GiB a follower) passes Available less 6 GiB. A refusal
-  names the largest equal `host-pool-mib` that fits.
-- **Which to use:** `serve.ps1 <profile> -Advise` plans both ways on your cards, loads no weight,
-  and recommends one process, one a card, or one a card after named changes.
-  `serve.ps1 <profile> -Check` prints the machine's limits without starting anything.
+PPC can make a larger pinned pool possible. It leaves the configured pool
+sizes alone. When the same weights fit in the same tiers either way, adding
+processes may make little difference to speed.
+
+Each worker manages the routed experts assigned to its GPU. A promotion
+moves one of those experts into that GPU's VRAM. The assignment stays
+the same in a single process. PPC explicitly shares some buffers, such
+as communication buffers and a RAM n-gram table, across workers.
+Each worker that registers a shared buffer uses part of its pin budget
+even though the bytes occupy physical RAM once.
+
+### Select the layout
+
+- Leave `process-per-card: auto` under `server:` to use one process when
+  it can pin the requested memory and PPC when needed and supported.
+- Set `true` to request PPC or `false` for a single process. For one launch,
+  `-Ppc` or `BRILLIANCE_PPC=1` requests PPC. `BRILLIANCE_PPC=0` keeps one process.
+- Run `.\serve.ps1 <profile> -Check` for the machine limits. Use `-Advise`
+  separately to compare the model's plans on the selected cards. It favors
+  less file-backed overflow, then less total unpinned overflow, among plans
+  that fit. Review any suggested changes and run it again after editing.
+- Check `engine.process_per_card` in `/server_info` or the startup log to
+  confirm the layout. See "One process a card" in `SUPPORT.md` for limits.
+
+### Choose where overflow goes
+
+Both process layouts use the same model settings. The pinned pool
+(`host-pool-mib`) and ordinary RAM store (`expert-ram-mib`) are totals
+in MiB, divided among the ranks.
+
+| Goal | Settings under the model | Trade-off |
+|---|---|---|
+| Keep routed experts in VRAM or pinned RAM | `weights-disk-tier: false` and `expert-ram-mib: 0` | Loading fails if the pinned pool is too small. |
+| Use ordinary RAM for overflow | `weights-disk-tier: true` and a positive `expert-ram-mib` | Copies pass through pinned buffers. Experts beyond the store can come from the file. |
+| Allow file reads without an ordinary RAM store | `weights-disk-tier: true` and `expert-ram-mib: 0` | Uses less RAM but can make generation much slower. |
+
+### Examples from shipped profiles
+
+| Profile | Where the routed experts live | What can change while serving |
+|---|---|---|
+| NemoChonk Nano KTQ Next M382 on two or four cards | All in VRAM. Both profiles keep the vision tower in host RAM. The two-card profile also sets `embedding-placement: ram`. | No off-card experts to promote. |
+| `deepseek41-4card-pearcenator-v2` | VRAM and 32 GiB of pinned RAM across four workers. The n-gram table uses disk. | Experts can move between VRAM and pinned RAM. |
+| DeepSeek 1214 V2 concurrent text, `-equal` and `-uneven` | The same 32 GiB pool across four workers with the vision encoder in pinned RAM. | Expert counts per rank stay fixed. Each worker can promote busy experts to VRAM and demote cooler ones. |
+| `deepseek41-2card` | VRAM, a 40 GiB pinned pool, up to 24 GiB of ordinary RAM and file fallback. | Dynamic promotion and streaming can both occur. |
+| Pruned NemoChonk Flash on four cards | VRAM and a pinned pool of 54 GiB for GPTQ or 52 GiB for IQ3R-S. | Both profiles allow promotion without streaming from ordinary RAM or the file. |
+| `glm53-flash-4card` in Sandbox or standalone | VRAM, an 18 GiB pinned pool and up to 40 GiB of ordinary RAM. | Placement stays fixed to avoid evicting pooled experts to the file tier. Prefill can stage temporary copies. |
+
+Two other GLM 5.3 profiles keep placement fixed. `glm53-flash-4card-ppc`
+favors time to first token and `glm53-flash-4card-ppc-decode-mtp` favors
+total request time. `glm53-flash-4card-ppc-decode` uses dynamic placement
+for sustained decode.
+
+### Check the job budget
+
+Each worker must fit its own pin limit. The job also checks the sum of
+the workers' pins against what Windows can supply. `server.ppc-pin-limit-gib`
+and `BRILLIANCE_PPC_PIN_LIMIT_GIB` can only lower that maximum. The lower
+value wins.
+
+The host peak includes the pools, other pins, ordinary RAM store, loading
+costs and allowances of 8 GiB for the leader and 2 GiB per follower.
+On the first load, the calculation credits memory already used from those
+allowances. A later load can have less room. The job checks that at least
+6 GiB will remain available, then checks again at pin time. A refusal can
+name the largest equal pool that fits per rank. Check whether a figure is
+per rank or total before using it in YAML.
 
 ### Measured (the test machine, all four cards at -20% board power, -50 mV, VRAM at 2518 MHz)
+
+These historical results illustrate the cost of staging. The profile names identify the
+layouts used for those measurements. Shipped settings have since changed.
 
 ERNIE-5.5-Flash-Preview at four cards, 16K x 1; decode over 8 greedy prompts, raw prefill at 2K
 and 8K; each layout measured twice after one boot:
@@ -193,7 +335,8 @@ and 8K; each layout measured twice after one boot:
 - The one-a-card job pins 65.54 GiB; its peak is 79.54 GiB; the lowest Available seen while it
   served was 36.2 GiB.
 
-DeepSeek-V4.1 at two cards (ROCm 10.2, after a fresh boot, before 0.4.1's decode switches; with them `deepseek41-2card` decodes about 34.1 tok/s):
+Historical DeepSeek 1017 measurements on two cards with ROCm 10.2. The former
+64 GiB pinned layout below predates the 1214 profiles in section 4.
 
 | Layout | Profile | Decode tok/s | Prefill 2K / 3.5K tok/s |
 |---|---|---|---|
@@ -227,9 +370,9 @@ less the 6 GiB floor. Your startup report has the real numbers.
   two cards) is possible. The big Flash models will read much from the drive.
 - **96 GB:** four-card models get about 17 GiB pinned in one process; use hot-first expert profiles
   so the pinned room holds the busiest experts.
-- **128 GB (the test machine):** every shipped profile runs. The four-card big models are limited by
-  the 22.9 GiB one-process limit, not by RAM; one process a card raises it to about 106 GiB in
-  all (`ernie55-4card-ppc` pins about 65.5 GiB).
+- **128 GB (the test machine):** one process with four visible cards can pin about 23 GiB.
+  PPC raises the combined limit, but a large context, several concurrent requests or
+  other programs can still prevent a load. Check Available RAM and commit first.
 - **256 GB:** one process at two cards can pin about 100 GiB; one process a card lets the big Flash
   models keep nearly every expert pinned.
 - **Cards:** with one card the whole budget is one process's and the card's VRAM is the limit; with
@@ -240,7 +383,6 @@ less the 6 GiB floor. Your startup report has the real numbers.
 
 ## 6. Settings
 
-`REFERENCE.md` has each one with its default: `host-pool-mib`, `expert-ram-mib`,
-`host-headroom-mib`, `host-pool-noncoherent`, `prefill-stage`, `expert-profile`,
-`process-per-card`, `ppc-pin-limit-gib`, `BRILLIANCE_PIN_LIMIT_GIB` and
-`BRILLIANCE_PPC_PIN_LIMIT_GIB`.
+See "Expert placement on Windows" in `REFERENCE.md` for a YAML example,
+the controls for each tier and how to verify a change. The setting tables
+also cover `BRILLIANCE_PIN_LIMIT_GIB` and `BRILLIANCE_PPC_PIN_LIMIT_GIB`.

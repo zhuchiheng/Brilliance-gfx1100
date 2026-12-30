@@ -840,6 +840,36 @@ int main(int argc, char** argv) {
     }
     stable_suite(rng, quick);
     check_i8(rng);
+    /* Multiple key tiles, including holes. Test the same cache types as
+     * the Hy4.1 sliding window and sparse indexer, past both split caps. */
+    if (!quick) {
+        std::mt19937 prefill_rng(1797);
+        for (int tp : { 2, 4 }) {
+            for (bool sel : { false, true }) {
+                Problem q;
+                const int heads = (sel ? 32 : 64) / tp;
+                make_paged(q, { 65 }, { 97 }, heads, 16, sel ? 0 : 512, true, prefill_rng);
+                if (sel) {
+                    make_sel_from_paged(q);
+                    make_i8(q);
+                    q.rot = true;
+                }
+                const auto want = sel ? ref_sel(q, true) : ref_paged(q);
+                std::vector<uint16_t> base, got;
+                double err = 0;
+                report(std::string(sel ? "i8 selected" : "bf16 paged") + " prefill M65 TP" +
+                           std::to_string(tp) + " vs baseline and f64",
+                       launch(q, sel, 0, base, 0) == RAD_OK && launch(q, sel, 7, got, 0) == RAD_OK &&
+                       got == base && close_to(got, want, err));
+                if (sel && tp == 4) {
+                    report("DFly rows without stable cannot pin shared prefill",
+                           launch(q, true, 7, got) == RAD_E_UNSUPPORTED);
+                    report("stable verification cannot pin shared prefill",
+                           launch(q, true, 7, got, 1) == RAD_E_UNSUPPORTED);
+                }
+            }
+        }
+    }
     check_edge(16, 512, 600, rng);
     if (!quick) check_edge(64, 512, 530, rng);
     /* The selection form on its own tables: scattered pages, holes, a zero length. */

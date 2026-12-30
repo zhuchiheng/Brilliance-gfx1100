@@ -28,7 +28,7 @@ CLASSES = ('exact sweep', 'portable carry', 'native seam', 'project adaptation',
 # EXCLUDE): private like them, so the shipped ledger names none (win/tests/public_tree_test.py).
 INTERNAL_PATHS = 'win/investigations/upstream-paths-internal.tsv'
 SOURCES = {'radiance', 'brilliance', 'third-party', 'hy4flash', 'generated', 'ktq', 'ernie55', 'qwen4',
-           'looper', 'pp2xtp2', 'opencast', 'nemochonk', 'pearcenator', 'gguf-on-radiance'}
+           'looper', 'pp2xtp2', 'opencast', 'nemochonk', 'pearcenator', 'gguf-on-radiance', 'radiance-mesh'}
 
 
 def git(*args, data=None):
@@ -230,7 +230,7 @@ def check_projects(before, after, paths, pairs, errors):
         errors.append(f'missing project record for plugin/{project}')
     for project in sorted(projects):
         record = f'plugin/{project}/UPSTREAM.md'
-        url = re.search(r'https://(?:(?:github\.com|codeberg\.org|huggingface\.co)/[\w.-]+/[\w.-]+|api-docs\.deepseek\.com/guides/computer_use)', text(record))
+        url = re.search(r'https://(?:(?:github\.com|codeberg\.org|git\.radiance\.stilldeadco\.de|huggingface\.co)/[\w.-]+/[\w.-]+|api-docs\.deepseek\.com/guides/computer_use)', text(record))
         if not url or not re.search(r'(?m)^\| [^|]+\| ' + re.escape(url[0]) + r'(?=/|\s)', watch):
             errors.append(f'project missing from watch list: {record}')
 

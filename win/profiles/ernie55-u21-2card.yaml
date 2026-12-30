@@ -40,7 +40,7 @@
 #   draft-hybrid/coupling: on,    drafting, coupled verification, traversal verify and an adaptive depth that
 #   draft-verify: traversal,      stops at 0.65 acceptance.
 #   draft-depth: adaptive, draft-depth-stop: 0.65
-#   deterministic: true           placement fixed at load.
+#   deterministic: false          experts move with demand. Greedy replies can vary.
 #
 # Opt-ins this build adds for ERNIE (all off here; SUPPORT.md lists them): RADIANCE_ERNIE_PIPE (the fork's
 # two-piece pipelined prefill, on by default there), RADIANCE_ERNIE_DSA_ONLY_I8, RADIANCE_ERNIE_PART_BF16,
@@ -86,5 +86,5 @@ models:
     draft-verify: traversal
     draft-depth: adaptive
     draft-depth-stop: 0.65
-    deterministic: true
+    deterministic: false
     weight-prefetch: off

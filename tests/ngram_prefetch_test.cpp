@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>   /* brl_prefetch_ranges (win/compat) */
 #include <unistd.h>
+#include "../core/runtime/rowprefetch.h"
 #endif
 
 #include <cstddef>
@@ -319,6 +320,99 @@ TEST(a_range_has_the_entry_layout) {
     /* libavx passes avx::pf::Range arrays as brl_prefetch_range (avx_ngram.cpp). */
     CHECK_EQ(sizeof(Range), sizeof(brl_prefetch_range));
     CHECK_EQ(offsetof(Range, bytes), offsetof(brl_prefetch_range, bytes));
+}
+
+TEST(plane_prefetch_batch_converts_runs_to_addr_and_bytes) {
+    /* core's rad::PageRun is {first, last} (END address); brl_prefetch_range is {addr, bytes}.
+     * Passing `last` as `bytes` would ask for gigabytes from an arbitrary high address. */
+    const uintptr_t base = 0x10000;
+    const uintptr_t pg = (uintptr_t)rad::row_prefetch_page();
+    const rad::PageRun runs[3] = { { base + 2 * pg, base + 5 * pg },
+                                   { base,           base + pg },
+                                   { base + pg,      base + 2 * pg } };
+    brl_prefetch_range out[4] = {};
+    CHECK(brl::kPlanePrefetchBatch >= 64 && brl::kPlanePrefetchBatch <= 2048);
+    CHECK_EQ(brl::prefetch_ranges_from_runs(runs, 3, out, 4), (uint64_t)(5 * pg));
+    CHECK_EQ(out[0].addr, reinterpret_cast<void*>(base + 2 * pg));
+    CHECK_EQ(out[0].bytes, (size_t)(3 * pg));   /* end - start, NOT the end pointer */
+    CHECK_EQ(out[1].addr, reinterpret_cast<void*>(base));
+    CHECK_EQ(out[1].bytes, (size_t)pg);
+    CHECK_EQ(out[2].addr, reinterpret_cast<void*>(base + pg));
+    CHECK_EQ(out[2].bytes, (size_t)pg);
+    /* The cap is enforced. */
+    CHECK_EQ(brl::prefetch_ranges_from_runs(runs, 3, out, 2), (uint64_t)(4 * pg));
+    CHECK_EQ(out[1].bytes, (size_t)pg);
+}
+
+TEST(mapped_plane_prefetch_batches_and_deduplicates) {
+    /* The Windows embed_lookup_planes path (core/runtime/rowprefetch.cpp): collect mapped page
+     * runs from the ids, coalesce, and submit them in bounded bulk prefetch calls. */
+    const int64_t pg = rad::row_prefetch_page();
+    const std::string path = radtest::tmp_path("plane_prefetch.bin");
+    auto check_gather = [&](int64_t rows, int64_t rb0, int64_t rb1,
+                            const std::vector<int32_t>& ids, size_t scratch_cap) {
+        const size_t plane0 = (size_t)(rows * rb0 + pg);
+        const size_t plane1 = (size_t)(rows * rb1 + pg);
+        const size_t bytes = plane0 + plane1;
+        std::vector<unsigned char> data(bytes, 0x5a);
+        {
+            FILE* f = std::fopen(path.c_str(), "wb");
+            REQUIRE(f != nullptr);
+            CHECK_EQ(std::fwrite(data.data(), 1, bytes, f), bytes);
+            std::fclose(f);
+        }
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        REQUIRE(fd >= 0);
+        void* map = mmap(nullptr, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        REQUIRE(map != MAP_FAILED);
+        uint8_t* v = static_cast<uint8_t*>(map);
+        RadTensor t[2]{};
+        t[0].data = v; t[0].dtype = RAD_U8; t[0].rank = 1;
+        t[1].data = v + plane0; t[1].dtype = RAD_U8; t[1].rank = 1;
+        rad::RowPrefetch rp;
+        rp.n = 2;
+        rp.opd[0] = 0; rp.row_bytes[0] = rb0;
+        rp.opd[1] = 1; rp.row_bytes[1] = rb1;
+        rp.rows = rows;
+        rp.voff = 0;
+        RadTensor it{};
+        it.data = const_cast<int32_t*>(ids.data()); it.dtype = RAD_I32; it.rank = 1;
+        it.shape[0] = (int64_t)ids.size(); it.stride[0] = 1;
+        rad::RowPrefetchScratch s;
+        s.reserve(scratch_cap);
+        const size_t runs_cap = s.runs.capacity();
+        std::set<uintptr_t> want;
+        for (int32_t id : ids) {
+            if (id < 0 || id >= rows) continue;
+            for (int64_t off = 0; off < rb0; off += pg)
+                want.insert((uintptr_t)((id * rb0 + off) / pg));
+            for (int64_t off = 0; off < rb1; off += pg)
+                want.insert((uintptr_t)(rows + 1 + (id * rb1 + off) / pg));
+        }
+        CHECK_EQ(rad::row_prefetch(rp, it, it.shape[0], t, &s), (int64_t)want.size());
+        CHECK_EQ(s.runs.capacity(), runs_cap);   /* no scratch growth on the path */
+        CHECK_EQ(s.runs.size(), (size_t)0);
+        CHECK(v[0] == 0x5a && v[bytes - 1] == 0x5a);
+        /* An unsupported id dtype is refused without submitting any batch. */
+        float fids[2] = { 0.f, 1.f };
+        RadTensor ft{};
+        ft.data = fids; ft.dtype = RAD_F32; ft.rank = 1;
+        ft.shape[0] = 2; ft.stride[0] = 1;
+        CHECK_EQ(rad::row_prefetch(rp, ft, 2, t, &s), (int64_t)-1);
+        CHECK_EQ(munmap(map, bytes), 0);
+    };
+    /* Repeated ids over many small flushes: dedup across the gather, one bulk call. */
+    std::vector<int32_t> repeated;
+    for (int pass = 0; pass < 3; ++pass)
+        for (int32_t id = 0; id < 300; ++id) repeated.push_back(id);
+    repeated.insert(repeated.end(), { -1, 300, 400 });
+    check_gather(300, pg, 2 * pg, repeated, 64);
+    /* Non-touching pages above kPlanePrefetchBatch: several bounded bulk calls. */
+    std::vector<int32_t> strided;
+    for (int32_t id = 0; id < 2600; id += 2) strided.push_back(id);
+    strided.insert(strided.end(), { -1, 2600 });
+    check_gather(2600, pg, pg, strided, 4096);
 }
 #endif
 

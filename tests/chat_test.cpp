@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <initializer_list>
 #include <sstream>
 #include <string>
 
@@ -1404,6 +1405,90 @@ TEST(template_budgets_refuse_as_values_never_as_crashes) {
     CHECK(ok.find("A1B10C") != std::string::npos);
 }
 
+/* Clients send a tool result with the id of its call and no name: the OpenAI API has no name there,
+ * and the Anthropic one only tool_use_id. A template that prints the name then looks for it, and
+ * Muse Glimmer's walks the whole conversation for every result. Agents reach hundreds of calls; at
+ * about 400 that walk spent the step budget above and the request was refused. */
+static const char* const kFindsNames =
+    "{%- for message in messages -%}"
+    "{%- if message.role == 'tool' -%}"
+    "{%- set tname = message.get('name') -%}"
+    "{%- if not tname -%}"
+    "{%- set tcid = message.get('tool_call_id') -%}"
+    "{%- set tns = namespace(name=tcid if tcid else '') -%}"
+    "{%- for m in messages -%}{%- if m.get('tool_calls') -%}{%- for tc in m['tool_calls'] -%}"
+    "{%- if tc.id is defined and tc.id == tcid -%}{%- set tns.name = tc.function.name -%}{%- endif -%}"
+    "{%- endfor -%}{%- endif -%}{%- endfor -%}"
+    "{%- set tname = tns.name -%}"
+    "{%- endif -%}"
+    "<tool {{ tname }}>{{ message.content }}</tool>"
+    "{%- else -%}"
+    "<{{ message.role }}>{{ message.content }}"
+    "{%- for tc in message.get('tool_calls') or [] -%}<call {{ tc.function.name }}>{%- endfor -%}"
+    "{%- endif -%}"
+    "{%- endfor -%}";
+
+static void tool_turn(json* msgs, const std::string& id, const std::string& name) {
+    json call = { { "id", id }, { "type", "function" },
+                  { "function", { { "name", name }, { "arguments", "{}" } } } };
+    json calls = json::array();
+    calls.push_back(call);
+    msgs->push_back({ { "role", "assistant" }, { "content", "" }, { "tool_calls", calls } });
+    msgs->push_back({ { "role", "tool" }, { "tool_call_id", id }, { "content", "out" } });
+}
+
+static std::string rendered(const std::string& tmpl, const json& msgs) {
+    ChatTemplate t;
+    CHECK_OK(t.load(tmpl, "", ""));
+    ChatOptions opt;
+    opt.add_generation_prompt = false;
+    ChatPrompt p;
+    CHECK_OK(t.apply(msgs, json(), opt, &p));
+    return p.prompt;
+}
+
+TEST(a_long_agent_conversation_renders_when_the_template_looks_up_each_tool_name) {
+    json msgs = json::array();
+    msgs.push_back({ { "role", "user" }, { "content", "go" } });
+    std::string want = "<user>go";
+    for (int i = 0; i < 1500; ++i) {
+        const std::string name = i % 2 ? "read" : "bash";
+        tool_turn(&msgs, "call_" + std::to_string(i), name);
+        want += "<assistant><call " + name + "><tool " + name + ">out</tool>";
+    }
+    CHECK(rendered(kFindsNames, msgs) == want);
+}
+
+/* Only a name the template would have found itself is filled in. */
+TEST(a_tool_name_the_template_must_settle_is_left_to_it) {
+    json msgs = json::array();
+    msgs.push_back({ { "role", "user" }, { "content", "go" } });
+    /* One id, two tools: this template takes the last, for both results. */
+    tool_turn(&msgs, "call_0", "bash");
+    tool_turn(&msgs, "call_0", "read");
+    /* A result whose call is gone from the history: this template prints the id. */
+    msgs.push_back({ { "role", "tool" }, { "tool_call_id", "lost" }, { "content", "out" } });
+    /* A name the client did send stays, whatever the call was. */
+    tool_turn(&msgs, "call_9", "bash");
+    msgs[msgs.size() - 1]["name"] = "mine";
+    CHECK_EQ(rendered(kFindsNames, msgs),
+             std::string("<user>go<assistant><call bash><tool read>out</tool>"
+                         "<assistant><call read><tool read>out</tool><tool lost>out</tool>"
+                         "<assistant><call bash><tool mine>out</tool>"));
+}
+
+TEST(a_template_that_prints_a_name_only_when_sent_one_is_given_none) {
+    const std::string tmpl =
+        "{%- for m in messages -%}<{{ m.role }}{% if m.get('name') %} name={{ m['name'] }}{% endif %}"
+        "{% if m.get('tool_call_id') %} id={{ m['tool_call_id'] }}{% endif %}>{{ m.content }}"
+        "{%- for tc in m.get('tool_calls') or [] -%}<call {{ tc.function.name }}>{%- endfor -%}"
+        "{%- endfor -%}";
+    json msgs = json::array();
+    msgs.push_back({ { "role", "user" }, { "content", "go" } });
+    tool_turn(&msgs, "call_0", "bash");
+    CHECK_EQ(rendered(tmpl, msgs), std::string("<user>go<assistant><call bash><tool id=call_0>out"));
+}
+
 TEST(an_empty_template_is_the_chatml_fallback_and_says_which_one_it_is) {
     ChatTemplate t;
     CHECK_OK(t.load("", "", ""));
@@ -1632,6 +1717,65 @@ TEST(a_dotted_integer_is_an_index_as_in_jinja2) {
     ChatPrompt p;
     CHECK_OK(first.apply(msgs, json(), ChatOptions{}, &p));
     CHECK_EQ(p.prompt, std::string("hi|assistant"));
+}
+
+/* Jinja2 reads `a < b <= c` as `a < b and b <= c`, each operand evaluated once, left to right, up to
+ * the first false. The engine read it as `(a < b) <= c` and threw, a boolean having no order. */
+TEST(a_chain_of_ordering_operators_reads_as_in_jinja2) {
+    static const char* const kOps[] = { "<", "<=", ">", ">=" };
+    static const char* const kText[] = { "1", "2", "2.0", "2.5" };
+    static const double kValue[] = { 1, 2, 2, 2.5 };
+    auto holds = [](double a, int op, double b) {
+        return op == 0 ? a < b : op == 1 ? a <= b : op == 2 ? a > b : a >= b;
+    };
+    /* Every operator beside every other, over every triple, then every three operators over four. */
+    std::string src, want;
+    auto add = [&](std::initializer_list<int> v, std::initializer_list<int> o) {
+        const int* val = v.begin();
+        std::string expr = kText[*val];
+        bool truth = true;
+        for (int op : o) {
+            truth = truth && holds(kValue[val[0]], op, kValue[val[1]]);
+            expr += std::string(" ") + kOps[op] + " " + kText[*++val];
+        }
+        src += "{{ '1' if " + expr + " else '0' }}";
+        want += truth ? '1' : '0';
+    };
+    for (int o = 0; o < 16; ++o)
+        for (int v = 0; v < 64; ++v) add({ v / 16, v / 4 % 4, v % 4 }, { o / 4, o % 4 });
+    CHECK_EQ(render_inline(src), want);
+    CHECK_EQ(want.size(), (size_t)1024);
+    src.clear();
+    want.clear();
+    for (int o = 0; o < 64; ++o)
+        for (int v = 0; v < 81; ++v)    /* 1, 2 and 2.5 */
+            add({ v / 27 + (v / 27 == 2), v / 9 % 3 + (v / 9 % 3 == 2), v / 3 % 3 + (v / 3 % 3 == 2),
+                  v % 3 + (v % 3 == 2) }, { o / 16, o / 4 % 4, o % 4 });
+    CHECK_EQ(render_inline(src), want);
+    CHECK_EQ(want.size(), (size_t)5184);
+
+    auto render = [](const char* expr) { return render_inline(std::string("{{ ") + expr + " }}"); };
+    CHECK_EQ(render("1 < 2 < 3 < 4 < 5"), std::string("True"));
+    CHECK_EQ(render("1 < 2 < 3 < 4 < 4"), std::string("False"));
+    CHECK_EQ(render("not 1 < 3 < 2"), std::string("True"));
+    CHECK_EQ(render("1 + 1 <= 2 * 1 < 7 - 4 and 5 > 4 > 3"), std::string("True"));
+    CHECK_EQ(render("3 < 2 < raise_exception('evaluated')"), std::string("False"));
+    CHECK_EQ(render_inline("{% set l = [1, 2, 3, 9] %}{{ l.pop(0) < l.pop(0) < l.pop(0) }}{{ l }}"),
+             std::string("True[9]"));
+
+    /* What has no order is still refused, and a chain with ==, != or `in` is still grouped from the
+     * left, unlike jinja2: a template may render that way today. */
+    const json msgs = json::array({ { { "role", "user" }, { "content", "hi" } } });
+    for (const char* bad : { "1 < 2 < raise_exception('evaluated')", "1 < 2 < none", "1 < 2 < 'a'",
+                             "none < 2 < 3", "(1 < 2) < 3", "1 < 2 < 3 == true" }) {
+        ChatTemplate t;
+        ChatPrompt p;
+        const std::string tmpl = std::string("{{ ") + bad + " }}";
+        if (!(t.load(tmpl, "", "") < 0 || t.apply(msgs, json(), ChatOptions(), &p) < 0))
+            ::radtest::fail(__FILE__, __LINE__, std::string(bad) + " was not refused");
+    }
+    CHECK_EQ(render("1 < 2 == true"), std::string("True"));
+    CHECK_EQ(render("'a' in 'apple' == true"), std::string("True"));
 }
 
 /* jinja2's unique: first occurrences in order, strings folded unless case_sensitive, by attribute

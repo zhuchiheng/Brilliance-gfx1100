@@ -102,6 +102,13 @@ add_test(NAME zone_mark_launch_test
                  -File "${CMAKE_CURRENT_SOURCE_DIR}/zone_mark_launch_test.ps1")
 set_tests_properties(zone_mark_launch_test PROPERTIES LABELS unit TIMEOUT 300 SKIP_RETURN_CODE 77)
 
+# Every test of the build has a hub address nothing answers and a model cache under the build tree
+# (brl_keep_tests_local, win/cmake/BrillianceTests.cmake); this one fails when one has not.
+add_test(NAME tests_stay_local_test
+         COMMAND ${CMAKE_COMMAND} "-DBUILD=${CMAKE_BINARY_DIR}" "-DCTEST=${CMAKE_CTEST_COMMAND}"
+                 -P "${CMAKE_CURRENT_SOURCE_DIR}/tests_stay_local_test.cmake")
+set_tests_properties(tests_stay_local_test PROPERTIES LABELS unit TIMEOUT 60)
+
 # radiance's own subcommands for what the scripts compiled into PowerShell before (issue #7):
 # --list-cards with no card shown (count 0), its --out/--for-pid file; --send-ctrl-break's command
 # line, and a real Ctrl-Break through tools\stop-server.ps1 to a stand-in in a hidden console of its
@@ -356,6 +363,10 @@ if(RAD_PYTHON3)
   add_test(NAME pipe_proxy_test
            COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/pipe_proxy_test.py)
   set_tests_properties(pipe_proxy_test PROPERTIES LABELS unit TIMEOUT 60)
+  foreach(test goose_memory_test goose_tutorial_test goose_native_mcp_test goose_cron_test goose_native_scheduler_test goose_schedule_cancel_test)
+    add_test(NAME ${test} COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/${test}.py)
+    set_tests_properties(${test} PROPERTIES LABELS unit TIMEOUT 120)
+  endforeach()
   # Mock ACP sessions and a single-use Windows launch grant, without DSH.
   add_test(NAME goose_computer_use_test COMMAND ${RAD_PYTHON3} -B ${CMAKE_CURRENT_SOURCE_DIR}/goose_computer_use_test.py)
   set_tests_properties(goose_computer_use_test PROPERTIES LABELS unit TIMEOUT 120)
@@ -372,7 +383,7 @@ if(RAD_PYTHON3)
   # Renamed repositories in Local files, the download plan, companions and Discover (dashboard_repo_alias_test).
   foreach(test dashboard_package_files_test dashboard_discover_test dashboard_qol_test
                dashboard_profile_settings_test dashboard_benchmarks_test dashboard_model_plugins_test
-               dashboard_repo_alias_test)
+               dashboard_repo_alias_test dashboard_swa_kv_bf16_test)
     add_test(NAME ${test} COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/${test}.py)
     set_tests_properties(${test} PROPERTIES LABELS unit TIMEOUT 120
       ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
@@ -964,6 +975,19 @@ if(RAD_HIP_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 120
     ENVIRONMENT "RAD_TEST_STRICT=1;RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
+endif()
+
+# Bounded isolated four-rank HIP prototype for DS41TRACE pair sharing (runbook row pair-probe):
+# one or two global ranks per worker process, HIP_VISIBLE_DEVICES set by the external harness.
+# Built on demand only (EXCLUDE_FROM_ALL), no test or install entry.
+if(RAD_HIP_FOUND)
+  add_executable(pair_probe EXCLUDE_FROM_ALL
+                 pair_probe.cpp pair_probe_kernel.hip)
+  set_source_files_properties(pair_probe_kernel.hip PROPERTIES LANGUAGE HIP)
+  target_include_directories(pair_probe PRIVATE "${CMAKE_SOURCE_DIR}/tests" "${CMAKE_SOURCE_DIR}/core" "${RAD_HIP_INCLUDE}")
+  target_link_libraries(pair_probe PRIVATE rad_core)
+  target_compile_features(pair_probe PRIVATE cxx_std_20)
+  set_target_properties(pair_probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 endif()
 
 # How r4d_selftest finds libref beside the plugin under test when the plugin's path is written with

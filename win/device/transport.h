@@ -15,17 +15,26 @@ using CaptureFn = void (*)(const long long*, const char* const*, int);
 using GateFn = int (*)();
 using TrafficFn = int (*)(int, long long*, int, long long*, int, long long*);
 using DefaultFn = int (*)(long long, int, long long, long long);
+/* Optional libr4d export: the engine's serialized link-probe figures for one tensor-parallel
+ * group (rank, PCI bus and slower-direction GB/s per rank), or n=0 to clear that group. */
+using EngineLinksFn = int (*)(long long group, int n, const int* rank, const int* bus,
+                              const double* gbs);
 
 struct Hooks {
     uint64_t generation = 0;
     TrafficFn traffic = nullptr;
     std::vector<DefaultFn> defaults;
     GateFn open_gates = nullptr;
+    /* Kernel plugins with collectives of their own that wait for other processes export
+     * rad_ppc_open_gates; the job's abort calls each beside libr4d's. */
+    std::vector<GateFn> plugin_gates;
     GateFn abort_ref = nullptr;
     CountFn counters = nullptr;
     CountFn ranges = nullptr;
     CaptureFn capture = nullptr;
     TextFn dump = nullptr;
+    /* Consumed by ar4_settle only after rank/bus validation. */
+    EngineLinksFn engine_links = nullptr;
 };
 
 void bind(const std::vector<Plugin>& plugins);

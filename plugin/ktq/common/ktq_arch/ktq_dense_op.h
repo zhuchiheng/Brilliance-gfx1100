@@ -63,12 +63,16 @@ struct KtqDenseWeight {
     char act[KTQ_ACT_STR] = "f16";   /* the activation mode (ktq_act.h), from the container's metadata */
     int64_t codes_bytes = 0;         /* exact byte size of pf_weight() on this rank (for prefetch clamping) */
 
-    /* A stock rotated-int8 weight (ktq_i8_encoding: radiance's i8a8h form, int8 codes with a bf16 scale a (row, 128 of K)
-     * under fwht128, or IQ8R's u8 scale a (row, 256) under a bf16 one a row), read by stock gemm_nt_q (i8a8h) over the
-     * rotated int8 activation pair its shared-input group's KtqI8In writes once from the group's bf16 input. */
+    /* A stock rotated-int8 / IQR trellis weight (ktq_i8_encoding: radiance's i8a8h form, int8 codes with a bf16 scale
+     * a (row, 128 of K) under fwht128, IQ8R's u8 scale a (row, 256) under a bf16 one a row, or W8hForm::Trellis
+     * u5/u6/u7 MAD trellis under fwht128), read by stock gemm_nt_q (i8a8h) over the rotated int8 activation pair its
+     * shared-input group's KtqI8In writes once from the group's bf16 input. */
     bool is_i8 = false;
     rad_weight w_i8 = 0, w_i8_scale = 0;   /* the codes view and the scale view (rad_linear.h decl_w8h_views) */
     int64_t i8_group = 0;                  /* the scale group along K, which the activation pair shares */
+    int64_t i8_w_rb = 0;                   /* trellis tcq_rb row-block scale stride (0 when per-row / non-rb) */
+    int64_t rows = 0;                      /* logical rows declared on this rank (or whole replicated head rows) */
+    int64_t span_lo = 0;                   /* row-span start in container rows when spanned RAD_SHARD_ROW (else 0) */
     rad_buf i8_q8 = 0, i8_s8 = 0;          /* the activation pair, set by the group's KtqI8In::declare */
     const char* name = nullptr;            /* the logical weight's name, for refusals */
 
@@ -162,12 +166,47 @@ inline const char* ktq_name(const std::string& s) {
     return pool.insert(s).first->c_str();
 }
 
-/* A container entry stored as one of radiance's own rotated-int8 forms, served per tensor beside the ktqi weights:
- * plain int8 codes under fwht128 with a bf16 scale a (row, 128 of K) (libquant `codes=i8 group=128 scale=bf16
- * transform=fwht128`), or IQ8R (the same at a u8 scale a (row, 256) under a bf16 one a row). The narrower i8a8h forms
- * (signed, zero point, table, grid, trellis codes) are not taken. */
+/* A container entry stored as one of radiance's rotated-int8 / IQR trellis forms, served per tensor beside the ktqi
+ * weights: plain int8 codes under fwht128 with a bf16 scale a (row, 128 of K) (libquant `codes=i8 group=128 scale=bf16
+ * transform=fwht128`), IQ8R (the same at a u8 scale a (row, 256) under a bf16 one a row), or W8hForm::Trellis
+ * (codes=u5/u6/u7 tcq=16 tcq_code=mad under fwht128, row-f32 scale/scale.col or group=128 bf16/dyn=1). The remaining
+ * narrower i8a8h forms (signed, zero point, table, grid) are not taken. */
 inline bool ktq_i8_encoding(const RadEncoding& e) {
-    return rad::arch::linear_w8h_form(e) == rad::arch::W8hForm::I8;
+    const rad::arch::W8hForm f = rad::arch::linear_w8h_form(e);
+    return f == rad::arch::W8hForm::I8 || f == rad::arch::W8hForm::Trellis;
+}
+
+inline int64_t ktq_i8_lcm(int64_t a, int64_t b) {
+    if (a <= 0) return b;
+    if (b <= 0) return a;
+    int64_t x = a, y = b;
+    while (y != 0) {
+        const int64_t r = x % y;
+        x = y;
+        y = r;
+    }
+    const int64_t q = a / x;
+    return b > INT64_MAX / q ? a : q * b;
+}
+
+/* Minimum per-rank row alignment for a ktq_i8_encoding weight: 16 for plain i8/IQ8R, or
+ * lcm(16, trellis.block[0]) for W8hForm::Trellis (whole trellis runs along N, typically 256). */
+inline int64_t ktq_i8_row_align(const RadEncoding& e) {
+    int64_t align = 16;
+    if (rad::arch::linear_w8h_form(e) == rad::arch::W8hForm::Trellis) {
+        const RadEncPlane* tp = rad_enc_plane(&e, "trellis");
+        if (tp && tp->block[0] > 0) align = ktq_i8_lcm(align, tp->block[0]);
+    }
+    return align;
+}
+
+/* Minimum per-rank column alignment for a ktq_i8_encoding weight: linear_w8h_group(e) (128 plain i8,
+ * 256 IQ8R), widened to lcm(group, 256) for W8hForm::Trellis (libr4d gemm_nt_q IQR kFK = 256). */
+inline int64_t ktq_i8_col_align(const RadEncoding& e) {
+    const rad::arch::W8hForm form = rad::arch::linear_w8h_form(e);
+    int64_t align = rad::arch::linear_w8h_group(e);
+    if (form == rad::arch::W8hForm::Trellis) align = ktq_i8_lcm(align, 256);
+    return align;
 }
 
 /* A shared-input group (attention q / k / v, GDN qkv / z; gate_up is one weight) runs one activation mode: the
@@ -254,10 +293,14 @@ inline int decl_ktq_weight_span(RadBuilder* b, const char* name, int64_t rows, i
      * checkpoint's own) and fall every weight back to a gemm_nt. */
     int status = rad_weight_encoding(b, name, &enc, logical_shape, &rank);
     if (status == RAD_OK && ktq_i8_encoding(enc)) {
-        /* A stock rotated-int8 entry: the views LinearQ declares for it (codes, and the scale plane named
-         * `<base>.scale`), split as the ktqi record would be along the same shard, rows in 16s and K in whole scale
-         * groups. The op and its activation pair come from decl_ktq_proj and the group's KtqI8In. */
+        /* A stock rotated-int8 / IQR trellis entry: the views LinearQ declares for it (codes, and the scale plane named
+         * `<base>.scale`), split as the ktqi record would be along the same shard, rows in 16s (or whole trellis runs
+         * for W8hForm::Trellis) and K in whole scale groups (256 for IQ8R and W8hForm::Trellis). The op and its
+         * activation pair come from decl_ktq_proj and the group's KtqI8In. */
+        const rad::arch::W8hForm form = rad::arch::linear_w8h_form(enc);
         const int64_t wg = rad::arch::linear_w8h_group(enc);
+        const int64_t row_align = ktq_i8_row_align(enc);
+        const int64_t col_align = ktq_i8_col_align(enc);
         const int64_t erw = (spanned && shard == RAD_SHARD_ROW)
                                 ? (n_parts > 0 ? span_total * n_parts : span_total)
                                 : ((shard == RAD_SHARD_ROW) ? rows * world : rows);
@@ -269,11 +312,15 @@ inline int decl_ktq_weight_span(RadBuilder* b, const char* name, int64_t rows, i
                          (long long)rows, (long long)cols, world);
             return RAD_E_SHAPE;
         }
-        if (rows % 16 || cols % wg ||
-            (spanned && shard == RAD_SHARD_COL && (span_lo % wg || span_hi % wg))) {
-            std::fprintf(stderr, "radiance: %s: '%s' is an int8 weight of [%lld, %lld] on this rank: it takes rows in 16s "
-                                 "and K in whole %lld-column scale groups\n", ktq_log_tag(), name, (long long)rows,
-                         (long long)cols, (long long)wg);
+        bool parts_ok = true;
+        for (int i = 0; i < n_parts; ++i)
+            if (parts[i] % row_align != 0) parts_ok = false;
+        if (rows % row_align || cols % col_align || !parts_ok ||
+            (spanned && shard == RAD_SHARD_ROW && (span_lo % row_align || span_hi % row_align)) ||
+            (spanned && shard == RAD_SHARD_COL && (span_lo % col_align || span_hi % col_align))) {
+            std::fprintf(stderr, "radiance: %s: '%s' is an i8a8h weight of [%lld, %lld] on this rank: it takes rows in "
+                                 "%lld-row blocks and K in whole %lld-column blocks\n", ktq_log_tag(), name,
+                         (long long)rows, (long long)cols, (long long)row_align, (long long)col_align);
             return RAD_E_SHAPE;
         }
         rad::arch::RowParts rp;
@@ -283,8 +330,9 @@ inline int decl_ktq_weight_span(RadBuilder* b, const char* name, int64_t rows, i
         if (base.size() > 7 && base.compare(base.size() - 7, 7, ".weight") == 0) base.resize(base.size() - 7);
         const char* sn = ktq_name(base + ".scale");
         bool two = false;
+        int64_t w_rb = 0;
         RAD_ARCH_TRY(rad::arch::decl_w8h_views(b, name, sn, enc, rows, cols, wg, false, RAD_ACCESS_PER_TOKEN, shard, grp,
-                                               rp, &out->w_i8, &out->w_i8_scale, &two));
+                                               rp, &out->w_i8, &out->w_i8_scale, &two, &w_rb));
         if (spanned && world > 1) {
             const bool col = shard == RAD_SHARD_COL;
             if (!col) {
@@ -301,11 +349,18 @@ inline int decl_ktq_weight_span(RadBuilder* b, const char* name, int64_t rows, i
         }
         out->is_i8 = true;
         out->i8_group = wg;
+        out->i8_w_rb = w_rb;
+        out->rows = rows;
         out->name = ktq_name(name);
-        out->bits = 8;
-        std::snprintf(out->rate, sizeof out->rate, "i8");
+        const int bpw = (enc.n_planes > 0 && rad_dtype_bits(enc.plane[0].dtype) > 0)
+                            ? (int)rad_dtype_bits(enc.plane[0].dtype) : 8;
+        out->bits = bpw;
+        if (form == rad::arch::W8hForm::Trellis)
+            std::snprintf(out->rate, sizeof out->rate, "u%d", bpw);
+        else
+            std::snprintf(out->rate, sizeof out->rate, "i8");
         if (ktq_act_of(name, out->act) != RAD_OK) return RAD_E_FORMAT;
-        out->codes_bytes = rows * cols;
+        out->codes_bytes = (rows * cols * (int64_t)bpw + 7) / 8;
     } else if (status == RAD_OK && ktqi_encoding_is(&enc)) {
         int m = 0, cb = 0, r16 = 0;
         int64_t er = 0, ec = 0;
@@ -340,6 +395,8 @@ inline int decl_ktq_weight_span(RadBuilder* b, const char* name, int64_t rows, i
         }
         out->is_ktq = true;
         out->is_ktqi = true;
+        out->rows = rows;
+        out->span_lo = (spanned && shard == RAD_SHARD_ROW) ? span_lo : 0;
         ktqi_rate_str(m, out->rate);
         out->bits = m;   /* ktqi: 16 K */
         out->codebook = cb;
@@ -474,6 +531,7 @@ inline int decl_ktq_weight_span(RadBuilder* b, const char* name, int64_t rows, i
                                             RAD_ACCESS_PER_TOKEN, shard, grp);
         }
         if (!out->w_bf16) return RAD_E_INVAL;
+        out->rows = rows;
         out->codes_bytes = rows * cols * 2;
         if (spanned && world > 1) {
             if (shard == RAD_SHARD_ROW && n_parts >= 2) {
@@ -507,6 +565,7 @@ struct KtqTestPins {
     bool nt_prep_off = false; /* no multi-suh ktqi_nt_prep site */
     bool rerank_off = false;  /* no ktqi_rerank: the drafter keeps the coarse head's scores */
     int  fuse_off = 0;        /* KTQ_FUSE_* bits (ktq_fuse.h): those step fusions are not declared */
+    bool aq_f16_off = false;  /* no form="f16" AQ site (M=2..min_rows-1) */
 };
 inline KtqTestPins& ktq_test_pins() {
     static KtqTestPins p;
@@ -517,18 +576,31 @@ inline bool ktq_aq_weight(const KtqDenseWeight& w) {
     /* R16 weights (lm_head) do not accept aq past T > 8 (nt.c); never attach KtqAq to them. */
     return w.is_ktqi && !w.r16 && w.codebook == KTQI_CB_MAD && std::strcmp(w.act, "a8g128") == 0;
 }
+inline bool ktq_aq_f16_weight(const KtqDenseWeight& w) {
+    /* MAD f16 weights accept form="f16" aq_f16 at all T >= 1 (nt.c). */
+    return w.is_ktqi && !w.r16 && w.codebook == KTQI_CB_MAD && std::strcmp(w.act, "f16") == 0;
+}
 inline bool ktq_aq_enabled() { return !ktq_test_pins().aq_off; }
 /* The decode band's AQ (form xb, mad consumers). */
 inline bool ktq_aq_xb_enabled() { return !ktq_test_pins().aq_xb_off; }
+/* The f16 band's AQ (form f16, M=2..min_rows-1: 2..16 with int8_verify=1, 2..128 with int8_verify=0). */
+inline bool ktq_aq_f16_enabled() {
+    if (ktq_test_pins().aq_f16_off) return false;
+    const char* e = std::getenv("KTQ_FUSE_AQ_F16");
+    return !(e && e[0] == '0' && e[1] == '\0');
+}
 /* ktqi's A8 threshold (ktqi_abi.h); with the model's int8_verify option (ktq_kernel_opts.h) ktqi reads the int8 form
  * from KTQI_AQ_I8V_MIN_ROWS rows, so the sites issue from there -- the same option decl_ktq_proj gives every consumer */
 inline int64_t ktq_aq_min_rows() {
     return ktq_kernel_opts().int8_verify ? KTQI_AQ_I8V_MIN_ROWS : KTQI_AQ_MIN_ROWS;
 }
+inline int64_t ktq_aq_f16_max_rows() { return ktq_aq_min_rows() - 1; }
 
 /* The row buffer every site shares (u8 [max_tok, width]), declared by the first site that turns on: a container AQ
  * serves nowhere (f16 weights) carries none. The decode band's (ktqi_abi.h version 4, form xb: the mad GEMV's
- * rows, at most KTQI_AQ_XB_MAX_ROWS) is its own small buffer, [rows_xb, width_xb], declared likewise. */
+ * rows, at most KTQI_AQ_XB_MAX_ROWS) is its own small buffer, [rows_xb, width_xb], declared likewise.
+ * Optional form="f16" buffer (RAD_F16 [rows_f16, width_f16], rows_f16 <= ktq_aq_f16_max_rows()) holds pre-rotated
+ * f16 planes for M=2..16 (int8_verify=1) or M=2..128 (int8_verify=0) without bloating prefill T=4096 buffers. */
 struct KtqAqBuf {
     const char* name = nullptr;
     int64_t     rows = 0, width = 0;
@@ -536,6 +608,10 @@ struct KtqAqBuf {
     const char* name_xb = nullptr;
     int64_t     rows_xb = 0, width_xb = 0;
     rad_buf     buf_xb = 0;
+    const char* name_f16 = nullptr;
+    int64_t     rows_f16 = 0, width_f16 = 0;
+    rad_buf     buf_f16 = 0;
+    bool        allow_f16_weights = false;   /* opt-in: serve act="f16" MAD weights via form="f16" (caller uses site.any()) */
     rad_buf get(RadBuilder* b) {
         if (!buf && name && rows > 0 && width > 0) buf = rad::arch::decl_b(b, name, RAD_U8, { rows, width });
         return buf;
@@ -544,6 +620,11 @@ struct KtqAqBuf {
         if (!buf_xb && name_xb && rows_xb > 0 && width_xb > 0) buf_xb = rad::arch::decl_b(b, name_xb, RAD_U8, { rows_xb, width_xb });
         return buf_xb;
     }
+    rad_buf get_f16(RadBuilder* b) {
+        if (!buf_f16 && name_f16 && rows_f16 > 0 && width_f16 > 0)
+            buf_f16 = rad::arch::decl_b(b, name_f16, RAD_F16, { rows_f16, width_f16 });
+        return buf_f16;
+    }
 };
 
 /* One producer site: ktqi_actq over x [T, K] (x2: mul's second factor; g: rmsnorm's gain; h: where the stage's bf16
@@ -551,17 +632,22 @@ struct KtqAqBuf {
 struct KtqAq {
     rad_op  op = 0;   /* 0: AQ does not serve this site */
     rad_op  op_xb = 0;   /* the decode band's (form xb), when every consumer is mad: 0 off */
-    rad_op  op_res = 0, op_xb_res = 0;   /* version 5 (declare_res): op / op_xb with the residual add x += res first */
-    rad_op  op_sw = 0, op_xb_sw = 0;     /* version 10 (declare_sandwich): post_norm(res) + x + [scale] + rmsnorm + actq */
-    rad_buf aq = 0, aq_xb = 0, x = 0, x2 = 0, h = 0, res = 0;
+    rad_op  op_f16 = 0;  /* form="f16" for M in [2..min_rows-1]: 2..16 (int8_verify=1) or 2..128 (!int8_verify) */
+    rad_op  op_res = 0, op_xb_res = 0, op_f16_res = 0;   /* version 5 (declare_res): residual add x += res */
+    rad_op  op_sw = 0, op_xb_sw = 0, op_f16_sw = 0;      /* version 10 (declare_sandwich): post_norm + x + [scale] + rmsnorm */
+    rad_buf aq = 0, aq_xb = 0, aq_f16 = 0, x = 0, x2 = 0, h = 0, res = 0;
     rad_buf sw_x = 0, sw_res = 0;
     rad_weight g = 0, sw_g = 0, sw_post = 0, sw_scl = 0;
     rad_weight s[KTQI_AQ_MAX_PLANES] = {};
     int     planes = 0;
     int64_t min_rows = 0;
+    int64_t f16_min_rows = 0;
+    int64_t f16_max_rows = 0;
     int64_t max_tok = 0, K = 0, x_width = 0;   /* declare's, for declare_res / issue_rows */
     double  eps = 0, wadd = 0;
     bool    all_mad = false;
+
+    bool any() const { return op != 0 || op_f16 != 0; }
 
     /* The plane consumer i's weight starts at (its aq_plane). */
     static int plane_of(std::initializer_list<const KtqDenseWeight*> ws, const KtqDenseWeight* w) {
@@ -587,21 +673,58 @@ struct KtqAq {
         if (!ktq_aq_enabled() || !ab || act_dtype != RAD_BF16 || K % 128) return RAD_OK;
         if (!rad_op_declared(b, KTQI_OP_ACTQ)) return RAD_OK;   /* a ktqi from before version 3 */
         int n = 0;
+        bool all_a8 = true;
+        bool all_f16 = true;
         for (const KtqDenseWeight* w : ws) {
-            if (!w || !ktq_aq_weight(*w)) return RAD_OK;
+            if (!w) return RAD_OK;
+            all_a8 = all_a8 && ktq_aq_weight(*w);
+            all_f16 = all_f16 && ktq_aq_f16_weight(*w);
+            if (!all_a8 && !all_f16) return RAD_OK;
             if (n + (w->w_suh1 ? 2 : 1) > KTQI_AQ_MAX_PLANES) return RAD_OK;
             s[n++] = w->w_suh;
             if (w->w_suh1) s[n++] = w->w_suh1;
         }
         if (n == 0) return RAD_OK;
-        if (ab->rows < max_tok || ab->width < ktqi_aq_row_bytes(K, n)) return RAD_E_INVAL;
         for (int i = n; i < KTQI_AQ_MAX_PLANES; ++i) s[i] = s[0];   /* weights fill their slots in order: s0 stands in */
+        std::vector<rad_weight> wts(s, s + KTQI_AQ_MAX_PLANES);
+        if (norm) wts.push_back(gain);
+        const bool pair_x = std::strcmp(pre, "silu_mul") == 0 || std::strcmp(pre, "gelu_mul") == 0 || clamped;
+
+        /* Opt-in f16-only site: all consumers are MAD act="f16" weights; declare only form="f16" over [1..hi]. */
+        if (!all_a8) {
+            if (!ab->allow_f16_weights || !ktq_aq_f16_enabled() || !ab->name_f16) return RAD_OK;
+            const int64_t hi = std::min<int64_t>(max_tok, ab->rows_f16);
+            if (hi < 1) return RAD_OK;
+            if (ab->width_f16 < ktqi_aq_f16_row_elems(K, n) || (ab->width_f16 % 8) != 0)
+                return RAD_E_INVAL;
+            RadParam pf[7] = { RAD_RANGE("M", 1, hi), RAD_INT("K", K), RAD_INT("planes", n), RAD_STR("pre", pre),
+                               RAD_STR("form", "f16") };
+            int npf = 5;
+            if (norm) { pf[npf++] = RAD_F64("eps", eps); pf[npf++] = RAD_F64("wadd", wadd); }
+            else if (clamped) { pf[npf++] = RAD_F64("limit", limit); }
+            rad_op of = rad_decl_op(b, KTQI_OP_ACTQ, pf, npf, wts.data(), (int)wts.size());
+            if (!of || !rad_op_resolved(b, of)) return RAD_OK;
+            const rad_buf f16_buf = ab->get_f16(b);
+            if (!f16_buf) return RAD_E_INVAL;
+            if (x2_buf && h_buf) rad::arch::rw(b, of, { x_buf, x2_buf }, { f16_buf, h_buf });
+            else if (x2_buf)     rad::arch::rw(b, of, { x_buf, x2_buf }, { f16_buf });
+            else if (h_buf)      rad::arch::rw(b, of, { x_buf }, { f16_buf, h_buf });
+            else                 rad::arch::rw(b, of, { x_buf }, { f16_buf });
+            op_f16 = of; aq_f16 = f16_buf; x = x_buf; x2 = x2_buf; h = h_buf; g = norm ? gain : 0; planes = n;
+            min_rows = max_tok + 1;
+            f16_min_rows = 1;
+            f16_max_rows = hi;
+            this->max_tok = max_tok; this->K = K; this->x_width = pair_x ? 2 * K : K;
+            this->eps = eps; this->wadd = wadd;
+            all_mad = true;
+            return RAD_OK;
+        }
+
+        if (ab->rows < max_tok || ab->width < ktqi_aq_row_bytes(K, n)) return RAD_E_INVAL;
         RadParam p[6] = { RAD_RANGE("M", 1, max_tok), RAD_INT("K", K), RAD_INT("planes", n), RAD_STR("pre", pre) };
         int np = 4;
         if (norm) { p[np++] = RAD_F64("eps", eps); p[np++] = RAD_F64("wadd", wadd); }
         else if (clamped) { p[np++] = RAD_F64("limit", limit); }
-        std::vector<rad_weight> wts(s, s + KTQI_AQ_MAX_PLANES);
-        if (norm) wts.push_back(gain);
         rad_op o = rad_decl_op(b, KTQI_OP_ACTQ, p, np, wts.data(), (int)wts.size());
         if (!o || !rad_op_resolved(b, o)) return RAD_OK;   /* no kernel: the site stays off */
         const rad_buf aq_buf = ab->get(b);
@@ -612,7 +735,6 @@ struct KtqAq {
         else                 rad::arch::rw(b, o, { x_buf }, { aq_buf });
         op = o; aq = aq_buf; x = x_buf; x2 = x2_buf; h = h_buf; g = norm ? gain : 0; planes = n;
         min_rows = ktq_aq_min_rows();
-        const bool pair_x = std::strcmp(pre, "silu_mul") == 0 || std::strcmp(pre, "gelu_mul") == 0 || clamped;
         this->max_tok = max_tok; this->K = K; this->x_width = pair_x ? 2 * K : K;
         this->eps = eps; this->wadd = wadd;
         /* version 4: the decode band's rows in the mad GEMV's form, when every consumer is mad */
@@ -643,33 +765,74 @@ struct KtqAq {
                 if (!aq_xb) return RAD_E_INVAL;
             }
         }
+        /* form="f16": fused pre + rotation to [planes][K] f16 for M in [2..min_rows-1]
+         * (2..16 with int8_verify=1, 2..128 with int8_verify=0), when ab->name_f16 is configured. */
+        if (all_mad && ktq_aq_f16_enabled() && ab->name_f16 && min_rows > KTQI_AQ_XB_ISSUE_ROWS + 1) {
+            const int64_t lo = KTQI_AQ_XB_ISSUE_ROWS + 1;
+            const int64_t hi = std::min<int64_t>(max_tok, min_rows - 1);
+            if (hi >= lo) {
+                RadParam pf[7] = { RAD_RANGE("M", lo, hi), RAD_INT("K", K), RAD_INT("planes", n), RAD_STR("pre", pre),
+                                   RAD_STR("form", "f16") };
+                int npf = 5;
+                if (norm) { pf[npf++] = RAD_F64("eps", eps); pf[npf++] = RAD_F64("wadd", wadd); }
+                else if (clamped) { pf[npf++] = RAD_F64("limit", limit); }
+                rad_op of = rad_decl_op(b, KTQI_OP_ACTQ, pf, npf, wts.data(), (int)wts.size());
+                if (of && rad_op_resolved(b, of)) {
+                    if (ab->rows_f16 < hi || ab->width_f16 < ktqi_aq_f16_row_elems(K, n) || (ab->width_f16 % 8) != 0)
+                        return RAD_E_INVAL;
+                    const rad_buf f16_buf = ab->get_f16(b);
+                    if (!f16_buf) return RAD_E_INVAL;
+                    if (x2_buf && h_buf) rad::arch::rw(b, of, { x_buf, x2_buf }, { f16_buf, h_buf });
+                    else if (x2_buf)     rad::arch::rw(b, of, { x_buf, x2_buf }, { f16_buf });
+                    else if (h_buf)      rad::arch::rw(b, of, { x_buf }, { f16_buf, h_buf });
+                    else                 rad::arch::rw(b, of, { x_buf }, { f16_buf });
+                    op_f16 = of;
+                    aq_f16 = f16_buf;
+                    f16_min_rows = lo;
+                    f16_max_rows = hi;
+                }
+            }
+        }
         return RAD_OK;
     }
 
-    /* Version 5, an rmsnorm site that is on: its forms (int8, and xb where op_xb is) with the residual add folded in --
-     * x = bf16(x + res) written back to x, the norm of that (libr4d's add_rmsnorm; ktqi_abi.h res / xo). `res_buf`
-     * the block output the previous block left unadded (ktq_fuse.h addnorm); h may be it. A form ktqi does not
-     * serve stays 0 (the add is then issued alone before the site). */
+    /* Version 5, an rmsnorm site that is on: its forms (int8, xb, and f16 where declared) with the residual add
+     * folded in -- x = bf16(x + res) written back to x, the norm of that (libr4d's add_rmsnorm; ktqi_abi.h res / xo).
+     * `res_buf` is the block output the previous block left unadded (ktq_fuse.h addnorm); h may be it. A form ktqi
+     * does not serve stays 0 (the add is then issued alone before the site). */
     void declare_res(RadBuilder* b, rad_buf res_buf) {
-        if (!op || !g || !res_buf) return;
+        if (!any() || !g || !res_buf) return;
         std::vector<rad_weight> wts(s, s + KTQI_AQ_MAX_PLANES);
         wts.push_back(g);
-        for (int xb = 0; xb < 2; ++xb) {
-            if (xb && !op_xb) continue;
-            const int64_t mx = xb ? std::min<int64_t>(max_tok, KTQI_AQ_XB_ISSUE_ROWS) : max_tok;
-            RadParam p[] = { RAD_RANGE("M", 1, mx), RAD_INT("K", K), RAD_INT("planes", planes), RAD_STR("pre", "rmsnorm"),
-                             RAD_F64("eps", eps), RAD_F64("wadd", wadd), RAD_INT("res", 1), RAD_STR("form", "xb") };
-            const rad_op o = rad_decl_op(b, KTQI_OP_ACTQ, p, xb ? 8 : 7, wts.data(), (int)wts.size());
-            if (!o || !rad_op_resolved(b, o)) continue;
-            const rad_buf out = xb ? aq_xb : aq;
-            if (h) rad::arch::rw(b, o, { x, res_buf }, { out, h, x });
-            else   rad::arch::rw(b, o, { x, res_buf }, { out, x });
-            (xb ? op_xb_res : op_res) = o;
+        if (op) {
+            for (int xb = 0; xb < 2; ++xb) {
+                if (xb && !op_xb) continue;
+                const int64_t mx = xb ? std::min<int64_t>(max_tok, KTQI_AQ_XB_ISSUE_ROWS) : max_tok;
+                RadParam p[] = { RAD_RANGE("M", 1, mx), RAD_INT("K", K), RAD_INT("planes", planes), RAD_STR("pre", "rmsnorm"),
+                                 RAD_F64("eps", eps), RAD_F64("wadd", wadd), RAD_INT("res", 1), RAD_STR("form", "xb") };
+                const rad_op o = rad_decl_op(b, KTQI_OP_ACTQ, p, xb ? 8 : 7, wts.data(), (int)wts.size());
+                if (!o || !rad_op_resolved(b, o)) continue;
+                const rad_buf out = xb ? aq_xb : aq;
+                if (h) rad::arch::rw(b, o, { x, res_buf }, { out, h, x });
+                else   rad::arch::rw(b, o, { x, res_buf }, { out, x });
+                (xb ? op_xb_res : op_res) = o;
+            }
         }
-        if (op_res || op_xb_res) res = res_buf;
+        if (op_f16 && aq_f16 && f16_min_rows > 0 && f16_max_rows >= f16_min_rows) {
+            RadParam pf[] = { RAD_RANGE("M", f16_min_rows, f16_max_rows), RAD_INT("K", K),
+                              RAD_INT("planes", planes), RAD_STR("pre", "rmsnorm"), RAD_F64("eps", eps),
+                              RAD_F64("wadd", wadd), RAD_INT("res", 1), RAD_STR("form", "f16") };
+            const rad_op of = rad_decl_op(b, KTQI_OP_ACTQ, pf, 8, wts.data(), (int)wts.size());
+            if (of && rad_op_resolved(b, of)) {
+                if (h) rad::arch::rw(b, of, { x, res_buf }, { aq_f16, h, x });
+                else   rad::arch::rw(b, of, { x, res_buf }, { aq_f16, x });
+                op_f16_res = of;
+            }
+        }
+        if (op_res || op_xb_res || op_f16_res) res = res_buf;
     }
 
-    /* Version 10: fold the Gemma 4 sandwich-norm junction directly into ktqi_actq:
+    /* Version 10: fold the Gemma 4 / Muse Glimmer sandwich-norm junction directly into ktqi_actq:
      *   x_res = bf16((x_res + rmsnorm(branch; w_post)) * [w_scalar])
      *   out   = actq(rmsnorm(x_res; gain))
      * Removes dead junction.q8/s8 writes, b_h round-trips, and libgeneric chain breaks at TP1
@@ -678,35 +841,63 @@ struct KtqAq {
                           rad_weight gain, rad_weight w_post, rad_weight w_scalar,
                           double eps_in, double wadd_in, bool allow_xb = true,
                           double post_eps_in = 0.0) {
-        if (!op || !b || !ab || !x_res_buf || !branch_buf || !gain || !w_post) return;
+        if (!any() || !b || !ab || !x_res_buf || !branch_buf || !gain || !w_post) return;
         std::vector<rad_weight> wts(s, s + KTQI_AQ_MAX_PLANES);
         wts.push_back(gain);
         wts.push_back(w_post);
         if (w_scalar) wts.push_back(w_scalar);
         const int has_scl = w_scalar ? 1 : 0;
         const bool custom_post_eps = post_eps_in > 0.0 && post_eps_in != eps_in;
-        for (int xb = 0; xb < 2; ++xb) {
-            if (xb && (!allow_xb || !all_mad || !ktq_aq_xb_enabled() || !ab->name_xb)) continue;
-            const int64_t mx = xb ? std::min<int64_t>(max_tok, KTQI_AQ_XB_ISSUE_ROWS) : max_tok;
-            if (xb && (ab->rows_xb < mx || ab->width_xb < ktqi_aq_xb_row_bytes(K, planes))) continue;
-            RadParam p[11] = { RAD_RANGE("M", 1, mx), RAD_INT("K", K), RAD_INT("planes", planes),
-                               RAD_STR("pre", "rmsnorm"), RAD_F64("eps", eps_in), RAD_F64("wadd", wadd_in),
-                               RAD_INT("res", 1), RAD_INT("post", 1), RAD_INT("scale", has_scl) };
-            int np = 9;
-            if (custom_post_eps) p[np++] = RAD_F64("post_eps", post_eps_in);
-            if (xb) p[np++] = RAD_STR("form", "xb");
-            const rad_op o = rad_decl_op(b, KTQI_OP_ACTQ, p, np, wts.data(), (int)wts.size());
-            if (!o || !rad_op_resolved(b, o)) continue;
-            rad_buf out = aq;
-            if (xb) {
-                if (!aq_xb) aq_xb = ab->get_xb(b);
-                if (!aq_xb) continue;
-                out = aq_xb;
+        if (op) {
+            for (int xb = 0; xb < 2; ++xb) {
+                if (xb && (!allow_xb || !all_mad || !ktq_aq_xb_enabled() || !ab->name_xb)) continue;
+                const int64_t mx = xb ? std::min<int64_t>(max_tok, KTQI_AQ_XB_ISSUE_ROWS) : max_tok;
+                if (xb && (ab->rows_xb < mx || ab->width_xb < ktqi_aq_xb_row_bytes(K, planes))) continue;
+                RadParam p[11] = { RAD_RANGE("M", 1, mx), RAD_INT("K", K), RAD_INT("planes", planes),
+                                   RAD_STR("pre", "rmsnorm"), RAD_F64("eps", eps_in), RAD_F64("wadd", wadd_in),
+                                   RAD_INT("res", 1), RAD_INT("post", 1), RAD_INT("scale", has_scl) };
+                int np = 9;
+                if (custom_post_eps) p[np++] = RAD_F64("post_eps", post_eps_in);
+                if (xb) p[np++] = RAD_STR("form", "xb");
+                const rad_op o = rad_decl_op(b, KTQI_OP_ACTQ, p, np, wts.data(), (int)wts.size());
+                if (!o || !rad_op_resolved(b, o)) continue;
+                rad_buf out = aq;
+                if (xb) {
+                    if (!aq_xb) aq_xb = ab->get_xb(b);
+                    if (!aq_xb) continue;
+                    out = aq_xb;
+                }
+                rad::arch::rw(b, o, { x_res_buf, branch_buf }, { out, x_res_buf });
+                (xb ? op_xb_sw : op_sw) = o;
             }
-            rad::arch::rw(b, o, { x_res_buf, branch_buf }, { out, x_res_buf });
-            (xb ? op_xb_sw : op_sw) = o;
         }
-        if (op_sw || op_xb_sw) {
+        if (all_mad && ktq_aq_f16_enabled() && ab->name_f16 &&
+            (op ? (min_rows > KTQI_AQ_XB_ISSUE_ROWS + 1) : (op_f16 != 0))) {
+            const int64_t lo = op ? (int64_t)(KTQI_AQ_XB_ISSUE_ROWS + 1)
+                                  : (f16_min_rows > 0 ? f16_min_rows : 1);
+            const int64_t hi = op ? std::min<int64_t>(max_tok, min_rows - 1)
+                                  : (f16_max_rows > 0 ? f16_max_rows : std::min<int64_t>(max_tok, ab->rows_f16));
+            if (hi >= lo && ab->rows_f16 >= hi && ab->width_f16 >= ktqi_aq_f16_row_elems(K, planes) &&
+                (ab->width_f16 % 8) == 0) {
+                RadParam pf[11] = { RAD_RANGE("M", lo, hi), RAD_INT("K", K), RAD_INT("planes", planes),
+                                    RAD_STR("pre", "rmsnorm"), RAD_F64("eps", eps_in), RAD_F64("wadd", wadd_in),
+                                    RAD_INT("res", 1), RAD_INT("post", 1), RAD_INT("scale", has_scl) };
+                int npf = 9;
+                if (custom_post_eps) pf[npf++] = RAD_F64("post_eps", post_eps_in);
+                pf[npf++] = RAD_STR("form", "f16");
+                const rad_op of = rad_decl_op(b, KTQI_OP_ACTQ, pf, npf, wts.data(), (int)wts.size());
+                if (of && rad_op_resolved(b, of)) {
+                    if (!aq_f16) aq_f16 = ab->get_f16(b);
+                    if (aq_f16) {
+                        rad::arch::rw(b, of, { x_res_buf, branch_buf }, { aq_f16, x_res_buf });
+                        op_f16_sw = of;
+                        if (f16_min_rows == 0 || lo < f16_min_rows) f16_min_rows = lo;
+                        if (f16_max_rows < hi) f16_max_rows = hi;
+                    }
+                }
+            }
+        }
+        if (op_sw || op_xb_sw || op_f16_sw) {
             sw_x = x_res_buf;
             sw_res = branch_buf;
             sw_g = gain;
@@ -717,18 +908,26 @@ struct KtqAq {
 
     bool sandwich_at(int64_t T) const {
         if (T <= 0) return false;
-        if (T < min_rows) return op_xb_sw != 0 && T <= KTQI_AQ_XB_ISSUE_ROWS;
+        if (T < min_rows) {
+            if (op_xb_sw != 0 && T <= KTQI_AQ_XB_ISSUE_ROWS) return true;
+            return op_f16_sw != 0 && f16_min_rows > 0 && T >= f16_min_rows && T <= f16_max_rows;
+        }
         return op_sw != 0;
     }
-    bool sandwich_rows_at(int64_t n) const { return op_sw != 0 && n >= min_rows; }
+    bool sandwich_rows_at(int64_t n) const {
+        if (op_sw != 0 && n >= min_rows) return true;
+        return !op && op_f16_sw != 0 && f16_min_rows > 0 && n >= f16_min_rows && n <= f16_max_rows;
+    }
 
     const KtqAq* issue_sandwich(RadCtx* c, int64_t T) const {
         using rad::arch::brows;
         if (T <= 0) return nullptr;
         const bool xb = op_xb_sw != 0 && T < min_rows && T <= KTQI_AQ_XB_ISSUE_ROWS;
-        if (!xb && (!op_sw || T < min_rows)) return nullptr;
-        const rad_op o = xb ? op_xb_sw : op_sw;
-        const rad_buf out = xb ? aq_xb : aq;
+        const bool f16 = !xb && op_f16_sw != 0 && T < min_rows && f16_min_rows > 0 &&
+                         T >= f16_min_rows && T <= f16_max_rows;
+        if (!xb && !f16 && (!op_sw || T < min_rows)) return nullptr;
+        const rad_op o = xb ? op_xb_sw : f16 ? op_f16_sw : op_sw;
+        const rad_buf out = xb ? aq_xb : f16 ? aq_f16 : aq;
         if (sw_scl)
             RAD_ISSUE_N(c, o, T, brows(sw_x, T),
                         RAD_W(s[0]), RAD_W(s[1]), RAD_W(s[2]), RAD_W(s[3]), RAD_W(s[4]), RAD_W(s[5]),
@@ -745,16 +944,19 @@ struct KtqAq {
     const KtqAq* issue_sandwich_rows(RadCtx* c, int64_t r0, int64_t n) const {
         using rad::arch::brows;
         using rad::arch::brow_slice;
-        if (!op_sw || n < min_rows) return nullptr;
+        const bool f16 = !op && op_f16_sw != 0 && f16_min_rows > 0 && n >= f16_min_rows && n <= f16_max_rows;
+        if (!f16 && (!op_sw || n < min_rows)) return nullptr;
+        const rad_op o = f16 ? op_f16_sw : op_sw;
+        const rad_buf out = f16 ? aq_f16 : aq;
         if (sw_scl)
-            RAD_ISSUE_N(c, op_sw, n, brow_slice(sw_x, r0, n, K),
+            RAD_ISSUE_N(c, o, n, brow_slice(sw_x, r0, n, K),
                         RAD_W(s[0]), RAD_W(s[1]), RAD_W(s[2]), RAD_W(s[3]), RAD_W(s[4]), RAD_W(s[5]),
-                        brows(aq, n), RAD_NONE, RAD_W(sw_g), RAD_NONE, brow_slice(sw_res, r0, n, K),
+                        brows(out, n), RAD_NONE, RAD_W(sw_g), RAD_NONE, brow_slice(sw_res, r0, n, K),
                         brow_slice(sw_x, r0, n, K), RAD_W(sw_post), RAD_W(sw_scl));
         else
-            RAD_ISSUE_N(c, op_sw, n, brow_slice(sw_x, r0, n, K),
+            RAD_ISSUE_N(c, o, n, brow_slice(sw_x, r0, n, K),
                         RAD_W(s[0]), RAD_W(s[1]), RAD_W(s[2]), RAD_W(s[3]), RAD_W(s[4]), RAD_W(s[5]),
-                        brows(aq, n), RAD_NONE, RAD_W(sw_g), RAD_NONE, brow_slice(sw_res, r0, n, K),
+                        brows(out, n), RAD_NONE, RAD_W(sw_g), RAD_NONE, brow_slice(sw_res, r0, n, K),
                         brow_slice(sw_x, r0, n, K), RAD_W(sw_post));
         return this;
     }
@@ -766,23 +968,45 @@ struct KtqAq {
     bool xb_buf_at(int64_t T) const {
         return aq_xb != 0 && T > 0 && T < min_rows && T <= KTQI_AQ_XB_ISSUE_ROWS && (op_xb || op_xb_sw);
     }
-    /* This step's rows are the site's (issue() returns it): the decode band's or the A8 path's. A caller that would
+    /* This step's rows take the form="f16" site (M in [f16_min_rows..f16_max_rows]). */
+    bool f16_at(int64_t T) const {
+        return op_f16 != 0 && f16_min_rows > 0 && T >= f16_min_rows && T < min_rows && T <= f16_max_rows;
+    }
+    /* Whether the consumer reads aq_f16 (either regular op_f16 or sandwich op_f16_sw). */
+    bool f16_buf_at(int64_t T) const {
+        return aq_f16 != 0 && f16_min_rows > 0 && T >= f16_min_rows && T < min_rows && T <= f16_max_rows &&
+               (op_f16 || op_f16_sw);
+    }
+    rad_buf buf_at(int64_t T) const {
+        if (xb_buf_at(T)) return aq_xb;
+        if (f16_buf_at(T)) return aq_f16;
+        return aq;
+    }
+    /* This step's rows are the site's (issue() returns it): xb, f16, or int8. A caller that would
      * fold the producer's stage into another op (ktq_fuse.h) asks here first. */
-    bool takes(int64_t T) const { return T > 0 && (xb_at(T) || (op && T >= min_rows)); }
+    bool takes(int64_t T) const { return T > 0 && (xb_at(T) || f16_at(T) || (op && T >= min_rows)); }
     /* ... and the form it takes has the residual add (declare_res) */
-    bool res_at(int64_t T) const { return T > 0 && (xb_at(T) ? op_xb_res != 0 : op_res && op && T >= min_rows); }
+    bool res_at(int64_t T) const {
+        if (T <= 0) return false;
+        if (xb_at(T)) return op_xb_res != 0;
+        if (f16_at(T)) return op_f16_res != 0;
+        return op_res != 0 && op != 0 && T >= min_rows;
+    }
 
-    /* Issues the fused producer when this step takes it (T at the threshold or above) and returns the site for the
+    /* Issues the fused producer when this step takes it (xb, f16, or int8) and returns the site for the
      * consumers' issue_ktq_proj; null: the caller issues the producer and the consumers as without AQ. `add`: with
      * the residual add folded in (the caller has checked res_at). */
     const KtqAq* issue(RadCtx* c, int64_t T, bool add = false) const {
         using rad::arch::brows;
         if (T <= 0) return nullptr;
         const bool xb = xb_at(T);
-        if (!xb && (!op || T < min_rows)) return nullptr;
-        const rad_op o = xb ? (add ? op_xb_res : op_xb) : (add ? op_res : op);
+        const bool f16 = !xb && f16_at(T);
+        if (!xb && !f16 && (!op || T < min_rows)) return nullptr;
+        const rad_op o = xb ? (add ? op_xb_res : op_xb)
+                       : f16 ? (add ? op_f16_res : op_f16)
+                             : (add ? op_res : op);
         if (!o || (add && !res)) return nullptr;
-        const rad_buf out = xb ? aq_xb : aq;
+        const rad_buf out = xb ? aq_xb : f16 ? aq_f16 : aq;
         if (add)
             RAD_ISSUE_N(c, o, T, brows(x, T),
                         RAD_W(s[0]), RAD_W(s[1]), RAD_W(s[2]), RAD_W(s[3]), RAD_W(s[4]), RAD_W(s[5]),
@@ -795,15 +1019,18 @@ struct KtqAq {
         return this;
     }
 
-    /* Issues the fused producer over rows [r0, r0 + n) of x into rows [0, n) of aq (for prefill
+    /* Issues the fused producer over rows [r0, r0 + n) of x into rows [0, n) of aq or aq_f16 (for prefill
      * overlap slices executed sequentially on lane 0; never in the xb decode band). */
     const KtqAq* issue_rows(RadCtx* c, int64_t r0, int64_t n) const {
         using rad::arch::brows;
         using rad::arch::brow_slice;
-        if (!op || n < min_rows) return nullptr;
-        RAD_ISSUE_N(c, op, n, brow_slice(x, r0, n, x_width),
+        const bool f16 = !op && f16_at(n);
+        if (!f16 && (!op || n < min_rows)) return nullptr;
+        const rad_op o = f16 ? op_f16 : op;
+        const rad_buf out = f16 ? aq_f16 : aq;
+        RAD_ISSUE_N(c, o, n, brow_slice(x, r0, n, x_width),
                     RAD_W(s[0]), RAD_W(s[1]), RAD_W(s[2]), RAD_W(s[3]), RAD_W(s[4]), RAD_W(s[5]),
-                    brows(aq, n), x2 ? brow_slice(x2, r0, n, K) : RAD_NONE,
+                    brows(out, n), x2 ? brow_slice(x2, r0, n, K) : RAD_NONE,
                     g ? RAD_W(g) : RAD_NONE, h ? brow_slice(h, r0, n, K) : RAD_NONE);
         return this;
     }
@@ -820,6 +1047,12 @@ inline int64_t ktq_aq_xb_row_width(std::initializer_list<std::pair<int64_t, int>
     int64_t w = 0;
     for (const auto& s : sites) w = std::max<int64_t>(w, ktqi_aq_xb_row_bytes(s.first, s.second));
     return w;
+}
+/* The f16 band's (form f16): widest site's [planes * K] f16 elements, in 128-element steps. */
+inline int64_t ktq_aq_f16_row_width(std::initializer_list<std::pair<int64_t, int>> sites) {
+    int64_t w = 0;
+    for (const auto& s : sites) w = std::max<int64_t>(w, ktqi_aq_f16_row_elems(s.first, s.second));
+    return (w + 127) / 128 * 128;
 }
 
 /* ---- Multi-suh single-read f16 rotation (ktqi_nt_prep): reads a shared activation x [T, K] once
@@ -901,7 +1134,11 @@ struct KtqNtPrep {
         if (n < 2) return RAD_OK;
         int64_t hi = max_tok;
         int64_t lo = ktq_nt_prep_min_t();
-        if (!all_f16) {
+        if (all_f16) {
+            if (aq_site && aq_site->op_f16 && aq_site->f16_min_rows <= 1 && aq_site->f16_max_rows >= max_tok)
+                return RAD_OK;
+        } else {
+            if (aq_site && aq_site->op_f16) return RAD_OK;
             const int64_t a8_lim = (aq_site && aq_site->op)
                 ? aq_site->min_rows
                 : (any_a8g128 ? ktq_aq_min_rows() : (int64_t)KTQI_AQ_MIN_ROWS);
@@ -973,7 +1210,7 @@ struct KtqI8In {
 
     /* `site` names the pair's buffers (`<site>.q8`, `<site>.s8`); x_buf [max_tok, K] bf16, the members' input. */
     int declare(RadBuilder* b, const char* site, int64_t max_tok, int64_t K_in, rad_buf x_buf,
-                std::initializer_list<KtqDenseWeight*> ws) {
+                std::initializer_list<KtqDenseWeight*> ws, bool separate_i8_input = false) {
         *this = KtqI8In{};
         const KtqDenseWeight* i8w = nullptr;
         const KtqDenseWeight* ktqw = nullptr;
@@ -983,7 +1220,7 @@ struct KtqI8In {
             else if (w->is_ktq || w->is_ktqi) ktqw = w;
         }
         if (!i8w) return RAD_OK;
-        if (ktqw) {
+        if (ktqw && !separate_i8_input) {
             std::fprintf(stderr, "radiance: %s: %s: a shared-input group is int8 as a whole or not at all: '%s' is int8 "
                                  "and a sibling is a ktqi weight\n", ktq_log_tag(), site, i8w->name);
             return RAD_E_FORMAT;
@@ -1030,9 +1267,24 @@ struct KtqI8In {
     }
 };
 
-/* Helper to declare projection op: ktqi_dense (if ktqi), gemm_nt_q at i8a8h (a stock rotated-int8 weight, over its group's
- * KtqI8In pair) or gemm_nt (if BF16). site (KtqAq) and/or prep (KtqNtPrep): the op reads its producer-prepared planes
- * from aq_plane (ktqi_abi.h; RAD_U8 for KtqAq, RAD_F16 for KtqNtPrep). */
+/* Declare gemm_nt_q at i8a8h for a KtqDenseWeight (plain i8, IQ8R, or W8hForm::Trellis including tcq_rb). */
+inline rad_op decl_ktq_i8_gemm(RadBuilder* b, int64_t max_tok, int64_t N, int64_t K,
+                               const KtqDenseWeight& wt, rad_buf q8, rad_buf s8, rad_buf out_act) {
+    if (wt.i8_w_rb > 0) {
+        return rad::arch::rw(b, RAD_OP(b, "gemm_nt_q",
+                                       RAD_PARAMS(RAD_RANGE("M", 1, max_tok), RAD_INT("N", N),
+                                                  RAD_INT("K", K), RAD_INT("group", (int)wt.i8_group),
+                                                  RAD_STR("dtype", "i8a8h"), RAD_INT("w_rb", wt.i8_w_rb)),
+                                       RAD_WEIGHTS(wt.w_i8, wt.w_i8_scale)),
+                             { q8, s8 }, { out_act });
+    }
+    return rad::arch::decl_gemm_q(b, max_tok, N, K, (int)wt.i8_group, "i8a8h",
+                                  wt.w_i8, wt.w_i8_scale, { q8, s8 }, out_act);
+}
+
+/* Helper to declare projection op: ktqi_dense (if ktqi), gemm_nt_q at i8a8h (a stock rotated-int8 or IQR trellis weight,
+ * over its group's KtqI8In pair) or gemm_nt (if BF16). site (KtqAq) and/or prep (KtqNtPrep): the op reads its
+ * producer-prepared planes from aq_plane (ktqi_abi.h; RAD_U8 for KtqAq, RAD_F16 for KtqNtPrep). */
 inline rad_op decl_ktq_proj(RadBuilder* b, int64_t max_tok, int64_t N, int64_t K,
                             const char* default_dtype, const KtqDenseWeight& wt,
                             rad_buf in_act, rad_buf out_act,
@@ -1045,14 +1297,13 @@ inline rad_op decl_ktq_proj(RadBuilder* b, int64_t max_tok, int64_t N, int64_t K
             return 0;
         }
         (void)in_act;
-        return rad::arch::decl_gemm_q(b, max_tok, N, K, (int)wt.i8_group, "i8a8h", wt.w_i8, wt.w_i8_scale,
-                                      { wt.i8_q8, wt.i8_s8 }, out_act);
+        return decl_ktq_i8_gemm(b, max_tok, N, K, wt, wt.i8_q8, wt.i8_s8, out_act);
     }
     if (wt.is_ktq) {
         std::vector<rad_weight> wts = { wt.w_codes, wt.w_suh, wt.w_svh };
         if (wt.w_suh1) wts.push_back(wt.w_suh1);
 
-        const bool aq      = wt.is_ktqi && site && site->op;
+        const bool aq      = wt.is_ktqi && site && site->any();
         const bool prep_on = wt.is_ktqi && prep && prep->op;
         if (aq && prep_on && site->planes != prep->planes) return 0;
         const int n_planes = aq ? site->planes : (prep_on ? prep->planes : 0);
@@ -1071,12 +1322,13 @@ inline rad_op decl_ktq_proj(RadBuilder* b, int64_t max_tok, int64_t N, int64_t K
         rad_op op = rad_decl_op(b, kKtqiDenseOp, params, n_planes > 0 ? 9 : 7, wts.data(), (int)wts.size());
         if (!op) return 0;
         /* with aq the rows `a` names are the site's input (KtqAq::rows): read for its row count only */
-        rad_buf reads[5];
+        rad_buf reads[6];
         int nr = 0;
         reads[nr++] = in_act;
         if (aq) {
-            reads[nr++] = site->aq;
+            if (site->aq) reads[nr++] = site->aq;
             if (site->aq_xb) reads[nr++] = site->aq_xb;
+            if (site->aq_f16) reads[nr++] = site->aq_f16;
             reads[nr++] = site->x;
         }
         if (prep_on) reads[nr++] = prep->buf;
@@ -1133,7 +1385,7 @@ inline void issue_ktq_proj(RadCtx* c, rad_op op, int64_t T,
     if (wt.is_ktq && aq) {
         RAD_ISSUE_N(c, op, T, rad::arch::brows(aq->x, T),
                   RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh), wt.w_suh1 ? RAD_W(wt.w_suh1) : RAD_NONE,
-                  rad::arch::brows(out_act, T), rad::arch::brows(aq->xb_buf_at(T) ? aq->aq_xb : aq->aq, T));
+                  rad::arch::brows(out_act, T), rad::arch::brows(aq->buf_at(T), T));
     } else if (wt.is_ktq && prep) {
         RAD_ISSUE_N(c, op, T, rad::arch::brows(in_act, T),
                   RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh), wt.w_suh1 ? RAD_W(wt.w_suh1) : RAD_NONE,
@@ -1173,7 +1425,7 @@ inline void issue_ktq_proj_rows(RadCtx* c, rad_op op, int64_t rows, int64_t r0,
                     RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh),
                     wt.w_suh1 ? RAD_W(wt.w_suh1) : RAD_NONE,
                     brow_slice(out_act, yr0, rows, out_w),
-                    rad::arch::brows(aq->xb_buf_at(rows) ? aq->aq_xb : aq->aq, rows));
+                    rad::arch::brows(aq->buf_at(rows), rows));
     } else if (wt.is_ktq && prep) {
         RAD_ISSUE_N(c, op, rows, brow_slice(in_act, r0, rows, in_w),
                     RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh),
@@ -1205,16 +1457,29 @@ inline rad_op decl_ktqi_rerank(RadBuilder* b, const KtqDenseWeight& head, const 
         return 0;
     if (ktq_test_pins().rerank_off) return 0;
     const rad_weight hw[3] = { head.w_codes, head.w_suh, head.w_svh };
-    RadParam rp[7] = {
+    const int64_t N = head.rows > 0 ? head.rows : (head.replicated ? g.n_vocab_all : g.n_vocab);
+    const int64_t voff = head.replicated ? 0
+                       : (head.span_lo > 0 ? head.span_lo
+                                           : (head.rows >= g.n_vocab_all ? 0 : g.vocab_off));
+    RadParam rp[9] = {
         RAD_RANGE("M", 1, sr),
         RAD_INT("R", rerank_r),
-        RAD_INT("N", head.replicated ? g.n_vocab_all : g.n_vocab),
+        RAD_INT("N", N),
         RAD_INT("K", g.n_embd),
         RAD_STR("rate", head.rate),
         RAD_STR("codebook", head.cb_name),
-        RAD_INT("vocab_off", head.replicated ? 0 : g.vocab_off),
+        RAD_INT("vocab_off", voff),
     };
-    const rad_op o = rad_decl_op(b, KTQI_OP_RERANK, rp, dh_shard ? 7 : 6, hw, 3);
+    // A rank may read extra rows to complete a 128-row rotation. Only
+    // candidates from its logical vocabulary slice can enter the merge.
+    const int64_t first = dh_shard ? g.vocab_off : 0;
+    const int64_t count = dh_shard ? g.n_vocab : g.n_vocab_all;
+    int np = dh_shard || voff ? 7 : 6;
+    if (first != voff || count != N) {
+        rp[np++] = RAD_INT("own_off", first);
+        rp[np++] = RAD_INT("own_n", count);
+    }
+    const rad_op o = rad_decl_op(b, KTQI_OP_RERANK, rp, np, hw, 3);
     if (!o || !rad_op_resolved(b, o)) return 0;
     if (rr_w) {
         for (int i = 0; i < 3; ++i) rr_w[i] = hw[i];

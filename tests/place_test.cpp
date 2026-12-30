@@ -16,6 +16,7 @@
 #include "place/mover.h"
 #include "place/stager.h"
 #include "place/planner.h"
+#include "ppc/job.h"
 #include "runtime/xprefetch.h"
 
 #include <dirent.h>
@@ -372,6 +373,22 @@ TEST(a_full_host_pool_without_disk_is_not_a_card_only_shortfall) {
     CHECK_EQ(run_plan(d.prog, layers, &p), RAD_E_NOMEM);
     CHECK(!p.vram_shortfall);
     CHECK(!p.unfit.empty());
+}
+
+TEST(smaller_shadow_reserve_keeps_more_experts_within_the_same_budget) {
+    Fixture f;
+    std::vector<rad_weight> ex;
+    build_moe(f, 64, MiB, &ex);
+    Config c = make_config("expert_tiered", 48, 64);
+    Plan standard, compact;
+    CHECK_OK(run_plan(f.prog, c, &standard));
+    c.place_shadow_slots = 4;
+    CHECK_OK(run_plan(f.prog, c, &compact));
+    CHECK_EQ(compact.vram_budget, standard.vram_budget);
+    CHECK(compact.slab_overhead < standard.slab_overhead);
+    CHECK(compact.totals.bytes[(int)Tier::VRAM] > standard.totals.bytes[(int)Tier::VRAM]);
+    CHECK(compact.totals.bytes[(int)Tier::VRAM] + compact.slab_overhead <= compact.vram_budget);
+    CHECK_EQ(compact.slab_overhead, 4 * MiB + RAD_ALIGN_UNIT);
 }
 
 TEST(planner_spills_experts_before_dense_weights) {
@@ -2416,9 +2433,9 @@ struct Loan {
     static constexpr int64_t kUnitTokens = 16;
     void* mem = nullptr;
     std::vector<LoanStrip> strips;
-    Loan() {
-        mem = rad_dev_alloc(2 * kStrip, RAD_MEM_DEVICE);
-        for (int k = 0; k < 2; ++k) {
+    explicit Loan(int n_strips = 2) {
+        mem = rad_dev_alloc(n_strips * kStrip, RAD_MEM_DEVICE);
+        for (int k = 0; k < n_strips; ++k) {
             LoanStrip st;
             st.top = (char*)mem + (k + 1) * kStrip;
             st.bytes = kStrip;
@@ -2429,7 +2446,8 @@ struct Loan {
     }
     ~Loan() { if (mem) rad_dev_free(mem, RAD_MEM_DEVICE); }
     bool inside(const void* p) const {
-        return (const char*)p >= (const char*)mem && (const char*)p < (const char*)mem + 2 * kStrip;
+        return (const char*)p >= (const char*)mem &&
+               (const char*)p < (const char*)mem + (int64_t)strips.size() * kStrip;
     }
     /* Everything the stretches can hold. */
     static constexpr int64_t kAll = kStrip / kUnitBytes * kUnitTokens;
@@ -2450,6 +2468,7 @@ struct LoanRig {
     /* MoverConfig::turnover_adaptive and its floor, for the test of it. */
     bool        adaptive = false;
     int         floor = 0;
+    bool        copyless = false;
 
     explicit LoanRig(int n_expert = 8) : hf(n_expert) {}
 
@@ -2460,6 +2479,7 @@ struct LoanRig {
         mc.copyless_residents = copyless;
         mc.turnover_slots = turnover;
         mc.turnover_adaptive = adaptive;
+        mc.copyless_residents = copyless;
         if (adaptive) mc.turnover_floor = floor;
         RAD_TRY(m.init(hf.f.prog, hf.plan, mc));
         RAD_TRY(rad_stream_create(&compute, 0));
@@ -2490,6 +2510,66 @@ struct LoanRig {
         return m.residency()->lookup(hf.plan.units[(size_t)u].weights.front())->ptr;
     }
 };
+
+int expert_class_with_stride(const Plan& plan, int64_t stride) {
+    for (size_t c = 0; c < plan.classes.size(); ++c)
+        if (plan.classes[c].kind == 2 && plan.classes[c].stride == stride) return (int)c;
+    return -1;
+}
+
+std::vector<Swap> demand_for_class(const Plan& plan, int klass, int n) {
+    std::vector<int32_t> promote, demote;
+    for (int32_t u = 0; u < (int32_t)plan.units.size(); ++u) {
+        const MoveUnit& mu = plan.units[(size_t)u];
+        if (mu.slab_class != klass || !mu.movable) continue;
+        if (mu.tier == Tier::HostPinned) promote.push_back(u);
+        else if (mu.tier == Tier::VRAM) demote.push_back(u);
+    }
+    if (n < 0 || promote.empty() || demote.empty()) return {};
+    std::vector<Swap> out;
+    for (int i = 0; i < n; ++i)
+        out.push_back({promote[(size_t)i % promote.size()], demote[(size_t)i % demote.size()]});
+    return out;
+}
+
+void run_demand(Fixture& f, Plan plan, const std::vector<Swap>& demand, int64_t* turnover,
+                std::vector<int64_t>* used) {
+    for (SlabClass& sc : plan.classes) {
+        sc.pooled = false;
+        if (sc.kind == 2) sc.n_shadow = 2;
+    }
+    Loan loan(16);
+    Mover m;
+    MoverConfig mc;
+    mc.turnover_slots = 9;
+    mc.turnover_adaptive = true;
+    mc.turnover_floor = 0;
+    REQUIRE_OK(m.init(f.prog, plan, mc));
+    RadStream compute = nullptr;
+    REQUIRE_OK(rad_stream_create(&compute, 0));
+    REQUIRE_OK(m.bind_compute_stream(compute, 0));
+    REQUIRE_OK(m.lend_from(Mover::kLendKV, loan.strips));
+    REQUIRE_OK(m.set_loan(Mover::kLendKV, Loan::kAll));
+    ComputeWork work;
+    for (int step = 0; step < 604; ++step) {
+        REQUIRE_OK(m.begin_dispatch(step, nullptr));
+        work.run(compute);
+        // Let the asynchronous host backend publish every loaned slot before
+        // inspecting residency. Avoid making the count depend on thread speed.
+        if (step >= 596) REQUIRE_OK(rad_stream_sync(m.transfer_stream()));
+        if (step < 600) m.swap_demand(demand);
+        REQUIRE_OK(m.balance(nullptr));
+    }
+    *turnover = m.turnover_now();
+    used->assign(plan.classes.size(), 0);
+    for (const MoveUnit& mu : plan.units) {
+        if (mu.slab_class < 0 || mu.weights.empty()) continue;
+        const WeightSlot* slot = m.residency()->lookup(mu.weights.front());
+        if (slot && slot->ptr && loan.inside(slot->ptr)) ++(*used)[(size_t)mu.slab_class];
+    }
+    REQUIRE_OK(m.detach_compute());
+    rad_stream_destroy(compute);
+}
 }  /* namespace */
 
 TEST(the_lent_slots_hold_nothing_until_a_loan_covers_them) {
@@ -2577,7 +2657,12 @@ TEST(an_adaptive_turnover_follows_the_swaps_asked_for) {
     CHECK(r.pooled() > slots);
     REQUIRE(slots > 4);
 
-    auto settle = [&](int64_t proposed, int steps) {
+    int klass = -1;
+    for (size_t c = 0; c < r.hf.plan.classes.size(); ++c)
+        if (r.hf.plan.classes[c].kind == 2) { klass = (int)c; break; }
+    REQUIRE(klass >= 0);
+    auto demand = [&](int n) { return demand_for_class(r.hf.plan, klass, n); };
+    auto settle = [&](const std::vector<Swap>& proposed, int steps) {
         for (int k = 0; k < steps; ++k) {
             r.m.swap_demand(proposed);
             CHECK_OK(r.dispatch());
@@ -2588,7 +2673,7 @@ TEST(an_adaptive_turnover_follows_the_swaps_asked_for) {
 
     CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
     for (Deadline dl; (r.m.flex_used_bytes() == 0 || any_busy(r.h, r.hf.plan)) && !dl.passed();) {
-        r.m.swap_demand(0);
+        r.m.swap_demand({});
         CHECK_OK(r.dispatch());
     }
     CHECK_EQ(r.m.turnover_now(), (int64_t)1);
@@ -2596,12 +2681,12 @@ TEST(an_adaptive_turnover_follows_the_swaps_asked_for) {
 
     /* One swap a step, step after step: the mean reaches one, and three steps of it are three. */
     const uint64_t d2h = r.m.stats().d2h_bytes, h2d = r.m.stats().h2d_bytes;
-    settle(1, 600);
+    settle(demand(1), 600);
     CHECK_EQ(r.m.turnover_now(), (int64_t)3);
     CHECK_EQ(r.m.flex_used_bytes(), (slots - 3) * stride);
     CHECK_EQ(r.m.stats().dropped, (uint64_t)2);
     /* Two a step would ask for six: the configured count bounds it. */
-    settle(2, 600);
+    settle(demand(2), 600);
     CHECK_EQ(r.m.turnover_now(), (int64_t)4);
     CHECK_EQ(r.m.flex_used_bytes(), (slots - 4) * stride);
     CHECK_EQ(r.m.stats().dropped, (uint64_t)3);
@@ -2609,7 +2694,7 @@ TEST(an_adaptive_turnover_follows_the_swaps_asked_for) {
     CHECK_EQ(r.m.stats().h2d_bytes, h2d);
 
     /* Quiet again: back to the floor, and the three slots are filled again. */
-    settle(0, 800);
+    settle({}, 800);
     CHECK_EQ(r.m.turnover_now(), (int64_t)1);
     CHECK_EQ(r.m.flex_used_bytes(), (slots - 1) * stride);
     CHECK(r.m.stats().h2d_bytes > h2d);
@@ -2618,9 +2703,77 @@ TEST(an_adaptive_turnover_follows_the_swaps_asked_for) {
     LoanRig s(24);
     s.turnover = 4;
     CHECK_OK(s.build());
-    s.m.swap_demand(0);
+    s.m.swap_demand({});
     CHECK_OK(s.dispatch());
     CHECK_EQ(s.m.turnover_now(), (int64_t)4);
+}
+
+TEST(adaptive_turnover_ignores_classes_without_loan_slots) {
+    Fixture f;
+    const rad_weight embed = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {embed}, false);
+    const int64_t sizes[] = {1 * MiB, 2 * MiB, 8 * MiB};
+    for (int e = 0; e < 36; ++e) {
+        const rad_weight w = f.weight("blk.0.ffn_gate_exps." + std::to_string(e) + ".weight",
+                                      sizes[e % 3], RAD_ACCESS_CONDITIONAL, 0, e);
+        f.op("moe_gemm", {w}, false);
+    }
+    Config cfg = make_config("expert_tiered", 24, 128);
+    Plan plan;
+    REQUIRE_OK(run_plan(f.prog, cfg, &plan));
+    const int a = expert_class_with_stride(plan, 1 * MiB);
+    const int b = expert_class_with_stride(plan, 2 * MiB);
+    const int wide = expert_class_with_stride(plan, 8 * MiB);
+    REQUIRE(a >= 0 && b >= 0 && wide >= 0);
+
+    std::vector<Swap> demand = demand_for_class(plan, a, 1);
+    const std::vector<Swap> other = demand_for_class(plan, b, 1);
+    REQUIRE_EQ(demand.size(), (size_t)1);
+    REQUIRE_EQ(other.size(), (size_t)1);
+    demand.insert(demand.end(), other.begin(), other.end());
+    int64_t turnover = -1;
+    std::vector<int64_t> full, used;
+    run_demand(f, plan, {}, &turnover, &full);
+    CHECK_EQ(turnover, (int64_t)0);
+    REQUIRE_EQ(full.size(), plan.classes.size());
+    REQUIRE(full[a] >= 3);
+    REQUIRE(full[b] >= 3);
+    CHECK_EQ(full[wide], (int64_t)0);
+
+    run_demand(f, plan, demand, &turnover, &used);
+
+    /* One swap a step in each loaned class keeps three slots in each. The 8 MiB class is wider
+     * than either 4 MiB loan strip, so it has its own slab class but no loan and must not affect
+     * the loaned classes. */
+    CHECK_EQ(turnover, (int64_t)6);
+    CHECK_EQ(used[a], full[a] - 3);
+    CHECK_EQ(used[b], full[b] - 3);
+    CHECK_EQ(used[wide], (int64_t)0);
+}
+
+TEST(adaptive_turnover_keeps_skewed_demand_in_its_own_class) {
+    Fixture f;
+    Plan plan = expert_plan(f, [](int e) { return (e % 2 ? 2 : 1) * MiB; }, 24, 128);
+    const int hot = expert_class_with_stride(plan, 1 * MiB);
+    const int cold = expert_class_with_stride(plan, 2 * MiB);
+    REQUIRE(hot >= 0 && cold >= 0);
+    const std::vector<Swap> demand = demand_for_class(plan, hot, 3);
+    REQUIRE_EQ(demand.size(), (size_t)3);
+    int64_t turnover = -1;
+    std::vector<int64_t> full, used;
+    run_demand(f, plan, {}, &turnover, &full);
+    CHECK_EQ(turnover, (int64_t)0);
+    REQUIRE_EQ(full.size(), plan.classes.size());
+    REQUIRE(full[hot] >= 9);
+    REQUIRE(full[cold] > 0);
+
+    run_demand(f, plan, demand, &turnover, &used);
+
+    /* Three swaps a step in the 1 MiB class need its full nine-slot reserve. The idle 2 MiB
+     * class keeps zero; splitting the global mean would reserve slots in both classes. */
+    CHECK_EQ(turnover, (int64_t)9);
+    CHECK_EQ(used[hot], full[hot] - 9);
+    CHECK_EQ(used[cold], full[cold]);
 }
 
 /* The turnover slots stay free, and a shrinking loan does not take them for good. The fill stops
@@ -2727,14 +2880,70 @@ TEST(a_budgeted_victim_takes_a_lent_units_host_copy_and_a_recall_moves_the_donor
     int bad = 0;
     CHECK_OK(stamp_units(r, true, &bad));
     CHECK_EQ(bad, 0);
+    const int64_t lent = r.m.flex_used_bytes();
+    CHECK(lent > 0);
 
     CHECK_OK(r.m.reclaim(Mover::kLendKV, 0, &r.h));
     CHECK_EQ(r.m.stats().relocated, (uint64_t)1);
+    CHECK_EQ(r.m.stats().recalls_kv, (uint64_t)1);
+    CHECK_EQ(r.m.stats().recalls_arena, (uint64_t)0);
+    CHECK_EQ((int64_t)r.m.stats().recalled_slots * r.hf.plan.classes[0].stride, lent);
+    CHECK_EQ(r.m.stats().loan_changes, (uint64_t)2);     /* lent, then taken back */
+    CHECK_OK(r.m.reclaim(Mover::kLendKV, 0, &r.h));      /* nothing left to empty: not counted */
+    CHECK_EQ(r.m.stats().recalls_kv, (uint64_t)1);
+    CHECK_EQ(r.m.stats().loan_changes, (uint64_t)2);
     CHECK_EQ(r.m.loan_held(Mover::kLendKV), (int64_t)0);
     for (int32_t u = 0; u < (int32_t)r.hf.plan.units.size(); ++u)
         CHECK(!r.loan.inside(r.addr(u)));
     /* The donor stays in VRAM: a working slot was free for it. */
     CHECK_EQ(resident_count(r.h, r.hf.plan), r.planned + 1);
+    CHECK_OK(stamp_units(r, true, &bad));
+    CHECK_EQ(bad, 0);
+}
+
+/* Regression: under --copyless-residents, promoting HostPinned units into fixed VRAM slots used
+ * to keep their host pool slots unconditionally (turning 1-slot units into 2-slot holders). When
+ * unfunded fixed residents also demoted via donor_slot(), that spent the last free budgeted slots
+ * and caused reclaim() to strand donors permanently with RAD_E_FULL. */
+TEST(copyless_residents_recall_never_strands_donor) {
+    LoanRig r(24);
+    r.turnover = 2;
+    r.copyless = true;
+    CHECK_OK(r.build());
+    CHECK_OK(stamp_units(r, false, nullptr));
+    CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
+    for (Deadline dl; (r.m.flex_used_bytes() == 0 || any_busy(r.h, r.hf.plan)) && !dl.passed();)
+        CHECK_OK(r.dispatch());
+
+    /* Repeatedly swap HostPinned units into fixed VRAM slots against unfunded fixed residents,
+     * forcing both shadow-slot promotions and donor_slot() steals. */
+    for (int round = 0; round < 10; ++round) {
+        int32_t hot = -1, cold = -1;
+        for (int32_t u = 0; u < (int32_t)r.hf.plan.units.size(); ++u) {
+            if (!r.hf.plan.units[(size_t)u].movable) continue;
+            if (hot < 0 && r.h.tier(u) != Tier::VRAM && !r.h.busy(u)) hot = u;
+            if (cold < 0 && r.h.tier(u) == Tier::VRAM && !r.h.busy(u) &&
+                !r.loan.inside(r.addr(u)))
+                cold = u;
+        }
+        if (hot < 0 || cold < 0) break;
+        Swap sw;
+        sw.promote = hot;
+        sw.demote = cold;
+        r.h.set_busy(hot, true);
+        r.h.set_busy(cold, true);
+        CHECK_OK(r.m.issue(sw, &r.h));
+        for (Deadline dl; any_busy(r.h, r.hf.plan) && !dl.passed();) CHECK_OK(r.dispatch());
+    }
+    CHECK(r.m.stats().donated > 0);
+
+    /* Full KV loan recall MUST relocate every donor cleanly without stranding any unit. */
+    CHECK_OK(r.m.reclaim(Mover::kLendKV, 0, &r.h));
+    CHECK_EQ(r.m.stats().stranded, (uint64_t)0);
+    CHECK_EQ(r.m.loan_held(Mover::kLendKV), (int64_t)0);
+    for (int32_t u = 0; u < (int32_t)r.hf.plan.units.size(); ++u)
+        CHECK(!r.loan.inside(r.addr(u)));
+    int bad = 0;
     CHECK_OK(stamp_units(r, true, &bad));
     CHECK_EQ(bad, 0);
 }
@@ -3755,6 +3964,40 @@ TEST(the_stager_enters_a_layer_at_its_first_issued_op_when_the_declared_first_is
     CHECK(r.at_home(p1));
     CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
     CHECK_OK(rad_stream_sync(m.transfer_stream()));
+}
+
+/* Only the first of two declared forms runs. Repeat it for a second tile of
+ * rows: its copies must stay published until the next layer starts. */
+TEST(the_stager_recycles_layers_when_the_declared_last_op_is_skipped) {
+    constexpr int n = 6;
+    PrefillRig r;
+    r.init(n, 8, 16, 128, false, true);
+    Mover& m = r.rig.m;
+    RadStream compute = r.rig.s;
+    std::vector<char> region((size_t)(2 * r.most));
+    PrefillStager st;
+    CHECK_OK(st.init(r.f.prog, r.plan, &m, region.data(), nullptr, 2 * r.most, 64));
+    REQUIRE(st.enabled());
+    st.set_ring(st.ring_full());
+    RadBatch b{};
+    b.n_tok = 128;
+    CHECK(st.begin_pass(&b));
+    bool resync = false;
+    CHECK_OK(st.before_op(0, compute, &resync));
+    for (int l = 0; l < n; ++l) {
+        const int moe = 2 + 3 * l;
+        CHECK_OK(st.before_op(moe - 1, compute, &resync));
+        for (int pass = 0; pass < 2; ++pass) {
+            CHECK_OK(st.before_op(moe, compute, &resync));
+            if (l > 0) CHECK(r.at_home(r.pw[l - 1]));
+            CHECK_OK(st.after_op(moe, compute));
+            CHECK(r.in_span(r.pw[l], region.data(), 2 * r.most));
+        }
+    }
+    CHECK_OK(st.end_pass(compute));
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    CHECK_EQ(m.stats().stage_layers, (uint64_t)n);
+    for (const auto& layer : r.pw) CHECK(r.at_home(layer));
 }
 
 /* The ring over many layers and passes: room for 3.5 layers, six layers per pass, three passes,
@@ -6116,6 +6359,61 @@ TEST(weights_by_tier_names_the_ram_store_apart_from_the_disk) {
           std::string::npos);
 }
 
+/* Brilliance: bring-up places first and charges the RAM store at what the placement holds, not at
+ * --expert-ram-mib. A budget past the machine's RAM is then no refusal where the placement holds
+ * little or nothing, and a placement that does not fit is refused at its first byte under the
+ * floor, by one process's admission and by a job's alike. */
+TEST(the_ram_store_is_admitted_at_what_the_placement_holds) {
+    const int64_t GiB = (int64_t)1 << 30, budget_units = 1000;
+    RelaidPlan rp;
+    REQUIRE_EQ(rp.plan((double)budget_units), RAD_OK);
+    const int64_t held = rp.p.ram_bytes, budget = rp.p.ram_budget;
+    REQUIRE(held > 0 && held < budget);
+    CHECK_EQ(rp.p.disk_bytes, (int64_t)0);
+
+    HostAdmitIn one;
+    one.commit_avail = 1024 * GiB;
+    one.pin_cap = 97 * GiB;
+    one.pins = 8 * GiB;
+    one.relay_scratch = GiB / 4;
+    one.ram_store = held;
+    one.avail = one.pins + one.relay_scratch + one.misc + kHostRamFloor + held;
+    CHECK(host_admit(one).ok);               /* exactly the floor left */
+    CHECK_EQ(host_admit(one).left, kHostRamFloor);
+    one.ram_store = budget;
+    CHECK(!host_admit(one).ok);              /* what the budget would have said */
+    one.ram_store = held;
+    --one.avail;
+    const HostAdmitOut no = host_admit(one);
+    CHECK(!no.ok);
+    CHECK(no.why.find("floor") != std::string::npos);
+
+    /* Two ranks, each holding that placement. */
+    ppc::JobAdmitIn job;
+    int64_t beside = 0;
+    for (int r = 0; r < 2; ++r) {
+        ppc::RankPlan k;
+        k.pool = 4 * GiB;
+        k.pinned_other = GiB;
+        k.ram_store = held;
+        k.scratch = GiB / 4;
+        k.misc = r == 0 ? ppc::kLeaderMisc : ppc::kFollowerMisc;
+        k.proc_cap = 97 * GiB;
+        beside += k.pool + k.pinned_other + k.scratch + k.misc;
+        job.ranks.push_back(k);
+    }
+    job.floor = ppc::kDefaultFloor;
+    job.avail = beside + job.floor + 2 * held;
+    CHECK(ppc::admit_job(job).ok);
+    for (auto& k : job.ranks) k.ram_store = budget;
+    CHECK(!ppc::admit_job(job).ok);
+    for (auto& k : job.ranks) k.ram_store = held;
+    --job.avail;
+    const ppc::JobAdmitOut refused = ppc::admit_job(job);
+    CHECK(!refused.ok);
+    CHECK_EQ(refused.what, std::string("host-floor"));
+}
+
 /* Read/pack exactness and slot reuse. The RAM store holds every layer's expert 1, relaid once at
  * load; expert 3 is read as planes from the drive and relaid on every read. Over three passes
  * (six layer reads through four windows, so every window comes round again behind its event)
@@ -6473,6 +6771,22 @@ TEST(the_host_admission_keeps_6_gib_free) {
     in.pin_cap = -1;                                    /* no limit */
     in.pins = 40 * GiB;
     CHECK(host_admit(in).ok);
+
+    /* What this start has taken of its allowance is not subtracted twice (device/before_start.h): the
+     * same floor, to the byte, and the same peak. An unreadable availability stays a refusal. */
+    in.ram_store = in.avail - kHostRamFloor - (in.pins + in.relay_scratch + in.misc);
+    in.avail -= 3 * GiB;
+    CHECK(!host_admit(in).ok);
+    in.taken = 3 * GiB;
+    o = host_admit(in);
+    CHECK(o.ok);
+    CHECK_EQ(o.left, kHostRamFloor);
+    CHECK_EQ(o.peak, in.pins + in.ram_store + in.relay_scratch + in.misc);
+    --in.taken;
+    CHECK(!host_admit(in).ok);
+    in.taken = 3 * GiB;
+    in.avail = -1;
+    CHECK(!host_admit(in).ok);
 
 #if defined(_WIN32)
     /* This machine, now: ask for all the memory available as RAM store. The guard refuses. */
@@ -8511,6 +8825,8 @@ struct MoverReclaimTestAccess {
     static int64_t donations(const Mover& m, int32_t c) { return m.pools_[(size_t)c].n_donated; }
     static int64_t file_bytes(const Mover& m, int32_t l) { return m.layer_file_[(size_t)l]; }
     static int64_t pool_free(const Mover& m, int32_t c) { return m.pools_[(size_t)c].pool.n_free(); }
+    static int64_t take_pool(Mover& m, int32_t c) { return m.pools_[(size_t)c].pool.take(); }
+    static void give_pool(Mover& m, int32_t c, int64_t s) { m.pools_[(size_t)c].pool.add_free(s); }
     static int with_full_layer(Mover& m, HeatEngine& heat, int32_t layer) {
         int64_t& used = m.layer_file_[(size_t)layer];
         const int64_t before = used;
@@ -8571,7 +8887,9 @@ struct RecallRig : M2PathRig {
 }  /* namespace */
 
 /* With no file tier, keep each promoted expert's pool copy and leave the initial
- * residents unfunded. The only possible destinations are the fixed copies. */
+ * residents unfunded. Radiance 2.12.1's promotion gives its copy up rather than spend the last
+ * slot owed to a donor, so the test takes that slot itself: the only possible destinations left
+ * are the fixed copies. */
 TEST(reclaim_without_disk_waits_for_a_quiet_mirrored_fixed_slot) {
     LoanRig r(24);
     r.turnover = 1;
@@ -8609,6 +8927,9 @@ TEST(reclaim_without_disk_waits_for_a_quiet_mirrored_fixed_slot) {
     REQUIRE_OK(move(Swap{-1, cold}));
     REQUIRE_OK(move(Swap{pool[n + 1], -1}));
     REQUIRE_EQ(MoverReclaimTestAccess::donations(r.m, c), (int64_t)1);
+    REQUIRE_EQ(MoverReclaimTestAccess::pool_free(r.m, c), (int64_t)1);
+    const int64_t owed = MoverReclaimTestAccess::take_pool(r.m, c);
+    REQUIRE(owed >= 0);
     REQUIRE_EQ(MoverReclaimTestAccess::pool_free(r.m, c), (int64_t)0);
     const MoverStats before = r.m.stats();
     for (size_t i = 0; i <= n + 1; ++i)
@@ -8630,6 +8951,7 @@ TEST(reclaim_without_disk_waits_for_a_quiet_mirrored_fixed_slot) {
     CHECK_EQ(r.m.stats().d2h_bytes, before.d2h_bytes);
     CHECK_EQ(r.m.stats().pool_evictions, (uint64_t)0);
     CHECK_EQ(r.m.stats().ssd_reads, (uint64_t)0);
+    MoverReclaimTestAccess::give_pool(r.m, c, owed);
     int bad = 0;
     CHECK_OK(stamp_units(r, true, &bad));
     CHECK_EQ(bad, 0);
@@ -9981,7 +10303,7 @@ TEST(expert_pooled_preserves_mid_shadow_across_kv_lending_and_recall) {
         h.observe(0, counts.data(), (int32_t)counts.size());
         std::vector<Swap> sw;
         CHECK_OK(h.step(&sw));
-        m.swap_demand((int64_t)sw.size());
+        m.swap_demand(sw);
         for (const Swap& s : sw)
             if (m.issue(s, &h) < 0) h.abandon(s);
         CHECK_OK(m.balance(&h));
@@ -10004,7 +10326,7 @@ TEST(expert_pooled_preserves_mid_shadow_across_kv_lending_and_recall) {
         h.observe(0, counts.data(), (int32_t)counts.size());
         std::vector<Swap> sw;
         CHECK_OK(h.step(&sw));
-        m.swap_demand((int64_t)sw.size());
+        m.swap_demand(sw);
         for (const Swap& s : sw)
             if (m.issue(s, &h) < 0) h.abandon(s);
         CHECK_OK(m.balance(&h));

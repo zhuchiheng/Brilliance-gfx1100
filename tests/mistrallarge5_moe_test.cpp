@@ -531,4 +531,20 @@ TEST(mistrallarge5_ffn_issues_every_op_with_the_operand_count_its_schema_declare
     CHECK(uncovered.empty());
 }
 
+TEST(mistrallarge5_moe_prefetch_reads_the_router_in_its_stored_type) {
+    for (const uint32_t dtype : { RAD_BF16, RAD_F32 }) {
+        RadBuilder b;
+        nc_encs(b);
+        b.encs.push_back({ "glm_router.weight", rad_enc_plain(dtype) });
+        MoeRig r;
+        REQUIRE_EQ(r.declare(&b, nc_geom()), RAD_OK);
+        const RadPrefetchNext& next = r.layers[0].moe.xp;
+        const RecWeight* router = find_w(b, "blk.1.glm_router.weight");
+        REQUIRE(router != nullptr);
+        CHECK_EQ(router->d.dtype, dtype);
+        CHECK_EQ(next.sigmoid, 1);
+        CHECK_EQ(next.router_f32, dtype == RAD_F32 ? 1 : 0);
+    }
+}
+
 RAD_TEST_MAIN()

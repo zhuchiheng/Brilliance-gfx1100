@@ -9,10 +9,11 @@ contain and the files that carry their licence terms and notices.
   `amd_comgr.LICENSE.txt` (from the ROCm SDK, for packages with the HIP runtime). CPU-only
   packages carry the same source-tree notices and omit the HIP DLLs.
 - **What is not here.** The engine's own third-party code (cpp-httplib, yyjson, llama.cpp and the
-  rest) is named in `NOTICE`, one directory up, and its texts are beside this file too. The kernel
-  libraries in `share\radiance\kernels` (`libr4d.dll`, `libgeneric.dll`, the Windows CPU kernels
-  and the rest) are Radiance's own code under its Apache 2.0 `LICENSE` and `NOTICE`, except
-  `ktqi.dll`, keptn42's radiance-ktq (the radiance-ktq section below).
+  rest) is named in `NOTICE`, one directory up. The package includes both Radiance kernels
+  and third-party plugins under `share\radiance` and the separate plugin directories.
+  See `NOTICE` and the component entries below for their individual terms. In particular,
+  NemoSand's `nemosand.dll` and `sand_mem.dll` carry MITNC-1.0. Keep the notice and Section 2
+  exclusion in `NemoSand.LICENSE` with copies and derivatives.
 - Standalone texts retain upstream's bytes. The notice files and the source table identify
   extracts and compilations of upstream licence comments. A text that refers to `COPYING` or
   `LICENSES/...` means the file the table lists under that upstream name.
@@ -63,7 +64,7 @@ The package manifest records the local wheel installation's RECORD hash.
 
 What ships and what does not:
 
-- **No H.264 encoder implementation ships in Brilliance 0.4.1.** OpenH264 and x264 are not in
+- **No H.264 encoder implementation ships in Brilliance.** OpenH264 and x264 are not in
   the package; `avcodec-62.dll` holds none of OpenH264's `Wels*` symbols.
 - **The bundled FFmpeg keeps exactly two H.264 encoders.** Both are thin wrappers that hand the
   work to an encoder its maker licenses; neither contains an H.264 encoder of its own.
@@ -76,9 +77,7 @@ What ships and what does not:
     refuses any other name; the engine takes no other H.264 encoder, even from a different FFmpeg.
 - **What produces H.264.** Video generation (`/v1/videos`) writes its MP4s through them, and an
   image-to-video model's first frame goes through an H.264 round trip with the same two. Video
-  generation is qualified on one card with `h264_mf`; `h264_amf` is not yet qualified. Speech synthesis (TTS) is not supported
-  in 0.4.1, and music generation, which shares its route, is not served; music writes WAV or raw
-  PCM itself and needs no encoder.
+  generation is qualified on one card with `h264_mf`. AMD's `h264_amf` remains unqualified.
 - **Who covers H.264 output.** H.264 output through `h264_amf` or `h264_mf` is covered by the
   licence terms of that encoder's vendor (AMD for AMF, Microsoft for Media Foundation), not by
   anything this project supplies. This describes how the package is put together; it is not legal
@@ -102,7 +101,7 @@ AMD published all three files in the Windows x64 wheel
 `rocm_sdk_core-10.2.0-py3-none-win_amd64.whl` (SHA-256
 `29bee175603f9fee6824027adf227a994be77e34d398f1700a817cbd17aa722f`). Brilliance stages them
 byte-for-byte from the SDK. The hashes below are of the files the 10.2.0 wheels install
-(computed 2026-12-01); no package manifest has staged them yet.
+(computed 2026-12-01). See the package's `MANIFEST.json` for the hashes in your copy.
 The PE files have no Authenticode signatures. The release tag, wheel pin, SDK's HIP version file
 and COMGR version resource establish the vendor origin.
 [AMD's wheel index](https://stable.repo.amd.com/rocm/core/whl-next/rocm-sdk-core/)
@@ -276,6 +275,18 @@ Radiance v2.11.0's, byte for byte, with no notice of its own. `NOTICE`, one dire
 The source tree also keeps the fork's `data/recipes/nemochonk-flash-iq3r-s.recipe` unchanged, under
 `plugin/tp4lab`. The recipe is not in the package.
 
+The core placement controls `place-shadow-slots` and `place-turnover-floor` adapt
+the [planner and mover settings](https://github.com/Pearcenator/RadianceTP4-Lab/tree/f616a54bfd90550b3a5f205cbee4af0cbcc7a4f6)
+from a later revision of the same project under Apache-2.0. See `NOTICE`.
+
+## radiance-mesh
+
+`share\radiance-mesh\architectures\mistrallarge5.dll` and `share\radiance-mesh\kernels\libr4d_mesh.dll`,
+the second experimental plugin for NemoChonk Flash 422B, are ported from constantix's radiance-mesh
+(https://github.com/constantix/radiance-mesh, branch `feat/ml5-pp2-r212` at
+`5a03e2d0a1fb90f158ed6a696d2b247ab7fa2d9d`), Apache-2.0. The fork is based on Radiance v2.12.1. Its `LICENSE` is
+the same text as the `LICENSE` one directory up. `NOTICE`, one directory up, credits it.
+
 ## NemoSand
 
 The NemoSand component adapts RNA4219's M4-Sparse design from
@@ -293,7 +304,7 @@ https://github.com/turboderp-org/exllamav3).
 
 Since 0.4.1 the package ships `ktqi` (`share\radiance\kernels\ktqi.dll`), the KTQ / EXL3-V3 trellis
 kernels that serve keptn's Hy4-flash EXL3 files, built from keptn42's radiance-ktq
-(https://codeberg.org/keptn42/radiance-ktq, mapped sources at tag `ktq-2.12.0-r0.7.4`, `e5c733622c9eb50baf719bba44bae3d60b66697d`), Apache-2.0: `radiance-ktq.LICENSE`
+(https://git.radiance.stilldeadco.de/ktquant/radiance-ktq, mapped sources at tag `ktq-2.13.0-r0.7.8`, `fb096414ac03af8f3b7a5e671d82fe2584374d4d`), Apache-2.0: `radiance-ktq.LICENSE`
 and its notice `radiance-ktq.NOTICE` (Copyright 2026 keptn42 and the radiance contributors; its
 routed-expert rows derive from radiance-exl3, Copyright 2026 Dylan Johnston; its decode is a
 clean-room transcription of exllamav3's EXL3 format), with exllamav3's MIT text as
@@ -302,11 +313,12 @@ MIT, Copyright (c) 2023-2026 The ggml authors) for keptn's `deepseek41_ktq` GGUF
 does not build that plugin, but ships the notice whole with ggml's MIT text as
 `radiance-ktq-ggml.LICENSE`.
 
-Since 0.4.2 the package also ships `qwen4_ktq` (`share\radiance\architectures\qwen4_ktq.dll`), keptn's
-Qwen4 KTQ architecture plugin from the same radiance-ktq tag, under the same licence and notice.
-`bailing_ktq.dll` in the same directory comes from the same sources (`4d799bfd` plus `cc1ad866`). It serves the legacy Ling EXL3 containers made for
-`bailing_exl3` at `exl3-2.4.1-r3.1` (`09d77fc18ff38d6928e073b4c6503e548e6fc92a`) under ABI 51.
-Its Apache-2.0 licence and notices are in the same packaged files.
+The same release supplies the architecture DLLs `qwen4_ktq.dll`, `bailing_ktq.dll`,
+`nemochonk_ktq.dll`, `museglimmer_ktq.dll` and `hyv4flash_ktq.dll` and the kernels
+`libr4d_bailing.dll`, `libr4d_nemochonk.dll`, `libr4d_museglimmer.dll` and `libr4d_hy4flash.dll`.
+The V1-Next kernel `libr4d_heph.dll` comes from tag `ktq-2.13.0-r0.0.1-next`.
+The same Apache-2.0 licence and notices apply. The Ling architecture also serves legacy
+`bailing_exl3` containers from `exl3-2.4.1-r3.1` (`09d77fc18ff38d6928e073b4c6503e548e6fc92a`).
 
 The optional OpenCast 6.5.0 kernel DLL and bundle tool come from Code000-211's
 RadianceOpenCast (https://github.com/Code000-211/RadianceOpenCast, `main` at
@@ -463,7 +475,7 @@ engineering limits, disclaimers and AMD liability limits, export obligations, re
 notice and AMD's rights as a third-party beneficiary. AMD's Windows HIP SDK deployment
 guidelines direct applications to use the driver-provided HIP runtime and describe application
 distribution of HIP SDK libraries. No installer agreement or document reviewed identifies the
-RC4 TheRock wheel's HIP DLL by version and hash as covered by an installer redistribution grant.
+TheRock wheel's HIP DLL by version and hash as covered by an installer redistribution grant.
 [AMD HIP SDK installer agreement](https://www.amd.com/content/dam/amd/en/documents/developer/hip-sdk-installer-license-agreement.pdf)
 [AMD Windows HIP SDK deployment guidelines](https://rocm.docs.amd.com/projects/install-on-windows/en/latest/conceptual/deployment-guidelines.html)
 

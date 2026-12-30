@@ -737,7 +737,7 @@ server:
 ```
 
 Those origins get CORS headers naming them, never `*`. A listed origin may infer and read the open
-telemetry; it is not the operator. With an API key the key decides, and only listed origins get the
+telemetry; it is not the operator. A WebSocket from its pages also needs an API key. With an API key the key decides, and only listed origins get the
 headers a browser needs to show a page the answer. A WebSocket from an unlisted origin is refused with a
 key or without. Programs that are no browser send no `Origin` and need no setting. `null`, which a
 sandboxed frame or a `file://` page sends, cannot be listed.
@@ -812,14 +812,14 @@ network would move the guard, not just the log line.)
   Brilliance adds what each serving card's host link carries, measured: before anything is placed
   on the cards, startup times a 32 MiB copy each way between pinned host memory and each card, one
   card at a time, and logs `link: rank 1 (bus 9) host->card 25.3 GB/s, card->host 24.8 GB/s`. On
-  Windows every card reports the slot's width and generation ("Gen5 x16") whatever it was trained
-  to, so this is the figure that shows a slow link. With two or more cards, a card carrying under
-  half the fastest card's figure (its slower direction) is a warning in FINDINGS: prefill and every
-  step that crosses the cards run at that card's pace, and the usual causes are a riser, a slot
-  wired through the chipset, or a link trained narrower or at a lower generation. It takes about 20
-  to 40 ms a card; `link-probe: off` (or `BRILLIANCE_MODEL_LINK_PROBE=off`) measures and prints
-  nothing. Under process-per-card each rank times its own card in turn and rank 0's log carries the
-  comparison. Nothing is kept or sent anywhere.
+  Windows the reported slot width and generation can overstate usable bandwidth. The engine
+  compares each card's slower direction and warns below half the fastest rate. A riser, a
+  chipset connection or a narrower negotiated link can slow transfers. The test takes about
+  20 to 40 ms per card. With one process per card the workers take turns measuring their
+  links. Rank 0 reports the comparison. Four-card runs can reuse these measurements to divide
+  large reductions. Check the `four-rank two-shot` line for the actual split. This leaves
+  expert placement unchanged. `link-probe: off` (or `BRILLIANCE_MODEL_LINK_PROBE=off`) skips
+  the engine test. The reduction library can still run its own test in automatic mode.
 - **FINDINGS** lists warnings, then notes. Each says what was seen, what it costs, and the fix. Every
   warning is also printed as a `W` line of its own. The warning count on its first line also counts
   the `W` lines startup logged before the report, and says how many those are:

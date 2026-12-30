@@ -143,6 +143,31 @@ inline bool r4d_ar4_weights_equal(const int* w) {
 // percent, and PCIe links that really differ do so by a generation or a halving of lanes (2x).
 #define R4D_AR4_EQUAL_RATIO 1.25
 
+// How many links sit within the 1.25 rule of the fastest, or -1 if any rate is unknown.
+// 1 = a single fast outlier (the shards stay even: one rank cannot reduce every message),
+// 4 = all four similar (even), 2 or 3 = the fast tier reduces (weighted).
+inline int r4d_ar4_rate_tier(const double* gbs) {
+  double top = 0.0;
+  for (int r = 0; r < R4D_AR4_WS; ++r) {
+    if (!(gbs[r] > 0.0)) return -1;
+    if (gbs[r] > top) top = gbs[r];
+  }
+  int tier = 0;
+  for (int r = 0; r < R4D_AR4_WS; ++r)
+    if (R4D_AR4_EQUAL_RATIO * gbs[r] >= top) ++tier;
+  return tier;
+}
+
+// Why an auto table stays even, or nullptr when the fast tier should reduce. Shared with the
+// startup line in libr4d/r4d_ar_entry.hip so the log names the case rather than guessing.
+inline const char* r4d_ar4_even_reason(const double* gbs) {
+  const int tier = r4d_ar4_rate_tier(gbs);
+  if (tier < 0) return "a link's rate is unknown";
+  if (tier == 1) return "one link is much faster than the other three, so no two ranks share the work";
+  if (tier >= R4D_AR4_WS) return "all four links are within 1.25x of the fastest";
+  return nullptr;
+}
+
 // Weights from four link rates (GB/s, each direction), as described at the top: 1 for each rank in
 // the fastest link's tier, 0 for the rest. False (keep the even split) when a rate is unknown (not
 // above zero), when all four are in the tier, or when the tier is one rank.
@@ -152,12 +177,48 @@ inline bool r4d_ar4_weights_from_rates(const double* gbs, int* w) {
     if (!(gbs[r] > 0.0)) return false;
     if (gbs[r] > top) top = gbs[r];
   }
-  int tier = 0;
+  const int tier = r4d_ar4_rate_tier(gbs);
   for (int r = 0; r < R4D_AR4_WS; ++r) {
     w[r] = R4D_AR4_EQUAL_RATIO * gbs[r] >= top ? 1 : 0;
-    tier += w[r];
   }
   return tier >= 2 && tier < R4D_AR4_WS;
+}
+
+// The engine's serialized 32 MiB link probe for one tensor-parallel group: the slower-direction
+// rate and PCI bus of each rank. libr4d's optional export takes these plain arrays; a group is
+// cleared with n=0, so a probe that is off, unknown or reloaded cannot leave stale rates.
+struct R4DAr4EngineLinks {
+  long long group = -1;
+  int n = 0;
+  int rank[R4D_AR4_WS] = { -1, -1, -1, -1 };
+  int bus[R4D_AR4_WS] = { -1, -1, -1, -1 };
+  double gbs[R4D_AR4_WS] = { 0, 0, 0, 0 };
+};
+
+inline R4DAr4EngineLinks r4d_ar4_engine_links_make(long long group, int n, const int* rank,
+                                                   const int* bus, const double* gbs) {
+  R4DAr4EngineLinks e;
+  e.group = group;
+  if (group < 0 || n != R4D_AR4_WS || !rank || !bus || !gbs) return e;
+  e.n = n;
+  for (int r = 0; r < R4D_AR4_WS; ++r) {
+    e.rank[r] = rank[r];
+    e.bus[r] = bus[r];
+    e.gbs[r] = gbs[r];
+  }
+  return e;
+}
+
+// A four-rank snapshot is usable only for its own group, with every rank present once, a known
+// bus and a positive rate; all_bus (when given) must match every rank's published bus.
+inline bool r4d_ar4_engine_links_valid(const R4DAr4EngineLinks& e, long long group,
+                                       const int* all_bus) {
+  if (group < 0 || e.group != group || e.n != R4D_AR4_WS) return false;
+  for (int r = 0; r < R4D_AR4_WS; ++r) {
+    if (e.rank[r] != r || e.bus[r] < 0 || !(e.gbs[r] > 0.0)) return false;
+    if (all_bus && e.bus[r] != all_bus[r]) return false;
+  }
+  return true;
 }
 
 // One direction of a link's traffic a message under `w` (null: even), in messages: 1 + 2 x for a rank

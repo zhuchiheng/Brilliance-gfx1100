@@ -19,6 +19,7 @@
 
 #include "r4d_ar_shards.h"
 #include "r4d_ar4_weights.h"
+#include "r4d_ar_pcn_host.h"
 
 #include <cmath>
 #include <cstdint>
@@ -119,6 +120,59 @@ TEST(an_unknown_rate_keeps_the_even_split) {
     CHECK_EQ(from_rates(0.0, kX8, kX8, kRiser), std::string("even"));
     CHECK_EQ(from_rates(kX4, kX8, -1.0, kRiser), std::string("even"));
     CHECK_EQ(from_rates(kX4, kX8, NAN, kRiser), std::string("even"));
+}
+
+TEST(the_even_reason_distinguishes_unknown_one_fast_outlier_and_similar_links) {
+    const double unknown[4] = { kX8, 0.0, kX4, kRiser };
+    const double one_fast[4] = { kX4, kX8, kX4, kX4 };
+    const double all_similar[4] = { 28.0, 27.5, 27.9, 28.1 };
+    const double two_fast[4] = { kX8, kX4, kX8, kRiser };
+    CHECK_EQ(r4d_ar4_rate_tier(unknown), -1);
+    CHECK_EQ(r4d_ar4_rate_tier(one_fast), 1);
+    CHECK_EQ(r4d_ar4_rate_tier(all_similar), 4);
+    CHECK_EQ(r4d_ar4_rate_tier(two_fast), 2);
+    CHECK_EQ(std::string(r4d_ar4_even_reason(unknown)), std::string("a link's rate is unknown"));
+    CHECK_EQ(std::string(r4d_ar4_even_reason(one_fast)),
+             std::string("one link is much faster than the other three, so no two ranks share the work"));
+    CHECK_EQ(std::string(r4d_ar4_even_reason(all_similar)),
+             std::string("all four links are within 1.25x of the fastest"));
+    CHECK(r4d_ar4_even_reason(two_fast) == nullptr);
+    /* The 1.25 boundary stays inclusive, with the original exact arithmetic. */
+    CHECK_EQ(from_rates(20.0, 16.0, 10.0, 10.0), std::string("1,1,0,0"));
+}
+
+TEST(engine_link_figures_are_scoped_and_validated_by_rank_and_bus) {
+    const int ranks[4] = { 0, 1, 2, 3 };
+    const int buses[4] = { 6, 3, 9, 32 };
+    const double gbs[4] = { kX8, kX4, kX8, kRiser };
+    const R4DAr4EngineLinks good = r4d_ar4_engine_links_make(4096, 4, ranks, buses, gbs);
+    CHECK(r4d_ar4_engine_links_valid(good, 4096, buses));
+    CHECK(r4d_ar4_engine_links_valid(good, 4096, nullptr));
+    CHECK(!r4d_ar4_engine_links_valid(good, 0, buses));        /* another engine's group */
+    CHECK(!r4d_ar4_engine_links_valid(good, -1, buses));
+    const int other_bus[4] = { 6, 3, 9, 31 };
+    CHECK(!r4d_ar4_engine_links_valid(good, 4096, other_bus)); /* wrong cards */
+    const int swapped[4] = { 1, 0, 2, 3 };
+    CHECK(!r4d_ar4_engine_links_valid(r4d_ar4_engine_links_make(4096, 4, swapped, buses, gbs),
+                                      4096, buses));
+    const int unknown_bus[4] = { 6, 3, -1, 32 };
+    CHECK(!r4d_ar4_engine_links_valid(r4d_ar4_engine_links_make(4096, 4, ranks, unknown_bus, gbs),
+                                      4096, nullptr));
+    const double unknown_rate[4] = { kX8, kX4, 0.0, kRiser };
+    CHECK(!r4d_ar4_engine_links_valid(r4d_ar4_engine_links_make(4096, 4, ranks, buses, unknown_rate),
+                                      4096, buses));
+    /* A clear (n=0) or a non-four-rank probe is never usable. */
+    CHECK(!r4d_ar4_engine_links_valid(r4d_ar4_engine_links_make(4096, 0, ranks, buses, gbs),
+                                      4096, buses));
+    const int ranks8[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    const int buses8[8] = { 6, 3, 9, 32, 4, 5, 10, 33 };
+    const double gbs8[8] = { kX8, kX4, kX8, kRiser, kX8, kX4, kX8, kRiser };
+    CHECK(!r4d_ar4_engine_links_valid(r4d_ar4_engine_links_make(4096, 8, ranks8, buses8, gbs8),
+                                      4096, buses));
+    /* Valid engine figures feed the same exact weight rule. */
+    int w[4] = { -1, -1, -1, -1 };
+    CHECK(r4d_ar4_weights_from_rates(good.gbs, w));
+    CHECK_EQ(ws(w), std::string("1,0,1,0"));
 }
 
 TEST(the_even_table_is_the_shard_tables) {
@@ -414,6 +468,125 @@ TEST(the_coded_blocks_split_whole_waves) {
                 }
             }
             CHECK_EQ(prev, sh);
+        }
+}
+
+/* ---- the Windows PCN host twin's LDS-cached exchange (BRILLIANCE_PCN_HOST_LDS) --------------- */
+namespace {
+
+struct PcnTraffic {
+    size_t host_reads = 0, mirror_writes = 0, fold_vram_reads = 0;
+    size_t lds_stores = 0, lds_reads = 0;
+};
+
+/* One rank's four slices of `rows_max * n16` words: checked peer words (peer index 0..2 in
+ * ascending global rank) and the pushed local `x` word (slice 3). The fold walks g = 0..3 in
+ * ascending global rank; `lds` reads the slices, the default path reads the VRAM mirror and `x`.
+ * Every word is visited once by the check and once by the fold, as in the kernel. */
+std::vector<W16> pcn_host_fold(const std::vector<W16> (&in)[4], int rank, int M, int nb, bool lds,
+                               PcnTraffic& tr) {
+    const size_t total = in[0].size();
+    const int n16 = (int)(total / (size_t)M);
+    const int rows_max = r4d_pcn_host::rows_max(M, nb);
+    const size_t slice_words = (size_t)rows_max * (size_t)n16;
+    std::vector<W16> out(total);
+    for (int b = 0; b < nb; ++b) {
+        const int r0 = b * M / nb, r1 = (b + 1) * M / nb;
+        std::vector<W16> cache[4];
+        for (int p = 0; p < 4; ++p) cache[p].assign(slice_words, W16{});
+        int p = 0;
+        for (int src = 0; src < 4; ++src) {
+            if (src == rank) continue;
+            for (int row = r0; row < r1; ++row)
+                for (int k = 0; k < n16; ++k) {
+                    const size_t off = (size_t)(row - r0) * n16 + k;
+                    cache[p][off] = in[src][(size_t)row * n16 + k];
+                    ++tr.host_reads;
+                    if (lds) ++tr.lds_stores;
+                    else ++tr.mirror_writes;
+                }
+            ++p;
+        }
+        for (int row = r0; row < r1; ++row)
+            for (int k = 0; k < n16; ++k) {
+                cache[3][(size_t)(row - r0) * n16 + k] = in[rank][(size_t)row * n16 + k];
+                if (lds) ++tr.lds_stores;
+            }
+        for (int row = r0; row < r1; ++row)
+            for (int k = 0; k < n16; ++k) {
+                const size_t off = (size_t)(row - r0) * n16 + k;
+                W16 w[4];
+                for (int g = 0; g < 4; ++g) {
+                    const int sp = g == rank ? 3 : (g < rank ? g : g - 1);
+                    if (lds) {
+                        w[g] = cache[sp][off];
+                        ++tr.lds_reads;
+                    } else if (g == rank) {
+                        w[g] = in[rank][(size_t)row * n16 + k];
+                        ++tr.fold_vram_reads;
+                    } else {
+                        w[g] = cache[sp][off];
+                        ++tr.fold_vram_reads;
+                    }
+                }
+                W16 res;
+                for (int j = 0; j < 8; ++j) {
+                    float acc = 0.0f;
+                    for (int g = 0; g < 4; ++g) acc += bf2f(w[g].v[j]);
+                    res.v[j] = f2bf(acc);
+                }
+                out[(size_t)row * n16 + k] = res;
+            }
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST(pcn_host_lds_fits_only_within_the_default_shared_limit) {
+    CHECK_EQ(r4d_pcn_host::rows_max(1, 1), 1);
+    CHECK_EQ(r4d_pcn_host::rows_max(5, 4), 2);
+    CHECK_EQ(r4d_pcn_host::rows_max(96, 64), 2);
+    CHECK_EQ(r4d_pcn_host::lds_bytes(4, 5120, 4), (size_t)4 * 640 * 16);
+    CHECK(r4d_pcn_host::lds_fits(4, 5120, 4));
+    CHECK(r4d_pcn_host::lds_fits(1, 5120, 1));
+    CHECK(!r4d_pcn_host::lds_fits(96, 5120, 4));   /* rows_max = 24: 960 KiB, no mirror swap */
+    CHECK(!r4d_pcn_host::lds_fits(4, 5120, 2));    /* rows_max = 2: 80 KiB > 48 KiB cap */
+    CHECK(!r4d_pcn_host::lds_fits(4, 5121, 4));    /* n not a multiple of 8 */
+    CHECK(r4d_pcn_host::lds_bytes(4, 5121, 4) == 0);
+    CHECK(!r4d_pcn_host::env_enabled(nullptr));
+    CHECK(!r4d_pcn_host::env_enabled(""));
+    CHECK(!r4d_pcn_host::env_enabled("0"));
+    CHECK(!r4d_pcn_host::env_enabled("true"));
+    CHECK(r4d_pcn_host::env_enabled("1"));
+    CHECK(r4d_pcn_host::env_enabled("on"));
+    CHECK(r4d_pcn_host::env_enabled("ON"));
+}
+
+TEST(pcn_host_lds_exchange_keeps_the_exact_fold_bits) {
+    for (int M : { 1, 4, 5 })
+        for (int nb : { 1, 2, 4 }) {
+            if (nb > M) continue;
+            const int n16 = 640;  /* n = 5120 of DeepSeek-V4.1's mHC PCN */
+            std::vector<W16> in[4];
+            contributions(n16 * M, (unsigned)(M * 100 + nb), in);
+            const std::vector<W16> want = direct(in);
+            CHECK_EQ(want.size(), (size_t)M * (size_t)n16);
+            for (int rank = 0; rank < 4; ++rank) {
+                PcnTraffic mirror, cached;
+                const std::vector<W16> a = pcn_host_fold(in, rank, M, nb, false, mirror);
+                const std::vector<W16> b = pcn_host_fold(in, rank, M, nb, true, cached);
+                CHECK(same_bits(a, want));
+                CHECK(same_bits(b, want));
+                CHECK_EQ(mirror.host_reads, cached.host_reads);
+                CHECK_EQ(mirror.host_reads, (size_t)3 * (size_t)M * (size_t)n16);
+                CHECK_EQ(mirror.mirror_writes, (size_t)3 * (size_t)M * (size_t)n16);
+                CHECK_EQ(mirror.fold_vram_reads, (size_t)4 * (size_t)M * (size_t)n16);
+                CHECK_EQ(cached.mirror_writes, (size_t)0);
+                CHECK_EQ(cached.fold_vram_reads, (size_t)0);
+                CHECK_EQ(cached.lds_reads, (size_t)4 * (size_t)M * (size_t)n16);
+                CHECK_EQ(cached.lds_stores, (size_t)4 * (size_t)M * (size_t)n16);
+            }
         }
 }
 

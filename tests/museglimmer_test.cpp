@@ -67,6 +67,19 @@ MetaKV muse_meta() {
     return k;
 }
 
+/* The head_dim 128 + YaRN shape at which Muse Glimmer fuses Q/K RMSNorm + RoPE + KV store. */
+void muse_meta_head128(MetaKV& k) {
+    k.m.head_dim = 128;
+    k.m.n_embd = 512;
+    k.m.n_ff = 1024;
+    k.set("text_config.head_dim", "128")
+      .set("text_config.hidden_size", "512")
+      .set("text_config.intermediate_size", "1024")
+      .set("text_config.rope_parameters.rope_type", "yarn")
+      .set("text_config.rope_parameters.factor", "8")
+      .set("text_config.rope_parameters.original_max_position_embeddings", "131072");
+}
+
 /* The tower, at a quarter of the release's width in four blocks: head_dim 12, so the axial rotary
  * runs sections 3 and 3; the position grid 4 x 4, so the windows are 4 x 4 patches. Everything the
  * tower reads is a config key, so the tiny geometry is served by the same code paths. The family
@@ -2269,6 +2282,29 @@ TEST(muse_dflash_reduces_the_sharded_embedding_before_the_block) {
     }
 }
 
+TEST(muse_dflash2_shares_only_an_identical_bf16_head) {
+    for (bool identical : {false, true}) for (bool softcap : {false, true}) {
+        const bool share = identical && !softcap;
+        MetaKV mk = muse_dflash2_meta();
+        if (!softcap) mk.set("draft.dflash_config.final_logit_softcapping", "0");
+        RadBuilder b;
+        b.encs = muse_dflash2_iqr_encs(false);
+        if (identical) b.same_bf16 = [](const char* a, const char* b, int64_t rows, int64_t cols) {
+            return std::strcmp(a, "output.weight") == 0 &&
+                   std::strcmp(b, "dflash.draft_head.weight") == 0 && rows == 512 && cols == 256;
+        };
+        RadBuildCtx ctx = spec_ctx(0, 1, 3);
+        REQUIRE_EQ(museglimmer::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& m = museglimmer::g_model[rad_build_slot(&ctx)];
+        CHECK_EQ(m.df2.w_thead, share ? m.w_lm_head : 0u);
+        CHECK_EQ(find_w(b, "dflash.draft_head.weight") == nullptr, share);
+        REQUIRE(find_b(b, "df_dlog"));
+        CHECK_EQ(find_b(b, "df_dlog")->d.dtype, (uint32_t)(share ? RAD_F32 : RAD_BF16));
+        auto v = run_draft_step(b, 1, 0, 1);
+        for (const auto& pass : v) CHECK(pass->step_fail.empty());
+    }
+}
+
 /* DFlash2 recognizes its own config fields, probes the IQR fc before declaring activation pairs,
  * and serves its U3/U4 linears on the same 128-wide rotated grid. Its 202048-row production head
  * is unsupported by tiled 2-bit/int8 head kernels, so retain a BF16 head and apply Muse's own
@@ -2452,15 +2488,7 @@ TEST(museglimmer_dflash2_tp2_shards_rotated_i8_fc) {
  * act_mul; when undeclared, both fall back cleanly to the separate ops. */
 TEST(museglimmer_fuses_qkv_norm_rope_kv_store_and_act_mul) {
     MetaKV mk = muse_meta();
-    mk.m.head_dim = 128;
-    mk.m.n_embd = 512;
-    mk.m.n_ff = 1024;
-    mk.set("text_config.head_dim", "128")
-      .set("text_config.hidden_size", "512")
-      .set("text_config.intermediate_size", "1024")
-      .set("text_config.rope_parameters.rope_type", "yarn")
-      .set("text_config.rope_parameters.factor", "8")
-      .set("text_config.rope_parameters.original_max_position_embeddings", "131072");
+    muse_meta_head128(mk);
 
     RadBuilder b;
     RadBuildCtx ctx = muse_ctx(0, 1);
@@ -2509,6 +2537,154 @@ TEST(museglimmer_fuses_qkv_norm_rope_kv_store_and_act_mul) {
     CHECK_PASSES(fb, v_fb);
     CHECK_EQ(count_issued(issued_ops(fb, *v_fb[0]), "kv_store"), 8);
     CHECK_EQ(count_issued(issued_ops(fb, *v_fb[0]), "sigmoid"), 8);
+}
+
+/* ==================================================================== issue #64: opt-in
+ * BF16 sliding-window KV with i8 global and DFlash2 KV. Default off, no behavior change. */
+namespace {
+
+/* MetaKV owns only its kv keys; keep the RadParam alive beside it for declare(). */
+struct SwaOption {
+    RadParam p;
+    SwaOption(MetaKV& mk, long long on) : p(RAD_INT("swa-kv-bf16", on)) {
+        mk.meta();
+        mk.m.options = &p;
+        mk.m.n_options = 1;
+    }
+};
+
+/* Trunk ops of the 8-layer fixture: full attention on layers 3 and 7, sliding on the rest.
+ * Every attention and KV store in [first, last) must carry the layer's KV dtype. */
+void check_layer_kv_dtypes(const RadBuilder& b, const char* want_swa, const char* want_full,
+                           size_t first, size_t last) {
+    int attn = 0, store = 0;
+    for (size_t i = first; i < last && i < b.ops.size(); ++i) {
+        const RecOp& o = b.ops[i];
+        if (o.op == "attn_paged") {
+            CHECK_EQ(pstr(&o, "kv_dtype"), std::string((attn % 4 == 3) ? want_full : want_swa));
+            ++attn;
+        } else if (o.op == "qkv_norm_rope_kv_store" || o.op == "kv_store") {
+            CHECK_EQ(pstr(&o, "kv_dtype"), std::string((store % 4 == 3) ? want_full : want_swa));
+            ++store;
+        }
+    }
+    CHECK_EQ(attn, 8);
+    CHECK_EQ(store, 8);
+}
+
+}  /* namespace */
+
+TEST(museglimmer_declares_the_swa_kv_bf16_option) {
+    const RadOptionSpec* o = museglimmer::kOptions;
+    REQUIRE(o != nullptr);
+    REQUIRE_EQ(sizeof(museglimmer::kOptions) / sizeof(museglimmer::kOptions[0]), (size_t)1);
+    CHECK_EQ(std::string(o->key), std::string("swa-kv-bf16"));
+    CHECK_EQ(o->type, (int)RAD_OPT_BOOL);
+    CHECK_EQ(std::string(o->deflt), std::string("false"));
+    CHECK(o->values == nullptr);
+    CHECK_EQ(o->n_values, 0);
+    CHECK(o->help != nullptr);
+}
+
+/* Absent or explicitly false: both KV groups and every attention/store op keep the requested
+ * --kv-cache-dtype, whether bf16 or i8. */
+TEST(museglimmer_swa_kv_bf16_default_keeps_the_kv_dtype) {
+    for (uint32_t kvdt : { (uint32_t)RAD_BF16, (uint32_t)RAD_I8 }) {
+        for (int on : { -1, 0 }) {
+            MetaKV mk = muse_meta();
+            SwaOption opt(mk, on >= 0 ? on : 0);
+            if (on < 0) mk.m.n_options = 0;
+            RadBuilder b;
+            RadBuildCtx ctx = muse_ctx();
+            ctx.kv_dtype = kvdt;
+            REQUIRE_EQ(museglimmer::declare(&b, mk.meta(), &ctx), RAD_OK);
+            REQUIRE_EQ(b.kv_groups.size(), (size_t)2);
+            CHECK_EQ(b.kv_groups[0].d.dtype, kvdt);
+            CHECK_EQ(b.kv_groups[1].d.dtype, kvdt);
+            check_kv_binds(b);
+            check_layer_kv_dtypes(b, rad_dtype_name(kvdt), rad_dtype_name(kvdt), 0,
+                                  b.ops.size());
+        }
+    }
+}
+
+/* Enabled with --kv-cache-dtype=i8: window group and its attention/store ops are bf16, full
+ * group and its attention/store ops stay i8. Both the fused and the separate-store paths. */
+TEST(museglimmer_swa_kv_bf16_mixes_window_bf16_and_global_i8) {
+    for (bool fused : { true, false }) {
+        MetaKV mk = muse_meta();
+        if (fused) muse_meta_head128(mk);
+        SwaOption opt(mk, 1);
+        RadBuilder b;
+        if (!fused) {
+            b.undeclared.insert("qkv_norm_rope_kv_store");
+            b.undeclared.insert("act_mul");
+        }
+        RadBuildCtx ctx = muse_ctx();
+        ctx.kv_dtype = RAD_I8;
+        REQUIRE_EQ(museglimmer::declare(&b, mk.meta(), &ctx), RAD_OK);
+        REQUIRE_EQ(b.kv_groups.size(), (size_t)2);
+        CHECK_EQ(b.kv_groups[0].d.dtype, (uint32_t)RAD_BF16);
+        CHECK_EQ(b.kv_groups[1].d.dtype, (uint32_t)RAD_I8);
+        check_kv_binds(b);
+        check_layer_kv_dtypes(b, "bf16", "i8", 0, b.ops.size());
+        CHECK_EQ(count_op(b, fused ? "qkv_norm_rope_kv_store" : "kv_store"), 8);
+        CHECK_EQ(count_op(b, fused ? "kv_store" : "qkv_norm_rope_kv_store"), 0);
+        auto dec = kit(b, { 1 }, {});
+        auto v = run_passes(b, museglimmer::step, { dec.get() }, 0, 1);
+        CHECK_PASSES(b, v);
+        CHECK_EQ(count_issued(issued_ops(b, *v[0]), "attn_paged"), 8);
+        CHECK_EQ(count_issued(issued_ops(b, *v[0]),
+                              fused ? "qkv_norm_rope_kv_store" : "kv_store"), 8);
+    }
+}
+
+/* The option is supported only for i8 global KV: reject other --kv-cache-dtype values with a
+ * diagnostic naming both the option and the required flag, before declaring anything. */
+TEST(museglimmer_swa_kv_bf16_refuses_non_i8_global_kv) {
+    for (uint32_t bad : { (uint32_t)RAD_BF16, (uint32_t)RAD_F16, (uint32_t)RAD_F8E4M3,
+                          (uint32_t)RAD_DT_INVALID }) {
+        MetaKV mk = muse_meta();
+        SwaOption opt(mk, 1);
+        RadBuilder b;
+        RadBuildCtx ctx = muse_ctx();
+        ctx.kv_dtype = bad;
+        const std::string err = stderr_of([&] {
+            CHECK_EQ(museglimmer::declare(&b, mk.meta(), &ctx), RAD_E_UNSUPPORTED);
+        });
+        CHECK(err.find("swa-kv-bf16") != std::string::npos);
+        CHECK(err.find("--kv-cache-dtype=i8") != std::string::npos);
+        CHECK(b.ops.empty());
+        CHECK(b.kv_groups.empty());
+    }
+}
+
+/* DFlash2's drafter KV is untouched by the option: with i8 global KV it stays i8 on every draft
+ * attention and KV store, while the trunk's sliding layers switch to bf16. */
+TEST(museglimmer_swa_kv_bf16_leaves_dflash2_kv_i8) {
+    MetaKV mk = muse_dflash2_meta();
+    SwaOption opt(mk, 1);
+    RadBuilder b;
+    b.encs = muse_dflash2_iqr_encs(false);
+    RadBuildCtx ctx = spec_ctx(0, 1, 3);
+    ctx.kv_dtype = RAD_I8;
+    REQUIRE_EQ(museglimmer::declare(&b, mk.meta(), &ctx), RAD_OK);
+    REQUIRE(b.kv_groups.size() >= 3);
+    CHECK_EQ(b.kv_groups[0].d.dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(b.kv_groups[1].d.dtype, (uint32_t)RAD_I8);
+    for (size_t g = 2; g < b.kv_groups.size(); ++g)
+        CHECK_EQ(b.kv_groups[g].d.dtype, (uint32_t)RAD_I8);
+    const size_t draft_begin = b.kv_groups[2].at;
+    check_layer_kv_dtypes(b, "bf16", "i8", 0, draft_begin);
+    int draft_kv_ops = 0;
+    for (size_t i = draft_begin; i < b.ops.size(); ++i) {
+        const RecOp& o = b.ops[i];
+        if (o.op == "attn_paged" || o.op == "kv_store" || o.op == "qkv_norm_rope_kv_store") {
+            CHECK_EQ(pstr(&o, "kv_dtype"), std::string("i8"));
+            ++draft_kv_ops;
+        }
+    }
+    CHECK(draft_kv_ops > 0);
 }
 
 RAD_TEST_MAIN()

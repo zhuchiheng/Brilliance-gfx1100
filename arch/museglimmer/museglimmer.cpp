@@ -37,9 +37,24 @@
 #include <string>
 #include <vector>
 
+/* Older ABI-52 hosts lack this optional query. Keep the private head there. A weak reference is
+ * never bound to a DLL's import, so on Windows it would stay null under every host. */
+#if !defined(_WIN32)
+#pragma weak rad_same_bf16_matrix
+#endif
+
 namespace museglimmer {
 
 using namespace rad::arch;
+
+/* Opt-in KV precision split (issue #64): sliding-window KV in BF16 while full-attention and
+ * DFlash/DFlash2 KV stay on --kv-cache-dtype=i8. Default false: no behavior change at all.
+ * Declared as a standard plugin option (ABI RadOptionSpec), so `plugin-options:
+ * museglimmer: {swa-kv-bf16: true}` / -o museglimmer.swa-kv-bf16=true reaches declare(). */
+static const RadOptionSpec kOptions[] = {
+    { "swa-kv-bf16", RAD_OPT_BOOL, "false", nullptr, 0,
+      "BF16 sliding-window KV with i8 global and draft KV (requires --kv-cache-dtype=i8)" },
+};
 
 static bool muse_draft_is_dflash2(const RadModelMeta* meta) {
     const char* da = rad_meta_gets(meta, "draft.architectures", "");
@@ -230,6 +245,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.nm = Names(ctx->scope);
     RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16));
 
+    /* The option is off unless explicitly set. When on, global and drafter KV must be i8:
+     * their kernels and the mixed-dtype split are only served for that operating point. */
+    const uint32_t kvdt = rad_kv_cache_dtype(ctx, RAD_BF16);
+    const bool swa_bf16 = rad_param_geti(meta->options, meta->n_options, "swa-kv-bf16", 0) != 0;
+    if (swa_bf16 && kvdt != RAD_I8) {
+        fprintf(stderr, "radiance: museglimmer: museglimmer.swa-kv-bf16 requires "
+                        "--kv-cache-dtype=i8 (BF16 sliding-window KV with i8 global and draft "
+                        "KV); got %s\n", rad_dtype_name(kvdt));
+        return RAD_E_UNSUPPORTED;
+    }
+    const uint32_t swa_kvdt = swa_bf16 ? RAD_BF16 : kvdt;
+
     /* A routed model is not this family. */
     if (meta->n_expert > 0) {
         fprintf(stderr, "radiance: museglimmer refuses a checkpoint with %lld experts\n",
@@ -340,10 +367,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* ---- two KV groups (spec §7.2): the sliding layers' pool recycles blocks below the window,
      * the full layers' does not. A group with no bound layers is a declare error. */
-    const uint32_t kvdt = rad_kv_cache_dtype(ctx, RAD_BF16);
     RadKVGroupDecl sd{};
     sd.kind      = RAD_KV_WINDOW;
-    sd.dtype     = kvdt;
+    sd.dtype     = swa_kvdt;
     sd.window    = m.window;
     sd.n_head_kv = g.n_head_kv;
     sd.head_dim  = g.head_dim;
@@ -355,6 +381,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     gd.head_dim  = g.head_dim;
     m.kv_full = rad_decl_kv_group(b, nm.f("kv_full"), &gd);
     g.kv_dtype = rad_dtype_name(kvdt);
+    const char* const swa_kv_dtype = swa_bf16 ? rad_dtype_name(RAD_BF16) : g.kv_dtype;
     if (m.kv_win == 0 || m.kv_full == 0) {
         fprintf(stderr, "radiance: museglimmer: a KV group failed to declare\n");
         return RAD_E_INVAL;
@@ -600,6 +627,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const bool   glob = lay.full;
         rad_kvgroup  kg   = glob ? m.kv_full : m.kv_win;
         const Geom&  gr   = lay.rope ? m.g_rope : m.g;
+        const char* const layer_kv_dtype = lay.full ? g.kv_dtype : swa_kv_dtype;
 
         /* -- weights. Shapes are [out, in]; gemm_nt reads B transposed. The linears are declared
          * encoding-aware; the norm gains stay f32 whatever the trunk quantises. q is declared
@@ -707,7 +735,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 RAD_INT("rotary_dim", lay.rope ? n_rot : 0),
                 RAD_F64("q_mult", (double)m.qk_mult), RAD_INT("v_norm", 0),
                 RAD_STR("dtype", g.dtype), RAD_INT("block_size", RAD_KV_BLOCK),
-                RAD_STR("kv_dtype", g.kv_dtype),
+                RAD_STR("kv_dtype", layer_kv_dtype),
             };
             const Geom& qg = lay.rope ? gr : g;
             lay.op_qkv_store = decl_rotary(b, qg, "qkv_norm_rope_kv_store", qp,
@@ -748,7 +776,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                         RAD_INT("block_size", RAD_KV_BLOCK),
                                         RAD_INT("max_seqs", g.max_seqs),
                                         RAD_INT("max_ctx", g.max_ctx),
-                                        RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
+                                        RAD_STR("q_dtype", g.dtype),
+                                        RAD_STR("kv_dtype", layer_kv_dtype)),
                              RAD_NOWEIGHTS),
                          {m.b_q}, {m.b_attn});
 
@@ -757,7 +786,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_dim", g.head_dim),
                                           RAD_INT("n_head_kv", g.n_head_kv),
                                           RAD_INT("block_size", rad_kv_block_size(b, kg)),
-                                          RAD_STR("kv_dtype", g.kv_dtype)),
+                                          RAD_STR("kv_dtype", layer_kv_dtype)),
                                RAD_NOWEIGHTS),
                            {m.b_k, m.b_v}, {});
 
@@ -1017,6 +1046,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             o.short_block  = true;
             o.allow_escale = true;
             o.allow_logits = true;
+            /* Share the target logits kernel only for an identical, unsharded BF16 head.
+             * Leave quantised drafts and paths with a separate logit transform alone. */
+            auto equal = rad_same_bf16_matrix;
+            if (equal && m.w_lm_head && g.world == 1 && g.act_dtype == RAD_BF16 &&
+                rad_meta_getf(meta, "draft.dflash_config.final_logit_softcapping", 0.0) == 0.0 &&
+                equal(b, "output.weight", "dflash.draft_head.weight", g.n_vocab_all, g.n_embd)) {
+                m.df2.w_thead = m.w_lm_head;
+                rad_note(b, "DFlash2 shares the identical BF16 target head (F32 logits)");
+            }
             o.allow_couple = true;
             RAD_ARCH_TRY(declare_dflash2_from_meta(b, nm, meta, ctx, g, o,
                                                    &m.df2, &m.df2w, &m.kv_draft));
@@ -1051,6 +1089,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (m.g_rope.theta != g.theta)
         rad_note(b, "rotary runs on the sliding layers only (theta %g); the full-attention layers "
                     "are NoPE", (double)m.g_rope.theta);
+    if (swa_bf16)
+        rad_note(b, "swa-kv-bf16: sliding-window KV is bf16; full-attention and draft KV stay %s",
+                 g.kv_dtype);
     if (m.rotated_i8)
         rad_note(b, "%s trunk: gemm_nt_q i8a8h over 128-wide Hadamard codes, one activation scale "
                     "per %lld K columns; the pre-norms %s, the gated product %s, o_proj quantises "
@@ -1261,4 +1302,11 @@ RAD_ARCH_PLUGIN_CLAIMS(museglimmer, "0.1.0",
                        { "museglimmer", "",                   0, 0 },
                        { "museglimmer", "compressed-tensors", 0, 0 })
 RAD_ARCH_CHAT_FORMAT(museglimmer)
+extern "C" int rad_plugin_option_count(void) {
+    return (int)(sizeof(museglimmer::kOptions) / sizeof(museglimmer::kOptions[0]));
+}
+extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
+    return (i >= 0 && i < (int)(sizeof(museglimmer::kOptions) / sizeof(museglimmer::kOptions[0])))
+               ? &museglimmer::kOptions[i] : nullptr;
+}
 #endif

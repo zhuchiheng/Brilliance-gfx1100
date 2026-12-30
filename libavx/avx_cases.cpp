@@ -196,6 +196,13 @@ std::vector<Case> build_cases() {
             add("router_sigmoid_topk",
                 { HI("M", 5), HI("n_expert", 288), HI("top_k", 8), HI("norm", norm),
                   HF("route_scale", 2.5), HS("dtype", dt) });
+        /* Brilliance: ranking on the logit, by upstream's name and by ours. */
+        add("router_sigmoid_topk",
+            { HI("M", 5), HI("n_expert", 288), HI("top_k", 8), HI("norm", 1),
+              HF("route_scale", 2.5), HI("logit_bias", 1), HS("dtype", dt) });
+        add("router_sigmoid_topk",
+            { HI("M", 5), HI("n_expert", 288), HI("top_k", 8), HI("norm", 1),
+              HF("route_scale", 2.5), HS("bias_space", "logit"), HS("dtype", dt) });
         add("mhc_pre", { HI("M", 3), HI("n", 129), HI("hc", 4), HI("iterations", 20),
                          HF("eps", 1e-5), HF("hc_eps", 1e-6), HS("dtype", dt) });
         add("mhc_pre_partial", { HI("M", 3), HI("n", 129), HI("hc", 4), HI("chunk", 129),
@@ -456,6 +463,10 @@ std::vector<Case> build_cases() {
         add("moe_gemm_q",
             { HI("M", 9), HI("N", 64), HI("K", 128), HI("n_expert", 8), HI("top_k", 2),
               HI("group", 128), HS("a_order", order), HS("dtype", "mxfp4a8") });
+    // Hy4.1 projects both the residual and the sorted SwiGLU product with one scale per row.
+    for (int width : {1536, 3072})
+        add("quant_act_fp8_token", { HI("M", 5), HI("n", width), HI("group", 128), HS("dtype", "bf16") });
+
     /* One scale per column over the rows: no group. */
     add("quant_cols_fp8", { HI("M", 5), HI("n", 256), HS("dtype", "bf16") }, EB(5, 256, 2, 1.5));
     add("quant_cols_fp8", { HI("M", 7), HI("n", 96), HS("dtype", "f32") }, EB(7, 96, 4, 1.25));

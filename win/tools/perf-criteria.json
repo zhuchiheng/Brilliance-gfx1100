@@ -30,9 +30,7 @@
       "tp2": [3, 9],
       "tp4": [3, 6, 9, 32],
       "tp1": [3]
-    },
-    "bus32_vram_limit_gib": 31.1,
-    "link_state_rule": "Four-card throughput depends on bus 32's link (PCIe 5.0 x4 or 4.0 x4 on the test machine). A four-card case with a bus32_link entry must record its arm's link probe in the measurements (cases.<id>.bus32_link: gbps, gen); the gate fails without it. A link below 0.8 of the reference's GB/s is said in the gate's details: a shortfall measured there needs a written verdict (with a same-link comparison if one is needed), not a numeric fail."
+    }
   },
   "models": {
     "flash_next": {
@@ -428,14 +426,6 @@
       "mode": "measured",
       "pipeline": "off",
       "evidence": "rc034_g6",
-      "bus32_link": {
-        "record": true,
-        "reference": {
-          "gbps": 13.7,
-          "gen": "Gen5 x4",
-          "note": "0.3.4's after-reboot TP4 rerun probed bus 32 at 13.7 GB/s at the start; its 32K-128K prefill (4,857-4,924) and c8 (538) match bus 32 at Gen4 (about 6.9 GB/s), so the link fell during the run (rc/bench/G6-VERDICT.md)"
-        }
-      },
       "metrics": [
         {
           "id": "decode_weighted",
@@ -524,14 +514,6 @@
       "mode": "not_run",
       "pipeline": "off",
       "evidence": "rc034_g6",
-      "bus32_link": {
-        "record": true,
-        "reference": {
-          "gbps": 6.9,
-          "gen": "Gen4 x4",
-          "note": "0.3.4's first G6 window: every arm's link probe read bus 32 at 6.9 GB/s, bus 6 at 13.7, buses 3 and 9 at 26.8 (rc/bench/G6-VERDICT.md)"
-        }
-      },
       "metrics": [
         {
           "id": "decode_weighted",

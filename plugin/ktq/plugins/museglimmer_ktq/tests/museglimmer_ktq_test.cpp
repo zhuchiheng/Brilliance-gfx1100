@@ -38,6 +38,13 @@ struct TestWeight {
 };
 
 static std::vector<TestWeight> g_weights;
+
+/* Brilliance: the fakes have no rad_same_bf16_matrix (upstream leaves its weak reference null here). */
+static bool g_same_head = false;
+extern "C" int rad_same_bf16_matrix(RadBuilder*, const char* lhs, const char* rhs, int64_t rows, int64_t cols) {
+    return g_same_head && !std::strcmp(lhs, "output.weight") && !std::strcmp(rhs, "dflash.draft_head.weight") &&
+           rows == 2048 && cols == 512;
+}
 static int g_tok_form = 0; /* 0=bf16, >0=embed_tq bits, -m=embed_ktqi rate, -999=host_table i8 */
 static int64_t g_tok_rows = 2048, g_tok_cols = 512;
 
@@ -246,6 +253,25 @@ void fill_ktq_trunk(int m = 64) {
     }
 }
 
+/* GQA16 trunk fixture shared by the tier-1 opt path test and the issue #64 KV dtype test. */
+void fill_gqa16_trunk(int m_rate = 48) {
+    g_weights.clear();
+    for (int l = 0; l < kLayers; ++l) {
+        char buf[64];
+        auto add = [&](const char* fmt, int64_t r, int64_t c, int stk) {
+            std::snprintf(buf, sizeof buf, fmt, l);
+            g_weights.push_back({ buf, m_rate, KTQI_CB_MAD, stk, r, c, 0, 0 });
+        };
+        add("blk.%d.attn_q.weight",      32 * kHd, kEmbd, 0);
+        add("blk.%d.attn_gate.weight",   32 * kHd, kEmbd, 0);
+        add("blk.%d.attn_k.weight",      kKvAll * kHd, kEmbd, 0);
+        add("blk.%d.attn_v.weight",      kKvAll * kHd, kEmbd, 0);
+        add("blk.%d.attn_output.weight", kEmbd, 32 * kHd, 0);
+        add("blk.%d.ffn_gate_up.weight", 2 * kFf, kEmbd, 1);
+        add("blk.%d.ffn_down.weight",    kEmbd, kFf, 0);
+    }
+}
+
 std::string param_s(const RecOp& op, const char* key) {
     for (const auto& p : op.p)
         if (p.key == key) return p.sval;
@@ -314,14 +340,16 @@ void test_ktq_trunk_declares_and_steps() {
     assert(centered_post == 16);
     assert(final_plain == 1);
 
-    /* Run a trunk step and validate liveness/lint. */
+    /* Run a trunk step and validate liveness/lint (act="f16" uses KtqAq form="f16" -> 0 ktqi_nt_prep). */
     auto pk = kit(b, { 4 }, {});
     auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, 1);
     assert(passes.size() == 1);
     assert(passes[0]->step_fail.empty());
     assert(report_lint(lint_step(b, view(passes))) == 0);
     assert(count_issued(b, *passes[0], "ktqi_dense") == 56);
-    assert(count_issued(b, *passes[0], "ktqi_nt_prep") == kLayers);
+    assert(count_issued(b, *passes[0], "ktqi_nt_prep") == 0);
+    assert(count_issued(b, *passes[0], "muse_sandwich_norm_rot") == 2 * kLayers - 1);
+    assert(count_issued(b, *passes[0], "ktqi_actq") == 2 * kLayers + 1);  /* L0 attn + L*o + L*down */
     assert(count_issued(b, *passes[0], "muse_logits_gemm_softcap") == 1);
     assert(count_issued(b, *passes[0], "logits_gemm") == 0);
     assert(count_issued(b, *passes[0], "logit_softcap") == 0);
@@ -394,25 +422,20 @@ void test_aq_and_mixed_i8_bf16() {
     assert(n_sigmul >= 8);
     assert(n_sw_post_eps >= 15);  /* 8 attn->ffn + 7 ffn->next */
 
-    /* Step at T=1 (xb sandwich + sigmoid_mul), T=16 (DFlash-2 verify), and T=200 (prefill A8). */
+    /* Step at T=1 (xb sandwich + sigmoid_mul), T=16 (form="f16" sandwich + sigmoid_mul), and T=200 (prefill A8). */
     for (int T : { 1, 16, 200 }) {
         auto pk = (T == 200) ? kit(b, {}, { 200 }) : kit(b, { T }, {});
         auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, 1);
         assert(passes.size() == 1 && passes[0]->step_fail.empty());
         assert(report_lint(lint_step(b, view(passes))) == 0);
-        if (T == 1 || T == 200) {
-            /* All 8 sigmoid+mul and 15 inter-block sandwiches fold into ktqi_actq. */
-            assert(count_issued(b, *passes[0], "ktqi_nt_prep") == 0);
-            assert(count_issued(b, *passes[0], "sigmoid") == 0);
-            assert(count_issued(b, *passes[0], "mul") == 0);
-            assert(count_issued(b, *passes[0], "add") == 1);  /* only final layer close */
-            /* Without libr4d_museglimmer, tail falls back cleanly to stock logits_gemm + logit_softcap. */
-            assert(count_issued(b, *passes[0], "logits_gemm") == 1);
-            assert(count_issued(b, *passes[0], "logit_softcap") == 1);
-        } else {
-            /* T=16 verify band (below int8_verify=17): ktqi_nt_prep rotates Q/gate/K/V once per layer! */
-            assert(count_issued(b, *passes[0], "ktqi_nt_prep") == kLayers);
-        }
+        /* All 8 sigmoid+mul and 15 inter-block sandwiches fold into ktqi_actq across T=1, 16, and 200. */
+        assert(count_issued(b, *passes[0], "ktqi_nt_prep") == 0);
+        assert(count_issued(b, *passes[0], "sigmoid") == 0);
+        assert(count_issued(b, *passes[0], "mul") == 0);
+        assert(count_issued(b, *passes[0], "add") == 1);  /* only final layer close */
+        /* Without libr4d_museglimmer, tail falls back cleanly to stock logits_gemm + logit_softcap. */
+        assert(count_issued(b, *passes[0], "logits_gemm") == 1);
+        assert(count_issued(b, *passes[0], "logit_softcap") == 1);
     }
 
     /* Mixed container: layer 0 attn_q..v rotated i8, layer 1 BF16, rest KTQ. */
@@ -457,9 +480,11 @@ void test_libr4d_museglimmer_fusions_tp1_tp2() {
         if (world == 2 || world == 4) {
             assert(count_op(b, "muse_ar_post_norm_add") == 2 * kLayers);
             assert(count_op(b, "muse_ar_sandwich_norm") == 2 * kLayers - 1);
+            assert(count_op(b, "muse_ar_sandwich_norm_rot") == 2 * kLayers - 1);
         } else {
             assert(count_op(b, "muse_ar_post_norm_add") == 0);
             assert(count_op(b, "muse_ar_sandwich_norm") == 0);
+            assert(count_op(b, "muse_ar_sandwich_norm_rot") == 0);
         }
 
         for (int T : { 1, 16, 32, 128, 200 }) {
@@ -475,16 +500,17 @@ void test_libr4d_museglimmer_fusions_tp1_tp2() {
             assert(count_issued(b, *passes[0], "kv_store") == 0);
             assert(count_issued(b, *passes[0], "rope") == 0);
             if (T == 16) {
-                /* DFlash-2 verify T=16: zero unfused sigmoid/mul/add; TP2/TP4 use chained AR. */
-                assert(count_issued(b, *passes[0], "muse_sigmoid_mul") == kLayers);
+                /* DFlash-2 verify T=16 (form="f16" band): zero unfused sigmoid/mul/add;
+                 * TP1 folds into ktqi_actq(form="f16"), TP2/TP4 fold AR+sandwich+rot! */
                 assert(count_issued(b, *passes[0], "sigmoid") == 0);
                 assert(count_issued(b, *passes[0], "mul") == 0);
                 assert(count_issued(b, *passes[0], "add") == 0);
                 if (world == 1) {
-                    assert(count_issued(b, *passes[0], "muse_sandwich_norm") == 2 * kLayers - 1);
+                    assert(count_issued(b, *passes[0], "muse_sandwich_norm_rot") == 2 * kLayers - 1);
+                    assert(count_issued(b, *passes[0], "ktqi_actq") == 2 * kLayers + 1);
                     assert(count_issued(b, *passes[0], "muse_post_norm_add") == 1);
                 } else {
-                    assert(count_issued(b, *passes[0], "muse_ar_sandwich_norm") == 2 * kLayers - 1);
+                    assert(count_issued(b, *passes[0], "muse_ar_sandwich_norm_rot") == 2 * kLayers - 1);
                     assert(count_issued(b, *passes[0], "muse_ar_post_norm_add") == 1);
                     /* Only the embed all_reduce remains un-fused on TP2/TP4 T=16. */
                     assert(count_issued(b, *passes[0], "all_reduce") == 1);
@@ -682,7 +708,8 @@ void test_mixed_bf16_kv_attention_group() {
         }
     };
 
-    /* 1. Shipped f16 activation mode (h650 profile): prep_attn activates on ALL layers (2 planes: q + gate). */
+    /* 1. Shipped f16 activation mode (h650 profile): KtqAq form="f16" activates for decode/verify
+     * M <= 128 (2 planes: q + gate, emitting m.b_h for BF16 k/v), while ktqi_nt_prep covers prefill M > 128. */
     for (int world : { 1, 2, 4 }) {
         fill_mixed_bf16_kv_trunk(48);
         add_dflash2_i8_weights();
@@ -695,11 +722,10 @@ void test_mixed_bf16_kv_attention_group() {
         ctx.tp_wire_lossy = 0;
         assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
         assert(count_op(b, "ktqi_nt_prep") == kLayers);
+        assert(count_op(b, "ktqi_actq") > 0);
         assert(count_op(b, "gemm_nt") >= 2 * kLayers);  /* trunk k/v + DFlash-2 conv/selector */
         assert(count_op(b, "ktqi_dense") == 5 * kLayers);
-        for (const auto& op : b.ops) {
-            if (op.op == "ktqi_nt_prep") assert(param_i(op, "planes", -1) == 2);
-        }
+        if (world > 1) assert(count_op(b, "muse_ar_sandwich_norm_rot") == 2 * kLayers - 1);
 
         for (int T : { 1, 16, 128, 1024 }) {
             auto pk = (T >= 128) ? kit(b, {}, { T }) : kit(b, { T }, {});
@@ -708,6 +734,12 @@ void test_mixed_bf16_kv_attention_group() {
             assert(report_lint(lint_step(b, view(passes))) == 0);
             if (T < 1024 || world == 1)
                 assert(count_issued(b, *passes[0], "gemm_nt") == 2 * kLayers);
+            else
+                assert(count_issued(b, *passes[0], "gemm_nt") >= 2 * kLayers);
+            if (world > 1 && T <= 128)
+                assert(count_issued(b, *passes[0], "muse_ar_sandwich_norm_rot") == 2 * kLayers - 1);
+            if (T <= 32)
+                assert(count_issued(b, *passes[0], "muse_attn_paged_gate_rot") == kLayers);
         }
         /* FV-A3 mid-chunk prefill (n_out == 0): last layer runs BF16 k_proj/v_proj cleanly. */
         {
@@ -721,7 +753,8 @@ void test_mixed_bf16_kv_attention_group() {
     }
 
     /* 2. a8g128 activation mode with BF16 k_proj/v_proj: ktq_act_same accepts mixed group,
-     * aq_attn emits m.b_h alongside m.aq, and all steps lint with 0 errors. */
+     * aq_attn emits m.b_h alongside m.aq (and covers T=2..16 via form="f16", so ktqi_nt_prep==0),
+     * and all steps lint with 0 errors. */
     for (int world : { 1, 4 }) {
         fill_mixed_bf16_kv_trunk(48);
         add_dflash2_i8_weights();
@@ -735,7 +768,7 @@ void test_mixed_bf16_kv_attention_group() {
         ctx.tp_wire_lossy = 0;
         assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
         assert(count_op(b, "ktqi_actq") > 0);
-        assert(count_op(b, "ktqi_nt_prep") == kLayers);
+        assert(count_op(b, "ktqi_nt_prep") == 0);
         assert(count_op(b, "gemm_nt") >= 2 * kLayers);
 
         for (int T : { 1, 16, 128, 200, 1024 }) {
@@ -745,6 +778,8 @@ void test_mixed_bf16_kv_attention_group() {
             assert(report_lint(lint_step(b, view(passes))) == 0);
             if (T < 1024 || world == 1)
                 assert(count_issued(b, *passes[0], "gemm_nt") == 2 * kLayers);
+            else
+                assert(count_issued(b, *passes[0], "gemm_nt") >= 2 * kLayers);
         }
         /* FV-A3 mid-chunk prefill (n_out == 0) at T=200 (aq_attn active -> populates m.b_h for BF16 k/v). */
         {
@@ -818,23 +853,6 @@ void test_optimize_to_death_paths() {
     std::printf("[TEST] Tier-1 opt paths: attn_gate (gqa=16/8), --draft-tree, FV-A3, TP2 pipe, IQ8R fc shard...\n");
 
     /* 1. Muse Glimmer GQA=16 (TP1/TP2) and GQA=8 (TP4) with DFlash-2 --draft-tree. */
-    auto fill_gqa16_trunk = [&](int m_rate) {
-        g_weights.clear();
-        for (int l = 0; l < kLayers; ++l) {
-            char buf[64];
-            auto add = [&](const char* fmt, int64_t r, int64_t c, int stk) {
-                std::snprintf(buf, sizeof buf, fmt, l);
-                g_weights.push_back({ buf, m_rate, KTQI_CB_MAD, stk, r, c, 0, 0 });
-            };
-            add("blk.%d.attn_q.weight",      32 * kHd, kEmbd, 0);
-            add("blk.%d.attn_gate.weight",   32 * kHd, kEmbd, 0);
-            add("blk.%d.attn_k.weight",      kKvAll * kHd, kEmbd, 0);
-            add("blk.%d.attn_v.weight",      kKvAll * kHd, kEmbd, 0);
-            add("blk.%d.attn_output.weight", kEmbd, 32 * kHd, 0);
-            add("blk.%d.ffn_gate_up.weight", 2 * kFf, kEmbd, 1);
-            add("blk.%d.ffn_down.weight",    kEmbd, kFf, 0);
-        }
-    };
     MetaKV mk16 = with_dflash2(muse_meta());
     mk16.m.n_head = 32;  /* gqa=16 on TP1/TP2, gqa=8 on TP4 */
     mk16.set("ktq.act.*", "a8g128");
@@ -849,7 +867,9 @@ void test_optimize_to_death_paths() {
         assert(museglimmer_ktq::declare(&b, mk16.meta(), &ctx) == RAD_OK);
         assert(count_op(b, "muse_rope_table") == 1);
         assert(count_op(b, "muse_attn_paged_gate") == kLayers);
+        assert(count_op(b, "muse_attn_paged_gate_rot") == kLayers);
         assert(count_op(b, "muse_attn_paged_gate_tree") == kLayers);
+        assert(count_op(b, "muse_attn_paged_gate_tree_rot") == kLayers);
         assert(count_op(b, "attn_paged_qrow_tree") == kLayers);
         assert(b.drafter_parents != 0);
 
@@ -867,20 +887,21 @@ void test_optimize_to_death_paths() {
         }
         if (world > 1) assert(fc_sharded == 1);
 
-        /* Non-tree verify T=16: uses fused muse_attn_paged_gate and zero standalone sigmoid_mul. */
+        /* Non-tree verify T=16 (form="f16" band): uses fused muse_attn_paged_gate_rot directly -> aq_f16. */
         {
             auto pk = kit(b, { 16 }, {});
             auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
             assert(passes.size() == 1 && passes[0]->step_fail.empty());
             assert(report_lint(lint_step(b, view(passes))) == 0);
-            assert(count_issued(b, *passes[0], "muse_attn_paged_gate") == kLayers);
+            assert(count_issued(b, *passes[0], "muse_attn_paged_gate_rot") == kLayers);
+            assert(count_issued(b, *passes[0], "muse_attn_paged_gate") == 0);
             assert(count_issued(b, *passes[0], "attn_paged") == 0);
             assert(count_issued(b, *passes[0], "muse_sigmoid_mul") == 0);
             assert(count_issued(b, *passes[0], "sigmoid") == 0);
             assert(count_issued(b, *passes[0], "mul") == 0);
         }
 
-        /* Pure 15-node tree verify (16 rows, aq_o off): uses fused muse_attn_paged_gate_tree. */
+        /* Pure 15-node tree verify (16 rows, form="f16" band): uses fused muse_attn_paged_gate_tree_rot. */
         {
             auto pk = kit(b, { 16 }, {});
             std::vector<int32_t> sp(16, -1);
@@ -892,7 +913,8 @@ void test_optimize_to_death_paths() {
             auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
             assert(passes.size() == 1 && passes[0]->step_fail.empty());
             assert(report_lint(lint_step(b, view(passes))) == 0);
-            assert(count_issued(b, *passes[0], "muse_attn_paged_gate_tree") == kLayers);
+            assert(count_issued(b, *passes[0], "muse_attn_paged_gate_tree_rot") == kLayers);
+            assert(count_issued(b, *passes[0], "muse_attn_paged_gate_tree") == 0);
             assert(count_issued(b, *passes[0], "attn_paged_qrow_tree") == 0);
             assert(count_issued(b, *passes[0], "attn_paged") == 0);
             assert(count_issued(b, *passes[0], "muse_sigmoid_mul") == 0);
@@ -934,7 +956,7 @@ void test_optimize_to_death_paths() {
         }
     }
 
-    /* 1b. Shipped f16 activation mode + 16-node tree (17 rows): muse_attn_paged_gate_tree fires. */
+    /* 1b. Shipped f16 activation mode + 16-node tree (17 rows): muse_attn_paged_gate_tree_rot fires. */
     {
         fill_gqa16_trunk(48);
         add_dflash2_i8_weights();
@@ -955,7 +977,8 @@ void test_optimize_to_death_paths() {
         auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, 2);
         assert(passes.size() == 1 && passes[0]->step_fail.empty());
         assert(report_lint(lint_step(b, view(passes))) == 0);
-        assert(count_issued(b, *passes[0], "muse_attn_paged_gate_tree") == kLayers);
+        assert(count_issued(b, *passes[0], "muse_attn_paged_gate_tree_rot") == kLayers);
+        assert(count_issued(b, *passes[0], "muse_attn_paged_gate_tree") == 0);
         assert(count_issued(b, *passes[0], "muse_sigmoid_mul") == 0);
     }
 
@@ -1044,19 +1067,36 @@ void test_optimize_to_death_paths() {
         unsetenv("RADIANCE_MUSE_DRAFT_TREE");
     }
 
-    /* 3. 2-Lane TP2 prefill pipelining (trunk_overlap, T=1024, with and without FV-A3). */
+    /* 3. 2-Lane TP2 prefill pipelining: default ON on exact wire, opt-out via RADIANCE_MUSE_PREFILL_PIPE=0. */
     {
         fill_gqa16_trunk(48);
         add_dflash2_i8_weights();
         MetaKV mk = with_dflash2(muse_meta());
         mk.m.n_head = 32;
         mk.set("ktq.act.*", "a8g128");
-        RadBuilder b;
         RadBuildCtx ctx = build_ctx(0, 2);
         ctx.max_tok = 1024;
         ctx.max_spec = 15;
         ctx.tp_wire_lossy = 0;
+
+        /* Explicit opt-out RADIANCE_MUSE_PREFILL_PIPE=0: overlap is OFF, b_h is not concurrent. */
+        setenv("RADIANCE_MUSE_PREFILL_PIPE", "0", 1);
+        {
+            RadBuilder boff;
+            assert(museglimmer_ktq::declare(&boff, mk.meta(), &ctx) == RAD_OK);
+            assert(boff.concurrent.empty());
+            auto pk_off = kit(boff, {}, { 1024 });
+            auto p_off = run_passes(boff, museglimmer_ktq::step, { pk_off.get() }, 0, 2);
+            assert(p_off.size() == 1 && p_off[0]->step_fail.empty());
+            assert(report_lint(lint_step(boff, view(p_off))) == 0);
+            assert(count_issued(boff, *p_off[0], "all_reduce") == 1 + 2 * (kLayers - 1));
+        }
+
+        /* Default (unset): 2-lane overlap ON with and without FV-A3. */
+        unsetenv("RADIANCE_MUSE_PREFILL_PIPE");
+        RadBuilder b;
         assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        assert(!b.concurrent.empty());
 
         /* T=1024 final-chunk prefill (n_out=1): overlaps layers 0..6 on 2 lanes and FV-A3 on layer 7. */
         auto pk_fin = kit(b, {}, { 1024 });
@@ -1073,18 +1113,31 @@ void test_optimize_to_death_paths() {
         assert(p_mid.size() == 1 && p_mid[0]->step_fail.empty());
         assert(report_lint(lint_step(b, view(p_mid))) == 0);
         assert(count_issued(b, *p_mid[0], "ktqi_nt_prep") == 0);  /* A8 prefill uses ktqi_actq */
+        unsetenv("RADIANCE_MUSE_PREFILL_PIPE");
     }
 
-    /* 4. Multi-suh ktqi_nt_prep on f16 trunk (overlap slices + FV-A3 skip) and KTQ_FUSE_NT_PREP=0. */
+    /* 4. Multi-suh ktqi_nt_prep fallback on f16 trunk when KTQ_FUSE_AQ_F16=0 (and KTQ_FUSE_NT_PREP=0). */
     {
         fill_gqa16_trunk(48);
         MetaKV mk = muse_meta();
         mk.m.n_head = 32;
-        RadBuilder b;
         RadBuildCtx ctx = build_ctx(0, 2);
         ctx.max_tok = 1024;
         ctx.max_spec = 15;
         ctx.tp_wire_lossy = 0;
+
+        /* Default (KTQ_FUSE_AQ_F16=1): KtqAq form="f16" serves M <= 128 while ktqi_nt_prep covers prefill M > 128. */
+        {
+            RadBuilder bdef;
+            assert(museglimmer_ktq::declare(&bdef, mk.meta(), &ctx) == RAD_OK);
+            assert(count_op(bdef, "ktqi_nt_prep") == kLayers);
+            assert(count_op(bdef, "ktqi_actq") >= 4 * kLayers);
+        }
+
+        /* With KTQ_FUSE_AQ_F16=0 + RADIANCE_MUSE_PREFILL_PIPE=1: ktqi_nt_prep covers overlapped slices. */
+        setenv("KTQ_FUSE_AQ_F16", "0", 1);
+        setenv("RADIANCE_MUSE_PREFILL_PIPE", "1", 1);
+        RadBuilder b;
         assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
         assert(count_op(b, "ktqi_nt_prep") == kLayers);
 
@@ -1103,6 +1156,8 @@ void test_optimize_to_death_paths() {
         assert(museglimmer_ktq::declare(&boff, mk.meta(), &ctx) == RAD_OK);
         assert(count_op(boff, "ktqi_nt_prep") == 0);
         unsetenv("KTQ_FUSE_NT_PREP");
+        unsetenv("RADIANCE_MUSE_PREFILL_PIPE");
+        unsetenv("KTQ_FUSE_AQ_F16");
     }
 
     std::printf("  -> OK\n");
@@ -1380,6 +1435,66 @@ void test_tp4_uneven_ffn_and_rowf_two_scale() {
     std::printf("  -> OK\n");
 }
 
+void test_mixed_ktqi_i8_attention_group() {
+    std::printf("[TEST] Mixed ktqi (attn_q/k) + i8a8h (attn_gate/v) in one attention input group (#495)...\n");
+
+    auto fill_mixed_ktqi_i8_attn = [&](int m_rate) {
+        g_weights.clear();
+        for (int l = 0; l < kLayers; ++l) {
+            char buf[64];
+            auto add_ktqi = [&](const char* fmt, int64_t r, int64_t c, int stk) {
+                std::snprintf(buf, sizeof buf, fmt, l);
+                g_weights.push_back({ buf, m_rate, KTQI_CB_MAD, stk, r, c, 0, 0 });
+            };
+            auto add_i8 = [&](const char* fmt, int64_t r, int64_t c) {
+                std::snprintf(buf, sizeof buf, fmt, l);
+                g_weights.push_back({ buf, 0, 0, 0, r, c, 0, 1 });
+            };
+            add_ktqi("blk.%d.attn_q.weight",      32 * kHd, kEmbd, 0);
+            add_i8  ("blk.%d.attn_gate.weight",   32 * kHd, kEmbd);
+            add_ktqi("blk.%d.attn_k.weight",      2 * kHd,  kEmbd, 0);
+            add_i8  ("blk.%d.attn_v.weight",      2 * kHd,  kEmbd);
+            add_ktqi("blk.%d.attn_output.weight", kEmbd, 32 * kHd, 0);
+            add_ktqi("blk.%d.ffn_gate_up.weight", 2 * kFf, kEmbd, 1);
+            add_ktqi("blk.%d.ffn_down.weight",    kEmbd, kFf, 0);
+        }
+    };
+
+    for (int a8_mode : { 0, 1 }) {
+        for (int world : { 1, 2 }) {
+            fill_mixed_ktqi_i8_attn(64);
+            MetaKV mk = muse_meta();
+            mk.m.n_head = 32;
+            if (a8_mode) mk.set("ktq.act.*", "a8g128");
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(0, world);
+            ctx.max_tok = 1024;
+            ctx.tp_wire_lossy = 0;
+            assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+            for (int l = 0; l < kLayers; ++l)
+                assert(museglimmer_ktq::g_model[0].layers[(size_t)l].attn_has_bf16);
+
+            for (int T : { 1, 8, 64, 1024 }) {
+                auto pk = (T >= 32) ? kit(b, {}, { T }) : kit(b, { T }, {});
+                auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
+                assert(passes.size() == 1 && passes[0]->step_fail.empty());
+                assert(report_lint(lint_step(b, view(passes))) == 0);
+                assert(count_issued(b, *passes[0], "had_quant_act_i8g") >= kLayers);
+            }
+            /* FV-A3 mid-chunk prefill (n_out == 0) with i8a8h attn_v on last layer. */
+            {
+                auto pk = kit(b, {}, { 128 });
+                pk->b.n_out = 0;
+                pk->b.out_ids = nullptr;
+                auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
+                assert(passes.size() == 1 && passes[0]->step_fail.empty());
+                assert(report_lint(lint_step(b, view(passes))) == 0);
+            }
+        }
+    }
+    std::printf("  -> OK\n");
+}
+
 void test_mixed_iq8r_bf16_attn_and_act_mul_fallback() {
     std::printf("[TEST] #1545 mixed IQ8R+BF16 attention groups & #1517 stock act_mul middle fallback...\n");
 
@@ -1471,7 +1586,7 @@ void test_mixed_iq8r_bf16_attn_and_act_mul_fallback() {
         assert(report_lint(lint_step(b, view(passes0))) == 0);
     }
 
-    /* 3. Refusals preserved: IQ8R + KTQ in same attention group -> RAD_E_FORMAT;
+    /* 3. Separate IQ8R and KTQ inputs are valid in Glimmer attention.
      * mismatched i8 group sizes (128 vs 256) beside BF16 -> RAD_E_FORMAT. */
     {
         fill_ktq_trunk(48);
@@ -1481,7 +1596,8 @@ void test_mixed_iq8r_bf16_attn_and_act_mul_fallback() {
         MetaKV mk = muse_meta();
         RadBuilder b;
         RadBuildCtx ctx = build_ctx(0, 1);
-        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_E_FORMAT);
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        assert(museglimmer_ktq::g_model[0].layers[0].attn_has_bf16);
     }
     {
         build_mixed_attn_trunk(/*bf16_kv=*/true, /*bf16_q=*/false, /*i8k=*/2);
@@ -1495,8 +1611,10 @@ void test_mixed_iq8r_bf16_attn_and_act_mul_fallback() {
         assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_E_FORMAT);
     }
 
-    /* 4. #1517 Stock act_mul (act="sigmoid") middle fallback when libr4d_museglimmer is absent. */
+    /* 4. #1517 Stock act_mul (act="sigmoid") middle fallback when libr4d_museglimmer and ktqi_actq are absent. */
     {
+        setenv("KTQ_FUSE_AQ_F16", "0", 1);
+        setenv("RADIANCE_MUSE_PREFILL_PIPE", "1", 1);
         fill_ktq_trunk(48);
         MetaKV mk = muse_meta();
         RadBuilder b;
@@ -1560,6 +1678,8 @@ void test_mixed_iq8r_bf16_attn_and_act_mul_fallback() {
         assert(count_issued(b_sep, *p16[0], "act_mul") == 0);
         assert(count_issued(b_sep, *p16[0], "sigmoid") == kLayers);
         assert(count_issued(b_sep, *p16[0], "mul") == kLayers);
+        unsetenv("RADIANCE_MUSE_PREFILL_PIPE");
+        unsetenv("KTQ_FUSE_AQ_F16");
     }
 
     std::printf("  -> OK\n");
@@ -1942,6 +2062,810 @@ void test_dflash2_u4_tcq_tp4_and_iqr_rerank() {
     std::printf("  -> OK\n");
 }
 
+void test_r080_glimmer_tuning_fusions_and_parity() {
+    std::printf("[TEST] r0.8.0 tuning: f16 KtqAq, gate_rot/ar_sw_rot kill-switches, vision RAM groups, DFlash2 v2.12 parity...\n");
+
+    auto fill_gqa16_f16 = [&](int m_rate) {
+        g_weights.clear();
+        g_tok_form = 0;
+        const int64_t qd = 32 * kHd, kvd = kKvAll * kHd;
+        for (int l = 0; l < kLayers; ++l) {
+            auto add = [&](const char* suf, int stacked, int64_t r, int64_t c) {
+                g_weights.push_back({ "blk." + std::to_string(l) + "." + suf + ".weight",
+                                      m_rate, KTQI_CB_MAD, stacked, r, c, 0, 0 });
+            };
+            add("attn_q",      0, qd,     kEmbd);
+            add("attn_gate",   0, qd,     kEmbd);
+            add("attn_k",      0, kvd,    kEmbd);
+            add("attn_v",      0, kvd,    kEmbd);
+            add("attn_output", 0, kEmbd,  qd);
+            add("ffn_gate_up", 1, 2*kFf,  kEmbd);
+            add("ffn_down",    0, kEmbd,  kFf);
+        }
+    };
+
+    /* 1. Critical aq_o guard + A/B env kill-switches on act="f16" trunk (TP1 & TP2). */
+    {
+        MetaKV mk = with_dflash2(muse_meta());
+        mk.m.n_head = 32;
+        RadBuildCtx ctx2 = build_ctx(0, 2);
+        ctx2.max_tok = 512;
+        ctx2.max_spec = 15;
+
+        /* 1a. Default (all fusions ON): decode T=16 (<= 128) uses muse_attn_paged_gate_rot + muse_ar_sandwich_norm_rot;
+         * prefill T=256 (> 128) exits aq_f16 to keep compact 2*K scratch stride (muse_sandwich_norm + ktqi_nt_prep). */
+        fill_gqa16_f16(48);
+        add_dflash2_i8_weights(1, 512, 32);
+        RadBuilder bon;
+        assert(museglimmer_ktq::declare(&bon, mk.meta(), &ctx2) == RAD_OK);
+        {
+            auto pk16 = kit(bon, { 16 }, {});
+            auto p16 = run_passes(bon, museglimmer_ktq::step, { pk16.get() }, 0, 2);
+            assert(p16.size() == 1 && p16[0]->step_fail.empty());
+            assert(report_lint(lint_step(bon, view(p16))) == 0);
+            assert(count_issued(bon, *p16[0], "muse_attn_paged_gate_rot") == kLayers);
+            assert(count_issued(bon, *p16[0], "muse_attn_paged_gate") == 0);
+            assert(count_issued(bon, *p16[0], "muse_ar_sandwich_norm_rot") == 2 * kLayers - 1);
+            assert(count_issued(bon, *p16[0], "muse_ar_post_norm_add") == 1);
+            assert(count_issued(bon, *p16[0], "ktqi_actq") == 1 + kLayers);  /* L0 attn + L*down */
+            assert(count_issued(bon, *p16[0], "muse_sigmoid_mul") == 0);
+            assert(count_issued(bon, *p16[0], "silu_mul") == 0);
+            assert(count_issued(bon, *p16[0], "ktqi_nt_prep") == 0);
+        }
+        {
+            auto pk256 = kit(bon, {}, { 256 });
+            auto p256 = run_passes(bon, museglimmer_ktq::step, { pk256.get() }, 0, 2);
+            assert(p256.size() == 1 && p256[0]->step_fail.empty());
+            assert(report_lint(lint_step(bon, view(p256))) == 0);
+            assert(count_issued(bon, *p256[0], "attn_paged") == kLayers);
+            assert(count_issued(bon, *p256[0], "muse_attn_paged_gate_rot") == 0);
+            /* Prefill T=256 > 128 stays out of wide 4*E aq_f16: compact scratch + muse_sandwich_norm + ktqi_nt_prep.
+             * Only the last-layer fv_last_rows (R=1) takes aq_o(f16) + muse_ar_sandwich_norm_rot + aq_down(f16). */
+            assert(count_issued(bon, *p256[0], "muse_ar_sandwich_norm_rot") == 1);
+            assert(count_issued(bon, *p256[0], "muse_sandwich_norm_rot") == 0);
+            assert(count_issued(bon, *p256[0], "muse_sandwich_norm") == 2 * kLayers - 2);
+            assert(count_issued(bon, *p256[0], "ktqi_nt_prep") == kLayers);
+            assert(count_issued(bon, *p256[0], "muse_sigmoid_mul") == kLayers - 1);
+            assert(count_issued(bon, *p256[0], "silu_mul") == kLayers - 1);
+            assert(count_issued(bon, *p256[0], "ktqi_actq") == 2);  /* last-layer R=1 o + down */
+        }
+        /* 1a-TP1: world=1 decode T=16 uses muse_sandwich_norm_rot across all 2*L - 1 sandwich junctions! */
+        {
+            RadBuildCtx ctx1 = build_ctx(0, 1);
+            ctx1.max_tok = 512;
+            ctx1.max_spec = 15;
+            RadBuilder b1;
+            assert(museglimmer_ktq::declare(&b1, mk.meta(), &ctx1) == RAD_OK);
+            auto pk16 = kit(b1, { 16 }, {});
+            auto p16 = run_passes(b1, museglimmer_ktq::step, { pk16.get() }, 0, 1);
+            assert(p16.size() == 1 && p16[0]->step_fail.empty());
+            assert(report_lint(lint_step(b1, view(p16))) == 0);
+            assert(count_issued(b1, *p16[0], "muse_attn_paged_gate_rot") == kLayers);
+            assert(count_issued(b1, *p16[0], "muse_sandwich_norm_rot") == 2 * kLayers - 1);
+            assert(count_issued(b1, *p16[0], "muse_post_norm_add") == 1);
+            assert(count_issued(b1, *p16[0], "ktqi_actq") == 1 + kLayers);  /* L0 attn + L*down */
+        }
+
+        /* 1b. RADIANCE_MUSE_ATTN_GATE_ROT=0: MUST keep muse_attn_paged_gate active at q_len <= 32
+         * (aq_o form="f16" never disables gated attention fusion!), while prefill still uses aq_o. */
+        setenv("RADIANCE_MUSE_ATTN_GATE_ROT", "0", 1);
+        RadBuilder b_nogr;
+        assert(museglimmer_ktq::declare(&b_nogr, mk.meta(), &ctx2) == RAD_OK);
+        assert(count_op(b_nogr, "muse_attn_paged_gate_rot") == 0);
+        assert(count_op(b_nogr, "muse_attn_paged_gate") == kLayers);
+        {
+            auto pk16 = kit(b_nogr, { 16 }, {});
+            auto p16 = run_passes(b_nogr, museglimmer_ktq::step, { pk16.get() }, 0, 2);
+            assert(p16.size() == 1 && p16[0]->step_fail.empty());
+            assert(report_lint(lint_step(b_nogr, view(p16))) == 0);
+            assert(count_issued(b_nogr, *p16[0], "muse_attn_paged_gate") == kLayers);
+            assert(count_issued(b_nogr, *p16[0], "attn_paged") == 0);
+            assert(count_issued(b_nogr, *p16[0], "muse_sigmoid_mul") == 0);
+        }
+        unsetenv("RADIANCE_MUSE_ATTN_GATE_ROT");
+
+        /* 1c. RADIANCE_MUSE_AR_SANDWICH_ROT=0: falls back to muse_ar_post_norm_add + ktqi_actq(f16). */
+        setenv("RADIANCE_MUSE_AR_SANDWICH_ROT", "0", 1);
+        RadBuilder b_noar;
+        assert(museglimmer_ktq::declare(&b_noar, mk.meta(), &ctx2) == RAD_OK);
+        assert(count_op(b_noar, "muse_ar_sandwich_norm_rot") == 0);
+        assert(count_op(b_noar, "muse_sandwich_norm_rot") == 0);
+        {
+            auto pk16 = kit(b_noar, { 16 }, {});
+            auto p16 = run_passes(b_noar, museglimmer_ktq::step, { pk16.get() }, 0, 2);
+            assert(p16.size() == 1 && p16[0]->step_fail.empty());
+            assert(report_lint(lint_step(b_noar, view(p16))) == 0);
+            assert(count_issued(b_noar, *p16[0], "muse_ar_sandwich_norm_rot") == 0);
+            assert(count_issued(b_noar, *p16[0], "muse_ar_post_norm_add") == 2 * kLayers);
+            assert(count_issued(b_noar, *p16[0], "ktqi_actq") == 3 * kLayers);  /* attn + ffn + down */
+        }
+        unsetenv("RADIANCE_MUSE_AR_SANDWICH_ROT");
+    }
+
+    /* 2. Vision adapter/projection RAM placement & zero group collision with DFlash-2 + probe ar_slots_bounded. */
+    {
+        fill_gqa16_f16(48);
+        add_dflash2_i8_weights(1, 512, 32);
+        MetaKV mk = with_vision(with_dflash2(muse_meta()), 4);
+        mk.m.n_head = 32;
+        RadArchProbe pr{};
+        assert(museglimmer_ktq::probe(mk.meta(), &pr) == RAD_OK && pr.ar_slots_bounded == 1);
+
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = 15;
+        ctx.max_enc_patches = 64;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+
+        /* DFlash-2 layers live at [kLayers, kLayers + 2); vision layers & adapter/proj live at >= kLayers + 2. */
+        const int min_vis_layer = (int)kLayers + 2;
+        for (const char* vn : { "v.blk.0.proj.weight", "v.mlp.fc1.weight",
+                                "v.mlp.fc2.weight", "v.proj.weight" }) {
+            const RecWeight* w = find_w(b, vn);
+            assert(w != nullptr);
+            assert(w->d.group.layer >= min_vis_layer && w->d.group.expert == -1);
+        }
+        const RecWeight* df0 = find_w(b, "dflash.blk.0.attn_q.weight");
+        assert(df0 != nullptr && df0->d.group.layer == (int)kLayers &&
+               df0->d.group.expert == -1);
+    }
+
+    /* 3. DFlash-2 v2.12.0 parity in rad_block_dflash2_ktq.h:
+     *    - conv_group_size=256 resolves dflash_conv_add_rmsnorm (while capping had_quant_i8g at <=128)
+     *    - on_wire setting w_thead declares df_dlog as RAD_F32
+     *    - allow_mixed_kv + layer_types + no_rope_layers declares split KV + op_cstore_full/op_store_full
+     *    - rad_lora_source_targeted suppresses gemm_nt_q_multi */
+    {
+        /* 3a. conv_group_size=256 + LoRA guard on gemm_nt_q_multi. */
+        fill_gqa16_f16(48);
+        add_dflash2_i8_weights(1, 512, 32);
+        MetaKV mk = with_dflash2(muse_meta());
+        mk.m.n_head = 32;
+        mk.set("draft.dflash_config.conv_group_size", "256");
+        RadBuilder b;
+        assert(rad_lora_root(&b, "draft.", "") == RAD_OK);
+        b.lora_targets.insert("k_proj");
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = 15;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        assert(count_op(b, "dflash_conv_add_rmsnorm") > 0);
+        assert(count_op(b, "dflash_conv_had_quant_i8g") == 0);
+        assert(count_op(b, "gemm_nt_q_multi") == 0);  /* k_proj targeted by LoRA */
+
+        /* 3b. Direct declare_dflash2_from_meta: w_thead -> RAD_F32 df_dlog, allow_mixed_kv -> split KV. */
+        RadBuilder bm;
+        MetaKV mm = with_dflash2(muse_meta());
+        mm.set("draft.layer_types", "sliding_attention full_attention")
+          .set("draft.no_rope_layers", "1");
+        rad::arch::Geom tg{};
+        RadBuildCtx mctx = build_ctx(0, 1);
+        mctx.max_spec = 15;
+        assert(rad::arch::geom_from(tg, mm.meta(), &mctx, "bf16", RAD_BF16) == RAD_OK);
+        rad::arch::Names nm("");
+        rad_buf src_b = rad::arch::decl_b(&bm, "taps_src", RAD_BF16, { tg.max_tok, 2 * tg.n_embd });
+        rad_weight tok_w = rad::arch::decl_w(&bm, "token_embd.weight", RAD_BF16, { tg.n_vocab, tg.n_embd },
+                                             RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, rad::arch::grp_model());
+        rad_weight head_w = rad::arch::decl_w(&bm, "output.weight", RAD_BF16, { tg.n_vocab, tg.n_embd },
+                                              RAD_ACCESS_VOCAB, RAD_SHARD_NONE, rad::arch::grp_model());
+        add_dflash2_i8_weights(1, 512, kHeads);
+        rad::ktq::Dflash2 df{};
+        rad::ktq::Dflash2::Wire dw{};
+        rad_kvgroup kvd = 0;
+        rad::ktq::Dflash2MetaOpts o{};
+        o.base_layer = (int)kLayers;
+        o.n_taps = 2;
+        o.src_buf = src_b;
+        o.tok_embd = tok_w;
+        o.allow_mixed_kv = true;
+        o.on_wire_ctx = &head_w;
+        o.on_wire = [](RadBuilder*, const rad::arch::Geom&, int64_t, int64_t,
+                       rad::ktq::Dflash2& d, rad::ktq::Dflash2::Wire&, void* u) -> int {
+            d.w_thead = *static_cast<rad_weight*>(u);
+            return RAD_OK;
+        };
+        assert(rad::ktq::declare_dflash2_from_meta(&bm, nm, mm.meta(), &mctx, tg, o, &df, &dw, &kvd) == RAD_OK);
+        const RecBuf* bdlog = find_b(bm, "df_dlog");
+        assert(bdlog != nullptr && bdlog->d.dtype == RAD_F32);
+        assert(df.kv_full != 0 && df.op_cstore_full != 0 && df.op_store_full != 0);
+        assert(bm.drafter.window == 0);
+        assert(df.cfg.full_mask == 0x2u && df.cfg.no_rope_mask == 0x2u);
+    }
+
+    std::printf("  -> OK\n");
+}
+
+void test_hybrid_w8h_trellis_tp1_tp2_tp4() {
+    std::printf("[TEST] Hybrid ktqi + W8hForm::Trellis (u5/u6/u7, rowf, group=128, tcq_rb) + BF16/IQ8R on TP1/TP2/TP4...\n");
+    auto make_tcq = [](uint32_t dt, int64_t tcq_rows, bool rowf, int64_t w_rb = 1) {
+        RadEncoding e{};
+        rad_enc_clear(&e);
+        rad_enc_copy_str(e.scheme, "trellis");
+        rad_enc_copy_str(e.transform, "fwht128");
+        rad_enc_add_plane(&e, "codes", dt, 1, 1);
+        const int tp = rad_enc_add_table(&e, "trellis", RAD_I8, 65536, 1);
+        e.plane[tp].block[0] = tcq_rows;
+        e.plane[tp].block[1] = w_rb;
+        rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+        if (rowf) {
+            rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+            rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+        } else {
+            rad_enc_add_plane(&e, "scale", RAD_BF16, 1, 128);
+        }
+        return e;
+    };
+
+    const RadEncoding u6_rowf   = make_tcq(RAD_U6, 256, true);
+    const RadEncoding u7_g128   = make_tcq(RAD_U7, 256, false);
+    const RadEncoding u5_rb8    = make_tcq(RAD_U5, 256, false, 8);
+    assert(rad::ktq::ktq_i8_encoding(u6_rowf));
+    assert(rad::ktq::ktq_i8_encoding(u7_g128));
+    assert(rad::ktq::ktq_i8_encoding(u5_rb8));
+    assert(rad::ktq::ktq_i8_row_align(u6_rowf) == 256);
+    assert(rad::ktq::ktq_i8_col_align(u6_rowf) == 256);
+    assert(rad::ktq::ktq_i8_col_align(u7_g128) == 256);
+
+    /* 1. TP1 & TP2 hybrid mix:
+     *    - Layer 0: attn_q/gate = u6 rowf trellis, attn_k/v = BF16, attn_output = u7 g128 trellis,
+     *               ffn_gate_up = u6 rowf trellis, ffn_down = u5 tcq_rb=8 trellis.
+     *    - Layer 1: attn = ktqi, attn_output = ktqi, ffn_gate_up = IQ8R, ffn_down = u6 rowf trellis.
+     *    - Rest: ktqi + DFlash-2 + vision metadata intact. */
+    for (int world : { 1, 2 }) {
+        fill_ktq_trunk(64);
+        add_dflash2_i8_weights();
+        /* Remove layer 0 attn_k/attn_v from g_weights so they stay plain BF16. */
+        g_weights.erase(
+            std::remove_if(g_weights.begin(), g_weights.end(),
+                           [](const TestWeight& w) {
+                               return w.name == "blk.0.attn_k.weight" || w.name == "blk.0.attn_v.weight";
+                           }),
+            g_weights.end());
+        for (auto& w : g_weights) {
+            if (w.name == "blk.0.attn_q.weight" || w.name == "blk.0.attn_gate.weight" ||
+                w.name == "blk.0.ffn_gate_up.weight" || w.name == "blk.1.ffn_down.weight") {
+                w.has_enc = true;
+                w.enc = u6_rowf;
+            } else if (w.name == "blk.0.attn_output.weight") {
+                w.has_enc = true;
+                w.enc = u7_g128;
+            } else if (w.name == "blk.0.ffn_down.weight") {
+                w.has_enc = true;
+                w.enc = u5_rb8;
+            } else if (w.name == "blk.1.ffn_gate_up.weight") {
+                w.i8 = 2;  /* IQ8R */
+            }
+        }
+        MetaKV mk = with_dflash2(muse_meta());
+        mk.set("ktq.act.*", "a8g128");
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, world);
+        ctx.max_spec = 15;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+
+        /* Verify trellis views, scale views, exact codes_bytes, and w_rb=8 param on blk.0.ffn_down. */
+        const RecWeight* wq0 = find_w(b, "blk.0.attn_q.weight");
+        const RecWeight* sq0 = find_w(b, "blk.0.attn_q.scale");
+        const RecWeight* wo0 = find_w(b, "blk.0.attn_output.weight");
+        const RecWeight* so0 = find_w(b, "blk.0.attn_output.scale");
+        const RecWeight* dn0 = find_w(b, "blk.0.ffn_down.weight");
+        auto planes_eq = [](const RecWeight* w, const char* want) {
+            return w && w->d.planes && std::strcmp(w->d.planes, want) == 0;
+        };
+        assert(planes_eq(wq0, "codes,trellis,trellis.mad") && wq0->d.dtype == RAD_U6);
+        assert(planes_eq(sq0, "scale,scale.col") && sq0->d.dtype == RAD_F32);
+        assert(planes_eq(wo0, "codes,trellis,trellis.mad") && wo0->d.dtype == RAD_U7);
+        assert(planes_eq(so0, "scale") && so0->d.dtype == RAD_BF16);
+        assert(planes_eq(dn0, "codes,trellis,trellis.mad") && dn0->d.dtype == RAD_U5);
+
+        bool saw_w_rb8 = false;
+        int n_trunk_gemm_q = 0;
+        for (const auto& op : b.ops) {
+            if (op.op != "gemm_nt_q" || param_s(op, "dtype") != "i8a8h") continue;
+            if (param_i(op, "w_rb", 0) == 8) saw_w_rb8 = true;
+            if (!op.w.empty() && op.w[0] >= 1 && (size_t)op.w[0] <= b.weights.size()) {
+                const std::string& wn = b.weights[(size_t)op.w[0] - 1].name;
+                if (wn == "blk.0.attn_q.weight" || wn == "blk.0.attn_output.weight" ||
+                    wn == "blk.0.ffn_down.weight")
+                    ++n_trunk_gemm_q;
+            }
+        }
+        assert(saw_w_rb8);
+        assert(n_trunk_gemm_q == 3);
+
+        /* Exact packed codes_bytes on rank 0: u6 [q_dim, kEmbd] * 6 / 8. */
+        const auto& m0 = museglimmer_ktq::g_model[0];
+        const int64_t q_dim_r = (kHeads * kHd) / world;
+        assert(m0.layers[0].wq.bits == 6);
+        assert(m0.layers[0].wq.codes_bytes == (q_dim_r * kEmbd * 6 + 7) / 8);
+        assert(m0.layers[0].wo.bits == 7);
+        assert(m0.layers[0].wdown.bits == 5 && m0.layers[0].wdown.i8_w_rb == 8);
+
+        /* Step + lint at decode (T=1), verify (T=16), and prefill (T=200). */
+        for (int T : { 1, 16, 200 }) {
+            auto pk = (T == 200) ? kit(b, {}, { 200 }) : kit(b, { T }, {});
+            auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
+            assert(steps_ok(passes));
+            assert(report_lint(lint_step(b, view(passes))) == 0);
+        }
+    }
+
+    /* 2. TP4 uneven FFN split (Muse Glimmer 1.5 n_ff=19968 -> 5120/5120/4864/4864) when FFN uses
+     *    W8hForm::Trellis (tcq_rows=256, kFK=256) so every rank's N and K align to 256. */
+    {
+        const int64_t kE15 = 6656, kH15 = 48, kKv15 = 4, kFf15 = 19968;
+        MetaKV mk15 = muse_meta();
+        mk15.m.n_embd = kE15;
+        mk15.m.n_head = kH15;
+        mk15.m.n_head_kv = kKv15;
+        mk15.m.n_ff = kFf15;
+        g_weights.clear();
+        for (int l = 0; l < kLayers; ++l) {
+            auto push_ktq = [&](const char* suf, int64_t r, int64_t c) {
+                g_weights.push_back({ "blk." + std::to_string(l) + "." + suf, 64, KTQI_CB_MAD, 0, r, c });
+            };
+            push_ktq("attn_q.weight",      kH15 * kHd,  kE15);
+            push_ktq("attn_gate.weight",   kH15 * kHd,  kE15);
+            push_ktq("attn_k.weight",      kKv15 * kHd, kE15);
+            push_ktq("attn_v.weight",      kKv15 * kHd, kE15);
+            push_ktq("attn_output.weight", kE15,        kH15 * kHd);
+            TestWeight wgu{ "blk." + std::to_string(l) + ".ffn_gate_up.weight", 0, 0, 0, 2 * kFf15, kE15 };
+            wgu.has_enc = true;
+            wgu.enc = u6_rowf;
+            TestWeight wdn{ "blk." + std::to_string(l) + ".ffn_down.weight", 0, 0, 0, kE15, kFf15 };
+            wdn.has_enc = true;
+            wdn.enc = (l % 2 == 0) ? u6_rowf : u7_g128;
+            g_weights.push_back(wgu);
+            g_weights.push_back(wdn);
+        }
+        const int64_t exp_ff[4] = { 5120, 5120, 4864, 4864 };
+        for (int rank = 0; rank < 4; ++rank) {
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(rank, 4);
+            assert(museglimmer_ktq::declare(&b, mk15.meta(), &ctx) == RAD_OK);
+            assert(museglimmer_ktq::g_model[rank].g.n_ff == exp_ff[rank]);
+        }
+    }
+
+    /* 3. Mixing W8hForm::Trellis with ktqi inside one shared-input group (attn_q vs attn_gate) uses separate inputs. */
+    {
+        fill_ktq_trunk(64);
+        for (auto& w : g_weights) {
+            if (w.name == "blk.0.attn_q.weight") {
+                w.has_enc = true;
+                w.enc = u6_rowf;
+            }
+        }
+        RadBuilder b;
+        MetaKV mk = muse_meta();
+        RadBuildCtx ctx = build_ctx(0, 1);
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        assert(museglimmer_ktq::g_model[0].layers[0].attn_has_bf16);
+        auto pk = kit(b, {}, { 128 });
+        auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, 1);
+        assert(passes.size() == 1 && passes[0]->step_fail.empty());
+        assert(report_lint(lint_step(b, view(passes))) == 0);
+    }
+
+    std::printf("  -> OK\n");
+}
+
+void test_padded_ktqi_lm_head_and_rerank() {
+    std::printf("[TEST] Padded ktqi output.weight (202048 -> 202112 & 202240) + RAD_MAP_PAD + ktqi_rerank...\n");
+    constexpr int64_t kUnpaddedV = 202048;
+    constexpr int64_t kPad128V   = 202112;
+    constexpr int64_t kPad256V   = 202240;
+
+    /* 1. TP1 & TP2 with 202048 vocab and 202112 R16 K7 ktqi head (+ DFlash-2 ktqi_rerank).
+     *    First run checks convert-time RAD_MAP_PAD via ktq.head_pad=1; second run checks
+     *    automatic serve-time detection without any ktq.head_pad metadata. */
+    for (int world : { 1, 2 }) {
+        for (int with_meta_pad : { 1, 0 }) {
+            fill_ktq_trunk(64);
+            add_dflash2_i8_weights();
+            g_weights.push_back({ "output.weight", 112, KTQI_CB_MAD, 0, kPad128V, kEmbd, 1 });
+            MetaKV mk = with_dflash2(muse_meta());
+            mk.m.n_vocab = kUnpaddedV;
+            if (with_meta_pad) mk.set("ktq.head_pad", "1");
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(0, world);
+            ctx.max_spec = 15;
+            assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+
+            /* Verify RAD_MAP_PAD emitted when ktq.head_pad=1, and RAD_MAP_COPY otherwise. */
+            bool saw_head_map = false;
+            for (const auto& nm : b.maps) {
+                if (nm.declared != "output.weight") continue;
+                saw_head_map = true;
+                if (with_meta_pad) {
+                    assert(nm.mode == RAD_MAP_PAD && nm.concat_dim == 0 &&
+                           !nm.src_rows.empty() && nm.src_rows[0] == kPad128V);
+                } else {
+                    assert(nm.mode == RAD_MAP_COPY);
+                }
+            }
+            assert(saw_head_map);
+
+            /* Exposed logits buffer has exact unpadded vocab width (202048); logits_pad has 202112. */
+            const RecBuf* blog = find_b(b, "logits");
+            const RecBuf* bpad = find_b(b, "logits_pad");
+            assert(blog && blog->d.shape[1] == kUnpaddedV);
+            assert(bpad && bpad->d.shape[1] == kPad128V);
+            assert(b.logits >= 1 && (size_t)b.logits <= b.bufs.size() &&
+                   b.bufs[(size_t)b.logits - 1].name == "logits");
+
+            /* Verify ktqi_dense head runs at N=202112, logit_softcap fuses slice (no cast_f32_f32),
+             * and DFlash-2 ktqi_rerank receives N=202112 (vocab_off=0). */
+            bool saw_head_ktqi = false, saw_slice = false, saw_cap = false, saw_rerank = false;
+            for (const auto& op : b.ops) {
+                if (op.op == "ktqi_dense" && param_i(op, "N", 0) == kPad128V) saw_head_ktqi = true;
+                if (op.op == "cast" && param_s(op, "from") == "f32" && param_s(op, "to") == "f32" &&
+                    param_i(op, "n", 0) == kUnpaddedV)
+                    saw_slice = true;
+                if (op.op == "logit_softcap" && param_i(op, "n", 0) == kUnpaddedV) saw_cap = true;
+                if (op.op == "ktqi_rerank" && param_i(op, "N", 0) == kPad128V &&
+                    param_i(op, "vocab_off", 0) == 0)
+                    saw_rerank = true;
+            }
+            assert(saw_head_ktqi && !saw_slice && saw_cap && saw_rerank);
+            assert(museglimmer_ktq::g_model[0].cap_from_pad);
+            assert(museglimmer_ktq::g_model[0].op_logits_slice == 0);
+
+            /* 202112 is odd in 128-row blocks, so TP2 R16 uses whole-head ktqi_dense + fused softcap. */
+            assert(museglimmer_ktq::g_model[0].op_logits_span == 0);
+
+            auto pk = kit(b, { 1 }, {});
+            auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
+            assert(steps_ok(passes));
+            assert(report_lint(lint_step(b, view(passes))) == 0);
+            assert(count_issued(b, *passes[0], "logit_softcap") == 1);
+        }
+    }
+
+    /* 2. TP2 with 202240 R16 head (256-aligned): activates op_logits_span + all_gather into
+     *    logits_pad, then fuses [0, 202048) slice directly into chained logit_softcap. */
+    {
+        fill_ktq_trunk(64);
+        g_weights.push_back({ "output.weight", 112, KTQI_CB_MAD, 0, kPad256V, kEmbd, 1 });
+        MetaKV mk = muse_meta();
+        mk.m.n_vocab = kUnpaddedV;
+        mk.set("ktq.head_pad_rows", "202240");
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 2);
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        assert(museglimmer_ktq::g_model[0].op_logits_span != 0);
+        assert(museglimmer_ktq::g_model[0].op_logits_gather != 0);
+        assert(museglimmer_ktq::g_model[0].cap_from_pad);
+        assert(museglimmer_ktq::g_model[0].op_logits_slice == 0);
+        auto pk = kit(b, { 1 }, {});
+        auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, 2);
+        assert(steps_ok(passes));
+        assert(report_lint(lint_step(b, view(passes))) == 0);
+        assert(count_issued(b, *passes[0], "all_gather") == 1);
+        assert(count_issued(b, *passes[0], "logit_softcap") == 1);
+    }
+
+    /* 2b. Zero-all_gather sharded rows=natural padded ktqi head on TP2 (202048 -> 202112 & 202240)
+     *     and TP4 (202048 -> 202112): each rank loads only its 128-aligned span covering
+     *     [vocab_off, vocab_off + n_vocab), writes sharded logits with fused slice+softcap and
+     *     sharded DFlash-2 ktqi_rerank (exact span_lo vocab_off), and emits zero all_gather at
+     *     every batch size (T=1, 16, 64). */
+    for (int64_t pad_v : { kPad128V, kPad256V }) {
+        const int64_t exp_lo[2]  = { 0, 100992 };
+        const int64_t exp_n[2]   = { 101120, 101120 };
+        const int64_t exp_off[2] = { 0, 32 };
+        for (int rank = 0; rank < 2; ++rank) {
+            fill_ktq_trunk(64);
+            add_dflash2_i8_weights();
+            g_weights.push_back({ "output.weight", 104, KTQI_CB_MAD, 0, pad_v, kEmbd, 0 });  /* r16=0 */
+            MetaKV mk = with_dflash2(muse_meta());
+            mk.m.n_vocab = kUnpaddedV;
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(rank, 2);
+            ctx.max_spec = 15;
+            assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+
+            const auto& mr = museglimmer_ktq::g_model[rank];
+            assert(!mr.wt_head.replicated);
+            assert(mr.head_rows == exp_n[rank]);
+            assert(mr.head_vocab == kUnpaddedV / 2);
+            assert(mr.head_col_off == exp_off[rank]);
+            assert(mr.wt_head.span_lo == exp_lo[rank]);
+            assert(mr.op_logits_span == 0 && mr.op_logits_gather == 0);
+            assert(mr.cap_from_pad && mr.op_logits_slice == 0);
+
+            const RecBuf* blog = find_b(b, "logits");
+            const RecBuf* bpad = find_b(b, "logits_pad");
+            assert(blog && blog->d.shape[1] == kUnpaddedV / 2);
+            assert(bpad && bpad->d.shape[1] == exp_n[rank]);
+
+            const RecWeight* wrec = find_w(b, "output.weight.record");
+            const RecWeight* wsvh = find_w(b, "output.weight.svh");
+            assert(wrec && wrec->span_set && wrec->span_lo == exp_lo[rank] / 16 &&
+                   wrec->span_hi == (exp_lo[rank] + exp_n[rank]) / 16);
+            assert(wsvh && wsvh->span_set && wsvh->span_lo == exp_lo[rank] &&
+                   wsvh->span_hi == exp_lo[rank] + exp_n[rank]);
+
+            bool saw_rr = false;
+            for (const auto& op : b.ops) {
+                if (op.op == "ktqi_rerank" && param_i(op, "N", 0) == exp_n[rank] &&
+                    param_i(op, "vocab_off", -1) == exp_lo[rank] &&
+                    param_i(op, "own_off", -1) == exp_lo[rank] + exp_off[rank] &&
+                    param_i(op, "own_n", -1) == 101024)
+                    saw_rr = true;
+            }
+            assert(saw_rr);
+
+            for (int T : { 1, 16, 64 }) {
+                auto pk = kit(b, { T }, {});
+                auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, rank, 2);
+                assert(steps_ok(passes));
+                assert(report_lint(lint_step(b, view(passes))) == 0);
+                assert(count_issued(b, *passes[0], "all_gather") == 0);
+                assert(count_issued(b, *passes[0], "logit_softcap") == 1);
+            }
+        }
+    }
+    {
+        /* TP4 natural padded head (202048 -> 202112): ranks own 50512 each. */
+        const int64_t exp_lo[4]  = { 0, 50432, 100992, 151424 };
+        const int64_t exp_n[4]   = { 50560, 50688, 50560, 50688 };
+        const int64_t exp_off[4] = { 0, 80, 32, 112 };
+        for (int rank = 0; rank < 4; ++rank) {
+            fill_ktq_trunk(64);
+            g_weights.push_back({ "output.weight", 104, KTQI_CB_MAD, 0, kPad128V, kEmbd, 0 });
+            MetaKV mk = muse_meta();
+            mk.m.n_vocab = kUnpaddedV;
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(rank, 4);
+            assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+            const auto& mr = museglimmer_ktq::g_model[rank];
+            assert(!mr.wt_head.replicated);
+            assert(mr.head_rows == exp_n[rank] && mr.head_vocab == kUnpaddedV / 4 &&
+                   mr.head_col_off == exp_off[rank] && mr.wt_head.span_lo == exp_lo[rank]);
+        }
+    }
+    {
+        /* Softcap=0 fallback on padded head keeps cast_f32_f32 slice active. */
+        fill_ktq_trunk(64);
+        g_weights.push_back({ "output.weight", 104, KTQI_CB_MAD, 0, kPad128V, kEmbd, 0 });
+        MetaKV mk = muse_meta();
+        mk.m.n_vocab = kUnpaddedV;
+        mk.set("text_config.final_logit_softcapping", "0");
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(1, 2);
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        assert(!museglimmer_ktq::g_model[1].cap_from_pad);
+        assert(museglimmer_ktq::g_model[1].op_logits_slice != 0);
+        auto pk = kit(b, { 1 }, {});
+        auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 1, 2);
+        assert(steps_ok(passes));
+        assert(report_lint(lint_step(b, view(passes))) == 0);
+        assert(count_issued(b, *passes[0], "cast") >= 1);
+        assert(count_issued(b, *passes[0], "logit_softcap") == 0);
+    }
+
+    /* 3. Invalid pad sizes and padded non-ktqi head are refused with RAD_E_SHAPE. */
+    {
+        fill_ktq_trunk(64);
+        MetaKV mk = muse_meta();
+        mk.m.n_vocab = kUnpaddedV;
+        mk.set("ktq.head_pad_rows", "202100");  /* not a multiple of 128 */
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_E_SHAPE);
+    }
+    {
+        fill_ktq_trunk(64);
+        MetaKV mk = muse_meta();
+        mk.m.n_vocab = kUnpaddedV;
+        mk.set("ktq.head_pad_rows", "202624");  /* +576 >= 512 */
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_E_SHAPE);
+    }
+    {
+        fill_ktq_trunk(64);
+        /* Padded non-ktqi (plain i8) output.weight must be refused. */
+        g_weights.push_back({ "output.weight", 0, 0, 0, kPad128V, kEmbd, 0, 1 });
+        MetaKV mk = muse_meta();
+        mk.m.n_vocab = kUnpaddedV;
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_E_SHAPE);
+    }
+
+    std::printf("  -> OK\n");
+}
+
+/* Brilliance: DFlash2 takes the target's BF16 head when the bytes match, and only then. */
+void test_dflash2_shares_an_identical_head() {
+    std::printf("[TEST] DFlash-2 shares an identical BF16 target head...\n");
+    for (int world : { 1, 2 }) for (bool same : { false, true }) for (bool softcap : { false, true }) {
+        const bool share = same && !softcap && world == 1;
+        fill_ktq_trunk(48);
+        add_dflash2_i8_weights();
+        MetaKV mk = with_dflash2(muse_meta());
+        if (softcap) mk.set("draft.dflash_config.final_logit_softcapping", "20");
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, world);
+        ctx.max_spec = 15;
+        g_same_head = same;
+        const int rc = museglimmer_ktq::declare(&b, mk.meta(), &ctx);
+        g_same_head = false;
+        assert(rc == RAD_OK);
+        assert((find_w(b, "dflash.draft_head.weight") == nullptr) == share);
+        const RecBuf* dlog = find_b(b, "df_dlog");
+        assert(dlog != nullptr && dlog->d.dtype == (uint32_t)(share ? RAD_F32 : RAD_BF16));
+    }
+    std::printf("  -> OK\n");
+}
+
+/* Issue #64: opt-in BF16 sliding-window KV with i8 full-context and DFlash2 KV.
+ * Default must leave every KV dtype untouched; explicit true must require --kv-cache-dtype i8
+ * and give every per-layer KV op (plain store, fused QK/rope KV, paged attention, gate/tree)
+ * the dtype of its bound group while leaving draft ops i8. */
+void test_swa_kv_bf16_option() {
+    std::printf("[TEST] Issue #64: opt-in swa-kv-bf16 (BF16 sliding / i8 full + DFlash2 KV)...\n");
+    auto setup = []() {
+        fill_gqa16_trunk(48);
+        add_dflash2_i8_weights();
+    };
+    auto tree_meta = []() {
+        MetaKV m = with_dflash2(muse_meta());
+        m.set("ktq.act.*", "a8g128");
+        m.m.n_head = 32;
+        return m;
+    };
+    auto tree_ctx = []() {
+        RadBuildCtx c = build_ctx(0, 1);
+        c.max_spec = 16;   /* 16-node DFlash-2 tree uses 17 verify rows. */
+        c.draft_tree = 1;
+        return c;
+    };
+    RadParam swa_on[]  = { RAD_INT("swa-kv-bf16", 1) };
+    RadParam swa_off[] = { RAD_INT("swa-kv-bf16", 0) };
+
+    auto check_kv_dtypes = [&](const RadBuilder& b, const char* win_dt,
+                               const char* full_dt, const char* draft_dt) {
+        /* Groups: [kv_sliding, kv_full, kv_draft, kv_draft_full]. */
+        assert(b.kv_groups.size() >= 3);
+        assert(std::string(rad_dtype_name(b.kv_groups[0].d.dtype)) == win_dt);
+        assert(std::string(rad_dtype_name(b.kv_groups[1].d.dtype)) == full_dt);
+        for (size_t g = 2; g < b.kv_groups.size(); ++g)
+            assert(std::string(rad_dtype_name(b.kv_groups[g].d.dtype)) == draft_dt);
+        std::vector<int> layer_group(kLayers, 0);
+        for (const auto& bind : b.binds)
+            if (bind.first >= 0 && bind.first < kLayers && bind.second >= 1 && bind.second <= 2)
+                layer_group[(size_t)bind.first] = bind.second;
+        const size_t draft_begin = b.kv_groups[2].decl_op;
+        int n_win = 0, n_full = 0, n_draft = 0, n_trunk_store = 0, n_qkrk = 0;
+        int cur_store_layer = -1;
+        for (size_t i = 0; i < b.ops.size(); ++i) {
+            const RecOp& op = b.ops[i];
+            const std::string dt = param_s(op, "kv_dtype");
+            if (dt.empty()) continue;
+            if (i >= draft_begin) {
+                assert(dt == draft_dt);
+                ++n_draft;
+                continue;
+            }
+            /* Trunk layers declare both kv_store and (when fused) muse_qk_norm_rope_kv once
+             * each per layer, adjacent in order; only one is issued. Classify by bound group
+             * or window param, not by dtype string equality, so uniform defaults work too. */
+            std::string want;
+            rad_kvgroup g = 0;
+            if (op.op == "kv_store" || op.op == "muse_qk_norm_rope_kv") {
+                if (op.op == "kv_store") cur_store_layer = n_trunk_store++;
+                else                     ++n_qkrk;
+                assert(cur_store_layer >= 0 && cur_store_layer < kLayers);
+                g = layer_group[(size_t)cur_store_layer];
+                assert(g >= 1 && g <= 2);
+                want = rad_dtype_name(b.kv_groups[(size_t)(g - 1)].d.dtype);
+            } else {
+                const long long window = param_i(op, "window", -1);
+                assert(window == 2048 || window == 0);
+                g = window == 2048 ? 1 : 2;
+                want = window == 2048 ? win_dt : full_dt;
+            }
+            assert(dt == want);
+            if (g == 1) ++n_win; else ++n_full;
+        }
+        /* Store declarations cover all 8 trunk layers; drafter stores are excluded above. */
+        assert(n_trunk_store == kLayers);
+        assert(n_qkrk == kLayers);
+        assert(n_win > 0 && n_full > 0 && n_draft > 0);
+    };
+
+    /* 1. Default: no option, default bf16 KV -> every group and op stays bf16. */
+    {
+        setup();
+        MetaKV mk = tree_meta();
+        RadBuildCtx ctx = tree_ctx();
+        RadBuilder b;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        check_kv_dtypes(b, "bf16", "bf16", "bf16");
+    }
+
+    /* 2. Default i8 KV, option omitted or explicitly false -> every group and op stays i8. */
+    for (int with_off = 0; with_off < 2; ++with_off) {
+        setup();
+        MetaKV mk = tree_meta();
+        if (with_off) { mk.m.options = swa_off; mk.m.n_options = 1; }
+        RadBuildCtx ctx = tree_ctx();
+        ctx.kv_dtype = RAD_I8;
+        RadBuilder b;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        check_kv_dtypes(b, "i8", "i8", "i8");
+    }
+
+    /* 3. Opt-in with i8: bf16 sliding, i8 full and i8 draft across every per-layer path,
+     *    including tree and fused gate ops, with a clean step + lint. */
+    {
+        setup();
+        MetaKV mk = tree_meta();
+        mk.m.options = swa_on;
+        mk.m.n_options = 1;
+        RadBuildCtx ctx = tree_ctx();
+        ctx.kv_dtype = RAD_I8;
+        RadBuilder b;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        check_kv_dtypes(b, "bf16", "i8", "i8");
+        assert(count_op(b, "attn_paged_qrow_tree") == kLayers);
+        assert(count_op(b, "muse_attn_paged_gate_tree") == kLayers);
+        assert(count_op(b, "muse_attn_paged_gate_tree_rot") == kLayers);
+        assert(count_op(b, "muse_attn_paged_gate_rot") == kLayers);
+        assert(count_op(b, "muse_attn_paged_gate") == kLayers);
+        /* 16 rows -> fused gate tree_rot; 17 rows under a8g128 -> plain attn_paged_qrow_tree. */
+        for (int rows : { 16, 17 }) {
+            std::vector<int32_t> sp(rows, -1);
+            for (int i = 1; i < rows; ++i) sp[i] = i - 1;
+            auto pk = kit(b, { rows }, {});
+            pk->b.spec_parent = sp.data();
+            pk->b.n_seq_decode = 1;
+            pk->b.n_tok_decode = rows;
+            pk->b.max_q_len_decode = rows;
+            auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() });
+            assert(passes.size() == 1 && passes[0]->step_fail.empty());
+            assert(report_lint(lint_step(b, view(passes))) == 0);
+            const char* want = rows == 16 ? "muse_attn_paged_gate_tree_rot" : "attn_paged_qrow_tree";
+            const char* alt  = rows == 16 ? "attn_paged_qrow_tree" : "muse_attn_paged_gate_tree_rot";
+            assert(count_issued(b, *passes[0], want) == kLayers);
+            assert(count_issued(b, *passes[0], alt) == 0);
+            assert(count_issued(b, *passes[0], "muse_sigmoid_mul") == 0);
+        }
+    }
+
+    /* 4. Opt-in is rejected unless --kv-cache-dtype i8 is explicit, with a clear diagnostic. */
+    const int bad_kv[] = { RAD_DT_INVALID, RAD_BF16, RAD_F8E4M3, RAD_I4R, RAD_I6R };
+    for (int kv : bad_kv) {
+        setup();
+        MetaKV mk = tree_meta();
+        mk.m.options = swa_on;
+        mk.m.n_options = 1;
+        RadBuildCtx ctx = tree_ctx();
+        ctx.kv_dtype = kv;
+        RadBuilder b;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_E_UNSUPPORTED);
+        assert(b.kv_groups.empty() && b.ops.empty());
+    }
+    /* Option false never changes non-i8 behavior. */
+    for (int kv : { (int)RAD_BF16, (int)RAD_F8E4M3 }) {
+        setup();
+        MetaKV mk = tree_meta();
+        mk.m.options = swa_off;
+        mk.m.n_options = 1;
+        RadBuildCtx ctx = tree_ctx();
+        ctx.kv_dtype = kv;
+        RadBuilder b;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        const char* dt = rad_dtype_name((uint32_t)kv);
+        /* A rotated or fp8 trunk keeps the DFlash2 draft cache at i8. */
+        const char* draft_dt = kv == RAD_F8E4M3 ? "i8" : dt;
+        check_kv_dtypes(b, dt, dt, draft_dt);
+    }
+    std::printf("  -> OK\n");
+}
+
 }  /* namespace */
 
 int main() {
@@ -1959,7 +2883,13 @@ int main() {
     test_vcr_boundaries_and_probe_clamp();
     test_tp4_uneven_ffn_and_rowf_two_scale();
     test_mixed_iq8r_bf16_attn_and_act_mul_fallback();
+    test_mixed_ktqi_i8_attention_group();
     test_dflash2_u4_tcq_tp4_and_iqr_rerank();
+    test_r080_glimmer_tuning_fusions_and_parity();
+    test_hybrid_w8h_trellis_tp1_tp2_tp4();
+    test_padded_ktqi_lm_head_and_rerank();
+    test_dflash2_shares_an_identical_head();
+    test_swa_kv_bf16_option();
     std::printf("ALL museglimmer_ktq_test CHECKS PASSED\n");
     return 0;
 }

@@ -48,6 +48,12 @@
 /* The four-rank mHC collectives' shared init / host_init (r4d_ar_entry.hip): ar_mhc_post_collapse_rmsnorm
  * and ar_mhc_post take one ArInst, so both rows use these; declared here, their only users. */
 extern "C" {
+int r4d_rad_dfly_i4fp8(const RadArgs*, RadStream);
+int r4d_rad_logits_gemm_i8h(const RadArgs*, RadStream);
+int64_t r4d_rad_logits_gemm_i8h_scratch(const RadArgs*);
+decltype(r4d_rad_layout_i8_logits) r4d_rad_layout_i8h_logits;
+decltype(r4d_rad_relayout_i8_logits) r4d_rad_relayout_i8h_logits;
+decltype(r4d_rad_unrelayout_i8_logits) r4d_rad_unrelayout_i8h_logits;
 int r4d_rad_ar_mhc_wide_init(const RadParam*, int, int rank, int world, void** out);
 int r4d_rad_ar_mhc_wide_host_init(const RadParam*, int, int rank, int world, void** out);
 int r4d_rad_moe_gemm_i8a8_gated(const RadArgs*, RadStream);
@@ -1610,6 +1616,10 @@ static const RadConstraint cWresHadQuantI8g[] = {
     C_GE("M", 1), C_DIV("n", R4D_I8_GROUP), C_GE("streams", 1), C_LE("streams", 8),
     C_EQ("group", R4D_I8_GROUP), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cWresHadQuantIq8r[] = {
+    C_GE("M", 1), C_DIV("n", 2 * R4D_I8_GROUP), C_GE("streams", 1), C_LE("streams", 8),
+    C_EQ("group", 2 * R4D_I8_GROUP), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cGdpGateNormHadQuantI8g[] = {
     C_GE("M", 1), C_DIV("n", R4D_I8_GROUP), C_EQ("head_dim", 64),
     C_EQ("group", R4D_I8_GROUP), C_IN("dtype", "bf16"),
@@ -2124,6 +2134,29 @@ static const RadConstraint cGemmNtW4A8[] = {
 static const RadConstraint cGemmNtMxfp4A8[] = {
     C_LE("M", 64), C_DIV("K", 32), C_DIV("N", 16), C_IN("dtype", "mxfp4a8"),
 };
+static const RadConstraint cDflyI4Fp8[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_DIV("K", 128), C_DIV("N", 16),
+    C_EQ("group", 128), C_IN("dtype", "i4fp8"),
+};
+static int shape_dfly_i4fp8(const RadParam* p, int np, int operand, RadOpdDesc* out) {
+    const int64_t m = rad_param_getdim(p, np, "M", 0);
+    const int64_t n = rad_param_getdim(p, np, "N", 0);
+    const int64_t k = rad_param_getdim(p, np, "K", 0);
+    if (!out || operand < 0 || operand >= 7 || m < 1 || n < 1 || k < 1 || k % 128 || n % 16)
+        return RAD_E_SHAPE;
+    *out = {};
+    out->idx_const = -1;
+    if (operand >= 5) { out->flags = RAD_OPD_F_ABSENT; return RAD_OK; }
+    const uint32_t types[] = {RAD_F8E4M3, RAD_F32, RAD_I4, RAD_BF16, RAD_BF16};
+    const int64_t cols[] = {k, k / 128, k, k / 128, n};
+    out->dtype = types[operand];
+    out->rank = 2;
+    out->shape[0] = operand == 2 || operand == 3 ? n : m;
+    out->shape[1] = cols[operand];
+    out->fill = RAD_FILL_NORMAL;
+    return RAD_OK;
+}
+
 /* Block-scaled E4M3 fragment-order GEMMs, dtype fp8a8. */
 static const RadConstraint cGemmNtFp8A8M16[] = {
     C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 16), C_EQ("group", R4D_I8_GROUP),
@@ -3630,6 +3663,13 @@ static const RadKernelInfo kKernels[] = {
 
 
 
+
+
+
+
+
+
+
 /* ---------------------------- the decomposed sampler chain (r4d_sample_stages_f32.hip) ------
  *
  * Distinct from sample_chain, which fuses temperature, softmax, top_k, top_p, min_p and the draw
@@ -5080,6 +5120,12 @@ ROW_DEV_NOTUNE("hc_project_bf16", "hc_project", "norm",
     "bf16 stream, f32 direction, i32 switch",
     R4D_PRIO_ONLY, cHcProject, r4d_rad_hc_project, nullptr, nullptr, nullptr, r4d_shape_hc_project, nullptr, nullptr, RAD_KERNEL_CAP_CVEC_ROW_OFFSET | RAD_KERNEL_CAP_CVEC_ADD),
 
+
+
+
+
+
+
 ROW_DEV_NOTUNE("hc_cast_route_bf16", "hc_cast_route", "norm",
     "sequence-latched CAST activation router with optional OOD abstention",
     "any M, any n, hc 1..8, n_routes 1..16",
@@ -5430,6 +5476,12 @@ ROW_DEV_NOTUNE("hc_write_read_e4m3", "hc_write_read", "norm",
 
 
 
+
+
+
+
+
+
 ROW_DEV_NOTUNE("gemm_i8a8_nt_m16", "gemm_nt_q", "gemm",
     "the narrow int8 GEMM: a wave's 16 weight rows against up to four 16-token tiles with the iu8 WMMA, split-K over the call's scratch, the weight's scale per row; an unchained launch instead takes the K-parallel tile (a block a 16-row weight tile, its waves across K, no split scratch), whose output is the product within f32 rounding",
     "M <= 64; K a multiple of 128; N a multiple of 16",
@@ -5656,6 +5708,18 @@ ROW_DEV_NOTUNE("gemm_i8a8_rb32_tiled", "gemm_nt_q", "gemm",
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
 #ifndef BRL_NEMOCHONK_PLUGIN /* Brilliance: the nano_r4d plugin claims this op on Windows */
 
 
@@ -5801,6 +5865,14 @@ ROW_DEV_NOTUNE("gemm_i8a8_rb32_tiled", "gemm_nt_q", "gemm",
 /* The standalone E4M3 activation quantiser: the scale is computed every step. It serves inputs
  * that are some GEMM's output; where a producer holds the row, `rmsnorm_quant_fp8` or
  * `gated_quant_fp8` below quantises on its pass. */
+
+
+
+
+
+
+/* Same operand shapes as the 128-column quantiser. A separate op keeps the full-row
+ * maximum from ever resolving to a block-scaled kernel. */
 
 
 
@@ -6237,6 +6309,7 @@ ROW_DEV_NOTUNE("gemm_i8a8_rb32_tiled", "gemm_nt_q", "gemm",
 /* Brilliance: Radiance 2.11's ar_gather_rmsnorm_had_quant_i8g / _iq8r and ar_wres_write,
  * ar_wres_write_read_had_quant_i8g / _iq8r rows are left out: they need 2.11's two-rank all-reduce
  * rewrite, and Windows keeps its own (host-mailbox exchange, kept at the v2.11.0 merge).
+ * Radiance 2.13's four-rank ar_wres_write_4rank is left out too: it writes into its peers' memory.
  * NemoChonk's blocks fall back to the unfused ops when these are undeclared. */
 
 /* Brilliance: Radiance 2.12.0's post-norm all-reduce forms push into peer scratch outside the
@@ -7187,7 +7260,9 @@ extern "C" int rad_kernel_chain(int i) {
         "hc_enter_bf16", "rope_table_f32",
         "add_bf16", "mul_bf16",
         "relu2_clamped_bf16", "relu2_clamped_quant_fp8_g32", "relu2_clamped_had_quant_i8g",
-        "wres_read_bf16", "wres_read_had_quant_i8g", "wres_read_had_quant_i8g_dual", "gdp_gate_norm_had_quant_i8g", "wres_write_bf16",
+        "wres_read_bf16", "wres_read_had_quant_i8g", "wres_read_had_quant_i8g_dual",
+        "wres_read_had_quant_iq8r", "wres_read_had_quant_iq8r_dual",
+        "gdp_gate_norm_had_quant_i8g", "wres_write_bf16",
         "gdp_update_k128_bf16",
         "mqa_attn_sparse_h256_bf16", "mqa_attn_sparse_h256_fp8ds",
         "dsa_index_store_fp8", "dsa_token_score_fp8_h4", "dsa_token_select_nemo_i32",

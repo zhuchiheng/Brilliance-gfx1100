@@ -3,7 +3,7 @@
 # libr4d_bailing -- RDNA 4 (gfx1201) OOT delta kernel plugin for Bailing / Ling models.
 # Modified for Brilliance on Windows: the schema probe module is not built on Windows; the GPU test has no timeout.
 #
-# Built in radiance-ktq, or standalone against an installed Radiance ABI 52 SDK:
+# Built in radiance-ktq, or standalone against an installed Radiance ABI 53 SDK:
 #   cmake -S plugins/libr4d_bailing -B build -DCMAKE_PREFIX_PATH=<radiance prefix>
 set(R4D_BUILD_HIP OFF)
 set(R4D_GPU_TARGETS "")
@@ -11,7 +11,7 @@ set(R4D_GPU_TARGETS "")
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(libr4d_bailing LANGUAGES CXX)
-  find_package(radiance 52 REQUIRED)
+  find_package(radiance 53 REQUIRED)
   rad_plugin_defaults()
 
   option(KTQ_BUILD_TESTS "Build host and device unit tests" ON)
@@ -102,6 +102,9 @@ if(R4D_BUILD_HIP)
     INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR}
   )
   set_target_properties(libr4d_bailing PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
+  string(JOIN " " KTQ_BUILD_TARGET ${R4D_GPU_TARGETS})
+  target_compile_definitions(libr4d_bailing PRIVATE
+    "$<$<COMPILE_LANGUAGE:CXX>:KTQ_BUILD_TARGET=\"${KTQ_BUILD_TARGET}\">")
   if(NOT COMMAND ktq_add_binary_ident AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/../../cmake/KtqOotHelpers.cmake")
     include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/KtqOotHelpers.cmake")
   endif()

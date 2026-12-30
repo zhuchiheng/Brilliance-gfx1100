@@ -129,7 +129,7 @@ int         avx_par_force(int threads);
     X(gram_accum)           X(rmsnorm_had_quant_i8) X(gated_had_quant_i8)                         \
     X(dequant)              X(quant_cols_fp8)       X(had_quant_act_i8g)    X(dequant_w4)         \
     X(rmsnorm_quant_fp8)    X(gated_quant_fp8)      X(had_quant_act_fp8)      \
-    X(gated_had_quant_i8g)  X(relu2_clamped_quant_fp8)                        \
+    X(gated_had_quant_i8g)  X(relu2_clamped_quant_fp8)  X(quant_act_fp8_token)                        \
     X(relu2_clamped_had_quant_i8g)                  X(wres_read_had_quant_i8g)                    \
     X(gdp_gate_norm_had_quant_i8g)                                                                \
     /* ---- gemm and the vocabulary edges */                                                      \
@@ -167,7 +167,7 @@ int         avx_par_force(int threads);
     /* ---- image generation */                                                                   \
     X(ln_mod)               X(gate_add)             X(timestep_embed)     \
     X(gather_rows2)         X(lane_gather)          X(lane_store)           X(randn_lanes)        \
-    X(flow_euler)           X(chan_affine)          X(conv2d_nhwc)          X(l2norm_chan)        \
+    X(flow_euler)           X(flow_sampler)         X(chan_affine)          X(conv2d_nhwc)        X(l2norm_chan)        \
     X(d2s_add)              X(s2d_avg_add)          X(to_rgba8)             X(gelu_tanh)          \
     X(scatter_add_rows)     X(attn_prefix_self)     X(kd_input)             X(kd_step)            \
     X(gelu_quick)           X(im2col_nhwc)          X(max_pool_nhwc)                              \

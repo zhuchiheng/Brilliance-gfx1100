@@ -21,7 +21,7 @@
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(ktqi LANGUAGES C CXX)
-  find_package(radiance 52 CONFIG REQUIRED)
+  find_package(radiance 53 CONFIG REQUIRED)
   if(RAD_HIP_FOUND)
     enable_language(HIP)
   endif()
@@ -119,12 +119,22 @@ add_subdirectory(plugins/qwen4_ktq)
 add_subdirectory(plugins/bailing_ktq)
 add_subdirectory(plugins/nemochonk_ktq)
 add_subdirectory(plugins/libr4d_nemochonk)
+add_subdirectory(plugins/libr4d_heph)
 # 4b. keptn's Bailing / Ling delta kernels (`libr4d_bailing`: chained group-limited sigmoid router +
 #    scatter, `router_sigmoid_group_topk_scatter`), used by bailing_ktq through common/ktq_arch.
 add_subdirectory(plugins/libr4d_bailing)
+# Packed Hy4.1 uses a separate architecture claim beside the stock Hy4 plugin.
+add_subdirectory(plugins/hyv4flash_ktq)
+add_subdirectory(plugins/libr4d_hy4flash)
 # 5. keptn's Muse Glimmer 1.0 / 1.5 dense KTQ architecture plugin (`museglimmer_ktq`, claims
 #    museglimmer at quant `ktq`) and its gfx12 delta kernels (`libr4d_museglimmer`: QK-norm/RoPE/KV,
 #    the sigmoid gate, sandwich norms and the TP2 all-reduce sandwich with its host-mailbox twins, which
 #    Windows' p2p-off TP2 uses). Its ops are its own names, so automatic discovery may load it.
 add_subdirectory(plugins/museglimmer_ktq)
 add_subdirectory(plugins/libr4d_museglimmer)
+# 6. Brilliance: the process-per-card sections of the all-reduces above are as large as their kernels index.
+if(KTQ_BUILD_TESTS)
+  add_executable(ktq_section_sizes_test ${KTQ_OOT_ROOT}/common/tests/ktq_section_sizes_test.cpp)
+  add_test(NAME ktq_section_sizes_test COMMAND ktq_section_sizes_test ${KTQ_OOT_ROOT}/plugins)
+  set_tests_properties(ktq_section_sizes_test PROPERTIES LABELS "host;unit;fast")
+endif()

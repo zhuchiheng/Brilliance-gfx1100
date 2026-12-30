@@ -2,7 +2,7 @@
 """The release's model list (step 4's loads), read from README's "Recommended models" table.
 
     python -I win/tools/recommended_quants.py [REPO]        prints the shipped list as JSON; exit 1 on a problem
-    python -I win/tools/recommended_quants.py [REPO] --red  maps the list to test-machine variants
+    python -I win/tools/recommended_quants.py [REPO] --red  same list (compatibility option)
     python -I win/tools/recommended_quants.py [REPO] --setup [--out FILE]
                                                             what serve.ps1 -Setup suggests (setup_list)
 
@@ -14,12 +14,10 @@ a gate whose `smokes` is "readme") and the release kits both call this.
 The rule, per family row of the section's first table:
   - the profiles are the backticked names in the "Profile" cell that are profiles in win/profiles (a
     repository or file name is not), one entry each: a family recommended on two card counts names
-    both, as `deepseek41-4card-wave4` (4), `deepseek41-2card` (2);
+    both, as `ernie55-4card-iq3rs-ppc-dspark` (4), `ernie55-2card-iqr` (2);
   - each one's cards are the profile's `tp:` (1 when it has none);
   - each recommended profile must be in win/tools/profile-scope.json;
-  - with --red, four-card layouts use the test machine's bus-32 variants when they need extra headroom
-    for bus 32. Two-card layouts run on buses 3 and 9 and one-card
-    layouts run off bus 32, so those use their shipped profiles.
+  - --red remains accepted for compatibility. Every card uses the shipped profile.
 Standard library only; reads files, runs nothing.
 """
 import json
@@ -30,13 +28,6 @@ import sys
 
 SECTION = "## Recommended models"
 OLD_SECTION = "### Recommended quant"   # README before 0.4.1's unified table: its second column, first profile only
-
-
-# The uniform four-card Mistral layouts fit the test machine's fourth card as shipped.
-RED_UNTRIMMED = frozenset((
-    "mistral-medium-35-4card-eagle",
-    "mistral-medium-35-4card-q4ks-eagle", "mistral-medium-35-4card-vision",
-))
 
 
 def source_profile_path(repo, name):
@@ -100,11 +91,6 @@ def readme_smokes(repo, *, red=False):
             prof = rec
             if in_scope is not None and rec not in in_scope:
                 problems.append("%s: %s is not in win/tools/profile-scope.json" % (family, rec))
-            if red and tp >= 4 and rec not in RED_UNTRIMMED and not rec.endswith("-b32"):
-                prof = rec + "-b32"
-                if not os.path.isfile(source_profile_path(repo, prof)):
-                    problems.append("%s: %s needs the test machine's bus-32 variant %s" % (family, rec, prof))
-                    continue
             rows.append({"family": family, "profile": prof, "tp": tp, "recommended": rec})
     if in_table is False:
         problems.append("the '%s' section has no table" % SECTION)

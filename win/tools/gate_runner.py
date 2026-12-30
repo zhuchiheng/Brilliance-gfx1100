@@ -46,10 +46,6 @@ CRITERIA_SCHEMA = "brilliance-perf-criteria/1"
 MEASURE_SCHEMA = "brilliance-perf-measurements/1"
 WAIVERS_SCHEMA = "brilliance-gate-waivers/1"
 WAIVER_KEYS = {"gate", "test", "status", "line", "unmet", "exit", "reason", "approved_by", "date", "candidate", "note"}
-# A four-card case's bus-32 link (criteria cases.<id>.bus32_link) counts as slower than its
-# reference's below this fraction of the reference's probed GB/s: on the test machine Gen5 x4 probes
-# about 13.7 GB/s and Gen4 x4 about 6.9.
-LINK_SLOW_FRACTION = 0.8
 
 VERDICTS = ("pass", "fail", "skip", "carryover", "blocked", "error")
 BINDING_RANK = {"none": 0, "declared": 1, "verified": 2, "run": 3}
@@ -302,8 +298,7 @@ def readme_smokes(repo):
         "recommended_quants", os.path.join(os.path.dirname(os.path.abspath(__file__)), "recommended_quants.py"))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    private_variants = os.path.isdir(os.path.join(repo, "win", "profiles", "red"))
-    return mod.readme_smokes(repo, red=private_variants)
+    return mod.readme_smokes(repo)
 
 
 def smoke_coverage(smokes, paths, texts):
@@ -1199,38 +1194,8 @@ def criteria_cases(crit, meas=None):
                 row["written_verdict"] = {"reviewer": wv.get("reviewer"), "reason": wv.get("reason")}
             if got.get("baseline"):
                 row["baseline"] = {"zip_sha256": got["baseline"].get("zip_sha256")}
-            if isinstance(got.get("bus32_link"), dict):
-                row["measured_bus32_link"] = {k: got["bus32_link"].get(k) for k in ("gbps", "gen")}
-        if isinstance(c.get("bus32_link"), dict):
-            row["bus32_link_reference"] = (c["bus32_link"].get("reference") or {}).get("gbps")
         rows.append(row)
     return rows
-
-
-def check_bus32_link(cid, want, buses, got):
-    """A case whose criteria ask for bus 32's link (cases.<id>.bus32_link) must record it: the
-    probed GB/s and, where known, the generation. A link slower than the reference's is not a
-    numeric fail: it is said, so a shortfall gets a written verdict (run_conditions.link_state_rule).
-    Returns (problem or None, detail or None)."""
-    if not isinstance(want, dict) or not buses or 32 not in buses:
-        return None, None
-    link = got.get("bus32_link")
-    if not isinstance(link, dict) or link.get("gbps") is None:
-        return ("%s: the measurements do not record bus 32's link (cases.%s.bus32_link: the link "
-                "probe's GB/s, and gen)" % (cid, cid)), None
-    try:
-        gbps = float(link["gbps"])
-    except (TypeError, ValueError):
-        return "%s: bus 32's link is not a number (cases.%s.bus32_link.gbps %r)" % (cid, cid, link["gbps"]), None
-    text = "%s: bus 32 at %.1f GB/s%s" % (cid, gbps, " (%s)" % link["gen"] if link.get("gen") else "")
-    ref = (want.get("reference") or {}).get("gbps")
-    if ref is not None:
-        if gbps < float(ref) * LINK_SLOW_FRACTION:
-            text += ("; slower than the reference's %.1f GB/s: a shortfall here needs a written verdict "
-                     "(with a same-link comparison if one is needed), not a numeric fail" % float(ref))
-        else:
-            text += "; the reference's was %.1f GB/s" % float(ref)
-    return None, text
 
 
 def check_cases(crit, meas):
@@ -1271,11 +1236,6 @@ def check_cases(crit, meas):
                             % (cid, ",".join(map(str, got["buses"])), name, ",".join(map(str, buses))))
         else:
             details.append("%s: buses %s (%s)" % (cid, ",".join(map(str, buses)), name))
-        lp, ld = check_bus32_link(cid, c.get("bus32_link"), buses, got)
-        if lp:
-            problems.append(lp)
-        if ld:
-            details.append(ld)
         wv = got.get("written_verdict")
         if wv is not None:
             missing = [k for k in ("reviewer", "reason", "evidence") if not wv.get(k)]

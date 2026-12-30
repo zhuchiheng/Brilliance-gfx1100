@@ -26,18 +26,29 @@ foreach ($k in 'HIP_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVI
   [Environment]::SetEnvironmentVariable($k, $null, 'Process')
 }
 # serve.ps1 in a PowerShell of its own, as a person runs it; its output and exit code.
-function Serve([string[]]$a, [hashtable]$envSet = @{}) {
+function Serve([string[]]$a, [hashtable]$envSet = @{}, [string]$script = $serve) {
   $saved = @{}
   foreach ($k in $envSet.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $envSet[$k]) }
   try {
     $ErrorActionPreference = 'Continue'
-    $o = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $serve @a 2>&1 | ForEach-Object { "$_" }
+    $o = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script @a 2>&1 | ForEach-Object { "$_" }
     return [pscustomobject]@{ Out = ($o -join "`n"); Rc = $LASTEXITCODE }
   } finally {
     foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
   }
 }
 function Has([string]$text, [string]$part) { return $text.Contains($part) }
+# The entries of the printed Set-ItemProperty ... -Environment MultiString -Value @(...) step.
+function SvcEnvOf([string]$out) {
+  $line = @($out -split "`n" | Where-Object { $_ -match '-Name Environment -Type MultiString' }) | Select-Object -First 1
+  if (-not $line) { return @() }
+  $i = $line.IndexOf('-Value @(')
+  if ($i -lt 0) { return @() }
+  return @([regex]::Matches($line.Substring($i + 9), "'([^']*)'") | ForEach-Object { $_.Groups[1].Value })
+}
+function DupEnvNames([string[]]$envList) {
+  return @($envList | ForEach-Object { ($_ -split '=', 2)[0].ToUpperInvariant() } | Group-Object | Where-Object { $_.Count -gt 1 })
+}
 
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("brl-serve-service-test-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory $tmp | Out-Null
@@ -264,22 +275,43 @@ try {
   $absolute = '    expert-profile: "' + $heat.Replace('\', '/') + '"'
   Check ($r.Rc -eq 0 -and (Has $r.Out $absolute)) "service copy keeps the routing file: $($r.Out)"
   $r = Serve ($heatArgs + @('-Ppc'))
-  Check ($r.Rc -ne 0 -and (Has $r.Out 'bound Brilliance Runtime supervisor')) "service cannot bypass the supervisor: $($r.Out)"
+  Check ($r.Rc -eq 0 -and (Has $r.Out $absolute) -and (Has $r.Out "'BRILLIANCE_PPC=1'")) "a service serves it with one process a card: $($r.Out)"
 
-  # The two 36 GiB profiles resolve by short name and flag the larger pool before launch.
+  # A service runs with a copy of the profile away from its relative expert recording.
+  foreach ($leaf in 'ernie55-expert-profile.json', 'glm53-expert-profile.json', 'hy4-expert-profile.json') {
+    $file = Join-Path $experimental.FullName $leaf
+    [IO.File]::WriteAllText($file, '{}')
+    $bare = Join-Path $experimental.FullName 'bare.yaml'
+    [IO.File]::WriteAllText($bare, [IO.File]::ReadAllText($profile) + "    expert-profile: $leaf" + [Environment]::NewLine)
+    $r = Serve @($bare, '-Install', '-WhatIf', '-Exe', $Exe, '-Device', '2')
+    $absolute = '    expert-profile: "' + $file.Replace('\', '/') + '"'
+    Check ($r.Rc -eq 0 -and (Has $r.Out $absolute)) "service resolves bare $leaf in the original folder"
+  }
+  $flash = Join-Path $tmp 'nemochonk-flash-expert-profile.json'
+  [IO.File]::WriteAllText($heatYaml, [IO.File]::ReadAllText($heatYaml).Replace(
+      'ds41-1214-live-expert-profile-43l.json', 'nemochonk-flash-expert-profile.json'))
+  $r = Serve $heatArgs
+  Check ($r.Rc -ne 0 -and (Has $r.Out 'Missing expert-profile')) "missing Flash recording refused: $($r.Out)"
+  [IO.File]::WriteAllText($flash, '{}')
+  $r = Serve ($heatArgs + @('-Ppc'))
+  $absolute = '    expert-profile: "' + $flash.Replace('\', '/') + '"'
+  Check ($r.Rc -eq 0 -and (Has $r.Out $absolute)) "Flash service keeps its expert recording: $($r.Out)"
+
+  # The two historical 36 GiB names resolve by short name and flag the larger pool before launch.
   foreach ($variant in 'pool36', 'heat36') {
     $r = Serve @("deepseek41-4card-$variant", '-WhatIf', '-Exe', $Exe, '-Bus', '3,6,9,32')
-    Check ($r.Rc -eq 0 -and (Has $r.Out 'DeepSeek TP4 36 GiB') -and
-           (Has $r.Out 'nothing was started')) "36 GiB $variant warning and dry run: $($r.Out)"
+    Check ($r.Rc -eq 0 -and (Has $r.Out 'DeepSeek TP4 42 GiB host pool. Allow 80 GiB available RAM.') -and
+           (Has $r.Out 'nothing was started')) "42 GiB $variant warning and dry run: $($r.Out)"
   }
 
   $r = Serve @('deepseek41-4card-wave4', '-WhatIf', '-Exe', $Exe, '-Bus', '3,6,9,32')
-  Check ($r.Rc -eq 0 -and (Has $r.Out 'DeepSeek TP4 44 GiB') -and
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'DeepSeek TP4 52 GiB host pool. Allow 90 GiB available RAM.') -and
          (Has $r.Out 'nothing was started')) "DSpark warning and dry run: $($r.Out)"
   foreach ($cards in 2,4) {
     $buses = if ($cards -eq 2) { '3,9' } else { '3,6,9,32' }
     $r = Serve @("deepseek41-$($cards)card-pearcenator", '-WhatIf', '-Exe', $Exe, '-Bus', $buses)
-    Check ($r.Rc -eq 0 -and (Has $r.Out 'pearce_r4d,libr4d,spechub,libref') -and
+    $stack = if ($cards -eq 4) { 'pearce_r4d,libr4d,spechub,libavx,libref' } else { 'pearce_r4d,libr4d,spechub,libref' }
+    Check ($r.Rc -eq 0 -and (Has $r.Out $stack) -and
            (Has $r.Out 'nothing was started')) "Pearcenator TP$cards dry run: $($r.Out)"
   }
   foreach ($old in 'deepseek41-4card', 'deepseek41-4card-heat') {
@@ -322,6 +354,83 @@ try {
   }
   $r = Serve @($profile, '-Uninstall', '-WhatIf', '-Env', 'GPU_X=1')
   Check ($r.Rc -ne 0 -and (Has $r.Out '-Env goes with a start or -Install')) '-Env with -Uninstall is refused'
+
+  # ---- `# brilliance-env: BRILLIANCE_DS41_CONF=adjacent` on the tuned V2 profiles
+  # The launcher resolves this exact profile marker to the verified dspark-conf.bin beside the
+  # effective single model and never sends 'adjacent' to radiance or a service. Missing or bad:
+  # warn, drop the setting (and mask any ambient value) so built-in confidence is used.
+  $confDir = Join-Path $tmp 'conf model'
+  New-Item -ItemType Directory $confDir | Out-Null
+  $confModel = Join-Path $confDir 'm.rad'
+  [IO.File]::WriteAllText($confModel, 'x')
+  $confProfile = Join-Path $tmp 'ds41 adjacent.yaml'
+  [IO.File]::WriteAllText($confProfile, "# brilliance-env: BRILLIANCE_DS41_CONF=adjacent`nserver:`n  host: 127.0.0.1`n  port: 18367`nmodels:`n  a:`n    model: $confModel`n")
+  $confEnv = @{ HIP_VISIBLE_DEVICES = $null; BRILLIANCE_HF_CACHE = $null }
+  $r = Serve @($confProfile, '-WhatIf', '-Exe', $Exe) $confEnv
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'WARNING: BRILLIANCE_DS41_CONF') -and (Has $r.Out 'no dspark-conf.bin is beside the model') -and
+         (Has $r.Out 'built-in confidence is used') -and -not (Has $r.Out 'BRILLIANCE_DS41_CONF=')) "missing dspark-conf.bin: warns and drops the marker:`n$($r.Out)"
+  # -Install -WhatIf also masks an ambient BRILLIANCE_DS41_CONF from the caller's shell.
+  $ambient = @{ HIP_VISIBLE_DEVICES = $null; BRILLIANCE_HF_CACHE = $null; BRILLIANCE_DS41_CONF = 'shell-leftover' }
+  $r = Serve @($confProfile, '-Install', '-WhatIf', '-Exe', $Exe, '-Device', '2') $ambient
+  Check ($r.Rc -eq 0 -and (@(SvcEnvOf $r.Out | Where-Object { $_ -like 'BRILLIANCE_DS41_CONF=*' })).Count -eq 0) "missing file: nothing in the service environment:`n$($r.Out)"
+  # A wrong-size file is rejected before hashing; a right-size wrong-hash file is rejected too.
+  $confFile = Join-Path $confDir 'dspark-conf.bin'
+  [IO.File]::WriteAllText($confFile, 'bad')
+  $r = Serve @($confProfile, '-WhatIf', '-Exe', $Exe) $confEnv
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'it is 3 bytes, not 537616') -and -not (Has $r.Out 'BRILLIANCE_DS41_CONF=')) "wrong-size dspark-conf.bin: warns and drops the marker:`n$($r.Out)"
+  # -Model changes the effective single model; the lookup follows it to that folder.
+  $altDir = Join-Path $tmp 'alt model'
+  New-Item -ItemType Directory $altDir | Out-Null
+  $altModel = Join-Path $altDir 'alt.rad'
+  [IO.File]::WriteAllText($altModel, 'x')
+  [IO.File]::WriteAllText((Join-Path $altDir 'dspark-conf.bin'), 'alt-bad')
+  $r = Serve @($confProfile, '-Model', $altModel, '-WhatIf', '-Exe', $Exe) $confEnv
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'it is 7 bytes, not 537616')) "the lookup follows -Model to its folder:`n$($r.Out)"
+  [IO.File]::WriteAllBytes($confFile, (New-Object byte[] 537616))
+  $r = Serve @($confProfile, '-WhatIf', '-Exe', $Exe) $confEnv
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'its SHA-256 does not match the verified head') -and -not (Has $r.Out 'BRILLIANCE_DS41_CONF=')) "wrong-hash dspark-conf.bin: warns and drops the marker:`n$($r.Out)"
+  # An explicit -Env path override stands (used verbatim, no hash check); -Env adjacent is refused.
+  $myConf = Join-Path $tmp 'my-conf.bin'
+  [IO.File]::WriteAllText($myConf, 'own')
+  $r = Serve @($confProfile, '-WhatIf', '-Exe', $Exe, '-Env', "BRILLIANCE_DS41_CONF=$myConf") $confEnv
+  Check ($r.Rc -eq 0 -and (Has $r.Out "BRILLIANCE_DS41_CONF=$myConf (from -Env)") -and -not (Has $r.Out 'WARNING: BRILLIANCE_DS41_CONF')) "-Env path overrides the marker:`n$($r.Out)"
+  $r = Serve @($confProfile, '-WhatIf', '-Exe', $Exe, '-Env', 'BRILLIANCE_DS41_CONF=adjacent') $confEnv
+  Check ($r.Rc -ne 0 -and (Has $r.Out 'give its full path with -Env')) "-Env adjacent is refused:`n$($r.Out)"
+
+  # ---- service environment: case-insensitive dedup, Set-RunEnv precedence and masked variables
+  $envFnDefs = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-ServiceEnvList' }, $false))
+  Check ($envFnDefs.Count -eq 1) 'serve.ps1 has Get-ServiceEnvList'
+  . ([scriptblock]::Create($envFnDefs[0].Extent.Text))
+  # -Ppc's BRILLIANCE_PPC=1 over a lower-case profile/-Env value of another spelling
+  $got = @(Get-ServiceEnvList @{ brilliance_ppc = '0'; hip_visible_devices = '4' } @('brilliance_ppc','hip_visible_devices') ([ordered]@{ BRILLIANCE_PPC = '1' }) '2' '')
+  Check ($got -contains 'HIP_VISIBLE_DEVICES=2') 'selected card mask overrides profile environment'
+  $ppc = @($got | Where-Object { $_ -like 'BRILLIANCE_PPC=*' })
+  Check ($ppc.Count -eq 1 -and ($ppc[0] -split '=', 2)[1] -eq '1' -and (DupEnvNames $got).Count -eq 0) "Get-ServiceEnvList: -Ppc wins over a mixed-case lower value, once: $($got -join ', ')"
+  # $serverEnv $null masks $envSet and the shell's model store rather than emitting NAME= or falling back
+  $got = @(Get-ServiceEnvList @{ BRILLIANCE_PPC = '1' } @('BRILLIANCE_PPC') ([ordered]@{ BRILLIANCE_PPC = $null; BRILLIANCE_HF_CACHE = $null }) '' 'C:\shell-cache')
+  Check ($got.Count -eq 0) "Get-ServiceEnvList: masked variables are omitted: $($got -join ', ')"
+  $got = @(Get-ServiceEnvList @{ BRILLIANCE_PPC = '1' } @('BRILLIANCE_PPC') ([ordered]@{ BRILLIANCE_PPC = $null }) '-1' '')
+  Check ($got.Count -eq 1 -and $got[0] -eq 'HIP_VISIBLE_DEVICES=-1') "Get-ServiceEnvList: an explicit mask is kept beside masked values: $($got -join ', ')"
+  # RADIANCE_HOME from activation ($serverEnv) beats -Env/profile, and the shell HF cache is the last fallback
+  $got = @(Get-ServiceEnvList @{ radiance_home = 'C:\profile-home' } @('radiance_home') ([ordered]@{ RADIANCE_HOME = 'C:\active-home' }) '' '')
+  $rh = @($got | Where-Object { $_ -like 'RADIANCE_HOME=*' })
+  Check ($rh.Count -eq 1 -and ($rh[0] -split '=', 2)[1] -eq 'C:\active-home' -and (DupEnvNames $got).Count -eq 0) "Get-ServiceEnvList: RADIANCE_HOME precedence: $($got -join ', ')"
+  $got = @(Get-ServiceEnvList @{} @() ([ordered]@{ BRILLIANCE_PPC = $null }) '' 'C:\shell-cache')
+  Check ($got.Count -eq 1 -and $got[0] -eq 'BRILLIANCE_HF_CACHE=C:\shell-cache') "Get-ServiceEnvList: shell model store used when not set or masked elsewhere: $($got -join ', ')"
+
+  # End to end through -Install -WhatIf: -Ppc and -Env brilliance_ppc=0, then -Cpu masking BRILLIANCE_PPC.
+  $r = Serve @($profile, '-Install', '-WhatIf', '-Exe', $Exe, '-Device', '2', '-Env', 'brilliance_ppc=0', '-Ppc') @{ HIP_VISIBLE_DEVICES = $null; BRILLIANCE_HF_CACHE = $null }
+  $seList = SvcEnvOf $r.Out
+  $ppc = @($seList | Where-Object { $_ -like 'BRILLIANCE_PPC=*' })
+  Check ($r.Rc -eq 0 -and $ppc.Count -eq 1 -and $ppc[0] -eq 'BRILLIANCE_PPC=1' -and (DupEnvNames $seList).Count -eq 0 -and (Has $r.Out "'HIP_VISIBLE_DEVICES=2'")) "service -Ppc over -Env brilliance_ppc=0: one BRILLIANCE_PPC=1: $($r.Out)"
+  # A CPU folder of its own so Assert-BrlCpuKernels finds dummy libavx/libref and never asks HIP.
+  $cpuHome = Join-Path $tmp 'cpu-home'
+  New-Item -ItemType Directory (Join-Path $cpuHome 'kernels') -Force | Out-Null
+  [IO.File]::WriteAllText((Join-Path $cpuHome 'kernels\libavx.dll'), 'stub')
+  [IO.File]::WriteAllText((Join-Path $cpuHome 'kernels\libref.dll'), 'stub')
+  $r = Serve @($profile, '-Install', '-WhatIf', '-Exe', $Exe, '-Cpu', '-Env', 'BRILLIANCE_PPC=1') @{ HIP_VISIBLE_DEVICES = $null; BRILLIANCE_HF_CACHE = $null; RADIANCE_HOME = $cpuHome }
+  $seList = SvcEnvOf $r.Out
+  Check ($r.Rc -eq 0 -and @($seList | Where-Object { $_ -like 'BRILLIANCE_PPC=*' }).Count -eq 0 -and (Has $r.Out "'HIP_VISIBLE_DEVICES=-1'") -and (DupEnvNames $seList).Count -eq 0) "service -Cpu masks -Env BRILLIANCE_PPC=1 as Set-RunEnv does: $($r.Out)"
   # a real start: the variables reach the process, and this shell's own value comes back after it
   $stub = Join-Path $tmp 'stub radiance.cmd'
   [IO.File]::WriteAllText($stub, "@set GPU_FLUSH_ON_EXECUTION`r`n@set HIP_BRL_TEST_A`r`n@exit /b 0`r`n")

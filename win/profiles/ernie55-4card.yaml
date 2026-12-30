@@ -46,16 +46,10 @@
 #   num-speculative-tokens: 0     the bundled DSpark drafter is off. Its own routed experts add about
 #                                 8 GiB, which would push experts back onto the drive within the RAM
 #                                 floor.
-#   deterministic: true           placement is fixed at load.
-#   prefill-stage: on             runs the prefill stager on this fixed placement: a 679 MiB ring a
-#                                 card (two layers' share of the pooled experts, taken from the
-#                                 experts' VRAM), into which a prompt step of more than 1,024
-#                                 tokens copies each layer's pooled experts ahead of the layer
-#                                 instead of reading them in place over PCIe. With it on, the file
-#                                 tier's staging is charged at the experts' width, so the pool holds
-#                                 the experts the ring displaces (697 a rank against 518) and none
-#                                 goes to the drive. Greedy text and log-probabilities are
-#                                 bit-identical with it on or off.
+#   deterministic: false          experts move according to usage. Greedy text can change.
+#   prefill-stage: on             allow prompt staging even if placement is switched to fixed.
+#                                 During long prompt steps a temporary VRAM buffer holds pooled
+#                                 experts ahead of the layer that uses them.
 #   tp-wire: exact, p2p: off      the collectives carry exact bf16 through pinned host memory (no
 #                                 peer-to-peer on Windows).
 #   override-chat-template        the container carries no chat template; the repository's
@@ -112,7 +106,7 @@ models:
     override-chat-template: D:/models/hf/gostar77/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-chat-template.jinja
     # brilliance-fetch-template: gostar77/ernie-5.5-flash-iq8r-dspark-radiance fa3a97b1a3ee093a904118d3a0632a1bac165f2e ernie55-chat-template.jinja
     num-speculative-tokens: 0
-    deterministic: true
+    deterministic: false
     prefill-stage: on
     expert-profile: ernie55-expert-profile.json
     # weight-prefetch off: the setting this profile was checked with, as the other host-tiered profiles; not measured for this model.

@@ -18,6 +18,7 @@
 #include "../rad_internal.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -196,6 +197,8 @@ struct LiveAlloc {
 #if defined(_WIN32) && defined(BRL_BRT_THREADED) && BRL_BRT_THREADED
     uint64_t serial = 0; // nonzero only for a private TowerExclusive allocation
 #endif
+    uint64_t token = 0;      // nonzero; identifies this entry across a release
+    bool releasing = false;  // a free has claimed it and the backend has not answered yet
 };
 /* Device bytes each engine holds on each card (dev_owner_bytes): its rad_dev_alloc allocations and
  * its elastic ranges' backing. */
@@ -208,27 +211,67 @@ void owner_add(int owner, int device, int64_t n) {
 }
 std::mutex                           g_ledger_mu;
 std::unordered_map<void*, LiveAlloc> g_ledger_live;
+std::atomic<uint64_t>                g_ledger_token{0};
 
 void ledger_add(void* p, int64_t bytes, int kind, int owner, int device) {
     g_ledger[kind].bytes.fetch_add(bytes, std::memory_order_relaxed);
     if (kind == RAD_MEM_DEVICE) owner_add(owner, device, bytes);
+    LiveAlloc a{ bytes, kind, owner, device };
+    a.token = g_ledger_token.fetch_add(1, std::memory_order_relaxed) + 1;
     std::lock_guard<std::mutex> lk(g_ledger_mu);
-    g_ledger_live[p] = LiveAlloc{ bytes, kind, owner, device };
+    g_ledger_live[p] = a;
 }
-/* The allocation's bytes, 0 when unknown, -1 for a protected Windows tower. */
-int64_t ledger_drop(void* p) {
-    if (!p) return 0;
+enum class LedgerClaimState { NotOwned, PrivateTower, Busy, Claimed };
+struct LedgerClaim {
+    int64_t bytes = 0;
+    uint64_t token = 0;
+    int kind = 0, owner = 0, device = 0;
+    bool owned = false;
+};
+/* Claim the live entry for a free before the backend releases the address. The entry stays charged
+ * and marked releasing until the backend answers: a failure restores it for a retry, and a success
+ * subtracts its bytes and erases it only if no new allocation has already taken the address. */
+LedgerClaimState ledger_claim_free(void* p, LedgerClaim* out) {
+    *out = LedgerClaim{};
+    if (!p) return LedgerClaimState::NotOwned;
     std::lock_guard<std::mutex> lk(g_ledger_mu);
     const auto it = g_ledger_live.find(p);
-    if (it == g_ledger_live.end()) return 0;
+    if (it == g_ledger_live.end()) return LedgerClaimState::NotOwned;
 #if defined(_WIN32) && defined(BRL_BRT_THREADED) && BRL_BRT_THREADED
-    if (it->second.serial) return -1; // never consume a private ticket through the void ABI
+    if (it->second.serial) return LedgerClaimState::PrivateTower; // never consume a private ticket through the void ABI
 #endif
-    const int64_t bytes = it->second.bytes;
-    g_ledger[it->second.kind].bytes.fetch_sub(bytes, std::memory_order_relaxed);
-    if (it->second.kind == RAD_MEM_DEVICE) owner_add(it->second.owner, it->second.device, -bytes);
-    g_ledger_live.erase(it);
-    return bytes;
+    if (it->second.releasing) return LedgerClaimState::Busy;
+    it->second.releasing = true;
+    out->bytes = it->second.bytes;
+    out->token = it->second.token;
+    out->kind = it->second.kind;
+    out->owner = it->second.owner;
+    out->device = it->second.device;
+    out->owned = true;
+    return LedgerClaimState::Claimed;
+}
+void ledger_finish_free(void* p, const LedgerClaim& c, bool released) {
+    if (!c.owned) return;
+    if (released) {
+        g_ledger[c.kind].bytes.fetch_sub(c.bytes, std::memory_order_relaxed);
+        if (c.kind == RAD_MEM_DEVICE) owner_add(c.owner, c.device, -c.bytes);
+        std::lock_guard<std::mutex> lk(g_ledger_mu);
+        const auto it = g_ledger_live.find(p);
+        if (it != g_ledger_live.end() && it->second.token == c.token)
+            g_ledger_live.erase(it);
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_ledger_mu);
+    const auto it = g_ledger_live.find(p);
+    if (it != g_ledger_live.end() && it->second.token == c.token) {
+        it->second.releasing = false;
+        return;
+    }
+    if (it == g_ledger_live.end()) {
+        LiveAlloc back{ c.bytes, c.kind, c.owner, c.device };
+        back.token = c.token;
+        g_ledger_live.emplace(p, back);
+    }
 }
 
 /* rad_dev_on_free's hooks and how many registrations each has. Registered at plugin load and
@@ -705,6 +748,11 @@ int dev_stream_trim(int device, int keep) {
     return dev()->stream_trim ? dev()->stream_trim(device, keep) : 0;
 }
 
+bool dev_trim_idle(int device) {
+    const auto trim = dev()->trim_idle;
+    return !trim || trim(device);
+}
+
 std::string dev_page_where(uintptr_t a);
 
 std::string dev_fault_where(const void* p) {
@@ -793,12 +841,27 @@ int HostCopy::alloc(int64_t n) {
 
 int HostCopy::spill(const std::string& dir, const std::function<int()>& gate) {
     if (on_disk || !host || bytes <= 0) return RAD_OK;
-    /* Not the page files' name: their counter is another one (paging.cpp). */
-    const std::string path = dir + "/radiance-vmem-" + std::to_string((long long)getpid()) + "-" +
-                             std::to_string((unsigned long long)g_copy_seq.fetch_add(1)) + ".bin";
+    /* Not the page files' name: their counter is another one (paging.cpp). Create exclusively
+     * (O_CREAT|O_EXCL|O_NOFOLLOW, mode 0600) with a monotonic timestamp + sequence suffix so a
+     * predictable filename in a shared directory cannot be pre-planted. */
+    std::string path;
     DirectFile f;
-    if (const int rc = f.open(path.c_str(), RAD_DIO_WRITE | RAD_DIO_CREATE | RAD_DIO_TRUNC); rc < 0)
-        return rc;
+    int open_rc = RAD_E_IO;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        path = dir + "/radiance-vmem-" + std::to_string((long long)getpid()) + "-" +
+               std::to_string((unsigned long long)rad_mono_ns()) + "-" +
+               std::to_string((unsigned long long)g_copy_seq.fetch_add(1)) + ".bin";
+        open_rc = f.open_named(path.c_str(), RAD_DIO_WRITE);
+        if (open_rc == RAD_OK) break;
+        if (errno != EEXIST) return open_rc;
+    }
+    if (open_rc < 0) return open_rc;
+    uint64_t dev = 0, ino = 0;
+    if (!f.is_owned_regular(&dev, &ino)) {
+        f.close();
+        ::unlink(path.c_str());
+        return RAD_E_IO;
+    }
     const int64_t n = align_up(bytes, DirectFile::alignment());
     int rc = RAD_OK;
     for (int64_t at = 0; at < n; at += kCopyPiece) {
@@ -816,6 +879,8 @@ int HostCopy::spill(const std::string& dir, const std::function<int()>& gate) {
         return rc;
     }
     file = path;
+    file_dev = dev;
+    file_ino = ino;
     on_disk = true;
     return RAD_OK;
 }
@@ -846,13 +911,23 @@ int HostCopy::load() {
         return rc;
     };
     DirectFile f;
-    if (const int rc = f.open(file.c_str(), RAD_DIO_READ); rc < 0) return fail(rc);
+    if (const int rc = f.open(file.c_str(), RAD_DIO_READ | RAD_DIO_NOFOLLOW); rc < 0) return fail(rc);
+    uint64_t dev = 0, ino = 0;
+    if (!f.is_owned_regular(&dev, &ino) || dev != file_dev || ino != file_ino) {
+        device_set_error("parking: %s changed owner, mode, or inode since spill", file.c_str());
+        return fail(RAD_E_IO);
+    }
     /* Four readers over the file: one stream of O_DIRECT reads leaves an NVMe drive half idle. */
     std::atomic<int64_t> next{0};
     std::atomic<int> err{RAD_OK};
     auto reader = [&] {
         DirectFile g;
-        if (g.open(file.c_str(), RAD_DIO_READ) < 0) { err.store(RAD_E_IO); return; }
+        uint64_t gdev = 0, gino = 0;
+        if (g.open(file.c_str(), RAD_DIO_READ | RAD_DIO_NOFOLLOW) < 0 ||
+            !g.is_owned_regular(&gdev, &gino) || gdev != file_dev || gino != file_ino) {
+            err.store(RAD_E_IO);
+            return;
+        }
         for (;;) {
             const int64_t at = next.fetch_add(kCopyPiece);
             if (at >= n || err.load() < 0) return;
@@ -874,6 +949,8 @@ void HostCopy::release() {
     host = nullptr;
     if (!file.empty()) ::unlink(file.c_str());
     file.clear();
+    file_dev = 0;
+    file_ino = 0;
     on_disk = false;
     bytes = 0;
 }
@@ -962,22 +1039,48 @@ void* rad_dev_alloc(int64_t bytes, int kind) {
     }
     return p;
 }
-void  rad_dev_free(void* p, int kind) {
-    const int64_t bytes = rad::ledger_drop(p);
+}  /* extern "C" */
+
+namespace rad {
+void free_with_backend(void* p, int kind, void (*release)(void*, int)) {
+    rad::LedgerClaim claim{};
+    const auto state = rad::ledger_claim_free(p, &claim);
 #if defined(_WIN32) && defined(BRL_BRT_THREADED) && BRL_BRT_THREADED
-    if (bytes < 0) {
+    if (state == rad::LedgerClaimState::PrivateTower) {
         brl::brt::attempt_monitor::report("tower_void_free", RAD_E_STATE);
         RAD_WARN("rad_dev_free(%p): private tower requires a checked release", p);
         return;
     }
 #endif
+    if (state == rad::LedgerClaimState::Busy) {
+        RAD_WARN("rad_dev_free(%p): release already in progress", p);
+        return;
+    }
+    const int64_t bytes = claim.bytes;
+    const int actual_kind = claim.owned ? claim.kind : kind;
     /* Run rad_plugin_freed hooks BEFORE returning the device VA to the allocator, so another
      * thread cannot reuse `p` and populate fresh plugin state before our eviction hook runs. */
-    if (p && bytes > 0 && kind == RAD_MEM_DEVICE) {
+    if (p && bytes > 0 && actual_kind == RAD_MEM_DEVICE) {
         std::shared_lock<std::shared_mutex> lk(rad::g_free_hooks_mu);
         for (const auto& h : rad::g_free_hooks) h.first(p, bytes);
     }
-    if (!(p && kind == RAD_MEM_DEVICE && rad::page_free(p))) dev()->free(p, kind);
+#if defined(_WIN32)
+    rad::backend_free = rad::BackendFree::Pending;
+#endif
+    bool released = true;
+    if (!(p && actual_kind == RAD_MEM_DEVICE && rad::page_free(p))) {
+        release(p, kind);
+#if defined(_WIN32)
+        released = rad::backend_free != rad::BackendFree::Failed;
+#endif
+    }
+    rad::ledger_finish_free(p, claim, released);
+}
+}  /* namespace rad */
+
+extern "C" {
+void rad_dev_free(void* p, int kind) {
+    rad::free_with_backend(p, kind, dev()->free);
 }
 void* rad_dev_host_ptr(void* p)                   { return dev()->host_ptr(p); }
 void* rad_dev_device_ptr(void* p)                 { return dev()->device_ptr(p); }
@@ -996,6 +1099,10 @@ namespace rad {
 bool    tape_supported()       { return dev()->tape_begin != nullptr; }
 int     dev_vram_used(int device, int64_t* out) {
     return dev()->vram_used ? dev()->vram_used(device, out) : RAD_E_UNSUPPORTED;
+}
+int     dev_process_vram(int device, int64_t* out) {
+    const auto read = dev()->process_vram;
+    return read ? read(device, out) : RAD_E_UNSUPPORTED;
 }
 int     tape_begin()           { return dev()->tape_begin ? dev()->tape_begin() : RAD_E_UNSUPPORTED; }
 int     tape_mark()            { return dev()->tape_mark ? dev()->tape_mark() : RAD_E_UNSUPPORTED; }

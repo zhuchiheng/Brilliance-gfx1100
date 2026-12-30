@@ -134,26 +134,28 @@ try {
     row.querySelector("strong").textContent === (row.dataset.profile || "").split("/").pop()).map((row) => row.dataset.profile)`);
   assert.deepEqual(raw.filter((name) => name !== "sandbox"), []);
   for (const variant of ["pool36", "heat36"]) {
-    assert(await clickRow((variant === "heat36" ? "" : "experimental/") + "deepseek41-4card-" + variant));
+    assert(await clickRow("deepseek41-4card-" + variant));
     assert(await visible("#profile-summary strong"));
-    assert.match(await text("#profile-summary"), /36 GiB.*98 GiB/);
+    assert.match(await text("#profile-summary"), /42 GiB.*80 GiB/);
   }
   assert(await clickRow("deepseek41-4card-wave4"));
-  assert.match(await text("#profile-summary"), /44 GiB.*90 GiB/);
+  assert.match(await text("#profile-summary"), /52 GiB.*90 GiB/);
   pass("family-groups", `${mistral.length} Mistral rows: ${mistral.map((row) => row.label).join(", ")}`);
 
   // 2. A pipeline profile shows its serve-pipe command with Copy, not load controls it can't use. Its model is
   // marked on this PC at a path with a quote in it.
-  await open({ "/api/catalog": `(c) => { for (const p of c.profiles) if (p.profile === "experimental/qwen4-35b-pp2tp2")
+  await open({ "/api/catalog": `(c) => { for (const p of c.profiles) if (p.profile === "qwen4-35b-pp2tp2")
     p.entries[0].detected = "C:\\\\Bob's models\\\\q.rad"; return c; }` });
   await evalPage(`${$('[data-filter="all"]')}.click()`);
-  assert(await clickRow("experimental/qwen4-35b-pp2tp2"), "the pipeline profile lists in All");
+  assert(await clickRow("qwen4-35b-pp2tp2"), "the pipeline profile lists in All");
   await wait(() => visible("#pipeline-command"), "pipeline command");
   const command = await text("#pipeline-command-text");
-  assert.match(command, /^\.\\tools\\serve-pipe\.ps1 -Profile experimental\\qwen4-35b-pp2tp2 -First 3,6 -Last 9,32 -Model /, command);
+  assert.match(command, /^\.\\tools\\serve-pipe\.ps1 -Profile qwen4-35b-pp2tp2 -First 3,6 -Last 9,32 -Model /, command);
   assert(command.endsWith(" -Model 'C:\\Bob''s models\\q.rad'"), "the detected file, quoted for PowerShell");
   assert(!(await visible("#start")) && !(await visible("#review-download")) && !(await visible("#launch .load-options")));
   assert.match(await text("#load-blocked"), /^This pipeline profile runs on two GPU pairs/);
+  assert(await evalPage(`${$("#load-blocked")}.getBoundingClientRect().bottom <=
+    ${$("#pipeline-command")}.getBoundingClientRect().top`), "pipeline instructions precede the command");
   assert.equal(await evalPage(`[...${$("#pipeline-command")}.querySelectorAll("button")].map((b) => b.textContent).join()`), "Copy command");
   pass("pipeline-command", command);
 
@@ -183,6 +185,7 @@ try {
   const start = await evalPage(`({ text: ${$("#start")}.textContent, title: ${$("#start")}.title })`);
   assert.equal(start.text, "Load", JSON.stringify(start));
   assert.equal(start.title, "Load MiniCPM5-2B");
+  await wait(async () => await text("#memory-summary") === "Select a GPU to estimate", "automatic GPU hint");
   await evalPage(`${$("#device-picker")}.open = true`);
   await evalPage(`(() => { const input = ${$("#buses")}; input.value = "9"; input.dispatchEvent(new Event("input")); })()`);
   await delay(200);
@@ -239,7 +242,7 @@ try {
   }, "#benchmarks");
   await wait(() => evalPage(`${$("#bench-plugin")}.required`), "benchmark ambiguity");
   assert.equal(await evalPage(`${$("#bench-profile")}.value`), "minicpm5-2b-1card");
-  assert.equal(await evalPage(`Boolean(${$('#bench-profile option[value="experimental/qwen4-35b-pp2tp2"]')})`), false);
+  assert.equal(await evalPage(`Boolean(${$('#bench-profile option[value="qwen4-35b-pp2tp2"]')})`), false);
   assert(await evalPage(`${$("#bench-launch")}.disabled`));
   assert.match(await text('#bench-profile option[value="custom/my-local"]'), /Custom.*my-local/);
   assert(!(await evalPage(`[...${$("#bench-plugin")}.options].some(o => o.value === "auto")`)));
@@ -658,6 +661,10 @@ try {
   await evalPage($("#bench-use-models") + ".click()");
   await wait(async () => await getValue("#bench-plugin") === "off", "copied patch rechecked");
   assert.equal(await getValue("#bench-model"), alternate);
+  await evalPage(`${$("#bench-file-path")}.open = true`);
+  assert.equal(await evalPage(`${$("#bench-model-status")}.textContent`), alternate);
+  assert.equal(await evalPage(`${$("#bench-model-status")}.getBoundingClientRect().height <= 1`), true,
+    "the full path remains available to the file selector without a duplicate visible line");
   assert.equal(await getValue("#bench-buses"), "9");
   await evalPage("location.hash = '#chat'");
   await wait(async () => (await text("#quick-load-facts")).includes("Other.rad"), "chat names manual file");
@@ -666,7 +673,14 @@ try {
   const chosen = await evalPage("JSON.parse(window.__log.find(r => r.address === '/api/launch').body)");
   assert.deepEqual([chosen.model_path, chosen.plugin, chosen.buses], [alternate, "off", "9"]);
   pass("shared-selection", "explicit file, GPU and patch across Models, BetterBench and Sandbox");
-  await open(historyPatches, "#chat");
+  // A detected variant listed first must not supply the label for another variant's load.
+  await open({ ...historyPatches, "/api/catalog": `c => {
+    c = (${detected})(c);
+    const mini = c.profiles.find(p => p.profile === "minicpm5-2b-1card");
+    mini.recommended = true;
+    c.profiles.unshift({ ...mini, title: "MiniCPM alternate", profile: "mini-alt", recommended: false });
+    return c;
+  }` }, "#chat");
   await wait(() => evalPage(`document.querySelectorAll('[data-sandbox-mount="recent"] button').length === 2`), "recent chats");
   const chip = await evalPage(`(() => { const b = document.querySelector('[data-sandbox-mount="recent"] button');
     return { first: b.firstElementChild?.className, text: b.textContent, title: b.title }; })()`);
@@ -698,6 +712,18 @@ try {
   assert.deepEqual(await evalPage("Array.from(document.querySelector('#chat-model').options, o => o.value)"), ["minicpm5-2b"]);
   assert.equal(await evalPage("location.hash"), "#chat");
   pass("history-load-continue", `launch ${launched.profile}, then resume ${resumed.id}`);
+
+  await open({
+    "/api/goose/schedules": "fake:() => ({ runtime: { available: true }, jobs: [], timezone: 'UTC' })",
+    "/api/goose/schedules/provider-access": "fake:() => ({ providers: [] })",
+  }, "#recipes");
+  const access = '[data-recipes-mount="schedules"] > .panel-head .secondary';
+  await wait(() => evalPage(`${$(access)}?.disabled === false`), "provider access button");
+  await evalPage(`${$(access)}.click()`);
+  const providers = 'dialog[aria-label="Scheduled provider access"]';
+  await wait(() => visible(providers + " li"), "empty provider list");
+  assert(await evalPage(`${$(providers + " button")}.getBoundingClientRect().top -
+    ${$(providers + " li")}.getBoundingClientRect().bottom >= 6`), "space above provider Close button");
 
   // Hold readiness until a different session is streaming and has a pending file.
   await open(historyPatches, "#chat");

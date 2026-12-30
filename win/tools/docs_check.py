@@ -24,6 +24,8 @@ repository's README.md. For each one this checks:
     profile's marked comment lines) and nothing the code no longer reads, each with a `file:line`
     that names it (settings_in_code, reference_findings). --fix-reference-lines rewrites the cited
     lines that have moved.
+  - documented profile settings and recommendations match the shipped profiles, and the
+    KTQ and NemoSand notices cover the DLLs named in the package manifest;
   - with --release (release step 2): no `<!-- FILL -->` placeholder is left, and the release version
     (BRILLIANCE_VERSION in win/cmake/RadWindows.cmake) is a ship date, YYYY.MM.DD after 0.4.6, that
     README's first "What's new in" heading, README's Status line and PREVIEW's title all name
@@ -65,6 +67,8 @@ RELEASE_DOCS = [
     ("win/model-licenses/index.md", "share/doc/radiance/model-licenses/index.md"),
     ("win/tools/stacks/README.md", "tools/STACKS.md"),
     ("win/licenses/THIRD-PARTY.md", "share/doc/radiance/third_party/THIRD-PARTY.md"),
+    ("win/licenses/gguf-on-radiance.THIRD_PARTY.md", "share/doc/radiance/third_party/gguf-on-radiance.THIRD_PARTY.md"),
+    ("win/profiles/DeepSeek-1214-NOTICE.txt", "profiles/DeepSeek-1214-NOTICE.txt"),
     ("NOTICE", "share/doc/radiance/NOTICE"),
 ]
 PACKAGE_DOC_PATHS = {d: pkg for d, pkg in RELEASE_DOCS if pkg}
@@ -98,6 +102,17 @@ PACKAGE_FILES = {
     "tools/validate-rdna4.ps1": "win/rdna4/validate-rdna4.ps1",
     "tools/validate-gfx1200.ps1": "win/rdna4/validate-gfx1200.ps1",
     "tools/goose/LICENSE.txt": None,
+    "tools/goose/goose-acp.exe": None,
+    "tools/goose/goose.exe": None,  # legacy updater compatibility stub
+    "tools/goose": None,
+    "dashboard": "win/dashboard",
+    "runtime/python": None,
+    "runtime/python/python.exe": None,
+    "runtime/brt": None,
+    "runtime/brt/radiance.exe": None,
+    "libexec/brilliance/activation.ps1": "win/libexec/activation.ps1",
+    "libexec/brilliance/native-local.yaml": "win/libexec/native-local.yaml",
+    "libexec/brilliance/package.tsv": "win/cmake/package.tsv",
     "libexec/brilliance/support-v1.json": "win/support/contract/v1/policy.json",
     "libexec/brilliance/hfget.ps1": "win/libexec/hfget.ps1",
     "libexec/brilliance/repo-aliases.json": "win/libexec/repo-aliases.json",
@@ -122,12 +137,15 @@ PACKAGE_FILES = {
     "share/radiance-opencast": None,
     # RadianceTP4-Lab's plugin home (plugin/tp4lab): its mistrallarge5, from the build.
     "share/radiance-tp4lab": None,
+    # radiance-mesh's plugin home (plugin/radiance-mesh): its mistrallarge5 and libr4d_mesh, from the build.
+    "share/radiance-mesh": None,
     "profiles": "win/profiles",
     "bin": None,
     "tools": None,
     "libexec/brilliance": None,
 }
 BIN_NAMES = {
+    "BrillianceDashboard.exe", "WebView2Loader.dll",
     "radiance.exe", "radiance.map", "brl-stacks.exe", "rad-export", "rad-export.cmd", "rad-convert.exe", "tekken-to-hf.cmd",
     "amdhip64_7.dll", "amd_comgr.dll", "rocm_kpack.dll", "libomp.dll", "avcodec-62.dll",
     "avformat-62.dll", "avutil-60.dll", "swresample-6.dll", "swscale-9.dll",
@@ -136,6 +154,7 @@ BIN_NAMES = {
 
 # Internal material: (pattern, what it is). Matched against each line, case-sensitive.
 INTERNAL = [
+    (r"(?i)\b(?:build|private commit)\s+`?[0-9a-f]{8,40}\b", "a development build ID"),
     (r"\bPLAN\.md\b", "the implementation plan"),
     (r"\bspec\.md\b|\bspec §|\bspec section\b", "the port spec"),
     (r"(^|[^A-Za-z])artifacts[/\x5c]", "an artifacts/ path"),
@@ -262,6 +281,10 @@ def check_link(root, doc, n, target, rep):
 
 def check_tick(root, doc, n, tok, rep):
     t = norm(tok.strip())
+    # This verbatim upstream notice describes paths in the converter's own source
+    # tree. They aren't instructions to run tools from the Brilliance ZIP.
+    if doc == "win/licenses/gguf-on-radiance.THIRD_PARTY.md" and t.startswith("tools/"):
+        return
     if " " in t or "<" in t or "*" in t or t.startswith("-") or t.startswith("$"):
         return
     t = t[2:] if t.startswith("./") else t
@@ -281,7 +304,7 @@ def check_tick(root, doc, n, tok, rep):
     if t.startswith("share/radiance/") and not t.startswith("share/radiance/recipes"):
         return
     if t.startswith(("share/radiance-q4g/", "share/radiance-looper/", "share/radiance-ernie55/", "share/radiance-qwen4/", "share/radiance-opencast/",
-                     "share/radiance-tp4lab/")):
+                     "share/radiance-tp4lab/", "share/radiance-mesh/")):
         return
     if t.startswith("share/radiance/recipes/"):
         # The build installs data/recipes as share/radiance/recipes (win/cmake/RadWindows.cmake),
@@ -358,6 +381,8 @@ SCRIPTS = {
     "reload-server.ps1": "win/tools/reload-server.ps1",
     "hfget.ps1": "win/libexec/hfget.ps1",
     "validate-rdna4.ps1": "win/rdna4/validate-rdna4.ps1",
+    "support-report.ps1": "win/tools/support-report.ps1",
+    "dashboard.ps1": "win/dashboard.ps1",
 }
 # serve.ps1's own libraries (-Update and the notice; user/settings.json and -Setup): their parameters
 # are serve.ps1's, but the variables they read are listed like the scripts'.
@@ -536,8 +561,13 @@ def cli_flags(root):
             _add(out, "ps:" + kind, "-" + name, rel, text, pos)
         # The marked comment lines a profile carries for the launcher (`# brilliance-env: ...`),
         # as the script's code matches them.
-        for m in re.finditer(r"#\\s\*(brilliance-[a-z]+(?:-[a-z]+)*)\\s\*:", text):
+        for m in re.finditer(r"#\\s\*(brilliance-[a-z]+(?:-[a-z]+)*)(?:\\s\*)?:", text):
             _add(out, "profile-comment", "# " + m.group(1) + ":", rel, text, m.start(1))
+    # Desktop also reads profile annotations that serve.ps1 does not consume.
+    rel = "win/dashboard/catalog.py"
+    text = _read(root, rel)
+    for m in re.finditer(r"\^# (brilliance-[a-z-]+):", text):
+        _add(out, "profile-comment", "# " + m.group(1) + ":", rel, text, m.start(1))
     return out
 
 
@@ -787,6 +817,96 @@ def check_known_issues(lines, rep):
             rep.err(where, "known issue Evidence must include a Markdown link to the record")
         if cells[3] and cells[3] not in KNOWN_ISSUE_STATUSES:
             rep.err(where, "known issue Status must be open, preview, not supported, or explained")
+        if cells[3] == "open" and re.match(r"Fixed(?: in\b|:)", cells[4], re.I):
+            rep.err(where, "open issue has a completed fix instead of a next check")
+
+
+def check_table_widths(doc, lines, rep):
+    """A surplus pipe can silently hide a setting's value or source in rendered Markdown."""
+    header = width = None
+    fenced = False
+    for n, line in lines:
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        if fenced or not line.startswith("|"):
+            header = width = None
+            continue
+        cells = TABLE_PIPE_RE.split(line.rstrip().removeprefix("|").removesuffix("|"))
+        if header is None:
+            header = len(cells)
+            continue
+        if width is None:
+            if not all(re.fullmatch(r":?-+:?", c.strip()) for c in cells):
+                header = len(cells)
+                continue
+            width = header
+        if len(cells) != width:
+            rep.err("%s:%d" % (doc, n), "table has %d columns, expected %d" % (len(cells), width))
+
+
+def check_profile_examples(lines, profiles, rep):
+    """Compare the sizing examples to simple scalar keys in single-model profiles."""
+    in_table = False
+    for n, line in lines:
+        if not line.startswith("|"):
+            in_table = False
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if cells == ["Profile", "Context tokens", "Batch tokens", "Disk tier"]:
+            in_table = True
+            continue
+        if not in_table or cells[0].startswith("---"):
+            continue
+        name = cells[0].strip("`")
+        where = "%s:%d" % (KNOWN_ISSUES_DOC, n)
+        if name not in profiles:
+            rep.err(where, "unknown profile in sizing table: " + name)
+            continue
+        expected = []
+        for key in ("max-model-len", "max-num-batched-tokens", "weights-disk-tier"):
+            values = re.findall(r"(?m)^[ \t]*" + key + r":[ \t]*(\d+|true|false)\b", profiles[name])
+            if len(values) != 1:
+                rep.err(where, "%s must specify a single %s" % (name, key))
+                break
+            value = values[0]
+            expected.append(format(int(value), ",") if value.isdigit() else
+                            {"true": "On", "false": "Off"}[value])
+        else:
+            if cells[1:] != expected:
+                rep.err(where, "%s sizing differs from YAML, expected %s" % (name, " | ".join(expected)))
+
+
+def check_plugin_notices(manifest, notices, rep):
+    """Each DLL in these two plugin bundles has an explicit attribution."""
+    for line in manifest.splitlines():
+        fields = line.split("\t")
+        if fields[0] not in ("ktq", "nemosand") or fields[1:2] != ["dll"]:
+            continue
+        for dll in fields[-1].split():
+            if not re.search(r"\b" + re.escape(dll) + r"\b", notices):
+                rep.err("win/licenses/THIRD-PARTY.md", "missing attribution for " + dll)
+
+
+def check_ktq_versions(support, notices, rep):
+    # Compare the active bundle row only. Earlier releases and minimum versions
+    # in model-specific notes are historical, and HEPH uses its own Next tag.
+    bundle = next((line for line in support.splitlines() if line.startswith("| radiance-ktq ")), "")
+    tag = re.search(r"`(ktq-[\d.]+-r[\d.]+)`", bundle)
+    if not tag:
+        rep.err(KNOWN_ISSUES_DOC, "missing stable KTQ release tag in Bundled plugins")
+        return
+    for doc, text in notices.items():
+        if not re.search(r"(?<![\w.-])" + re.escape(tag[1]) + r"(?![\w.-])", text):
+            rep.err(doc, "missing current KTQ tag " + tag[1])
+
+
+def check_recommendations(preview, rows, rep):
+    badges = {line.split("`")[1] for line in preview.splitlines()
+              if line.startswith("| `") and "**recommended**" in line.lower()}
+    recommended = {row["recommended"] for row in rows}
+    if badges != recommended:
+        rep.err("win/PREVIEW.md", "recommendations disagree with README: " +
+                ", ".join(sorted(badges ^ recommended)))
 
 
 FILL_RE = re.compile(r"<!--\s*FILL\b")
@@ -823,6 +943,25 @@ def check_release_version(root, rep):
             rep.err(rel, "%s names %s, not the release %s (BRILLIANCE_VERSION)" % (what, found or "no version", ver))
 
 
+# Working documents that every agent reads whole. Each stays a short index and its detail lives in the files
+# it links to. They are not in the public tree, so a missing file is skipped.
+SIZE_CAPS = (
+    ("win/investigations/RELEASE-TRACKER.md", 8000, "move the dated record to win/investigations/tracker/open/"),
+    ("win/investigations/RUNBOOK-TESTS.md", 10000, "move the detail to win/investigations/runbook/"),
+)
+
+
+def check_size_caps(root, rep):
+    for rel, cap, where in SIZE_CAPS:
+        path = os.path.join(root, rel)
+        if not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8", errors="replace") as f:
+            n = len(f.read())
+        if n > cap:
+            rep.err(rel, "%d characters, over its cap of %d: %s" % (n, cap, where))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--root", default=".", help="the repository root (default: .)")
@@ -842,9 +981,6 @@ def main():
 
     profiles = sorted(f for f in os.listdir(os.path.join(root, PROFILE_DIR)) if f.endswith(".yaml"))
     profile_names = {f[:-5] for f in profiles}
-    opt_in = os.path.join(root, PROFILE_DIR, "experimental")
-    if os.path.isdir(opt_in):
-        profile_names.update("experimental/" + f[:-5] for f in os.listdir(opt_in) if f.endswith(".yaml"))
     # Every variable the code names, and those the settings scan finds read (the test trees too).
     vars_in_code = code_vars(root) | set(settings_in_code(root).get("env", {}))
     docs = [(d, False) for d, _ in RELEASE_DOCS] + \
@@ -856,6 +992,8 @@ def main():
             rep.err(doc, "missing")
             continue
         md = doc.endswith(".md")
+        if md:
+            check_table_widths(doc, lines_of(root, doc), rep)
         if a.release and md:
             check_release_placeholders(doc, lines_of(root, doc), rep)
         in_code = False
@@ -891,7 +1029,13 @@ def main():
 
     if os.path.isfile(os.path.join(root, KNOWN_ISSUES_DOC)):
         check_known_issues(lines_of(root, KNOWN_ISSUES_DOC), rep)
+        check_profile_examples(lines_of(root, KNOWN_ISSUES_DOC),
+                               {p: _read(root, PROFILE_DIR + "/" + p + ".yaml") for p in profile_names}, rep)
+    notices = {doc: _read(root, doc) for doc in ("win/licenses/THIRD-PARTY.md", "NOTICE")}
+    check_plugin_notices(_read(root, "win/cmake/package.tsv"), notices["win/licenses/THIRD-PARTY.md"], rep)
+    check_ktq_versions(_read(root, KNOWN_ISSUES_DOC), notices, rep)
     check_reference(root, rep, fix_lines=a.fix_reference_lines)
+    check_size_caps(root, rep)
     if a.release:
         check_release_version(root, rep)
 
@@ -902,7 +1046,8 @@ def main():
         spec = importlib.util.spec_from_file_location("recommended_quants", rq_path)
         rq = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(rq)
-        _rows, problems = rq.readme_smokes(root)
+        rows, problems = rq.readme_smokes(root)
+        check_recommendations(_read(root, "win/PREVIEW.md"), rows, rep)
         for pr in problems:
             rep.err("README.md (%s)" % rq.SECTION.lstrip("# "), pr)
 

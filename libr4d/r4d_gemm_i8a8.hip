@@ -4,7 +4,7 @@
 //
 //   narrow   M <= 64 (decode and speculative verify). A wave's 16 weight rows against up to four
 //            16-token tiles, split-K over the caller's scratch (gemm_i8a8_nt_m16).
-//   K-par    M <= 16, a weight of few rows (gemm_i8_kpar_kernel, gemm_nt_q_multi).
+//   K-par    M <= 64, a weight of few rows (gemm_i8_kpar_kernel, gemm_nt_q_multi).
 //   prefill  any M. 128x128 tile, eight waves, each 2 weight tiles x 4 activation tiles; the
 //            weight from registers, the activation from LDS (gemm_i8a8_tiled and its row forms).
 //
@@ -2929,7 +2929,10 @@ extern "C" int r4d_rad_gemm_i8a8_multi(const RadArgs* a, RadStream stream) {
     static const char* const kN[kI8MultiMax]   = { "N0", "N1", "N2", "N3", "N4" };
     static const char* const kSrc[kI8MultiMax] = { "src0", "src1", "src2", "src3", "src4" };
     if (!a || !a->t) return R4D_NO(RAD_E_INVAL);
-    if (r4d_geti_or(a, "group", 0) != (long long)kBlock) return R4D_NO(RAD_E_SHAPE);
+    const long long group = r4d_geti_or(a, "group", 0);
+    if (group != (long long)kBlock && group != (long long)R4D_I8_GROUP_WIDE)
+        return R4D_NO(RAD_E_SHAPE);
+    const bool wide = (group == (long long)R4D_I8_GROUP_WIDE);
     I8KparSlices S{};
     long long M = -1, K = -1;
     uint32_t blocks = 0;
@@ -2971,24 +2974,57 @@ extern "C" int r4d_rad_gemm_i8a8_multi(const RadArgs* a, RadStream stream) {
         S.n = i + 1;
     }
     if (S.n == 0) return R4D_NO(RAD_E_SHAPE);
-    if (M < 1 || M > 16) return R4D_NO(RAD_E_SHAPE);
+    /* Lab's TP4 1214 V2 fused path serves up to four 16-row tiles (M <= 64) per launch.
+     * knt is the number of active tiles, so the device kernel gets the same geometry as
+     * gemm_i8a8_nt_m16's multi-tile dispatch. */
+    if (M < 1 || M > 64) return R4D_NO(RAD_E_SHAPE);
+    const uint32_t knt = (uint32_t)((M + 15) / 16);
+    const long long grp = wide ? (long long)R4D_I8_GROUP_WIDE : (long long)kBlock;
+    if (K % grp) return R4D_NO(RAD_E_SHAPE);
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     const uint32_t ngrp = (uint32_t)(K / (long long)kBlock);
     int rc = RAD_OK;
-#define R4D_I8M_E(kw_, sg_, ch_, gr_)                                                          \
-    rc = R4D_EMIT(stream, (gemm_i8_kpar_multi_kernel<kw_, kBlock, 1u, sg_, ch_>),              \
+#define R4D_I8M_E(kw_, sb_, nt_, sg_, ch_, gr_)                                                \
+    rc = R4D_EMIT(stream, (gemm_i8_kpar_multi_kernel<kw_, sb_, nt_, sg_, ch_>),                \
                   gr_, dim3((kw_) * kWave), 0, S, (uint32_t)K, (uint32_t)M)
-#define R4D_I8M(kw_, sg_) do {                                                                 \
+#define R4D_I8M_CH(kw_, sb_, nt_, sg_) do {                                                    \
     if (chain && r4d_chain_rows_ok(M))                                                         \
-        R4D_I8M_E(kw_, sg_, r4dchain, dim3(blocks));                                           \
+        R4D_I8M_E(kw_, sb_, nt_, sg_, r4dchain, dim3(blocks));                                 \
     else                                                                                       \
-        R4D_I8M_E(kw_, sg_, R4dUnchained, dim3(r4d_cliff_rows(blocks, 1u, kw_)));              \
+        R4D_I8M_E(kw_, sb_, nt_, sg_, R4dUnchained, dim3(r4d_cliff_rows(blocks, 1u, kw_)));    \
 } while (0)
-    if (ngrp == 6u)      R4D_I8M(6u, true);
-    else if (ngrp >= 4u) R4D_I8M(4u, false);
-    else if (ngrp >= 2u) R4D_I8M(2u, false);
-    else                 R4D_I8M(1u, false);
-#undef R4D_I8M
+#define R4D_I8M_NT(kw_, sb_, sg_)                                                             \
+    do { if (knt == 2u)      R4D_I8M_CH(kw_, sb_, 2u, sg_);                                    \
+         else if (knt == 3u) R4D_I8M_CH(kw_, sb_, 3u, sg_);                                    \
+         else if (knt == 4u) R4D_I8M_CH(kw_, sb_, 4u, sg_);                                    \
+         else                R4D_I8M_CH(kw_, sb_, 1u, sg_); } while (0)
+#define R4D_I8M_KW(sb_)                                                                       \
+    do { if (ngrp >= 4u)      R4D_I8M_NT(4u, sb_, false);                                      \
+         else if (ngrp >= 2u) R4D_I8M_NT(2u, sb_, false);                                      \
+         else                 R4D_I8M_NT(1u, sb_, false); } while (0)
+    if (M > 16) {
+        static std::once_flag multi64_once;
+        std::call_once(multi64_once, [&] {
+            std::fprintf(stderr, "[r4d] gemm_i8a8_multi M<=64 active (group %lld, M=%lld, ngrp=%u)\n",
+                         group, M, ngrp);
+        });
+    }
+    if (knt == 1u) {
+        /* Preserve the existing M <= 16 wave ordering and single-tile launch exactly.
+         * (Only the new group-256 case was previously refused.) */
+        if (wide)             R4D_I8M_CH(4u, 256u, 1u, false);
+        else if (ngrp == 6u)  R4D_I8M_CH(6u, kBlock, 1u, true);
+        else if (ngrp >= 4u)  R4D_I8M_CH(4u, kBlock, 1u, false);
+        else if (ngrp >= 2u)  R4D_I8M_CH(2u, kBlock, 1u, false);
+        else                  R4D_I8M_CH(1u, kBlock, 1u, false);
+    } else if (wide)             R4D_I8M_KW(256u);
+    else if (ngrp == 6u)         R4D_I8M_NT(6u, kBlock, true);
+    else if (ngrp == 10u)        R4D_I8M_NT(5u, kBlock, false);
+    else if (ngrp == 4u)         R4D_I8M_NT(4u, kBlock, true);
+    else                         R4D_I8M_KW(kBlock);
+#undef R4D_I8M_KW
+#undef R4D_I8M_NT
+#undef R4D_I8M_CH
 #undef R4D_I8M_E
     return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_SHAPE;
 }

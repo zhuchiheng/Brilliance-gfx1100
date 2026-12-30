@@ -8,21 +8,48 @@ import tempfile
 import threading
 from contextlib import contextmanager
 
+from catalog import canonical_profile, canonical_profile_map
+
+
+def canonical_choice(choice):
+    """A saved model selection with its profile name in canonical form."""
+    if isinstance(choice, dict) and isinstance(choice.get("profile"), str):
+        name = canonical_profile(choice["profile"])
+        if name != choice["profile"]:
+            return {**choice, "profile": name}
+    return choice
+
 
 class UnsupportedSchema(ValueError):
     """A newer app owns this data. Leave the file intact."""
 
 
-def checked_path(root, *parts):
+def workspace_link(attrs):
+    """Reject redirects and unknown tags. Cloud Files placeholders preserve the path."""
+    if stat.S_ISLNK(attrs.st_mode):
+        return True
+    if not getattr(attrs, "st_file_attributes", 0) & 0x400:
+        return False
+    # IO_REPARSE_TAG_CLOUD and CLOUD_1 through CLOUD_F.
+    return not ((stat.S_ISDIR(attrs.st_mode) or stat.S_ISREG(attrs.st_mode))
+                and getattr(attrs, "st_reparse_tag", 0) & 0xFFFF0FFF == 0x9000001A)
+
+
+def checked_path(root, *parts, cloud_workspace=None):
     """Check every existing component, including the configured root."""
     root = root.absolute()
     path = root.joinpath(*parts)
     if not path.is_relative_to(root) or path.resolve() != path:
         raise ValueError("Private Goose data contains a linked path.")
+    workspace_path = cloud_workspace is not None and root.is_relative_to(cloud_workspace.absolute())
     for item in (path, *path.parents):
         try:
             attrs = item.lstat()
         except FileNotFoundError:
+            continue
+        # Only explicit workspace operations can traverse a synced folder.
+        # App-owned configuration, global Memory and databases stay strict.
+        if workspace_path and not workspace_link(attrs):
             continue
         if stat.S_ISLNK(attrs.st_mode) or getattr(attrs, "st_file_attributes", 0) & 0x400:
             raise ValueError("Private Goose data contains a reparse point.")
@@ -106,7 +133,18 @@ class UserData:
             data = load_json(path, defaults)
             if "recent" in defaults and not isinstance(data.get("recent"), list):
                 raise ValueError("Invalid recent selections.")
-            return {**defaults, **data}
+            data = {**defaults, **data}
+            if name == "models":
+                data["selected"] = canonical_choice(data.get("selected"))
+                recent = []
+                for item in data["recent"]:
+                    item = canonical_choice(item)
+                    if item not in recent:
+                        recent.append(item)
+                data["recent"] = recent
+                if isinstance(data.get("settings"), dict):
+                    data["settings"] = canonical_profile_map(data["settings"])
+            return data
         except UnsupportedSchema:
             raise
         except ValueError:
@@ -189,13 +227,19 @@ class UserData:
                 return True
 
     LOAD_KEYS = {"buses": str, "context": (int, type(None)), "parallel": (int, type(None)), "drafting": str}
+    SWA_KV_KEY = "swa_kv"
 
     def load_settings(self):
-        """Each profile's last Advanced load settings and GPU buses, checked; damaged entries are dropped."""
+        """Each profile's last Advanced load settings and GPU buses, checked; damaged entries are dropped.
+        Old saved entries without `swa_kv` are accepted; the key is returned only when it is True.
+        """
         saved = self.read()["models"].get("settings")
         result = {}
         for profile, value in (saved.items() if isinstance(saved, dict) else ()):
-            if (isinstance(profile, str) and isinstance(value, dict) and value.keys() == self.LOAD_KEYS.keys()
+            if not isinstance(profile, str) or not isinstance(value, dict):
+                continue
+            keys = self.LOAD_KEYS.keys() | ({self.SWA_KV_KEY} if value.get(self.SWA_KV_KEY) is True else set())
+            if (value.keys() == keys
                     and all(type(value[k]) in (t if isinstance(t, tuple) else (t,)) for k, t in self.LOAD_KEYS.items())
                     and value["drafting"] in ("default", "off")):
                 result[profile] = value
@@ -203,18 +247,22 @@ class UserData:
 
     def remember_load(self, choice, settings):
         """The model selection and that profile's load settings, in one write. Keeps the 64 most recent."""
+        profile = canonical_profile(choice["profile"])
+        choice = {**choice, "profile": profile}
         with disk_lock(self.folder):
             value = self.load("models")
             recent = [item for item in value["recent"] if item != choice]
             value["selected"] = choice
             value["recent"] = [choice, *recent][:10]
-            saved = value.get("settings") if isinstance(value.get("settings"), dict) else {}
-            saved.pop(choice["profile"], None)
-            saved[choice["profile"]] = settings
+            saved = canonical_profile_map(value.get("settings"))
+            saved.pop(profile, None)
+            saved[profile] = settings
             value["settings"] = dict(list(saved.items())[-64:])
             store_json(self.folder / "models.json", value)
 
     def remember(self, name, choice):
+        if name == "models":
+            choice = canonical_choice(choice)
         with disk_lock(self.folder):
             value = self.load(name)
             recent = [item for item in value["recent"] if item != choice]

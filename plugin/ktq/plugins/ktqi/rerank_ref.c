@@ -62,6 +62,15 @@ static int better(float va, int32_t ia, int64_t ca, float vb, int32_t ib, int64_
 int ktqi_rerank_ref(const uint16_t* x, int64_t x_pitch, int x_f16, const uint32_t* record, const uint16_t* suh,
                      const uint16_t* svh, const int32_t* idx_in, int32_t* idx, float* val, float* pairs, int64_t M,
                      int64_t R, int64_t N, int64_t K, int64_t voff, int m, int cb, int r16) {
+    return ktqi_rerank_ref_own(x, x_pitch, x_f16, record, suh, svh, idx_in, idx, val, pairs,
+                               M, R, N, K, voff, voff, N, m, cb, r16);
+}
+
+int ktqi_rerank_ref_own(const uint16_t* x, int64_t x_pitch, int x_f16, const uint32_t* record, const uint16_t* suh,
+                     const uint16_t* svh, const int32_t* idx_in, int32_t* idx, float* val, float* pairs, int64_t M,
+                     int64_t R, int64_t N, int64_t K, int64_t voff, int64_t own_off, int64_t own_n, int m, int cb, int r16) {
+    if (voff < 0 || own_off < voff || own_n <= 0 || N <= 0 || own_off - voff >= N ||
+        own_n > N - (own_off - voff)) return -1;
     if (!x || !record || !suh || !svh || !idx_in || !idx || !val || M < 0 || R < 1 || R > KTQI_RERANK_MAX_R ||
         N < 128 || N % 128 || K < 128 || K % 128 || !ktqi_rate_ok(m) || cb != KTQI_CB_MAD)
         return -1;
@@ -83,7 +92,7 @@ int ktqi_rerank_ref(const uint16_t* x, int64_t x_pitch, int x_f16, const uint32_
         for (int64_t r = 0; r < R; ++r) {
             const int64_t g = idx_in[mi * R + r], local = g - voff;
             id[r] = (int32_t)g;
-            ok[r] = g >= 0 && local >= 0 && local < N;
+            ok[r] = g >= own_off && g - own_off < own_n;
             sc[r] = -INFINITY;
             if (!ok[r]) continue;
             const int64_t s = ktqi_rerank_row(local, N, r16), b = s / 128;

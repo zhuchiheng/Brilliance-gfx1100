@@ -27,15 +27,18 @@
 extern bool g_fake_device;
 extern const void* g_fake_copy_fail_dst;
 extern int g_fake_stream_syncs;
+extern int (*g_fake_event_query_fn)(RadEvent);
 #else
 #ifdef SCHED_FAKES_IMPL
 bool g_fake_device = false;
 const void* g_fake_copy_fail_dst = nullptr;
 int g_fake_stream_syncs = 0;
+int (*g_fake_event_query_fn)(RadEvent) = nullptr;
 #else
 static bool g_fake_device = false;
 static const void* g_fake_copy_fail_dst = nullptr;
 static int g_fake_stream_syncs = 0;
+static int (*g_fake_event_query_fn)(RadEvent) = nullptr;
 #endif
 
 /* ================================================================== the device fakes */
@@ -119,6 +122,9 @@ __attribute__((weak)) int  rad_event_create_local(RadEvent* e) { *e = &g_fake_ev
 __attribute__((weak)) int  rad_event_create_as(RadEvent* e, unsigned) { *e = &g_fake_event; return RAD_OK; }
 __attribute__((weak)) void rad_event_destroy(RadEvent) {}
 __attribute__((weak)) int  rad_event_record(RadEvent, RadStream) { return RAD_OK; }
+__attribute__((weak)) int  rad_event_query(RadEvent e) {
+    return g_fake_event_query_fn ? g_fake_event_query_fn(e) : 1;
+}
 __attribute__((weak)) int  rad_event_sync(RadEvent) { return RAD_OK; }
 /* Brilliance (0.4.0): calls the 0.4.0 code added in objects this binary links -- the step upload's
  * error report (batch.cpp: rad_dev_last_error), the idle lent-slot fill's gate (mover.cpp:
@@ -500,6 +506,8 @@ struct FakePC : IPrefixCache {
     int64_t drafter_floor = -1;  /* set_drafter_floor's last value, -1 never called */
     int32_t next_slot = 0;
     int32_t reserved = 0;
+    mutable size_t restore_holds = 0;
+    size_t save_holds = 0;
     int64_t evicted = 0, ckpt_evicted = 0;
     int64_t held = 0;            /* what the cache would report holding now */
     int64_t interval = 256;
@@ -614,6 +622,7 @@ struct FakePC : IPrefixCache {
                         if ((int64_t)b.size() > a / 16) b.resize((size_t)(a / 16));
             }
         }
+        if (out && h.checkpoint_slot >= 0) ++restore_holds;
         return h;
     }
     /* What probe() (the throughput policy's queue score) reports per request id: the attention
@@ -709,19 +718,33 @@ struct FakePC : IPrefixCache {
     int64_t begin_step_calls = 0;
     int64_t reset_calls = 0;
     int64_t begin_steps_at_reset = -1;
-    void begin_step() override { ++begin_step_calls; }
+    void step_holds(size_t* handed, size_t* saves) const override {
+        if (handed) *handed = restore_holds;
+        if (saves) *saves = save_holds;
+    }
+    void begin_step_keep(size_t handed, size_t saves) override {
+        ++begin_step_calls;
+        restore_holds = std::min(restore_holds, handed);
+        save_holds = std::min(save_holds, saves);
+    }
+    void begin_step() override { begin_step_keep(0, 0); }
     int64_t reset() override {
         ++reset_calls;
         begin_steps_at_reset = begin_step_calls;
         return 0;
     }
-    void commit_checkpoint(const Request&, int64_t pos) override { committed.push_back(pos); }
+    void commit_checkpoint(const Request&, int64_t pos) override {
+        if (save_holds) --save_holds;
+        committed.push_back(pos);
+    }
     std::vector<std::pair<uint64_t, int64_t>> aborted_checkpoints;
     void abort_checkpoint(const Request& req, int64_t pos) override {
+        if (save_holds) --save_holds;
         aborted_checkpoints.emplace_back(req.id, pos);
     }
     int reserve_checkpoint(const Request&, int64_t, int32_t* slot_out) override {
         ++reserved;
+        ++save_holds;
         *slot_out = next_slot++;
         return RAD_OK;
     }

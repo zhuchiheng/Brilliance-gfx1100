@@ -25,7 +25,7 @@ typedef struct KtqiRerankCall {
     float*          val;       /* [M][val_pitch] */
     float*          pairs;     /* [M][R][2] or null */
     int64_t         x_pitch, in_pitch, idx_pitch, val_pitch;
-    int64_t         M, R, N, K, voff;
+    int64_t         M, R, N, K, voff, own_off, own_n;
     int32_t         m, cb, r16, x_f16, chain;
 } KtqiRerankCall;
 
@@ -39,6 +39,9 @@ int ktqi_rerank_rotate_rows(const KtqiRerankCall* c, uint16_t* out, void* stream
 int ktqi_rerank_ref(const uint16_t* x, int64_t x_pitch, int x_f16, const uint32_t* record, const uint16_t* suh,
                      const uint16_t* svh, const int32_t* idx_in, int32_t* idx, float* val, float* pairs, int64_t M,
                      int64_t R, int64_t N, int64_t K, int64_t voff, int m, int cb, int r16);
+int ktqi_rerank_ref_own(const uint16_t* x, int64_t x_pitch, int x_f16, const uint32_t* record, const uint16_t* suh,
+                     const uint16_t* svh, const int32_t* idx_in, int32_t* idx, float* val, float* pairs, int64_t M,
+                     int64_t R, int64_t N, int64_t K, int64_t voff, int64_t own_off, int64_t own_n, int m, int cb, int r16);
 /* The ref's first stage alone: row x's rotated f16 activation, xr[K] (fp16 bits). */
 void ktqi_rerank_ref_rotate(const uint16_t* x, int x_f16, const uint16_t* suh, int64_t K, uint16_t* xr);
 

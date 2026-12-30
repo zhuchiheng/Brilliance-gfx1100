@@ -36,5 +36,5 @@ models:
     draft-depth: adaptive
     draft-depth-lawless: 3
     draft-depth-stop: 0.65
-    deterministic: true
+    deterministic: false
     weight-prefetch: off
