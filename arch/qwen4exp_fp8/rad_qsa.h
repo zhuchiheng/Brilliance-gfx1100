@@ -19,6 +19,7 @@
 #include <arch/rad_linear.h>
 
 #include <atomic>
+#include <string>
 
 namespace rad {
 namespace arch {
@@ -620,6 +621,76 @@ inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
                                  "score[%.4g %.4g %.4g %.4g]\n", layer,
                          hnc[0], hns[0], hsu[0], hsel[0], hsel[1], hsel[2], hsel[3],
                          hsc[0], hsc[1], hsc[2], hsc[3]);
+        }
+    }
+
+    /* RADIANCE_QSA_SDUMP=<dir>: the score-interpretation dump for the DSA exact-rerank study.
+     * Appends one record per chosen (layer, step) with the last query row of the step: the
+     * query row's raw bf16 values (heads x n), the live prefix of its score row (f32, the
+     * same bytes qsa_select ranks), nc, nsel, sequ, the position and the first selection
+     * entry. RADIANCE_QSA_SDUMP_LAYERS is a comma list (default 3,35); RADIANCE_QSA_SDUMP_AT
+     * is a comma list of position starts (default: every step). Off unless the dir is set.
+     * Synchronises the stream for each record. */
+    {
+        const char* sdir = std::getenv("RADIANCE_QSA_SDUMP");
+        if (sdir && *sdir) {
+            static const char* slayers = std::getenv("RADIANCE_QSA_SDUMP_LAYERS");
+            static const char* sat     = std::getenv("RADIANCE_QSA_SDUMP_AT");
+            auto in_list = [](const char* list, int64_t v) {
+                if (!list || !*list) return false;
+                for (const char* p = list; *p; ) {
+                    char* e = nullptr;
+                    const long long x = std::strtoll(p, &e, 10);
+                    if (e == p) break;
+                    if ((int64_t)x == v) return true;
+                    p = (*e == ',') ? e + 1 : e;
+                }
+                return false;
+            };
+            const int64_t prow = T - 1;
+            int32_t ppos = 0;
+            rad_stream_sync(rad_stream(c_));
+            rad_memcpy_async(&ppos, batch->positions + prow, 4, rad_stream(c_));
+            rad_stream_sync(rad_stream(c_));
+            const bool want_layer = (slayers && *slayers) ? in_list(slayers, layer)
+                                                          : (layer == 3 || layer == 35);
+            bool want_pos = true;
+            if (sat && *sat) {
+                want_pos = false;
+                for (const char* p = sat; *p; ) {
+                    char* e = nullptr;
+                    const long long x = std::strtoll(p, &e, 10);
+                    if (e == p) break;
+                    if ((int64_t)ppos >= (int64_t)x && (int64_t)ppos < (int64_t)x + T) want_pos = true;
+                    p = (*e == ',') ? e + 1 : e;
+                }
+            }
+            if (want_layer && want_pos) {
+                rad_stream_sync(rad_stream(c_));
+                const int64_t qbytes = qw * 2;        /* bf16 */
+                std::vector<unsigned char> qbuf((size_t)qbytes);
+                std::vector<float> sc((size_t)live);
+                int32_t hmeta[4] = { -1, -1, -1, -1 };
+                rad_memcpy_async(qbuf.data(), (const char*)rad_buf_ptr(c_, w.q) + prow * qbytes,
+                                 (size_t)qbytes, rad_stream(c_));
+                rad_memcpy_async(sc.data(), (const char*)rad_buf_ptr(c_, w.score) + prow * c.max_blocks * 4,
+                                 (size_t)live * 4, rad_stream(c_));
+                rad_memcpy_async(hmeta, rad_buf_ptr(c_, w.nc), 4, rad_stream(c_));
+                rad_memcpy_async(hmeta + 1, rad_buf_ptr(c_, w.nsel), 4, rad_stream(c_));
+                rad_memcpy_async(hmeta + 2, rad_buf_ptr(c_, w.sequ), 4, rad_stream(c_));
+                rad_memcpy_async(hmeta + 3, rad_buf_ptr(c_, w.sel), 4, rad_stream(c_));
+                rad_stream_sync(rad_stream(c_));
+                const std::string path = std::string(sdir) + "/qsa_sdump_L" + std::to_string(layer) + ".bin";
+                if (FILE* f = std::fopen(path.c_str(), "ab")) {
+                    const int32_t hdr[10] = { layer, (int32_t)T, (int32_t)prow, ppos,
+                                              (int32_t)live, hmeta[0], hmeta[1], hmeta[2],
+                                              hmeta[3], (int32_t)c.max_blocks };
+                    std::fwrite(hdr, 4, 10, f);
+                    std::fwrite(qbuf.data(), 1, (size_t)qbytes, f);
+                    std::fwrite(sc.data(), 4, (size_t)live, f);
+                    std::fclose(f);
+                }
+            }
         }
     }
 }
