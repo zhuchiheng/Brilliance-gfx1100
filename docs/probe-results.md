@@ -24384,3 +24384,25 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 - 现场：finally 09:32:20 恢复生产 8099（PID 29876，09:32:06 起，chain7 默认 lawless=7），/health ok；8098 无残留；qwen4-unc.dflash2.yaml 与 start-radiance-qwen4.bat 未改。
 - 日志：`lawless-sweep-1230.log` + `lawless-{7,6,5,4,3}-r{1,2}.log`。
 - 下一步：(1) 短 prompt 对照（exp77 的 6 条 DSH prompt，1500 gen，lawless 4 vs 7）看高接受场景的代价；(2) 若短 prompt 负 → 只在长上下文/低接受时用（代码：按上下文长度或在线接受率设 lawless）或放弃；(3) 查 N=6 崩塌机制。
+
+## §460 2026-12-30 09:45 短 prompt 对照：lawless=4 在 6 条 DSH prompt 上几何平均 0.88×（−12%，4/12 胜）— 收益强依赖 prompt，静态 4 不生产化
+
+**触发**：§459 的 400K chain7 上 lawless=4 +3.2%/+5.5%，但 400K 是低接受（acc 36.4%）场景。DSH 短 prompt（输入几十~几百 token，§428/§433 的日常 workload）接受率高，若 lawless=4 只在低接受时赢，则不能直接改生产。
+
+**协议**（`lawless-short-ab-1230.ps1`，09:40:32–09:45:34，8098，`qwen4-unc.lawless-400k.yaml` = dflash2.yaml 仅 port→8098，`start-lawless-400k.bat` 的 `__LAWLESS_LINE__` 注入 `set RADIANCE_DF2_LAWLESS=4` 或注释掉即默认 7）：§433 的 6 条 exp77 DSH prompt 原样回放（`_dsh_replay_prompts.json`，**1500 gen tokens，temperature 0，ignore_eos**），2 轮、臂序交替（r1 law4→law7，r2 law7→law4），每臂各 prompt 一个请求。结果 json `lawless-short-{law4,law7}-r{1,2}.json`，分析 `lawless-short-analyze.py`。
+
+| prompt（hash8） | r1 law4 / law7 = ratio | r2 law4 / law7 = ratio | 两轮 geo | law7 acc → law4 acc | law7 tok/step → law4 tok/step |
+|---|---:|---:|---:|---:|---:|
+| zh-mixed 98f6933e | 244.6/201.0 = 1.217 | 247.5/218.3 = 1.134 | **1.174** | .347 → .576 | 3.39 → 3.80 |
+| zh-code ec106ab9 | 172.8/177.4 = 0.974 | 174.7/195.9 = 0.892 | 0.932 | .294 → .418 | 3.04 → 2.68 |
+| en daa422a9 | 245.3/470.5 = 0.521 | 246.6/474.0 = 0.520 | **0.521** | .873 → .597 | 7.11 → 3.70 |
+| en2 2c62f8f9 | 227.0/373.2 = 0.608 | 227.8/381.2 = 0.598 | 0.603 | .707 → .554 | 5.95 → 3.46 |
+| zh-code2 ec106ab9 | 279.4/164.4 = 1.699 | 282.5/182.2 = 1.550 | **1.623** | .263 → .672 | 2.82 → 4.21 |
+| zh-long ec106ab9 | 264.6/313.2 = 0.845 | 264.9/323.2 = 0.819 | 0.832 | .588 → .636 | 4.93 → 3.86 |
+
+- **round1 geomean(law4/law7) = 0.902，胜 2/6；round2 = 0.858，胜 2/6；12 对合计 0.880，胜 4/12。** → lawless=4 短 prompt 整体 −12%，不是生产可用的默认。
+- 方向清楚：**高接受的 prompt（en .873、en2 .707、zh-long .588）law4 大负**（每步从 7/6/4.9 掉到 3.7/3.5/3.9 tok）；**低接受的（zh-mixed .347、zh-code2 .263）law4 大正**（tok/step 3.39→3.80、2.82→4.21）。zh-code .294 略负（−7%）。与 §459 的 400K（.364）一致：低接受 → 少验几行省钱/反而多接受。
+- 只有 law4 收益的两种情况正好对应 §459：裁掉位置 5–7 后 acc 上升（zh-code2 .263→.672、zh-mixed .347→.576、400K .364→.471），tok/step 不降或升；高接受 prompt 裁掉后 acc 反降（en .873→.597、en2 .707→.554、zh-long .588→.636）→ 深层 draft 是被接受的主力。
+- **hash**：每个 prompt 的 4 个 run 只有 2 个不同 hash（law4 两轮一致、law7 两轮一致）→ 改 lawless 深度会改输出文本（与 §82 3→7 一样）。greedy 下 verify 精确，但 verify 行数变化改变 kernel/shape → 数值差 → 近似并列 argmax 翻转（推测；与 §457 E2 的机制同类）。
+- **结论**：静态 lawless=4 不是赢家；但存在「按接受率切换 4/7」的空间：观察到的高接受（≥.59）→ 7，低接受（≤.36）→ 4 的边界在 .4–.6 之间。下一步可试 **接受率自适应 lawless**（在 block_depth_decide 里按上周期的实际接受量选 cap）或按上下文长度（但 DSH 日常是 30–60K，接受高，不能用上下文长度）。暂不改生产。
+- 现场：finally 09:45:34 生产 8099 up（PID 未知此时点；/health ok），8098 无残留，dflash2.yaml / start-radiance-qwen4.bat 未改。日志 `lawless-short-ab-1230.log`。
