@@ -321,15 +321,6 @@ rad_simd_level_objects(r3dh_hsimd ${CMAKE_CURRENT_SOURCE_DIR}/r3dh_hsimd_kernels
 list(APPEND R3D_DECLARATION ${R3DH_HSIMD_OBJS})
 list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_logits_vocab.hip")
 
-# libr3d's own host SIMD implementation for the IQR relayout's trellis transpose, compiled for
-# each CPU instruction level and dispatched at runtime.
-include(${CMAKE_CURRENT_LIST_DIR}/../cmake/RadSimdLevels.cmake)
-rad_simd_level_objects(r3dh_hsimd_libr3d
-                       ${CMAKE_CURRENT_SOURCE_DIR}/r3dh_hsimd_kernels.cpp
-                       R3DH_HSIMD_OBJS DEFINE R3DH_HSIMD_LEVEL
-                       INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
-list(APPEND R3D_DECLARATION r3dh_hsimd.cpp ${R3DH_HSIMD_OBJS})
-
 rad_add_plugin(libr3d kernels
   SOURCES     ${R3D_DECLARATION}
   HIP_SOURCES ${R3D_SRC}

@@ -667,6 +667,11 @@ foreach(t ${RAD_TESTS})
     # tokenizers are too large).
     target_compile_definitions(${n} PRIVATE
       RAD_GBNF_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/data/chat")
+  elseif(n STREQUAL "pred_draft_test")
+    # Standalone sched test: includes "suffix.h" (core/sched) as in its header comment.
+    add_executable(${n} ${t})
+    target_link_libraries(${n} PRIVATE ${RAD_TEST_CORE})
+    target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/core/sched)
   else()
     add_executable(${n} ${t})
     target_link_libraries(${n} PRIVATE ${RAD_TEST_CORE})
