@@ -24339,3 +24339,26 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 - 今后任何碰 union prefill 数值的改动，判据须加 exp29 acceptance 门（draft_n/acc_n 逐字段不变，或前后各一发 exp29）；det-check/logprobs 对这类改动不够。
 - 这也给 §428「快慢态 ±20–30%」一个可能来源：acceptance 是轨迹函数，对 1e−5 级的数值扰动敏感。同轮同 build 才会一致（这解释为什么 5 发 intra-build 完全稳定、build 间可以差 12pp）。
 - 资产：上面 4 个 exp29 日志；构建产物为 main + E2 回滚的 libr3d.dll（08:37 前后重建）。
+
+## §458 2026-12-30 09:05 §453–§456 的 WETAP c6 正向是 E2 态特有：E2 回滚后的 clean build 上 c6 vs c0 = 206.1 vs 230.7（0.893×，轮胜 0/4）— c6 判负，深度再分配方向不成立
+
+**触发**：§457 判定 §441–§456 的所有 400K 数都带 E2，§453/§454 的 depth-reallocation 正向（c6 = 196.1 vs c0 = 183.3，+7.0%，轮胜 5/7）必须在回滚 build 上复测才可信。
+
+**协议**（`chain-c6-e2rev-1230.ps1`，08:50:38–09:04:42，8098，tree9@1.5，400K pinned exp29，128 gen，3 runs/arm）：4 轮 × 2 臂，首 slot 严格交替 `(c6,c0)/(c0,c6)/(c6,c0)/(c0,c6)`；每臂 StopEngine → TrimHost → tree-400k.yaml n_spec 9 → start-treetemp-400k.bat 注入 `RADIANCE_QWEN4_TREE_CHAIN=<c>` → 起引擎 → exp29。构建 = main **bc5e03d9**（E2 回滚后，libr3d.dll 08:38:07）。预登记判据：c6 SURVIVES iff median(c6) ≥ 1.03×median(c0) 且轮胜 ≥ 3/4。
+
+| round（首 slot） | c0 | c6 | c6/c0 |
+|---|---:|---:|---:|
+| q1（c6 先） | 214.3 | 184.3 | 0.860 |
+| q2（c0 先） | 230.7 | 206.1 | 0.893 |
+| q3（c6 先） | 227.9 | 207.4 | 0.910 |
+| q4（c0 先） | 239.2 | 205.8 | 0.860 |
+| 4 轮（脚本 median） | **230.7** | **206.1** | **0.893** |
+
+- 逐发（c0 的 MEDIAN-run 取值）：214.3（288/95，acc 33.0%，4.00 tok/step，18.67 ms）、230.7（279/99，35.5%，4.13，17.90）、227.9（288/95，33.0%，4.00，17.55）、239.2（270/97，34.4%，4.13，17.26）。
+- 逐发（c6）：184.3（342/92，26.9%，3.37，18.28；该轮 run1 145.7 为离群）、206.1（306/96，31.4%，3.76，18.27）、207.4（306/98，32.0%，3.76，18.15）、205.8（315/96，30.5%，3.66，17.77）。
+- **判决**：c6 WORSE（0/4 轮胜，ratio 0.893，远低于 1.03 门槛）→ §453/§454 的「c6 深度再分配 +7.0%」是 **E2 回归的副产品**：E2 把普通 best-first 的接受率打低（c0 22–33%、tok/step 2.98–4.00），强迫前 6 个节点走深链才相对占优。clean build 上 best-first 的接受率回到 33–35.5%（tok/step 4.00–4.13），c6 反而全面低一档。
+- §455 的 depth_bonus（λ∈{0.1,0.2,0.3}，+0.6..+3.0%）只在 **E2 build + 固定 CHAIN=6** 下扫过；c6 前提不成立 → **c6 / depth_bonus 均不生产化**，`exp/wetag-20261229` 分支保持不 merge（作为 E2 态记录）。§456 全形态判负不受影响。
+- **副产物（重要）**：clean build 的 **tree9@1.5 400K 基线 = 230.7（4 轮：214–239）**，比 §417 的 tree9@1.5 208.6 高，也比同日 chain7 195.7 高约 18%（非同轮隔时比对，注意快慢态）。→ 400K 长上下文 tree 仍明显快于 chain7；§428 的日常短 prompt（168–484 tok 输入）tree 负是 workload 依赖，两者不矛盾。
+- 现场：finally 09:04:42 恢复生产 8099（PID 28400，09:04:27 起）；yaml/bat 已写回原文（tree-400k.yaml n_spec 15 / TEMP 1.25 / 无 CHAIN 行；生产 dflash2.yaml num-speculative-tokens 7 / draft-depth adaptive / draft-suffix on / 无 TREE env）；/health ok；8098 无残留。
+- 日志：`chain-c6-e2rev-1230.log` + `c6rev-{c0,c6}-q{1..4}.log`。
+- 教训：acceptance / tok-per-step 是 **prefill 数值 + build** 的函数；跨 build 的绝对值不可比，换 build 后旧的形状类结论必须重测。同 build 同轮成对才是对照。
