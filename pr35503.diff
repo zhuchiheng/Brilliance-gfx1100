@@ -1,0 +1,298 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index ed4c98a81979..ef2825986d3f 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4390,6 +4390,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.speculative.draft.p_min = std::stof(value);
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
++    add_opt(common_arg(
++        {"--spec-draft-full-block"},
++        "keep the trained full draft block geometry for DFlash2 draft models and truncate only the returned draft prefix to --spec-draft-n-max (default: false)",
++        [](common_params & params) {
++            params.speculative.draft.full_block = true;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_FULL_BLOCK"));
+     add_opt(common_arg(
+         {"--spec-draft-backend-sampling"},
+         {"--no-spec-draft-backend-sampling"},
+diff --git a/common/common.h b/common/common.h
+index dc1710e03557..3cafeed7e5db 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -358,6 +358,8 @@ struct common_params_speculative_draft {
+ 
+     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
+ 
++    bool full_block = false; // DFlash2: keep the trained full draft block geometry and truncate only the returned prefix (default: off)
++
+     common_params_model mparams;
+ 
+     llama_context * ctx_tgt = nullptr;
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 478a4bcd9031..2a6a5a0e03fd 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -173,6 +173,27 @@ bool common_speculative_are_compatible(
+ 
+ using common_speculative_draft_params_vec = std::vector<common_speculative_draft_params>;
+ 
++common_speculative_draft_geometry common_speculative_draft_dflash2_geometry(
++        bool full_block, int32_t n_max, int32_t block_size, int64_t pos0, int64_t n_ctx) {
++    if (!full_block) {
++        return { n_max + 1, n_max, true };
++    }
++    const int32_t n_verify = std::max(0, std::min(n_max, block_size - 1));
++    const bool fits = block_size > 0 && pos0 + (int64_t) block_size <= n_ctx;
++    return { block_size, n_verify, fits };
++}
++
++static bool common_speculative_type_is_dflash_family(common_speculative_type type) {
++    return type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
++           type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
++           type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
++           type == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
++}
++
++static bool common_speculative_type_supports_full_block(common_speculative_type type) {
++    return type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
++}
++
+ // state of an implementation of speculative decoding
+ //
+ // each implementation has a unique type and a state that is implementation-specific
+@@ -1002,6 +1023,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
+     int32_t     block_size    = 0;
+     llama_token mask_token_id = 0;
+ 
++    // DFlash2: keep the trained block geometry and truncate only the returned draft prefix (default: off)
++    bool use_full_block = false;
++
+     // block-internal attention
+     bool causal_attn = false;
+ 
+@@ -1070,6 +1094,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
+ 
+         mask_token_id = llama_vocab_mask(llama_model_get_vocab(model_dft));
+ 
++        use_full_block = this->params.full_block && common_speculative_type_supports_full_block(type);
++        if (this->params.full_block && !use_full_block) {
++            if (type == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) {
++                LOG_INF("%s: --spec-draft-full-block: draft-lilicorr already decodes the full draft block\n", __func__);
++            } else {
++                LOG_WRN("%s: --spec-draft-full-block is only supported by DFlash2 draft models; '%s' keeps its baseline block geometry\n",
++                        __func__, common_speculative_type_to_str(type).c_str());
++            }
++        }
++
+         LOG_INF("%s: adding speculative implementation '%s'\n", __func__, common_speculative_type_to_str(type).c_str());
+         LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min);
+         LOG_INF("%s: - block_size=%d, mask_token_id=%d, n_extract=%u\n", __func__,
+@@ -1706,6 +1740,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+             /* .dev_features     = */ true,
+             /* .nextn_masked     = */ false,
+         });
++        if (use_full_block) {
++            LOG_INF("%s: full-block draft geometry: block_size=%d, max returned prefix=%d\n",
++                    __func__, block_size, this->params.n_max);
++        }
+     }
+ 
+     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+@@ -1725,23 +1763,28 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+         // build one batch holding every drafting sequence's noise block into a single decode
+         // record where each block starts and its size
+         std::vector<int32_t> i_block_beg(n_seq, -1);
+-        std::vector<int32_t> n_block    (n_seq,  0);
++        std::vector<int32_t> n_verify   (n_seq,  0);
+ 
++        const int64_t n_ctx = (int64_t) llama_n_ctx_seq(ctx_dft);
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+             if (!dp.drafting) {
+                 continue;
+             }
+ 
++            const auto geometry = common_speculative_draft_dflash2_geometry(
++                    use_full_block, params.n_max, block_size, (int64_t) dp.pos0, n_ctx);
++            if (!geometry.fits || (use_full_block && geometry.n_verify_tokens <= 0)) {
++                continue;
++            }
++
+             common_sampler_reset(smpls[seq_id].get());
+ 
+             const int32_t n = (int32_t) dp.pos0;
+ 
+-            const int32_t n_draft = params.n_max;
+-            const int32_t n_block_tokens = n_draft + 1;
+             i_block_beg[seq_id] = batch.size();
+-            n_block    [seq_id] = n_block_tokens;
+-            for (int32_t i = 0; i < n_block_tokens; ++i) {
++            n_verify   [seq_id] = geometry.n_verify_tokens;
++            for (int32_t i = 0; i < geometry.n_block_tokens; ++i) {
+                 batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, false);
+             }
+         }
+@@ -1763,8 +1806,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+             }
+             auto & dp = dparams[seq_id];
+ 
+-            const int32_t beg            = i_block_beg[seq_id];
+-            const int32_t n_block_tokens = n_block[seq_id];
++            const int32_t beg             = i_block_beg[seq_id];
++            const int32_t n_verify_tokens = n_verify[seq_id];
+ 
+             auto & result = *dp.result;
+ 
+@@ -1787,7 +1830,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+             std::vector<int32_t> sorted_idx;
+ 
+             int32_t predecessor = 0;
+-            for (int32_t i = 1; i < n_block_tokens; ++i) {
++            for (int32_t i = 1; i <= n_verify_tokens; ++i) {
+                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+                 const int32_t top_k = selector_top_k;
+                 const float * scores = row + top_k + (size_t) predecessor * top_k;
+@@ -3419,6 +3462,16 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+ 
+     std::vector<std::unique_ptr<common_speculative_impl>> impls = {};
+ 
++    if (params.draft.full_block) {
++        for (const common_speculative_config & config : configs) {
++            if (!common_speculative_type_is_dflash_family(config.type)) {
++                LOG_WRN("%s: --spec-draft-full-block is only supported by DFlash2 draft models; '%s' keeps its baseline block geometry\n",
++                        __func__, common_speculative_type_to_str(config.type).c_str());
++                break;
++            }
++        }
++    }
++
+     for (const common_speculative_config & config : configs) {
+         switch (config.type) {
+             case COMMON_SPECULATIVE_TYPE_NONE:
+diff --git a/common/speculative.h b/common/speculative.h
+index 949114f35609..d593137d5e2d 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -46,6 +46,16 @@ struct common_speculative_output_limits {
+ common_speculative_output_limits common_speculative_get_output_limits(
+         int32_t n_batch, int32_t n_parallel, int32_t n_draft);
+ 
++struct common_speculative_draft_geometry {
++    int32_t n_block_tokens;  // tokens in one draft forward decode block
++    int32_t n_verify_tokens; // max returned draft prefix to verify
++    bool    fits;            // false when the full block does not fit in n_ctx at pos0
++};
++
++// DFlash2 draft block geometry at pos0; full_block keeps the trained block and truncates the returned prefix
++common_speculative_draft_geometry common_speculative_draft_dflash2_geometry(
++        bool full_block, int32_t n_max, int32_t block_size, int64_t pos0, int64_t n_ctx);
++
+ // return true if the target and draft models have compatible vocabs
+ bool common_speculative_are_compatible(const llama_model * model_tgt, const llama_model * model_dft);
+ 
+diff --git a/docs/speculative.md b/docs/speculative.md
+index 3cd77046dca2..731e4f31e5bb 100644
+--- a/docs/speculative.md
++++ b/docs/speculative.md
+@@ -99,6 +99,16 @@ llama-server -m target.gguf -md DFlash2.gguf \
+ 
+ `--spec-draft-p-min P` truncates the draft at the first step whose selector probability falls below `P`.
+ 
++By default, the draft forward block has `id_last` plus `--spec-draft-n-max` mask positions
++(`n_max + 1` rows). `--spec-draft-full-block` keeps the trained full block geometry
++(`dflash.block_size`) for the draft forward and selector lattice, then truncates only the returned
++draft prefix to the effective `--spec-draft-n-max` limit (or `--spec-draft-p-min`) before target
++verification. This keeps the draft predictions conditioned on the full trained block when requesting
++a shorter prefix, at the cost of running the full block forward each draft. Only DFlash2 draft models
++support it, whether selected with `draft-dflash` or `draft-dflash2`. `draft-lilicorr` already decodes
++the full block for its scorer; the remaining DFlash-family and non-block drafters keep their existing
++geometry and log a warning.
++
+ With `--spec-draft-sampling probabilistic`, the draft samples the path at the request's temperature
+ and the target verifies it by rejection sampling.
+ 
+@@ -319,6 +329,8 @@ Use exactly one of these options:
+ --spec-draft-p-min, --draft-p-min       P
+                                         minimum speculative decoding probability (greedy) (default: 0.00)
+                                         (env: LLAMA_ARG_SPEC_DRAFT_P_MIN)
++--spec-draft-full-block                 keep the trained full draft block geometry for DFlash2 draft models and truncate only the returned draft prefix to --spec-draft-n-max (default: false)
++                                        (env: LLAMA_ARG_SPEC_DRAFT_FULL_BLOCK)
+ --spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft  N
+                                         max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)
+                                         (env: LLAMA_ARG_N_GPU_LAYERS_DRAFT)
+diff --git a/tests/test-arg-parser.cpp b/tests/test-arg-parser.cpp
+index a7517364b52f..04620f7288bc 100644
+--- a/tests/test-arg-parser.cpp
++++ b/tests/test-arg-parser.cpp
+@@ -35,6 +35,38 @@ static void test(void) {
+             std::numeric_limits<int32_t>::max(),
+             std::numeric_limits<int32_t>::max());
+ 
++    {
++        auto g = common_speculative_draft_dflash2_geometry(false, 5, 16, 100, 10);
++        assert(g.n_block_tokens == 6);
++        assert(g.n_verify_tokens == 5);
++        assert(g.fits);
++
++        g = common_speculative_draft_dflash2_geometry(true, 5, 16, 100, 116);
++        assert(g.n_block_tokens == 16);
++        assert(g.n_verify_tokens == 5);
++        assert(g.fits);
++
++        g = common_speculative_draft_dflash2_geometry(true, 5, 16, 100, 115);
++        assert(g.n_block_tokens == 16);
++        assert(g.n_verify_tokens == 5);
++        assert(!g.fits);
++
++        g = common_speculative_draft_dflash2_geometry(true, 20, 16, 0, 16);
++        assert(g.n_block_tokens == 16);
++        assert(g.n_verify_tokens == 15);
++        assert(g.fits);
++
++        g = common_speculative_draft_dflash2_geometry(true, 0, 16, 0, 16);
++        assert(g.n_block_tokens == 16);
++        assert(g.n_verify_tokens == 0);
++        assert(g.fits);
++
++        g = common_speculative_draft_dflash2_geometry(true, 5, 0, 0, 16);
++        assert(g.n_block_tokens == 0);
++        assert(g.n_verify_tokens == 0);
++        assert(!g.fits);
++    }
++
+     {
+         common_params_speculative spec;
+         spec.synth_len = 3.4;
+@@ -301,6 +333,15 @@ static void test(void) {
+     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SPECULATIVE));
+     assert(params.speculative.draft.n_max == 123);
+ 
++    {
++        common_params full_block_params;
++        assert(!full_block_params.speculative.draft.full_block);
++
++        argv = {"binary_name", "-m", "model_file.gguf", "--spec-draft-full-block"};
++        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), full_block_params, LLAMA_EXAMPLE_SPECULATIVE));
++        assert(full_block_params.speculative.draft.full_block);
++    }
++
+     {
+         common_params synth_params;
+         argv = {"binary_name", "--spec-synth-len", "3.4"};
+@@ -454,6 +495,15 @@ static void test(void) {
+     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
+     assert(params.model.path == "overwritten.gguf");
+     assert(params.cpuparams.n_threads == 1010);
++
++    {
++        common_params full_block_env_params;
++        setenv("LLAMA_ARG_SPEC_DRAFT_FULL_BLOCK", "1", true);
++        argv = {"binary_name", "-m", "model_file.gguf"};
++        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), full_block_env_params, LLAMA_EXAMPLE_SPECULATIVE));
++        assert(full_block_env_params.speculative.draft.full_block);
++        unsetenv("LLAMA_ARG_SPEC_DRAFT_FULL_BLOCK");
++    }
+ #endif // _WIN32
+ 
+     printf("test-arg-parser: test download functions\n\n");
