@@ -24490,3 +24490,30 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
   - 为什么预期本就小：改动只省 MoE IQR decode 每 tile 的 2 个常量 ldg 与 st[64] 落寄存器；MoE 占 23.1%（prefill）/ 21.9%（decode）桶，K 维单元少、收益被延迟隐藏 → 不可测。
 - 第 5 轮其它判决：**llama.cpp fast11 的 qsa_select「五遍全局读→单遍 2.59×」前提错误** —— 2.13 `libgeneric/gen_qsa_select_bf16.hip` 480–739 已有 sampled bound（kSamp=2048、kSampMinN=6144、kSampCap=1920、`lds_kth` 下界 → 单遍 float4 收 kk>=lo → LDS 精确阈值）与 fallback 两遍；fast11 引的是旧/窄 kernel 注释 → **不立项**。ReTree（复用 verify 已打分兄弟分支）= N-A（生产 chain7 非 tree，tree 配置 §428 已判负）。PRO-KV（Pre-RoPE 去均值，质量门）未试。Pyroclast 整机实现（7900XTX native、无 chain7/400K）不可搬。DSA 粗选+精确 rerank（131K prefill +12%，研发级）暂缓。DFlash2 稠密权重量化要 GPTQ 校准（观察）。Strata #12090 仅 draft PR #12091（+1.5% decode）不追。HALO_NO_BF16_STRIDE_SPLIT 只影响 APU 路径（gfx1100 净 0）。llama.cpp 本体未核实（API 限额）。**结论：2.14 窗口对 gfx1100 无可上生产的新补丁；第 5 轮外部「免费午餐」挖尽。**
 - 现场恢复：`kernels\libr3d.dll` 拷回 `bin-backup-r5\libr3d.main.dll`（61091840 B，14:07）；`_sched-start.ps1 -Bat start-radiance-qwen4.bat -Port 8099 -Effort low` → radiance.exe PID 36068（15:50:33 起），`/v1/models` 200。禁用了遗留计划任务 `radiance-ab-kv300`（TimeTrigger 会在 23:59 自动起臂，会干扰 A/B）。
+
+## §466 2026-12-30 17:20 #1 自适应 tree 阈值扫描（chain7 vs tree9@1.5 × 10 档 × 2 轮）→ 无单调长度阈值：tree 仅 131K/262K 赢（+18.5%/+24%），400K −19%、32K −53%；2.13 合并丢的两处（rows 注册 / schema 互换）已修复并入 main
+
+- **2.13 合并修复（c7abfb34，merge 6b4368d4，已推 origin main）**：
+  1. `libr3d/r3d_rows.cpp` +66：补回 26de6eba 合并丢的本地 row 注册（rep2 decode/tree 的 4 条、h128 bf16kv 1 条、qsa work bkey tail 1 条）。缺它们时 tree 首跑报 `attn_paged_tree ... gqa == 6, have 8`。
+  2. `abi/rad_op_schemas.h`：合并把两条 entry 的 operand 表引用互换（flow_sampler 应 kRadSo_344、qsa_tree_table 应 kRadSo_343）。tree verify 首次 gen 第 98 步报 `op 'qsa_tree_table' {ratio=4 topk=512 blocks=516}: issued with 6 operands; the op's schema declares 16 (15 required...)` → `parameters do not satisfy the op schema` → 500。修正后全量 `ninja -j 12` 重编 1560 targets（该 header 被几乎全仓 include，约 19 分钟，build-schema-swap.log），exit 0。
+- **扫描（exp93）**：`exp93-tree-len-scan.ps1`（10 size × 2 轮 × 2 臂，round 1 = chain→tree，round 2 = tree→chain；exp29 协议 GenTokens=128 Runs=3 warm cache，tail=min(1200,max(100,size/5))；tree 臂 = tree yaml num-spec 9 + `start-treetemp-400k.bat` TEMP 1.5 TREE 1，port 8098；chain 臂 = 生产 qwen4-unc.yaml chain7，port 8099）。`exp93_summary.py` 汇总（默认前缀 `exp93-`，不要传 `exp93` 当 PREFIX，会拼成 exp93chain7-… 报 no data）。日志 `exp93-{chain7,tree9}-r{1,2}-s{size}.log`，驱动日志 `exp93-tree-len-scan.log`，pre 修复（rows 恢复但 schema 坏）结果在 `exp93-badschema/`。
+- **结果（每 size = 两轮 MEDIAN 的均值；ms/step 为两轮均值）**：
+
+| size | chain7 tok/s | tree9 tok/s | tree/chain | chain acc% | tree acc% | chain tok/step | tree tok/step | chain ms | tree ms |
+|---|---|---|---|---|---|---|---|---|---|
+| 300 | 286.1 | 301.0 | 1.052 | 50.2 | 41.2 | 4.41 | 4.74 | 15.43 | 15.75 |
+| 1000 | 254.7 | 241.2 | 0.947 | 41.7 | 30.4 | 3.76 | 3.76 | 14.78 | 15.61 |
+| 4000 | 373.1 | 285.9 | 0.766 | 77.1 | 45.3 | 5.82 | 4.92 | 15.60 | 17.25 |
+| 8000 | 254.0 | 254.1 | 1.000 | 45.7 | 35.1 | 3.88 | 4.13 | 15.27 | 16.25 |
+| 16000 | 164.7 | 161.6 | 0.982 | 23.1 | 24.9 | 2.56 | 3.16 | 15.55 | 19.56 |
+| 32000 | 257.1 | 121.2 | 0.471 | 47.8 | 14.5 | 4.00 | 2.33 | 15.56 | 19.21 |
+| 64000 | 214.6 | 208.0 | 0.969 | 34.8 | 27.6 | 3.28 | 3.46 | 15.30 | 16.65 |
+| 131072 | 144.7 | 171.3 | 1.185 | 19.0 | 24.2 | 2.25 | 3.17 | 15.52 | 18.55 |
+| 262144 | 152.0 | 188.4 | 1.240 | 21.6 | 28.2 | 2.42 | 3.44 | 15.89 | 18.41 |
+| 400000 | 199.7 | 161.7 | 0.809 | 38.5 | 21.9 | 3.20 | 2.98 | 16.03 | 18.42 |
+
+- 读法：tree 的 ms/step 在每个 size 都高于 chain（长上下文 18.4–19.6 vs 15.3–16.0，多 15–25% verify 成本）；tree 的 tok/step 只在 300 / 16000 / 64000 / 131072 / 262144 略高。**完整胜点只有 131072（+18.5%）与 262144（+24.0%）**；400000 −19.1%、32000 −52.9%、4000 −23.4%、1000 −5.3%；300 +5.2% 与 8000 0%（噪声内）。
+- 波动：tree 单轮极差很大（131K r1 147.1 vs r2 195.6；262K r1 215.6 vs r2 161.3；400K r1 162.0 / r2 161.3；单 run min/max 可达 113–245），chain 稳定（±1–2%）。acceptance 强依赖该 size 的 prompt（同 tail 1200，不同前缀位置 → 不同接受率）：chain 14.5–77.1%，tree 14.5–45.3%。全表每点只有 1 个 prompt（该 size 的 hay 前缀+同一 1200-token tail）与 2 轮，样本量小。
+- **判决**：按上下文长度设静态 tree 阈值不成立（非单调：131–262K 赢，400K 输）→ 自适应 tree 阈值（#1）判负，不写进生产。若再做，只能按运行时实测 acceptance / 预计 tok/step 在线切换；现有证据不支持任何固定 threshold。§458 的 tree9@1.5 400K=230.7 与此处 tree 400K≈161.7 的差异同源于 prompt 的 acceptance 差异（此 tail 下 tree acc 21.9% vs chain 38.5%），说明 tree 的收益没有稳定先验。
+- 收尾：驱动自动恢复 tree cfg/bat、停 tree、起生产 8099（17:19:46 radiance PID 35484，health ok）；scan/smoke 临时计划任务已注销（只剩 boot / ngram1-*）。未跟踪临时件：bin-backup-r5/、build-r5-*.log、build-schema-swap.log、build-tree-rows.log、exp93-badschema/。
+- 下一步：#3 DSA exact-rerank microbench；之后 #4 PRO-KV。
