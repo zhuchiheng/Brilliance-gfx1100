@@ -24362,3 +24362,25 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 - 现场：finally 09:04:42 恢复生产 8099（PID 28400，09:04:27 起）；yaml/bat 已写回原文（tree-400k.yaml n_spec 15 / TEMP 1.25 / 无 CHAIN 行；生产 dflash2.yaml num-speculative-tokens 7 / draft-depth adaptive / draft-suffix on / 无 TREE env）；/health ok；8098 无残留。
 - 日志：`chain-c6-e2rev-1230.log` + `c6rev-{c0,c6}-q{1..4}.log`。
 - 教训：acceptance / tok-per-step 是 **prefill 数值 + build** 的函数；跨 build 的绝对值不可比，换 build 后旧的形状类结论必须重测。同 build 同轮成对才是对照。
+
+## §459 2026-12-30 09:32 §370 的 RADIANCE_DF2_LAWLESS：400K chain7 下 4 胜（204.2 / 207.2 vs 7 的 197.8 / 196.4，+3.2% / +5.5%），6 反常崩塌 −27%，5 / 3 负
+
+**为什么**：§370 列的 greedy 口径唯一未测旋钮（`draft-depth adaptive` 在 temp=0 下是 no-op：greedy 行没有 law，按 `lawless` 验证；默认 = `depth_cfg_.max` = num-speculative-tokens 7）。§458 之后在 clean build 上扫。
+
+**方法**（`lawless-sweep-1230.ps1`，09:14:43–09:32:20）：clean build = main **bc5e03d9**（radiance.exe 08:33:08 / libr3d.dll 08:38:07）；`qwen4-unc.lawless-400k.yaml` = dflash2.yaml 仅 `port: 8099→8098`；`start-lawless-400k.bat`（与 start-treetemp-400k.bat 同构）+ `set "RADIANCE_DF2_LAWLESS=N"`（N=7 写 rem，不设 env = 默认）；每臂 StopEngine → TrimHost → StartBat → WaitHealth 8098 → `exp29 -Base 8098 -Size 400000 -GenTokens 128 -Runs 3`。2 轮镜像序：r1 7→6→5→4→3，r2 3→4→5→6→7。预登记：D SURVIVES iff 两轮 ratio(D/7) ≥ 1.03；WORSE iff 0/2 轮胜且 min ratio < 0.99。
+
+| lawless N | r1 tok/s | r2 tok/s | acc（两轮） | tok/step | ms/step（r1 / r2） | draft_n / acc_n（r1=r2） | vs 7 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| 7（默认） | 197.8 | 196.4 | 36.4% | 3.12 | 15.78 / 15.90 | 250 / 91 | 基线 |
+| 6 | 143.7 | 143.0 | 22.7% | 2.25 | 15.62 / 15.70 | 330 / 75 | 0.726 / 0.728 → **WORSE** |
+| 5 | 192.8 | 192.0 | 41.9% | 2.91 | 15.09 / 15.15 | 203 / 85 | 0.975 / 0.978 → WORSE |
+| **4** | **204.2** | **207.2** | **47.1%** | **3.12** | **15.29 / 15.07** | **189 / 89** | **1.032 / 1.055 → SURVIVES** |
+| 3 | 186.2 | 186.1 | 44.7% | 2.72 | 14.63 / 14.63 | 179 / 80 | 0.941 / 0.948 → WORSE |
+
+- **判决**：**lawless=4 通过预登记**（2/2 轮胜，+3.2% / +5.5%，均值约 +4.3%）。**但只是 400K 单流、greedy 的结论**：短 prompt 的高接受 workload 下大概率负（§428 chain7 在 en 7.11 tok/step、acc 87.3%，靠的就是全部 7 个 draft 都被接受）→ **生产 yaml 暂不改**（仍默认 lawless=7），先做短 prompt 对照。
+- 机制观察：N=7 与 N=4 的 tok/step 都是 3.12（同为 41 步），但 N=4 的 draft_n 少 61（250→189）、acc_n 几乎不变（91→89）、acc 36.4%→47.1%；即 verify 少发约 24% 的 draft 行、接受量不变 → ms/step 略降且 tok/s +3–5%。→ **位置 5–7 的额外 draft 几乎不被接受**（这与 §417 /metrics 的 position reached 270/161/79/42/26/21/21 相符）。
+- **N=6 反常**：draft_n 330（比 7 多 80）、acc_n 75（少 16）、tok/step 2.25、acc 22.7%，两轮完全一致（143.7/143.0，330/75）→ 非噪声。N=4/5/7 的「draft_n ÷ 步数」≈ N；N=6 的 330/57=5.8 也正常，但接受的 draft 少了约 1/6 → 像 verify cut=6 触发了某种降质（未解释；待 /metrics position 或 debug）。不是预登记结论的一部分，但值得警惕。
+- draft_n/acc_n 在 3 发里完全一致（greedy 确定性），可作为干净的对照。
+- 现场：finally 09:32:20 恢复生产 8099（PID 29876，09:32:06 起，chain7 默认 lawless=7），/health ok；8098 无残留；qwen4-unc.dflash2.yaml 与 start-radiance-qwen4.bat 未改。
+- 日志：`lawless-sweep-1230.log` + `lawless-{7,6,5,4,3}-r{1,2}.log`。
+- 下一步：(1) 短 prompt 对照（exp77 的 6 条 DSH prompt，1500 gen，lawless 4 vs 7）看高接受场景的代价；(2) 若短 prompt 负 → 只在长上下文/低接受时用（代码：按上下文长度或在线接受率设 lawless）或放弃；(3) 查 N=6 崩塌机制。
