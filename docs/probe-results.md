@@ -24420,3 +24420,17 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
   - 切后不赚：zh-code2 切后 476 步只 2.42 tok/步（law7 全程 2.82，static law4 4.21）；zh-mixed 切后 ~2.83 tok/步（law7 3.39，static law4 3.80）；zh-code 544 步/2642 draft/956 acc（law7 493/3437/1011 更快）。→ **静态 law4 的收益来自「从第 0 步起固定 4」的轨迹效应（输出 hash 变、文本变、之后接受率抬升），不是「低接受」这个可观测状态本身**；中途切 4 没有红利。
 - 结论：自适应 lawless 判负，生产保持 `draft-depth` 默认（lawless=7），`dflash2.yaml` / `start-radiance-qwen4.bat` 未改。§460 留下的「按接受率选 4/7」方向关掉。
 - 现场：10:32:04 起生产 8099 up（adapt30 build，无 env）；10:36 已 `git checkout -- core/engine.h core/engine_draft.cpp` 回退实验改动并重建/重启。
+
+## §462 2026-12-30 14:25 第 4 轮：merge upstream 2.13.0（ABI 53）→ 三处合并后构建修复（hsimd 重复 / kRadSo 编号 / pred_draft include）+ 全量构建通过；kbench 417/417、det-check 6/6 782BD37FD282D7C7/3821；生产 8099 已用新 exe 拉起（PID 19804）
+
+- 分支 `exp/round4-20261230`：`26de6eba` merge upstream/main（2.13.0 + Hy4.1 + maintenance）；本条目提交 `1a42cbeb` 修三处（abi/rad_op_schemas.h、libr3d/CMakeLists.txt、tests/CMakeLists.txt）。
+- 构建失败 1：link radiance.exe `permission denied` —— 生产 PID 29300 占着 exe；`stop-radiance-qwen4.bat` 停掉后再链接。
+- 构建失败 2：`abi/rad_op_schemas.h:818: error: redefinition of 'kRadSo_343'` —— upstream 新加的 flow_sampler 与本分支 qsa_tree_table 都占 `kRadSo_343`（kRadSo 与 kRadSp 两套独立编号）；flow_sampler 操作数表改名 `kRadSo_344`，注册表引用同步改。脚本复核 kRadSo 699 定义无重复、674 引用全部可解析。
+- 构建失败 3：`libr3d.dll: duplicate symbol r3dh_hsimd_byte_transpose_sc` 等 6×5 个 —— merge 把双方新增的 `rad_simd_level_objects(...r3dh_hsimd_kernels.cpp...)` 块都留下（upstream 5920b996 也有自己的 r3dh_hsimd）；删 upstream 的 `r3dh_hsimd_libr3d` 块，保留本分支 eb6b4cd7 的 r3dh_hsimd 块（6 函数，upstream 只有 iqr_trellis_tile 1 个）。
+- 构建失败 4：`tests/pred_draft_test.cpp:5:10: fatal error: 'suffix.h' file not found` —— 该测试（3ea2ebfb 引入）从未进 CMake，通用测试 include 只有 core/、abi/；tests/CMakeLists.txt 加 `pred_draft_test` 分支（core/sched include + ${RAD_TEST_CORE}）。
+- 验证：`rad-kbench --op gemm_nt_q` → **417/417**，worst rel_l2 3.442e-03；`det-check.ps1` 双臂（8000/800/3 runs）**6/6** `782BD37FD282D7C7`/3821，decode median fixed 524.2 / nonce 518.4 tok/s。
+- 生产重启：`_sched-start.ps1 -Bat start-radiance-qwen4.bat -Port 8099 -Effort low` → PID 19804（14:24:21 起），/health ok resident。radiance.log 里的 started/pid 行还是旧记录（14988/10:32:06），看 /stats 或 Get-Process。
+- T2（checkpoint-interval / max-num-batched-tokens 2048→8192）：沿用 §402 判负（2048 摆 25%，8192 无 ≥3% 收益），docs/TODO.md B1–B3 已 [x]，本轮不重开。
+- T3 的 vllm #37435 嫌疑（drafter 不继承目标 YaRN）：**排除**。docs/YARN.md 明言 DFlash2/DSpark 读自己的 draft.rope_* 不继承目标；生产 target `model: qwen4exp 40 layers 1048576 ctx`，drafter `E:\software\models\df2\dari-ai-drafter\config.json` max_position_embeddings 1048576、rope_theta 1e7、rope_type `default`（5 层 sliding_window 2048，库窗口也只 2048）；两边原生 1M、无缩放，部署 409600 < 1M → 不适用。
+- T6（zhuchiheng/Brilliance-gfx1100 的「七处改动」）：clone 证实我们仓库的 `origin` 就是它，clone HEAD == `8001067`（本分支 ours 父提交）→ 并非另一个 fork；README-gfx1100.md / GFX1100-CHANGES.txt 已在仓内。clone 在 `E:\software\_refs\brilliance-zhuchiheng`。
+- 下一步候选：T4 prefill kernel（Strata #12090 六刀 / carnelian wide-batch）、T5 多序列 × spec7 的 recurrent-state 留 device（llama.cpp #28118）；情报文件 intel-round4-prefill.md / intel-20261230-multiseq-stability.md（在 _brilliance_probe/docs/ 或 E:\software\docs\ 下）。
