@@ -1355,6 +1355,10 @@ stage 每层每次  31 MB
   256K 差 0.09 GiB 时用 256 吸住 59 个
 ## 三十三、200K 上下文：prefill 反超，decode 掉三成，原因未查明（2026-12-12）
 
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计 1-b）**：本节的 decode 端到端「噪声内」判负出自 12-14 双峰期（§78–§122），
+> 当时无逐 run 形态记录（predicted_n / n_tok），无法确认两侧同形态 ⇒ 按审计 F-7 判据降级 UNVERIFIED，
+> 不得当作已证否。台账 `docs/audit-2026-12/batch1-noiseband.md`。
+
 第三十二节把上下文压到 256K 时仍需外置 59 个专家。再压到 200K，外置终于归零 ——
 而这是第一个「chunk 4096 + 专家零外置」的配置。
 
@@ -1859,6 +1863,8 @@ GDN 的 out 投影写 `y` 到 `w.h.x`（`rad_block_gdn_q.h` L308），`hc_write`
 radiance` 不重编 `libhalo/*.hip`」是同一类问题：ninja 只信时间戳。
 ## 四十、五个投机/验证方向：全部关闭，其中一个是「契约不允许」（2026-12-13）
 
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计就地改写，1-c）**：② split-K 15.3× 的「判负」唯一依据是 `r3d_gemm_i8a8.hip` 源码注释里一句 bit-exact 契约，而**注释原文自己留了口子**（「若不需要 bit-exact…」）——从未实测。该条改 `UNVERIFIED-CLOSED(注释契约非实测)`；其余四条不受影响。要复活须在允许 numerics 变化的臂上实测 split-K，而不是引用注释。
+
 五条线索一次查完。三条实测否掉，一条不适用，一条有 15 倍空间但被 bit-exact 契约锁死。
 
 ### ① 树状投机：验证端支持树，drafter 只产链
@@ -1955,6 +1961,10 @@ split-K 是 decode 最大单项（`gemm_nt_q` 占 22.2%，其中 `ssm_inz` 最�
 `draft-window adaptive` 与 `draft-depth adaptive` 互斥，以及 i8a8 的 bit-exact 契约把
 decode 的 GEMM 提速锁死在当前占用率上。
 ## 四十一、`moe_gemm_q` 与 `hc_write_read`：8K decode 的两个大项，都关掉了（2026-12-13）
+
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计 1-b）**：本节的 decode 端到端「噪声内」判负出自 12-14 双峰期（§78–§122），
+> 当时无逐 run 形态记录（predicted_n / n_tok），无法确认两侧同形态 ⇒ 按审计 F-7 判据降级 UNVERIFIED，
+> 不得当作已证否。台账 `docs/audit-2026-12/batch1-noiseband.md`。
 
 8K decode 的画像（374 步，6185 ms）：
 
@@ -2699,6 +2709,10 @@ KV 搬入的尾巴上），后四次 219.9-223.3 与 65536 组的 203.1-233.9 �
 本来就接近「事务延迟」而不是「带宽」。ring 翻倍让 miss 少了 10%，但每个 miss 的延迟不变。
 ## 五十五、qsa_score 在 decode 只有 53 GB/s，而它的读是串行的（2026-12-14）
 
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计 1-b）**：本节的 decode 端到端「噪声内」判负出自 12-14 双峰期（§78–§122），
+> 当时无逐 run 形态记录（predicted_n / n_tok），无法确认两侧同形态 ⇒ 按审计 F-7 判据降级 UNVERIFIED，
+> 不得当作已证否。台账 `docs/audit-2026-12/batch1-noiseband.md`。
+
 第五十二节把 `qsa_score` 修成 8.0%（480.6 us）。这一节把它的几何和读量测准了 —— 用
 `QSA_TRACE` 打印每个不同的 (M, nb)，只记 decode（M < 16）：
 
@@ -2881,6 +2895,10 @@ grid 是 `(splits, kv_heads, num_seqs) = (24, 8, 1) = 192 blocks`，但 `ntl = 3
 现在没有这条通路。**加一条通路（一个环境变量读进 `split_of`）是下一步，但那要先证明收益存在，
 而证明的方法又回到了「改一次测一次」。**
 ## 五十九、attn 的 splits 扫描：24 就是最优，占用率不是瓶颈（2026-12-14）
+
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计 1-b）**：本节的 decode 端到端「噪声内」判负出自 12-14 双峰期（§78–§122），
+> 当时无逐 run 形态记录（predicted_n / n_tok），无法确认两侧同形态 ⇒ 按审计 F-7 判据降级 UNVERIFIED，
+> 不得当作已证否。台账 `docs/audit-2026-12/batch1-noiseband.md`。
 
 第五十八节说 `splits = 24` 是「为了并行度」的取舍，而 `ctx = 2048` 时只有 16 个 split 有活
 （128 / 384 槽位）。这一节加了一条 `ATTN_SPLITS` 通路（`r3dh_attn_args.h`，环境变量读进
@@ -4923,6 +4941,10 @@ selection。**
 引入每步同步，代价是速度 —— 那与「优化」的目标相反。
 ## 一百零六、split 路径不带来加速，而 17K 的非确定性复现不了（2026-12-14）
 
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计 1-b）**：本节的 decode 端到端「噪声内」判负出自 12-14 双峰期（§78–§122），
+> 当时无逐 run 形态记录（predicted_n / n_tok），无法确认两侧同形态 ⇒ 按审计 F-7 判据降级 UNVERIFIED，
+> 不得当作已证否。台账 `docs/audit-2026-12/batch1-noiseband.md`。
+
 第一百零五节说「修 split 会牺牲速度」，那是个未经测量的假设。这一节测了。
 
 ### split 与单块的速度
@@ -4965,6 +4987,10 @@ merge 的 tie 规则），去掉它减少一个可能出错的地方。**但既�
 条件……）** —— 等等，第一百节测过 400K 走 split 路径，而 `QSA_NO_SPLIT` 在 400K 上没有效果。
 **所以 400K 的非确定性不在 split 路径，这一节的测量与那个结论一致。**
 ## 一百零七、关掉 qsa_select 的 split 路径：一条无用复杂度（2026-12-14）
+
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计 1-b）**：本节的 decode 端到端「噪声内」判负出自 12-14 双峰期（§78–§122），
+> 当时无逐 run 形态记录（predicted_n / n_tok），无法确认两侧同形态 ⇒ 按审计 F-7 判据降级 UNVERIFIED，
+> 不得当作已证否。台账 `docs/audit-2026-12/batch1-noiseband.md`。
 
 第一百零六节测出 split 路径没有速度收益（254.31 对 252.41，0.7%，噪声内）。这一节把它关掉。
 
@@ -5091,6 +5117,10 @@ kernel 的算术里。
 **要再往下，只能 dump `res` / `slot_state` / `ctl`** —— 那又回到第一百零五节的障碍。
 ## 一百一十、heat 上限从 3 提到 15：没有收益（2026-12-14）
 
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计 1-b）**：本节的 decode 端到端「噪声内」判负出自 12-14 双峰期（§78–§122），
+> 当时无逐 run 形态记录（predicted_n / n_tok），无法确认两侧同形态 ⇒ 按审计 F-7 判据降级 UNVERIFIED，
+> 不得当作已证否。台账 `docs/audit-2026-12/batch1-noiseband.md`。
+
 第一百零九节测出 heat 上限从 3 降到 1 让速度崩到 19-22 tps（15 倍），所以上限这个常数很重要。
 这一节试了反方向：把它提到 15，看 CLOCK 的判别能力能不能维持更久。
 
@@ -5117,6 +5147,10 @@ kernel 的算术里。
 
 **这是本项目里第一次把某个常量的有效区间测出来。**
 ## 一百一十一、BRILLIANCE_SDMA 无差异：205.30 对 201.71，都是五种输出（2026-12-14）
+
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计 1-b）**：本节的 decode 端到端「噪声内」判负出自 12-14 双峰期（§78–§122），
+> 当时无逐 run 形态记录（predicted_n / n_tok），无法确认两侧同形态 ⇒ 按审计 F-7 判据降级 UNVERIFIED，
+> 不得当作已证否。台账 `docs/audit-2026-12/batch1-noiseband.md`。
 
 `win/device/hipnative.cpp` L163：
 
@@ -6457,6 +6491,10 @@ LDS 归约结构（`hcf_stats_kernel` 是「the same sums in the same order, so 
 **我这一轮花了三次往返才回到九十多轮前已有的结论 —— 因为查上游时没有先读自己的文档。**
 ## 一百四十一、两个调度选项都在噪声内：weight-prefetch off 与 sched-policy throughput（2026-12-14）
 
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计 1-b）**：本节的 decode 端到端「噪声内」判负出自 12-14 双峰期（§78–§122），
+> 当时无逐 run 形态记录（predicted_n / n_tok），无法确认两侧同形态 ⇒ 按审计 F-7 判据降级 UNVERIFIED，
+> 不得当作已证否。台账 `docs/audit-2026-12/batch1-noiseband.md`。
+
 第一百四十节之后，剩下的未测配置项里有两个看起来与「争用」有关（第一百三十六节说 `hc_read` 被
 `gemm_nt_q` 挤慢）。
 
@@ -6761,6 +6799,8 @@ indexer 与专家。**
 **这一节的边界：它把「换新 MTP」从「需要架构升级」修正为「只需换权重」，而那是用户能提供的
 东西（权重文件），不是我能自己造的。**
 ## 一百四十六、词表裁剪要改三处，而 Radiance 只有 vocab_off 没有映射（2026-12-14）
+
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计就地改写，1-c）**：本节「不做词表裁剪」的判负是**算术碰线**（用 3.6% 切片 × 74% 估出 2.7% 上限，违反铁律一）且**对象已换**（当时对象是 MTP coupled drafting，现在是 DFlash2 drafter）。判词改 `UNVERIFIED-CLOSED(算术碰线+对象已换)`；若要复活应先在新 drafter 上重测实际投影占比。
 
 第一百四十五节确认架构已就位、hipfire 有现成的表。这一节查移植的实际工作量。
 
@@ -8173,6 +8213,8 @@ profile 的 header（`ctx.cpp` L969）：
 **这一节的边界：它把 prefill 的两个部分分开了（69 秒算术 + 22 秒冷启动），而后者是新的可优化项。**
 ## 一百六十六、对标 Strata-rdna3：小 prompt 我慢 26%，大 prompt 我快 10%，而它有可移植的 QSA 预过滤（2026-12-14）
 
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计就地改写，1-c）**：「小 prompt 慢 26%」是**跨长度相减 + 插值对手值**得出的，从未本机补测；若是真，它比任何 decode 优化的用户可见差距都大。该判词改 `UNVERIFIED-CLOSED(无本机补测)`，列为复测候选。
+
 用户提醒「（原话已脱敏）」。这一节查了，有三个发现。
 
 ### 一、Brilliance 上游 0.4.6 之后有一个新提交，但无 kernel 改动
@@ -8426,6 +8468,10 @@ per position），`t_AR_forward` 是一次前向（约 3950 us）。所以 `p* =
 
 **下一轮该做的：把 `draft_depth_observe` 改成统计 full-accept rate，并把阈值从 0.85 改成实测值。**
 ## 一百六十九、关键发现：Radiance 已经实现了 hipfire 的 τ-自适应方案，而 `load_from: 1` 无收益（2026-12-14）
+
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计 1-b）**：本节的 decode 端到端「噪声内」判负出自 12-14 双峰期（§78–§122），
+> 当时无逐 run 形态记录（predicted_n / n_tok），无法确认两侧同形态 ⇒ 按审计 F-7 判据降级 UNVERIFIED，
+> 不得当作已证否。台账 `docs/audit-2026-12/batch1-noiseband.md`。
 
 第一百六十八节说 hipfire 的「用实际接受率而非头置信度」是核心洞察。这一节发现 Radiance **已经
 实现了它**，而且更完整。
@@ -8824,6 +8870,10 @@ slab」）。**
 **九轮的结论：三个引擎里最有价值的方案（τ-自适应）本引擎已实现且更完整；唯一的对标差距
 （8K prefill 慢 26%）受两个互斥的 VRAM 约束，本机无法消除。**
 ## 一百七十五、`draft-depth-stop` 降到 0.1 无收益：hipfire 的 0.1 是单轮截断而非乘积（2026-12-14）
+
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计 1-b）**：本节的 decode 端到端「噪声内」判负出自 12-14 双峰期（§78–§122），
+> 当时无逐 run 形态记录（predicted_n / n_tok），无法确认两侧同形态 ⇒ 按审计 F-7 判据降级 UNVERIFIED，
+> 不得当作已证否。台账 `docs/audit-2026-12/batch1-noiseband.md`。
 
 第一百六十七节把 hipfire 的 `conf_threshold` 当作候选。这一节读了它的扫参数据并测了对应配置。
 
@@ -9241,6 +9291,10 @@ sidecar 包用的（而我没有那个包）。**
 **而这一节的方法（分开应用、分开测）是对的 —— 若一起应用，就会误判为「两处修复都坏」。**
 ## 一百八十一、撤回第一百八十节：400K 的 -20% 是热降频，不是我的改动（2026-12-14）
 
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计 1-b）**：本节的 decode 端到端「噪声内」判负出自 12-14 双峰期（§78–§122），
+> 当时无逐 run 形态记录（predicted_n / n_tok），无法确认两侧同形态 ⇒ 按审计 F-7 判据降级 UNVERIFIED，
+> 不得当作已证否。台账 `docs/audit-2026-12/batch1-noiseband.md`。
+
 第一百八十节说「上游两处修复让 400K decode 慢 21.8%，回退」。这一节发现那个归因是**错的**。
 
 ### 一、完全回退后的基线
@@ -9441,6 +9495,10 @@ resolve、head）占比就高。而 256 步时那部分摊薄。**
 **而基线完好（源码已回退）：8K decode 433.19、400K decode 253.3、256K prefill 38843 ms、
 kbench 2116/2116+1 skip、哈希 E7E46DAD1DEA982B。**
 ## 一百八十四、`hc_write_read_bf16` 无收益：我的模型走 e4m3 路径，而那个路径本就没生效（2026-12-14）
+
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计 1-b）**：本节的 decode 端到端「噪声内」判负出自 12-14 双峰期（§78–§122），
+> 当时无逐 run 形态记录（predicted_n / n_tok），无法确认两侧同形态 ⇒ 按审计 F-7 判据降级 UNVERIFIED，
+> 不得当作已证否。台账 `docs/audit-2026-12/batch1-noiseband.md`。
 
 第一百八十三节之后，我核对了上游 `r3d_rows.cpp` 的 +19 行，发现一项**看起来最有价值**的新增。
 
@@ -10090,6 +10148,10 @@ no separate MTP projection」。**
 **所以优化方向应该是每步的固定开销（7 次串行 pass、host band 的 2129 个 op），不是草稿质量。**
 ## 一百九十二、docs/ideas-50 的 133 条全部核查完毕：18 条前提不成立、4 处名称错误、3 条结论撤回（2026-12-14）
 
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计 1-b）**：本节的 decode 端到端「噪声内」判负出自 12-14 双峰期（§78–§122），
+> 当时无逐 run 形态记录（predicted_n / n_tok），无法确认两侧同形态 ⇒ 按审计 F-7 判据降级 UNVERIFIED，
+> 不得当作已证否。台账 `docs/audit-2026-12/batch1-noiseband.md`。
+
 `docs/ideas-50.md` 是一份 916 行、133 条的优化点子清单（十组：A 隐藏开关 12、B 未连线 8、
 C 指令层 10、D 系统层 8、E 调度 7、F 正确性 7、G 论文 25、H 论坛 18、I 跨引擎 18、J 上游 20）。
 它自己声明「没有一条在本机跑过完整的 400K A/B，这是待验证假设集」。
@@ -10259,6 +10321,10 @@ J0 的三条战略结论我独立复核后全部成立（除 J0-3 的数字）�
 **基线（核查期间未变）：8K decode 419-429 tok/s、哈希 `E7E46DAD1DEA982B`、rad-kbench 2117/2117、
 400K decode 246-253 tok/s、256K prefill 38.84 s、服务 8099 全程在线。**
 ## 一百九十三、F6 落地：启动横幅打印 n-gram 表的缓存状态（2026-12-14）
+
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计 1-b）**：本节的 decode 端到端「噪声内」判负出自 12-14 双峰期（§78–§122），
+> 当时无逐 run 形态记录（predicted_n / n_tok），无法确认两侧同形态 ⇒ 按审计 F-7 判据降级 UNVERIFIED，
+> 不得当作已证否。台账 `docs/audit-2026-12/batch1-noiseband.md`。
 
 `docs/ideas-50.md` 核查后剩下的 6 条可做项里，F6 是成本最低的一条（加一段日志）。
 
@@ -11113,6 +11179,10 @@ Strata 那条 311→1575 µs 的**独立复现**（比例 5 倍对 7.6 倍，同
 而它不是清单里任何一条，是本项目自己发现的。**
 ## 二百零二、`qsa_score` 的单次时间随 KV 池填充涨 7.7 倍，而读量只多 7%（2026-12-14）
 
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计 1-b）**：本节的 decode 端到端「噪声内」判负出自 12-14 双峰期（§78–§122），
+> 当时无逐 run 形态记录（predicted_n / n_tok），无法确认两侧同形态 ⇒ 按审计 F-7 判据降级 UNVERIFIED，
+> 不得当作已证否。台账 `docs/audit-2026-12/batch1-noiseband.md`。
+
 情报 1 说我们的 `qsa_score` 是「6.3% + 53 GB/s 串行」。核实这个 53 GB/s 时发现一个更大的问题。
 
 ### 一、`qsa_score` 的 us/call 在 7 个 dump 里单调递增
@@ -11321,6 +11391,10 @@ so the question is no longer which knob but which phase.」**
 !MAP 的净损失、dct 的 4-20% 接受率损失）。**
 ## 二百零四、H4 落地：`kv-resident` 从 65536 提到 98304，400K decode +3.8%（各 10 样本）（2026-12-14）
 
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计 1-b）**：本节的 decode 端到端「噪声内」判负出自 12-14 双峰期（§78–§122），
+> 当时无逐 run 形态记录（predicted_n / n_tok），无法确认两侧同形态 ⇒ 按审计 F-7 判据降级 UNVERIFIED，
+> 不得当作已证否。台账 `docs/audit-2026-12/batch1-noiseband.md`。
+
 清单的 H4 说「`kv-resident` 环应贴着实测窗口配，我们是 65536 @ 400K 窗口，而那个值是 320K 窗口下
 扫出来的」。这一节做了 A/B。
 
@@ -11513,6 +11587,10 @@ H4 拿到 +3.8%（ring 16384 -> 24576 blocks）之后，下一步显然是「让
 不是配置没调对。**
 ## 二百零七、`kv-resident` 98304 已是甜点：126328（填满 ring）只多 0.2%（2026-12-14）
 
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计 1-b）**：本节的 decode 端到端「噪声内」判负出自 12-14 双峰期（§78–§122），
+> 当时无逐 run 形态记录（predicted_n / n_tok），无法确认两侧同形态 ⇒ 按审计 F-7 判据降级 UNVERIFIED，
+> 不得当作已证否。台账 `docs/audit-2026-12/batch1-noiseband.md`。
+
 第 206 节确认 `vram_kv` 的 1.19 GiB 动不了，但发现一个可能的余量：**`kv-resident: 98304` 只用了
 ring 的一部分。**
 
@@ -11567,6 +11645,10 @@ ring 的一部分。**
 **⇒ `kv-resident` 这条路的完整边界：65536 -> 98304 有 3.8%，98304 -> 126328 无收益。
 而 126328 已经是 ring 的物理上限。**
 ## 二百零八、情报 1 的 reduce-scatter 已实现但无可测收益：+0.3%，噪声内（2026-12-14）
+
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计 1-b）**：本节的 decode 端到端「噪声内」判负出自 12-14 双峰期（§78–§122），
+> 当时无逐 run 形态记录（predicted_n / n_tok），无法确认两侧同形态 ⇒ 按审计 F-7 判据降级 UNVERIFIED，
+> 不得当作已证否。台账 `docs/audit-2026-12/batch1-noiseband.md`。
 
 第 202 节把情报 1 判成「我们已做（`kQT=4` + DPP 蝶形）」。**重读两边的 shuffle 次数后发现那个判断错了。**
 
@@ -11933,6 +12015,8 @@ ring 已经不需要更多空间（第 207 节证明 126328 只多 0.2%）。**
 **⇒ 情报 4 是五条里**唯一全部已满足**的一条，而它的核心机制（预取）在本机是冗余的。**
 ## 二百一十三、情报 5（kacq 血统）属实，而我们的 chained 派发是**关的**（2026-12-15）
 
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计就地改写，1-c）**：本节判「关」是**从未测过「开」**——§217 关的是 host 合批、不是设备链式；§222 还证明同 launch 合并几乎免费，却仍按估算清账。判词改 `UNVERIFIED-CLOSED(从未测开)`；要复活须先做设备链式派发的实测（AUDIT-final §三、§五判负三问）。
+
 情报 5 说「`kacq.cuh:13-14` 明写它的标量缓存/GL1 处理取自 Radiance 的 `chain_kernel.h`，
 所以 own-packet 派发那条在我们的引擎上语义风险最低」。核实结果：**血统属实，但我们没在用。**
 
@@ -12236,6 +12320,10 @@ prefill 的理论上限是 ~22700 tok/s（不是 10200）——空间比我上�
     ssm_inz     升级为第一候选（27.6% × 16.7% ≈ 4.6%，per_wave 无 barrier 形态有探针支持）
     设备侧多流  长期路线（需依赖 DAG 分析，未立项）
 ## 二百一十八、per-wave 臂：实现 + 逐位过 + 端到端 -0.2% + kernel 级 +0.3% —— 探针形态不迁移，关闭（2026-12-15）
+
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计 1-b）**：本节的 decode 端到端「噪声内」判负出自 12-14 双峰期（§78–§122），
+> 当时无逐 run 形态记录（predicted_n / n_tok），无法确认两侧同形态 ⇒ 按审计 F-7 判据降级 UNVERIFIED，
+> 不得当作已证否。台账 `docs/audit-2026-12/batch1-noiseband.md`。
 
 第 216/217 节把 ssm_inz 立为第一候选。本节实现并判决它。
 
@@ -16835,6 +16923,8 @@ total 2036 ms / 41 步），是生产 16.2 ms 的 3 倍——同步恢复改变�
 
 ### 一、D09（BRILLIANCE_D09）判负：不是慢，是在生产基准下根本不可达
 
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计就地改写，1-c）**：temp=0.7 的 A/B 里 `mode==1` 是否真的成立没被证明（门没开），而「传 pack_temp 让 mode==1 可达」的修法**从未执行**。判词改 `UNVERIFIED-CLOSED(门没开/修法未执行)`；要复活须先落修法、以生效签名确认 D09 真开，再重测 temp=0.7（以及 temp=0 下的延迟语义）。
+
 D09 移植自 RadianceHy4Flash（Code000，Apache-2.0），`core/engine.cpp:3172-3192`。
 语义是**用本步的 pipelined issue 换 token 早流 4-6 ms**——一个首 token/中间 token 延迟优化，
 不是吞吐优化。开关 `static const bool d09_on`（`:3176-3179`，环境变量 `=1`），
@@ -17717,6 +17807,8 @@ persistent kernel, **bitwise equal to the six kernels at T=1..8; 62.8 vs 67.2 µ
   ⇒ 1.30 µs 是本平台唯一可比的提交地板。
 
 ## 299. C9 / C10 / C12 判负：三项的靶都已被别的节量过（2026-12-20）
+
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计就地改写，1-c）**：C9「96 splits = 96 CU 不饥饿」整族判负的前提已被 §337 的 occupancy/spill 轴掏空且未复核（§337 已把 qsa_score 的 VGPR/spill 全部修到 171–174/0，"96 launches=96 CU 不饥饿"的推导不再站得住）。C9 一行改 `UNVERIFIED-CLOSED(§337 前提未复核)`；本节其余 C10/C12 判词不受此注记影响。复测须按 §337 后的 occupancy 重新量 WG 数 vs 96 CU 再定。
 
 §298 把 C11 判掉后，C1–C12 只剩 C9 / C10 / C12 三项未判。逐项查它们的**最小验证条件**，
 发现三项的靶**都已经被更早的节用实测覆盖过了**，不需要新 probe。
@@ -21438,6 +21530,8 @@ v1214 kernel 无增益（#41）、IQ6R≈IQ8R 质量打平（#17）、VRAM 驻�
 - GitHub API 直连可用（凭据已存 git）；`--ssl-no-revoke` 必带（Schannel 吊销检查陷阱）。
 ## §358 各引擎 roofline 对照 + decode 延迟受限的解法（2026-12-25）
 
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计就地改写，1-c）**：§358 的「ssm 流式读」候选被 §386 改写成功能不同的「激活驻留（activation-resident walk）」后搁置（parked），而 §388 又按「激活驻留移植判负」宣布残差②闭合 —— **名实分离**：parked 的旧候选从未被否，闭合的是另一个东西。判词改 `UNVERIFIED-CLOSED(名实分离)`；§388 的激活驻留移植探针结果本身有效。
+
 用户两问：「（原话已脱敏）」→「对于 decode 的延迟/串行受限，有解不？其他引擎怎么应对的？」
 两个子代理挖了 7 个引擎（报告 `tmp-roofline-report.md` = AMD-Engine+tela-rocm、`tmp-roofline-report-local.md` = Strata 家族+llama.cpp+Nibbler，均 UTF-8 无 BOM/LF，未单独 commit，随本节入库）。
 
@@ -22230,6 +22324,8 @@ C8 原判（§293/§294）把 draft 深度自适应规则的阈值（stop 0.85 �
 
 ## §374 df2 prefix-head A/B 实测 → 判负
 
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计就地改写，1-c）**：本 A/B 两臂的统计**逐字相同** = §346 的 **no-op 签名**（`RAD_DF2_HEAD_ROWS` 没生效 / 门没真正打开）。这不是「测过判负」，判词改 `UNVERIFIED-CLOSED(no-op 签名)`；复测要先重启带 `RAD_DF2_HEAD_ROWS=131072` 并在 `/graph` 数到 `w.dlog_pre` 节点，再跑 A/B（见 audit-rounds 2-g）。
+
 **问题**：§371 补 (b) DFlash2 prefix head 是「唯一真候选」，第一性上界 ≥2.5% 踩线。需坐实精确 µs，≥3% → 移植 Strata `156ac50f`，<3% → 判负。
 
 **代码分析**：drafter head 是**独立 GEMM**，非共享主模型 logits_gemm。
@@ -22576,6 +22672,8 @@ docs:§127-§128（L5820-5905）· §180-§183（L9174-9442）· §311（L19454 
 
 ## §386 2026-12-27 Crimson 彻查：源码定位（E:\software\Crimson）+ 双探针 —— routed-expert GB/s 缺口机制 + 256K 现役 202.8 tok/s（残差 1.49×→1.24×）
 
+> ⚠️ **名实注记（2026-12-31 审计 1-c）**：本节把 §358 的「ssm 流式读」改写成功能不同的「激活驻留」后搁置 —— 两者不是同一个候选。§358 的旧候选判 `UNVERIFIED-CLOSED(名实分离)`，本节的 Crimson 探针数据不受影响。
+
 ### 背景与任务
 
 - 旧对比（docs:22484-22487，§359 时代）：Crimson 0.2.0 = 291/306/252.5（4K/16K/250K）vs Radiance **2.9.0**（hc busy union 27.8%，融合前形态）= 204/175/169.5；B v2 后 169.5→179.8；C3-1（309 指令重写）§385 判负。
@@ -22650,6 +22748,8 @@ docs:§359（L22484-22487）· §383 · §384-F · §385（L22557）· `E:\softw
 **产物锚点**：`mtp-ab-1227.ps1` / `qwen4-unc.mtp-ab.yaml` / `exp29-ctx256k-mtp-1227.log`（radiance-qwen4）· docs:§386 · HANDOVER §0
 
 ## §388 2026-12-27 残差② 移植探针：Crimson AHEAD/deeper-prefetch 概念移植判负（M=1 dot path 318 GB/s = trellis-mad decode 地板）
+
+> ⚠️ **名实注记（2026-12-31 审计 1-c）**：本节按「激活驻留移植判负」宣布残差②闭合，但 §358 搁置的是另一个东西（「ssm 流式读」候选）——闭合的与 parked 的不同名实（见 §358/§386 头部注记）。本节探针结果本身有效。
 
 **背景**：HANDOVER §0 残差分解的三个独立项里，① drafter 选型（§387 MTP A/B）与 ③ 后端（gfx1100 单卡，无可移植）已收口；② = 「Crimson 1.24× 差距里，moE expert GEMM 的 MLP 缺口能否靠 Crimson 的 activation-resident + AHEAD（深度 prefetch + LUT 解码）移植补上」。Crimson walk（`activation-resident + AHEAD + LUT`，N-row-walk）在 M=1 跑 470-575 GB/s，我们 dot path 318 GB/s——但 Crimson 是 IQ4_XS LUT 解码（每 K-block 16×4 查表），我们是 trellis-mad 解码（每 K-block 一次 16×4 `sudot4`），格式不同。§385 C3-1 已把 trellis-mad 解码判为指令地板。本节用隔离探针直接测「prefetch 深度」这个唯一可移植的调度杠杆，判 AHEAD 概念能否补上缺口。
 
@@ -24296,6 +24396,8 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 
 ## §453 2026-12-29 22:04 §445 #3 深度/效用剪枝：TAPS 判 N-A；WETAP 深度再分配用现成 chain_prefix=6 实测 **POSITIVE**（196.1 vs 183.3 = +7.0%，轮胜 5/7，最差尾 +25%）— 队列首个正结论
 
+> ⛔ **已被 §458 干净 build 证伪（2026-12-31 第 0 层审计加前向注记，1-f）**：本节的 c6 +7.0% 是 **E2 态**读数（§457：E2 build 上 chain7 acc 24.6%/157 tps）。§458（12-30 08:50）在 E2 回滚后的 `bc5e03d9` clean build 上做 4 轮×2 臂 slot 交替复测：**c6=206.1 vs c0=230.7 = 0.893×，轮胜 0/4 ⇒ c6 判负**，深度再分配方向（`RADIANCE_QWEN4_TREE_CHAIN`）关闭，不再排期。本节其余数值仅供 E2 态档案参考，**不得引用为正向证据**。
+
 **触发**：m05020「继续看#3」。材料：papers/2606.00487（TAPS）、papers/2612.21876（WETAP），均在 E:\software\radiance-qwen4\papers\。
 
 - **TAPS 判 N-A**：其核心 insight「verification is prefix-conditioned，按 marginal 排序会验掉被拒前缀的后代」——我方 dflash_tree 的 f_lp **本来就是**沿路 cumulative logprob（gen_dflash_tree_bf16.hip:120 `f_lp[f]=n_lp[n]+(ssc-lse)`），best-first 天然满足；增量 = target-aware **trained** scorer（§4.4，需 target accept 标签蒸馏）→ park（与 §445「需训练不碰」一致）。
@@ -24306,7 +24408,11 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 - **机制读**：c6 七轮 acc 29.5–30.4% 极稳（c0 22.0–33.3% 暴摆）、tok/step 3.46–3.76（c0 2.98–4.00）、ms/step 18.57–19.64（c0 最差 21.96）。前 6 节点走固定深链 = 深接受主链不依赖采样噪声 → **均值 +7%，尾最差 +25%**（185.6 vs 148.4）。这是 WETAP「深 token 保留接受潜力」的真实效应，也解释 Pyroclast efa39a0「连猜 5 个不是 3 个」为何赢——同一根杆。
 - **边界（生产不动）**：增益只在 400K 单流 tree9@1.5 下测得；§428 已证 tree9@1.5 对日常 DSH 负载负（−21%），生产 8099 coreonly chain7 配置不变。c3（0.99 WORSE）与 c6（1.07）的非单调提示最优在 4–7 之间：fine grid {4,5,7}×交替 slot×3 轮（~9 组合）留作 follow-up；与 ktq TEMP 1.25 硬编码（qwen4_ktq.cpp:445）及自适应 T 的交互未测。
 - **立项评估（下一步）**：WETAP 全形态 = kernel 内 joint score——深度项可加性近似（f_lp − λ·l/steps 形），无需 min-max 全局扫描；熵导宽度可在 expand() 的 log_softmax 顺手算 H。若 fine grid 确认链深最优且收益 ≥5%，则值得 kernel-only 改动做 α sweep（预计再 +2–5%）。**§445 队列 #3 由"待办"改为"正向已证，全形态立项评估中"。**
-- 现场：yaml/bat 已 restore（n_spec 15、TEMP 1.25、无 CHAIN 行）；生产 8099 PID 9236 /health ok（22:03）。日志锚点 chain-ab.log / chain-c6-confirm.log + chain-{arm}-r{N}.log / conf-{arm}-q{N}.log。goal-f81e1ded。## §454 2026-12-29 22:45 §445 #3 续：fine grid c4/c5/c7 + H2H 复测钉死 c6 为峰；穿插一次「生产环境被换」虚惊（根因=我自己的 c46 脚本端口/镜像三错，无外部 actor）
+- 现场：yaml/bat 已 restore（n_spec 15、TEMP 1.25、无 CHAIN 行）；生产 8099 PID 9236 /health ok（22:03）。日志锚点 chain-ab.log / chain-c6-confirm.log + chain-{arm}-r{N}.log / conf-{arm}-q{N}.log。goal-f81e1ded。
+
+## §454 2026-12-29 22:45 §445 #3 续：fine grid c4/c5/c7 + H2H 复测钉死 c6 为峰；穿插一次「生产环境被换」虚惊（根因=我自己的 c46 脚本端口/镜像三错，无外部 actor）
+
+> ⛔ **已被 §458 干净 build 证伪（2026-12-31 第 0 层审计加前向注记，1-f）**：本节「c6 为峰 / c4 次优 / +7.0%」全部是 E2 build 读数。§458 在 E2 回滚的 clean build（bc5e03d9）上 4 轮×2 臂复测：c6 206.1 vs c0 230.7 = **0.893×、轮胜 0/4 ⇒ c6 判负**，深度再分配方向关闭。本节数据保留作 E2 态档案，不得作正向证据引用（§455 depth_bonus、§456 全形态的 E2 前提随 c6 一并失效）。§454 标题原被粘在 §453 末行（L24312），本次同修换行。
 
 - **fine grid**（chain-fine-1229.ps1，22:12–22:22，tree9@1.5/400K/8098，2 轮×3 run，slot 序 (4,5,7)/(5,7,4)）：c4 = {197.2, 205.4}、c5 = {165.9, 181.3}、c7 = {185.3, 175.8}；锚 c0 183.3 / c6 196.1（各 7 轮）。c4 两轮名义高于 c6 锚，c5 两轮皆低于 c4/c6（奇偶交替谜：3死-4高-5死-6高-7平，非单调，机制未解）。
 - **c46 事故（数据作废，零损害）**：我为对拍 c4/c6 裸写的 chain-c46.ps1 凭记忆用了过时 P1-era 形态——StopEngine 匹配 rad-llama-server.exe、启动写 TEMP 4096-clean bat（把残留文件写成了 0 字节，已删）、WaitHealth/exp29 默认打 **8099**。即四轮「平局 155」实测对象是生产 spec7 实例，CHAIN 从未生效。教训：**实验脚本必须从幸存模板（chain-fine-1229.ps1 的 L57–69：8098 + tree-400k.yaml 强改 n_spec 9 + start-treetemp-400k.bat 注入 CHAIN env + exp29 -Base :8098）逐段抄，不许凭记忆裸写**。ab/confirm/fine 三脚本本身核查无误，§453 数据全部有效。
@@ -24337,7 +24443,7 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 6. **恢复**：main 工作树 = main + 回滚该文件（git checkout 5ca335fc -- <file>，已 staged），ninja 重建 libr3d.dll → 起引擎 → exp29 = 195.7 / 36.4%。本 commit 把回滚 + §457 docs 进 main。**origin/main 在本次 push 前仍带 E2。**
 
 **连带记账**：
-- §441–§456 的 400K 数字全部在 E2 在位的 build 上测（chain7 基线 157 / acc 24.6%；tree9@1.5 219–231；WETAP sweep c0 183.3 / c6 196.1 / full form 180–181）。它们**内部同 build 同轮的对照仍有效**，但绝对值不能与 §417 的 198 或今天 196 比；tree9@1.5 的 c6 方向在无 E2 build 上需复测。
+- §441–§456 的 400K 数字全部在 E2 在位的 build 上测（chain7 基线 157 / acc 24.6%；tree9@1.5 219–231；WETAP sweep c0 183.3 / c6 196.1 / full form 180–181）。它们**内部同 build 同轮的对照仍有效**，但绝对值不能与 §417 的 198 或今天 196 比；tree9@1.5 的 c6 方向在无 E2 build 上需复测（**已由 §458 复测完毕：c6 206.1 vs c0 230.7 = 0.893×、轮胜 0/4 ⇒ 判负**；本条「需复测」已闭环，2026-12-31 1-f 注记）。
 - 今后任何碰 union prefill 数值的改动，判据须加 exp29 acceptance 门（draft_n/acc_n 逐字段不变，或前后各一发 exp29）；det-check/logprobs 对这类改动不够。
 - 这也给 §428「快慢态 ±20–30%」一个可能来源：acceptance 是轨迹函数，对 1e−5 级的数值扰动敏感。同轮同 build 才会一致（这解释为什么 5 发 intra-build 完全稳定、build 间可以差 12pp）。
 - 资产：上面 4 个 exp29 日志；构建产物为 main + E2 回滚的 libr3d.dll（08:37 前后重建）。
@@ -24388,6 +24494,8 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 - 下一步：(1) 短 prompt 对照（exp77 的 6 条 DSH prompt，1500 gen，lawless 4 vs 7）看高接受场景的代价；(2) 若短 prompt 负 → 只在长上下文/低接受时用（代码：按上下文长度或在线接受率设 lawless）或放弃；(3) 查 N=6 崩塌机制。
 
 ## §460 2026-12-30 09:45 短 prompt 对照：lawless=4 在 6 条 DSH prompt 上几何平均 0.88×（−12%，4/12 胜）— 收益强依赖 prompt，静态 4 不生产化
+
+> ⚠️ **UNVERIFIED-CLOSED（2026-12-31 审计就地改写，1-c）**：本节末段「按上下文长度」的判否（原文「结论」段：「DSH 日常 30–60K，接受高，不能用上下文长度」）是**一句未测的 desk 断言**，无任何 30–60K 档的 arm。该「长度门」判词改 `UNVERIFIED-CLOSED(desk 断言未测)`；§459 的 law4@400K +3.2/+5.5% 与 §460 的短 prompt −12% 两条实测仍然有效（且恰是「准入长度门」的动机：lawless=4 只在长上下文准入，短请求走 7）。复测见 audit-rounds 3-a。
 
 **触发**：§459 的 400K chain7 上 lawless=4 +3.2%/+5.5%，但 400K 是低接受（acc 36.4%）场景。DSH 短 prompt（输入几十~几百 token，§428/§433 的日常 workload）接受率高，若 lawless=4 只在低接受时赢，则不能直接改生产。
 
@@ -24839,3 +24947,14 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 §454 c6=+7.0% 需 clean-build 复测，§441–§456 绝对值全部带 E2 build 归属注记）、
 **8 条无正当死因候选**（判词降级 UNVERIFIED-CLOSED，全文在 §三）、跨段冲突裁决表与六条防再犯纪律。
 本节起一切新判级按「判负三问 + 验证四步 + 生效签名」执行。细节一律引 docs/audit-2026-12/。
+
+> **2026-12-31 23:00 第 0 层离线复审补记（log-pool）**：上文「§454 c6=+7.0% 需 clean-build 复测」**已闭环为证伪** —— §458（12-30 08:50）早就用 clean build（bc5e03d9）复测：**c6 206.1 vs c0 230.7 = 0.893×、轮胜 0/4 ⇒ 判负**（日志 archive-20261231\c6rev-*.log）。P0-2 因此 **CLOSED-BY-§458**，不再排期；已给 §453/§454/§457 加「已被 §458 证伪」前向注记（第 1 批任务 1-f）。教训：队列条目也会过期——归口时须回查同编号之后的节。第 0 层账目与 41 个 A/B 家族见 `docs/audit-2026-12/log-pool.md`。
+
+## 491. 2026-12-31 23:20 审计第 1 批 1-b：历史「噪声内」判负形态过滤器回填 → 20 节 B 类降级 UNVERIFIED-CLOSED
+
+- 范围：`docs/probe-results.md` 全文含「噪声内|方差内|噪声带|噪声范围|在方差」的 61 行 / 48 节；逐行分类档案 → `docs/audit-2026-12/batch1-noiseband.md`（§3 61 行逐行表、§4 20 节表）。
+- 判类（依据 audit-seg-1 F-7、§78–§89 双峰 2.3×）：**A 17 行**（非 decode 端到端口径 / 估算 / 元叙 → 过滤器不适用）；**B 25 行 / 20 节**（12-12～12-15 双峰期 decode 端到端判负 → **UNVERIFIED-CLOSED**）；**C 18 行**（12-16 换 DFlash2 之后，双峰判据不适用，原判保留）；**X 1 行**（清单自身）。
+- B 类为何只能降级：双峰期逐 run / 逐 step 的形态数据**没有落盘**——整棵树 text 文件含 `predicted_n`/`n_tok` 的 114 个 mtime 全 ≥12-15；12-13～12-16 的 archive 只有 `_d*.txt` 生成文本。审计给的过滤器 `predicted_n==max_tokens && n_tok>5` 无从执行。按规则（异形态 / 不可确认 → UNVERIFIED）降级。
+- B 类 20 节的节头已就地插 ⚠️ blockquote 注记（20×4=80 行，probe-results 24,872→24,952 行，UTF-8 无 BOM，CR=0）。**插入后行号有位移，台账里的行号一律指 2026-12-31 23:20 前的版本。**
+- C 类保留原判的依据：后双峰时代 tok/step 实测 2.2–4.3（§261 4.27；§417 chain 3.12 / tree 3.76；§450 3.60），无「整条请求锁 n_tok=4」的低态；§261 两臂 draft_n=363 acc_n=198 逐字节相同。
+- 不做的事：不重跑任何 kernel；B 类只降级不翻案。

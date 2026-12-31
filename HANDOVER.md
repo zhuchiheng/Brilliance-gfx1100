@@ -12,9 +12,11 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2026-12-31 23:00，§481–§490 后）
+## 0. 当前接手点（2026-12-31 23:20，§481–§491 后）
 
 **§489/§490（2026-12-31 22:55）全档审计收口：§1–§488 逐节 8 段并行审计完成，台账 + AUDIT-final.md 在 `docs/audit-2026-12/`，可疑度排序清单的开工入口 = `docs/audit-rounds.md`（三批：文档→起服务→改代码，均已写死最小协议）（已入库）**。八种系统性失效模式（AUDIT-final §一）。**下一轮从 AUDIT-final §二 的 16 条 P0 队列开工**：第 1 批零风险（§441–§456 加 E2 build 归属注记、历史「1–5% 噪声内」判负跑形态过滤器降级 UNVERIFIED、§三 8 条判词改写）；第 2 批起服务（**tree9 400K 同 nonce 双发可重复性**——tree9 一切数字的存在前提 1 h、`--thinking-temperature` 原生未测 30 min、⛔C11 开工前 launch-floor 门后复测；~~c6 复测~~已被 §458 干净 build 证伪 0.893×/0-4，第 0 层复审抓到，不再排期）；第 3 批改代码（**lawless 准入长度门**——§459 law4 +3.2~5.5% 从未被实测否掉，§460 L24408「不能用上下文长度」是一句未测 desk 断言，§461 测的生成中 latch 是另一物且其机制反而支持准入期门）。新判级一律按「判负三问 + 验证四步（400K 为第 4 步）+ 生效签名」执行（§346 no-op 签名、§436 det-check 对 mask 零鉴别力教训）。
+**§491（2026-12-31 23:20）审计第 1 批纯文档项：1-f / 1-c / 1-b 已落**：1-f = §453/§454/§457 头部加「c6 正向已被 §458 干净 build 证伪（206.1 vs 230.7 = 0.893×，轮胜 0/4）」前向注记（§454 标题从 §453 行尾拆出）；1-c = §三 8 组判词就地改 UNVERIFIED-CLOSED（§213 / §299 C9 / §374 / §293 D09 / §四十 / §460 / §146 / §166 / §358→§386→§388）；1-b = 历史「噪声内」61 行 / 48 节分类（`docs/audit-2026-12/batch1-noiseband.md`）→ **B 25 行 / 20 节节头加 ⚠️ UNVERIFIED-CLOSED**（12-14 双峰期无逐 run 形态数据），C 18 行原判保留，A 17 行不适用。**第 1 批剩 1-d（跨段冲突裁决落地）、1-e（AGENTS.md 铁律负二叙事改写）；之后进第 2 批起服务复测。**
+
 
 **§488（2026-12-31 22:10）第 10 轮修正②执行完毕：P2 unroll 阈值 = N-A；P1 已于 §487 判 N-A ⇒ 第 10 轮两条 S 成本 probe 全部收口，无一条进生产**：① `-mllvm=-amdgpu-unroll-threshold-local=N` 在本机 AMD clang 24.0.0git 上是**空操作**（对 `r3dh_moe_gemm_iqr.hip` 的 device asm 逐字节相同 18,137,909 B；同法传 `-amdgpu-enable-vopd=true` 能改动 asm，证明 -mllvm 到达设备编译）⇒ upstream hipEngine §8.4 的 +166% prefill 不可按「编译器 flag」迁移。② 有效旋钮是 generic `-unroll-threshold=100000`：asm +19.2%、libr3d.dll +21.3%（61.1→74.1 MB），400K **冷 prefill A/B 65.0 s（6,082 tok/s）vs 65.1 s（6,068 tok/s）= +0.15%** ⇒ 判 N-A。证据 `tmp-scratch/unroll-flag/`、harness `E:\software\radiance-qwen4\unroll-ab\`（影子 home + `unroll-ab.ps1`/`unroll-ab-driver.ps1`，stop prod→两臂→起回，prompt 750,000 字符 = 394.8K token）。**方法教训**：改 prefill 前先做「同 TU 逐字节 asm 比对」证明 flag 真的生效，再花 30 min 建第二棵树编译；文档写入必须 UTF-8（本次误用 GBK 追加过一次，已回滚重写）。**main = b9d9e9e2**；实验分支 `exp/unroll-20261231`（`aea8c874` 仅留 `RAD_HIP_UNROLL_THRESHOLD` knob，默认 0，未 merge）。prod 8099 已恢复 healthy。**第 10 轮剩余队列：P3（hc 68 µs census：txn 还是重复 pass）→ P6（MoE 16–20 行路由）→ P5（spec 集中发布）。**
 
