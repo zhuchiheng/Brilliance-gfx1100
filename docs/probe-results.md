@@ -24673,3 +24673,35 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 - **Round 2（on→off 镜像）**：on 129.7 / 142.5 / 140.9 / 138.3 / 140.9 → MEDIAN **140.9 | 16.22 | 2.29 | 18.9%** | warm ttft 67.3 s；off 142.8 / 143.1 / 143.0 / 143.2 / 143.3 → MEDIAN **143.1 | 15.97 | 2.29 | 18.9%** | warm ttft 60.1 s。ratio **0.985×**；gate PASS。两轮都是首 run 偏慢（132–133，冷效应）。warm TTFT 差（−1.3% / −10.7%）来自 prefill，V4PF 不作用 → 噪声。
 - **判级：判负（no gain：0.985–0.998×，acceptance 门过）**。与 §478 预判一致：register-gated by design、kernel 非带宽受限（§434：22% 峰，compute/latency-bound）⇒ 预取藏不住；双缓冲多占 VGPR。不 merge，env-gated 代码只留分支 `exp/round7-v4pf-20261231`（`8d8743d0`），**main 源码已 revert**（`git checkout -- libr3d/r3d_attn_decode_h256.hip`），libr3d 按 main 重建（`build-v4pf-revert.log`，ninja exit 0）→ 生产恢复 **8099 PID 46356 healthy（08:48:29 起）**。
 - 日志：`E:\software\radiance-qwen4\v4pf-ab-r1.log`、`v4pf-ab-b.log`（+ `.console.log`）、`exp29-v4pf-{off,on}-r1.log`、`v4pf-ab-{off,on}.stderr.log`。注：首跑 08:22–08:26 的 on 臂因脚本 err 文件名写错（`v4pf-on.stderr.log` vs `v4pf-ab-on.stderr.log`）在 READY 后抛错，finally 恢复 prod；off 臂数字（143.3）与 round 1 的 off 复现。
+
+## §480 2026-12-31 08:55 第 7 轮 B/C 上游读毕 → 三项全 N/A（无落点、未上机、未改源码）；第 7 轮 A→C 收口
+
+- **做了什么**：读三份上游 PR 原文（gufo-org/gufo #2701、ggml-org/llama.cpp #35929、stew675/llama-cpp-rdna-boosts #696；直连 github 超时，走本机代理 `http://127.0.0.1:7890` 的 GitHub API，正文落 `E:\software\radiance-qwen4\pr{2701,35929,696}-body.md`），逐条对回本仓代码（`libr3d/r3dh_moe_gemm_iqr.hip`、`arch/common/rad_block_dflash2.h`、`core/engine_draft.cpp` 与 §294 C7 / §295 / §470 / §478 既有实测）。**三项都是 N/A（前提不成立 / 异引擎异硬件形态），不开 A/B、不改源码。**
+
+### B1 gufo #2701（`perf(qwen4exp): run routed experts in one launch and read every decode step ahead`，merged，49 files +2719/−845，head `00f3beae`）→ **N/A**
+
+- **上游在解什么**：gufo 自己的 Qwen4 引擎在 gfx1151（Strix Halo）上 decode 是**权重读取带宽受限**（UD-Q4 197 GB/s / 211 Flash-Next vs 纯读 kernel 207–218 GB/s）。五个 lever：① routed experts gate_up + down **一次 launch**（`moe_fused.hip.cpp` 695 行，waves 常驻、下一行预读，Q8_0 down 1–8 行、K-quant 1–5 行）② `StepReader` **32 MiB host cache 预读下一 step 权重** ③ nontemporal loads ④ dense Q8_0 persistent-wave 投影（`dense_fused.hip.cpp` 179 行）⑤ load+wait 同块 fix。数字（无 drafter）：UD-Q4 70.9→78.7 (+11%)，DFlash2 greedy 134.8→139.7 (+3.6%)，UD-Q8 56.2→57.1 (+1.7%)，8 users 多 ~0。
+- **对我方逐条对回**：
+  1. **host cache / StepReader = 无落点**：整模型已驻 VRAM（elastic 17.74 GiB，专家 15.16 GiB + KV 2.36 GiB @409600），没有流式权重读 → 没有「下一 step 预读」可省；nontemporal loads 同样是服务 host cache 的（本仓 `r3dh_moe_gemm_iqr.hip` 无 nt load，但有 8 个别的 kernel 用了）。
+  2. **单 launch = 已经是形态**：我方 routed experts 本来**每个投影一次 launch**（gate_up：N=1024 K=2048 n_expert=256 top_k=8 parts=2 → `r3dh_rad_moe_gemm_iqr`；down：N=2048 K=512 parts=1 → `r3dh_rad_moe_gemm_iqr_mod4`，`libr3d/r3dh_moe_gemm_iqr.hip` 的 `moe_iqr_launch`），decode band 还走 chained form（`g.chain`，:740 附近；map 路径 2 launches）。**跨 workgroup wait 把 gate_up/down 合成一次 launch** 理论上只能省每层 1 次发射。
+  3. **launch 轴 = 已被反复量死**：§295 口径 launch 地板 1.30 µs b2b / 2.26 µs bracketed（且那是 `rad_memset_async` 4-byte fill 的口径；AQL packet 路径无 queue barrier）；§294 C7 已关闭 gemm_nt_q 的 wave/occupancy 轴（M≤16 全 mt=1、M=1 16.52 µs）；§470/r3dh_gemm_iqr.hip:429-430「what limits these rows is the trellis decode, not the wave count」。40 层 × 2 launch / step，按 1.3 µs 全算也只有 ~0.1 ms/16 ms，且这些开销大部分已被异步队列藏掉 → 不构成可测收益。
+  4. **带宽前提 = 反过来**：§434 我方 kernel 22% 峰 / compute-latency-bound、trellis decode ~300 vector instr/unit；§294 C7「mt=1 同路同 grid」= wave 数与 occupancy 都不敏感。gufo 的 +11% 是它的带宽墙（197→~218 GB/s）给的，我方没有这面墙。
+- **结论**：**N/A（五 lever 全落在已被实测关闭的轴或不存在的前提上）**。唯一可想到的加法（同 launch 内 gate_up→activation→down 的跨 workgroup wait）收益上限 ≤ 1 次发射/层，不值得立项；留作 watch 不排期。
+
+### B2 llama.cpp #35929（`speculative : add native DFly2 drafting for HY4 Flash`，merged 2026-12-30T19:11Z，24 files +1482/−17，head `8d47a9a8`）→ **N/A**
+
+- **上游在解什么**：给 **HY4 Flash**（`hy_v4_next_dfly` 外挂 drafter，220B-A12B，MLA + indexer）补 llama.cpp 原生 DFly2 drafting：drafter 共享 target 的 embeddings / output head / 选中的 MLA rows；每 active slot 独立 attention mask、anchor 与**临时 draft block（在 target KV 之外）**；verifier 可逐 slot 拒不同 suffix；跨 microbatches 按 seq+pos 跟踪 target output rows。仅支持 schema-1 sidecar、text prompt、greedy、unquantized target KV；n-max default 5、8 positions ⇒ clamp 7。RTX PRO 6000 4 slots 201.26→282.27 tok/s (1.40×)，但仅 9/12 与 target-only 逐字一致（greedy 差异 open）。
+- **对我方**：DFlash2 **已是本仓原生实现**（`arch/common/rad_block_dflash2.h` 120 KB：depth d 一次 forward over d+1 positions，anchor + mask tokens，`dflash_select`；`core/engine_draft.cpp` 127 KB；chain7 / tree9 几何已在 §430 系 tuned），生产 `max-num-seqs 1`（`engine_draft.cpp:42` n_slot = max_seqs 的 per-seq slot 字段已存在）；该 PR 的收益来源是 llama.cpp 侧「让第二套 drafter 不重复 target 的 embedding/head/MLA 行」——Qwen4 侧本仓没有这个重复。跨 microbatch row 跟踪 / per-slot draft block 是 llama.cpp 多槽工程（我方单槽生产用不到）。
+- **结论**：**N/A**（架构专用侧车接线；若将来开多序列，per-slot draft block 可当设计参考，但非本轮候选）。
+
+### C stew675 `llama-cpp-rdna-boosts` #696（`sched: optional, less waiting between GPUs with -sm layer`，closed 2026-12-31T00:38Z，3 files +109/−0，head `18a51668`）→ **N/A**
+
+- **上游在解什么**：纯 **llama.cpp 多 GPU 调度器**改动（`ggml/src/ggml-backend.cpp` +15/−3，其余是 wip patch/README/logs）。`GGML_SCHED_DEFER_ALLOC_SYNC=1` 时：`ggml_backend_sched_alloc_splits()` 在 `!buffers_grown && !multi_device` 跳过 `for i: ggml_backend_synchronize(backends[i])`（让 GPU0 在 GPU1 跑完 ubatch N 之前就起 N+1，`-sm layer` pipeline parallelism），并跳过 `ggml_backend_sched_copy_input()` 里对当前 copy slot 的 event sync。未测试 3 GPU / 多槽 / 专家在 RAM。数字 r701 2×R9700 Flash-Next IQ3_XXS：8K 2589→3075 (+19%)、31K 4034→4929 (+22%)、100K 4308→5199 (+21%)，decode 70.1→68.8 (−2%)，greedy 一致。
+- **对我方**：Radiance 是**单卡单设备**（gfx1100）自有 scheduler + arena planner，没有 ggml backend sched、没有跨设备 pipeline in flight；这个 wait 只在多设备下存在。单卡无对应物 → **N/A**。
+- **结论**：**N/A**（异引擎的跨卡调度；不是 kernel / 单卡杠杆）。
+
+### 第 7 轮收口
+
+- A（§478 PR#695 评估 → §479 V4PF 移植 + 400K A/B 两轮镜像 0.998× / 0.985× 判负）→ **判负**（已 merge 前回滚、main 干净、libr3d 已重建、生产 8099 PID 46356 healthy）。
+- B1 gufo#2701 → N/A；B2 llama.cpp#35929 → N/A；C stew675#696 → N/A。
+- 本轮**无代码改动、无引擎重启、无新 A/B**；main = origin/main = `6abb8e1d` 之后的本条 docs commit。
