@@ -112,6 +112,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstdlib>
 
 namespace rad {
 namespace arch {
@@ -243,6 +244,7 @@ struct Dflash2 {
         rad_buf ds    = 0;  /* [srows, 1]       f32  one scale a row */
         rad_buf dsum  = 0;  /* [n_embd/128, pad] f32 GROUP-major, quant_act_i8's asum plane */
         rad_buf dlog  = 0;  /* [srows, head_rows(g)] bf16  the coarse logits; f32 from w_thead */
+        rad_buf dlog_pre = 0; /* [srows, head_rows_pre(g)] the prefix head's logits; 0 = off */
         rad_buf cand  = 0;  /* [srows, sel_topk] i32  candidate token ids, global */
         rad_buf unary = 0;  /* [srows, sel_topk] f32  and their logits */
         /* Vocab-parallel pairs, declared only when head_sharded(g): (int32 id, f32 value) pairs
@@ -263,6 +265,12 @@ struct Dflash2 {
     static bool    head_sharded(const Geom& g) { return vocab_head_sharded(g); }
     /* Rows of the draft head on this rank, and so the width of `dlog`. */
     static int64_t head_rows(const Geom& g)    { return vocab_head_rows(g); }
+    /* The prefix head's rows when RAD_DF2_HEAD_ROWS names a cap below the full head, else 0. */
+    static int64_t head_rows_pre(const Geom& g) {
+        const char* v = std::getenv("RAD_DF2_HEAD_ROWS");
+        const int64_t cap = v ? std::atoll(v) : 0;
+        return cap > 0 && cap < head_rows(g) ? cap : 0;
+    }
 
     Geom    g{};      /* the drafter's geometry, not the trunk's */
     Config  cfg{};
@@ -380,6 +388,10 @@ struct Dflash2 {
      * rows are this rank's vocabulary slice, so above one rank the head must be vocab-sharded
      * (head_sharded). 0: the copy. */
     rad_weight w_thead = 0;
+    /* RAD_DF2_HEAD_ROWS: a zero-copy row slice [hcap, n_embd] of w_thead for the prefix head's
+     * logits_gemm; logits_gemm_i8's layout hook wants the weight plane to be exactly
+     * [n_vocab, n_embd], so the prefix op cannot read the full head handle directly. 0 = off. */
+    rad_weight w_thead_pre = 0;
     /* Config::vocab_real's fill over this rank's padded columns of `dlog`, [pad_lo, pad_lo +
      * pad_n); 0 when this rank holds none. */
     rad_op     op_dpad = 0;
@@ -1174,6 +1186,21 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     const char* const dlt = w_thead ? "f32" : g.dtype;
     RAD_ARCH_TRY(dhead.declare_gemm(b, g, srows, head_rows(g), w.sel_h, w.dq, w.ds, w.dsum,
                                     w.dlog, w_thead));
+    /* The prefix head (Strata 156ac50f): a second head GEMM over the first `hcap` vocabulary
+     * rows, declared only when the cap names one (RAD_DF2_HEAD_ROWS). The scheduler's
+     * high-window gate then leaves every step but the widened ones on it. */
+    const int64_t hcap = head_rows_pre(g);
+    rad_weight w_pre = w_thead;
+    if (hcap && w.dlog_pre && w_thead) {
+        const uint32_t hd = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
+        w_pre = decl_w_alias(b, w_thead, nm.f("df_dlog_pre.weight"), hd, {hcap, g.n_embd},
+                             RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model(), 0);
+        if (!w_pre) return RAD_E_INVAL;
+        w_thead_pre = w_pre;
+    }
+    if (hcap && w.dlog_pre && w_thead)
+        RAD_ARCH_TRY(dhead.declare_gemm_pre(b, g, srows, hcap, w.sel_h, w.dq, w.ds, w.dsum,
+                                            w.dlog_pre, w_pre));
     if (cfg.vocab_real > 0) {
         const int64_t off = head_sharded(g) ? g.vocab_off : 0;
         const int64_t lo  = std::max<int64_t>(cfg.vocab_real, off);
@@ -1204,6 +1231,9 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     if (!rerank) top_w = cfg.sel_topk;
     RAD_ARCH_TRY(dhead.topk.declare_topk(b, g, srows, head_rows(g), top_w, dlt, dh_shard,
                                          w.dlog, w.cand, w.unary, w.dpair));
+    if (hcap && w.dlog_pre && w_thead)
+        RAD_ARCH_TRY(dhead.topk.declare_topk_pre(b, g, srows, hcap, top_w, dlt, dh_shard,
+                                                 w.dlog_pre, w.cand, w.unary, w.dpair));
     if (rerank)
         RAD_ARCH_TRY(dhead.declare_rerank(b, g, srows, top_w, head_rows(g), dh_shard, w_lm,
                                           w.sel_h, w.cand, w.unary, w.dpair));
@@ -1573,10 +1603,16 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
     RAD_ISSUE_N(c, op_gather, S, RAD_B(cur_h), praw(batch->out_ids, RAD_I32, S), brows(w.sel_h, S));
     if (cfg.lili) return;   /* the plugin's correlator takes sel_h from here */
 
-    dhead.step_logits(c, S, w.sel_h, w.dq, w.ds, w.dsum, w.dlog, w_thead);
-    if (op_dpad) RAD_ISSUE_N(c, op_dpad, S, bcol(w.dlog, pad_lo, pad_n, S));
-    if (op_dcap) RAD_ISSUE_N(c, op_dcap, S, brows(w.dlog, S), brows(w.dlog, S));
-    dhead.step_topk_rerank_merge(c, S, w.sel_h, w.dlog, w.cand, w.unary, w.dpair, w.dgath, w_lm);
+    /* The prefix head: a step the scheduler widened (df2_head_full) reads the full head; every
+     * other step reads the prefix plane. The prefix plane carries no pad fill and no softcap --
+     * tanh is monotone, so the cap reorders nothing (production has neither). */
+    const bool head_pre = dhead.op_dlogits_pre && !batch->df2_head_full;
+    dhead.step_logits(c, S, w.sel_h, w.dq, w.ds, w.dsum,
+                      head_pre ? w.dlog_pre : w.dlog, head_pre ? w_thead_pre : w_thead, head_pre);
+    if (op_dpad && !head_pre) RAD_ISSUE_N(c, op_dpad, S, bcol(w.dlog, pad_lo, pad_n, S));
+    if (op_dcap && !head_pre) RAD_ISSUE_N(c, op_dcap, S, brows(w.dlog, S), brows(w.dlog, S));
+    dhead.step_topk_rerank_merge(c, S, w.sel_h, head_pre ? w.dlog_pre : w.dlog, w.cand, w.unary,
+                                 w.dpair, w.dgath, w_lm, head_pre);
 
     RAD_ISSUE_N(c, op_hp, S, brows(w.sel_h, S), RAD_W(w_selp), brows(w.hp, S));
     /* A tree's outputs as views exactly its nodes wide, at the buffers' row pitch: at the short
@@ -1897,6 +1933,11 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
      * target head) dlog must be f32 here already -- logits_gemm's entry refuses bf16 out. */
     dw.dlog    = decl_b(b, nm.f("df_dlog"), (df->w_thead || o.head_w) ? RAD_F32 : dg.act_dtype,
                         {sr, Dflash2::head_rows(dg)});
+    if (Dflash2::head_rows_pre(dg) > 0 && o.head_w) {
+        dw.dlog_pre = decl_b(b, nm.f("df_dlog_pre"),
+                             (df->w_thead || o.head_w) ? RAD_F32 : dg.act_dtype,
+                             {sr, Dflash2::head_rows_pre(dg)});
+    }
 
     const int64_t tw = df->w_lm ? df->top_w : dc.sel_topk;
     dw.cand  = decl_b(b, nm.f("df_cand"),  RAD_I32, {sr, tw});
