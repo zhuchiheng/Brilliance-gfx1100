@@ -36,3 +36,7 @@ deploy/windows-launchers/probe/*.txt
 
 # session scratch: tmp-* files/dirs live under tmp-scratch/, not tracked
 tmp-scratch/
+# root-level experiment residue (2026-12-31: logs/reports/dll backups moved under tmp-scratch/tidy-*)
+/*.log
+/kbench-*.md
+/bin-backup-*/
