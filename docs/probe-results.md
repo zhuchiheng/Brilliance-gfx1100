@@ -25104,3 +25104,5 @@ ON/OFF 比值 **1.700 / 1.676**，两轮都过 1.03 采纳线 → **SURVIVES**�
 **短档回归（门不泄露）**：s32 OFF 194.5 / ON 194.3 tok/s（ms/step 15.31/15.32；2.98 tok/step；acc 28.9%；draft_n 298 / acc_n 86 两臂逐发相同）；s60 ON 206.2 / OFF 205.7（15.14/15.18；3.12；33.3%；267/89 两臂相同）。与 DESIGN 预登记通过判据（短尺寸 ON/OFF 签名逐发一致）相符。
 
 **限定**：单 prompt 切片（tail-1200）、greedy、exp29 口径；warm TTFT（每次起引擎的冷 prefill）OFF r1 124.4 s、ON r1 69.7 s、ON r2 66.0 s、OFF r2 66.1 s——首臂冷态差，不作 prefill 指标；任务级质量 A/B 未做。A/B 脚本 verdict 行 `@($ratio1 -ge 1.03, $ratio2 -ge 1.03)` 在 PS 5.1 被解析成数组比较抛错（exit 1），数字已全量入 log（ROUND1 1.700 / ROUND2 1.676），finally 已恢复 prod——**手工按日志判 2/2**。判级写 `docs/audit-rounds.md` 3-a 行 / `HANDOVER.md` §0；实现 commit 见本节尾。
+
+**采纳（生产）**：2027-01-01 00:47 已把 `set "RADIANCE_QWEN4_LAW4_ADMIT=1"` 写进 `E:\software\radiance-qwen4\start-radiance-qwen4.bat`（BRILLIANCE_KVDEPTH=4 行后；备份 `archive-20261231\start-radiance-qwen4.bat.pre-law4admit`），stop→scheduled task 重启 prod 8099：**PID 58928（00:47:27 起）health ok**；`radiance.stderr.log` L141 有 LAW4_ADMIT=1 的 INFO 签名（L228 是 /config dump）。门槛 262144 → 短请求行为不变（32K/60K 实测签名逐发相同）。commit `2aae8284`（exp/qwen4-law4-admit-20270101）→ merge `10671bf8` on main。
