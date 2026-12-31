@@ -23950,6 +23950,8 @@ max_model_len 409600）；RadianceWatchdog 已 Enable（Ready）。试验期用 
 
 ## §441 E2 merge 进 main（2026-12-28 21:46）：main 重建 + 三门全过，生产切 main build
 
+> ⚠️ **build 归属注记（§490 / AUDIT-final §二-3，2026-12-31 审计追加）**：§441–§456（12-28 21:46 至 12-30 18:56）实测的一切绝对值均出自**带 E2（1702464d）的 build**；该窗内 acc≈24.6%、exp29≈157 tps 是 E2 态读数而非「切片差异」（§440 L23947 免责句为假，同 exp29 tail-1200/128 同协议）。§441 「三门全过/无回归」判定无效：§436 (L23843) 已证 det 门对 mask 改动零鉴别力，且对照臂同带 E2。clean build（bc5e03d9）数字自 §457/§459 起。跨此窗的 tok/s/acc 一律不得互比。
+
 用户令 m21653「（原话已脱敏）」。做法：main 先 ff 到 ff545b81，cherry-pick `305b12b1`（E2 kernel，r3d_attn_decode_h256.hip +99 行）→ 新 main `1702464d`；再 `4f2b9891/9c0179c7/39f6c75f`（HANDOVER + §438/§439 docs）；`f753e4d6` 只取文档部分（cherry-pick -n 后 restore 三个 libr3d 代码文件），E5 代码不进 main → docs commit `932a0745`。已推 origin/main（ff545b81..932a0745）。
 
 **验证（main build）**：
@@ -24800,3 +24802,13 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 - **可复用的方法**：(1) 第二棵构建树 `build-win\hip-unroll`（原地 relink 会因 prod 映射 DLL 而失败）；(2) `unroll-ab\home` = junction/hardlink 影子 radiance_home（只 `kernels\libr3d.dll` 是真实副本，禁止 Copy-Item 写到 hardlink）；(3) `unroll-ab.ps1` + `unroll-ab-driver.ps1`（stop prod → 两臂 → 起回，含 operator key 与 GBK 配置只改 port/radiance-home 两行）；(4) prompt = probe-results.md 前 **750,000 字符** = 394.8K token（1.89 字符/token）。
 - **第 10 轮其余腿**：P3（hc 68 µs census）、P6（16–20 行路由）、P5（spec 集中发布）仍在队列；本轮**无源码改动**（config knob 已撤）。
 - **现场**：prod 8099 已恢复 healthy；两臂各 5 发 decode 也可按同一 harness 跑（-Phase decode）。
+
+## 四百九十、全档审计收口（2026-12-31，8 段并行台账 → docs/audit-2026-12/）
+
+对 §1–§488 做了逐节审计（8 份分段台账 + AUDIT-final.md 总集成，全部只读，行号锚定）。
+核心结论：**八种系统性失效模式**（前提过期不复检 / 窗口身份读错 / 估算碰 3% 线 / 静默 no-op 签名 /
+判定文字不随机制更正 / 自封穷尽 / 90+ 条 OPEN 无人认领 / 多值并存）。
+产出 = AUDIT-final.md 的 **16 条 P0 复测队列**（首三条：lawless 准入长度门 +3.2~5.5% 从未被实测否掉，
+§454 c6=+7.0% 需 clean-build 复测，§441–§456 绝对值全部带 E2 build 归属注记）、
+**8 条无正当死因候选**（判词降级 UNVERIFIED-CLOSED，全文在 §三）、跨段冲突裁决表与六条防再犯纪律。
+本节起一切新判级按「判负三问 + 验证四步 + 生效签名」执行。细节一律引 docs/audit-2026-12/。
