@@ -25194,3 +25194,32 @@ ON/OFF 比值 **1.700 / 1.676**，两轮都过 1.03 采纳线 → **SURVIVES**�
 **清理**：实验分支 fa3a0c2f 留档；main 已 checkout 并重编使 `qwen4exp_fp8.dll` 回到 main 版（1,263,616 B 03:26:36）；prod 8099 用 `restart-prod-law4admit.ps1` 恢复 **PID 45432 health ok（03:27:10 起）**；未设 RAD_DF2_HEAD_ROWS。
 
 **产物**：`E:\software\radiance-qwen4\{2g-probe.ps1,2g-ab.ps1,2g-off-arm.bat,2g-on-arm.bat,2g-probe.log,2g-probe2-stdout.log,2g-on.stderr.log,2g-graph-on.json,2g-stats-on.json}`；分支 `exp/df2-headrows-arch-20270101`（fa3a0c2f）。
+
+## 500. 2027-01-01 07:45 第 3 批 3-c：trellis「格式地板」翻案探针（`RAD_MOE_WK` 强制 wide_k=false + K 分裂/块形 form 扫）→ **判负（M=1 最好 338 GB/s，< 450 门）**
+
+**立项**：`docs/audit-2026-12/audit-seg-6.md` F-31 —— §388 的「格式地板」说与 §385/§386（发射率约 12%、M=8 pd2 820.3 GB/s）直接矛盾。判据（`docs/audit-rounds.md` 3-c）：`moe_w4nl_probe` 冷测 M=1 S1 对照 257–333 GB/s，≥450 才进引擎。探针 `deploy/windows-launchers/probe/moe_w4nl_probe.exe <libr3d.dll> iqr`，几何 S1 N1024 K2048 token AG256、M=1、L1、pd1（8.04 MiB wt/call）。
+
+**假设一：生产 `wide_k` 门把 M=1 关进 4-wave split，改成单 wave 长 walk（KW=1, RTB=4）应更快** —— 否。源码 `libr3d/r3dh_moe_gemm_iqr.hip`：`wide_k = g.nkb >= 8u && (g.T < kOneWaveMinRows || (g.N / 16u) % 4u)`（kOneWaveMinRows=20）；wide 形式 = `GO(4u, 1u, false, 1u, 1u)`（4 waves × 1 tile），长 walk = `GO(1u, 4u, false, 1u, 1u)`（1 wave × 4 tiles）。分支 `exp/iqr-widek-20270101`（a093a60a，仅 `libr3d/r3dh_moe_gemm_iqr.hip` +27/−1，不 merge）：`RAD_MOE_WK=0` 强制 wide_k=false、`=1` 强制 4-wave、未设 = 生产规则。S1 M=1 pd1 交替重复 4 次（每臂）：
+- base（生产规则）23.1/24.1/23.3/23.4 µs = 340.2/325.6/336.4/335.9 GB/s（中位 23.35 µs / 336.2 GB/s）
+- `RAD_MOE_WK=0` 25.2/25.6/25.0/25.3 µs = 310.9/307.1/314.3/310.3 GB/s（中位 25.25 µs / 310.6 GB/s）→ 一致慢 8.1%
+- `RAD_MOE_WK=1` 23.6 µs = 333.2 GB/s = base
+
+⇒ 强制 wide_k=false 判负（310 < 336，且 < 450 门），不进引擎。
+
+**假设二：K 分裂数 / 块形 (KW, RTB) 不对** —— 把 knob 扩为整族 form 选择（同一模板 `moe_iqr_body<F,KW,RTB,...>`；在 (1,4)/(4,1) 之外新增 (2,1)/(8,1)/(1,1)/(4,2) 四个实例化，仅探针分支）。S1 M=1 L1 pd1（单发）：
+
+| RAD_MOE_WK | form (KW,RTB) | µs | GB/s |
+|---|---|---|---|
+| 未设 | 生产（T<20 → wide (4,1)） | 23.5 / 24.0 | 333.6 / 327.0 |
+| 1 | (4,1) | 23.2 | 338.1 |
+| 2 | (2,1) | 23.6 | 332.7 |
+| 4 | (8,1) | 25.9 | 303.4 |
+| 5 | (1,1) | 25.2 | 311.4 |
+| 7 | (4,2) | 24.7 | 317.6 |
+| 0 | (1,4) | 25.6 | 306.9 |
+
+无一 ≥450；最好 338.1 = base ±1%。其它 M（单发，噪声大，仅参考）：M2 base 39.3（399）/ (2,1) 36.3（432）略快但 M1 同；M4 base 65.1/63.5（483/494），(1,1) 63.2、(1,4) 63.0 同，(4,1) 69.5、(4,2) 72.3、(8,1) 83.7 慢；M8 pd1 base ~116.2/116.8（540/538）。注意同一臂 pd 列（pd 只影响 dot 路径）的 M8 数据也散 ±50% → M≥4 不可单发判；M=1 交替重复一致可用。
+
+**判级**：**判负，不进引擎**。M=1 S1 的 ~23.5 µs / 334 GB/s 地板不是 wide-K 门、不是 K 分裂数（1/2/4/8 波一 tile）、也不是 RTB 1/2/4 块形造成的 —— 这一族里生产规则已经最快（±1%）。§388 地板说维持（与 §386 M=1 257–333 一致）；「发射率 12% vs 地板」这条翻案路关闭（N-A）。§388 的 M=8 pd2 820 GB/s 与「M=1 有地板」不冲突（M=8 有 8× 行复用）。
+
+**产物**：分支 `exp/iqr-widek-20270101`（a093a60a，`RAD_MOE_WK` 探针 knob，留档不 merge）；日志 `E:\software\tmp-scratch\3c-widek\{base,wk0,wk1,rep1..6,sweep-*}.log`；main 已 checkout 并重编回生产版 libr3d.dll（61,095,936 B 07:42:38）；prod 8099 已用 `restart-prod-law4admit.ps1` 恢复（07:43:17 health ok，PID 63524）。
