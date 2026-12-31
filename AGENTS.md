@@ -7,29 +7,23 @@ Radiance 2.8.0（Brilliance gfx1100 fork）+ Qwen4-35B-A3B，单卡 RX 7900 XTX 
 **400K 上下文下 chat decode 超过 200 tps，不设上限。**
 这张卡、这套硬件不能有任何浪费。
 
-## 铁律负二：动 40 GiB 容器之前必须做真副本（2026-12-16 事故）
+## 铁律负二：动 40 GiB 容器做真副本；结论以终局核查为准（2026-12-16 事故，2026-12-31 审计更正）
 
-**`--in-place` 不是「只加不减」。** 它按**新声明**重写目录，声明里没有的权重会被移出目录。
-DFlash2 替换 MTP 头时 `blk.40` / `mtp.*` 从声明里消失，`--in-place` 就把它们从容器里删了。
-
-**后果**：DFlash2 实例仍能跑（237.5 tps、推理哈希无损），所以损伤被隐藏了一整晚，
-直到起 MTP 生产才暴露：`gemm_nt_q i8a8h M=2048 -> no device kernel`。
-
-**恢复过程（代价：约 4 小时 + 40 GiB 重下）**：
-
-    .pre-append 只有 256 字节 header，不含 meta/字符串表 —— 写回后 n_layers 读成 0
-    真正的损伤在字符串表：DFlash2 转换覆盖了 str_off+1..+9（原为 "n_layers\0"），
-      meta[0].key 正指向那里，所以 get_i("n_layers") 查不到，值 40 一直完好
-    手工补回那 9 字节后 n_layers 恢复，但暴露出下一层损伤（ssm_inz 的 dtype 推导变化）
-    最终只能从 HF 重下原容器（davetha 那个仓库的 sha256 与我们原容器逐字节一致）
+> **2026-12-31 审计 1-e 更正（依据 §237 现 L13288–13318）**：本节旧版写「`--in-place` 把 `blk.40` / `mtp.*` 从容器里删了」 —— **不成立**。
+> ① **容器一直是好的**：§237 终局核查 `n_layers 40`、`blk.40.*` 527 条、`directory` 22149 个权重、`ssm_inz` 编码与生产 recipe 一致。
+> ② 生产起不来的真因 = **`BRILLIANCE_DEVICE=host` 残留 + `cmd /c set ... &&` 的引号转义**；`gemm_nt_q i8a8h M=2048 -> no device kernel` 是 host-only 后端的报法（所有 device row 都这样报）。
+> ③ 「`blk.40` = 0」是把 **`rad-info` 遍历输出提前退出**（只打到 `ssm_inz`）误读成「权重被删」 —— 先看 `directory` 那一行的 count。
+> ④ 唯一的真实损伤是第 234 节**自己截断文件**时留下的字符串表 9 字节（`n_layers` 被 DFlash2 转换覆盖），第 236 节已补回；重下的 HF 副本 sha256 与原件一致。
+> ⑤ 教训条款保留：「动大容器前先做真副本」「不要立刻截断」「推理哈希无损 ≠ 结构无损」。旧叙事不得当已证事实引用。
 
 **纪律**：
 
-    ① 动任何 >1 GiB 的容器前，先 `Copy-Item` 一份真副本（硬链接不算：--in-place 写同一 inode）
-    ② `--in-place` 失败后【不要立刻截断】—— 新 header 写在文件末尾，截断会把它切掉，
-       把「可回滚」变成「不可恢复」
+    ① 动任何 >1 GiB 的容器前，先 `Copy-Item` 一份真副本（硬链接不算：写同一 inode）
+    ② 改容器的命令失败后【不要立刻截断】—— 新 header 写在文件末尾，截断会把它切掉，把「可回滚」变成「不可恢复」
     ③ 「推理哈希无损」只证明输出正确，不证明容器结构未被修改
-    ④ 已知同款容器的 HF 副本：davetha/Qwen4-35B-A3B-Uncensored-Radiance-IQ4R-V4
+    ④ 报「权重缺失 / 容器损坏」前先核 `directory` 的 count 与 `n_layers`；`rad-info` 输出截断 ≠ 权重缺失（§237）
+    ⑤ 「no device kernel」先看后端类型（host-only 下每个 device op 都这么报），再查 row 缺失（§237）
+    ⑥ 已知同款容器的 HF 副本：davetha/Qwen4-35B-A3B-Uncensored-Radiance-IQ4R-V4
        （sha256 4fd31bc8acc51bae27123b3f3bb301807ed1568717dbe4bdc230a4ff87703095）
 ## 铁律负一：起长驻服务必须脱离 harness 进程树（2026-12-15 两次实证）
 
@@ -41,7 +35,7 @@ DFlash2 替换 MTP 头时 `blk.40` / `mtp.*` 从声明里消失，`--in-place` �
 2. 用户在自己的终端里跑 start bat。
 
 **用完服务别让 agent 起——除非走路径 1。**
-## 铁律零：先查电源计划（2.47 倍）
+## 铁律零：先查电源计划（2.5±0.1 倍；旧写 2.47，出处 §四十五，非精确常数）
 
 **这是第一个要检查的东西，比任何 kernel 优化都重要。**
 
@@ -62,14 +56,14 @@ powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMIN 5
 powercfg /setactive SCHEME_CURRENT
 ```
 
-**400K chat decode 实测：平衡 100.82 中位（方差 1.7x）→ 高性能 260.68 中位（方差 1.05x）。**
+**400K chat decode 实测：平衡 100.82 中位（方差 1.7x）→ 高性能 260.68 中位（方差 1.05x）。**（倍数为 2.5±0.1：2.47 / 2.586 / 2.18 是同一量不同量法，§四十五）
 
 **原因：2129 个 op 在 `libavx`（CPU 实现），每步 host 串行时间跟着 CPU 频率走。
 平衡计划把 PROCTHROTTLEMIN 直流档压到 5%。**
 
 **（2026-12-17 更正：原「kv_resolve 占 16.6%、走 avx_kv_resolve 全量校验扫描」一句已被
 §46/§133 证伪——avx_kv_resolve 入口标记在 400K 一个字没打，实跑 GPU `kv_resolve_i32`，
-重采只占 1.2%。电源计划 2.47x 的教训本身仍成立，它量的是全部 libavx host op 的串行总和，
+重采只占 1.2%（8K decode 窗；流式 400K 窗为 14.1%，§266）。电源计划 2.5±0.1x（旧写 2.47，§四十五）的教训本身仍成立，它量的是全部 libavx host op 的串行总和，
 不是 kv_resolve 一项。见 docs/probe-results.md §46、§133。）**
 
 **引擎启动日志里就写着 `note cpu-governor: ... fix: powercfg /setactive SCHEME_MIN`。**
