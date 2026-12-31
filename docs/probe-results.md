@@ -24784,3 +24784,19 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 - **判级：N-A（对 decode logits）**。P1 不写代码、不建 flag、不跑 A/B。§486 里「只打 logits_gemm 5.4–6.0%」的收益归属撤回。
 - **P1 残留（唯一还开着的口子）**：`hc_*` 的 bf16 行（hc=4 ⇒ 16384 B = 8×2048，落网）是否是「多 CTA 同步同列」形态 —— 若是，`hc_read`（12–13.5%、68–78 µs/call）才有 camping 可能。前置 census（读 `r3dh_hc_read.hip` 的 ld 与 block 映射，0.5 天）比 pad 试验便宜，先做 census。
 - **教训**：§486 的改判①用的是 H=5120（moe gate_up 的 K），不是 n_embd=2048；行距数字一错，判级方向就反了。**行距类结论必须钉住 n_embd 再算。**
+
+
+## §488 2026-12-31 22:10 修正②③：P2 unroll 阈值 = **N-A**（400K 冷 prefill 65.0 vs 65.1 s，+0.15%）
+
+- **证据链**：`E:\software\radiance-gfx1100\tmp-scratch\unroll-flag\`（cmd.txt = 真实 TU 编译命令、asm-*.s、build.log）与 `E:\software\radiance-qwen4\unroll-ab\`（arm yaml、两个 harness 脚本、ab-*.log）。
+- **编译器事实**：AMD clang 24.0.0git（ROCm/llvm-project bdc35841c97f）。
+  - `-mllvm=-amdgpu-unroll-threshold-local=N`（N=0/600/2000）对 `r3dh_moe_gemm_iqr.hip` 的 device asm **逐字节相同**（18,137,909 B）；`-mllvm=-amdgpu-enable-vopd=true` 能把 asm 改到 18,440,599 B，证明 -mllvm 确实到达设备编译 ⇒ **upstream hipEngine §8.4 引用的那个 flag 在我们服务器上是空操作**。
+  - generic `-mllvm=-unroll-threshold=100000` 有效：device asm **+19.2%**（21,620,805 B），libr3d.dll **+21.3%**（61,095,936 → 74,098,176 B）。
+- **400K 冷 prefill A/B**（单发、同一 prompt、同一卡、两臂先后紧接）：
+  - base（libr3d-base.dll，sha16 15FA7DA06B7CD188）：**TTFT 65.0 s | 6,082 tok/s | prompt_n 394,805 | cache 0**
+  - unroll（libr3d-unroll.dll，sha16 8CF003F93A1B4176）：**TTFT 65.1 s | 6,068 tok/s | prompt_n 394,806 | cache 0**
+  - 差值 **+0.15%**（反向），小于任何噪声日。**判级：P2 = N-A**——+19% 代码体积换不到任何时间。
+- **判定说明**：我们的 prefill 不是「编译器展开不够」受限（§401 结论不变：WMMA/交换/布局）；upstream +166% 那条数据无法按「编译器 flag」迁移过来。
+- **可复用的方法**：(1) 第二棵构建树 `build-win\hip-unroll`（原地 relink 会因 prod 映射 DLL 而失败）；(2) `unroll-ab\home` = junction/hardlink 影子 radiance_home（只 `kernels\libr3d.dll` 是真实副本，禁止 Copy-Item 写到 hardlink）；(3) `unroll-ab.ps1` + `unroll-ab-driver.ps1`（stop prod → 两臂 → 起回，含 operator key 与 GBK 配置只改 port/radiance-home 两行）；(4) prompt = probe-results.md 前 **750,000 字符** = 394.8K token（1.89 字符/token）。
+- **第 10 轮其余腿**：P3（hc 68 µs census）、P6（16–20 行路由）、P5（spec 集中发布）仍在队列；本轮**无源码改动**（config knob 已撤）。
+- **现场**：prod 8099 已恢复 healthy；两臂各 5 发 decode 也可按同一 harness 跑（-Phase decode）。
