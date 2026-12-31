@@ -25106,3 +25106,32 @@ ON/OFF 比值 **1.700 / 1.676**，两轮都过 1.03 采纳线 → **SURVIVES**�
 **限定**：单 prompt 切片（tail-1200）、greedy、exp29 口径；warm TTFT（每次起引擎的冷 prefill）OFF r1 124.4 s、ON r1 69.7 s、ON r2 66.0 s、OFF r2 66.1 s——首臂冷态差，不作 prefill 指标；任务级质量 A/B 未做。A/B 脚本 verdict 行 `@($ratio1 -ge 1.03, $ratio2 -ge 1.03)` 在 PS 5.1 被解析成数组比较抛错（exit 1），数字已全量入 log（ROUND1 1.700 / ROUND2 1.676），finally 已恢复 prod——**手工按日志判 2/2**。判级写 `docs/audit-rounds.md` 3-a 行 / `HANDOVER.md` §0；实现 commit 见本节尾。
 
 **采纳（生产）**：2027-01-01 00:47 已把 `set "RADIANCE_QWEN4_LAW4_ADMIT=1"` 写进 `E:\software\radiance-qwen4\start-radiance-qwen4.bat`（BRILLIANCE_KVDEPTH=4 行后；备份 `archive-20261231\start-radiance-qwen4.bat.pre-law4admit`），stop→scheduled task 重启 prod 8099：**PID 58928（00:47:27 起）health ok**；`radiance.stderr.log` L141 有 LAW4_ADMIT=1 的 INFO 签名（L228 是 /config dump）。门槛 262144 → 短请求行为不变（32K/60K 实测签名逐发相同）。commit `2aae8284`（exp/qwen4-law4-admit-20270101）→ merge `10671bf8` on main。
+
+## 497. 2027-01-01 01:50 第 2 批 2-c：launch-floor 门后复测 → `1.30 µs` 只属于 4 字节 fill 循环；门后真 GEMM 仍 ~5 µs（⛔C11 前置门的答案）
+
+**来源**：`docs/audit-rounds.md` 2-c（s4 F1 / AUDIT-final 4）：§271 的 6.7–7.0 µs（i8v 小形状）出自 §287a 已自批作废的计时体制；§287a 的门后 floor 1.30 b2b / 2.26 bracketed ⇒ C11 奖金池 2.1 ms → ~0.5 ms。协议 = gate 条件下重跑 i8v_probe M=1/8 截距。
+
+**做法**：新探针 `E:\software\tmp-scratch\audit-batch23\gate_probe.cpp`（复制 `deploy/windows-launchers/probe/i8v_probe.cpp` 的 29 个 i8v 形状与 ABI；静态链 `core/rad_core.lib`，与 rad-kbench 同法；直接调 libr3d.dll 导出 `r3dh_rad_gemm_i8a8_m16`；门 API = `rad_stream_gate` / `rad_gate_room` / `rad_gate_open`，事件 `rad_event_create_as(..., RAD_EVENT_LOCAL|RAD_EVENT_HOST_WAIT)` 即 flags=3）。运行目录必须是 `build-win\hip\bin`（与 radiance.exe/libr3d.dll 同处；拷贝到别处/新建 exe 会挂，原因未追）。
+
+**协议校正**：第一版（无 sweep、rad_event_create）门后 fill 5.5 µs，和 kbench 的 1.30 对不上 → 对照 `tools/kbench_timer.cpp` 的 calibrate() 找到两处差别：(a) 开门前先 `sweep()` 64 MiB（1 MiB 片 memcpy）让 GPU 忙；(b) 事件用 LOCAL|HOST_WAIT。补上后 fill 落到 1.31–1.35 µs（M=4/M=8 进程），复现 §287a。无 sweep 的 run2 留作对照（fill 5.50/5.48/5.28；门后形状中位 9.19/10.12/14.16）。
+
+**结果（µs/launch；29 shapes、每形状门后 e0/e1 夹 n=32 次批；两轮 run3/run4）**
+
+| 臂 | ungated 中位 | gated 中位 | gated min–max |
+|---|---|---|---|
+| M=1 | 6.78 / 7.06 | **5.42 / 5.51** | 3.85–16.09 |
+| M=4 | 8.06 / 8.36 | 6.68 / 6.67 | 3.85–18.98 |
+| M=8 | 10.51 / 10.41 | 8.63 / 8.42 | 4.49–20.5 |
+
+- 门后最小形状 tiny 16x128（M=1）：ungated 5.87–6.66 → gated **5.24–5.28**；ffn_down_shexp M=1 6.35→5.13；attn_q (dflash) 7.69→5.05。
+- 门后 4 字节 fill（n≤256 循环）：M=4/M=8 **1.31–1.35 µs**（= §287a 的 1.30 b2b）；M=1 进程 3.65–3.69 µs（当次进程第一个跑，两轮都如此；疑时钟 ramp，未追）。
+- `rad-kbench --op gemm_nt_q --timing-only --report`（`2c-kbench-report.md`）：launch floor **1.31 b2b / 10.36 bracketed**，139 cases timed，124/138 device behind gate；其 gated 小形状（N=1024 K=5120 g128 M=1 5.55 µs；N=5120 K=4096 g128 M=1 12.52；N=34816 K=5120 g256 M=1 168.49）与探针同量级。
+
+**判级 / C11 前置门答案**：
+1. §287a 的 1.30 µs 没测错，但它是 **4 字节 fill 循环** 的 launch floor；同样门后，真实 i8v GEMM 小形状仍是 4.5–5.5 µs（M=1 中位 5.42/5.51），不是 1.3 µs。**「奖金池 2.1 ms → 0.5 ms」不成立**（把 fill 的 floor 当成了所有 kernel 的 floor）。
+2. §271 的 6.7–7.0 µs 口径（ungated 事件夹批）今天 M=1 复现约 6.8–7.1，门后只降到 5.4–5.5 ⇒「~6–7 µs 固定开销」大体真实，不是纯计时假象。**C11/megakernel 预算仍按 ~2 ms 原量级**：M=1 每个 i8v launch 门后仍付 ~5 µs。
+3. 协议敏感性：门后数字依赖「开门前 GPU 在忙」（sweep）+ LOCAL|HOST_WAIT 事件；两条缺一个，fill 就报 5.5 µs。
+
+**局限**：单机单次会话；M=1 首进程 fill 3.65 未归因；只覆盖 i8v 直调形状；未做 exp42-ablate 整引擎消融（本轮门后逐形状数据已直接回答 F1）。
+
+**产物**：`tmp-scratch/audit-batch23/{gate_probe.cpp,build_gate_probe.bat,build_gate_link.bat,2c-gateprobe-run3.log,2c-gateprobe-run4.log,2c-gateprobe-m{1,4,8}.log,2c-gateprobe-m{1,4,8}-run3.log,2c-kbench-report.md}`；脚本 `2c-gateprobe-run.ps1`（停 prod → powercfg high → 跑 → finally powercfg min 5 + restart-prod-law4admit.ps1；最后 prod 8099 PID 51668 healthy）。判级写 `docs/audit-rounds.md` 2-c 行 / `HANDOVER.md` §0。**下一项 = 2-f logits own-head 第二遍**。
