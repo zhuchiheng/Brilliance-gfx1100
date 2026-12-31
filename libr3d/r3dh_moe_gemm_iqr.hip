@@ -46,6 +46,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 
 /* r3dh_moe_gemm_q.hip: the run map of a grouped GEMM at `fm` rows a block, built in `scratch` by
  * one launch; its entry count bound, and the bytes it takes. */
@@ -624,6 +625,19 @@ struct Launch {
     bool chain;   /* the chained form (r4d_chain.h) */
 };
 
+/* The wide-K gate (kOneWaveMinRows): a probe knob. RAD_MOE_WK picks the decode grid's form for a
+ * wide K (8+ blocks) by hand, whichever the shape rule would pick: 0 a wave a weight tile down
+ * all of K and four tiles a block (1 wave/4 tiles); 1 four waves a tile (4/1, the production
+ * wide form); 2 two waves a tile (2/1); 4 eight waves a tile (8/1); 5 one wave a tile (1/1);
+ * 7 four waves a tile and two tiles a block (4/2). Unset leaves the production rule alone. */
+static int moe_iqr_wide_k_force() {
+    static const int n = [] {
+        const char* e = std::getenv("RAD_MOE_WK");
+        return (e && *e) ? (int)std::strtol(e, nullptr, 10) : -1;
+    }();
+    return n;
+}
+
 template <class F, uint32_t PD>
 int launch_form(const Launch& g, RadStream stream) {
     int rc;
@@ -641,10 +655,22 @@ int launch_form(const Launch& g, RadStream stream) {
      * a wide K (eight 128-K blocks and up) under kOneWaveMinRows routed rows is shared between
      * four waves a tile, and a narrow one between kTwoTileMinRows and kTwoTileMaxRows rows gives a
      * wave two tiles in turn and a block eight. */
-    const bool wide_k = g.nkb >= 8u && (g.T < kOneWaveMinRows || (g.N / 16u) % 4u);
+    const bool shape_wide_k = g.nkb >= 8u && (g.T < kOneWaveMinRows || (g.N / 16u) % 4u);
+    const int wkf = (g.nkb >= 8u) ? moe_iqr_wide_k_force() : -1;
+    const bool wide_k = wkf >= 0 ? wkf != 0 : shape_wide_k;
     const bool two = !wide_k && g.nkb < 8u && g.N % (16u * 8u) == 0u &&
                      g.T >= kTwoTileMinRows && g.T <= kTwoTileMaxRows;
     if (g.map)                     R3DH_MOEIQR_GO(1u, 4u, true, kMapTiles, 1u);
+    else if (wkf >= 0) {
+        switch (wkf) {
+        case 0: R3DH_MOEIQR_GO(1u, 4u, false, 1u, 1u); break;
+        case 2: R3DH_MOEIQR_GO(2u, 1u, false, 1u, 1u); break;
+        case 4: R3DH_MOEIQR_GO(8u, 1u, false, 1u, 1u); break;
+        case 5: R3DH_MOEIQR_GO(1u, 1u, false, 1u, 1u); break;
+        case 7: R3DH_MOEIQR_GO(4u, 2u, false, 1u, 1u); break;
+        default: R3DH_MOEIQR_GO(4u, 1u, false, 1u, 1u); break;
+        }
+    }
     else if (wide_k)               R3DH_MOEIQR_GO(4u, 1u, false, 1u, 1u);
     else if (!two)                 R3DH_MOEIQR_GO(1u, 4u, false, 1u, 1u);
     else                           R3DH_MOEIQR_GO(1u, 4u, false, 1u, 2u);
