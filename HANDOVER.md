@@ -14,6 +14,8 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ## 0. 当前接手点（2026-12-31 08:55，§480 后）
 
+**2026-12-31 改名（用户 m14124）**：GitHub repo `zhuchiheng/Brilliance-gfx1100` → `zhuchiheng/radiance-gfx1100`；本地目录 `E:\software\_brilliance_probe` → `E:\software\radiance-gfx1100`（wt-f7844c1 / wt-f9dc347 的 .git 指针与运行目录引用同步改）。路径引用替换 commit `76ac16b8` 已推 origin/main；重建 libr3d.dll 后生产 8099 重启 **PID 13348**（14:38:38 起，context 409600，health ok）。旧名只留在历史归档 / tmp-scratch / .git 日志里。
+
 **§480（2026-12-31 08:55）第 7 轮 B/C 三项全 N/A（无落点、未上机、未改源码）→ 第 7 轮 A→C 收口**：B1 gufo #2701（routed experts 单 launch + StepReader 32 MiB host cache 预读下一 step + nontemporal + dense persistent waves）三重前提不成立——①整模型全驻 VRAM（elastic 17.74 GiB），无 StepReader 对象 ②我方 routed experts 本来每投影 1 launch（gate_up `r3dh_rad_moe_gemm_iqr` / down `r3dh_rad_moe_gemm_iqr_mod4`），decode band 已有 chained form（`libr3d/r3dh_moe_gemm_iqr.hip`、`g.chain`）③带宽/launch/wave 轴已被 §294 C7（mt=M≤16?1:2，M=1 16.52 µs）/§295（1.30 µs b2b 地板）/§434（22% 峰、compute-latency-bound）/§470（trellis decode 限制）实测关闭；B2 llama.cpp #35929（HY4 Flash `hy_v4_next_dfly` 原生 DFly2）N/A——本仓 DFlash2 已原生（`arch/common/rad_block_dflash2.h` 120 KB、`core/engine_draft.cpp` 127 KB），生产 max-num-seqs 1，PR 的「共享 target embeddings/head/MLA rows、per-slot draft block」是 llama.cpp 多槽接线；C stew675 `llama-cpp-rdna-boosts` #696（`GGML_SCHED_DEFER_ALLOC_SYNC=1` 跳 `ggml_backend_sched_alloc_splits` 的逐后端 synchronize，`-sm layer` 2×R9700 prompts +19~22%）N/A——纯 llama.cpp 多 GPU 调度器（`ggml/src/ggml-backend.cpp` +15/−3），Radiance 单卡自有 scheduler 无此 wait。**下一步**：第 7 轮无未决项；无需上机/不开 A/B。新候选待用户指令或下一轮外部扫描。main = origin/main（本条 docs commit）；生产 8099 PID 46356 healthy（未打扰）。
 
 **§479（2026-12-31 08:50）第 7 轮 A 扩展：V4 staging 下一 tile 预取（V4PF，env-gated）+ 400K A/B 两轮镜像序 → 判负（0.998× / 0.985×，acceptance 门 PASS）**：改 `libr3d/r3d_attn_decode_h256.hip` +53/−26（`O_V4PF 4194304`、`RADIANCE_ATTN_V4PF=1` 时 `V4PF=1` 双缓冲 `v4c/v4s[V4B]`、`fetchV4(k0,blkn,buf)/storeV4(buf)`、prologue 预取 t_lo、loop `storeV4(vb); if(ti+1<t_hi) fetchV4(k0+TILE,blkn,vb^1)`，默认 unset 原路径），分支 `exp/round7-v4pf-20261231` commit `8d8743d0` **未 merge**。门：`r3d_qsa_union_device_test …  RADIANCE_ATTN_V4PF=1` 全 ok 0 failures；400K pinned（`v4pf-ab.ps1` off→on / `v4pf-ab-b.ps1` on→off，端口 8097，每臂 warm+5 runs，finally 恢复 prod）：R1 off 142.8/16.01ms vs on 142.5/16.04 → 0.998×；R2 on 140.9/16.22 vs off 143.1/15.97 → 0.985×；两轮 draft_n=386、acc_n=73 逐 run 全同（gate PASS）。注意语料 06:55 多了 `4341.txt`（599→600 files，prompt 367988→368013，run prompt_n 3444→3469）⇒ acc 42.3%→18.9%（draft 222/94→386/73），绝对值低于 §476 非回归。判负（kernel 非带宽受限 §434 22% 峰；预取无可藏）。**main 源码已 revert、libr3d 按 main 重建、生产 8099 PID 46356 healthy（08:48:29 起）**；日志 `v4pf-ab-r1.log` / `v4pf-ab-b.log` / `exp29-v4pf-{off,on}-r1.log`。下一步 = 第 7 轮 B（gufo PR#2701 + llama.cpp #35929 相关性评估）→ C（stew675 PR#696 -sm layer sched）。
@@ -167,7 +169,7 @@ B 线唯一没解释的桶 = §342「其余 23s@43%」；C 线 = C1 soak / C2 ho
 ### 生产现状速查
 - 引擎 **PID 61840**（12-27 17:44 §402 后恢复生产 8099；kv_tokens_total 409688），端口 **8099**，`/health` = `{"qwen4-unc":"resident"}`，`/version` = **2.12.0**，max_model_len 409600，`max_num_seqs=1`，yaml = `E:\software\radiance-qwen4\qwen4-unc.dflash2.yaml`，`RAD_DF2_HEAD_ROWS=0`（patch 功能关闭，生产基线）。
 - **注意**：本轮因 df2 patch 修改了 `rad_runtime.h`（RadBatch 576→584 bytes），全量重建了 kernel DLL（`build.ps1 -Flavor hip`）。旧的 libr3dmoe/librhc/libr3ahead/libr3dx 四个 DLL 不在当前 CMakeLists 中，已删除（它们是 12/23 的旧产物，保留会导致 ABI mismatch）。`pred_draft_test.cpp` 编译失败（`suffix.h` not found）是预先存在的问题，不影响引擎运行。
-- git main 已推 origin（`github.com/zhuchiheng/Brilliance-gfx1100`；§383 = `c0007201`、§384 = `6f4b5ba8`、§384-F = `1361ca58`、HANDOVER 收口 = `ae1bd935`）。
+- git main 已推 origin（`github.com/zhuchiheng/radiance-gfx1100`；§383 = `c0007201`、§384 = `6f4b5ba8`、§384-F = `1361ca58`、HANDOVER 收口 = `ae1bd935`）。
 - 本轮新 commit：`cabaf5f1`（§375）+ `6e8bce07`（§376）+ `6127358b`（§377 census + 杠杆报告）+ `6d7ffd63`（HANDOVER §0）+ `37db4140`（§378 L2 判负）+ `280c913d`（§379 L3 判负）+ `b0fa5b9d`（§380 P2 收口）+ `49a68e0b`（HANDOVER 收口更新）+ `18957424`（docs 搬移）+ `38162424`（§377-380 干净重写）+ `fea2e064`（§381 router 判负 + --perfrtp）+ `317832a5`（HANDOVER §381 收口）+ `d9e73502`（§382 --perfgdn + Windows gdn builder hipMemcpy 修复）+ `c0007201`（§383 t4036 对账 + 撤回 e2e 归因）+ `6f4b5ba8`（§384 审计）+ `a319bcf5`（HANDOVER §384）+ `1361ca58`（§384-F 收口实测）+ `ae1bd935`（HANDOVER 收口）+ `17fe9d67`（§385 C3-1 判负）+ `2a743c61`（§386 Crimson 源码彻查双探针）+ `0be6610a`（HANDOVER §387 收口）+ `ca40dde3`（§388 残差② AHEAD 判负 + HANDOVER §388 收口）+ **§387 docs 补落 = 本 commit**（§387 首次 append 撞 `[IO.File]` cwd bug 未落盘、`0be6610a` 只动 HANDOVER，本次补落 docs）。
 
 ---
@@ -210,7 +212,7 @@ B 线唯一没解释的桶 = §342「其余 23s@43%」；C 线 = C1 soak / C2 ho
 
 ## 3. 仓库、构建、验证
 
-- 仓库 `E:\software\radiance-gfx1100`，main `31f7248` 已推，origin = `github.com/zhuchiheng/Brilliance-gfx1100`。
+- 仓库 `E:\software\radiance-gfx1100`，main `31f7248` 已推，origin = `github.com/zhuchiheng/radiance-gfx1100`。
 - **仓库是 LF**。PS `WriteAllText` 易写 CRLF；改完查 `CRLF=0`。补丁用 `git diff --output`（PS 管道会 CRLF）。新增文档 UTF-8 无 BOM。
 - 构建：改 `.hip` 只编 kernel =
   `cmd /c "call "<vcvars64>" >nul && E:\software\ninja-win\ninja.exe -j 4 -C E:\software\radiance-gfx1100\build-win\hip radiance_home/kernels/libr3d.dll"`

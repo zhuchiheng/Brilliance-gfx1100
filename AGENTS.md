@@ -175,7 +175,7 @@ branch 切换走 git 正常路径，mtime 正确，也不会漏编。
 ## 铁律三：不闭门造车
 
 **定期查上游**（每完成一个方向就查一次，不要连续几个方向都只在本地猜）：
-- `https://github.com/zhuchiheng/Brilliance-gfx1100`（origin）
+- `https://github.com/zhuchiheng/radiance-gfx1100`（origin）
 - `https://github.com/adamczhang/Brilliance`（upstream）
 - llama.cpp 的 gfx11 后端、ROCm composable kernel
 - arxiv：量化 GEMM、MoE 调度、speculative decoding、KV cache 压缩

@@ -27,7 +27,7 @@ rem  ---------------------------------------------------------------------------
 rem  This is the Windows-native build. Brilliance ships gfx1201 (RDNA4) only;
 rem  making it serve gfx1100 took seven source changes, recorded in
 rem  E:\software\radiance-gfx1100\README-gfx1100.md (and its zh-CN twin, mirrored
-rem  on github.com/zhuchiheng/Brilliance-gfx1100). The two that matter at run time:
+rem  on github.com/zhuchiheng/radiance-gfx1100). The two that matter at run time:
 rem
 rem    - libr3d's rad_plugin_open() read /sys/class/kfd/kfd/topology/nodes to
 rem      decide whether a gfx11 card exists. Windows has no KFD topology, so it
