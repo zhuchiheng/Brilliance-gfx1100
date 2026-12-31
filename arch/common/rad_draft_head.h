@@ -216,6 +216,9 @@ struct DraftHeadQ2 {
     rad_weight w_dh      = 0;
     rad_weight w_dhs     = 0;
     bool       head_i8   = false;
+    /* A bf16-scaled int8 head runs the i8a8 GEMM: one f32 scale per (row, 128 of K), from
+     * quant_act_i8g -- quant_act_i8 writes a single scale a row, which i8a8 refuses. */
+    bool       head_i8g  = false;
     /* The scheme an int8 head is declared under: `w8a8` for an F16 group scale, `i8a8` for a BF16
      * one. Set by declare_weights from the plane the container actually holds, read by
      * declare_gemm. See the note there. */
@@ -264,6 +267,7 @@ struct DraftHeadQ2 {
                  * (r3d_gemm_i8a8.hip checks RAD_BF16). Declaring w8a8 for a bf16-scaled head picks
                  * a kernel that then refuses the step. */
                 i8_scheme = sc->dtype == RAD_BF16 ? "i8a8" : "w8a8";
+                head_i8g  = sc->dtype == RAD_BF16;
             } else if (head_known && rad_enc_is(&dhe, "plain") && dhe.n_planes == 1 &&
                        dhe.plane[0].dtype == RAD_BF16) {
                 head_bf16 = true;
@@ -296,11 +300,17 @@ struct DraftHeadQ2 {
                      rad_buf x_in, rad_buf dq, rad_buf ds, rad_buf dsum, rad_buf dlog,
                      rad_weight w_thead = 0) {
         if (!head_bf16 && !w_thead)
-            op_dquant = rw(b, RAD_OP(b, "quant_act_i8",
-                              RAD_PARAMS(RAD_RANGE("M", 1, max_m), RAD_INT("n", g.n_embd),
-                                         RAD_INT("group", W2_GROUP), RAD_STR("dtype", g.dtype)),
-                              RAD_NOWEIGHTS),
-                          { x_in }, { dq, ds, dsum });
+            op_dquant = head_i8g
+                ? rw(b, RAD_OP(b, "quant_act_i8g",
+                          RAD_PARAMS(RAD_RANGE("M", 1, max_m), RAD_INT("n", g.n_embd),
+                                     RAD_INT("group", W2_GROUP), RAD_STR("dtype", g.dtype)),
+                          RAD_NOWEIGHTS),
+                      { x_in }, { dq, ds })
+                : rw(b, RAD_OP(b, "quant_act_i8",
+                          RAD_PARAMS(RAD_RANGE("M", 1, max_m), RAD_INT("n", g.n_embd),
+                                     RAD_INT("group", W2_GROUP), RAD_STR("dtype", g.dtype)),
+                          RAD_NOWEIGHTS),
+                      { x_in }, { dq, ds, dsum });
         op_dlogits = w_thead
             ? rw(b, RAD_OP(b, "logits_gemm",
                     RAD_PARAMS(RAD_RANGE("M", 1, max_m), RAD_INT("n_vocab", hrows),
@@ -372,6 +382,10 @@ struct DraftHeadQ2 {
             RAD_ISSUE_N(c, op, S, brows(x_in, S), RAD_W(w_thead), brows(dlog, S));
         } else if (head_bf16) {
             RAD_ISSUE_N(c, op, S, brows(x_in, S), RAD_W(w_dh), brows(dlog, S));
+        } else if (head_i8g) {
+            RAD_ISSUE_N(c, op_dquant, S, brows(x_in, S), brows(dq, S), brows(ds, S));
+            RAD_ISSUE_N(c, op, S, brows(dq, S), brows(ds, S), RAD_W(w_dh), RAD_W(w_dhs),
+                        brows(dlog, S), RAD_NONE, RAD_NONE);
         } else {
             RAD_ISSUE_N(c, op_dquant, S, brows(x_in, S), brows(dq, S), brows(ds, S), RAD_B(dsum));
             RAD_ISSUE_N(c, op, S, brows(dq, S), brows(ds, S), RAD_W(w_dh), RAD_W(w_dhs),

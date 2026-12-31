@@ -460,6 +460,15 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     o.src_buf      = m.b_dfsrc;
     o.tok_embd     = m.w_tok;
     o.head_w       = m.w_lm_head;
+    {
+        /* Audit 2-f (s4 F2): an env-gated arm that gives the drafter its own dflash.draft_head
+         * copy (plain i8, bf16 per-group scale) instead of reading the target's output.weight. */
+        const char* oh = std::getenv("RADIANCE_DF2_OWN_HEAD");
+        if (oh && oh[0] == '1' && !oh[1]) {
+            o.head_w  = 0;
+            o.ck_head = "dflash.draft_head.weight";
+        }
+    }
     o.kv_repl_ok   = true;
     o.allow_couple = true;
     o.tree         = &m.tree;

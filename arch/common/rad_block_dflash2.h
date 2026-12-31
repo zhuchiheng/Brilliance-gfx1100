@@ -1882,7 +1882,12 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
     dw.sel_h   = decl_b(b, nm.f("df_selh"), dg.act_dtype, {sr, dg.n_embd});
     dw.hp      = decl_b(b, nm.f("df_hp"),   dg.act_dtype, {sr, dc.sel_rank});
     dw.dq      = decl_b(b, nm.f("df_dq"),   RAD_I8,  {sr, dg.n_embd});
-    dw.ds      = decl_b(b, nm.f("df_ds"),   RAD_F32, {sr, 1});
+    /* The own-head arm (audit 2-f) reads the drafter's own plain i8 head, whose per-group scale
+     * is bf16: its GEMM is i8a8 and reads one f32 a-scale per 128 columns of K, from quant_act_i8g.
+     * Every other head keeps quant_act_i8's single scale a row. */
+    const bool dh_i8a8 = !o.head_w && o.ck_head &&
+                         !std::strcmp(o.ck_head, "dflash.draft_head.weight");
+    dw.ds      = decl_b(b, nm.f("df_ds"),   RAD_F32, {sr, dh_i8a8 ? dg.n_embd / 128 : 1});
     dw.dsum    = decl_b(b, nm.f("df_dsum"), RAD_F32, {dg.n_embd / 128, spad});
     if (o.head_w) {
         const uint32_t hd = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
