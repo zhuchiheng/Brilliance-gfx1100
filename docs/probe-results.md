@@ -24803,7 +24803,34 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 - **第 10 轮其余腿**：P3（hc 68 µs census）、P6（16–20 行路由）、P5（spec 集中发布）仍在队列；本轮**无源码改动**（config knob 已撤）。
 - **现场**：prod 8099 已恢复 healthy；两臂各 5 发 decode 也可按同一 harness 跑（-Phase decode）。
 
-## 四百九十、全档审计收口（2026-12-31，8 段并行台账 → docs/audit-2026-12/）
+## §489 2026-12-31 22:55 全档审计：可疑度排序清单（16 条 P0 复测 + UNVERIFIED-CLOSED 判词改写）
+
+对象 §1–§488 逐节审计完成（台账 `docs/audit-2026-12/audit-seg-1..8.md` + `AUDIT-final.md`，行号锚定，全程只读）。
+完整协议文本在 AUDIT-final §二/§三 与 `docs/audit-rounds.md`，此处为排序索引（期望收益÷成本降序）：
+
+**P0 复测/复活队列（16）**：
+1. **lawless 准入长度门**（§459 law4 @400K +3.2/+5.5%、acc 36.4→47.1%，2/2 轮，从未被实测否掉；§460 L24408 是一句未测 desk 断言，§461 测的生成中 latch 是另一物）— ~20 行 + 半天。第 1 优先。
+2. **c6 chain-prefix clean-build 复测**（§454 +7.0% 测于 E2 build；§457 自设复测无人认领）— 1–2 h。
+3. **E2 时代归属更正（纯文档）**：§441–§456 全部绝对值 = E2 build（12-28 21:46–12-30 18:56）窗读数；§441「无回归」= E2 vs E2+E5 同带 E2，判定无效；§440 L23947 免责句为假。**已在 §441 头部后落实注记（2026-12-31）**。
+4. ⛔ **C11/megakernel 开工前 launch-floor 门后复测**（§271 旧地板 6.7–7.0 µs 出自 §287a 已自批作废体制；门后 1.30 b2b/2.26 bracketed ⇒ ⑧ 奖金池 2.1→~0.5 ms）。1 h，不测就开工=违规。
+5. **§183 prefix-cache KV 精确性单臂复测**（merge 后 `!MAP&&` 行为中性已核实（libr3d/r3dh_moe_gemm_iqr.hip:400、libhalo/halo_moe_iqr.hip:383，blame 98e1065e）；被否的 correctness 修复本身仍未单臂测过，n=1~2 低于漂移）。
+6. **§374 df2 dlog head-rows 生效性复测**（两臂统计逐字相同 = §346 no-op 签名；重启带 `RAD_DF2_HEAD_ROWS=131072`，/graph 数 `w.dlog_pre` 节点后再 A/B）。
+7. **trellis「格式地板」翻案探针**（§388 地板说 vs §385/386 发射率 12%、820 GB/s @M=8 直接矛盾；moe_w4nl_probe 激活驻留变体冷测 M=1，≥450 GB/s 才进引擎）。
+8. **logits own-head 第二遍**（§250 dlog 1.15→~0.55 ms 账面 +3.6%，全驻留+vision→ram 腾 492 MB 后从未测；`--reuse-missing` plain i8 绕 trellis 墙）。
+9. **KV 码域 i8/i6r/i4r 成对扫**（生产 i4r 从未实测最优；Glant 线 i8 KV +4–5pp 接受率，§280 L15853）。2 h。
+10. **历史「1–5% 噪声内」判负跑形态过滤器**（`predicted_n==max_tokens && n_tok>5`，两侧异形态者降级 UNVERIFIED；零成本，十余节受益）。
+11. **tree9 400K 同 nonce 双发可重复性**（tree9 一切数字的存在前提；不一致则 §415–417 采纳链全部重读）。1 h。
+12. **`--thinking-temperature`**（引擎原生 sampler.cpp:966/1036，从未测，即当年 §334 想要的相位感知旋钮）。30 min。
+13. **§129 每块装更少 key**（26% 分支值，纯不等式关账 0 实测；kParWMax=20 + qsa_select kbench ids 一致性）。
+14. **DFlash2 时代重算投机五参数 + 词表裁剪**（旧账全部落在 MTP coupled drafting 上，对象已换）。
+15. **双峰一等现象全驻留复跑**（§93 协议 8–10 发；跨进程逐位相同前科 §108 L5007 是正确性问题，不许埋葬）。
+16. 低成本候补队：§315 阶梯 v2 decode 档、i8 WMMA NT=2/M=7（§393 L22799 前置已在手）、row-four 867 GB/s 复核（§201 L11083）、§320 M=4 行占比、`--adaptive-vram-mib`、hc_read 多 block 离线干预。
+
+**判词应改写为 UNVERIFIED-CLOSED（8 组）**：§213 chained〔从未测「开」〕、§299 C9〔前提被 §337 掏空〕、§374 df2 prefix-head〔no-op 签名〕、§293 D09〔门没开〕、§四十 split-K 15.3×〔唯一依据是注释契约且注释自留口子〕、§460 长度腿〔desk 断言〕、§146 词表裁剪〔算术碰线+对象已换〕、§166 小 prompt 慢 26%〔跨长度相减无本机补测〕、§358→§386 名实分离〔改名后 parked 却被宣布闭合〕。
+
+**八种失效模式与六条防再犯纪律**全文在 AUDIT-final §一/§五（判负三问、验证四步含 400K 第 4 步、生效签名、merge 后结论失效扫描、OPEN 认领制、数字引用规范）。正面样本见 AUDIT-final §六：12-26 之后的段落证据密度合格，审计推翻的是断层上的化石，不是近两周。
+
+## §490 2026-12-31 23:00 全档审计收口（8 段并行台账 → docs/audit-2026-12/）
 
 对 §1–§488 做了逐节审计（8 份分段台账 + AUDIT-final.md 总集成，全部只读，行号锚定）。
 核心结论：**八种系统性失效模式**（前提过期不复检 / 窗口身份读错 / 估算碰 3% 线 / 静默 no-op 签名 /

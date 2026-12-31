@@ -1,0 +1,72 @@
+# 判级史审计 · 可疑度排序清单（2026-12-31）
+
+对象：`docs/probe-results.md` §1–§488（24,803 行，12-13 → 12-31，第 1–10 轮全部判级史）。
+方法：8 个只读子代理分段逐节审计（台账 `docs/audit-2026-12/audit-seg-1..8.md`，全部行号锚定）+
+lead 磁盘代码/git 亲验 + 与 §486–§488 已有对账合并。总集成 = `docs/audit-2026-12/AUDIT-final.md`。
+本文件是 goal 指定的交付物：按可疑度（期望收益 ÷ 复核成本）排序的行动清单。判级史正文更新已写入
+probe-results **§489**（清单索引）与 **§490**（收口记录）。
+
+## 使用规则
+
+- 每项开工前先读引用的原节与 AUDIT-final 对应条目；本协议已写到「不需要再读台账也能开工」。
+- 新判级一律按 AUDIT-final §五 纪律：判负三问 / 验证四步（400K exp29 为第 4 步，8K 不许终判）/
+  A/B 必附生效签名（两臂读数逐字相同 = 自动作废）/ 判级进 probe-results 新节。
+- 第 2、3 批需要起服务的项目，prod 8099 让位窗口内做，A/B 两轮镜像序。
+
+## 第 1 批 · 纯文档/零成本（不动引擎）
+
+| # | 项 | 来源 | 动作 |
+|---|---|---|---|
+| 1-a | E2 build 归属更正 | s7 M1（§441 L23952 区） | §441 头部后注记已落（2026-12-31 本次）；后续任何引用 §441–§456 绝对值处需带 E2 标签 |
+| 1-b | 历史「1–5% 噪声内」判负降级 | s1 F-7 | 对全部此类判定跑 `predicted_n==max_tokens && n_tok>5` 形态过滤器，两侧异形态者改 UNVERIFIED |
+| 1-c | 8 组判词就地改写 UNVERIFIED-CLOSED | AUDIT-final §三 | §213 chained / §299 C9 / §374 df2 prefix-head / §293 D09 / §四十 split-K / §460 长度腿 / §146 词表裁剪 / §166 小 prompt 26% / §358→§386 名实分离 |
+| 1-d | 冲突裁决落地 | AUDIT-final §四 | 电源倍数统一「2.5±0.1」；VRAM 墙/E 时代账标作废；oracle 140.6 降 folklore 禁引；kbench 行数 era 注；§133 hc_read 列错位注 |
+| 1-e | AGENTS.md 铁律负二叙事更新 | s4 F7 | 按 §237 L13198–13213 终局结论改写（容器本完好，rad-info 截断误读；教训条款保留） |
+
+## 第 2 批 · 起服务复测（prod 让位窗口）
+
+| # | 项 | 证据与疑点 | 最小协议 | 成本 |
+|---|---|---|---|---|
+| 2-a | **tree9 400K 同 nonce 双发可重复性** | s7 F1：§414 L23300 draft_n 600/420/435 无 exp29；一切 tree9 数字的存在前提 | 同 nonce 双发比全文 hash，exp29 改 1 行 | 1 h |
+| 2-b | **c6 chain-prefix clean-build 复测** | s7 F3：§454 +7.0% 测于 E2 build；§457 自设复测无主 | 生产 `RAD_HC_CHAIN_NODES=6`，exp29 镜像 5 发，门槛 ≥+3% | 1–2 h |
+| 2-c | **launch-floor 门后复测（⛔C11 前置门）** | s4 F1：§271 6.7–7.0 µs 出自 §287a 已自批作废体制；门后 1.30 b2b / 2.26 bracketed | i8v_probe M=1/8 截距，gate 条件 | 1 h |
+| 2-d | **`--thinking-temperature`** | s6 F-01：引擎原生 sampler.cpp:966/1036，从未测 | 8K 半小时间接测 acc/tps，再做 400K | 30 min |
+| 2-e | **KV 码域 i8/i6r/i4r 成对扫** | s4 F3：生产 i4r 从未实测最优；§280 L15853 Glant i8 +4–5pp 接受率 | §264 pinned 切片 × {400K dec, prefill} | 2 h |
+| 2-f | **logits own-head 第二遍** | s4 F2：§250 账面 +3.6%（dlog 1.15→~0.55 ms），全驻留+vision→ram 492 MB 弹药后从未测 | plain i8 头 + `--reuse-missing` 绕 trellis 墙，exp29 判级 | 半天 |
+| 2-g | **§374 df2 head-rows 生效性复测** | s6 F-35：两臂统计逐字相同 = §346 no-op 签名 | 重启 `RAD_DF2_HEAD_ROWS=131072` → /graph 数 `w.dlog_pre` 节点 → A/B | 半天 |
+
+## 第 3 批 · 改代码（收益预期最高的放最前）
+
+| # | 项 | 证据与疑点 | 最小协议 | 成本 |
+|---|---|---|---|---|
+| 3-a | **lawless 准入长度门（全审计最贵悬案）** | s8 F1（lead 亲验 L24367–24433）：§459 law4 @400K +3.2/+5.5%、acc 36.4→47.1%，2/2 轮全赢，从未被实测否掉；§460 L24408 一句未测 desk 断言判死；§461 测的是生成中 latch（失败机制反而支持准入期门） | 引擎准入处 ~20 行：`prompt_len ≥ ~256K → lawless=4`，短请求走 7 不受扰；exp29 tail-1200 双臂镜像 5 发 + 30–60K 档回归确认 | 半天 |
+| 3-b | **§183 prefix-cache KV 精确性单臂复测** | s3 #1：原判 n=1~2 低于漂移；merge 后 `dot = !MAP && nrows <= kDotRows` 已核实行为中性（libr3d/r3dh_moe_gemm_iqr.hip:400、libhalo/halo_moe_iqr.hip:383，blame 98e1065e via 12-30 merge）——非回归，但 correctness 问题本身仍 open | §130 单臂 A/B + §183 L9370–9372 自带 repro | 半天 |
+| 3-c | **trellis「格式地板」翻案探针** | s6 F-31：§388 地板说 vs §385/386（发射率 12%、820.3 GB/s @M=8/pd=2 > Crimson 470–575）直接矛盾 | moe_w4nl_probe 加激活驻留变体（或强制 `wide_k=false`）冷测 M=1 对照 257–333 GB/s；≥450 才进引擎 | 1 天 |
+| 3-d | **§129 每块装更少 key** | s2 F11：26% 分支值，纯不等式关账，0 实测 | kParWMax=20 编一次 + 每块 409 候选纸面案 + qsa_select kbench ids 一致性 | 1 天 |
+| 3-e | **DFlash2 时代重算投机五参数 + 词表裁剪** | s2 F12/F19/F21：全部「默认最优/上限 2.7%」旧账落在 MTP coupled drafting 上，对象已换 | 三协议各一臂 | 3× 起服务 |
+| 3-f | **双峰一等现象全驻留复跑** | s2 F3：§93 协议；跨进程逐位相同前科 §108 L5007 = 正确性问题，独立于速度线 | 8–10 发 logprobs=1，temp=0 cache 命中 max_tokens=2 | 1 h |
+
+## 候补池（成本极低，随批附送）
+
+§315 阶梯 v2 decode 档（s5 O1）；i8 WMMA NT=2/M=7（前置 profile §393 L22799：M=1 882 vs M=7 318 GB/s，s6 F-10）；
+row-four 867 GB/s 独立复核（§201 L11083，s3）；§320 M=4 行占比实测补账；`--adaptive-vram-mib` 启用（s5 O14）；
+hc_read 强制多 block + 错开 gemm 的离线干预（s2 F15）。
+
+## 八种系统性失效模式（一句话版，全文 AUDIT-final §一）
+
+1 前提过期不复检（流式→全驻留 / MTP→DF2 / 门前后 / E2 前后四道断层）；2 窗口身份读错（§177–203 判级底座 = prefill dump）；
+3 估算碰 3% 线 / n=1~2 判负；4 静默 no-op 签名未识别；5 判定文字不随机制更正接管；6 自封穷尽；
+7 90+ 条 OPEN 无人认领；8 同值多版并存无调和。
+
+## 台账索引
+
+| 段 | 范围 | 文件 |
+|---|---|---|
+| s1 | §1–§89 | docs/audit-2026-12/audit-seg-1.md |
+| s2 | §90–§167 | …/audit-seg-2.md |
+| s3 | §168–§222 | …/audit-seg-3.md |
+| s4 | §223–§287b | …/audit-seg-4.md |
+| s5 | §288–§332 | …/audit-seg-5.md |
+| s6 | §333–§400 | …/audit-seg-6.md |
+| s7 | §401–§442 | …/audit-seg-7.md |
+| s8 | §443–§488 | …/audit-seg-8.md |
