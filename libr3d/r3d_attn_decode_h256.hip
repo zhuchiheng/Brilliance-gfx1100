@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <type_traits>
+#include <cstdlib>
 #include "r3dh_launch.h"
 #include "r3dh_args.h"
 #include "r3dh_common.h"
@@ -43,6 +44,11 @@
 #define O_BTS   262144
 #define O_GPREV 1048576
 #define O_LDSB  2097152
+// O_V4PF (with O_V4): the V4 tile's staging registers double-buffered -- the next tile's V4 codes
+// fetched before the m-tile loop, GPREV's form for the V4 path (!V4 gates GPREV out). The staging
+// grows to V4B x U4 x (I8 ? 4 : 2) + V4B x U4 x 2 dwords a thread; at union TILE 32 that is +8
+// VGPRs, the cost the probe measures.
+#define O_V4PF 4194304
 #define O_V8    8388608
 #define O_KRAW  16777216
 // O_V4: the fp8_v4 cache (E4M3 K, int4 V in groups of 32 with an f16 scale), and with O_K6 the
@@ -139,6 +145,7 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
     constexpr int I4R   = ((OPT & O_I4R) && K6 && !I8) ? 1 : 0;
     static_assert(!I4R || HEAD_DIM == 256, "the rotated cache's transforms are 256 wide");
     constexpr int R6    = (I4R && (OPT & O_R6)) ? 1 : 0;   // i6r: the high-pair planes
+    constexpr int V4PF  = ((OPT & O_V4PF) && V4) ? 1 : 0;
     // A token's row in a page, and where in it V's codes, V's scales and K's scales start (and,
     // i6r, K's and V's high-pair planes).
     constexpr int ROWB  = I8 ? 2 * HEAD_DIM + 4 : I4R ? HEAD_DIM * (R6 ? 6 : 4) / 4 + 4
@@ -344,8 +351,9 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
     // on right after it is issued. fp8_v4 packs here, as libr4d's prefill unit does.
     constexpr int OLDV4 = V4 && !K6;
     // i8: a key's 8 dims are two code words, so a pair's are four.
-    uint32_t v4c[U4][I8 ? 4 : 2], v4s[U4][2];
-    auto fetchV4 = [&](int k0, const int* blks) {
+    constexpr int V4B = V4PF ? 2 : 1;
+    uint32_t v4c[V4B][U4][I8 ? 4 : 2], v4s[V4B][U4][2];
+    auto fetchV4 = [&](int k0, const int* blks, int buf) {
 #pragma unroll
         for (int r = 0; r < U4; ++r) {
             const int u = tid + r * NTHR;
@@ -365,12 +373,12 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
                                         + (size_t)kvc * a.kv_head_stride + (size_t)(kk % BS) * ROWB;
                     if constexpr (I8) {
                         const uint2 cw = *(const uint2*)(base + VOFF + o * 8);
-                        v4c[r][2 * j]     = cw.x;
-                        v4c[r][2 * j + 1] = cw.y;
+                        v4c[buf][r][2 * j]     = cw.x;
+                        v4c[buf][r][2 * j + 1] = cw.y;
                         sc[j]             = *(const uint16_t*)(base + VSOFF);
                     } else {
                         // i4r: one scale a key; k6_v4 / fp8_v4: one a 32-dim group.
-                        v4c[r][j] = *(const uint32_t*)(base + VOFF + o * 4);
+                        v4c[buf][r][j] = *(const uint32_t*)(base + VOFF + o * 4);
                         sc[j]     = *(const uint16_t*)(base + VSOFF + (I4R ? 0 : (o >> 2) * 2));
                         // i6r: the octet's high pairs from its chunk's word (dims 16 (o / 2) ..): the
                         // half's nibble of each byte, the four nibbles packed into 16 bits.
@@ -383,8 +391,8 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
                     }
                     if constexpr (UNION) sc[j] = union_v(k0 + 2 * kp + j, sc[j]);
                 }
-                if constexpr (OLDV4) { v4s[r][0] = sc[0] | (sc[1] << 16); v4s[r][1] = 0; }
-                else                 { v4s[r][0] = sc[0]; v4s[r][1] = sc[1]; }
+                if constexpr (OLDV4) { v4s[buf][r][0] = sc[0] | (sc[1] << 16); v4s[buf][r][1] = 0; }
+                else                 { v4s[buf][r][0] = sc[0]; v4s[buf][r][1] = sc[1]; }
             }
         }
     };
@@ -399,7 +407,7 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
         const uint32_t n = od ? (c >> 4) & 0x0F0F0F0Fu : c & 0x0F0F0F0Fu;
         return (n | ((od ? t << 2 : t << 4) & 0x30303030u)) ^ 0x20202020u;
     };
-    auto storeV4 = [&]() {
+    auto storeV4 = [&](int buf) {
         typedef _Float16 h2 __attribute__((ext_vector_type(2)));
 #pragma unroll
         for (int r = 0; r < U4; ++r) {
@@ -410,20 +418,20 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
                 const int kp = u % (TILE / 2), o = u / (TILE / 2);
                 // Two's complement nibbles; ^ 8 makes them offset binary (value + 8). i8: bytes,
                 // ^ 0x80 (value + 128); `n` is a key's dims 0-3 of the octet and `m` its dims 4-7.
-                const uint32_t n0 = I8 ? v4c[r][0] ^ 0x80808080u
-                                  : R6 ? r6b(v4c[r][0], v4s[r][0], 0)
-                                       : (v4c[r][0] & 0x0F0F0F0Fu) ^ 0x08080808u;
-                const uint32_t m0 = I8 ? v4c[r][1] ^ 0x80808080u
-                                  : R6 ? r6b(v4c[r][0], v4s[r][0], 1)
-                                       : ((v4c[r][0] >> 4) & 0x0F0F0F0Fu) ^ 0x08080808u;
-                const uint32_t n1 = I8 ? v4c[r][I8 ? 2 : 1] ^ 0x80808080u
-                                  : R6 ? r6b(v4c[r][1], v4s[r][1], 0)
-                                       : (v4c[r][1] & 0x0F0F0F0Fu) ^ 0x08080808u;
-                const uint32_t m1 = I8 ? v4c[r][I8 ? 3 : 1] ^ 0x80808080u
-                                  : R6 ? r6b(v4c[r][1], v4s[r][1], 1)
-                                       : ((v4c[r][1] >> 4) & 0x0F0F0F0Fu) ^ 0x08080808u;
-                const h2 s2 = __builtin_bit_cast(h2, OLDV4 ? v4s[r][0]
-                                                 : ((R6 ? v4s[r][0] & 0xFFFFu : v4s[r][0]) | (v4s[r][1] << 16)));
+                const uint32_t n0 = I8 ? v4c[buf][r][0] ^ 0x80808080u
+                                  : R6 ? r6b(v4c[buf][r][0], v4s[buf][r][0], 0)
+                                       : (v4c[buf][r][0] & 0x0F0F0F0Fu) ^ 0x08080808u;
+                const uint32_t m0 = I8 ? v4c[buf][r][1] ^ 0x80808080u
+                                  : R6 ? r6b(v4c[buf][r][0], v4s[buf][r][0], 1)
+                                       : ((v4c[buf][r][0] >> 4) & 0x0F0F0F0Fu) ^ 0x08080808u;
+                const uint32_t n1 = I8 ? v4c[buf][r][I8 ? 2 : 1] ^ 0x80808080u
+                                  : R6 ? r6b(v4c[buf][r][1], v4s[buf][r][1], 0)
+                                       : (v4c[buf][r][1] & 0x0F0F0F0Fu) ^ 0x08080808u;
+                const uint32_t m1 = I8 ? v4c[buf][r][I8 ? 3 : 1] ^ 0x80808080u
+                                  : R6 ? r6b(v4c[buf][r][1], v4s[buf][r][1], 1)
+                                       : ((v4c[buf][r][1] >> 4) & 0x0F0F0F0Fu) ^ 0x08080808u;
+                const h2 s2 = __builtin_bit_cast(h2, OLDV4 ? v4s[buf][r][0]
+                                                  : ((R6 ? v4s[buf][r][0] & 0xFFFFu : v4s[buf][r][0]) | (v4s[buf][r][1] << 16)));
                 // i4r's midrise codes: 0x6000 | (2u + 1) is 512 + u + 0.5, less 520 is c + 0.5;
                 // i6r's u runs to 63, less 544.
                 constexpr float VB = I8 ? 1152.0f : R6 ? 544.0f : I4R ? 520.0f : 1032.0f;
@@ -567,6 +575,7 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
     if (BTS) load_bt(t_lo * NB, blk);
     if (GPREV) fetchV(t_lo * TILE, blk);
     if (KST) fetchK(t_lo * TILE, blk);
+    if constexpr (V4PF) fetchV4(t_lo * TILE, blk, 0);
 
     for (int ti = t_lo; ti < t_hi; ++ti) {
         const int k0 = ti * TILE;
@@ -599,8 +608,15 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
             }
         }
         if (KST) storeK();
-        if constexpr (V4) { fetchV4(k0, blk); storeV4(); }
-        else { if (!GPREV) fetchV(k0, blk); storeV(); }
+        if constexpr (V4) {
+            if constexpr (V4PF) {
+                const int vb = (ti - t_lo) & 1;
+                storeV4(vb);
+                if (ti + 1 < t_hi) fetchV4(k0 + TILE, blkn, vb ^ 1);
+            } else {
+                fetchV4(k0, blk, 0); storeV4(0);
+            }
+        } else { if (!GPREV) fetchV(k0, blk); storeV(); }
         if (LDSB) lds_barrier(); else __syncthreads();
         if (GPREV && ti + 1 < t_hi) fetchV(k0 + TILE, blkn);
         if (KST && ti + 1 < t_hi) fetchK(k0 + TILE, blkn);
@@ -2232,6 +2248,11 @@ extern "C" int r3d_rad_attn_decode_ghq_h256_gqa8_bs4_bf16(const RadArgs* a, RadS
 template <int GQA, int BITS>
 static int decode_ghq_rot(const RadArgs* a, RadStream s) {
     if (rad_kv_i4r_rot_mask() != (RAD_KV_I4R_ROT_K | RAD_KV_I4R_ROT_V)) return R3DH_NO(RAD_E_UNSUPPORTED);
+    /* The V4 prefetch probe's switch: RADIANCE_ATTN_V4PF=1 reads the gqa8/i4r row's union launch
+     * and its decode fallback with O_V4PF -- the next tile's V4 codes fetched ahead of the m-tile
+     * loop, GPREV's form for the V4 path. Read once a process, the house form. */
+    static const int v4pf = [] { const char* e = std::getenv("RADIANCE_ATTN_V4PF");
+                                 return e && e[0] == '1' ? 1 : 0; }();
     HaloArgs r;
     const int rc = decode_common<A_HEAD_DIM, GQA, A_BS4, R3DH_D_OPT>(
         a, &r, BITS == 6 ? A_I6R_ROW : A_I4R_ROW);
@@ -2240,10 +2261,16 @@ static int decode_ghq_rot(const RadArgs* a, RadStream s) {
     const int gqrc = gate_had_quant_args(a, r, &gq);
     if (gqrc != RAD_OK) return gqrc;
     if constexpr (GQA == 8 && BITS == 4) {
-        const int uc = r3d_g8_union_launch<R3DH_D_OPT | O_KVI4R, 0>(
-            &r, a->scratch_bytes, (hipStream_t)s, &gq);
+        const int uc = v4pf
+            ? r3d_g8_union_launch<R3DH_D_OPT | O_KVI4R | O_V4PF, 0>(
+                  &r, a->scratch_bytes, (hipStream_t)s, &gq)
+            : r3d_g8_union_launch<R3DH_D_OPT | O_KVI4R, 0>(
+                  &r, a->scratch_bytes, (hipStream_t)s, &gq);
         if (uc <= 0) return uc;
     }
+    if (v4pf && BITS == 4)
+        return decode_launch<A_HEAD_DIM, GQA, A_BS4, R3DH_D_OPT | O_KVI4R | O_V4PF, 0>(
+            &r, (hipStream_t)s, &gq);
     return decode_launch<A_HEAD_DIM, GQA, A_BS4, R3DH_D_OPT | (BITS == 6 ? O_KVI6R : O_KVI4R), 0>(
         &r, (hipStream_t)s, &gq);
 }
