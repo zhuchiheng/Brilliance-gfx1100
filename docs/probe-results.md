@@ -25064,3 +25064,20 @@ chain7 的 acc 22.0% 不能与这里的 65% 比，只在臂间比）。
 任务级 A/B 未做，另立项；这次只关掉「零成本可借」这个悬案。生产配置未动（prod 8099 PID 54932 仍
 chain7，健康）。另：`2-runbook.md` 建议 2-d 走「新端口全驻留 400K pinned A/B」；实际发现旋钮是请求级、
 不重启即可，所以直接在 8099 上做了（同进程两臂，无重启/热态差）。
+
+## 495. 2027-01-01 00:02 第 2 批 3-f：400K 全驻留 chain7 的「输出/首 token logprob 不确定」重跑 → **10/10 逐位相同，按预登记三态判「流式时代前提已消失，结案」（非缺陷）**
+
+**来源**：`docs/audit-2026-12/audit-seg-2.md` F3（L111–115）。§93（temp=0 同 prompt 六种文本）→ §101（首 token logprob −0.83/−1.35 摆）→ §108（跨进程前五次 logprob 逐位相同、第 6 起漂移）→ §120/§121/§123 改判「不是缺陷」，却没有解释逐位复现；那组观测是 **cache 命中、400K、temp=0** 的流式时代前提（§94）。审计给的最小复测（现生产 chain7、全驻留、DFlash2 时代）：
+
+**协议**（`E:\software\radiance-qwen4\exp3f-bimodal.ps1`，日志 `exp3f-bimodal.log`）：**不重启 prod 8099**（PID 54932，chain7，kv-resident）。语料 = `E:\software\lcz-cache\topics\*.txt` 600 文件 / 4,006,631 字符，取尾切片；`/tokenize` 定尺到 **399,672 tok**；`/v1/completions`，`temperature=0, logprobs=1, max_tokens=2, reasoning_effort=none, ignore_eos=true`。先 warm 1 发（prompt_n=399672, cache_n=0, TTFT 65.8 s），随后 **10 发**全部 `prompt_n=2360, cache_n=397312`（= 缓存命中，实测走同一前缀）。比较每发的 2 个输出 token id 与 token_logprobs。
+
+| 指标 | 10 发结果 |
+|---|---|
+| 输出 token | 每发都是 `[2539, 3566]`（文本 `<div component`） |
+| token_logprobs（double，R 打印） | 每发都是 `[-0.41453540325164789, -0.00075716909486800432]` |
+| 不同签名数 | **1 / 10**（first-5 distinct=1，rest distinct=1） |
+| timings | prompt_n=2360 cache=397312 predicted_n=2 draft_steps=1 每发相同 |
+
+**按预登记三态判级**：s2 F3 写的三态是 (a) 全同 ⇒ §94 类前提（流式换入换出）已随 §260 消失，就地宣布结案；(b) 前 5 同后 3 变 ⇒ 进程内累积状态仍在，正确性缺陷成立；(c) 每次不同 ⇒ 回到 §101 未解。实测落在 **(a)**：10/10 值级相同 ⇒ **3-f 判「非缺陷 · 结案」，不必再做 sel 表导出（F6）与 cached 嫌疑（F5）的后续**。旧 §93/§101/§108 记录不撤销，但只能作为流式时代（KV 流换）的历史观测；当前生产配置（全驻留 + chain7 + DFlash2）下不复现。
+
+**限定**：这是审计预定的最小协议（max_tokens=2，单 draft step，completions 口径，1 个 prompt 切片）；「全同」关闭的是审计条目本身，不是对任意长度/任意采样的普遍确定性证明（贪心多步的 hash 门禁仍是 §326 的 `782BD37FD282D7C7`）。生产未动，/health ok。判级写 `docs/audit-rounds.md` 3-f 行 / `HANDOVER.md` §0。

@@ -45,7 +45,7 @@ probe-results **§489**（清单索引）与 **§490**（收口记录）。
 | 3-c | **trellis「格式地板」翻案探针** | s6 F-31：§388 地板说 vs §385/386（发射率 12%、820.3 GB/s @M=8/pd=2 > Crimson 470–575）直接矛盾 | moe_w4nl_probe 加激活驻留变体（或强制 `wide_k=false`）冷测 M=1 对照 257–333 GB/s；≥450 才进引擎 | 1 天 |
 | 3-d | **§129 每块装更少 key** | s2 F11：26% 分支值，纯不等式关账，0 实测 | kParWMax=20 编一次 + 每块 409 候选纸面案 + qsa_select kbench ids 一致性 | 1 天 |
 | 3-e | **DFlash2 时代重算投机五参数 + 词表裁剪** | s2 F12/F19/F21：全部「默认最优/上限 2.7%」旧账落在 MTP coupled drafting 上，对象已换 | 三协议各一臂 | 3× 起服务 |
-| 3-f | **双峰一等现象全驻留复跑** | s2 F3：§93 协议；跨进程逐位相同前科 §108 L5007 = 正确性问题，独立于速度线 | 8–10 发 logprobs=1，temp=0 cache 命中 max_tokens=2 | 1 h |
+| 3-f | ~~**双峰一等现象全驻留复跑**~~ **DONE 2027-01-01 00:02 → 非缺陷·结案（三态 a）** | s2 F3：§93 协议；跨进程逐位相同前科 §108 L5007 = 正确性问题，独立于速度线 | ✅ 现生产 8099（PID 54932，chain7，全驻留，未重启）`exp3f-bimodal.ps1`：completions 口径，语料尾切片 399,672 tok，warm 后 10 发均 prompt_n=2360 / cache_n=397312，temperature=0 logprobs=1 max_tokens=2 → **10/10 输出 token [2539,3566] + token_logprobs 逐位相同**（1/10 distinct）→ 三态 (a)「流式时代前提已随 §260 消失」→ **非缺陷·结案**；sel 表导出（F6）/ cached 嫌疑（F5）不再需要。probe-results §495 | 1 h |
 
 ## 候补池（成本极低，随批附送）
 
