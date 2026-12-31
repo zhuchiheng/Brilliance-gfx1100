@@ -25135,3 +25135,35 @@ ON/OFF 比值 **1.700 / 1.676**，两轮都过 1.03 采纳线 → **SURVIVES**�
 **局限**：单机单次会话；M=1 首进程 fill 3.65 未归因；只覆盖 i8v 直调形状；未做 exp42-ablate 整引擎消融（本轮门后逐形状数据已直接回答 F1）。
 
 **产物**：`tmp-scratch/audit-batch23/{gate_probe.cpp,build_gate_probe.bat,build_gate_link.bat,2c-gateprobe-run3.log,2c-gateprobe-run4.log,2c-gateprobe-m{1,4,8}.log,2c-gateprobe-m{1,4,8}-run3.log,2c-kbench-report.md}`；脚本 `2c-gateprobe-run.ps1`（停 prod → powercfg high → 跑 → finally powercfg min 5 + restart-prod-law4admit.ps1；最后 prod 8099 PID 51668 healthy）。判级写 `docs/audit-rounds.md` 2-c 行 / `HANDOVER.md` §0。**下一项 = 2-f logits own-head 第二遍**。
+## 498. 2027-01-01 02:50 第 2 批 2-f：DF2 logits own-head 第二遍（`RADIANCE_DF2_OWN_HEAD`）400K 镜像 A/B → **INCONCLUSIVE（1.019× / 1.002×）**：+0.2–1.9%，两轮都没到 3% 线；代价 +0.48 GiB 静态权重
+
+**来源**：`docs/audit-rounds.md` 2-f（s4 F2）：§250 的 own-head 否证（trellis 行缺 / 492 MB 预算 / 哈希基线重立）里墙②已被 §260 全驻留 + §261 vision→ram 改变，从未复测。账面 dlog 1.15 → ~0.55 ms（≈ +3.6%）。
+
+**门控改动**（分支 `exp/df2-own-head-20270101` = 55cd5689，3 文件 +34/−6，`RADIANCE_DF2_OWN_HEAD=1` 才生效，默认路径不变）：
+- `arch/qwen4exp_fp8/qwen4exp_fp8.cpp` declare_dflash2: env=1 → `o.head_w=0; o.ck_head="dflash.draft_head.weight"`（drafter 自带的 plain i8 头，替代复用 target output.weight 的 w_thead）。
+- `arch/common/rad_draft_head.h`: `head_i8g = (scale dtype == RAD_BF16)` → 声明/发射 `quant_act_i8g`（每 128 列一个 f32 a-scale）→ GEMM 走 i8a8 的 10 操作数路径（旧 `quant_act_i8` 的单 a-scale 会被 `gemm_nt_q_i8a8_halo_m16` 拒绝 M=7）。
+- `arch/common/rad_block_dflash2.h`: own-head 时 `dw.ds` 宽 = n_embd/128。
+- 首启（32K smoke）回放：`exp29-2f-smoke2-on.log` 窗口为 `/health` 通过 → 128 gen 187.5 tok/s | 16.25 ms/step | 3.05 tok/step | acc 30.4% | draft_n=286 acc_n=87（hash DCC3320468E6930C len 183；32K 语料与 400K 判级窗不同，仅作功能 smoke）。
+
+**协议**：`2f-ab.ps1`（从 3a-ab.ps1 改）；两臂同 binary、同 yaml `qwen4-unc.df2-ownhead-400k.yaml`（= prod chain7 + `port: 8097` + `vision-tower-placement: ram` + `checkpoint-slots: auto`，其余不动）、同 env（含 LAW4_ADMIT=1）；唯一差别 = `2f-on-arm.bat` 的 `set RADIANCE_DF2_OWN_HEAD=1` vs `2f-off-arm.bat` 不设。镜像序 r1 OFF→ON、r2 ON→OFF，每臂 400K / gen128 / tail1200 / 5 发，exp29 pinned 原脚本（`archive-20261231\exp29-prod400k-pinned.ps1`）。
+
+**结果（exp29 run；tok/s 取该臂 5 发中位；括号 = ms/step 中位）**
+
+| 轮 | OFF tps (ms/step) | ON tps (ms/step) | ON/OFF |
+|---|---|---|---|
+| r1 OFF→ON | 261.6 (15.78) | 266.5 (15.49) | 1.019 |
+| r2 ON→OFF | 266.2 (15.51) | 266.7 (15.48) | 1.002 |
+
+- 五发逐发（OFF/ON）：r1-off 164 / 261.6 / 259.9 / 262.4 / 264.3；r1-on 254.9 / 266.5 / 264.0 / 268.4 / 268.3；r2-on 254.0 / 261.4 / 267.0 / 267.7 / 266.7；r2-off 263.5 / 263.0 / 267.2 / 266.7 / 266.2。
+- 10/10 发全部：prompt_n=2610 cache=397312 gen=128 | tok/step 4.13 | acc 65.6% | draft_n=154 acc_n=101。
+- warm TTFT 抖动大（OFF r1 168.9s、ON r1 70.6s、ON r2 67.4s、OFF r2 66.3s），不作判据。
+- 预登记判据（同 3-a gate）：两轮镜像 ratio 均 ≥1.03 → SURVIVES；0/2 胜且 min<0.99 → REJECT；其余 INCONCLUSIVE。本轮 **wins=0/2、min=1.002 → INCONCLUSIVE**。
+
+**生效签名（机制验活）**：
+- ON 臂 stderr 的 ENVIRONMENT 节列出 `RADIANCE_DF2_OWN_HEAD`（L228）；OFF 不列。两臂都有 `checkpoint slots: auto: 11 linear-state snapshot(s) ... 384.61 MiB pinned host memory`（两臂同配置）。
+- ON 静态权重 **2.89 GiB vs OFF 2.41 GiB（+0.48 GiB）**，42378 vs 42376 weights（+2）；elastic 18.09 vs 18.57 GiB；unclaimed 844.83 MiB vs 1.31 GiB；`kv cache 2.36 GiB backs 1 sequences at 409600` 两臂相同（400K 全驻留仍放得下）→ own-head 确实加载了独立头权重，不是 no-op。
+- acc/draft 统计两臂逐发相同（见上）→ 这个头在本语料的接受决策与 target lm_head 输出同结果；收益只能来自 dlog 省时（账面 +3.6%，实测仅 +0.2–1.9%）。
+
+**判级**：INCONCLUSIVE。观测增益 +0.2–1.9%（ms/step −0.2–1.9%），未达预登记 3% 线；且多占 +0.48 GiB 静态权重。**不采纳**：prod 8099 走默认路径（env 不设），已 finally 恢复 **PID 57952 healthy（02:48:17 起，02:48:33 RESTORE OK）**；分支 `exp/df2-own-head-20270101` 留档不 merge。
+
+**产物**：`E:\software\radiance-qwen4\{2f-ab.ps1,2f-on-arm.bat,2f-off-arm.bat,qwen4-unc.df2-ownhead-400k.yaml,2f-ab.log,2f-ab-wait.log,exp29-2f-r1-off.log,exp29-2f-r1-on.log,exp29-2f-r2-on.log,exp29-2f-r2-off.log,2f-on.stderr.log,2f-off.stderr.log,exp29-2f-smoke2-on.log}`；代码分支 `exp/df2-own-head-20270101`（未 merge）。判级写 `docs/audit-rounds.md` 2-f 行 / `HANDOVER.md` §0。**下一项 = 2-g §374 df2 head-rows 生效性复测**。
