@@ -24739,3 +24739,14 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 - **ADOPT GATE**（脚本 L154 `acc >= 45.0% AND 400K decode tok/s >= 225.0`）**= False** ⇒ **不采纳到生产**；tokspur 只作观察项。且单轮非镜像，可信度低于镜像协议；未做 det-check（换 drafter 会改文本，需另立正确性门）。
 - **观察**：这是本轮（第 9 轮）第一个正向数字（+5.3pp acc / +18.9 tok/s），ms/step 基本不变，说明换 drafter 不增每步成本、接受率是 tok/s 的杠杆；但离 45%/225 的采纳线仍远。后继若要继续：镜像两轮、det-check 输出、或试 agentic drafter（同 7 行几何）。
 - **现场**：未改源码、无 build；实验臂全停；prod 8099 由 finally 恢复 PID 40324（18:25:23 healthy）。tokspur 容器 43.2 GB 在 `E:\software\models\df2\df2-tokspur.rad`；无其它状态改动。
+
+
+## §484 2026-12-31 18:34 第 9 轮 ⑤：stew675 #12505「ple Direct COMPACT」占比 probe → 判负（cast 占 prefill 0.717% / decode 0.047%，PLE 全家族也只有 2.159% / 3.40%）
+
+- **候选**：Niko1221/Strata PR #12505（open，4 files +170/−13）= ple direct 面 + COMPACT：我方 gather 在 host 端 dequant 写 host arena（decode 5 KB/token、2048-chunk 10.5 MB，`rad_block_ple.h:26,306,336`）→ 改为上传 raw E4M3（2.5 KB/token）+ GPU dequant ⇒ link 流量 2× 削减。落点 = `rad_block_ple.h:411` 的 `op_embd` → `cast_op`（`arch/common/rad_arch.h:850-857`，RAD_OP "cast"，params RANGE M / n / from / to；from==to 是 plain copy；PLE 用 rows=max_tok, n=embed_dim, bf16→bf16）。
+- **probe（零改动，读既有 400K profile 资产）**：
+  - **prefill（2.13 clean，§464，`archive-20261231\radiance-probe3.stderr.log` dump6 = 全 run 累计 total 59098.040 ms / waited 4984.120）**：**cast 193 calls 423.49 ms = 0.717%**（2048-token chunk ×32 calls、193=ceil(400K/2048)，~2.19 ms/call profiled）；embed_lookup_q 193 calls 362.07 ms 0.613%；embed_lookup 374.12 ms 0.633%；ple_gate 59.00 ms 0.100%；ple_conv 57.02 ms 0.096% → **PLE family 合计 1275.70 ms = 2.159%**。
+  - **decode（chain7 profile，§417 `archive-20261231\exp78-chain7-profile.stderr.log` dumps 25–35 = 11 窗 88 step；profile 膨胀 2.55×，只比份额不比绝对）**：总 delta 3264.0 ms；**cast 1.55 ms = 0.047%**（87 calls，0.018 ms/step）；embed_lookup_q 97.86 ms 2.998%；embed_lookup 0.73 ms 0.022%；ple_gate 5.98 ms 0.183%；ple_conv 4.98 ms 0.153% → **PLE family 3.40%**。top 仍是 moe_gemm_q 28.9% / gemm_nt_q 22.0% / hc_write_read 13.5% / gdn 8.6% / logits_gemm 6.0% / attn_paged 3.6% / qsa_score 3.5% / qsa_select 3.2%。
+  - 旁证（旧 `_probe2.yaml` 400K decode profile，`exp39-engine.err.log`，1362 cast calls）：cast 0.624–0.632% share、~0.92 ms/call，同量级。
+- **判级：NEGATIVE（N/A → record，不实现）**。COMPACT 只动 op_embd 的 host gather→cast 路径；可省的是 link 流量（10.5 MB/2048-chunk → 5.25 MB）与 cast 的一部分。cast 本体 decode 0.047% / prefill 0.717%，即使把 prefill 的整个 PLE 家族（2.159%）清零也 < 3% 采纳线。decode 目标口径（ms/step）无空间：cast 0.018 ms/step 是噪声。**无源码改动、无 build、无 A/B**；prod 8099 不动。
+- 资产：解析脚本 `E:\software\tmp-scratch\_parse_decode_castro.py` / `_parse_decode_ple.py` / `_parse_cast.py`（C:\Python314\python.exe）；本段唯一新读数是既有 profile 的窗口差分。

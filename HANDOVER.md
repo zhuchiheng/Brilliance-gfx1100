@@ -12,7 +12,9 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2026-12-31 18:28，§481–§483 后）
+## 0. 当前接手点（2026-12-31 18:34，§481–§484 后）
+
+**§484（2026-12-31 18:34）第 9 轮 ⑤：stew675 #12505 ple Direct COMPACT 占比 probe → 判负（不实现）**：cast 占 400K prefill 0.717%（193 calls 423.49 ms / 59098.0 ms）、decode 0.047%（1.55 ms / 3264.0 ms，88 step）；PLE 全家族 prefill 2.159% / decode 3.40% ⇒ 清零也 <3% 线，COMPACT 的 link 2× 削减上限 <1%。无改源码无 build；prod 8099 不动。**下一步** = 第 9 轮最后一项 ⑥ Strata #12062 tau/beta。
 
 **2026-12-31 改名（用户 m14124）**：GitHub repo `zhuchiheng/Brilliance-gfx1100` → `zhuchiheng/radiance-gfx1100`；本地目录 `E:\software\_brilliance_probe` → `E:\software\radiance-gfx1100`（wt-f7844c1 / wt-f9dc347 的 .git 指针与运行目录引用同步改）。路径引用替换 commit `76ac16b8` 已推 origin/main；重建 libr3d.dll 后生产 8099 重启 **PID 13348**（14:38:38 起，context 409600，health ok）。旧名只留在历史归档 / tmp-scratch / .git 日志里。**同日整理**：仓库根 26 个构建/自测日志、4 份 kbench 报告、2 个 bin-backup DLL 目录 → `tmp-scratch/tidy-20261231/`，`.gitignore` 增 `/*.log`、`/kbench-*.md`、`/bin-backup-*/`（commit `6c60f869`）；`radiance-qwen4` 942+85 个旧实验产物 → `archive-20261231/`（顶层保留 prod 配置、A/B harness、det-check 输出与本周脚本，`radiance.stderr.log` 被 prod 占用留在顶层）；`E:\software` 根 28 个散落文件（9 个 0 字节占位 + prpatch diff + 会话临时文件）→ `_archive/root-strays-20261231/`；`.tmp`（411 MB tokspur GGUF）→ `models/tokspur/Qwen4-35B-A3B-tokspur-DFlash2-Q8_0.gguf`。**第二遍（同日）**：qwen4 的 20 个实验期备份/临时子目录（`_homebak-exp5`、`_ab212home`、`_binbak-exp*`×4、`bin-backup-main-fe45c1f6`、`_co`、`exp93-*`、`probe*`、`tmp*`、`__pycache__` 等，约 1.6 GB）→ `archive-20261231/subdirs/`，qwen4 子目录只剩 `archive-20261231`、`incoai-dflash2`（DFlash2 草稿模型容器）、`papers`、`rdna-boosts-r692`（上游快照）；旧 worktree `wt-f7844c1`/`wt-f9dc347`（12-22 双 detached，后者仅含改名路径重写 12 文件 ±23 行）已 `git worktree remove` + prune，E:\software 根不再有 wt-* 目录。
 
