@@ -24981,3 +24981,24 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 - **AGENTS.md 同步**：铁律零标题与正文改 2.5±0.1（旧写 2.47，出处 §四十五）；kv_resolve 注补窗口（1.2% 8K decode 窗 / 14.1% 流式 400K 窗）。
 - **1-e**：铁律负二整节按 §237（现 L13288–13318）终局结论重写 —— 容器一直是好的；真因 = `BRILLIANCE_DEVICE=host` 残留 + cmd 引号转义；「blk.40=0」是 rad-info 输出截断被误读；真实损伤只有第 234 节自己截断留下的字符串表 9 字节（§236 已补）。旧叙事（「`--in-place` 删了权重」）标为不成立；三条教训条款与 HF 副本 sha256 保留，新增 ④⑤ 两条诊断纪律。
 - 第 1 批状态：1-a ✓（§489/§490）｜1-b ✓（§491，20 节 UNVERIFIED-CLOSED）｜1-c ✓（§三 8 组就地改写）｜1-d ✓（本节）｜1-e ✓（本节）｜1-f ✓（§453/§454/§457 前向注记）。**下一站 = 第 2 批（起服务复测）：tree9 400K 同 nonce 双发可重复性 → `--thinking-temperature` → ⛔C11 开工前 launch-floor 门。**
+
+## §493 2026-12-31 23:44 第 2 批 2-a：tree9@1.5 400K 同 prompt 4 发全文 hash 各不相同 → 不可重复（s7 F1 坐实）
+
+**问题（s7 F1）**：§414/§417 的 tree9 400K 数字来自带随机性的 draft（draft_n 600/420/435），从未验过同 prompt 的输出文本是否可重复；§418 的 6/6 同哈希只测了 8K。本次补测 400K。
+
+**资产**：`exp2a-ab.ps1`（停 prod → trim → 计划任务起 `start-treetemp-400k.bat` → 8098 健康 → 跑 hash 版 exp29 → 恢复 prod 8099）、`exp29-prod400k-hash.ps1`（exp29-prod400k-pinned.ps1 副本 + `SHA256(choices[0].text)` 前 16 hex + len，逐发文本写到 `exp2a-tree9-400k.log.outN.txt`）。日志 `exp2a-ab.log`、`exp2a-tree9-400k.log`、`exp2a-chain7-400k.log`。
+
+**tree9 臂**（`qwen4-unc.tree-400k.yaml`，8098：num-speculative-tokens 9 / draft-depth fixed / draft-suffix off；bat 带 `RADIANCE_QWEN4_TREE=1`、`RADIANCE_QWEN4_TREE_TEMP=1.5`）：stderr 确认 `proposes a tree of 9 node(s)`；warm prompt_n=399922 cache_n=0 ttft=130.1 s。
+
+| run | tok/s | ms/step | tok/step | acc | draft_n/acc_n | hash | len(chars) |
+|---|---|---|---|---|---|---|---|
+| 1 | 203.6 | 20.28 | 4.13 | 35.1% | 279/98 | A979BE9D5E0DDAE9 | 189 |
+| 2 | 203.2 | 19.68 | 4.00 | 33.7% | 288/97 | 74814A3BC3FA9B33 | 182 |
+| 3 | 185.8 | 21.52 | 4.00 | 33.3% | 288/96 | 9B344D3A04BE31EF | 186 |
+| 4 | 177.4 | 18.99 | 3.37 | 26.9% | 342/92 | 68D711350C897C1A | 187 |
+
+- 四发 prompt_n=2610 cache=397312 gen=128 完全相同（同一 $prompt 对象）→ **4/4 全文 hash 不同、长度不同**（189/182/186/187）；文本在第二句就分叉（out1≠out2≠out3≠out4）。
+- **对照 chain7（当前 prod 8099，qwen4-unc.dflash2.yaml：num-spec 7 / draft-depth adaptive / draft-suffix on）同协议同 prompt**：warm prompt_n=399922 ttft=69.6 s；4 发 145.0/159.7/156.4/159.8 tok/s、16.03 ms/step、2.56 tok/step、acc 22.0%、draft_n=350 acc_n=77 逐发完全一致，**hash 31B54B3722A73083 len 184 四发全同**。
+- 结论：400K 下 tree9 的输出文本**不可重复**（同一 prompt、同一进程连发 4 次得 4 个不同结果）；chain7 同机同协议 4/4 可重复 → **不是 prefix-cache restore 的通用问题，是 tree9 路（400K sparse tree verify）特有的非确定**。§418 的 6/6 同哈希只覆盖 8K → 问题 400K 特有。
+- 判级：**2-a 判负（F1 坐实，tree9 400K 数字作废）**。§414/§417 的 tree9@400K 数字不再可作依据；生产早已回退 chain7（§428/§457），无在线影响。tree（树验）方向关闭；若要再走须先查 `tree_sparse` 路 400K 非确定的根因（可疑：sparse tree verify 的 KV 搬移 / draft 采样进 verify 的路径）。
+- 副观察：本次 chain7 对照 acc 22.0% / 2.56 tok/step（prompt_n 2610）与 §384-F/§417 的 chain7 36.3% / 3.12（prompt_n 2621）不同；与本日 span2 的 base 臂（157.4 tok/s / 16.27 ms/step / 2.56 / 22.0%）逐值吻合 → 是当前基线口径（prompt 内容 2610 vs 2621 之差），引用 chain7 别混旧数。

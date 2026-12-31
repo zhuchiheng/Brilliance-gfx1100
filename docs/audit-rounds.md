@@ -28,7 +28,7 @@ probe-results **§489**（清单索引）与 **§490**（收口记录）。
 
 | # | 项 | 证据与疑点 | 最小协议 | 成本 |
 |---|---|---|---|---|
-| 2-a | **tree9 400K 同 nonce 双发可重复性** | s7 F1：§414 L23300 draft_n 600/420/435 无 exp29；一切 tree9 数字的存在前提 | 同 nonce 双发比全文 hash，exp29 改 1 行 | 1 h |
+| 2-a | ~~tree9 400K 同 nonce 双发可重复性~~ **DONE 2026-12-31 23:44 → 判负（不可重复）** | s7 F1 坐实：tree9@1.5 400K 同 prompt 连发 4 次 → **4/4 不同全文 hash**（A979BE9D5E0DDAE9 / 74814A3BC3FA9B33 / 9B344D3A04BE31EF / 68D711350C897C1A，长度 189/182/186/187）；对照 chain7 同协议 **4/4 同 hash 31B54B3722A73083**（acc 22.0% 每发相同）→ 400K sparse tree verify 特有非确定，非 prefix-cache 通病。§414/§417 的 tree9@400K 数字作废。probe-results §493 |
 | 2-b | ~~**c6 chain clean-build 复测**~~ | **证伪 CLOSED-BY-§458（第 0 层 2026-12-31）**：§458 早已用 bc5e03d9 干净 build 复测完（12-30 08:50，4 轮×2 臂交替，预登记判据）——c6 206.1 vs c0 230.7 = 0.893×、轮胜 0/4 ⇒ 判负。`RADIANCE_QWEN4_TREE_CHAIN` 方向关闭，不再排期 | — | — |
 | 2-c | **launch-floor 门后复测（⛔C11 前置门）** | s4 F1：§271 6.7–7.0 µs 出自 §287a 已自批作废体制；门后 1.30 b2b / 2.26 bracketed | i8v_probe M=1/8 截距，gate 条件 | 1 h |
 | 2-d | **`--thinking-temperature`** | s6 F-01：引擎原生 sampler.cpp:966/1036，从未测 | 8K 半小时间接测 acc/tps，再做 400K | 30 min |
