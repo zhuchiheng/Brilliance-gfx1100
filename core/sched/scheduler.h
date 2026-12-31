@@ -52,6 +52,11 @@ struct SchedReq {
                                   * the wait for admission (GUIDE); this excludes it. */
     int64_t  preempted_us = 0;   /* when this state became Preempted; 0 otherwise. Bounds the
                                   * whole-recompute admission wait (--preempt-wait-ms). */
+    /* The prompt length this request was admitted with (Request::prompt.size()): stamped once by
+     * add_locked, kept through preemption, replaced when a recycled slot takes a new request.
+     * RADIANCE_QWEN4_LAW4_ADMIT reads it through Scheduler::admitted_prompt, so its length gate
+     * is decided by what was admitted and does not move as the output grows. */
+    int64_t  admit_prompt = 0;
     /* The verify steps that carried drafts for this request, the drafts they carried and the drafts they accepted,
      * since it arrived (counted at commit, kept across a preemption), for the live request table: their growth
      * between two reads is the request's drafts and accepted drafts a step, its depth under --draft-depth
@@ -733,6 +738,9 @@ public:
     /* How many running sequences the step just run decoded (produced a token for), the load a
      * block drafter's block length is chosen by. Read before block_begin(). */
     int decoded_seqs() const;
+    /* The prompt length `seq` was admitted with (SchedReq::admit_prompt); 0 when no live request
+     * holds the id. Admission-time input of the engine's depth gate (RADIANCE_QWEN4_LAW4_ADMIT). */
+    int64_t admitted_prompt(uint64_t seq) const;
     /* Whether a block drafter runs its short block (--draft-short-from `from`), given whether it
      * ran it last step and this step's decoded_seqs(): on from `from`, and off again two below or
      * at one sequence below `from`, where the long block pays. Two below keeps a load wavering at

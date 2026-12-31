@@ -40,7 +40,7 @@ probe-results **§489**（清单索引）与 **§490**（收口记录）。
 
 | # | 项 | 证据与疑点 | 最小协议 | 成本 |
 |---|---|---|---|---|
-| 3-a | **lawless 准入长度门（全审计最贵悬案）** | s8 F1（lead 亲验 L24367–24433）：§459 law4 @400K +3.2/+5.5%、acc 36.4→47.1%，2/2 轮全赢，从未被实测否掉；§460 L24408 一句未测 desk 断言判死；§461 测的是生成中 latch（失败机制反而支持准入期门） | 引擎准入处 ~20 行：`prompt_len ≥ ~256K → lawless=4`，短请求走 7 不受扰；exp29 tail-1200 双臂镜像 5 发 + 30–60K 档回归确认 | 半天 |
+| 3-a | ~~**lawless 准入长度门（全审计最贵悬案）**~~ **DONE 2027-01-01 00:40 → SURVIVES（1.700×/1.676×，157 → 267 tok/s）** | s8 F1（lead 亲验 L24367–24433）：§459 law4 @400K +3.2/+5.5%、acc 36.4→47.1%，2/2 轮全赢，从未被实测否掉；§460 L24408 一句未测 desk 断言判死；§461 测的是生成中 latch（失败机制反而支持准入期门）。**实测**：`RADIANCE_QWEN4_LAW4_ADMIT=1`（5 文件 +103/−17；准入时记 prompt 长 `admitted_prompt(seq)`，`law4_admit_cap(seq)` 逐行 cap 4，阈值 262144）→ 400K OFF 157.0/157.2 vs ON **266.9/263.4 tok/s**（比值 **1.700/1.676**），acc 22.0→65.6%，tok/step 2.56→4.13，ms/step 16.31/16.29→15.47/15.67；短档 32K 194.5/194.3、60K 205.7/206.2 签名逐发相同（门不泄露）。脚本 `3a-ab.ps1` / 日志 `3a-ab.log`；probe-results §496。 | ✅ 已落 | 半天 |
 | 3-b | **§183 prefix-cache KV 精确性单臂复测** | s3 #1：原判 n=1~2 低于漂移；merge 后 `dot = !MAP && nrows <= kDotRows` 已核实行为中性（libr3d/r3dh_moe_gemm_iqr.hip:400、libhalo/halo_moe_iqr.hip:383，blame 98e1065e via 12-30 merge）——非回归，但 correctness 问题本身仍 open | §130 单臂 A/B + §183 L9370–9372 自带 repro | 半天 |
 | 3-c | **trellis「格式地板」翻案探针** | s6 F-31：§388 地板说 vs §385/386（发射率 12%、820.3 GB/s @M=8/pd=2 > Crimson 470–575）直接矛盾 | moe_w4nl_probe 加激活驻留变体（或强制 `wide_k=false`）冷测 M=1 对照 257–333 GB/s；≥450 才进引擎 | 1 天 |
 | 3-d | **§129 每块装更少 key** | s2 F11：26% 分支值，纯不等式关账，0 实测 | kParWMax=20 编一次 + 每块 409 候选纸面案 + qsa_select kbench ids 一致性 | 1 天 |

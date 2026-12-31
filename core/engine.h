@@ -1791,6 +1791,15 @@ private:
      * verify with draft_depth_block_cut (a row with no law verifies N drafts). 0: off, verify all
      * drafts the block produced. */
     int                        df2_lawless_ = 0;
+    /* RADIANCE_QWEN4_LAW4_ADMIT=1: the admission-time length gate. A coupled block drafter's row
+     * whose request was admitted with a prompt of at least law4_admit_min_ tokens verifies its
+     * lawless drafts under the verify cap kLaw4Verify (the RADIANCE_DF2_LAWLESS=4 rule for that
+     * row) for the whole request; every other row keeps df2_lawless_ or the default rule. The
+     * length is SchedReq::admit_prompt (stamped by add_locked), so output growth cannot move it.
+     * Off unless the env asks for it; RADIANCE_QWEN4_LAW4_ADMIT_MIN overrides 262144. */
+    bool                       law4_admit_ = false;
+    int64_t                    law4_admit_min_ = 262144;
+    static constexpr int       kLaw4Verify = 4;
     int           depth_seen_ = 0;                      /* rounds observed this step */
     static constexpr int64_t kDepthSpinUs = 3000;      /* poll this long for a round, then block */
     struct DepthStats {
@@ -1996,6 +2005,10 @@ private:
     bool block_depth_pending_ = false;
     bool block_early_ = false;
     int  block_depth_decide(bool from_finish = false);
+    /* RADIANCE_QWEN4_LAW4_ADMIT: the verify cap the admission-length gate gives block row `seq`:
+     * kLaw4Verify when the request was admitted with at least law4_admit_min_ prompt tokens, else
+     * 0 (no admission cap; the caller keeps df2_lawless_ or the default rule). */
+    int  law4_admit_cap(uint64_t seq) const;
     void couple_settle(const StepOut& so);
     /* Encoder driver (spec §11, core/engine_mm.cpp): encodes every media item the scheduler waits
      * on, in passes of whole segments, and reads it back into the item. Runs between steps, never

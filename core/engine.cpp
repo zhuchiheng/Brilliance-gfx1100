@@ -2199,7 +2199,9 @@ int Engine::issue_ahead(const RadBatch** out, std::vector<uint64_t>& cancel) {
      * Leave the event pending for finish_block_drafter(), which still checks
      * acceptance and records the actual walk statistics before publication. */
     int fixed = 0;
-    if (depth_block_ && block_depth_pending_)
+    /* RADIANCE_QWEN4_LAW4_ADMIT gives rows their own caps, so no single count can be fixed before
+     * the walk is read (draft_depth_early_prefix takes one cap for the whole batch). */
+    if (depth_block_ && block_depth_pending_ && !law4_admit_)
         fixed = draft_depth_early_prefix(depth_cfg_, block_steps_, df2_lawless_,
                                          couple_draw_stage_, block_rows_, drafter_.name, meta_.arch_id);
     if (!fixed) RAD_TRY(block_depth_decide());
