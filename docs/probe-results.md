@@ -25002,3 +25002,65 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 - 结论：400K 下 tree9 的输出文本**不可重复**（同一 prompt、同一进程连发 4 次得 4 个不同结果）；chain7 同机同协议 4/4 可重复 → **不是 prefix-cache restore 的通用问题，是 tree9 路（400K sparse tree verify）特有的非确定**。§418 的 6/6 同哈希只覆盖 8K → 问题 400K 特有。
 - 判级：**2-a 判负（F1 坐实，tree9 400K 数字作废）**。§414/§417 的 tree9@400K 数字不再可作依据；生产早已回退 chain7（§428/§457），无在线影响。tree（树验）方向关闭；若要再走须先查 `tree_sparse` 路 400K 非确定的根因（可疑：sparse tree verify 的 KV 搬移 / draft 采样进 verify 的路径）。
 - 副观察：本次 chain7 对照 acc 22.0% / 2.56 tok/step（prompt_n 2610）与 §384-F/§417 的 chain7 36.3% / 3.12（prompt_n 2621）不同；与本日 span2 的 base 臂（157.4 tok/s / 16.27 ms/step / 2.56 / 22.0%）逐值吻合 → 是当前基线口径（prompt 内容 2610 vs 2621 之差），引用 chain7 别混旧数。
+
+## 494. 第 2 批 2-d：`--thinking-temperature` / `thinking_temperature` 相位温度 A/B → 判负（速度线零收益：8K 0.998×、400K 0.889×；机制已验活）
+
+**背景**（audit s6 F-01）：引擎原生 phase-aware 温度旋钮（`--thinking-temperature` / 请求字段
+`thinking_temperature`，config.cpp:1672、sampler.cpp:966 `phased = sp.uses_thinking_temp()`、
+:1035-1036 `const float temp = phased && think.inside() && !think.tool_started ? sp.thinking_temp : sp.temp;`）。
+§334 只在 12-23 做过一次「能跑」的小样，从未 A/B。判据 = 生成中含真实思考段时，臂间 acc/tps。
+
+**协议**：请求级旋钮（`core/server/oai.cpp:639/849`），**不改引擎、不重启 prod**，全部在 8099 现役
+chain7 上跑。语料 = `lcz-cache/topics/*.txt` 尾部切片（同 exp29 源），用 `/tokenize` 定尺后加一句
+中文提问，走 `/v1/chat/completions`（`reasoning-effort: low` → 真思考段）。**两臂同 `temperature 0.6`**：
+- 臂 A = 均匀 0.6（不带 `thinking_temperature`）
+- 臂 B = 0.6 + `thinking_temperature: 1.5`（仅 reasoning 段 1.5）
+两轮镜像序：R1 A→B，R2 B→A；每臂每轮 5 发。脚本 `E:\software\radiance-qwen4\exp2d-thinking-temp.ps1`
+（UTF-8 **带 BOM**，PS 5.1 否则把中文串按 ANSI 读崩）；日志 `exp2d-thinking-temp-8k.log` /
+`exp2d-thinking-temp-400k.log`（每发输出 `*.rsn.txt` / `*.cnt.txt`）。
+
+**一、机制验活**（小 prompt，5 发）：`temp=0` 贪心 rsn_hash `D01D73C5`（rsn_tok 65, acc 176/315=55.9%,
+steps 45）；`temp=0 + thinking_temperature=1.5` 两发 rsn_hash `2C764206` / `C5006B52`（rsn_tok 63/70,
+acc 157/217=72.3% / 156/219=71.2%, steps 68/64）→ 同一贪心请求的 reasoning 段变成随机 → **旋钮确实
+只在 thinking 段生效**（`uses_thinking_temp() = thinking_temp>=0 && thinking_temp != temp &&
+reasoning.has_close_seq()`，rad_core.h:1089）。注意：没有逐 token 温度日志，生效签名 = 同 prompt
+贪心下 reasoning hash 不再固定。temp=0.6 的 A/B 两态 rsn_hash 也不同（452A5A30 vs A77B8CD7，rsn_tok 64→84）。
+
+**二、8K**（Size 8000 → warm prompt_n 8036；实测每发 prompt_n 3940 + cache 4096，gen 256）：
+
+| 轮 | 臂 | MEDIAN tok/s | ms/step | tok/step | acc(med) |
+|---|---|---|---|---|---|
+| R1 (A→B) | A | 172.3 | 13.76 | 2.37 | 64.9% |
+| R1 | B | 172.1 | 13.52 | 2.33 | 64.8% |
+| R2 (B→A) | A | 175.9 | 12.99 | 2.29 | 67.9% |
+| R2 | B | 175.5 | 13.26 | 2.33 | 69.6% |
+| 全体 | A | **175.9** | 12.99 | 2.29 | 69.0% (mean 69.4%) |
+| 全体 | B | **175.5** | 13.26 | 2.33 | 64.8% (mean 64.2%) |
+
+8K tok/s 比值 **0.998×**（两轮都在噪声内）；acc 均值 69.4→64.2（−5.2pp，逐发方差大）；
+rsn_tok 中位 A 53 / B 36.5（B 的思考更短，方向与 SmallTide 的「停摆 −21%」一致但不显著）。
+8K 结论：**无速度收益**。
+
+**三、400K**（Size 400000 → warm prompt_n 399714，warm TTFT 88 s；实测 prompt_n 2402 + cache 397312，
+gen 128）：**128 个 token 几乎全部落在 thinking 段**（rsn_tok=128 且 content 为空；只有 3 发提前出
+think：B R1_1 rsn 95 + cnt 52、A R2_4 rsn 82 + cnt 74）——所以这是纯度很高的「整步都在 thinking 段」的相位温度对照。
+
+| 轮 | 臂 | MEDIAN tok/s | ms/step | tok/step | acc(med) |
+|---|---|---|---|---|---|
+| R1 (A→B) | A | 159.8 | 13.57 | 2.17 | 65.4% |
+| R1 | B | 142.0 | 13.87 | 1.97 | 53.4% |
+| R2 (B→A) | A | 152.0 | 13.37 | 2.03 | 62.4% |
+| R2 | B | 138.3 | 13.42 | 1.86 | 58.4% |
+| 全体 | A | **157.3** | 14.27 | 2.25 | 65.4% (mean 63.1%) |
+| 全体 | B | **139.8** | 13.67 | 1.91 | 56.3% (mean 53.2%) |
+
+400K tok/s 比值 **0.889×**（R1 142.0/159.8=0.889，R2 138.3/152.0=0.910，**两轮同向变慢**）；
+acc 65.4→56.3 差 −9.1pp；ms/step 两臂接近（13.4–13.9），掉的是 tok/step（2.25→1.91）→ 机制 =
+thinking 段温度抬高以后 draft 接受率降。**不是 exp29 生产口径**（生产 temp=0, reasoning none；§493
+chain7 的 acc 22.0% 不能与这里的 65% 比，只在臂间比）。
+
+**判级：判负（速度线，不启用）**。`--thinking-temperature` 是质量向旋钮（SmallTide 的 GPQA +3.53% /
+停摆 −21% 是别人的任务级评测，本机没做）。启用要付：8K 无差、400K 同上文 **−11% tok/s**。quality 向的
+任务级 A/B 未做，另立项；这次只关掉「零成本可借」这个悬案。生产配置未动（prod 8099 PID 54932 仍
+chain7，健康）。另：`2-runbook.md` 建议 2-d 走「新端口全驻留 400K pinned A/B」；实际发现旋钮是请求级、
+不重启即可，所以直接在 8099 上做了（同进程两臂，无重启/热态差）。

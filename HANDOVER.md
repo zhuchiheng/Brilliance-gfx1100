@@ -12,12 +12,14 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2026-12-31 23:49，§481–§493 后）
+## 0. 当前接手点（2026-12-31 23:59，§481–§494 后）
 
 **§489/§490（2026-12-31 22:55）全档审计收口：§1–§488 逐节 8 段并行审计完成，台账 + AUDIT-final.md 在 `docs/audit-2026-12/`，可疑度排序清单的开工入口 = `docs/audit-rounds.md`（三批：文档→起服务→改代码，均已写死最小协议）（已入库）**。八种系统性失效模式（AUDIT-final §一）。**下一轮从 AUDIT-final §二 的 16 条 P0 队列开工**：第 1 批零风险（§441–§456 加 E2 build 归属注记、历史「1–5% 噪声内」判负跑形态过滤器降级 UNVERIFIED、§三 8 条判词改写）；第 2 批起服务（**tree9 400K 同 nonce 双发可重复性**——tree9 一切数字的存在前提 1 h、`--thinking-temperature` 原生未测 30 min、⛔C11 开工前 launch-floor 门后复测；~~c6 复测~~已被 §458 干净 build 证伪 0.893×/0-4，第 0 层复审抓到，不再排期）；第 3 批改代码（**lawless 准入长度门**——§459 law4 +3.2~5.5% 从未被实测否掉，§460 L24408「不能用上下文长度」是一句未测 desk 断言，§461 测的生成中 latch 是另一物且其机制反而支持准入期门）。新判级一律按「判负三问 + 验证四步（400K 为第 4 步）+ 生效签名」执行（§346 no-op 签名、§436 det-check 对 mask 零鉴别力教训）。
 **§491（2026-12-31 23:20）审计第 1 批纯文档项：1-f / 1-c / 1-b 已落**：1-f = §453/§454/§457 头部加「c6 正向已被 §458 干净 build 证伪（206.1 vs 230.7 = 0.893×，轮胜 0/4）」前向注记（§454 标题从 §453 行尾拆出）；1-c = §三 8 组判词就地改 UNVERIFIED-CLOSED（§213 / §299 C9 / §374 / §293 D09 / §四十 / §460 / §146 / §166 / §358→§386→§388）；1-b = 历史「噪声内」61 行 / 48 节分类（`docs/audit-2026-12/batch1-noiseband.md`）→ **B 25 行 / 20 节节头加 ⚠️ UNVERIFIED-CLOSED**（12-14 双峰期无逐 run 形态数据），C 18 行原判保留，A 17 行不适用。**第 1 批剩 1-d（跨段冲突裁决落地）、1-e（AGENTS.md 铁律负二叙事改写）**；§492（23:25）：1-d 冲突裁决 8 处节头注 + AGENTS.md 铁律零/负二改写落地 → **第 1 批 6 项（1-a…1-f）全 DONE，下一站第 2 批起服务（先 tree9 400K 同 nonce 双发可重复性）**。**
 
 **§493（2026-12-31 23:44）第 2 批 2-a：tree9@1.5 400K 同 prompt 4 发全文 hash 各不相同（4/4 distinct，189/182/186/187 字符）→ 不可重复（s7 F1 坐实）→ 判负。同协议 chain7 对照 4/4 同 hash 31B54B3722A73083（acc 22.0%/2.56 tok/step 逐发相同）→ 非 prefix-cache 通病，400K sparse tree verify 特有。§414/§417 tree9 400K 数字作废；生产已为 chain7。脚本 exp2a-ab.ps1 / exp29-prod400k-hash.ps1。下一步 = 2-d --thinking-temperature**
+
+**§494（2026-12-31 23:58）第 2 批 2-d：--thinking-temperature 相位温度请求级 A/B → 判负（速度线零收益）**：不重启 prod（oai.cpp:639 请求字段）；臂 A temp 0.6，臂 B 0.6 + thinking_temperature 1.5；两轮镜像×5 发。机制验活：temp=0 贪心 rsn_hash 唯一，+think1.5 后两发 hash 不同。**8K 175.9→175.5 tok/s（0.998×，acc 69.4→64.2 均值）；400K 157.3→139.8 tok/s（0.889×，R1 0.889 / R2 0.910，acc 65.4→56.3%）**，400K gen128 几乎全在 thinking（rsn_tok=128、content 空）→ 掉的是 tok/step（2.25→1.91）。质量向旋钮（SmallTide GPQA +3.53% 未本地验），启用要付 400K −11% → 不启用；生产未动（8099 chain7）。脚本 exp2d-thinking-temp.ps1（BOM!）+ 日志 exp2d-thinking-temp-{8k,400k}.log。**下一项 = 2-c launch-floor ⛔C11 前置门**；子代理 3-a/3-b/3-c/3-d/2-runbook 交付已到（tmp-scratch/audit-batch23/）待 lead 审**
 
 
 
