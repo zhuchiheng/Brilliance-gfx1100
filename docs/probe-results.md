@@ -25167,3 +25167,30 @@ ON/OFF 比值 **1.700 / 1.676**，两轮都过 1.03 采纳线 → **SURVIVES**�
 **判级**：INCONCLUSIVE。观测增益 +0.2–1.9%（ms/step −0.2–1.9%），未达预登记 3% 线；且多占 +0.48 GiB 静态权重。**不采纳**：prod 8099 走默认路径（env 不设），已 finally 恢复 **PID 57952 healthy（02:48:17 起，02:48:33 RESTORE OK）**；分支 `exp/df2-own-head-20270101` 留档不 merge。
 
 **产物**：`E:\software\radiance-qwen4\{2f-ab.ps1,2f-on-arm.bat,2f-off-arm.bat,qwen4-unc.df2-ownhead-400k.yaml,2f-ab.log,2f-ab-wait.log,exp29-2f-r1-off.log,exp29-2f-r1-on.log,exp29-2f-r2-on.log,exp29-2f-r2-off.log,2f-on.stderr.log,2f-off.stderr.log,exp29-2f-smoke2-on.log}`；代码分支 `exp/df2-own-head-20270101`（未 merge）。判级写 `docs/audit-rounds.md` 2-f 行 / `HANDOVER.md` §0。**下一项 = 2-g §374 df2 head-rows 生效性复测**。
+
+
+## 499. 2027-01-01 03:30 第 2 批 2-g：§374 DF2 prefix-head（`RAD_DF2_HEAD_ROWS`）生效性复测 → **原判无效：该特性只在 ktq 插件实现，生产 arch 插件 qwen4exp_fp8 从来没有**；移植到 arch 被「logits_gemm_i8 权重平面须恰 [n_vocab,K]」与「alias 基权重须 whole」挡住，未进 A/B
+
+**来源**：`docs/audit-rounds.md` 2-g（s6 F-35）：§374 L22244–22258 的 `RAD_DF2_HEAD_ROWS=131072` 臂与 cap=0 臂 draft_n/acc_n 逐字相同 = §346 no-op 签名，疑 `dflash_cap_lo()` 静态初始化（读 getenv 的 static lambda 可能早于 main）。
+
+**生效性探针（第一步）**：同 binary、yaml `qwen4-unc.df2-ownhead-400k.yaml`（port 8097，vision-tower ram，409600），臂 `2g-on-arm.bat` 设 `RAD_DF2_HEAD_ROWS=131072`。`GET /graph` 10,214,155 B 里 `dlog_pre` 出现 **0** 次；ops=1800 / weights=42378 / buffers=138 与默认臂逐字相同（`2g-graph-on.json`、`2g-stats-on.json`、`2g-probe.log`）。ENVIRONMENT 节只列 RADIANCE_* 变量（RAD_DF2_HEAD_ROWS 不显示，不能拿来判断）；git 祖先 71434623 确实在 HEAD。
+
+**根因（字符串 + 运行时 + 源码三证）**：
+- `radiance.exe` 含 `RAD_DF2_HEAD_ROWS`；`build-win\hip\radiance_home\architectures` 下 `qwen4_ktq.dll`（3,645,440 B，12-31 08:10）含 `RAD_DF2_HEAD_ROWS` 与 `df_dlog_pre`；`qwen4exp_fp8.dll`（1,265,152 B）两者都**没有**。
+- stderr L14 `arch=qwen4exp quant=bf16`、L171 `architecture plugin qwen4exp_fp8@0.1.0`；qwen4_ktq 插件只声明 `(arch_id, "ktq")` claims（plugin/ktq/plugins/qwen4_ktq/qwen4_ktq_plugin.cpp:7,51-54），本容器不是 ktq 编码。
+- 71434623 的 diff 只动 `plugin/ktq/common/ktq_arch/rad_block_dflash2_ktq.h`（+47）、`plugin/ktq/plugins/qwen4_ktq/qwen4_ktq.cpp`、共享 `arch/common/rad_draft_head.h`（+102：declare_gemm_pre / step_logits head_pre / declare_topk_pre / topk_op）、`core/sched/{scheduler,batch}.{h,cpp}`、`abi/rad_runtime.h`；生产用的 **`arch/common/rad_block_dflash2.h` 一行没改**（qwen4exp_fp8 的 declare_dflash2 在 arch/qwen4exp_fp8/qwen4exp_fp8.cpp:448-482 调它）。
+- 结论：**不是 static-init 时序问题，而是 arch 路径根本没有这个特性**。§374 的判负对 arch 生产路径不能当证据。
+
+**移植尝试**（分支 `exp/df2-headrows-arch-20270101` = fa3a0c2f，1 文件 +45/−4，留档不 merge）：给 arch/common/rad_block_dflash2.h 补：
+- Wire `dlog_pre`；`head_rows_pre(g)`（getenv→atoll，cap>0 && cap<head_rows(g)）；driver 在 dw.dlog 后 `if (head_rows_pre(dg) > 0) dw.dlog_pre = decl_b(b, nm.f("df_dlog_pre"), (df->w_thead || o.head_w) ? RAD_F32 : dg.act_dtype, {sr, head_rows_pre(dg)})`；
+- declare 调 `dhead.declare_gemm_pre(...hcap, w.pre)` + `dhead.declare_topk_pre(...)`；step 里 `head_pre = dhead.op_dlogits_pre && !batch->df2_head_full`，step_logits / step_topk_rerank_merge 走 prefix 平面，op_dpad/op_dcap 只在 !head_pre 发。
+
+**移植后探针两道门（arm 起不来，stderr）**：
+1. `2g-on.stderr.log` L39-43（prefix op 已 decl，ops=1802）：`logits_gemm n_vocab=131072 n_embd=2048 dtype=bf16 M=7 [device] -> does not read 'output.weight' encoded i8*bf16[1x128]; ... n_embd == 4096, have 2048; M >= 17, have 7; cannot lay out 'output.weight' (2 planes of i8*bf16[1x128]): shape this kernel does not serve`。定位 `libr3d/r3d_logits_gemm_i8.hip:471 lm_i8_layout` 的 `r3dh_enc::dims(pl[0], g.N, g.K)`（helper `kernelcommon/rad_gpu_enc.h:92`）：要求权重平面形状恰为 `[n_vocab, n_embd]`；w_thead = 目标 output.weight 的平面是 `[248320, 2048]`，hcap=131072 只是 op param → 不匹配。
+2. 改用零拷贝行切片 `decl_w_alias(b, w_thead, nm.f("df_dlog_pre.weight"), hd, {hcap, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model(), 0)`（rad_weight_alias，core/build/rad_builder.cpp:3519；arch/common/rad_arch.h:481；同 rad_linear.h:2255 的用法）传给 declare_gemm_pre 与 step_logits(head_pre 分支)。编译过（qwen4exp_fp8.dll 1,265,664 B 03:20），启动报 `E declare: weight 'df_dlog_pre.weight': base 'output.weight' must be whole (RAD_SHARD_NONE, single part)`（rad_builder.cpp:330）→ `E startup stopped: invalid argument`。生产 lm_head 是 RAD_SHARD_ROW 声明（qwen4exp_fp8.cpp:1564-1566），Builder::weight_alias 只接受 whole 基权重（builder.cpp:316-387）。
+
+**判级**：**原判无效（no-op on arch path）；移植未完成（layout hook + alias 两道约束），未进 A/B、不采纳**。预计收益 <1%（§374 的 drafter head GEMM 占比 ~0.2%），不再为此改 core/builder 的 alias 规则。
+
+**清理**：实验分支 fa3a0c2f 留档；main 已 checkout 并重编使 `qwen4exp_fp8.dll` 回到 main 版（1,263,616 B 03:26:36）；prod 8099 用 `restart-prod-law4admit.ps1` 恢复 **PID 45432 health ok（03:27:10 起）**；未设 RAD_DF2_HEAD_ROWS。
+
+**产物**：`E:\software\radiance-qwen4\{2g-probe.ps1,2g-ab.ps1,2g-off-arm.bat,2g-on-arm.bat,2g-probe.log,2g-probe2-stdout.log,2g-on.stderr.log,2g-graph-on.json,2g-stats-on.json}`；分支 `exp/df2-headrows-arch-20270101`（fa3a0c2f）。
