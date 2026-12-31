@@ -24810,7 +24810,7 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 
 **P0 复测/复活队列（16）**：
 1. **lawless 准入长度门**（§459 law4 @400K +3.2/+5.5%、acc 36.4→47.1%，2/2 轮，从未被实测否掉；§460 L24408 是一句未测 desk 断言，§461 测的生成中 latch 是另一物）— ~20 行 + 半天。第 1 优先。
-2. **c6 chain-prefix clean-build 复测**（§454 +7.0% 测于 E2 build；§457 自设复测无人认领）— 1–2 h。
+2. ~~**c6 chain clean-build 复测**~~ **证伪 CLOSED-BY-§458**（第 0 层离线复审抓到：§458 已于 12-30 08:50 用 bc5e03d9 干净 build 复测，c6 206.1 vs c0 230.7 = 0.893×、轮胜 0/4 ⇒ 判负；日志 c6rev-*.log。原条目「§457 自设复测无人认领」是队列条目比自己的结案报告活得久的实例）。
 3. **E2 时代归属更正（纯文档）**：§441–§456 全部绝对值 = E2 build（12-28 21:46–12-30 18:56）窗读数；§441「无回归」= E2 vs E2+E5 同带 E2，判定无效；§440 L23947 免责句为假。**已在 §441 头部后落实注记（2026-12-31）**。
 4. ⛔ **C11/megakernel 开工前 launch-floor 门后复测**（§271 旧地板 6.7–7.0 µs 出自 §287a 已自批作废体制；门后 1.30 b2b/2.26 bracketed ⇒ ⑧ 奖金池 2.1→~0.5 ms）。1 h，不测就开工=违规。
 5. **§183 prefix-cache KV 精确性单臂复测**（merge 后 `!MAP&&` 行为中性已核实（libr3d/r3dh_moe_gemm_iqr.hip:400、libhalo/halo_moe_iqr.hip:383，blame 98e1065e）；被否的 correctness 修复本身仍未单臂测过，n=1~2 低于漂移）。

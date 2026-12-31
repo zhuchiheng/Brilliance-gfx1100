@@ -22,13 +22,14 @@ probe-results **§489**（清单索引）与 **§490**（收口记录）。
 | 1-c | 8 组判词就地改写 UNVERIFIED-CLOSED | AUDIT-final §三 | §213 chained / §299 C9 / §374 df2 prefix-head / §293 D09 / §四十 split-K / §460 长度腿 / §146 词表裁剪 / §166 小 prompt 26% / §358→§386 名实分离 |
 | 1-d | 冲突裁决落地 | AUDIT-final §四 | 电源倍数统一「2.5±0.1」；VRAM 墙/E 时代账标作废；oracle 140.6 降 folklore 禁引；kbench 行数 era 注；§133 hc_read 列错位注 |
 | 1-e | AGENTS.md 铁律负二叙事更新 | s4 F7 | 按 §237 L13198–13213 终局结论改写（容器本完好，rad-info 截断误读；教训条款保留） |
+| 1-f | **§458 对 §454 的覆盖要在 §453–§456 各节头部加「c6 正向已被 §458 干净 build 证伪」前向注记** | 第 0 层 log-pool 抓到（本条即新增） | 纯文档，10 min |
 
 ## 第 2 批 · 起服务复测（prod 让位窗口）
 
 | # | 项 | 证据与疑点 | 最小协议 | 成本 |
 |---|---|---|---|---|
 | 2-a | **tree9 400K 同 nonce 双发可重复性** | s7 F1：§414 L23300 draft_n 600/420/435 无 exp29；一切 tree9 数字的存在前提 | 同 nonce 双发比全文 hash，exp29 改 1 行 | 1 h |
-| 2-b | **c6 chain-prefix clean-build 复测** | s7 F3：§454 +7.0% 测于 E2 build；§457 自设复测无主 | 生产 `RAD_HC_CHAIN_NODES=6`，exp29 镜像 5 发，门槛 ≥+3% | 1–2 h |
+| 2-b | ~~**c6 chain clean-build 复测**~~ | **证伪 CLOSED-BY-§458（第 0 层 2026-12-31）**：§458 早已用 bc5e03d9 干净 build 复测完（12-30 08:50，4 轮×2 臂交替，预登记判据）——c6 206.1 vs c0 230.7 = 0.893×、轮胜 0/4 ⇒ 判负。`RADIANCE_QWEN4_TREE_CHAIN` 方向关闭，不再排期 | — | — |
 | 2-c | **launch-floor 门后复测（⛔C11 前置门）** | s4 F1：§271 6.7–7.0 µs 出自 §287a 已自批作废体制；门后 1.30 b2b / 2.26 bracketed | i8v_probe M=1/8 截距，gate 条件 | 1 h |
 | 2-d | **`--thinking-temperature`** | s6 F-01：引擎原生 sampler.cpp:966/1036，从未测 | 8K 半小时间接测 acc/tps，再做 400K | 30 min |
 | 2-e | ~~KV 码域 i8/i6r/i4r 成对扫~~ | **CLOSED-BY-CONSTRAINT（用户决定 2026-12-31）**：需多档 KV 重编码 + 多轮起服务，硬件/磁盘负担不起，明确不复活。Glant i8 +4–5pp（§280 L15853）仅作档案线索，禁止再排期 | — | — |
