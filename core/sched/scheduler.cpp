@@ -875,6 +875,9 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
 
     SchedReq& s = *reqs_[(size_t)slot];
     s.req = std::move(r);
+    /* Admission-time fact the engine's depth gate reads (RADIANCE_QWEN4_LAW4_ADMIT): fixed for
+     * this request's whole life, never re-read from the growing sequence. */
+    s.admit_prompt = (int64_t)s.req->prompt.size();
     s.arrival = ++arrival_;
     s.arrived_us = mono_us();
     s.first_tok_us = 0;
@@ -6776,6 +6779,13 @@ int Scheduler::decoded_seqs() const {
     for (const StepEntry& e : plan_.e)
         if (e.produces_token && draft_slot_locked(e.slot)) ++n;
     return n;
+}
+
+int64_t Scheduler::admitted_prompt(uint64_t seq) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = by_id_.find(seq);
+    if (it == by_id_.end()) return 0;
+    return reqs_[(size_t)it->second]->admit_prompt;
 }
 
 const Request* Scheduler::block_req(const BlockSeq& d) const { return live_req(d.slot, d.seq); }

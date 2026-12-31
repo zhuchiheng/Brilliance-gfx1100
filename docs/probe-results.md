@@ -25081,3 +25081,26 @@ chain7，健康）。另：`2-runbook.md` 建议 2-d 走「新端口全驻留 40
 **按预登记三态判级**：s2 F3 写的三态是 (a) 全同 ⇒ §94 类前提（流式换入换出）已随 §260 消失，就地宣布结案；(b) 前 5 同后 3 变 ⇒ 进程内累积状态仍在，正确性缺陷成立；(c) 每次不同 ⇒ 回到 §101 未解。实测落在 **(a)**：10/10 值级相同 ⇒ **3-f 判「非缺陷 · 结案」，不必再做 sel 表导出（F6）与 cached 嫌疑（F5）的后续**。旧 §93/§101/§108 记录不撤销，但只能作为流式时代（KV 流换）的历史观测；当前生产配置（全驻留 + chain7 + DFlash2）下不复现。
 
 **限定**：这是审计预定的最小协议（max_tokens=2，单 draft step，completions 口径，1 个 prompt 切片）；「全同」关闭的是审计条目本身，不是对任意长度/任意采样的普遍确定性证明（贪心多步的 hash 门禁仍是 §326 的 `782BD37FD282D7C7`）。生产未动，/health ok。判级写 `docs/audit-rounds.md` 3-f 行 / `HANDOVER.md` §0。
+
+## 496. 2027-01-01 00:40 第 3 批 3-a：lawless 准入长度门（`RADIANCE_QWEN4_LAW4_ADMIT`）400K 镜像 A/B → **SURVIVES（1.700× / 1.676×；157 → 267 tok/s）**
+
+**来源**：`docs/audit-rounds.md` 3-a（s8 F1，lead 亲验 §459–§461）：§459 law4 @400K +3.2/+5.5% 从未被实测否掉；§460 L24408「不能用上下文长度」是一句未测的 desk 断言；§461 latch 是另一种机制（生成中切换，已负）。实现 = 子代理只读产出 `tmp-scratch/audit-batch23/3a/DESIGN.md` + `3a-law4-admission.diff`（5 文件 +103/−17），由 lead 应用到 main 并编译（`bin/radiance.exe`，00:14 起）。
+
+**实现**（`core/engine.h/.cpp`、`core/engine_draft.cpp`、`core/sched/scheduler.{h,cpp}`）：`Scheduler::add_locked` 在 `s.req = std::move(r)` 后记 `s.admit_prompt = (int64_t)s.req->prompt.size()`，`Scheduler::admitted_prompt(seq)` 按 request id 返回该长度（查不到返回 0）。`Engine::law4_admit_cap(seq)`：`law4_admit_ && admitted_prompt(seq) >= law4_admit_min_` → `kLaw4Verify`(4)，否则 0（`block_depth_decide()` 落回原 `df2_lawless_` 规则）。开关 `RADIANCE_QWEN4_LAW4_ADMIT=1`（默认 0；非 coupled block/no-tree 配置打 WARN 自关），阈值 `RADIANCE_QWEN4_LAW4_ADMIT_MIN`（默认 262144）。**只封顶 lawless 行**，有 law 的行深度推导不变。启动 INFO（on 臂 stderr L141，1 行；off 臂 0 行）= 生效签名：`RADIANCE_QWEN4_LAW4_ADMIT=1: a block row admitted with a prompt >= 262144 tokens verifies at most 4 draft(s) when it has no law ...; fixed for the request by its admitted prompt length, other requests keep the depth rule`。
+
+**协议**（`E:\software\radiance-qwen4\3a-ab.ps1`，日志 `3a-ab.log`；臂脚本 `3a-off-arm.bat` / `3a-on-arm.bat`；端口 8097——本轮发现 8098 被 homelab-gateway 的 caddy 占着，8098 上有两个 listener）：400K pinned tail-1200（exp29 `Size 400000 GenTokens 128 Runs 5`；prompt 399,922 / run prompt_n=2610 cache 397,312），**两轮镜像** r1 OFF→ON、r2 ON→OFF；短档回归 s32 OFF→ON、s60 ON→OFF（warm prompt_n 32088 / 59917）。prod 8099 让位、finally 恢复（**PID 59468，00:39:49 healthy**）。
+
+**400K 结果**
+
+| 臂 | 轮 | 中位 tok/s（min–max） | ms/step | tok/step | acc | draft_n/acc_n | steps | step_ns_decode_recent |
+|---|---|---|---|---|---|---|---|---|
+| OFF | r1 | 157.0 (140.5–158.1) | 16.31 | 2.56 | 22.0% | 350/77 | 270 | 16.26 ms |
+| ON | r1 | **266.9** (251.3–267.2) | 15.47 | 4.13 | 65.6% | 154/101 | 174 | 16.33 ms |
+| ON | r2 | **263.4** (257.1–264.7) | 15.67 | 4.13 | 65.6% | 154/101 | 174 | 16.49 ms |
+| OFF | r2 | 157.2 (138.1–157.8) | 16.29 | 2.56 | 22.0% | 350/77 | 270 | 16.39 ms |
+
+ON/OFF 比值 **1.700 / 1.676**，两轮都过 1.03 采纳线 → **SURVIVES**；每轮 5 发内部签名逐发相同（draft_n/acc_n 一致）。收益来自 **tok/step 2.56 → 4.13（+61.3%）**（acc 22.0 → 65.6%）；ms/step 16.31/16.29 → 15.47/15.67（−5.1%/−3.8%），而 `step_ns_decode_recent` 16.26→16.33 / 16.39→16.49 基本持平（引擎计时口径不同，别混用）。draft_n/acc_n 与 OFF 不同是**机制的必然**（封顶就是改验证深度；§460 L24533 已记 lawless 深度会改变输出 hash，不能拿同 hash 当臂间验收）。
+
+**短档回归（门不泄露）**：s32 OFF 194.5 / ON 194.3 tok/s（ms/step 15.31/15.32；2.98 tok/step；acc 28.9%；draft_n 298 / acc_n 86 两臂逐发相同）；s60 ON 206.2 / OFF 205.7（15.14/15.18；3.12；33.3%；267/89 两臂相同）。与 DESIGN 预登记通过判据（短尺寸 ON/OFF 签名逐发一致）相符。
+
+**限定**：单 prompt 切片（tail-1200）、greedy、exp29 口径；warm TTFT（每次起引擎的冷 prefill）OFF r1 124.4 s、ON r1 69.7 s、ON r2 66.0 s、OFF r2 66.1 s——首臂冷态差，不作 prefill 指标；任务级质量 A/B 未做。A/B 脚本 verdict 行 `@($ratio1 -ge 1.03, $ratio2 -ge 1.03)` 在 PS 5.1 被解析成数组比较抛错（exit 1），数字已全量入 log（ROUND1 1.700 / ROUND2 1.676），finally 已恢复 prod——**手工按日志判 2/2**。判级写 `docs/audit-rounds.md` 3-a 行 / `HANDOVER.md` §0；实现 commit 见本节尾。

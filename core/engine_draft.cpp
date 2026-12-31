@@ -200,6 +200,29 @@ int Engine::depth_rule_setup(const Config& c, int64_t n_slot, bool alloc) {
     depth_last_ = 0;
     depth_block_ = false;
     df2_lawless_ = 0;
+    /* RADIANCE_QWEN4_LAW4_ADMIT=1 turns on the admission-time length gate (block_depth_decide,
+     * law4_admit_cap); unset or 0 leaves it off. RADIANCE_QWEN4_LAW4_ADMIT_MIN overrides the
+     * prompt length threshold, default 262144 tokens. */
+    law4_admit_ = false;
+    law4_admit_min_ = 262144;
+    if (const char* e = std::getenv("RADIANCE_QWEN4_LAW4_ADMIT"); e && *e) {
+        char* end = nullptr;
+        const long v = std::strtol(e, &end, 10);
+        if (!end || *end || (v != 0 && v != 1)) {
+            RAD_ERR("RADIANCE_QWEN4_LAW4_ADMIT='%s': give 1 (on) or 0 (off)", e);
+            return RAD_E_INVAL;
+        }
+        law4_admit_ = v == 1;
+    }
+    if (const char* e = std::getenv("RADIANCE_QWEN4_LAW4_ADMIT_MIN"); e && *e) {
+        char* end = nullptr;
+        const long long v = std::strtoll(e, &end, 10);
+        if (!end || *end || v < 1) {
+            RAD_ERR("RADIANCE_QWEN4_LAW4_ADMIT_MIN='%s': give a prompt length in tokens (>= 1)", e);
+            return RAD_E_INVAL;
+        }
+        law4_admit_min_ = (int64_t)v;
+    }
     if (!c.draft_depth_adaptive || pipe_is_first_stage()) return RAD_OK;  // PP2XTP2: hugypufy
     /* A serial head's chain, or a block drafter's (DFlash2's coupled walk): the block is one
      * pass, so its depth is the prefix of the block the next verify carries, chosen from all
@@ -213,6 +236,11 @@ int Engine::depth_rule_setup(const Config& c, int64_t n_slot, bool alloc) {
         return RAD_E_INVAL;
     }
     depth_block_ = block_chain;
+    if (law4_admit_ && !depth_block_) {
+        RAD_WARN("RADIANCE_QWEN4_LAW4_ADMIT=1 is for a coupled block drafter with no tree; "
+                 "this drafter ignores it");
+        law4_admit_ = false;
+    }
     /* --draft-window adaptive picks a window from the acceptance and the cost of the steps
      * before (sched/draft.h); this rule picks the depth inside the step from the head's laws.
      * Two controllers on one chain would fight over it. */
@@ -323,6 +351,13 @@ int Engine::depth_rule_setup(const Config& c, int64_t n_slot, bool alloc) {
         RAD_INFO("RADIANCE_DF2_LAWLESS=%d: a row without a law verifies %d draft(s) (at least %d); a row "
                  "whose law ends mid-block keeps what the rule kept before it, and at least %d",
                  df2_lawless_, df2_lawless_, depth_cfg_.min, df2_lawless_);
+    if (law4_admit_)
+        RAD_INFO("RADIANCE_QWEN4_LAW4_ADMIT=1: a block row admitted with a prompt >= %lld tokens "
+                 "verifies at most %d draft(s) when it has no law (at least that many past a law "
+                 "that ends mid-block); fixed for the request by its admitted prompt length, other "
+                 "requests keep %s",
+                 (long long)law4_admit_min_, kLaw4Verify,
+                 df2_lawless_ > 0 ? "RADIANCE_DF2_LAWLESS" : "the depth rule");
     if (!depth_block_)
     RAD_INFO("draft depth adaptive: 1..%d draft(s) a step, the chain goes on while the product of "
              "the head's %s probabilities is >= %.3f (decided %d round(s) behind, %d round(s) "
@@ -1755,6 +1790,14 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     return RAD_OK;
 }
 
+/* RADIANCE_QWEN4_LAW4_ADMIT: the verify cap for block row `seq`, decided by the prompt length the
+ * scheduler recorded at admission. 0 leaves the row to the engine-wide rule (df2_lawless_, or
+ * draft_depth_block_stop's default). */
+int Engine::law4_admit_cap(uint64_t seq) const {
+    if (!law4_admit_) return 0;
+    return sched_.admitted_prompt(seq) >= law4_admit_min_ ? kLaw4Verify : 0;
+}
+
 /* --draft-depth adaptive over a block drafter's coupled walk (sched/draft_depth.h,
  * draft_depth_block_stop / draft_depth_block_load): the prefix of the block each drafting row's
  * next verify carries, into depth_of_. Called once per step, from issue_ahead if the count
@@ -1768,6 +1811,14 @@ int Engine::block_depth_decide(bool from_finish) {
         depth_nosync_settle_ = false;
         return RAD_OK;
     }
+    /* RADIANCE_QWEN4_LAW4_ADMIT: a row's verify cap is its own request's admission decision; 0
+     * keeps the engine-wide RADIANCE_DF2_LAWLESS value (df2_lawless_, normally 0 = the default
+     * rule). The admitted prompt does not change, so every step of that request's generation sees
+     * the same cap, whatever the output length or the acceptance so far. */
+    auto row_cap = [&](int i) -> int {
+        const int admit = law4_admit_cap(block_row_[(size_t)i].seq);
+        return admit > 0 ? admit : df2_lawless_;
+    };
     RadEvent ev = depth_ev_[0];
     const auto t0 = std::chrono::steady_clock::now();
     /* A step whose drafting rows all have no law (mode low byte >= 2) has no readback to wait for:
@@ -1787,9 +1838,10 @@ int Engine::block_depth_decide(bool from_finish) {
     if (depth_nosync_ && !from_finish && !estimated && block_depth_pending_ && q == 0) {
         const int mn = std::max(1, depth_cfg_.min);
         const int mx = std::min(steps, depth_cfg_.max);
-        const int seed = std::min(mx, std::max(mn, df2_lawless_ > 0 ? df2_lawless_ : mn));
         for (int i = 0; i < n; ++i) {
             const uint64_t seq = block_row_[(size_t)i].seq;
+            const int cap = row_cap(i);
+            const int seed = std::min(mx, std::max(mn, cap > 0 ? cap : mn));
             const auto it = depth_ema_.find(seq);
             depth_of_[(size_t)i] = draft_depth_ema_cut(
                 it == depth_ema_.end() ? (double)seed : it->second, mn, mx);
@@ -1847,22 +1899,23 @@ int Engine::block_depth_decide(bool from_finish) {
         draft_depth_block_load(depth_cfg_, depth_row_.data(), n, steps, depth_other_rows_);
         for (int i = 0; i < n; ++i)
             exact[(size_t)i] = std::max(1, std::min(depth_row_[(size_t)i].depth, steps));
-        /* RADIANCE_DF2_LAWLESS under the load rule: the load rule's prices do not read a row's
-         * lawless states, so a row with no law (first missing position or later) takes the same
-         * capped stop rule as without load: configured fallback at the first missing law, the
-         * valid prefix if the law ended mid-block. */
-        if (df2_lawless_ > 0)
-            for (int i = 0; i < n; ++i)
-                if (depth_row_[(size_t)i].lawless)
-                    exact[(size_t)i] =
-                        draft_depth_block_stop_capped(depth_cfg_, depth_row_[(size_t)i], steps, df2_lawless_);
-    } else if (df2_lawless_ > 0) {
-        for (int i = 0; i < n; ++i)
-            exact[(size_t)i] =
-                draft_depth_block_stop_capped(depth_cfg_, depth_row_[(size_t)i], steps, df2_lawless_);
+        /* RADIANCE_DF2_LAWLESS (and RADIANCE_QWEN4_LAW4_ADMIT for its rows) under the load rule:
+         * the load rule's prices do not read a row's lawless states, so a row with no law (first
+         * missing position or later) takes the same capped stop rule as without load: configured
+         * fallback at the first missing law, the valid prefix if the law ended mid-block. */
+        for (int i = 0; i < n; ++i) {
+            const int cap = row_cap(i);
+            if (cap > 0 && depth_row_[(size_t)i].lawless)
+                exact[(size_t)i] =
+                    draft_depth_block_stop_capped(depth_cfg_, depth_row_[(size_t)i], steps, cap);
+        }
     } else {
-        for (int i = 0; i < n; ++i)
-            exact[(size_t)i] = draft_depth_block_stop(depth_cfg_, depth_row_[(size_t)i], steps);
+        for (int i = 0; i < n; ++i) {
+            const int cap = row_cap(i);
+            exact[(size_t)i] = cap > 0
+                ? draft_depth_block_stop_capped(depth_cfg_, depth_row_[(size_t)i], steps, cap)
+                : draft_depth_block_stop(depth_cfg_, depth_row_[(size_t)i], steps);
+        }
     }
     /* An EMA-estimated step already issued depth_of_: keep it for set_draft/bind_couple so the
      * next verify carries exactly the count expect_draft promised. The exact cut still refreshes
