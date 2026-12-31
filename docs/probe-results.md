@@ -24817,7 +24817,7 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 6. **§374 df2 dlog head-rows 生效性复测**（两臂统计逐字相同 = §346 no-op 签名；重启带 `RAD_DF2_HEAD_ROWS=131072`，/graph 数 `w.dlog_pre` 节点后再 A/B）。
 7. **trellis「格式地板」翻案探针**（§388 地板说 vs §385/386 发射率 12%、820 GB/s @M=8 直接矛盾；moe_w4nl_probe 激活驻留变体冷测 M=1，≥450 GB/s 才进引擎）。
 8. **logits own-head 第二遍**（§250 dlog 1.15→~0.55 ms 账面 +3.6%，全驻留+vision→ram 腾 492 MB 后从未测；`--reuse-missing` plain i8 绕 trellis 墙）。
-9. **KV 码域 i8/i6r/i4r 成对扫**（生产 i4r 从未实测最优；Glant 线 i8 KV +4–5pp 接受率，§280 L15853）。2 h。
+9. ~~**KV 码域 i8/i6r/i4r 成对扫**~~ **CLOSED-BY-CONSTRAINT（用户决定 2026-12-31）**：多档 KV 重编码+多轮起服务超出本机负担，不复活。原据（s4 F3：生产 i4r 从未实测最优、Glant 线 i8 KV +4–5pp 接受率，§280 L15853）仅作档案线索，禁止再排期。
 10. **历史「1–5% 噪声内」判负跑形态过滤器**（`predicted_n==max_tokens && n_tok>5`，两侧异形态者降级 UNVERIFIED；零成本，十余节受益）。
 11. **tree9 400K 同 nonce 双发可重复性**（tree9 一切数字的存在前提；不一致则 §415–417 采纳链全部重读）。1 h。
 12. **`--thinking-temperature`**（引擎原生 sampler.cpp:966/1036，从未测，即当年 §334 想要的相位感知旋钮）。30 min。

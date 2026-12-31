@@ -21,6 +21,7 @@ lead 对最关键条目做磁盘代码/git 亲验，并与本会话此前已完�
 ## 二、判级确实错了、应复活/复测的队列（P0，按 期望收益÷成本）
 
 > 每条的最小协议写死在此，接手者不需要再读原台账；⛔=动手前必须先过的门。
+> **用户裁定（2026-12-31）**：第 9 条（KV 码域成对扫）CLOSED-BY-CONSTRAINT，不复活。
 
 1. **lawless 准入长度门**（s8 F1，亲验 L24408）：`prompt_len ≥ ~256K → lawless=4`，短请求不动。
    §459 干净 build 400K law4 +3.2/+5.5%（acc 36.4→47.1%，两轮全赢）从未被任何实测否掉。
@@ -42,8 +43,7 @@ lead 对最关键条目做磁盘代码/git 亲验，并与本会话此前已完�
    协议：moe_w4nl_probe 加激活驻留变体（或强制 `wide_k=false`）冷测 M=1，对照 257–333 GB/s；≥450 才进引擎。
 8. **logits own-head 第二遍**（s4 F2）：全驻留+vision→ram 腾出 492 MB 弹药后，drafter 第二遍换容器自带 i8 头
    （dlog 1.15→~0.55 ms，账面 ~+3.6%）从未测；trellis 墙可用 `--reuse-missing` 编 plain i8 绕过。exp29 判级。
-9. **KV 码域三档成对扫**（s4 F3）：生产 i4r 从未实测最优，Glant 线指 i8 KV +4–5pp 接受率（s4 引 L15853）。
-   §264 pinned 切片下 i8/i6r/i4r × {400K dec, prefill}，2 h。
+9. ~~**KV 码域三档成对扫**（s4 F3）~~ **CLOSED-BY-CONSTRAINT（用户决定 2026-12-31）**：多档 KV 重编码 + 多轮起服务超出本机硬件/磁盘负担，正式不复活；Glant i8 +4–5pp 仅存档，禁止再排期。原据：生产 i4r 从未实测最优，Glant 线指 i8 KV +4–5pp 接受率（s4 引 L15853）。
 10. **旧档案形态过滤器回填**（s1 F-7，零成本）：双峰根因未定位但形态可筛——对历史所有「差 1–5%，噪声内」判负
     跑一遍 `predicted_n==max_tokens && n_tok>5` 过滤，凡两侧异形态的判定降级 UNVERIFIED。十余节直接受益。
 11. **tree9 400K 文本可重复性**（s7 F1）+ **tree-accept QSA 状态语义**（s7 F2）：同 nonce 双发比全文 hash，

@@ -31,7 +31,7 @@ probe-results **§489**（清单索引）与 **§490**（收口记录）。
 | 2-b | **c6 chain-prefix clean-build 复测** | s7 F3：§454 +7.0% 测于 E2 build；§457 自设复测无主 | 生产 `RAD_HC_CHAIN_NODES=6`，exp29 镜像 5 发，门槛 ≥+3% | 1–2 h |
 | 2-c | **launch-floor 门后复测（⛔C11 前置门）** | s4 F1：§271 6.7–7.0 µs 出自 §287a 已自批作废体制；门后 1.30 b2b / 2.26 bracketed | i8v_probe M=1/8 截距，gate 条件 | 1 h |
 | 2-d | **`--thinking-temperature`** | s6 F-01：引擎原生 sampler.cpp:966/1036，从未测 | 8K 半小时间接测 acc/tps，再做 400K | 30 min |
-| 2-e | **KV 码域 i8/i6r/i4r 成对扫** | s4 F3：生产 i4r 从未实测最优；§280 L15853 Glant i8 +4–5pp 接受率 | §264 pinned 切片 × {400K dec, prefill} | 2 h |
+| 2-e | ~~KV 码域 i8/i6r/i4r 成对扫~~ | **CLOSED-BY-CONSTRAINT（用户决定 2026-12-31）**：需多档 KV 重编码 + 多轮起服务，硬件/磁盘负担不起，明确不复活。Glant i8 +4–5pp（§280 L15853）仅作档案线索，禁止再排期 | — | — |
 | 2-f | **logits own-head 第二遍** | s4 F2：§250 账面 +3.6%（dlog 1.15→~0.55 ms），全驻留+vision→ram 492 MB 弹药后从未测 | plain i8 头 + `--reuse-missing` 绕 trellis 墙，exp29 判级 | 半天 |
 | 2-g | **§374 df2 head-rows 生效性复测** | s6 F-35：两臂统计逐字相同 = §346 no-op 签名 | 重启 `RAD_DF2_HEAD_ROWS=131072` → /graph 数 `w.dlog_pre` 节点 → A/B | 半天 |
 
