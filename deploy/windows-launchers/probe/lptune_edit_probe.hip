@@ -19,7 +19,7 @@
 // not be laid out this way -- that is the engine-integration question this probe deliberately does
 // NOT answer; it answers "kernel + cost" first.
 //
-// Build (README):  . E:\software\_brilliance_probe\win\env.ps1
+// Build (README):  . E:\software\radiance-gfx1100\win\env.ps1
 //                 hipcc --offload-arch=gfx1100 -O2 lptune_edit_probe.hip -o lptune_edit_probe.exe
 
 #include "probe_common.h"

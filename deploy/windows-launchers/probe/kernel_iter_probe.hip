@@ -20,7 +20,7 @@
 //          pinned = same with Strata's empty-asm pin -- candidate
 //          twin   = same unpinned kernel, independently timed -- NULL candidate (must not pass)
 //
-// Build:  . E:\software\_brilliance_probe\win\env.ps1
+// Build:  . E:\software\radiance-gfx1100\win\env.ps1
 //         hipcc --offload-arch=gfx1100 -O2 kernel_iter_probe.hip -o kernel_iter_probe.exe
 // Run + screen (from the repo root):
 //         python tools\kernel-iter\measure.py --config tools\kernel-iter\config.json --batch b1 `

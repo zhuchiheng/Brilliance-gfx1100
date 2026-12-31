@@ -8,7 +8,7 @@ server:
   host: 127.0.0.1
   port: 8099
   # kernels/ architectures/ quantizers/ 所在目录（本次编译的产物）
-  radiance-home: D:/software/_brilliance_probe/build-win/hip/radiance_home
+  radiance-home: E:/software/radiance-gfx1100/build-win/hip/radiance_home
   # api-key: "改成你自己的"        # 局域网暴露时务必设
 
 memory:

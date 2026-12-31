@@ -47,7 +47,7 @@
 // its buffers (~420 MB total) and skips mx1h where the plane slab would not fit (M*nb > 8.4 M).
 //
 // Build (probe README):
-//   cd E:\software\_brilliance_probe\deploy\windows-launchers\probe
+//   cd E:\software\radiance-gfx1100\deploy\windows-launchers\probe
 //   C:\ROCm64\bin\hipcc.exe --offload-arch=gfx1100 -O2 qsa_score_probe.hip -o qsa_score_probe.exe
 #include "probe_common.h"
 

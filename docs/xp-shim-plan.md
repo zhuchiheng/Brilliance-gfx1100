@@ -1,7 +1,7 @@
 # 方案：给 Brilliance 的 Windows 后端接回 KV staging 流水（xp shim）
 
 日期 2026-12-11 · 前置诊断见 README-gfx1100.md「prefill 根因」与记忆
-mem_20261211_c00228ca01e5 · 目标仓库 D:\software\_brilliance_probe · main（本分支即权威）
+mem_20261211_c00228ca01e5 · 目标仓库 E:\software\radiance-gfx1100 · main（本分支即权威）
 
 ## 0. 一句话
 

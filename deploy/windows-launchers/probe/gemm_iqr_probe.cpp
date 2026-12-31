@@ -27,9 +27,9 @@
 // probe linked against amdhip64_6.dll registers its kernels in the other runtime, so every launch
 // returns RAD_E_DEVICE with hip errored). The SDK lives in .toolchain\rocm-venv:
 //   clang++ -O2 -std=c++17 -D__HIP_PLATFORM_AMD__=1 -D__HIP_ROCclr__=1
-//     -I<sdk>\include -I E:\software\_brilliance_probe gemm_iqr_probe.cpp -o gemm_iqr_probe.exe
+//     -I<sdk>\include -I E:\software\radiance-gfx1100 gemm_iqr_probe.cpp -o gemm_iqr_probe.exe
 //     -L<sdk>\lib -lamdhip64
-// <sdk> = E:\software\_brilliance_probe\.toolchain\rocm-venv\Lib\site-packages\_rocm_sdk_devel
+// <sdk> = E:\software\radiance-gfx1100\.toolchain\rocm-venv\Lib\site-packages\_rocm_sdk_devel
 // Pure ASCII.
 
 #include <hip/hip_runtime.h>

@@ -9,9 +9,9 @@
 // directly visible, and it checks numerics against a CPU dot reference.
 //
 // Build (run from the probe directory; engine must NOT be needed):
-//   $tc='E:\software\_brilliance_probe\.toolchain\rocm-venv\Lib\site-packages\_rocm_sdk_devel'
+//   $tc='E:\software\radiance-gfx1100\.toolchain\rocm-venv\Lib\site-packages\_rocm_sdk_devel'
 //   clang++ -O2 -std=c++17 -D__HIP_PLATFORM_AMD__ -I"$tc\include" ^
-//     -I"E:\software\_brilliance_probe" logits_probe.cpp -o logits_probe.exe ^
+//     -I"E:\software\radiance-gfx1100" logits_probe.cpp -o logits_probe.exe ^
 //     -L"$tc\lib" -lamdhip64
 // Pure ASCII.
 
@@ -45,7 +45,7 @@ static inline float bf2f(uint16_t u) { uint32_t w = (uint32_t)u << 16; return *(
 static inline uint16_t f2bf(float f) { uint32_t w = *(uint32_t*)&f; return (uint16_t)((w + 0x8000u) >> 16); }
 
 int main(int argc, char** argv) {
-    const char* lib = argc > 1 ? argv[1] : "E:\\software\\_brilliance_probe\\build-win\\hip\\radiance_home\\libr3d.dll";
+    const char* lib = argc > 1 ? argv[1] : "E:\\software\\radiance-gfx1100\\build-win\\hip\\radiance_home\\libr3d.dll";
     const int doCheck = (argc > 2 && !std::strcmp(argv[2], "check"));
 
     CHECK(hipInit(0));

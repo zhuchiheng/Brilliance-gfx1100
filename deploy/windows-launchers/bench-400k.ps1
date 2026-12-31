@@ -35,7 +35,7 @@ foreach ($f in (Get-ChildItem 'D:\software\_novel_test\lijiacheng\chapters' -Fil
     $parts += [System.IO.File]::ReadAllText($f.FullName, $utf8)
 }
 $book = $parts -join "`n"
-$cpp  = [System.IO.File]::ReadAllText('D:\software\_brilliance_probe\libr3d\r3d_rows.cpp', $utf8)
+$cpp  = [System.IO.File]::ReadAllText('E:\software\radiance-gfx1100\libr3d\r3d_rows.cpp', $utf8)
 
 function Cpt([string]$text) {   # chars per token, measured on a middle slice
     $start = [int]($text.Length * 0.4)

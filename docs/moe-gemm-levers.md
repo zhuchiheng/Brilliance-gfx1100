@@ -1,7 +1,7 @@
 # moe_gemm_q + gemm_nt_q（45.3%）开放杠杆归口报告
 
 调研代理：moe-gemm-probe（只读）· 2026-12-26
-仓库：E:\software\_brilliance_probe · gfx1100 (RX 7900 XTX) · Qwen4-35B-A3B IQ4R-V4 + DFlash2
+仓库：E:\software\radiance-gfx1100 · gfx1100 (RX 7900 XTX) · Qwen4-35B-A3B IQ4R-V4 + DFlash2
 生产基线：400K decode **225.3 tok/s MEDIAN（223.6-225.4）| 16.47 ms/step | 3.71 tok/step | acc 42.5%**（§260 实测，exp29-prod400k）
 判决门槛惯例：**≥3% 移植 / <3% 判负**（§374 L22232-22260 建立，§376 L22278-22295 沿用）；三门 = kbench 417/417（worst rel_l2 < 2e-2）+ det hash `782BD37FD282D7C7`（det-check.ps1）+ 8K/800tok/nonce A/B 3-5 发取中位（±1%）。旧惯例「1 ms 线 = 16.4 ms step 的 6%」（§305 L19157 附近）仍在档，但 §374/§376 起以 3% 为准——3% ≈ 0.49 ms，比 1 ms 线更严。
 

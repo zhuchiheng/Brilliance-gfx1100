@@ -36,7 +36,7 @@ try {
         $parts += [System.IO.File]::ReadAllText($f.FullName, $utf8)
     }
     $book = $parts -join "`n"
-    $cpp  = [System.IO.File]::ReadAllText('D:\software\_brilliance_probe\libr3d\r3d_rows.cpp', $utf8)
+    $cpp  = [System.IO.File]::ReadAllText('E:\software\radiance-gfx1100\libr3d\r3d_rows.cpp', $utf8)
     function CptOf([string]$text) {
         $start = [int]($text.Length * 0.4)
         $slice = $text.Substring($start, [math]::Min(20000, $text.Length - $start))

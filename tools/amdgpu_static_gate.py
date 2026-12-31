@@ -33,8 +33,8 @@ VENDORED = HERE / "plasm-verify" / "amdgpu.py"
 # The system LLVM and ROCm 6.4 / portable 21 objdumps cannot decode gfx1100
 # instructions emitted by it (they print them as `.long`).
 OBJDUMP_CANDIDATES = [
-    Path(r"E:\software\_brilliance_probe\.toolchain\rocm-venv\Lib\site-packages\_rocm_sdk_core\lib\llvm\bin\llvm-objdump.exe"),
-    Path(r"E:\software\_brilliance_probe\.toolchain\rocm-venv\Lib\site-packages\_rocm_sdk_devel\lib\llvm\bin\llvm-objdump.exe"),
+    Path(r"E:\software\radiance-gfx1100\.toolchain\rocm-venv\Lib\site-packages\_rocm_sdk_core\lib\llvm\bin\llvm-objdump.exe"),
+    Path(r"E:\software\radiance-gfx1100\.toolchain\rocm-venv\Lib\site-packages\_rocm_sdk_devel\lib\llvm\bin\llvm-objdump.exe"),
 ]
 
 EM_AMDGPU = 224

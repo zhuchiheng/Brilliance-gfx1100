@@ -80,4 +80,4 @@ Nibbler 最大的三个结构优势：**(1) logits 头走「小副本 screen + �
 - **f. score/engine**：sampler 在 GPU（accept_kernel：dist/draw/spec_row/walk 全 device，CPU 只 done-word spin）；acceptance 记账在 accept_kernel（gdn_keep/qsa_keep/drow/ring_end）；gap 压缩靠 **整轮一个 captured graph（per bucket 1/2/4/8/16/32 rows）+ accept 在 graph 内无 mid-step sync**（候选 4）。我们也有 hipGraph（hip_device.cpp:1790-1860），gap 主要是 CPU sampler sync + host 编排。
 - **g. gfx1100 等价物**：wave64（他们 warp32→我们 wave64，tree reduction 改 64-lane）、buffer_load（替代 TMA/cp.async）、LDS staging（替代 DSMEM/cluster——他们 DSMEM loads ~3GB/s/SM 已证明不赚）、s_barrier（workgroup barrier；grid barrier 用 atomic counter）、MFMA bf16（替代 mma.m16n8k16）、ex2.approx/rcp.approx（sigmoid_fast）、v_cvt f16（e4m3 decode）。**无 PDL**→producer-consumer 重叠要靠 kernel 内 software pipelining，不是 kernel 间。
 
-**纪律提醒**（_brilliance_probe AGENTS.md）：每个候选动手前走 profile→probe→改三步；gdn 未消融（候选 5 先消融）；400K 数字必须钉死语料切片（§264，接受率摆 20pp）；融合改变输出哈希（候选 3 要过 det-check E7E46DAD1DEA982B）。
+**纪律提醒**（radiance-gfx1100 AGENTS.md）：每个候选动手前走 profile→probe→改三步；gdn 未消融（候选 5 先消融）；400K 数字必须钉死语料切片（§264，接受率摆 20pp）；融合改变输出哈希（候选 3 要过 det-check E7E46DAD1DEA982B）。

@@ -1,6 +1,6 @@
 // gemm_iqr_direct.hip -- one-TU rebuild of r3dh_gemm_iqr.hip so the launch's exact hipError_t
 // is visible (r3dh_emit folds it into RAD_E_DEVICE and launch_form eats hipGetLastError()).
-#include "E:/software/_brilliance_probe/libr3d/r3dh_gemm_iqr.hip"
+#include "E:/software/radiance-gfx1100/libr3d/r3dh_gemm_iqr.hip"
 
 #include <hip/hip_runtime.h>
 #include <cstdio>

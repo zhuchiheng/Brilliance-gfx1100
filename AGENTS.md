@@ -1,4 +1,4 @@
-# _brilliance_probe — 工作约定
+# radiance-gfx1100 — 工作约定
 
 Radiance 2.8.0（Brilliance gfx1100 fork）+ Qwen4-35B-A3B，单卡 RX 7900 XTX over USB4。
 
@@ -156,7 +156,7 @@ drafter 是容器里定死的 7 行 block head（`depth_cfg_.max = min(drafter_.
 ## 铁律二：实验用 git branch，不 revert
 
 ```powershell
-cd E:\software\_brilliance_probe
+cd E:\software\radiance-gfx1100
 git checkout main
 git checkout -b exp/<主题>-<日期>      # exp/barrier-20261214
 # 改代码 → 编译 → 测量 → 记录到 docs/probe-results.md
@@ -187,7 +187,7 @@ branch 切换走 git 正常路径，mtime 正确，也不会漏编。
 ```powershell
 $vcvars = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
 # kernel（改 .hip 只编这个）
-cmd /c "call `"$vcvars`" >nul 2>&1 && E:\software\ninja-win\ninja.exe -j 4 -C E:\software\_brilliance_probe\build-win\hip radiance_home/kernels/libr3d.dll"
+cmd /c "call `"$vcvars`" >nul 2>&1 && E:\software\ninja-win\ninja.exe -j 4 -C E:\software\radiance-gfx1100\build-win\hip radiance_home/kernels/libr3d.dll"
 ```
 
 ## 验证三步（每次改动必过）

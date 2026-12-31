@@ -210,10 +210,10 @@ B 线唯一没解释的桶 = §342「其余 23s@43%」；C 线 = C1 soak / C2 ho
 
 ## 3. 仓库、构建、验证
 
-- 仓库 `E:\software\_brilliance_probe`，main `31f7248` 已推，origin = `github.com/zhuchiheng/Brilliance-gfx1100`。
+- 仓库 `E:\software\radiance-gfx1100`，main `31f7248` 已推，origin = `github.com/zhuchiheng/Brilliance-gfx1100`。
 - **仓库是 LF**。PS `WriteAllText` 易写 CRLF；改完查 `CRLF=0`。补丁用 `git diff --output`（PS 管道会 CRLF）。新增文档 UTF-8 无 BOM。
 - 构建：改 `.hip` 只编 kernel =
-  `cmd /c "call "<vcvars64>" >nul && E:\software\ninja-win\ninja.exe -j 4 -C E:\software\_brilliance_probe\build-win\hip radiance_home/kernels/libr3d.dll"`
+  `cmd /c "call "<vcvars64>" >nul && E:\software\ninja-win\ninja.exe -j 4 -C E:\software\radiance-gfx1100\build-win\hip radiance_home/kernels/libr3d.dll"`
   （vcvars = `C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat`）。
   编 `radiance.exe` 前先停引擎。
 - **验证三步**：① `rad-kbench --op gemm_nt_q` → 417/417（2.12.18-r2 起；362 是旧行数），worst rel_l2 < 2e-2；

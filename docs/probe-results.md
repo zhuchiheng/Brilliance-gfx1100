@@ -14057,7 +14057,7 @@ KV 抖动下验不稳），每步成本从 18ms 涨到 24.8ms —— 二者相�
 ### 二、新布局
 
     E:\software\
-      _brilliance_probe      18.5 GB  源码+build-win+.toolchain（git 仓库随迁）
+      radiance-gfx1100      18.5 GB  源码+build-win+.toolchain（git 仓库随迁）
       radiance-qwen4          运行时：三 yaml、两 bat、_d8k.._d400k prompt、日志
       models\
         df2    59.4 GB = DF2 容器 + ngram-0b0f      ← 生产 8099 在用
@@ -14846,7 +14846,7 @@ YAML 读成 `multiline scalars cannot be used as keys`；改成按行数组编�
 ### 三、队列⑦ rdna3-qwen4-opt 审计：补丁已全部吸收
 
 `patches/radiance-2.8.0-rdna3/` 里是两份补丁 + `parity.cpp` + 说明文档。
-`README.md` 原文：「该工作树的其余改动已核实全部吸收进 _brilliance_probe 主线，目录已清理
+`README.md` 原文：「该工作树的其余改动已核实全部吸收进 radiance-gfx1100 主线，目录已清理
 （docs/probe-results.md 二百五十五附）」。
 
 逐条核对（不是照抄 README）：
@@ -15230,7 +15230,7 @@ launch/占用率问题，不是带宽问题**。**⑧ 的真实目标就是这�
 ### 三、独立探针：把每个形状单独计时（新工具 `probe/i8v_probe.cpp`）
 
 `rad-kbench` 对 trellis 权重全 skip、且本机 backend 无 gate 导致 device 计时全被扣留（§269），
-所以另写了 `E:\software\_brilliance_probe\deploy\windows-launchers\probe\i8v_probe.cpp`：
+所以另写了 `E:\software\radiance-gfx1100\deploy\windows-launchers\probe\i8v_probe.cpp`：
 `LoadLibrary` 打开 `libr3d.dll`，`GetProcAddress` 取 **`r3dh_rad_gemm_i8a8_m16`**（`r3d_i8_gemm_rows.h:103`
 注册的那个入口），按 `libr3d/r3dh_fp8_args.h:37-107` 的契约填五个操作数
 （`a [M][K] i8`、`ascale [M][K/128] f32`、`b [N][K] i8`、`bscale [N][K/128] bf16`、`y [M][N] bf16`）
@@ -15239,7 +15239,7 @@ launch/占用率问题，不是带宽问题**。**⑧ 的真实目标就是这�
 
 编译（本机 toolchain，不是系统 ROCm 6.4）：
 
-    $tc = 'E:\software\_brilliance_probe\.toolchain\rocm-venv\Lib\site-packages\_rocm_sdk_devel'
+    $tc = 'E:\software\radiance-gfx1100\.toolchain\rocm-venv\Lib\site-packages\_rocm_sdk_devel'
     clang++ -O2 -std=c++17 -D__HIP_PLATFORM_AMD__ -I"$tc\include" i8v_probe.cpp -o i8v_probe.exe -L"$tc\lib" -lamdhip64
     （先 call vcvars64.bat；`windows.h` 要 `#define NOMINMAX`，`__hip_bfloat16` 在这版头里不存在，用 void*）
 
@@ -16085,9 +16085,9 @@ nib-model（字节预算模型）、llama-local（Nibbler kernel 仓库深读）
 web-eco（生态/ROCm 社区）、nib-draft（head/drafter/sampler 侧）。五份报告全部落盘：
 
     E:\software\radiance-kernel-candidates.md            llama-local（7 候选+三纪律+三白捡）
-    E:\software\_brilliance_probe\docs\nibbler-kernel-survey.md   nib-prod（设计哲学+5 候选）
+    E:\software\radiance-gfx1100\docs\nibbler-kernel-survey.md   nib-prod（设计哲学+5 候选）
     E:\software\eco-research\report-web-eco.md           web-eco（a-h 分节+6 候选）
-    E:\software\_brilliance_probe\docs\nibbler-draft-survey.md    nib-draft（6 候选）
+    E:\software\radiance-gfx1100\docs\nibbler-draft-survey.md    nib-draft（6 候选）
     E:\software\radiance-qwen4\candidates-285-scratch.md A-E 节（字节预算全文+容器几何+sampler 事实）
 
 对照对象：Nibbler = RTX Spark（sm_121a，48 SM，~280 GB/s，CUDA，PDL/TMA/cp.async 全有），
@@ -16443,9 +16443,9 @@ probe2 留在 probe 目录，libr3d 真实路径是 `build-win/hip/radiance_home
   找不到 7 注册的 kernel，返回非 success，`r3dh_emit` 报 `RAD_E_DEVICE(-15)`。用 `_rocm_sdk_devel`
   里的 clang++（与生产 libr3d 同一个 toolchain）编译即解决：
   ```
-  $sdk='E:\software\_brilliance_probe\.toolchain\rocm-venv\Lib\site-packages\_rocm_sdk_devel'
+  $sdk='E:\software\radiance-gfx1100\.toolchain\rocm-venv\Lib\site-packages\_rocm_sdk_devel'
   & "$sdk\lib\llvm\bin\clang++.exe" -O2 -std=gnu++17 '-D__HIP_PLATFORM_AMD__=1' '-D__HIP_ROCclr__=1' `
-      "-I$sdk\include" -IE:\software\_brilliance_probe deploy\windows-launchers\probe\gemm_iqr_probe.cpp `
+      "-I$sdk\include" -IE:\software\radiance-gfx1100 deploy\windows-launchers\probe\gemm_iqr_probe.cpp `
       -o deploy\windows-launchers\probe\gemm_iqr_probe.exe -L"$sdk\lib" -lamdhip64
   ```
 - **交错轮询 + 31 轮 + 对照**：9 个 `kw×vgpr` 组合（kw∈{0,4,8}，vgpr∈{0,128,192}，0=按编译规则）
@@ -18904,7 +18904,7 @@ draft_ceiling 0 / rows_unspec 0 / draft_positions []`（新起引擎未跑 decod
 
 ```
 FAILED: [code=1] tests/CMakeFiles/declare_matrix_test.dir/declare_matrix_test.cpp.obj
-E:/software/_brilliance_probe/tests/declare_matrix_test.cpp:238:8: error:
+E:/software/radiance-gfx1100/tests/declare_matrix_test.cpp:238:8: error:
   no member named 'set_allow_unsized_sources' in 'rad::Builder'
 ```
 
@@ -19344,7 +19344,7 @@ Strata 引擎 + Qwen4-35B-A3B IQ3_S + 64K（`Strata-rdna3/bench/results/`）：
 
 ### 己、最便宜的未做验证
 
-`_brilliance_probe` 的 Docker 镜像**早就带 gfx1151 的 libhalo**（`docker/build.sh:29` `GPU_TARGETS="gfx1201;gfx12-generic;gfx11-generic;gfx1150;gfx1151"`）+ `deploy/compose/unified-128.radiance.yaml` 现成 + **DFlash2 容器本身就是在 gfx1151 上验证的**（`patches/radiance-2.8.0-rdna3/RADIANCE-2.8.0-RDNA3-补丁说明.md:93`）⇒ **不用买机器就能量「我们的 35B 容器在 8060S 上能跑多快」**。
+`radiance-gfx1100` 的 Docker 镜像**早就带 gfx1151 的 libhalo**（`docker/build.sh:29` `GPU_TARGETS="gfx1201;gfx12-generic;gfx11-generic;gfx1150;gfx1151"`）+ `deploy/compose/unified-128.radiance.yaml` 现成 + **DFlash2 容器本身就是在 gfx1151 上验证的**（`patches/radiance-2.8.0-rdna3/RADIANCE-2.8.0-RDNA3-补丁说明.md:93`）⇒ **不用买机器就能量「我们的 35B 容器在 8060S 上能跑多快」**。
 
 ### 庚、不在这节的
 
@@ -22124,7 +22124,7 @@ C8 原判（§293/§294）把 draft 深度自适应规则的阈值（stop 0.85 �
 
 ### 二、本地树（engine-dig2）
 
-**总判决：12-25 后真正新可移植件很少。** llamacpp 三树零新件（HEAD f561c916a = 我们自己的 kvrows 线）；Strata main 全 nemochonk；rdna3-fusions 被 §343 覆盖；_brilliance_probe 只有自己的线；dsh-predict-probe 是 ③ 线产物。**两个真收获都在被漏扫的 Nibbler 0.4.4→0.4.14 窗（63 commits，上次扫它停在 0.4.2 §281/§285）**：
+**总判决：12-25 后真正新可移植件很少。** llamacpp 三树零新件（HEAD f561c916a = 我们自己的 kvrows 线）；Strata main 全 nemochonk；rdna3-fusions 被 §343 覆盖；radiance-gfx1100 只有自己的线；dsh-predict-probe 是 ③ 线产物。**两个真收获都在被漏扫的 Nibbler 0.4.4→0.4.14 窗（63 commits，上次扫它停在 0.4.2 §281/§285）**：
 
 1. **`--ngram-ssd`**（9113d6b/cc41290/4f403e0/f714e93，v0.4.14:src/engine/ngram_ssd.h + README「N-gram table on the SSD」）：**和我们同一张 19.07 GiB ple_ngram 表**（n_vocab 160,003,584 × n_embd 128 bf16 = 256 B/行，每 token 读 16 行×128 B）。32 线程各自 FILE_FLAG_NO_BUFFERING 句柄 + 4 KiB 页缓存（默认 1024 MiB clock 替换），~130 misses/round 从 2.7-3.4 ms 压到 1.7 ms（17 ms 间隔、150 calls、A B A B）。他们机上该选项是容量换速度（pinned 234.5/235.3 写、7527/7727 读 → ssd 219.2/206.6、6397/6541，写慢 ~9% 读慢 ~15%）——**我们表在 disk 不在 pinned 档（§131/§132），读池纯赚**，正打 §132 判死的 400K embed_lookup ple_ngram 2242 µs/call ≈ 3% 硬成本的**延迟侧**。我们已有件 avx_ngram.cpp:1325-1341（PrefetchVirtualMemory + BRILLIANCE_NGRAM_PREFETCH §11895 A/B 过 + :1338-1340「Windows 有映射视图时不用 unbuffered，串行化 ~16k vs 122-151k reads/s」），增量 = 线程池宽度 + 无 mmap 全 unbuffered + 页级 hit/wait 计量（/metrics engine.ngram_ssd）。**判：仅机制（中优先）。验证 = 400K embed_lookup p50/p99 打点 + 读线程宽度 1/8/32 A/B。**
 2. **lookup 侧文本族**（line_numbers.h:1-14 / copy_views.h:1-16，LEVERS 10/85/86）：read 工具带行号 → prompt-lookup 草稿在每个行首断；server 把去行号视图当侧文本 tokenize，diff/JSON 视图同理；b0b1ba5 记 line-numbered edits ~3×。**我们同族 = A2/prediction 线**（docs:21682 +18.4% c 段、dsh-predict-probe 38afce9），这是视图归一化那一层。判：仅机制（中低），验证 = read-tool 重 prompt 上 draft 接受率 A/B。
@@ -24201,9 +24201,9 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 
 **途中事故：Low Mandatory Level 让全部引擎启动崩溃（17:52–18:36 生产停摆约 45 min）**
 - 停生产跑 v3 窗口后，radiance_v3.exe 与 start-radiance-qwen4.bat 的 radiance.exe 都立即崩溃：APPCRASH，0xc0000005，模块 amdhip64_7.dll 10.0.3686.0 偏移 0x460090。
-- 根因：`E:\software` 与 `E:\software\_brilliance_probe` 整棵树带 **Low Mandatory Level**（白天修沙箱 ACL 留下的，icacls 显示 `Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)`）→ exe 以 Low integrity 启动 → COMGR `create_directory` 写 Medium 的 TEMP 被拒（AMD_COMGR_EMIT_VERBOSE_LOGS：`comgr-compiler: failed to create temporary directory 'comgr-…-0': permission denied`）→ blit kernels 起不来 → hipMemGetInfo invalid → hipStreamCreateWithFlags 0xC0000005。
-- 修复：`icacls "E:\software\_brilliance_probe" /setintegritylevel "(OI)(CI)Medium" /T /C /Q`（101110 files OK）。
-- 判据：同 DLL 在 radiance-qwen4 目录（无 Low 标签）里正常；同一探针 exe 放 `_brilliance_probe\bin` 崩、放 `radiance-qwen4\` 不崩 → 看 exe 所在目录的 integrity label，不是 DLL。教训：修完 ACL 必须同时查 Mandatory Label。
+- 根因：`E:\software` 与 `E:\software\radiance-gfx1100` 整棵树带 **Low Mandatory Level**（白天修沙箱 ACL 留下的，icacls 显示 `Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)`）→ exe 以 Low integrity 启动 → COMGR `create_directory` 写 Medium 的 TEMP 被拒（AMD_COMGR_EMIT_VERBOSE_LOGS：`comgr-compiler: failed to create temporary directory 'comgr-…-0': permission denied`）→ blit kernels 起不来 → hipMemGetInfo invalid → hipStreamCreateWithFlags 0xC0000005。
+- 修复：`icacls "E:\software\radiance-gfx1100" /setintegritylevel "(OI)(CI)Medium" /T /C /Q`（101110 files OK）。
+- 判据：同 DLL 在 radiance-qwen4 目录（无 Low 标签）里正常；同一探针 exe 放 `radiance-gfx1100\bin` 崩、放 `radiance-qwen4\` 不崩 → 看 exe 所在目录的 integrity label，不是 DLL。教训：修完 ACL 必须同时查 Mandatory Label。
 
 **操作记录**：
 - 二进制：`build-win\hip\bin\radiance_v3.exe`（手工 link：正常 link 被生产占用的 radiance.exe 挡）；`radiance.exe` 仍是 12:02 的 v2 构建。
@@ -24433,7 +24433,7 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
 - T2（checkpoint-interval / max-num-batched-tokens 2048→8192）：沿用 §402 判负（2048 摆 25%，8192 无 ≥3% 收益），docs/TODO.md B1–B3 已 [x]，本轮不重开。
 - T3 的 vllm #37435 嫌疑（drafter 不继承目标 YaRN）：**排除**。docs/YARN.md 明言 DFlash2/DSpark 读自己的 draft.rope_* 不继承目标；生产 target `model: qwen4exp 40 layers 1048576 ctx`，drafter `E:\software\models\df2\dari-ai-drafter\config.json` max_position_embeddings 1048576、rope_theta 1e7、rope_type `default`（5 层 sliding_window 2048，库窗口也只 2048）；两边原生 1M、无缩放，部署 409600 < 1M → 不适用。
 - T6（zhuchiheng/Brilliance-gfx1100 的「七处改动」）：clone 证实我们仓库的 `origin` 就是它，clone HEAD == `8001067`（本分支 ours 父提交）→ 并非另一个 fork；README-gfx1100.md / GFX1100-CHANGES.txt 已在仓内。clone 在 `E:\software\_refs\brilliance-zhuchiheng`。
-- 下一步候选：T4 prefill kernel（Strata #12090 六刀 / carnelian wide-batch）、T5 多序列 × spec7 的 recurrent-state 留 device（llama.cpp #28118）；情报文件 intel-round4-prefill.md / intel-20261230-multiseq-stability.md（在 _brilliance_probe/docs/ 或 E:\software\docs\ 下）。
+- 下一步候选：T4 prefill kernel（Strata #12090 六刀 / carnelian wide-batch）、T5 多序列 × spec7 的 recurrent-state 留 device（llama.cpp #28118）；情报文件 intel-round4-prefill.md / intel-20261230-multiseq-stability.md（在 radiance-gfx1100/docs/ 或 E:\software\docs\ 下）。
 
 ## §463 2026-12-30 14:52 2.13 首跑「prefill 回归」是冷态假象：热态 400K 空缓存预填 69.1s（5788 tok/s），与 2.12 clean 66.0s 持平；decode 192.8 tok/s / acc 36.4%
 
@@ -24576,7 +24576,7 @@ PCTree（DSpark Markov head 的 parent-conditioned 树）、DominoTree（conditi
     1. **首选 QSA3 移植**（B 活候选 + r692 已 ship 的 known-good 设计 + 同架构 gfx1100 + 更大原测增益）：取 `fattn-qsa3.cu`（r692 tree）→ 评估移植成本 + **numerics 行为（是否 numerics-preserving by construction）** → 移植 libr3d → 测 prefill 增益 **AND** exp29 acceptance 门（draft_n/acc_n 逐字段）。
     2. **备选 E2 数值保持变体**（§457 TODO「判断 E2 有无数值保持的压缩方案」+ §458 候选「E2 数值保持的 prefill 压缩」）：E2 diff 在盘 `E:\software\radiance-qwen4\e2-work-20261228.diff`（23496 B，8 hunk，**已 stale**：main diverge §458-§470，`git apply --check` 失败 at `libr3d/r3d_attn_decode_h256.hip:1762`，union 区 shrank ~60 行；8 个目标函数 r3d_g8_union_launch/plan_kernel/hash、kR3dG8UnionHash、decode_ghq_rot、O_GPREV/GPREV 均仍在树内，仅行号漂移）；-3.98% 已测，找保持 reduction 序的压缩变体。
   - **第一步（本次 advance）** = 取 `fattn-qsa3.cu` 读其 kernel 结构，判定 (a) 跨框架移植成本 (b) 是否 numerics-preserving by construction（per-row packed 的 reduction 序 vs 现 union kernel）。
-- **现场**：无代码改动；生产 8099 PID 27480 全程未动；main = c5bfe91a（§469-§470）。E2 diff 存 `E:\software\radiance-qwen4\e2-work-20261228.diff`（stale）。repo = `E:\software\_brilliance_probe`（main，worktree wt-f7844c1/wt-f9dc347 detached）。下一步 → 取 fattn-qsa3.cu（r692 tree）评估 QSA3 移植。
+- **现场**：无代码改动；生产 8099 PID 27480 全程未动；main = c5bfe91a（§469-§470）。E2 diff 存 `E:\software\radiance-qwen4\e2-work-20261228.diff`（stale）。repo = `E:\software\radiance-gfx1100`（main，worktree wt-f7844c1/wt-f9dc347 detached）。下一步 → 取 fattn-qsa3.cu（r692 tree）评估 QSA3 移植。
 
 ## §472 2026-12-30 19:52 B 第一步 advance 收口：QSA3 移植评估（取 fattn-qsa3.cu 读 kernel 结构）——移植成本 MEDIUM-HIGH、非 numerics-preserving by construction 但 derived-form 已 purity-vetted ⇒ acceptance-safe 概率高；下一步 = 移植
 

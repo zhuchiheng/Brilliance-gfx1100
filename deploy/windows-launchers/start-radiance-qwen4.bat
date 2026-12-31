@@ -26,7 +26,7 @@ rem
 rem  ---------------------------------------------------------------------------
 rem  This is the Windows-native build. Brilliance ships gfx1201 (RDNA4) only;
 rem  making it serve gfx1100 took seven source changes, recorded in
-rem  D:\software\_brilliance_probe\README-gfx1100.md (and its zh-CN twin, mirrored
+rem  E:\software\radiance-gfx1100\README-gfx1100.md (and its zh-CN twin, mirrored
 rem  on github.com/zhuchiheng/Brilliance-gfx1100). The two that matter at run time:
 rem
 rem    - libr3d's rad_plugin_open() read /sys/class/kfd/kfd/topology/nodes to
@@ -117,8 +117,8 @@ setlocal EnableDelayedExpansion
 set "HOME_DIR=%~dp0"
 if "%HOME_DIR:~-1%"=="\" set "HOME_DIR=%HOME_DIR:~0,-1%"
 
-set "ENGINE=D:\software\_brilliance_probe\build-win\hip\bin\radiance.exe"
-set "RAD_HOME=D:\software\_brilliance_probe\build-win\hip\radiance_home"
+set "ENGINE=E:\software\radiance-gfx1100\build-win\hip\bin\radiance.exe"
+set "RAD_HOME=E:\software\radiance-gfx1100\build-win\hip\radiance_home"
 set "MODEL=D:\software\models\qwen4-unc\qwen4-35b-a3b-uncensored-iq4r-v4.rad"
 set "NGRAM=D:\software\models\qwen4-unc\ngram"
 set "CFG=%HOME_DIR%\qwen4-unc.radiance.yaml"
@@ -196,7 +196,7 @@ rem  Preflight. Fail loudly rather than let the engine stop 50 s into a load.
 rem ---------------------------------------------------------------------------
 if not exist "%ENGINE%" (
   echo [error] engine not built: %ENGINE%
-  echo         build it: powershell -ExecutionPolicy Bypass -File D:\software\_brilliance_probe\win\build.ps1 -Flavor hip
+  echo         build it: powershell -ExecutionPolicy Bypass -File E:\software\radiance-gfx1100\win\build.ps1 -Flavor hip
   exit /b 1
 )
 if not exist "%RAD_HOME%\kernels\libr3d.dll" (

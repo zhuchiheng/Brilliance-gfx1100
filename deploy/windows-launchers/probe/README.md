@@ -24,7 +24,7 @@ format), `probe::device_line` (machine identity per run), `probe::clk` / `probe:
 
 Build:
 
-    . E:\software\_brilliance_probe\win\env.ps1
+    . E:\software\radiance-gfx1100\win\env.ps1
     hipcc --offload-arch=gfx1100 -O2 probe_common_selftest.hip -o probe_common_selftest.exe
     .\probe_common_selftest.exe
 

@@ -13,7 +13,7 @@
 // For each: unpinned vs pinned, vs a scalar CPU reference. If (a) goes wrong and (b) does not,
 // our first-step sites are safe unpinned and only a last-step site would need the pin.
 //
-// Build (README):  . E:\software\_brilliance_probe\win\env.ps1
+// Build (README):  . E:\software\radiance-gfx1100\win\env.ps1
 //                 hipcc --offload-arch=gfx1100 -O2 wsum_pin_probe.hip -o wsum_pin_probe.exe
 #include "probe_common.h"
 

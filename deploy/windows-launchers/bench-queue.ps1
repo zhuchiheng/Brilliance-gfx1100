@@ -22,7 +22,7 @@ $Dir     = 'D:\software\radiance-qwen4'
 $Cfg     = Join-Path $Dir 'qwen4-unc.radiance.yaml'
 $Base    = 'http://127.0.0.1:8099'
 $Log     = Join-Path $Dir 'bench-queue.log'
-$CodeSrc = 'D:\software\_brilliance_probe\libr3d\r3d_rows.cpp'
+$CodeSrc = 'E:\software\radiance-gfx1100\libr3d\r3d_rows.cpp'
 $ProseSrc= 'C:\Users\X\.dsh\profiles\desktop\node_modules\dsh-vibe-math\prompt-corpus-v2\formal-verify-v2.txt'
 if (-not (Test-Path $ProseSrc)) { $ProseSrc = 'C:\Users\X\.dsh\profiles\desktop\node_modules\dsh-vibe-math\prompt-corpus-v2\formal-verify-v2.md' }
 

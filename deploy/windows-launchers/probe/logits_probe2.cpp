@@ -9,8 +9,8 @@
 //   sleep:N    launch, wait N us host-side, solo    -- adds B's idle window; sweep N
 //   pollute:MB between solo calls, stream a MB-sized scratch read+write, then time    -- adds C
 // Pure ASCII. Build:
-//   $tc='E:\software\_brilliance_probe\.toolchain\rocm-venv\Lib\site-packages\_rocm_sdk_devel'
-//   clang++ -O2 -std=c++17 -D__HIP_PLATFORM_AMD__ -I"$tc\include" -I"E:\software\_brilliance_probe" logits_probe2.cpp -o logits_probe2.exe -L"$tc\lib" -lamdhip64
+//   $tc='E:\software\radiance-gfx1100\.toolchain\rocm-venv\Lib\site-packages\_rocm_sdk_devel'
+//   clang++ -O2 -std=c++17 -D__HIP_PLATFORM_AMD__ -I"$tc\include" -I"E:\software\radiance-gfx1100" logits_probe2.cpp -o logits_probe2.exe -L"$tc\lib" -lamdhip64
 
 #include <hip/hip_runtime.h>
 #include "abi/rad_abi.h"
@@ -44,7 +44,7 @@ static void busy_wait_us(long long us) {
 }
 
 int main(int argc, char** argv) {
-    const char* lib = argc > 1 ? argv[1] : "E:\\software\\_brilliance_probe\\build-win\\hip\\radiance_home\\kernels\\libr3d.dll";
+    const char* lib = argc > 1 ? argv[1] : "E:\\software\\radiance-gfx1100\\build-win\\hip\\radiance_home\\kernels\\libr3d.dll";
     const char* mode = argc > 2 ? argv[2] : "b2b";
     const long long arg = argc > 3 ? std::atoll(argv[3]) : 0;
 

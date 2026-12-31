@@ -15,7 +15,7 @@ $ErrorActionPreference = 'Stop'
 $utf8 = New-Object System.Text.UTF8Encoding $false
 $Dir = 'D:\software\radiance-qwen4'
 $Cfg = Join-Path $Dir 'qwen4-unc.radiance.yaml'
-$Engine = 'D:\software\_brilliance_probe\build-win\hip\bin\radiance.exe'
+$Engine = 'E:\software\radiance-gfx1100\build-win\hip\bin\radiance.exe'
 $Base = 'http://127.0.0.1:8099'
 $Log  = Join-Path $Dir 'prefill-fix.log'
 

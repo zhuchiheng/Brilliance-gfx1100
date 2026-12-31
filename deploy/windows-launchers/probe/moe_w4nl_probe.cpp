@@ -27,7 +27,7 @@
 // the bytes here are pseudo-random so no read is skipped and nothing denormals away.
 //
 // Build:
-//   clang++ -O2 -std=c++17 -D__HIP_PLATFORM_AMD__ -I"$hip\include" -I"E:\...\_brilliance_probe" ^
+//   clang++ -O2 -std=c++17 -D__HIP_PLATFORM_AMD__ -I"$hip\include" -I"E:\...\radiance-gfx1100" ^
 //     moe_w4nl_probe.cpp -o moe_w4nl_probe.exe -L"$hip\lib" -lamdhip64
 // Pure ASCII.
 

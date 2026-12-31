@@ -36,8 +36,8 @@ probe and question.
 `start-radiance-qwen4.bat`, near the top:
 
 ```batch
-set "ENGINE=D:\software\_brilliance_probe\build-win\hip\bin\radiance.exe"
-set "RAD_HOME=D:\software\_brilliance_probe\build-win\hip\radiance_home"
+set "ENGINE=E:\software\radiance-gfx1100\build-win\hip\bin\radiance.exe"
+set "RAD_HOME=E:\software\radiance-gfx1100\build-win\hip\radiance_home"
 set "MODEL=D:\software\models\qwen4-unc\qwen4-35b-a3b-uncensored-iq4r-v4.rad"
 set "NGRAM=D:\software\models\qwen4-unc\ngram"
 ```
@@ -49,7 +49,7 @@ engine fills with the PLE table's spill files.
 Then in `qwen4-unc.radiance.yaml`:
 
 ```yaml
-  radiance-home: D:/software/_brilliance_probe/build-win/hip/radiance_home
+  radiance-home: E:/software/radiance-gfx1100/build-win/hip/radiance_home
   model: D:/software/models/qwen4-unc/qwen4-35b-a3b-uncensored-iq4r-v4.rad
   ngram-placement: disk=D:/software/models/qwen4-unc/ngram
 ```

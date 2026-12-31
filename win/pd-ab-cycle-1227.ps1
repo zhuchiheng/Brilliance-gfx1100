@@ -3,12 +3,12 @@
 # already (rehearsed); only the link/write needs the engine down (DLL lock).
 # Usage: pwsh -NoProfile -File pd-ab-cycle-1227.ps1
 $ErrorActionPreference = 'Continue'
-. E:\software\_brilliance_probe\win\env.ps1
+. E:\software\radiance-gfx1100\win\env.ps1
 
-$dll   = 'E:\software\_brilliance_probe\build-win\hip\radiance_home\kernels\libr3d.dll'
-$probe = 'E:\software\_brilliance_probe\deploy\windows-launchers\probe\moe_w4nl_probe.exe'
+$dll   = 'E:\software\radiance-gfx1100\build-win\hip\radiance_home\kernels\libr3d.dll'
+$probe = 'E:\software\radiance-gfx1100\deploy\windows-launchers\probe\moe_w4nl_probe.exe'
 $stopbat = 'E:\software\radiance-qwen4\stop-radiance-qwen4.bat'
-$log   = 'E:\software\_brilliance_probe\deploy\windows-launchers\probe\pd-sweep-1227.log'
+$log   = 'E:\software\radiance-gfx1100\deploy\windows-launchers\probe\pd-sweep-1227.log'
 
 Write-Host '=== STAGE 1: stop engine ==='
 & $stopbat 2>&1 | Select-Object -Last 6
@@ -22,7 +22,7 @@ Write-Host ("engine stopped: " + ($null -eq $still))
 
 Write-Host '=== STAGE 2: backup + rebuild libr3d.dll ==='
 Copy-Item $dll "$dll.pre-pd" -Force
-Push-Location E:\software\_brilliance_probe\build-win\hip
+Push-Location E:\software\radiance-gfx1100\build-win\hip
 & ninja -j 4 radiance_home/kernels/libr3d.dll 2>&1 | Select-Object -Last 6
 $nk = $LASTEXITCODE
 Pop-Location

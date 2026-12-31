@@ -9,7 +9,7 @@ $ErrorActionPreference = 'Stop'
 $utf8 = New-Object System.Text.UTF8Encoding $false
 $Dir = 'D:\software\radiance-qwen4'
 $Cfg = Join-Path $Dir 'qwen4-unc.radiance.yaml'
-$Engine = 'D:\software\_brilliance_probe\build-win\hip\bin\radiance.exe'
+$Engine = 'E:\software\radiance-gfx1100\build-win\hip\bin\radiance.exe'
 $Base = 'http://127.0.0.1:8099'
 $Log = Join-Path $Dir 'xp-ab.log'
 
@@ -30,7 +30,7 @@ foreach ($f in (Get-ChildItem 'D:\software\_novel_test\lijiacheng\chapters' -Fil
     $parts += [System.IO.File]::ReadAllText($f.FullName, $utf8)
 }
 $book = $parts -join "`n"
-$cpp  = [System.IO.File]::ReadAllText('D:\software\_brilliance_probe\libr3d\r3d_rows.cpp', $utf8)
+$cpp  = [System.IO.File]::ReadAllText('E:\software\radiance-gfx1100\libr3d\r3d_rows.cpp', $utf8)
 $cases = @(
     @{ N='code16k';  Text=$cpp;   Tok=16000  },
     @{ N='md16k';    Text=$md;    Tok=16000  },
