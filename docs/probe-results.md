@@ -25534,3 +25534,23 @@ op 鍦版澘 5.4-8.6锛? **floor 甯?21.7-31.3 us**銆侺2-cold 鑷傦紙96 MB m
    prefill锛?.5% 涓€硷級涓?P-epsilon锛坉rafter 浠介瀹炴祴锛?*銆?
 **鐜板満**锛歮ain 84cdd0b9 鏈姩锛坱race 鍙湪 exp 鍒嗘敮锛夛紱libr3d.dll 宸查噸缂栧洖 main 鏃?trace 鐗堬紙02:43:08锛夛紱
 prod 8099 鎭㈠ **PID 13296 healthy锛?2:43:47锛孡AW4_ADMIT 绛惧悕鍦?stderr锛?*锛涙帰閽?`deploy\windows-launchers\probe\hc_census_probe.exe` 鐣?exp 鍒嗘敮涓嶅叆搴?exe銆?
+## 514. 2027-01-02 07:45 E3 鏁村寘褰掑彛锛歋trata PR #69 涓冩満鍒跺叏闂紙P-delta / P-epsilon 鏍歌瘉 N-A锛夛紝desk-estimate 鏁欒鍏ョ邯寰?
+**鑳屾櫙**锛毬?08 鎶?Strata-rdna3 PR #69锛堝悓鍗″悓妯″瀷 bit-exact +9.85/+10.28%锛宮erge 16baddfa锛夊垪涓?Tier-1 鈶狅紝round11-eval-E3.md 鎷?5-7 涓?env-gated 鎺㈤拡锛圥-alpha..P-epsilon锛夛紝璇勪及 decode 涓€?~5.3%銆?鏈疆闃熷垪锛埪?10鈫捖?13鈫掓湰鑺傦級閫愪欢鏀跺彛锛?*瀹炴祴涓庢牳璇佸悗鍏ㄩ棴锛岀疮璁℃敹鐩?0**銆?
+**閫愪欢鍒ゅ喅**锛?| 浠?| 鏈哄埗 | 鍒ゅ喅 | 渚濇嵁 |
+|---|---|---|---|
+| 鈶?P-alpha | moe NT 鏉冮噸鍔犺浇 `RAD_MOE_IQR_NT` | 鍒よ礋 0.988x | 搂510 400K 5-run 鍙岃噦 A/B锛宒et gate PASS |
+| 鈶?P-beta | hc L2/MALL 缂撳瓨 + 1x-NT WMMA | 褰掗浂 | 搂513 census锛歀2-cold=hot锛堟潈閲嶉┗ cache锛夛紝up_kernel 闈炲甫瀹?bound锛? block/CU 鏄璁?|
+| 鈶?P-gamma | GDN 1-barrier + QSA K鈫扸鈫扱鈫抜dx 鎹㈠簭 | park | 涓€?0.5%锛涙崲搴忎緷璧?own_dispatch_mark + solo capture锛屾垜鏂规棤 graph capture锛埪?08 lead 娉級 |
+| 鈶?P-delta | dequant_wide 浣胯兘 + hipBLASLt N=2048 璋冧紭琛?| **N-A** | 璇?f900b635 diff 涓変欢鍏ㄤ笉钀藉湴锛堜笅锛?|
+| 鈶?P-epsilon | DFlash2 zero-atomic + 8 娣辨祦姘?| **N-A** | 搂266 浠介瀹炴祴锛歞flash_conv 1.7% + logits_gemm 5.4% 涓婄晫 = 7.1% x 涓婃父鏀瑰杽 <=14% = <=1.0%锛屼笉杩?3% 绾匡紝鏃犻渶鏂版祴 |
+| 鈶?(dense NT) | LDS-staged WMMA 鎵嬫硶 | 绫绘帹鍒よ礋 | NT 涓よ酱宸茶 搂510锛堝疄娴嬶級+ 搂513锛坈old=hot锛夊皝姝?|
+| 鈶?(own_dispatch) | 寮傛鎺㈡祴 | N-A锛堝缓妗堟椂宸插垽锛?| 鎴戞柟 aql.cpp 瑁?HSA 闃熷垪鏃?graph capture锛寃arm decode 璐＄尞 ~0 |
+
+**P-delta 鏍歌瘉缁嗚妭**锛坒900b635锛孲trata prefill commit锛?141/-1 涓夋枃浠讹級锛?1. `gr_upmix_d32_bk64_kernel`锛氫笂娓?merge 鍚庢妸榛樿 **缈诲洖 OFF**锛堜綔鑰呭疄娴嬪崟鐙 ~13.6K prompt 璇绘參 14%锛?   7,033鈫?,015 tok/s锛夆€斺€攗pmix_d32 鐨?-14% 鍙嶈浆鏄?搂508 宸插綍鍏堜緥锛屼笉鍋氥€?2. `dequant_wide_on()` 浣胯兘浣嶏細鍙槸鎶?per_dev 鍒ゅ畾浠?(sm_61/sm_86) 鎵╁埌 HIP gfx1100銆傛満鍒舵湰浣?=
+   閲忓寲鏉冮噸鍏堣В鎴?bf16 瀹藉潡鍐嶈窇 dense GEMM銆?*鎴戞柟 `arch/qwen4exp_fp8` 瀵?`dequant_w4` grep 闆跺懡涓?*
+   锛坥p 浠呭湪 libgeneric/gen_dequant_w4_bf16.hip + r3d_rows.cpp:3705 琛屾敞鍐岋紝鏈嶅姟 gguf/w4a4 璺嚎锛夛紝
+   qwen4 prefill 鍏ㄩ儴 fused decode-in-GEMM锛涗笖 搂8K 鍩虹嚎 gemm_nt_q prefill 527 GB/s = 甯﹀ bound
+   锛埪?64 鍚屾瀯锛夛紝鍙岀浉鏂规鎶?bf16 鍐嶈涓€閬?= 瀛楄妭缈诲€?鈫?**鏃犺惤鐐?*銆?3. 75 琛?hipBLASLt 璋冧紭琛紙tools/hip/gfx1100-hipblaslt-100500.txt锛夛細moe-gemm-levers.md L30 宸插垽
+   銆屽叏鏍戦浂鍛戒腑 hipblaslt/cublasLt锛屾垜浠墍鏈?GEMM 閮芥槸鎵嬪嵎 kernel銆? **N/A锛堜笉瀛樺湪瀵瑰簲鐗╋級**銆?
+**绾緥鏇存柊锛堝啓杩涘垽绾т笁闂殑鍏勫紵鏉℃锛?*锛歟val 鐨勩€宻hare x 鏀瑰杽 x 鎶樻墸銆嶄箻娉曟ā鍨嬬粰 E3 鐨?decode 涓€?5.3%锛屼竷浠跺叏閮ㄦ牳瀹?= 0銆傞敊鍦ㄦ姌鎵ｇ郴鏁帮紙0.3-0.7锛夋病鏈変笅闄愪繚鎶わ紝涓斻€屼笂娓告敼鍠勩€嶆寜鏁村寘鍧囧€兼憡鍒版瘡浠躲€?浠婂悗鏁村寘绫诲€欓€夌涓€姝ュ仛 **N-A 蹇€熸牳**锛?0 鍒嗛挓鍐咃細arch 澹版槑浣?grep銆佷笂娓搁粯璁ょ炕杞鏌ャ€佷唤棰濅笂鐣屾煡琛級锛?杩囦簡 N-A 鎵嶆帓 A/B銆傛湰鑺傛湰韬嵆姝ゆ祦绋嬬殑鎵ц銆?
+**鐜板満**锛氭棤浠ｇ爜鏀瑰姩銆佹棤鏂板垎鏀€佹棤娴嬮噺锛沺rod 8099 PID 13296 healthy锛?2:43 璧凤級鏈姩銆?绗?11 杞?Tier-1 闃熷垪鍓╀綑锛?*T7 lcz 4345 Basalt-ROCm锛坒16 WMMA 鎵嬫硶绉绘锛屽垽绾?A 绗簩娉級**锛?Tier-2 涓€琛屽垽绾ч」锛坰taggered-K GEMV銆丮MVQ block-size銆丏Sparse/LEND銆乨evice-memory 淇″彿 watch锛夈€?
