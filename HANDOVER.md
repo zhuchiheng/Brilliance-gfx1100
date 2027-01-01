@@ -12,7 +12,10 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2027-01-02 01:02，§481–§510 后）
+## 0. 当前接手点（2027-01-02 01:25，§481–§511 后）
+
+**§511（2027-01-02 01:25）T8 = lcz topic 4390 四修移植勘查 → 本机全 N/A，零代码**：①② CPU tail（Zen4 无 AVX-512 + `RADIANCE_CPU_TAIL` 未设，cputail.cpp:1427 载体死）；**③ arena 2s 冷却 + heat prefill 降权 = 死路径**——生产全驻留（stderr L95 VRAM 10240 units/file tier 0 B、L98 `mover: 0 slab slots`）→ heat.cpp:178 movable==0 → enabled=false → arena_bringup:7673 arena_lends=false → arena_step/tick 首行返回；`BRILLIANCE_HEAT_PREFILL_FREEZE=1` 需 has_ssd_ 亦空转（#1491：本仓 freeze 默认 false）；④ xp_next 仅 ernie55 接线，qwen4exp 本来无 expert prefetch。复活条件 park：非全驻留计划（512K+/file tier）出现时再做 env `RADIANCE_ARENA_HOLD_MS`+降权系数（落点 engine.cpp:5137/5185、heat.cpp:247）。连带：§509/§510 run1 掉速与 arena 无关，嫌疑=ngram page-cache 冷路径。详情 §511。
+
 
 **§510（2027-01-02 01:02）第 11 轮 P-α = Strata-rdna3 #69 的 moe NT 权重加载（`RAD_MOE_IQR_NT`）400K A/B → 判负（0.988×，不采纳）**：分支 `exp/r11-pa-moe-nt-20270102`（73e7468d，2 文件 +59/−30；NTL 模板 + `ldg_nt`/`load_dw<NT>`/`fetch<NT>`），env 开 `__builtin_nontemporal_load` 读 moe 权重（288-CTA occupancy 未移植）。base（NT off）5 发 188.2/202.5/203.7/204.8/207.0 → **MEDIAN 203.7 tok/s | 15.33 ms/step | 3.12 tok/step | acc 48.6% | draft_n=181 acc_n=88**；nt 5 发 201.4/203.0/199.1/197.8/201.3 → **MEDIAN 201.3 tok/s | 15.51 ms/step | 3.12 tok/step | acc 48.6% | draft_n=181 acc_n=88**。delta tok/s **0.988×**、ms/step 1.012×、tok/step 1.000×、acc ±0pp；determinism gate PASS（draft_n/acc_n 两臂逐发相同）。ADOPT GATE False → 不采纳，分支留档不 merge；main 已重编 libr3d.dll 回无 knob 版，prod 8099 **PID 19140**（01:05:01 healthy resident）。warm ttft 112.8→66.2 s 是 ngram 表 page cache 冷/热，不是 NT 效应。微基准 moe_w4nl_probe off 4297.4 µs vs nt 4547.6 µs（只计时）；kbench 无 moe_gemm_iqr case。产物 E:\software\radiance-qwen4\pa-ab.log。**下一项 = 第 11 轮 E3 的其它子系统（288-CTA occupancy / hc / GDN+QSA / dequant_wide）或 §508 其余候选。**
 

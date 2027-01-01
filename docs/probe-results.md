@@ -25478,3 +25478,18 @@ Codeberg StillDeadcode#719→关闭（账号整站 404，Lemmy 引文还原）�
   - **ADOPT GATE**（`acc >= 45.0% AND 400K decode tok/s >= 225.0`）**= False** ⇒ **不采纳**。
   - warm ttft 112.8 vs 66.2 s 的差 = ngram 表 page cache 冷/热（46.6 s ≈ 19.07 GiB / 64 KiB × 150 µs），不是 NT 效应：base 臂是该 ngram 缓存重填后的首次读表。
 - **现场**：main 已 checkout 并重编 `libr3d.dll`（无 knob）；prod 8099 重启 **PID 19140**（01:05:01 health ok resident）。脚本 `E:\software\radiance-qwen4\pa-ab.ps1`；日志 `pa-ab.log`。首次起 base 臂时 ngram 缓存重填 19.07 GiB 吃光 RAM → `startup stopped: out of memory (no 64.00 MiB pinned staging window)`，缓存文件生成后重跑正常（详见 §509 同款坑）。
+## §511 T8（lcz topic 4390 host 三修）移植勘查 → 本机生产全 N/A，零代码（2027-01-02）
+
+- **指令（m27494）**：「先T8 lcz 4390」。帖全文 `E:\software\lcz-cache\topics\4390.txt`（作者机器 = R9700 gfx1201 16 GiB + 9700X Zen5 + Linux + radiance 2.14.0 + Hy4.1-Flash，V2 分支四改动）。
+- 逐条与本仓 diff 的判决：
+  - **① Zen5 AVX512_BF16 CPU-tail（短文 +6.9%）→ N/A**：本机 CPU = Ryzen 7 8845H（Zen4，无 AVX-512）；prod bat 不设 `RADIANCE_CPU_TAIL` → tail 默认关（`core/engine_bringup.cpp:7606` 仅 env>0 启用，--deterministic 下 :7608 忽略）。
+  - **② `Ctx::ct_poll()` 无条件 `ct_kick()` 自旋抢核 → N/A**：`core/runtime/cputail.cpp:1427-1433` 确有同款无条件 kick（注释理由 = chunk 间保 mailbox），但 tail 关着无载体；本仓无 `ct_step_active_` 符号。
+  - **③ arena 冷却 2s→50ms + heat prefill 记分降权 0.125（作者 87K decode +45.8% 主因）→ N/A（死路径）**：
+    - 落点存在：`core/engine.cpp:5185-5194 arena_tick` 的 2s 冷却（:5181-5184 注释 = 与帖完全同款的防 chunk 间振荡设计；:5137 已有 `more = prefill_continues` 信号可作帖方门槛）；`core/place/heat.cpp:247` 是全冻结版（需 `has_ssd_`），0.125 降权形态不在本仓；`core/engine_load.cpp:2326` 硬设 `hp.freeze_on_prefill = false`（Radiance #1491 背景；`BRILLIANCE_HEAT_PREFILL_FREEZE=1` 恢复，见 heat.cpp:184-192 init 日志 frozen/credited）。
+    - **本生产它整条不活跃**：`E:\software\radiance-qwen4\radiance.stderr.log` L95 `routed experts: VRAM 15.13 GiB (10240), pinned pool 0 B … drive 0 B; file tier: 0 B pinned windows`（10240 = 40×256 全驻留、file tier 0）+ L98 `mover: 0 slab slots`。HeatEngine::init 走 `movable == 0` 分支（heat.cpp:178-181，只打 RAD_DEBUG；stderr 无 "heat engine:" 行，Select-String 实证）⇒ `heat.enabled()=false` ⇒ `arena_lends=false`（`core/engine_bringup.cpp:7673`）⇒ arena_rows_ 未建 ⇒ arena_step/arena_tick 首行即返回（engine.cpp:5118/5186）。**2s 冷却在本机从未执行；`BRILLIANCE_HEAT_PREFILL_FREEZE=1` 在此计划空转（需 has_ssd_）**。
+    - ③ 病理只在「slab 有槽 + heat 在搬 unit」的非全驻留计划成立（作者 16 GiB 卡装不下 35B routed experts；本机 24 GiB + 该 yaml 全驻留）。**复活条件（park）**：换 512K+ 上下文、更大容器、或 file tier 生效使 experts 不再全驻留时，③ 变 live——届时实作 env `RADIANCE_ARENA_HOLD_MS`（默认 2000；prefill 持续中即 `arena_more_` 保 2s，结束后 50ms）+ heat observe prefill 降权系数 env。
+  - **④ 关 expert prefetch（−6.2%，负结果）→ N/A**：`xp_next` 只被 `arch/ernie55/ernie55.cpp:1424` 接线；qwen4exp 侧仅有声明与 gate（`arch/common/rad_block_moe_q.h:608`、:3045），从不赋值 → 本生产本来就没有 next-layer expert prefetch，无需关。
+- **连带修正**：§509/§510 观察的「run1 首发掉速（188 vs run2-5 202-207）」与 arena 冷却无关（本机 lending 未启用）；首要嫌疑 = ngram 表 page cache 冷路径（§510 warm ttft 112.8 vs 66.2 s 为同源证据）。
+- **现场**：无分支、无编译、无 A/B；main b567a205；prod 8099 PID 19140 healthy。
+
+**下一步候选**（`E:\software\docs\round11-payoff-eval.md` 序）：E5 DStretch 探针（唯一 <3% 可够线）、E3 P-γ QSA 换序 / P-δ dequant_wide / P-ε drafter 份额、E4 hc census、T7 lcz4345。
