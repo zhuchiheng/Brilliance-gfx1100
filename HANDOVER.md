@@ -12,7 +12,9 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2027-01-02 02:46，§481–§513 后）
+## 0. 当前接手点（2027-01-02 07:45，§481–§514 后）
+
+**§514（2027-01-02 07:45）E3 整包归口：Strata PR#69 七机制全闭，累计实测收益 0，不再排队**：⑤ P-α §510 实测判负（0.988×）；③ P-β §513 census 判负（L2-cold=hot、非带宽 bound、1 block/CU 是设计）；② P-γ park（评估中值 0.5%，依赖 own_dispatch/solo capture 我方无落点）；⑦ P-δ **N-A**（读 f900b635 diff：三件全不落地——gr_upmix_d32 上游 merge 后自翻 OFF −14%；dequant_wide = 双相 dequant→bf16 GEMM 使能位，我方 `arch/qwen4exp_fp8` grep `dequant_w4` **零命中**，op 只在 libgeneric 行注册无 qwen4 消费方，且 prefill gemm_nt_q 带宽 bound 双相只翻倍字节；hipBLASLt 75 行表 = 库路由专用，moe-gemm-levers.md L30 早判全树零 hipblaslt N/A）；④ P-ε **N-A**（§266 实测份额：dflash_conv 1.7% + logits_gemm 5.4% 上界 ≤7.1%，上游 ④ 改善 ≤14% → ≤1.0% 不过线，无需新测）；⑥ dense NT 手法类推 P-α/§513（冷=热，NT 无对象）。**教训入纪律**：eval 的 share×改善×折扣 模型给 E3 中值 5.3%，七件实测/核证后 = 0——折扣系数无下限保护时 desk-estimate 不能作 GO 依据，今后整包类候选先做 N-A 快速核（arch 声明位 / 上游默认翻转）再排 A/B。第 11 轮 Tier-1 队列至此只剩 **T7 lcz4345（Basalt-ROCm f16 WMMA 手法，判级 A 第二波）** 与 Tier-2 一行判级项。prod 8099 PID 13296 healthy 未动。
 
 **§513（2027-01-02 02:46）第 11 轮 E4 = hc census 五步收口 → 生产 decode hc 全走 rows=8 臂（band16，2340/2511 条 trace），43.1 µs/call 坐实；hc 线维持关闭，P-β 归零**：新探针 hc_census_probe.hip（`#include` 生产 kernel，hot triple rows1/4/8 = 27.7/37.7/38.9 µs，L2-cold=hot ⇒ 权重驻 cache）+ hcf_launch_lr 加 `RADIANCE_HC_TRACE` env 门（分支 exp/e4-hc-census-20270102 fc77fa2a，不进 main）。三口径结案：event 43.1µs×41.5/step=1.79ms=11.4% ≈ §266 推导 12.3% ✓；68µs = profile-ops inflate ×2.4；§281 21.6µs = 链深4 时代 wide 臂过时。占用审计全 0 spill、upmix<16,true> 1 block/CU 是设计（16 blocks 一 WGP）。可回收上界 0.49ms=3.1% 贴线，但 up_kernel 非带宽 bound，Strata ③ 的 NT/L2 件无对象 → **P-β 不做**；翻案路（upmix 2-CTA 切分/wide MR=8 = 「重写不是调参」）登记不排期。prod 8099 已恢复 **PID 13296 healthy（02:43:47）**，libr3d.dll 回 main 版。**下一项 = E3 剩余：P-δ（dequant_wide Windows 使能 + hipBLASLt N=2048 调优，prefill ~2.5% 中值）→ P-ε（drafter 份额实测）→ T7 lcz4345。**
 
