@@ -25338,3 +25338,13 @@ warm TTFT（每次起引擎的冷 prefill，非解码指标）：base r1 86.5 s 
 
 **产物**：`deploy/windows-launchers/probe/read_patterns2.hip`、`deploy/windows-launchers/probe/hc_normdec_probe.hip`（exe 被 .gitignore，不入库）；可调用复跑。
 
+## 504. 2027-01-01 11:40 CU 数 48 vs 96 与 VOPD 双发射：HIP 报的 48 = WGP（实测并发 192×1024 线程 = 96 CU），默认编译无 `v_dual_`（VOPD 未开）
+
+问题（用户）：7900 XTX 是 96 CU / 6144 SP，探测出来 48 CU 是否要 ×2？引擎有没有用上双发射？
+
+- **HIP 读数**（`E:\software\tmp-scratch\cu_probe\cu_probe.hip`，hipDeviceProp_t @0；停 prod 时跑，跑完已恢复 8099 healthy）：multiProcessorCount=48（= hipDeviceGetAttribute(MultiprocessorCount)），maxThreadsPerMultiProcessor=2048，warpSize=32，maxBlocksPerMP=64，LDS/MP=131072 B，clockRate=2431000 kHz，memoryClockRate=1250000 kHz，busWidth=384，totalGlobalMem=23.98 GiB；hipOccupancyMaxActiveBlocksPerMultiprocessor：1024 线程/block → 2，512 → 4。
+- **实测并发**（FMA 自旋 kernel，blockDim=1024，300000 次依赖 fma，best-of-3，prod 停时）：48 块 9.51 ms、96 11.61、120 15.48、144 15.91、168 18.75、192 19.29、204 24.48、216 24.98、240 25.12、288 28.79、384 38.04、576 55.30、768 72.50 ms。192 块×1024=196,608 线程仍是同一轮，204 块起跳级，之后近线性（768 块≈4 轮）⇒ 并发线程容量 = 96 CU × 2048 线程/CU。若真只有 48 CU（容量 98,304 线程 = 96 块）则 120 块起就该翻倍，与实测不符。**结论：硬件 96 CU（6144 SP），HIP 的 48 是 WGP 数**（WGP = 2 CU + 4 SIMD32，48 WGP × 2 = 96 CU；AMD-AGI Hyperloom rdna3_execution 文档 / ROCm GitHub discussion #4947 的 hipinfo 也是 multiProcessorCount: 48）。
+- 以前的占用账：probe-results.md:1927 写「96 CU × 4 SIMD = 384 槽」（RDNA3 WGP=4 SIMD32 → 总 SIMD32 槽 = 48 × 4 = 192，该行 waves/SIMD 应 ×2）；probe-results.md:6 头行写「48 CU」应写「96 CU（HIP 报 48 WGP）」。均为表述错，不改当年「占用低」的方向性结论。
+- **双发射**：RDNA3 的 dual-issue = VOPD（`v_dual_*`，wave32 下把两条独立兼容的 VALU 打包成一条指令字）。AMD 的 61.3 TFLOP FP32 峰值按满 VOPD 算，不开 ~30.7 TFLOP（shisa-ai/hipEngine ROOFLINE §9.2）。
+- **引擎默认没开**：§488 的 device asm dump（`E:\software\radiance-gfx1100\tmp-scratch\unroll-flag\`）：`moe_base.s`（默认 clang 24 gfx1100）**v_dual_* = 0 条**；`moe_vopd.s`（`-mllvm=-amdgpu-enable-vopd=true`）**28,779 条**（18,137,909 → 18,440,599 B）。至少占 24% 的 `r3dh_moe_gemm_iqr` 没有用上 VOPD；其它 kernel 未逐个查。round-10 情报结论：VOPD 拿不到 2×（反量化串行依赖、可配对指令少）→ N-A。另 llvm-project issue #5318：clang 23 gfx11 VOPD interlock hazard（silent wrong results on gfx1100）——如要开须先核编译器版本。
+- **不是当前瓶颈**：§337-Q2 实测 ~52G instr/s = 单发射屋顶 442G/s（96 CU × 2 SIMD32 × 2.3 GHz，`tmp-scratch\tmp-moe-gemm-q-report.md:57`）的 12%；若 VOPD 满开、屋顶翻倍到 ~884G/s，占比变 ~6% ⇒ 延迟/gather 受限的结论更强，不是发射墙。机时记录：本节停 prod 三次（cu_probe 编译/运行），最后 restart-prod-law4admit.ps1 恢复到 PID 63200 healthy。
