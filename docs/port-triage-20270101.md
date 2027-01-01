@@ -197,3 +197,28 @@ max_tokens 1）→ **prompt_ms 1245.25、ttft_ms 1246.93、total_ms 1246.93、pr
 对照 T3 arm A 冷首请求 prompt_ms 2367.9 → **−1123 ms（−47%）**，与 arm B 的 1231.2 一致。
 （restart 脚本末尾 stderr read failed 是日志被占用，无害。）
 日志：`E:\rt1\ladder\startup-warm\restart-warm-test.out.txt`。
+## T9 试验 — suffix 旋钮扫描（2027-01-01 21:12–21:25 实测）
+
+triage 结论（cf0347ec）：suffix 占 7217 个 accepted draft 的 25.3%（1828）；542 个 suffix step 平均 4.53 行、收 3.37 行。
+
+只扫 yaml 旋钮（同一 fixtures 1：conv/struct/prose 各 1 次，seed 20270101 固定；每次改 knob 后重启生产）：
+
+| 臂 | 设置 | conv | struct | prose | suffix_steps | suffix_rows | suffix_acc |
+|---|---|---|---|---|---|---|---|
+| A | 默认 min-match 6 / min-score 0.3 | 196.5 | 376.9 | 166.0 | 542 | 2456 | 1828 |
+| A2 | 默认复测 | 198.3 | 378.0 | 167.4 | 542 | 2456 | 1828 |
+| B | min-match 4 | 180.1 | 361.5 | 160.5 | 580 | 2609 | 1842 |
+| C | min-score 0.15 | 195.5 | 370.5 | 168.0 | 626 | 3013 | 1810 |
+| F | min-match 7 | 198.6 | 377.8 | 167.8 | 513 | 2340 | 1689 |
+| D | min-match 8 | 199.0–200.6 | 380.1–380.5 | 168.2–168.3 | 473 | 2114 | 1478 |
+| E | min-match 9 | 199.1 | 375.2 | 166.2 | 371 | 1578 | 822 |
+
+读数：只有 min-match 8 在两次独立重启里稳定比默认高约 0.5–1%（测量噪声 ±1%）；其余臂不优或更差（4 最差）。
+D 的 suffix accepted 少（1478 vs 1828）、但 draft_accepted 总量持平（7228 vs 7217）、decode 步数少（2321 vs 2332）
+→ tok/step 3.114 vs 3.095，差在噪声边缘。
+
+决定：生产 yaml 留 `draft-suffix-min-match: 8`（纯 knob、可回退；备份 archive-20261231\qwen4-unc.dflash2.yaml.pre-t9）；
+min-score 回默认 0.3。**未做代码移植**：caldera 的 suffix_drafter.cpp 599 行（每 trigram 存 WAYS=8 个最近位置 +
+LONG_ORDER=8 第二张表 + line-stripped / JSON-escaped aux views + series/fields 提议）与 radiance 的 SuffixIndex
+（频率打分链 D_j<min_score 截断、NgramIndex 每 key 只存 1 个位置 uint32）数据结构不同，要重写 ngram 索引才行 →
+留作未做候选。日志/脚本：`E:\rt1\ladder\t9-sweep\`；生产 PID 24492，health ok。
