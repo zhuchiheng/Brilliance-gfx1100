@@ -1813,6 +1813,11 @@ private:
         double   cyc_us[RAD_MTP_COUPLE_MAX_ROUNDS + 1] = {};
         uint64_t cyc_n[RAD_MTP_COUPLE_MAX_ROUNDS + 1] = {};
         uint64_t acc[RAD_MTP_COUPLE_MAX_ROUNDS + 1] = {}, acc_n[RAD_MTP_COUPLE_MAX_ROUNDS + 1] = {};
+        /* RADIANCE_DF2_POS_HIST: per-row accepted counts as a histogram (ahist[a] = settling rows
+         * whose verify accepted exactly a drafts), for the deep-chain marginal P(>=k). */
+        uint64_t ahist[RAD_MTP_COUPLE_MAX_ROUNDS + 1] = {};
+        uint64_t ahist_n = 0;
+        bool     ahist_on = false;
     } depth_stats_;
     std::chrono::steady_clock::time_point depth_e1_{};   /* the last step's first statistic */
     uint64_t      depth_logged_ = 0;                     /* depth_stats_.rows at the last line */

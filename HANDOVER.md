@@ -12,7 +12,9 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2027-01-02 01:25，§481–§511 后）
+## 0. 当前接手点（2027-01-02 02:10，§481–§512 后）
+
+**§512（2027-01-02 02:10）第 11 轮 E5 前置探针 = df2 逐位接受率尾部（`RADIANCE_DF2_POS_HIST` 诊断，已提交）→ 尾不塌但 chain7 封顶 P(≥8)=0 → DStretch parked 等更深 trained 头**：新诊断两文件（engine.h DepthStats.ahist；engine_draft.cpp couple_settle 直方 + depth_log_stats 打 `accepted-per-row tail P(>=d)`，默认 off env 门）。exp29 tail-1200 gen-2048 双臂：law4-off（真实尾部，7449 rows）P(≥1..7)=48.3/35.2/26.8/22.9/16.2/13.5/**10.5%**、P(≥8)=0；law4-on（cap4，5130 rows）P(≥4)=15.8% 后全 0。速度带 177.6@27.1% vs 252.7@59.3%（gen-2048 口径，勿与 §384-F gen-128 的 203.7/36.3% 跨比）。判定：每层衰减 0.71–0.84 平缓到顶、10.5% 行全收 7/7 → 深链有接受尾，但 P(≥8)=0 是 issued 上限非接受上限，外推需 trained depth≥8 的 df2 头（本机没有，kyoko 也才 7 行）→ **E5/DStretch parked**；届时复测直接用本 ahist 行。附带记录上游 stats 两瑕疵：estimated 路径 hist 不可信（block_depth_decide:1930 才写 depth_of_）、`RADIANCE_DEBUG_CONC_LOG` 1MB 全缓冲被强杀丢数据（conc.log 恒 0B 之谜）。prod 8099 新 exe 已恢复 **PID 23752 healthy（02:05:54）**。详情 §512。**下一项 = 第 11 轮队列剩余：E3 P-γ QSA 换序 / P-δ dequant_wide / P-ε drafter 份额（Strata #69 拆件）、E4 hc census、T7 lcz4345。**
 
 **§511（2027-01-02 01:25）T8 = lcz topic 4390 四修移植勘查 → 本机全 N/A，零代码**：①② CPU tail（Zen4 无 AVX-512 + `RADIANCE_CPU_TAIL` 未设，cputail.cpp:1427 载体死）；**③ arena 2s 冷却 + heat prefill 降权 = 死路径**——生产全驻留（stderr L95 VRAM 10240 units/file tier 0 B、L98 `mover: 0 slab slots`）→ heat.cpp:178 movable==0 → enabled=false → arena_bringup:7673 arena_lends=false → arena_step/tick 首行返回；`BRILLIANCE_HEAT_PREFILL_FREEZE=1` 需 has_ssd_ 亦空转（#1491：本仓 freeze 默认 false）；④ xp_next 仅 ernie55 接线，qwen4exp 本来无 expert prefetch。复活条件 park：非全驻留计划（512K+/file tier）出现时再做 env `RADIANCE_ARENA_HOLD_MS`+降权系数（落点 engine.cpp:5137/5185、heat.cpp:247）。连带：§509/§510 run1 掉速与 arena 无关，嫌疑=ngram page-cache 冷路径。详情 §511。
 

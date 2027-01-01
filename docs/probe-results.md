@@ -25493,3 +25493,13 @@ Codeberg StillDeadcode#719→关闭（账号整站 404，Lemmy 引文还原）�
 - **现场**：无分支、无编译、无 A/B；main b567a205；prod 8099 PID 19140 healthy。
 
 **下一步候选**（`E:\software\docs\round11-payoff-eval.md` 序）：E5 DStretch 探针（唯一 <3% 可够线）、E3 P-γ QSA 换序 / P-δ dequant_wide / P-ε drafter 份额、E4 hc census、T7 lcz4345。
+
+## 512（2027-01-02 02:08）E5 DStretch 前置探针：df2 逐位接受率尾部 —— chain7 封顶、P(≥8)=0，深挖需更深 trained 头
+
+- **目的**：round11-payoff-eval E5（DStretch，arXiv 2612.47706 的 drafter-attention 双区 mask，vs-native +3.17–7.38%）的前置门 = 本机 df2 链的逐位接受分布。若 P(≥8) 极小则 mask 移植无收益，直接 parked。
+- **工具**：新诊断 env `RADIANCE_DF2_POS_HIST=1`（core/engine.h DepthStats.ahist/ahist_n/ahist_on；core/engine_draft.cpp couple_settle 逐行 `++ahist[min(max(0,accepted),15)]`、depth_log_stats 打 `accepted-per-row tail P(>=d)` RAD_INFO 行）。**选点说明**：`RADIANCE_DEBUG_CONC_LOG` 的 depth_log_ 走 1 MB _IOFBF 全缓冲 + 进程被强杀 → conc.log 恒 0 字节（两轮实证），不可依赖；ahist 走日志行即时 flush。
+- **协议**：exp29 tail-1200 切片、gen=2048、df2-container.rad、8097 臂、高性能电源。双跑：law4-off（无 verify cap，真实尾部，12 runs，7449 rows 样本 @8502 steps）与 law4-on（RADIANCE_QWEN4_LAW4_ADMIT=1，cap kLaw4Verify=4，10 runs，5130 rows）。
+- **数据（law4-off，无 cap）**：P(≥1)=48.3%、P(≥2)=35.2%、P(≥3)=26.8%、P(≥4)=22.9%、P(≥5)=16.2%、P(≥6)=13.5%、**P(≥7)=10.5%、P(≥8)=0.0000（截尾）**。law4-on：P(≥4)=15.8%、P(≥5)=0（cap 生效，与 §496 admission 语义一致）。速度带：law4-off MEDIAN 177.6 tok/s acc 27.1%（min run1 154.0 为冷启动）；law4-on MEDIAN 252.7 tok/s acc 59.3%（§496 on-臂在 gen-2048 协议下复现；与 §384-F gen-128 的 203.7/36.3% 是不同 gen 长度切片，不可跨比，§264 口径）。
+- **判决**：尾部不塌（每层衰减 0.71–0.84 平缓到链顶），**10.5% 的行在 depth-7 全收 —— 深链有真实可挖的接受尾**。但 P(≥8)=0 是 **issued 上限**（chain7 只发 7 个 draft），不是"第 8 位不收"：**E5 的真正前置是更深的 trained df2 头**（本机容器 head block 7 行；trained_blk 之外第 8+ 位若未训练，衰减外推 P(≥8)≈8% 不成立）。DStretch mask 移植本身是 v20_attn_paged.hip:395-418 tmask 位掩码骨架 + rad_block_dflash2.h :1697 `dc.block=head_spec+1`/o.trained_blk 的扩展，工程量 M。**结论：parked —— 等一个 trained depth ≥8 的 df2 头（重训或上游新容器），届时 P(≥8) 直接由本 ahist 诊断复测。**
+- **附带发现（上游 stats 瑕疵）**：block 驱动下 `depth shares [1:0.000 ... 7:1.000]` 的 hist 在 `block_depth_decide` :1930 `if (!estimated)` 分支才写 depth_of_，EMA-estimated 行读到旧值 → hist/dmax 在 estimated 路径不可信（本探针因此改用 so.accepted 直方）；`RADIANCE_DEBUG_CONC_LOG` 全缓冲问题同上。两处未修，仅记录。
+- **现场**：改动两文件已随 §512 提交 main；8099 生产已恢复（新 exe + LAW4_ADMIT=1，PID 23752 healthy 02:05:54）；poshist* 脚本与日志留 E:\software\radiance-qwen4。

@@ -327,6 +327,7 @@ int Engine::depth_rule_setup(const Config& c, int64_t n_slot, bool alloc) {
         depth_log_ = std::fopen(e, "w");
         if (depth_log_) std::setvbuf(depth_log_, nullptr, _IOFBF, 1 << 20);
     }
+    depth_stats_.ahist_on = std::getenv("RADIANCE_DF2_POS_HIST") != nullptr;
     if (alloc) {
         depth_rb_ = static_cast<RadMtpCoupleState*>(rad_dev_alloc(
             (int64_t)RAD_MTP_COUPLE_MAX_ROUNDS * couple_rows_ * (int64_t)sizeof(RadMtpCoupleState),
@@ -968,6 +969,18 @@ void Engine::depth_log_stats(const char* when) {
     RAD_INFO("draft depth adaptive (%s): by drafts made, the card's cycle and the drafts the "
              "verify accepted -- %s", when, by.c_str());
     if (depth_load_on_) depth_load_log(when);
+    if (ds.ahist_on && ds.ahist_n) {
+        /* The deep-chain marginals P(accepted >= k): what a taller block would still cash in. */
+        std::string ph;
+        uint64_t tot = 0;
+        for (int k = (int)RAD_MTP_COUPLE_MAX_ROUNDS; k >= 1; --k) {
+            tot += ds.ahist[(size_t)k];
+            ph += fmt("%s%d:%.4f", k == (int)RAD_MTP_COUPLE_MAX_ROUNDS ? "" : " ", k,
+                      (double)tot / (double)ds.ahist_n);
+        }
+        RAD_INFO("draft depth adaptive (%s): accepted-per-row tail P(>=d) [%s] over %llu row(s)",
+                 when, ph.c_str(), (unsigned long long)ds.ahist_n);
+    }
 }
 
 /* --draft-depth-load, once a step, after its draft passes ended and its verify was committed:
@@ -1346,6 +1359,11 @@ void Engine::couple_settle(const StepOut& so) {
         }
         depth_stats_.acc[e.n_spec] += (uint64_t)std::max(0, so.accepted[i]);
         ++depth_stats_.acc_n[e.n_spec];
+        if (depth_stats_.ahist_on) {
+            const int a = std::max(0, std::min(so.accepted[i], (int)RAD_MTP_COUPLE_MAX_ROUNDS));
+            ++depth_stats_.ahist[(size_t)a];
+            ++depth_stats_.ahist_n;
+        }
     }
 }
 
