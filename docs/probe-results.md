@@ -3,7 +3,7 @@
 > 目的：在动 E2E 之前，用独立 microbenchmark 判断每个方向值不值得做。
 > 源码：`D:\software\radiance-qwen4\probe\{union_bench,moe_bench,launch_bench}.cpp`
 > 编译：`hipcc --offload-arch=gfx1100 -O3`（ROCm 6.4.50101，clang 20）
-> 硬件：RX 7900 XTX / gfx1100 / 48 CU / USB4 外接
+> 硬件：RX 7900 XTX / gfx1100 / 96 CU（HIP 报 48 WGP）/ USB4 外接
 
 ## 被测形态（Qwen4-35B-A3B 的真实形状）
 
