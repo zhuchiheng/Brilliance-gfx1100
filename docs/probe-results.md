@@ -25348,3 +25348,14 @@ warm TTFT（每次起引擎的冷 prefill，非解码指标）：base r1 86.5 s 
 - **双发射**：RDNA3 的 dual-issue = VOPD（`v_dual_*`，wave32 下把两条独立兼容的 VALU 打包成一条指令字）。AMD 的 61.3 TFLOP FP32 峰值按满 VOPD 算，不开 ~30.7 TFLOP（shisa-ai/hipEngine ROOFLINE §9.2）。
 - **引擎默认没开**：§488 的 device asm dump（`E:\software\radiance-gfx1100\tmp-scratch\unroll-flag\`）：`moe_base.s`（默认 clang 24 gfx1100）**v_dual_* = 0 条**；`moe_vopd.s`（`-mllvm=-amdgpu-enable-vopd=true`）**28,779 条**（18,137,909 → 18,440,599 B）。至少占 24% 的 `r3dh_moe_gemm_iqr` 没有用上 VOPD；其它 kernel 未逐个查。round-10 情报结论：VOPD 拿不到 2×（反量化串行依赖、可配对指令少）→ N-A。另 llvm-project issue #5318：clang 23 gfx11 VOPD interlock hazard（silent wrong results on gfx1100）——如要开须先核编译器版本。
 - **不是当前瓶颈**：§337-Q2 实测 ~52G instr/s = 单发射屋顶 442G/s（96 CU × 2 SIMD32 × 2.3 GHz，`tmp-scratch\tmp-moe-gemm-q-report.md:57`）的 12%；若 VOPD 满开、屋顶翻倍到 ~884G/s，占比变 ~6% ⇒ 延迟/gather 受限的结论更强，不是发射墙。机时记录：本节停 prod 三次（cu_probe 编译/运行），最后 restart-prod-law4admit.ps1 恢复到 PID 63200 healthy。
+
+
+## 505. 2027-01-01 11:52 VOPD 双发射（2）：编译开关为何默认关、当前 clang 未含 gfx11 hazard 修复、decode 预期收益小
+
+问题（用户）：能开双发射吗？对 decode 加速有帮助吗？没帮助的话，是为什么？
+
+- **开关**：`cmake/RadAddPlugin.cmake:24-25, 147-161 rad_hip_repeatable()` —— clang >= 24 且未设 `RAD_HIP_VOPD_REPEATABLE` 时，给每个 HIP 目标加 `-mllvm=-amdgpu-enable-vopd=false`。本地 `build-win\hip\CMakeCache.txt` 的 `RAD_HIP_VOPD_REPEATABLE:BOOL=OFF`。要开：`-DRAD_HIP_VOPD_REPEATABLE=ON` 重编（或单文件加 `-mllvm=-amdgpu-enable-vopd=true`；§488 已证 asm 从 0 条 v_dual 变 28,779 条）。
+- **为什么默认关**：同处注释 —— LLVM 24（AMD clang 24，ROCm 10.1）的 VOPD 配对 pass 缓存（LoadPredsCache 等）有 bug，配对随堆地址（指针集合迭代序）变 → 同源两次编译 `.text` 与速度都不同。只有打了 `docker/llvm-vopd-pairing.patch` 的 LLVM（Docker 镜像，同时设 `RAD_HIP_VOPD_REPEATABLE=ON`）才确定；本机 clang 24.0.0git（ROCm/llvm-project `bdc35841`, 2026-10-13）没有这个补丁。注释还写「关 VOPD 在 fp8 prefill tiles 上损失 1.4–3.5%」——那是 gfx12 fp8 的数字，不是我们 gfx1100 的 decode。
+- **正确性**：ROCm/llvm-project#5318（2026-11-08 开，open）是 gfx11 VOPD interlock hazard 修复（llvm/llvm-project#220348 2026-09-15 合入，#225880 收窄到 gfx11.0/11.5）的 backport 请求；它说 ROCm 随带编译器（含 10.1.0 的 AMD clang 24.0.0git）没有这个修复，gfx1100 上可静默出错误结果。本机 clang.exe 里查不到 hazard feature 串 → 按未修对待。**现工具链开 VOPD 不安全。**
+- **decode 预期收益小**：§337-Q2 实测发射 ~52G instr/s = 单发射屋顶 442G/s（96 CU×2 SIMD32×2.3GHz）的 12%，dot 路 ~99G/s = 22% → decode 是延迟/gather 受限，不是发射墙。§488 的 `moe_vopd.s`：410,978 指令行、v_dual 28,779 行 → 静态最多省 ~7% 指令字（2×28,779/410,978）；动态占比没测。round-10 情报也因反量化串行依赖把 VOPD 标 N-A。
+- **判**：能开（有开关）；现在不建议开（编译器 hazard 未修 + 构建不可重复）。要实测收益需先换带 #220348/#225880 的 LLVM 24（或自己打补丁）再 det-check + 400K exp29 A/B；预计 ≤ 1–3% 量级（未必过 3% 门）。未重编、未停 prod（PID 63200 healthy）。
