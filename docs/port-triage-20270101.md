@@ -12,7 +12,7 @@
 | 5 | decode PLE prefetch during draft（rowprefetch 延长到 draft 段） | ? | prefetch 探针 | 待 |
 | 6 | expert profile（Q2/Q3 混装省 VRAM） | 4–7 GiB → 0 tok/s | 容量纯算术 | **不适用：专家 100% 驻留，无冷尾；只买 VRAM** |
 | 7 | solo window 路径（无 segment/padding，单请求专用） | 0.4–0.8 ms/窗 | host profile（scheduler/batch/sampler 占总 1/6） | 待 |
-| 8 | DraftCumAdapt（每 token 接受率自适应 depth） | ? | 8K 语料生成环 A/B | 待 |
+| 8 | DraftCumAdapt（每 token 接受率自适应 depth） | ? | 8K 语料生成环 A/B | 取证：radiance 已有 `--draft-min-accept` + `draft-depth adaptive`，差在 per-request ramp |
 | 9 | suffix drafter 增强（dflash2） | ? | 同 #8 | 待 |
 
 ## T3 startup warm — 通过 triage（8K）
@@ -91,3 +91,24 @@ radiance 现行：`experts live in VRAM 16.9 GiB (100%)`（caldera 口径）/ ra
 caldera 的 expert profile = 按录制热度把冷尾专家降到 1.5–4.0 bpw（STQ pack），换 4–7 GiB VRAM、速度 ≈0。
 我们 VRAM 也不紧：KV 全驻留 2.36 GiB，embedding 已挪 RAM，无第二消费者。
 **判决：不适用**（0 冷尾；只买 VRAM，而当前不缺 VRAM）。
+## T8 初步取证 — radiance 已有等价机制（部分）
+
+- radiance `--draft-min-accept X`（core/config.cpp:1429-1440；默认 **0 = off**，生产 yaml 未设）：
+  「a block drafter stops drafting for a sequence whose smoothed tokens per verify step (1 + accepted drafts)
+  falls below X, and resumes above X + 0.4」——**就是接受率的 per-sequence 准入/退出门**（指标
+  `draft_acc_gated_steps_total` / `draft_spec_off_sequences`）。caldera 的 DraftCumAdapt 多出来的只是
+  「按 obs/exp 接受比把阈值在 kLo 0.25 ↔ base 0.35 间 ramp，decay 0.97」这一层。
+- radiance 生产已开 `draft-depth: adaptive` + `draft-depth-max` + `draft-window: fixed` +
+  `draft-suffix: on`（yaml: num-speculative-tokens 7, draft-verify token）；`--draft-depth adaptive`
+  用概率律 stop（--draft-depth-stop 0.85），`law4` 只是 400K 的按 prompt 长度固定 cap（engine_draft.cpp:1794-1800），
+  另有 DraftDepthOnline（PAVA+Cholesky）在线标定。
+- 待做的最小 A/B：8K 短档 `--draft-min-accept X` off vs on（X 取 tokens/verify 的 ~1.2 倍），看 tok/s；
+  若 radiance 自己的准入已覆盖 caldera DraftCumAdapt 的大头，则 #8 **不移植**（否则只补 ramp 小件）。
+
+## T9 取证 — radiance suffix 现状
+
+- 生产配置 `draft-suffix: on`（core/config.cpp:1524）：host-built step，最后 6 token 复现（path score ≥ 0.30）
+  时 verify 至多 7 行序列自身历史；head 每轮 draft 7 步；verify window 7。日志启动行："draft suffix: on"。
+- caldera suffix 增强 = dual tables(trigram→WAYS=8 + 8-gram 长表) + aux 视图(去行号 / JSON-escape) +
+  propose_series/propose_fields + lookup_rows 仅 greedy。radiance 只有单 NgramIndex 链。
+- 待做：从 radiance 8K 档（conv/code/struct/prose 同 fixture）看 suffix 命中/接受占多少 tok/s；再定要不要移植。
