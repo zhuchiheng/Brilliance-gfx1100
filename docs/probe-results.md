@@ -25223,3 +25223,42 @@ ON/OFF 比值 **1.700 / 1.676**，两轮都过 1.03 采纳线 → **SURVIVES**�
 **判级**：**判负，不进引擎**。M=1 S1 的 ~23.5 µs / 334 GB/s 地板不是 wide-K 门、不是 K 分裂数（1/2/4/8 波一 tile）、也不是 RTB 1/2/4 块形造成的 —— 这一族里生产规则已经最快（±1%）。§388 地板说维持（与 §386 M=1 257–333 一致）；「发射率 12% vs 地板」这条翻案路关闭（N-A）。§388 的 M=8 pd2 820 GB/s 与「M=1 有地板」不冲突（M=8 有 8× 行复用）。
 
 **产物**：分支 `exp/iqr-widek-20270101`（a093a60a，`RAD_MOE_WK` 探针 knob，留档不 merge）；日志 `E:\software\tmp-scratch\3c-widek\{base,wk0,wk1,rep1..6,sweep-*}.log`；main 已 checkout 并重编回生产版 libr3d.dll（61,095,936 B 07:42:38）；prod 8099 已用 `restart-prod-law4admit.ps1` 恢复（07:43:17 health ok，PID 63524）。
+## 501. 2027-01-01 10:50 第 3 批 3-e：DFlash2 时代投机参数重算（ngram8 / hm4 / hmax7，400K 两轮镜像 A/B）→ **hm4 REJECT；ngram8 / hmax7 INCONCLUSIVE；词表裁剪 N-A 未做**
+
+**来源**：`docs/audit-rounds.md` 3-e（s2 F12/F19/F21）：五参数的最优值与「词表裁剪上限 2.7%」旧账全部出在 MTP coupled drafting 时代，DFlash2 chain7 后未重算。
+
+**协议**（`E:\software\radiance-qwen4\3e-ab.ps1`，日志 `3e-ab.log`）：prod `qwen4-unc.dflash2.yaml` 的副本（端口 8097；vision-tower-placement: vram、checkpoint-slots: auto）为 base；每个 knob 臂只差一行 yaml。exp29 400K pinned tail-1200（Size 400000 GenTokens 128 Runs 5）：run prompt_n=2610 / cache_n=397312，warm prompt_n=399922 / cache_n=0。两轮镜像：r1 base→ngram8→hm4→hmax7，r2 hmax7→hm4→ngram8→base。预登记：两轮比值都 ≥1.03 → SURVIVES；0/2 胜且 min ratio <0.99 → REJECT；其余 INCONCLUSIVE。
+
+**臂**（默认值见 `core/config.cpp:1369/1414/1417`：spec-ngram-max 4、draft-hybrid-match 8、draft-hybrid-max 0；base 的 stderr 配置 dump 不列这三项 = 等于默认）：
+
+| 臂 | yaml 一行 | 含义 |
+|---|---|---|
+| ngram8 | `spec-ngram-max: 8` | prompt 查找最长模式 4→8 |
+| hm4 | `draft-hybrid-match: 4` | hybrid lookup 需要的匹配长 8→4 |
+| hmax7 | `draft-hybrid-max: 7` | verify 窗加宽到 7 行（0 = 只用头自身深度） |
+
+**400K decode 结果（每臂 5 发中位）**
+
+| 臂 | 轮 | 中位 tok/s（min–max） | ms/step | tok/step | acc | draft_n/acc_n | 比值 |
+|---|---|---|---|---|---|---|---|
+| base | r1 | 262.0 (250.7–262.7) | 15.76 | 4.13 | 65.6% | 154/101 | — |
+| ngram8 | r1 | 272.7 (271.3–275.8) | 15.65 | 4.27 | 65.3% | 150/98 | **1.041** |
+| hm4 | r1 | 224.2 (212.4–224.5) | 15.43 | 3.46 | 53.0% | 181/96 | **0.856** |
+| hmax7 | r1 | 262.3 (250.5–263.3) | 15.74 | 4.13 | 65.6% | 154/101 | 1.001 |
+| hmax7 | r2 | 263.7 (252.5–265.0) | 15.66 | 4.13 | 65.6% | 154/101 | 1.008 |
+| hm4 | r2 | 221.3 (210.7–222.9) | 15.63 | 3.46 | 53.0% | 181/96 | **0.846** |
+| ngram8 | r2 | 263.3 (258.8–269.0) | 16.21 | 4.27 | 65.3% | 150/98 | 1.006 |
+| base | r2 | 261.6 (247.7–263.8) | 15.79 | 4.13 | 65.6% | 154/101 | — |
+
+warm TTFT（每次起引擎的冷 prefill，非解码指标）：base r1 86.5 s / r2 66.5 s；hm4 r1 69.6 / r2 67.9；hmax7 r1 67.8 / r2 67.2；ngram8 r2 71.9（r1 的 warm 行在日志写入竞争中丢了）。
+
+**判级**
+
+- **hm4 = REJECT**（0.856 / 0.846）。机制一致：draft_n 154→181、acc 65.6→53.0%，更低的 lookup 匹配门槛让 hybrid 多塞草稿，接受率掉了 → 变慢。默认 8 保持。
+- **ngram8 = INCONCLUSIVE**（1.041 / 1.006）。r1 过 3% 线，r2 只有 +0.6%；签名改变（draft_n 154→150、acc_n 101→98）但每发只差 4 条 → 未到采纳线，不进生产。
+- **hmax7 = INCONCLUSIVE**（1.001 / 1.008）：签名 154/101 与 base 逐发相同 → 该旋钮在 chain7 下是 no-op（verify 窗本来不超过头的 7 深）。默认 0 保持。
+- **词表裁剪 = N-A（未做）**：§146 的 2.7% 上限是 MTP 时代（draft_head N=248320）的算术；DFlash2 的 draft 头是另一颗（§499 的 logits_gemm_i8 报错口径 n_vocab=131072 / n_embd=2048），且要做「vocab_map + 抽行 + topk 反查」三处新结构。没有哪条本代数据支撑 → 不做。
+
+**局限与异常**：exp29 单 prompt（pinned tail-1200）、greedy、两轮镜像 5 发；两轮 base 自身 262.0 vs 261.6（0.2% 内），但 ngram8 两轮 272.7 vs 263.3 摆动 3.5% → 3% 线在 ~1% 级协议噪声下很脆，因此 ngram8 判 INCONCLUSIVE 而不是 SURVIVES。3-e 首轮（10:14–10:25）四臂全部在 warm prefill OOM（host 当时只剩 6.2–7.2 GiB 可用；2f 时 9.5 GiB）→ 已把 4 份 3e yaml 的 vision-tower-placement 从 ram 改回 vram（与 prod 同），10:28 重跑后 8 臂全过。prod 8099 在 10:43:42 恢复（PID 63580，health ok）。
+
+**产物**：`E:\software\radiance-qwen4\3e-ab.ps1`、`3e-{base,ngram8,hm4,hmax7}-arm.bat`、`qwen4-unc.3e-*.yaml`、`3e-*.stderr.log`、`exp29-3e-*.log`、`3e-ab.log`、`3e-ab-rerun.out.log`。无源码改动、无分支（纯 yaml 臂）；prod = main 0fbe7529 代码 + qwen4-unc.dflash2.yaml。
