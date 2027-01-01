@@ -25262,3 +25262,27 @@ warm TTFT（每次起引擎的冷 prefill，非解码指标）：base r1 86.5 s 
 **局限与异常**：exp29 单 prompt（pinned tail-1200）、greedy、两轮镜像 5 发；两轮 base 自身 262.0 vs 261.6（0.2% 内），但 ngram8 两轮 272.7 vs 263.3 摆动 3.5% → 3% 线在 ~1% 级协议噪声下很脆，因此 ngram8 判 INCONCLUSIVE 而不是 SURVIVES。3-e 首轮（10:14–10:25）四臂全部在 warm prefill OOM（host 当时只剩 6.2–7.2 GiB 可用；2f 时 9.5 GiB）→ 已把 4 份 3e yaml 的 vision-tower-placement 从 ram 改回 vram（与 prod 同），10:28 重跑后 8 臂全过。prod 8099 在 10:43:42 恢复（PID 63580，health ok）。
 
 **产物**：`E:\software\radiance-qwen4\3e-ab.ps1`、`3e-{base,ngram8,hm4,hmax7}-arm.bat`、`qwen4-unc.3e-*.yaml`、`3e-*.stderr.log`、`exp29-3e-*.log`、`3e-ab.log`、`3e-ab-rerun.out.log`。无源码改动、无分支（纯 yaml 臂）；prod = main 0fbe7529 代码 + qwen4-unc.dflash2.yaml。
+## 502. 2027-01-01 10:55 第 3 批 3-b：prefix-cache KV 精确性单臂复测（det-check，8K/800 与 33K/64）→ **现役 main（含 `!MAP`）逐位一致：官方门 hash 782BD37FD282D7C7 复现，未见缺陷**
+
+**来源**：`docs/audit-rounds.md` 3-b（s3 #1）。§183 判的是「`!MAP` 的 A/B 净损失」（性能），不是正确性；上游改动本身是正确性修复：MAP（prefill run-map 网格）下所有 run 走 tile 路径，避免「一个 token 的输出取决于同 chunk 里多少其他 token 路由到同一 expert」。12-30 的 0.4.4 merge 之后 main 已含 `!MAP`（`libr3d/r3dh_moe_gemm_iqr.hip:400`、`libhalo/halo_moe_iqr.hip:383`），但从未在现役 build 上直接验证 prefix-cache 路径的输出是否复现。
+
+**做法**：prod 8099（main 0fbe7529 + `qwen4-unc.dflash2.yaml`，PID 63580）**未重启、未改配置**，直接跑 `E:\software\radiance-qwen4\det-check.ps1`。它是双臂：fixed = 同一 prompt 连发 3 次（run 1 冷 `cache_n=0`，runs 2–3 命中 prefix cache）；nonce = 每发一个唯一前缀（全冷）。两个尺寸：默认 8000 tok prompt / gen 800；以及 `-PromptTokens 33000 -GenTokens 64`。日志 `E:\software\tmp-scratch\3b-det-check-1050.log`、`3b-det-check-33k.log`（exit 0 两次）。
+
+**结果**
+
+| 尺寸 | fixed 发 | prompt_n / cache_n | hash（len） | nonce 3 发 |
+|---|---|---|---|---|
+| 8K / gen800 | r1 | 8091 / 0 | 782BD37FD282D7C7 (3821) | 3/3 同 hash |
+| | r2 | 3995 / 4096 | 782BD37FD282D7C7 (3821) | |
+| | r3 | 3995 / 4096 | 782BD37FD282D7C7 (3821) | |
+| 33K / gen64 | r1 | 26871 / 6144 | C7E63EC7C37E381C (293) | 3/3 同 hash |
+| | r2 | 2295 / 30720 | C7E63EC7C37E381C (293) | |
+| | r3 | 2295 / 30720 | C7E63EC7C37E381C (293) | |
+
+- 8K：fixed 3/3 同 hash **782BD37FD282D7C7**（§326 官方门禁，3821 字符），nonce 3/3 同 782BD37FD282D7C7；decode 506–524 tok/s（8K 短 prompt 档，不作 400K 数字）。r2/r3 `prompt_n=3995 / cache_n=4096` = prefix cache 命中了 4096 token 的 checkpoint。
+- 33K：fixed 3/3 同 hash **C7E63EC7C37E381C**（293 字符），nonce 3/3 同该 hash；r2/r3 命中 30720 token（只算 2295）；r1 的 `prompt_n=26871 / cache_n=6144`（不是 0——被前一个 8K prompt 部分命中，同样同 hash）。
+- 结论：**现役生产 build（含 `!MAP`）在 4K–30K 级 prefix-cache 还原后逐位复现冷跑结果**，未观察到 prefix-cache KV 不精确。与 §495（400K 10/10 逐位一致）、§493（chain7 400K 4/4 同 hash 31B54B3722A73083）同向。
+
+**局限**：det-check 只比贪心输出 token 的哈希（不含 logprobs），而且这两档 prompt 内容相同 → 不是对「chunk 内路由分组不变性」的直接单测（需控制某 expert 的 run 长 1–2 对 ≥3，现成探针/引擎没有构造）。§183 的旧门 hash E7E46DAD1DEA982B 在「有/无 !MAP」两臂相同 → 老门不敏感，「`!MAP` 的因果必要性」仍未独立证明（也不建议回退：它已随 0.4.4 在树内）。
+
+**判级**：**PASS（现役 build）**。无代码改动、无重启；prod 未受影响。建议不再排期 3-b（若将来要证因果，用合成 run 长对照的 kernel 级探针，属研究性工作）。
