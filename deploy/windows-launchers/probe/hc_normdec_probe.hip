@@ -19,6 +19,22 @@
 #include <cstring>
 #include <string>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
+
+// minimal ABI slice for r3dh_rad_gemm_i8a8_m16 (same as i8v_probe.cpp)
+enum { RAD_MAX_RANK_P = 6 };
+struct RadTensorP { void* data; uint32_t dtype; uint32_t rank; int64_t shape[RAD_MAX_RANK_P]; int64_t stride[RAD_MAX_RANK_P]; };
+struct RadParamP { const char* key; int kind; long long ival; long long ihi; const char* sval; double dval; };
+struct RadArgsP { const RadTensorP* t; int n_t; const RadParamP* p; int n_p; void* scratch; int64_t scratch_bytes; void* instance; int rank; int world_size; int32_t kv_used_max_h; int32_t wgp_count; };
+typedef int (*GemmLaunchFn)(const RadArgsP*, void* stream);
+static RadTensorP mkp(void* d, int rows, int cols, uint32_t dt) {
+    RadTensorP t{}; t.data = d; t.dtype = dt; t.rank = 2; t.shape[0] = rows; t.shape[1] = cols; t.stride[0] = cols; t.stride[1] = 1; return t;
+}
+
 #define CK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { \
     printf("HIP error %d line %d: %s\n", (int)e_, __LINE__, hipGetErrorString(e_)); exit(1); } } while (0)
 
@@ -329,5 +345,85 @@ int main() {
     }
     // order effect check: base again at end
     printf("%-28s %12.2f\n", "base (again at end)", time_it(launch_base, 7));
+    // ---- F15 ②: cross-stream interference: hc normdec (default stream) while a busy i8 GEMM
+    //      (gemm_nt_q family shape, second stream) is running. Measures the event interval of
+    //      hc launches -- what an op profile would see.
+    {
+        const char* lp = getenv("HC_GEMM_LIB");
+        if (!lp) lp = "libr3d.dll";
+        HMODULE hl = LoadLibraryA(lp);
+        GemmLaunchFn gemm = hl ? (GemmLaunchFn)(void*)GetProcAddress(hl, "r3dh_rad_gemm_i8a8_m16") : nullptr;
+        if (!gemm) {
+            printf("\ninterference: cannot load %s or its gemm symbol\n", lp);
+        } else {
+            const int M = 8, N = 12288, K = 2048;
+            const size_t wbytes = (size_t)N * K, abytes = (size_t)M * K;
+            const size_t asbytes = (size_t)M * (K / 128) * 4, wsbytes = (size_t)N * (K / 128) * 2;
+            uint8_t* w = nullptr; uint8_t* a = nullptr; float* as = nullptr; uint16_t* ws = nullptr; void* c = nullptr;
+            if (hipMalloc(&w, wbytes) != hipSuccess || hipMalloc(&a, abytes) != hipSuccess ||
+                hipMalloc(&as, asbytes) != hipSuccess || hipMalloc(&ws, wsbytes) != hipSuccess ||
+                hipMalloc(&c, (size_t)M * N * 2) != hipSuccess) {
+                printf("\ninterference: alloc failed\n");
+            } else {
+                hipMemset(w, 1, wbytes); hipMemset(a, 1, abytes); hipMemset(as, 0, asbytes);
+                hipMemset(ws, 0x3c, wsbytes); hipMemset(c, 0, (size_t)M * N * 2);
+                CK(hipDeviceSynchronize());
+                RadTensorP ta = mkp(a, M, K, 8), tas = mkp(as, M, K / 128, 1), tb = mkp(w, N, K, 8);
+                RadTensorP tbs = mkp(ws, N, K / 128, 3), ty = mkp(c, M, N, 3);
+                RadTensorP ops[5] = { ta, tas, tb, tbs, ty };
+                RadParamP pp[7] = { {"M",1,M,0,nullptr,0}, {"N",1,N,0,nullptr,0}, {"K",1,K,0,nullptr,0},
+                                    {"group",1,128,0,nullptr,0}, {"dtype",2,0,0,"i8a8h",0},
+                                    {"a_group",1,128,0,nullptr,0}, {"split_n",1,0,0,nullptr,0} };
+                RadArgsP ga{}; ga.t = ops; ga.n_t = 5; ga.p = pp; ga.n_p = 7; ga.rank = 0;
+                ga.world_size = 1; ga.kv_used_max_h = -1; ga.wgp_count = p.multiProcessorCount;
+                hipStream_t sB = nullptr; CK(hipStreamCreateWithFlags(&sB, hipStreamNonBlocking));
+                CK(hipStreamSynchronize(sB));
+                int rc = gemm(&ga, (void*)sB); CK(hipStreamSynchronize(sB));
+                printf("\ninterference: gemm_nt_q i8a8h M=%d N=%d K=%d rc=%d\n", M, N, K, rc);
+                if (rc == 0) {
+                    hipEvent_t e0, e1; CK(hipEventCreate(&e0)); CK(hipEventCreate(&e1));
+                    for (int i = 0; i < 4; ++i) (void)gemm(&ga, (void*)sB);
+                    CK(hipStreamSynchronize(sB));
+                    double gus[5], hus[5], cus[5], sus[5];
+                    for (int r = 0; r < 5; ++r) {
+                        CK(hipEventRecord(e0, sB));
+                        for (int i = 0; i < 20; ++i) (void)gemm(&ga, (void*)sB);
+                        CK(hipEventRecord(e1, sB)); CK(hipEventSynchronize(e1));
+                        float ms = 0; CK(hipEventElapsedTime(&ms, e0, e1)); gus[r] = ms * 1000.0 / 20.0;
+                    }
+                    for (int r = 0; r < 5; ++r) {
+                        CK(hipEventRecord(e0));
+                        for (int i = 0; i < 20; ++i) launch_base();
+                        CK(hipEventRecord(e1)); CK(hipEventSynchronize(e1));
+                        float ms = 0; CK(hipEventElapsedTime(&ms, e0, e1)); hus[r] = ms * 1000.0 / 20.0;
+                    }
+                    for (int r = 0; r < 5; ++r) {
+                        for (int i = 0; i < 200; ++i) (void)gemm(&ga, (void*)sB);
+                        CK(hipEventRecord(e0));
+                        for (int i = 0; i < 20; ++i) launch_base();
+                        CK(hipEventRecord(e1));
+                        CK(hipEventSynchronize(e1));
+                        CK(hipStreamSynchronize(sB));
+                        float ms = 0; CK(hipEventElapsedTime(&ms, e0, e1)); cus[r] = ms * 1000.0 / 20.0;
+                    }
+                    for (int r = 0; r < 5; ++r) {
+                        CK(hipEventRecord(e0));
+                        for (int i = 0; i < 20; ++i) launch_base();
+                        for (int i = 0; i < 20; ++i) (void)gemm(&ga, nullptr);
+                        CK(hipEventRecord(e1)); CK(hipEventSynchronize(e1));
+                        float ms = 0; CK(hipEventElapsedTime(&ms, e0, e1)); sus[r] = ms * 1000.0 / 20.0;
+                    }
+                    std::sort(gus, gus + 5); std::sort(hus, hus + 5); std::sort(cus, cus + 5); std::sort(sus, sus + 5);
+                    printf("gemm alone (sB)            : median %.1f us/launch\n", gus[2]);
+                    printf("hc alone (default)         : median %.2f us/launch\n", hus[2]);
+                    printf("hc while gemm stream busy  : median %.2f us/launch (min %.2f max %.2f)\n", cus[2], cus[0], cus[4]);
+                    printf("hc+gemm serial pair /20    : median %.1f us per pair\n", sus[2]);
+                    CK(hipEventDestroy(e0)); CK(hipEventDestroy(e1));
+                }
+                CK(hipStreamDestroy(sB));
+                hipFree(w); hipFree(a); hipFree(as); hipFree(ws); hipFree(c);
+            }
+        }
+    }
     return 0;
 }

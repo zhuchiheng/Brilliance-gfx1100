@@ -25324,8 +25324,17 @@ warm TTFT（每次起引擎的冷 prefill，非解码指标）：base r1 86.5 s 
 | split k=8 | 11.20 | 11.21 |
 | base again (at end) | 8.43 | 8.34 |
 
-- 结论：**拆块反而更慢**（~11–12 µs vs base ~8.4–9.2 µs，0.66–0.76×）→ F15 的「并行度」假说在 normdec 上不成立；normdec 本体仅 ~8–9 µs（§134 的 24–104 µs 是整个 hc_read op 的 profile 数，含 down/up 等其它 kernel）。F15 ②（把 hc_read 与 gemm_nt_q 错开 stream / 串行化干预）**未做**（要引擎级 stream 改写）。
-- 判级：**F15 ① 判负**；② 未测。
+- 结论：**拆块反而更慢**（~11–12 µs vs base ~8.4–9.2 µs，0.66–0.76×）→ F15 的「并行度」假说在 normdec 上不成立；normdec 本体仅 ~8–9 µs（§134 的 24–104 µs 是整个 hc_read op 的 profile 数，含 down/up 等其它 kernel）。
+
+### ③ hc_read ↔ gemm_nt_q 干涉（F15 ② 的离线版）
+
+- 探针扩展 `hc_normdec_probe.hip`（环境变量 `HC_GEMM_LIB` 指向 `build-win/hip/radiance_home/kernels/libr3d.dll`）：LoadLibrary libr3d.dll 后直调 `r3dh_rad_gemm_i8a8_m16`（gemm_nt_q 家族 kernel，i8a8h，M=8, N=12288, K=2048 = ffn_gate_up dflash 形状）。每样本 20 launch 事件中位、5 样本取中位：
+  - gemm alone（sB）：37.2 µs/launch
+  - hc alone（默认 stream）：9.76 µs/launch
+  - hc 在 gemm stream 忙时（sB 排 200 个 gemm，hc 走默认 stream）：**15.51 µs/launch**（min 13.32 / max 16.12）= +59%
+  - 同 stream 串行（20 hc 后 20 gemm）：43.5 µs per pair（≈ 9.76+37.2=46.96 µs 少 3.5，连续 launch 尾首微重叠）
+- 结论：把 hc 与 gemm 放两个并发 stream 时 hc 的 event 间隔被 gemm 拉长 ~59%（9.8→15.5 µs）——干涉真实存在但只有这个量级（<2×），解释不了 §134/§136 的 24–104 µs（那是 hc_read 整个 op 的 profile 数，含多 kernel）。而**引擎主 stream 一条**（`core/runtime/ctx.cpp:99` rad_stream_create(&stream_,0)）；另有 lane1_ 第二 lane（ctx.cpp:1120），但 qwen4exp_fp8 只在 prefill 分段流水（`pipelined()` 要求 T>piece_rows 的 prefill，qwen4exp_fp8.cpp:2362-2380、2400-2482）把 all-reduce 放 lane1；decode 不走 lane1（`gdn.ab_lane` 只有 qwen35_fp8.cpp:1354 打开）→ decode 的 hc_read 与 gemm_nt_q 同在 stream_ 串行排队，没有可去重叠 → 「插串行化 / 错开 stream」在现架构下不适用（N/A）。→ **F15 整条收口：① 判负（拆块更慢）；② 离线并发可复现 +59% 干涉但引擎 decode 本来同 stream 串行 → 无引擎级可测干预。**
+- 判级：**F15 ① 判负；② N/A（离线干涉 +59%，引擎 decode 同 stream 串行）**。
 
 **产物**：`deploy/windows-launchers/probe/read_patterns2.hip`、`deploy/windows-launchers/probe/hc_normdec_probe.hip`（exe 被 .gitignore，不入库）；可调用复跑。
 
