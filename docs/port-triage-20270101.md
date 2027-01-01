@@ -8,9 +8,9 @@
 | 1 | capture-safe window（host-gated rows + in-graph flag wait，PLE gather 移出 pass） | 3.8–4.3 ms/窗 的结构性来源 | 看 radiance 现有 graph-replay 分段（§263 嵌 `embed_lookup_q` 捕获被切）；短档可测 | 待 |
 | 2 | GDN async commit | 0.3–1.2 ms/窗 | dual_stream 就是对 GDN commit 流的 A/B → 8K 短档 A/B | 待 |
 | 3 | startup warm（首请求一次性冷成本） | 首请求 TTFT | 1 次 8K/64K 请求 | **通过 triage：8K 首请求 −1.14 s；64K 只 −0.17 s** |
-| 4 | PLE FP8 → IQ4_NL（改为 caldera 的路） | RAM 19.07→10.73 GiB | 容量纯算术 + 质量 | 待 |
+| 4 | PLE FP8 → IQ4_NL（改为 caldera 的路） | RAM 19.07→10.73 GiB | 容量纯算术 + 质量 | **triage 不过：稳态 ≤0.4%，一次性 ~0.24 s** |
 | 5 | decode PLE prefetch during draft（rowprefetch 延长到 draft 段） | ? | prefetch 探针 | 待 |
-| 6 | expert profile（Q2/Q3 混装省 VRAM） | 4–7 GiB → 0 tok/s | 容量纯算术 | 待 |
+| 6 | expert profile（Q2/Q3 混装省 VRAM） | 4–7 GiB → 0 tok/s | 容量纯算术 | **不适用：专家 100% 驻留，无冷尾；只买 VRAM** |
 | 7 | solo window 路径（无 segment/padding，单请求专用） | 0.4–0.8 ms/窗 | host profile（scheduler/batch/sampler 占总 1/6） | 待 |
 | 8 | DraftCumAdapt（每 token 接受率自适应 depth） | ? | 8K 语料生成环 A/B | 待 |
 | 9 | suffix drafter 增强（dflash2） | ? | 同 #8 | 待 |
@@ -61,3 +61,33 @@
 所以「启动时 tiny 合成请求」对 8K 首请求有效（2.37→1.23 s），对 64K 只收回 ~0.17 s（10.13→9.97 s）。
 tier：**通过 triage 但收益小**，值得做的是「8K 级冷启动首请求」场景（如刚刚 restart 后的第一次对话）；长 prompt 一次 ~10 s，0.2–0.5 s 是 2–5%。
 19:13 那次 84851 tok / ttft 37.8 s 的异常（比 warm 慢 23 s）在 64K 复测里没有重现（只 +0.47 s）；原因未定，记 anomaly，不计入判读。
+
+## T4 PLE FP8 → IQ4_NL — triage 不过（收益 ≤0.4%，一次性 0.24 s，成本高）
+
+**现行**：radiance 的 ngram 表挂在 `ngram-placement: disk=E:/software/models/df2/ngram`
+（`ngram-0e18b02c54388a48.bin`，日志 "2 mapped weight(s), 19.07 GiB logical"），
+`ngram-warm: false`（core/config.cpp:976 注释：warm 需表的 size 再 +6 GiB available）。
+
+**尺寸**：19.07 GiB / 160,003,584 行 = **128 B/行** = FP8（1 B/dim × 128 dims）。
+caldera 的 IQ4_NL 表 10.73 GiB → **72 B/行** = 4×（16 B 4-bit + 2 B fp16 scale per 32）= 128 dims 精确吻合。省 **8.34 GiB**。
+
+**收益侧（全是旧账，§269/§394）**：400K 真画像 decode 窗内 `embed_lookup_q` 0.152 ms/step = **0.4% share**；
+整条 PLE 路（embed_lookup_q + ple_gate + ple_conv + ngram_ids）0.292 ms/step = 1.8%。
+IQ4_NL 最多省这 0.4% 的 ~44% ⇒ **≤0.4% / 步（<0.07 ms）**，低于 3% 门。
+一次性：冷表前 21 calls 12,377 µs/call → 暖 1,222 µs/call（§372/§394），冷热差 ~235 ms。
+
+**唯一够得着的新收益**：省下的 8.34 GiB 让 `ngram-warm: true` 终于过门槛
+（现 19.07+6=25.07 > 13.89 available；换 IQ4_NL 后 10.73+6=16.73 < ~22.2）——
+但那也只是再省这 ~0.24 s 一次性冷读，且只需冷启动场景。
+
+**成本**：新的表量化/重打包 + 新的 gather kernel 路（4-bit + per-block fp16 scale）+ 质量要验。
+**判决：不过 triage**（稳态 ≤0.4%，一次性 0.24 s）——维持 §269 的「不值得动那张 160M 行的表」。
+仅在「要把 ngram 表塞进 VRAM / 想开 ngram-warm」时才值得回头做。
+
+## T6 expert profile（Q2/Q3 混装省 VRAM）— 不适用
+
+radiance 现行：`experts live in VRAM 16.9 GiB (100%)`（caldera 口径）/ radiance `static vram 18.40 GiB`、
+`holding 22.24 GiB of 23.98` 一张卡；**10,240 个专家全驻留，没有「冷尾」可量化**。
+caldera 的 expert profile = 按录制热度把冷尾专家降到 1.5–4.0 bpw（STQ pack），换 4–7 GiB VRAM、速度 ≈0。
+我们 VRAM 也不紧：KV 全驻留 2.36 GiB，embedding 已挪 RAM，无第二消费者。
+**判决：不适用**（0 冷尾；只买 VRAM，而当前不缺 VRAM）。
