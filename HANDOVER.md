@@ -12,7 +12,10 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2027-01-01 23:52，§481–§509 后）
+## 0. 当前接手点（2027-01-02 01:02，§481–§510 后）
+
+**§510（2027-01-02 01:02）第 11 轮 P-α = Strata-rdna3 #69 的 moe NT 权重加载（`RAD_MOE_IQR_NT`）400K A/B → 判负（0.988×，不采纳）**：分支 `exp/r11-pa-moe-nt-20270102`（73e7468d，2 文件 +59/−30；NTL 模板 + `ldg_nt`/`load_dw<NT>`/`fetch<NT>`），env 开 `__builtin_nontemporal_load` 读 moe 权重（288-CTA occupancy 未移植）。base（NT off）5 发 188.2/202.5/203.7/204.8/207.0 → **MEDIAN 203.7 tok/s | 15.33 ms/step | 3.12 tok/step | acc 48.6% | draft_n=181 acc_n=88**；nt 5 发 201.4/203.0/199.1/197.8/201.3 → **MEDIAN 201.3 tok/s | 15.51 ms/step | 3.12 tok/step | acc 48.6% | draft_n=181 acc_n=88**。delta tok/s **0.988×**、ms/step 1.012×、tok/step 1.000×、acc ±0pp；determinism gate PASS（draft_n/acc_n 两臂逐发相同）。ADOPT GATE False → 不采纳，分支留档不 merge；main 已重编 libr3d.dll 回无 knob 版，prod 8099 **PID 19140**（01:05:01 healthy resident）。warm ttft 112.8→66.2 s 是 ngram 表 page cache 冷/热，不是 NT 效应。微基准 moe_w4nl_probe off 4297.4 µs vs nt 4547.6 µs（只计时）；kbench 无 moe_gemm_iqr case。产物 E:\software\radiance-qwen4\pa-ab.log。**下一项 = 第 11 轮 E3 的其它子系统（288-CTA occupancy / hc / GDN+QSA / dequant_wide）或 §508 其余候选。**
+
 
 **§509（2027-01-01 23:52）第 11 轮 E2 = KyokoTanaami Universal DFlash2 drafter 换装 400K A/B（单轮 base→kyoko）→ 负，不采纳**：acc 36.8→28.5%（−8.3pp）、tok/step 3.37→2.91（0.864×）、tok/s 209.5→178.2（0.851×）、ms/step 16.08→16.33（+1.6%）；ADOPT GATE False。base 两轮复现 210.1 / 209.5；kyoko df2-kyoko.rad 43.17 GB（ad-convert --replace-draft，零源码）。首轮 kyoko 起不来 = 新容器→新 ngram 缓存 key 首填 19 GiB 表 OOM，缓存生成后重跑整轮两臂正常。产物 E:\software\radiance-qwen4\kyoko-ab.log + 四日志；prod finally 恢复 8099 PID 28188（23:52:28 healthy），无源码改动、无 build。详情 §509。
 

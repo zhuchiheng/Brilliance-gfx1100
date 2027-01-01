@@ -25465,3 +25465,16 @@ Codeberg StillDeadcode#719→关闭（账号整站 404，Lemmy 引文还原）�
 - **delta**：tok/s **0.851×**；tok/step **0.864×**；acc **−8.3 pp**（36.8→28.5）；ms/step **1.016×**（+1.6%）；draft_n 247→298（+51），acc_n 91→85（−6）。
 - **ADOPT GATE**（脚本 L154 `acc >= 45.0% AND 400K decode tok/s >= 225.0`）**= False** ⇒ **不采纳**；E2 预期上界 213–246（中值 ~222）未兑现，方向为负（与 tokspur §483 的 +5.3pp 相反）。按 E2 表「acc 涨幅 <2pp 且 tok/s <210 → 关闭 drafter 线」：本轮是负，drafter 换装线在这一发上关闭。未做 det-check（换 drafter 会改输出，属预期）。
 - **现场**：未改源码、无 build、无分支；实验臂全停；prod 8099 由 finally 恢复 **PID 28188**（23:52:28 healthy resident，`RESTORE OK`）。`df2-kyoko.rad` 43.2 GB 留在 `E:\software\models\df2\`；ngram 缓存 3 个文件在 E:\software\models\df2\ngram。教训：**换 drafter 容器 = 新 ngram 缓存 key，首跑要 30 s 从容器重填 19 GiB 表且可能 OOM；第一轮等缓存生成后重跑即可。**
+
+## 510. 2027-01-02 01:02 第 11 轮 P-α：Strata-rdna3 #69 之 moe NT 权重加载（`RAD_MOE_IQR_NT`）400K A/B → **判负（0.988×，不采纳）**
+
+- **候选**（§508 Tier-1 ①，#69 merge 16baddfa）：其 `iq_kernels.cu` 的 `__builtin_nontemporal_load`（NT）——moe 权重读绕开 L1/L2；上游同时带 288-CTA occupancy、hoisted combine、KACQ 等。本轮只做 **NT 一个子机制**（occupancy 未移植、未测）。
+- **探针**：分支 `exp/r11-pa-moe-nt-20270102`（73e7468d；2 文件 +59/−30）。`kernelcommon/rad_gpu_iqr_dec.h` 加 `ldg_nt<NT>`、`load_dw<N,NT>`、`Dec::fetch<NT>`；`libr3d/r3dh_moe_gemm_iqr.hip` 的 dot_run / kernel 模板加 `NTL`，launch 处读 env `RAD_MOE_IQR_NT`（非空且 != "0" → 选 NTL=true 的 4 个 GO 形态）。不设 env 时与 main 同码路径（NTL=false）。**分支留档不 merge**。
+- **微基准** `moe_w4nl_probe <libr3d.dll> iqr`：off 4297.4 µs → nt 4547.6 µs（+5.8%，只计时、未比数值）；`rad-kbench --op moe_gemm_iqr` 0 checked（fixtures 无此 op case）。
+- **400K A/B**（exp29 pinned tail-1200，size 400000，gen 128，5 runs/arm；同 binary main 版编译的 lib + 同 yaml `qwen4-unc.pa.yaml`（prod 副本 + port 8097）；两臂只差 `set "RAD_MOE_IQR_NT=1"`）：
+  - **base（NT off）** runs 188.2 / 202.5 / 203.7 / 204.8 / 207.0 → **MEDIAN 203.7 tok/s | 15.33 ms/step | 3.12 tok/step | acc 48.6% | draft_n=181 acc_n=88**（每发相同）；warm ttft 112.8 s
+  - **nt** runs 201.4 / 203.0 / 199.1 / 197.8 / 201.3 → **MEDIAN 201.3 tok/s | 15.51 ms/step | 3.12 tok/step | acc 48.6% | draft_n=181 acc_n=88**；warm ttft 66.2 s
+  - **delta**：tok/s **0.988×**；ms/step 1.012×；tok/step 1.000×；acc ±0 pp。**determinism gate PASS**（draft_n/acc_n 两臂逐发 181/88 相同 → 只改 load 指令、输出逐位相同）。
+  - **ADOPT GATE**（`acc >= 45.0% AND 400K decode tok/s >= 225.0`）**= False** ⇒ **不采纳**。
+  - warm ttft 112.8 vs 66.2 s 的差 = ngram 表 page cache 冷/热（46.6 s ≈ 19.07 GiB / 64 KiB × 150 µs），不是 NT 效应：base 臂是该 ngram 缓存重填后的首次读表。
+- **现场**：main 已 checkout 并重编 `libr3d.dll`（无 knob）；prod 8099 重启 **PID 19140**（01:05:01 health ok resident）。脚本 `E:\software\radiance-qwen4\pa-ab.ps1`；日志 `pa-ab.log`。首次起 base 臂时 ngram 缓存重填 19.07 GiB 吃光 RAM → `startup stopped: out of memory (no 64.00 MiB pinned staging window)`，缓存文件生成后重跑正常（详见 §509 同款坑）。
