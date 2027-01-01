@@ -222,3 +222,25 @@ min-score 回默认 0.3。**未做代码移植**：caldera 的 suffix_drafter.cp
 LONG_ORDER=8 第二张表 + line-stripped / JSON-escaped aux views + series/fields 提议）与 radiance 的 SuffixIndex
 （频率打分链 D_j<min_score 截断、NgramIndex 每 key 只存 1 个位置 uint32）数据结构不同，要重写 ngram 索引才行 →
 留作未做候选。日志/脚本：`E:\rt1\ladder\t9-sweep\`；生产 PID 24492，health ok。
+
+### T9 — 400K E2E 确认（2027-01-01 21:43–21:56）
+
+tokens2-399000 / 65536 / 16384 / 8192 等 ladder prompt 以唯一 post（19 tokens）结尾，尾 8-gram 在历史里 0 命中
+→ 400K 一次 greedy 64 的 /metrics 里 `suffix_steps_total=0`（不是容量 bug，是 prompt 尾部不重复；tailcheck.py）。
+去掉 post 得 `tokens2-399000-nopost.txt`（405415 ids，尾 8-gram 147 命中，最近 405382）→ suffix 立即工作：
+
+| 400K prompt 去 post | tok/s | pred_ms | draft_n | acc | steps | suffix steps/rows/acc |
+|---|---|---|---|---|---|---|
+| min-match 8（首次，cache_n 2048） | 149.73 | 420.76 | 96 | 45 | 21 | 4 / 28 / 18 |
+| min-match 6，nonce v1（fresh） | 153.19 | 411.26 | 110 | 45 | 23 | 6 / 42 / 32 |
+| min-match 6，nonce v2（fresh） | 145.15 | 434.03 | 108 | 45 | 24 | 4 / 28 / 13 |
+| min-match 8，nonce v1（fresh） | 158.24 | 398.13 | 110 | 45 | 23 | 6 / 42 / 32 |
+| min-match 8，nonce v2（fresh） | 158.42 | 397.68 | 104 | 40 | 23 | 4 / 28 / 10 |
+
+fresh 前缀 = 换 4 个 nonce（cache_n 0，prompt 405415，prompt_ms 66.93–67.01 s → prefill 6050–6058 tok/s）。
+min-match 6 均值 149.17 tok/s，8 均值 158.33（+6%，n=2）；v1 两次的 draft/suffix 计数完全相同（110/45/23，6/42/32），
+差在逐 step 时间（17.98 vs 17.30 ms/step，噪声级）。
+结论：T9 的 min-match 8 在 400K 真实重复文本上 suffix 正常工作（不只是 8K–64K），两次 fresh 里 8 都更快；
+生产保持 `draft-suffix-min-match: 8`，已重启恢复（PID 26056，health ok，21:53）。
+脚本/日志：`E:\rt1\ladder\t9-sweep\e2e400k-mm6-v1.json` … `e2e400k-mm8-v2.json`；`E:\rt1\ladder\t9-400k-run.py`；
+`mk400k-variants.py`、`tailcheck.py`。
