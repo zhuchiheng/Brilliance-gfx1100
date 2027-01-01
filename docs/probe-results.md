@@ -25554,3 +25554,46 @@ prod 8099 鎭㈠ **PID 13296 healthy锛?2:43:47锛孡AW4_ADMIT 绛惧悕鍦?s
    銆屽叏鏍戦浂鍛戒腑 hipblaslt/cublasLt锛屾垜浠墍鏈?GEMM 閮芥槸鎵嬪嵎 kernel銆? **N/A锛堜笉瀛樺湪瀵瑰簲鐗╋級**銆?
 **绾緥鏇存柊锛堝啓杩涘垽绾т笁闂殑鍏勫紵鏉℃锛?*锛歟val 鐨勩€宻hare x 鏀瑰杽 x 鎶樻墸銆嶄箻娉曟ā鍨嬬粰 E3 鐨?decode 涓€?5.3%锛屼竷浠跺叏閮ㄦ牳瀹?= 0銆傞敊鍦ㄦ姌鎵ｇ郴鏁帮紙0.3-0.7锛夋病鏈変笅闄愪繚鎶わ紝涓斻€屼笂娓告敼鍠勩€嶆寜鏁村寘鍧囧€兼憡鍒版瘡浠躲€?浠婂悗鏁村寘绫诲€欓€夌涓€姝ュ仛 **N-A 蹇€熸牳**锛?0 鍒嗛挓鍐咃細arch 澹版槑浣?grep銆佷笂娓搁粯璁ょ炕杞鏌ャ€佷唤棰濅笂鐣屾煡琛級锛?杩囦簡 N-A 鎵嶆帓 A/B銆傛湰鑺傛湰韬嵆姝ゆ祦绋嬬殑鎵ц銆?
 **鐜板満**锛氭棤浠ｇ爜鏀瑰姩銆佹棤鏂板垎鏀€佹棤娴嬮噺锛沺rod 8099 PID 13296 healthy锛?2:43 璧凤級鏈姩銆?绗?11 杞?Tier-1 闃熷垪鍓╀綑锛?*T7 lcz 4345 Basalt-ROCm锛坒16 WMMA 鎵嬫硶绉绘锛屽垽绾?A 绗簩娉級**锛?Tier-2 涓€琛屽垽绾ч」锛坰taggered-K GEMV銆丮MVQ block-size銆丏Sparse/LEND銆乨evice-memory 淇″彿 watch锛夈€?
+## 515. 2027-01-02 07:57 T7 = lcz topic 4345「Basalt-ROCm」侦察归口 → 六手法全 N-A，唯一留门 = prefill iqr 权重转置 shuffle 直递（park）
+
+**背景**：§508 把 lcz 4345 Basalt-ROCm 列为 Tier-1 ⑦「同模型 Qwen4-35B-A3B 姊妹引擎（Basalt 移植
+ROCm），NVFP4 experts 原生 f16 WMMA / gdn f16 WMMA / FP8→FP16 无损 staging / 融合 decode attention」，
+判级 A（第二波，社区 C3）。本轮派只读侦察代理抓 https://lcz.me/topic/4345（帖 45575 / 45649 / 主楼 45429）
++ fork dardeaw/basalt-rocm 的 CHANGELOG 与 .cuh 源，对照我方树逐条评估。产物见 §现场。
+
+**总判决**：**该帖对我方整体 N-A**——它的全部提速手法是「把 RDNA4-only 代码软模拟后再替换成原生 WMMA」，
+修的是 Basalt（CUDA-first 移植 ROCm）自己的债；**我方 radiance 是 gfx11-native 写的，没有这笔债**。
+
+**逐手法落点核对**（只读 E:\software\radiance-gfx1100 命中行）：
+| # | 手法（上游数字） | 我方现状（file:line） | 判定 |
+|---|---|---|---|
+| 1 | gdn_rec BF16软模拟→原生f16 WMMA，172KB→24KB、~1212ms→~50ms（帖45649，7900XTX/Linux/round3） | decode recurrence `libr3d/r3dh_gdn_recurrent_update.hip:17` = in-lane dot + lane↔lane^1 exchange，**无矩阵指令可换**（与上游 `src/models/qwen4exp/kernels/gdn.cu:4-6`「one thread owns a column」同构）；prefill chunked `libhalo/halo_gdn_chunk_scan.hip:368/369/370/457/503/544` 已 6 处原生 mma（`kernelcommon/rad_gpu_wmma_gfx11.h:66` = 原生 bf16_w32，§214 本机 bf16 WMMA 136.7 TFLOPS） | N-A |
+| 2 | FP8→FP16 无损 staging，hc_down_f8/up_mix_ffn/up_mix_attn ~963ms→0（帖45649） | 我方 fp8 = dequant→bf16→原生 bf16 WMMA（`kernelcommon/rad_gpu_fp8_wmma_gfx11.h:3`、`rad_gpu_wmma_gfx11.h:65-67` __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32、`libv20/v20_codecs.h:9` cvt_pkrtz 对 widened e4m3 精确）；`libr3d/r3dh_hc_read.hip:14` HC 已 two tiled WMMA（E4M3 先解 bf16 planes）。bf16 staging 严格优于 f16 staging（保 f32 指数域） | N-A |
+| 3 | NVFP4 experts 原生 f16 WMMA（nvfp4_f16_rdna3.cuh R=256×T=64，权重 global→reg→lane trade 不过 LDS，仅激活 8KiB LDS），prefill 639→1648 t/s 2.58×、ABBA 逐字节一致 | 容器锁死 IQ4R≠NVFP4；剥格式：权重 register-direct 我方 decode 已同构（`libr3d/r3d_gemm_i8a8.hip:188` ldw<NT> 直通全局、仅 saw 进 LDS :124/:160-174）；prefill `libr3d/r3dh_gemm_iqr.hip:278-285` 权重过 LDS 转置是 trellis 解码布局所需，§44 已测 staging 1.80× 结案；f16 化破坏 i32 精确链+非FMA舍入纪律（`r3d_gemm_i8a8.hip:205-218`），与 417/417 ref 脱钩 | N-A（结构已具备，f16化有害） |
+| 4 | INT8 MMQ GEMM WMMA 原生化（上游自述「仍未做、最大未兑现提速点」） | 我方已全量原生：`r3d_gemm_i8a8.hip:118 gemm_i8a8_wmma_kernel`、`r3dh_gemm_iqr.hip:302 __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32`；§214 本机 int8 129-131 TFLOPS | N-A（上游未做我们已有） |
+| 5 | fused decode attention，V 从 LDS 挪 38KiB global 池，conv 142.7→145、accept 59.6→61.8%（帖45575 commit5） | 非算力手法，+2.2pp 是换路径的数值副作用（同帖承认修自己 LDS 溢出）；我方 V 已在 LDS 不溢出（`libr3d/r3dh_attn_window.hip:699 __shared__ uint4 s_vt[HD*VS/16]`）；换 V 路径改 verify 数值改输出位，撞 782BD37F 门禁；我方口径同配置换语料 acc 摆 20pp（AGENTS §264），+2.2pp 在噪声带内不可归因 | N-A |
+| 6 | qsa_prompt_union gfx1100 崩溃修复 + LDS 纪律（ST=3、KW<=4、kDqRow=128、sizeof(DSmem)<=65536 门控） | 修的是他们 `UnionHmmaSmem<true>` expand 越界，我方树无对应物（qsa 系 gfx1100 原生开发无此雷）；LDS<=64KiB 我方 kernel 天然满足 | N-A |
+| 7 | mid_chain 融合链（GDN 中段单 kernel） | 上游帖45649 明写 99KiB>64KiB 未移植；CHANGELOG:142 "101376 B shared memory > HIP 65536"；CHANGELOG:138 "GDN chunk scan fully unrolled over registers: no faster"（上游已放弃）；我方同墙同判 docs:19529 GDNC smem 95KB 非 exact | N-A/park 双确认 |
+
+**唯一留门（park，非 ms/step 项）**：**prefill iqr_tile_kernel 权重转置去 LDS 化（shuffle 直递）**。
+落点 `libr3d/r3dh_gemm_iqr.hip:278-288`（写 tr→fence→wave_barrier→读 a[8]→fence→wave_barrier 链，每
+K 块两 fence+barrier）。机制源自上游 `q8_gemm_f16_gfx11.cuh` 头注释「a thread loads and widens one row
+and trades it with the lane of the other half, so only the activations go through shared memory」；gfx1100
+f16 WMMA 与 i8 WMMA 同率（§214 佐证 f16acc 135.7 ≈ int8 129-131）。
+- **bit-exact 可保**：16×16 字节转置改走 shfl_xor 网络，i32 乘积与累加次序不变（i32 加法结合律），不改输出位；
+  我方已有原语 `r3dh_xor_lane_u32`（`r3dh_gdn_wmma.h:4` 在用）。
+- **份额**：只影响 prefill。§44 实测 staging 1.80×、barrier 1.15×；shuffle 吃掉转置 LDS 往返一半 →
+  tile_kernel ~1.2-1.3× → prefill GEMM 22.4% → **TTFT −2~4%（60-67s → −1.3~2.7s）**；**decode ms/step = 0**。
+- **park 原因**：§44 已把 staging 结案为「必要流量」，翻案需新证据。先做 2h stall 分解探针（复用 §381/§382
+  perf_piece harness，对 iqr_tile_kernel 拆 global读 / LDS转置 / barrier 三类停顿），仅当 LDS转置+barrier
+  占 stall >=50% 才排 A/B（A/B 4-6h + 验证三步）。AGENTS adopt 线 ms/step 优先，此项不碰 decode，留给 TTFT 专项。
+
+**第 11 轮 Tier-1 队列至此全走完成交线**：E2 ✗（§509）、P-α ✗（§510）、E5 parked（§512）、E4/P-β ✗（§513）、
+E3 整包 ✗（§514）、**T7 ✗（本节）**。剩余 = Tier-2 一行判级项（staggered-K GEMV 是唯一 B+ 且 §500 黑名单
+未覆盖的正交杠杆、MMVQ block-size、DSparse/LEND、device-memory 信号 watch）。
+
+**现场**：无代码改动、无测量、无新分支；prod 8099 PID 13296 healthy 未动。侦察临时产物（代理只读新增，
+已归档 E:\software\tmp-scratch\t7-20270102\）：_t7_changelog.md（24771B 上游 CHANGELOG 全文）、
+_t7_tree.json（3539 entries）、_t7_nvfp4_f16_rdna3.cuh（11343B）、_t7_q8_gemm_f16_gfx11.cuh（5774B，
+park 项机制来源）、_t7_gdn.cu（10176B）；patch gfx1100-round3-20261231.patch 91KB / basalt-fastest.patch
+40KB 作者未上 GitHub 拿不到 diff，以 .cuh 源为准。

@@ -12,7 +12,9 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2027-01-02 07:45，§481–§514 后）
+## 0. 当前接手点（2027-01-02 07:58，§481–§515 后）
+
+**§515（2027-01-02 07:58）T7 = lcz 4345 Basalt-ROCm 侦察归口 → 六手法全 N-A，0 GO**：该帖全部提速 = Basalt（CUDA-first 移植 ROCm）的移植债（先软模拟再换原生 WMMA），**我方树写时即 gfx11-native**：`kernelcommon/rad_gpu_wmma_gfx11.h:66` 原生 bf16_w32（§214 实测 136.7 TFLOPS）、`libr3d/r3dh_gemm_iqr.hip:302` 原生 i8 wmma、`libhalo/halo_gdn_chunk_scan.hip:368+` 六处 mma；上游 gdn.cu decode recurrence 同为 per-column-thread 无矩阵指令；NVFP4 被 IQ4R 容器锁死且结构红利（权重 register-direct）我方 `r3d_gemm_i8a8.hip:188` 已有；accept +2.2pp = 换路径数值副作用（撞 782BD37F 门禁 + §264 语料噪声带）；mid_chain 99KiB>64KiB 上游 CHANGELOG:142 自弃。**唯一留门 = prefill `r3dh_gemm_iqr.hip:278-288` 权重 LDS 转置改 shuffle 直递**（bit-exact 可保、TTFT −2~4%、decode ms/step=0；park 原因 = §44 已结「必要流量」，翻案需 2h stall 探针先证 LDS转置+barrier ≥50% stall，属 TTFT 专项非本轮）。侦察产物归档 E:\software\tmp-scratch\t7-20270102\（CHANGELOG 24771B + 3 个 .cuh/.cu；91KB round3 patch 作者未上 GitHub 拿不到 diff）。**第 11 轮 Tier-1 队列全闭**（E2 §509 / P-α §510 / E5 §512 / E4 §513 / E3 §514 / T7 §515）；剩余 = Tier-2：staggered-K GEMV（B+，§500 黑名单未覆盖的唯一正交杠杆）→ MMVQ block-size → DSparse/LEND → device-memory 信号 watch。
 
 **§514（2027-01-02 07:45）E3 整包归口：Strata PR#69 七机制全闭，累计实测收益 0，不再排队**：⑤ P-α §510 实测判负（0.988×）；③ P-β §513 census 判负（L2-cold=hot、非带宽 bound、1 block/CU 是设计）；② P-γ park（评估中值 0.5%，依赖 own_dispatch/solo capture 我方无落点）；⑦ P-δ **N-A**（读 f900b635 diff：三件全不落地——gr_upmix_d32 上游 merge 后自翻 OFF −14%；dequant_wide = 双相 dequant→bf16 GEMM 使能位，我方 `arch/qwen4exp_fp8` grep `dequant_w4` **零命中**，op 只在 libgeneric 行注册无 qwen4 消费方，且 prefill gemm_nt_q 带宽 bound 双相只翻倍字节；hipBLASLt 75 行表 = 库路由专用，moe-gemm-levers.md L30 早判全树零 hipblaslt N/A）；④ P-ε **N-A**（§266 实测份额：dflash_conv 1.7% + logits_gemm 5.4% 上界 ≤7.1%，上游 ④ 改善 ≤14% → ≤1.0% 不过线，无需新测）；⑥ dense NT 手法类推 P-α/§513（冷=热，NT 无对象）。**教训入纪律**：eval 的 share×改善×折扣 模型给 E3 中值 5.3%，七件实测/核证后 = 0——折扣系数无下限保护时 desk-estimate 不能作 GO 依据，今后整包类候选先做 N-A 快速核（arch 声明位 / 上游默认翻转）再排 A/B。第 11 轮 Tier-1 队列至此只剩 **T7 lcz4345（Basalt-ROCm f16 WMMA 手法，判级 A 第二波）** 与 Tier-2 一行判级项。prod 8099 PID 13296 healthy 未动。
 
