@@ -5,13 +5,13 @@
 
 | # | 候选 | 预期 | 最小试验 | 状态 |
 |---|---|---|---|---|
-| 1 | capture-safe window（host-gated rows + in-graph flag wait，PLE gather 移出 pass） | 3.8–4.3 ms/窗 的结构性来源 | 看 radiance 现有 graph-replay 分段（§263 嵌 `embed_lookup_q` 捕获被切）；短档可测 | 待 |
-| 2 | GDN async commit | 0.3–1.2 ms/窗 | dual_stream 就是对 GDN commit 流的 A/B → 8K 短档 A/B | 待 |
+| 1 | capture-safe window（host-gated rows + in-graph flag wait，PLE gather 移出 pass） | 3.8–4.3 ms/窗 的结构性来源 | 看 radiance 现有 graph-replay 分段（§263 嵌 `embed_lookup_q` 捕获被切）；短档可测 | **不过 triage（§286 上界 4.2 µs/pass）** |
+| 2 | GDN async commit | 0.2–0.5 ms/窗（候选） | dual_stream 就是对 GDN commit 流的 A/B → 8K 短档 A/B | **不过 triage（上界 ~7.1% 的 GDN 路径，anchor 已生产）** |
 | 3 | startup warm（首请求一次性冷成本） | 首请求 TTFT | 1 次 8K/64K 请求 | **通过 triage：8K 首请求 −1.14 s；64K 只 −0.17 s** |
 | 4 | PLE FP8 → IQ4_NL（改为 caldera 的路） | RAM 19.07→10.73 GiB | 容量纯算术 + 质量 | **triage 不过：稳态 ≤0.4%，一次性 ~0.24 s** |
-| 5 | decode PLE prefetch during draft（rowprefetch 延长到 draft 段） | ? | prefetch 探针 | 待 |
+| 5 | decode PLE prefetch during draft（rowprefetch 延长到 draft 段） | ~0.05–0.2 ms/步 | prefetch 探针 | **不过 triage（上界 = embed 0.152 ms = 0.4% share）** |
 | 6 | expert profile（Q2/Q3 混装省 VRAM） | 4–7 GiB → 0 tok/s | 容量纯算术 | **不适用：专家 100% 驻留，无冷尾；只买 VRAM** |
-| 7 | solo window 路径（无 segment/padding，单请求专用） | 0.4–0.8 ms/窗 | host profile（scheduler/batch/sampler 占总 1/6） | 待 |
+| 7 | solo window 路径（无 segment/padding，单请求专用） | 0.4–0.8 ms/窗 | host profile（scheduler/batch/sampler 占总 1/6） | **不过 triage（「4.3 ms host 侧」无证据：host-site op 只 embed 0.4%）** |
 | 8 | DraftCumAdapt（每 token 接受率自适应 depth） | ? | 8K 语料生成环 A/B | **不移植：radiance 已有 `--draft-min-accept` + `draft-depth adaptive`** |
 | 9 | suffix drafter 增强（dflash2） | ? | 同 #8 | **初筛过：suffix 贡献 25.3% 已接受 draft（1828/7217）；增强待试** |
 
@@ -142,3 +142,44 @@ caldera 的 expert profile = 按录制热度把冷尾专家降到 1.5–4.0 bpw�
 caldera 的双表（trigram→WAYS=8 + 8-gram 长表）+ aux 视图 + series/fields 提议还有空间。
 **初筛通过（机制价值已被量化证实），下一步做增强的最小移植试验。**
 本次 3 条 fixture 的实测 tok/s：conv 172.7、struct 371.3、prose 146.3。
+## T1 capture-safe window — 不过 triage（按 §286 旧测，上界 ~4.2 µs/pass）
+
+候选的前提是「radiance 逐包 barrier-serial，整窗 capture 能收 3.8–4.3 ms/窗」，引 §263：
+`BRILLIANCE_GRAPH_REPLAY=1` 时 capture 在 host-site op `embed_lookup_q` 上没关掉
+（"W graph probe: capture left ACTIVE after op 'embed_lookup_q' (handle 36), state now 0"），
+随后 HIP 不支持 capturing 流上的 hipStreamSynchronize → 引擎停机；「要救需要先修 capture_flush()」。
+
+**旧测上界**：§286 量过 graph replay vs 45 dispatch = **4.2 µs**（≈0.09 µs/dispatch）。
+§263 现状：全驻留后 decode 每步只有 1 个 host-site op，802.6 次提交/步 → 就算 capture 完美，
+省下的提交侧只有 µs 级，不是 3.8–4.3 ms 的结构性来源。caldera 的 4.3 ms 不是「少提交」而是
+整个窗结构不同（in-graph flag wait / 四层重叠），不是把 radiance 的 graph replay 修好就能拿到。
+**不过 triage**：要修 capture 收尾 bug 是代码工作，但按旧测上界收益在 µs 级。
+（不排除「四层重叠」本身是那 4.3 ms 的来源——但那要重新设计窗，不是本项目 triage 的最小改动。）
+
+## T2 GDN async commit — 不过 triage（上界 ~1.3–3.2%，anchor 已生产）
+
+- 400K decode profile（§266）：GDN decode 家族 gdn_conv_recur **7.1%** = ~1.1 ms/step；
+  候选自报 0.2–0.5 ms/step（1.3–3.2%）——正好在 3% 门边，且那是 caldera 的数。
+- §394(1)：radiance 的 GDN state_form 由 arch 按 max_spec>0 声明为 **anchor 已生产**
+  （每序列 1 slot + 接受前缀 replay；r3dh_gdn_recurrent_update.hip:325-330）→ 「commit」的写回量已被压到 1 slot。
+- 其余 GDN 步已经在 lane0/lane1 有 prefetch_beside 等重叠（§382 判过 gdn 族）。
+- 要拿到 0.2–0.5 ms 需独立 stream 的 claim-block finisher 跨窗；radiance 无 claim-block 机制，
+  移植是大改。**按上界不过 triage**（不做）。
+
+## T5 decode PLE prefetch — 不过 triage（上界 0.4% share）
+
+- §269/§394（400K profile，68 dump）：唯一 host-site op `embed_lookup_q` 0.152 ms/step = **0.4% share**；
+  整条 PLE 路（embed_lookup_q+ple_gate+ple_conv+ngram_ids）0.292 ms/step = 1.8%。
+- prefetch 能把 embed_lookup_q（0.152 ms）藏进 draft GPU-busy 区间 → 上界 0.152/15.71 = **0.97%/步**，
+  < 3% 门。§269 亦已判：`rowprefetch` 只对 >1024 页长 gather 做 read-ahead，decode 1+7 行 gather inline。
+- caldera 的 0.05–0.2 ms/步 是一家之言，我们的上界不足 3%。**不过 triage。**
+
+## T7 solo window 路径 — 不过 triage（「4.3 ms host 侧」无证据）
+
+- 候选说 radiance max-num-seqs:1 却走完整 scheduler+batch，占 4.3 ms host 侧。
+- 但 §394：profile-ops 全表 `site=host` 的 op **只有一个** embed_lookup_q（0.4%），其余 1304 row 全 dev。
+  radiance 的 ahead 发出（`engine_steps_ahead_total` 1143 / 2332 步）也说明 host 不在关键路径上。
+- 8K aligned 的差：caldera conv 11.24 ms/窗（acc 62–65%, 2.15 tok/窗）vs radiance 14.3–15.5 ms/窗
+  （acc 70.7%, 2.47 tok/窗）——radiance 每步发更多 token，比较要按 tok：radiance 5.79 ms/tok vs
+  caldera 5.23 ms/tok（差 10%，不是 4.3 ms/窗外加）。「4.3 ms host 侧」是把窗差全归 host，缺证据。
+- **不过 triage**：没有可测的 host 侧 4.3 ms 可省。
