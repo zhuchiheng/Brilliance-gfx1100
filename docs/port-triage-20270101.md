@@ -183,3 +183,17 @@ caldera 的双表（trigram→WAYS=8 + 8-gram 长表）+ aux 视图 + series/fie
   （acc 70.7%, 2.47 tok/窗）——radiance 每步发更多 token，比较要按 tok：radiance 5.79 ms/tok vs
   caldera 5.23 ms/tok（差 10%，不是 4.3 ms/窗外加）。「4.3 ms host 侧」是把窗差全归 host，缺证据。
 - **不过 triage**：没有可测的 host 侧 4.3 ms 可省。
+## T3 落地 — 生产 start bat 内置 tiny warm（2027-01-01 21:04 实测）
+
+改动：`E:\software\radiance-qwen4\start-radiance-qwen4.bat` 在 `:ready` 的 Ready 横幅之前插入
+「Startup warm」块：`curl.exe --silent --output NUL --max-time 180 --request POST
+http://127.0.0.1:%PORT%/v1/completions`，body 同试验的 tiny 请求（prompt [1000,2000,3000]、max_tokens 1、
+temperature 0、ignore_eos、reasoning_effort none）；失败只 echo [warn] 不退出。CRLF 保持（491 行）。
+备份：`E:\software\radiance-qwen4\archive-20261231\start-radiance-qwen4.bat.pre-warm`。
+未改引擎代码；仓库副本（deploy/windows-launchers）早于生产 bat，未动。
+
+复验：`restart-prod-law4admit.ps1` → ready（新 PID 23032）→ 等 6 s → POST tokens-8192（8353 ids，
+max_tokens 1）→ **prompt_ms 1245.25、ttft_ms 1246.93、total_ms 1246.93、predicted_n 1、wall 1273 ms**。
+对照 T3 arm A 冷首请求 prompt_ms 2367.9 → **−1123 ms（−47%）**，与 arm B 的 1231.2 一致。
+（restart 脚本末尾 stderr read failed 是日志被占用，无害。）
+日志：`E:\rt1\ladder\startup-warm\restart-warm-test.out.txt`。
