@@ -25401,3 +25401,28 @@ VRAM #8 = 22.62/22.55 GiB；Goitex 复测（帖 #4/#6）：c=1 549、c=4 714/797
 - `peer` + kv=int8 4 并发把 GPU0 专家挤出槽 → 跨 PCIe 换专家 → 109.7；
 - **`pool(2×2)` 每卡独立装下 100% 全部 10,240 专家 + DFlash2 + 2 路 KV、零跨卡通信 → 582.3**；256K 再加 `--kv-resident 131072` 才 576.0。
 ⇒ 我们 hardware lever 从「第二张卡 TP2」改为「**第二张卡 pool 模式**（每卡全专家副本、分流并发、保 DFlash2；TP/split 会丢 DFlash2）」。我们单卡 400K 最接近的对照 = 多序列 A 线（§399：8 路 decode 聚合 ~1114 vs t4072 1598）。
+
+## 507. 2027-01-01 12:55 第 3 批附：`GPU_MAX_HW_QUEUES=1`（§506 零代码候选）400K 两轮镜像 A/B → **INCONCLUSIVE（0.992 / 1.005，0/2 胜，min ratio 0.992）→ 不采纳，生产不变**
+
+来源：§506 经验 2（lcz topic 4367）—— ROCm 多硬件队列偶尔 300–450 ms 抖动；dardeaw 设 `GPU_MAX_HW_QUEUES=1` + 低优先级 copy 流后 16K prefill 6,717→7,591 tok/s（+13%）；Caldera 上只设 `=1` 得 c=4@6.9K +3.9%（112.9→117.3）。本仓 prod 未设：引擎 stderr 第 4 行 `HIP runtime settings in this process: GPU_MAX_HW_QUEUES=(unset) ...`。零代码候选，试它是否压低我们单流 400K decode 的队列抖动。
+
+**协议（预登记，同 binary / 同 yaml，唯一差别是 env）**：同 binary（main `212dfa5a`，无代码改动）、同 yaml `qwen4-unc.hwq.yaml`（= `qwen4-unc.3e-base.yaml` 的副本：prod 配置 + port 8097 + checkpoint-slots auto）；base 臂不设该变量，hwq1 臂的 bat 在 `powercfg` 前 `set "GPU_MAX_HW_QUEUES=1"`。exp29 pinned：prompt_n=399922，gen=128，tail1200，5 runs/arm；镜像 r1 base→hwq1、r2 hwq1→base（12:41–12:48）。判据：ratio = tok/s(hwq1)/tok/s(base)，两轮均 ≥1.03 → SURVIVES；0/2 胜且 min ratio <0.99 → REJECT；否则 INCONCLUSIVE。生效签名（stderr L4）：hwq1 臂 `GPU_MAX_HW_QUEUES=1`，base 臂 `(unset)`，每臂均已验证。
+
+**结果（run2，完整 4 臂，全部 20 发 signature 相同）**：
+
+| 臂 | MEDIAN tok/s (min–max) | ms/step | tok/step | acc | draft_n / acc_n | warm ttft |
+|---|---|---|---|---|---|---|
+| r1-base | 259.5 (255.3–263.8) | 15.91 | 4.13 | 65.6% | 154 / 101 | 66.6 s |
+| r1-hwq1 | 257.3 (256.4–263.5) | 16.05 | 4.13 | 65.6% | 154 / 101 | 66.3 s |
+| r2-hwq1 | 259.9 (256.7–261.8) | 15.89 | 4.13 | 65.6% | 154 / 101 | 66.7 s |
+| r2-base | 258.7 (250.7–266.4) | 15.96 | 4.13 | 65.6% | 154 / 101 | 66.5 s |
+
+**ROUND1 ratio 0.992（259.5→257.3）· ROUND2 ratio 1.005（258.7→259.9）→ VERDICT INCONCLUSIVE（wins 0/2，min ratio 0.992）**。每发 draft_n=154、acc_n=101、tok/step 4.13、acc 65.6% 完全相同 → 该 env 只改队列分配，不改 decode 数值行为。warm ttft 四臂 66.3–66.7 s 无差别（单发）。差异在 ±0.8% 内、未过 3% 门 → **不采纳**；生产 start 脚本未加该 env，prod 不改。该候选关闭（预算 0）。上游 +13% 报的是 16K prefill（另一阶段），本轮未测 prefill。
+
+**前一轮（run1，12:19–12:39）与环境波折（不计入判级）**：
+- 12:19 首试用 prod yaml（checkpoint-slots 32）→ base 臂起不来：`--embedding-placement ram: ... 8.03 GiB of memory is available, 1.20 GiB more is still to be allocated`（host RAM 紧）→ 改用 3e-base 同版 yaml（checkpoint-slots auto → 11 slots，384.61 MiB pinned host）后才起得来。checkpoint-slots 差只是 host 内存压力下「起不起得来」，不是实验变量（两臂同 yaml，与 §501 同款）。
+- 12:31–12:39 一轮：r1-base 257.0（15.91 ms/step，154/101）· r2-hwq1 253.9（16.26，154/101）· r2-base 257.9（15.97，154/101）· r1-hwq1 在 warm prefill 段 exp29 exit=1（HTTP 500；只写了 sizing 3 行；同一 err 文件名被后一臂覆盖，stderr 丢失）→ r1 缺臂，N/A，不是有效判级。
+- 同时段 host 内存很紧（别的任务 clang 编译中的时段 free 7.9–8.9 GiB）：另一次 r1-base 的 warm prefill 在第 164 s 撞 `the step loop failed with out of memory`；重跑时 free 10–12 GiB，4 臂全过。两个 OOM/500 与 env 无关的判读：之后同 env 臂 5/5 成功（r1-hwq1 257.3）。
+- 教训：两条臂共用同一个 stderr 文件名会丢失败臂证据 → run2 起 r2 臂用 `hwq1b.stderr.log` / `hwq-baseb.stderr.log` 独立名。
+
+**产物**：`E:\software\radiance-qwen4\hwq-ab.ps1`（BOM，4 臂 schedule）、`hwq-base-arm.bat` / `hwq1-arm.bat` / `hwq-baseb-arm.bat` / `hwq1b-arm.bat`、`qwen4-unc.hwq.yaml`、`hwq-ab.log`；日志存档 `E:\software\tmp-scratch\hwq-run1\`、`E:\software\tmp-scratch\hwq-run2\`；生成脚本 `E:\software\tmp-scratch\make_hwq.py`、`hwq_round2.py`。**状态**：prod 8099 已恢复 PID 58296（12:48:21 起）health `{"status":"ok","models":{"qwen4-unc":"resident"}}`；无源码改动（git main 212dfa5a，无新分支）。
