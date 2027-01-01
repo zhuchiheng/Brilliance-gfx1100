@@ -12,7 +12,9 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2027-01-02 02:10，§481–§512 后）
+## 0. 当前接手点（2027-01-02 02:46，§481–§513 后）
+
+**§513（2027-01-02 02:46）第 11 轮 E4 = hc census 五步收口 → 生产 decode hc 全走 rows=8 臂（band16，2340/2511 条 trace），43.1 µs/call 坐实；hc 线维持关闭，P-β 归零**：新探针 hc_census_probe.hip（`#include` 生产 kernel，hot triple rows1/4/8 = 27.7/37.7/38.9 µs，L2-cold=hot ⇒ 权重驻 cache）+ hcf_launch_lr 加 `RADIANCE_HC_TRACE` env 门（分支 exp/e4-hc-census-20270102 fc77fa2a，不进 main）。三口径结案：event 43.1µs×41.5/step=1.79ms=11.4% ≈ §266 推导 12.3% ✓；68µs = profile-ops inflate ×2.4；§281 21.6µs = 链深4 时代 wide 臂过时。占用审计全 0 spill、upmix<16,true> 1 block/CU 是设计（16 blocks 一 WGP）。可回收上界 0.49ms=3.1% 贴线，但 up_kernel 非带宽 bound，Strata ③ 的 NT/L2 件无对象 → **P-β 不做**；翻案路（upmix 2-CTA 切分/wide MR=8 = 「重写不是调参」）登记不排期。prod 8099 已恢复 **PID 13296 healthy（02:43:47）**，libr3d.dll 回 main 版。**下一项 = E3 剩余：P-δ（dequant_wide Windows 使能 + hipBLASLt N=2048 调优，prefill ~2.5% 中值）→ P-ε（drafter 份额实测）→ T7 lcz4345。**
 
 **§512（2027-01-02 02:10）第 11 轮 E5 前置探针 = df2 逐位接受率尾部（`RADIANCE_DF2_POS_HIST` 诊断，已提交）→ 尾不塌但 chain7 封顶 P(≥8)=0 → DStretch parked 等更深 trained 头**：新诊断两文件（engine.h DepthStats.ahist；engine_draft.cpp couple_settle 直方 + depth_log_stats 打 `accepted-per-row tail P(>=d)`，默认 off env 门）。exp29 tail-1200 gen-2048 双臂：law4-off（真实尾部，7449 rows）P(≥1..7)=48.3/35.2/26.8/22.9/16.2/13.5/**10.5%**、P(≥8)=0；law4-on（cap4，5130 rows）P(≥4)=15.8% 后全 0。速度带 177.6@27.1% vs 252.7@59.3%（gen-2048 口径，勿与 §384-F gen-128 的 203.7/36.3% 跨比）。判定：每层衰减 0.71–0.84 平缓到顶、10.5% 行全收 7/7 → 深链有接受尾，但 P(≥8)=0 是 issued 上限非接受上限，外推需 trained depth≥8 的 df2 头（本机没有，kyoko 也才 7 行）→ **E5/DStretch parked**；届时复测直接用本 ahist 行。附带记录上游 stats 两瑕疵：estimated 路径 hist 不可信（block_depth_decide:1930 才写 depth_of_）、`RADIANCE_DEBUG_CONC_LOG` 1MB 全缓冲被强杀丢数据（conc.log 恒 0B 之谜）。prod 8099 新 exe 已恢复 **PID 23752 healthy（02:05:54）**。详情 §512。**下一项 = 第 11 轮队列剩余：E3 P-γ QSA 换序 / P-δ dequant_wide / P-ε drafter 份额（Strata #69 拆件）、E4 hc census、T7 lcz4345。**
 

@@ -25503,3 +25503,34 @@ Codeberg StillDeadcode#719→关闭（账号整站 404，Lemmy 引文还原）�
 - **判决**：尾部不塌（每层衰减 0.71–0.84 平缓到链顶），**10.5% 的行在 depth-7 全收 —— 深链有真实可挖的接受尾**。但 P(≥8)=0 是 **issued 上限**（chain7 只发 7 个 draft），不是"第 8 位不收"：**E5 的真正前置是更深的 trained df2 头**（本机容器 head block 7 行；trained_blk 之外第 8+ 位若未训练，衰减外推 P(≥8)≈8% 不成立）。DStretch mask 移植本身是 v20_attn_paged.hip:395-418 tmask 位掩码骨架 + rad_block_dflash2.h :1697 `dc.block=head_spec+1`/o.trained_blk 的扩展，工程量 M。**结论：parked —— 等一个 trained depth ≥8 的 df2 头（重训或上游新容器），届时 P(≥8) 直接由本 ahist 诊断复测。**
 - **附带发现（上游 stats 瑕疵）**：block 驱动下 `depth shares [1:0.000 ... 7:1.000]` 的 hist 在 `block_depth_decide` :1930 `if (!estimated)` 分支才写 depth_of_，EMA-estimated 行读到旧值 → hist/dmax 在 estimated 路径不可信（本探针因此改用 so.accepted 直方）；`RADIANCE_DEBUG_CONC_LOG` 全缓冲问题同上。两处未修，仅记录。
 - **现场**：改动两文件已随 §512 提交 main；8099 生产已恢复（新 exe + LAW4_ADMIT=1，PID 23752 healthy 02:05:54）；poshist* 脚本与日志留 E:\software\radiance-qwen4。
+
+## 513. 2027-01-02 02:44 绗?11 杞?E4 = hc census锛坮ound11-eval-E4 浜旀锛夛細鐢熶骇 decode 鍏ㄨ蛋 rows=8 鑷傦紝43.1 us/call 鍧愬疄锛寀p_kernel 鏄敮涓€澶т欢锛沨c 绾跨淮鎸佸叧闂紙鏀剁泭 <3% 绾匡級
+
+**鍔ㄦ満**锛欵3 鐨?P-beta锛圫trata #69 鈶?hc L2/MALL 缂撳瓨 + 1x-NT WMMA锛岃瘎浼颁腑鍊?~1.2%锛夎 T6 census 闂镐綇
+锛堛€孴6 涓嶈窇锛屸憿 鐨?1.2% 鏄偓绌虹殑銆嶏級銆俆6 璁捐 = round11-eval-E4.md 浜旀锛歱er-launch 鎺㈤拡銆佽褰掍竴銆?.kd 鍗犵敤銆佸瓧鑺傚湴鏉裤€佸彛寰勮皟鍜岋紙21.6 / 68.4 / 24-104 us 涓夊彛寰勪簰鏂ョ殑鍘嗗彶璐︼級銆?
+**鎺㈤拡**锛堝垎鏀?exp/e4-hc-census-20270102锛宖c77fa2a锛屼笉杩?main锛夛細
+- `deploy/windows-launchers/probe/hc_census_probe.hip`锛氱洿鎺?`#include "r3dh_hc_read.hip"` 鍏ㄩ噺閾惧叆鐢熶骇
+  kernel锛堟瘮 body 鎷疯礉蹇犲疄锛夈€傚嚑浣?Qwen4 HC4 n2048 LR256 E4M3锛孒N=8192 S=16 sps=4 ns_eff(wide)=8銆?  缂栬瘧锛歚. win\env.ps1; hipcc --offload-arch=gfx1100 -O2 -std=c++17 -D_CRT_SECURE_NO_WARNINGS
+  -I libr3d -I abi -I include hc_census_probe.hip -o hc_census_probe.exe`銆?- `libr3d/r3dh_hc_read.hip` hcf_launch_lr 鍔?`RADIANCE_HC_TRACE=1` env 闂ㄤ竴琛?fprintf锛坮ows/band/BF/
+  n/lr/HN/S锛岄粯璁?off锛夆€斺€斿疄娴嬪嵆閲嶇紪 libr3d.dll 璧?8097銆?
+**event 璁℃椂锛坔ot锛?0 launch/event x 7 涓綅锛寀s锛?*锛?| 鑷?| normdec | down_gemv | down_dec1 | up_wide | up_kernel | triple |
+|---|---|---|---|---|---|---|
+| rows=1 | 9.73 | 7.12 | - | 9.03 | - | 27.70 |
+| rows=4 | 10.53 | 10.98 | - | 14.95 | - | 37.74 |
+| rows=8 | 9.77 | - | 10.67 | - | **22.70** | **38.85**锛堝垎浠跺拰 43.1锛?|
+| rows=16 | 9.72 | - | 11.82 | - | 24.22 | - |
+bytes/call锛歯ormdec 0.20 MB銆乨own 2.36 MB銆乽p 2.29 MB锛涘甫瀹藉湴鏉垮悎璁?5.5 us锛涘姞 3 launch锛埪?97 鐪熷疄
+op 鍦版澘 5.4-8.6锛? **floor 甯?21.7-31.3 us**銆侺2-cold 鑷傦紙96 MB memset 澶瑰甫锛塺ows=8 36.9-38.5 = hot鈥斺€?**Infinity Cache 鎶?4.65 MB 鏉冮噸鎺ヤ綇浜嗭紝鐢熶骇 L2 churn 鍋囪涓嶆垚绔?*銆?
+**census锛?097 鏂?exe + RADIANCE_HC_TRACE锛?K greedy 231 tok锛?*锛?`8|16 x2340銆?|2048 x90銆?6|2048 x80銆?|2048 x1` => **鐢熶骇 decode hc 鍏ㄨ蛋 rows=8 band=16**锛?law4 cap4 鍙檺 accepted 涓嶆敼 issued锛坈hain7 鍙?8 琛岋級锛?*dn_gemv/wide 鐨?rows<=4 鑷傜敓浜т粠涓嶈Е鍙?*銆?2340/231 = 10.1 call/token = **41.5 call/step**锛坱ok/step 4.13 鏃朵唬锛夈€?
+**鍙ｅ緞璋冨拰锛堜笁鍙ｅ緞涓€娆℃€х粨妗堬級**锛?- event rows=8 = 43.1 us x 41.5 = **1.79 ms/step = 11.4%@15.71** 鈥斺€?涓?搂266 鎺ㄥ 12.3%锛圓GENTS.md
+  hc_write_read 12.3% us/call 68锛夊湪 kernel 鏃堕棿涓婂惢鍚堬紱**68 us 鏄?profile-ops 姣?op 鍚屾 inflate**
+  锛坸2.4 宸茬煡绯绘暟锛屄?27銆宺outer us/call 琚斁澶?~50x銆嶅悓鏃忕梾鐞嗭級銆?- 搂281 鐨?21.6 us 鎺ㄥ = rows<=4 wide 鑷?27.7卤6锛?*褰撳勾閾炬繁 4 鏃舵垚绔?*锛宑hain7 鍚庤繃鏃躲€?- 搂134/搂136 鐨?24-104 us 绨囧樊 = profile inflate + 浜夌敤娣峰悎锛屼笉浣?kernel 闈躲€?
+**.kd 鍗犵敤瀹¤**锛?Rpass-analysis=kernel-resource-usage锛?env:TEMP\hcres.log锛夛細鐢熶骇涓?kernel
+**鍏?0 spill**锛泆pmix<...,16,true>锛?1282锛塚GPR 189 x512thr = 96768 > 65536 -> **鎭板ソ 1 block/CU**
+锛?4 WGP 鍙屾尝瑁呬笅 grid(1,16)+16 blocks鈥斺€旇璁″姝わ紝:2170 娉ㄩ噴銆宼wenty blocks a call, one a WGP銆嶏級锛?wide 涓?gemv 鑷?LDS 18-36 KB銆乂GPR 88-151锛屽潎鏃犳瑺璁㈤槄鐥呯悊銆?*鍗犵敤杞存棤闈躲€?*
+
+**鍒ゅ喅锛圱6 -> P-beta锛?*锛?1. hc 鐪熷疄鎴愭湰 **43.1 us/call锛堢敓浜ц褰掍竴鍚庯級**锛屽湪 floor 甯︿笂娌垮 ~8-17 us锛屽叏閮ㄩ泦涓湪
+   **up_kernel 22.7 us**锛坉own 10.7 + normdec 9.8 鍚勮创鑷繁鍦版澘锛泆pmix 鐨?W_up 2.29 MB 甯﹀鍙€?   2.6 us锛屽叾浣欐槸 1 block/CU 鐨勫欢杩熸毚闇诧級銆?2. 鍙洖鏀朵笂鐣?= (43.1-31.3) x 41.5 = **0.49 ms/step = 3.1%**锛屼箰瑙傜嚎锛浡?76 launch 杞翠笂鐣?0.3-1.8%銆?   Strata 鈶?璇勪及涓€?1.2% 閮藉湪 3% 闂ㄧ涔嬩笅鎴栬创绾裤€?3. **P-beta锛圠2/MALL 缂撳瓨 + 1x-NT WMMA 绉绘锛変笉鍋?*锛歶p_kernel 涓嶆槸甯﹀ bound锛坈old=hot 璇佹槑鏉冮噸椹?   cache锛夛紝NT hint 鏃犲璞★紱鍏舵垚鏈槸 1 block/CU 寤惰繜涓茶锛岀Щ妞嶄欢鏀逛笉鍔ㄨ繖涓粨鏋勩€?4. 涓€鏉＄湡姝ｇ殑閬楃暀缈绘璺紙鐧昏涓嶆帓鏈燂級锛氭妸 upmix 鏀规垚 2 block/CU 鍗婅鍒囧垎锛圴GPR <=127锛夛紝鎴?wide 鑷?   MR=8 鎵╄鈥斺€旈兘灞炰簬 搂376銆岄噸鍐欎笉鏄皟鍙傘€嶇被锛屾湡鏈?(0.49 ms) x 鎶樺崐 = 1.5%锛屼綆浜庣嚎銆?5. **hc 绾跨淮鎸佸叧闂紙搂375/搂376 鍒よ瘝 + 鏈?census 鏁板瓧鍖栵級锛汸-beta 褰掗浂锛孍3 鍓╀綑 = P-delta锛坉equant_wide/
+   prefill锛?.5% 涓€硷級涓?P-epsilon锛坉rafter 浠介瀹炴祴锛?*銆?
+**鐜板満**锛歮ain 84cdd0b9 鏈姩锛坱race 鍙湪 exp 鍒嗘敮锛夛紱libr3d.dll 宸查噸缂栧洖 main 鏃?trace 鐗堬紙02:43:08锛夛紱
+prod 8099 鎭㈠ **PID 13296 healthy锛?2:43:47锛孡AW4_ADMIT 绛惧悕鍦?stderr锛?*锛涙帰閽?`deploy\windows-launchers\probe\hc_census_probe.exe` 鐣?exp 鍒嗘敮涓嶅叆搴?exe銆?
