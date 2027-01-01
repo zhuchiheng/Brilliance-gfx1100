@@ -25286,3 +25286,46 @@ warm TTFT（每次起引擎的冷 prefill，非解码指标）：base r1 86.5 s 
 **局限**：det-check 只比贪心输出 token 的哈希（不含 logprobs），而且这两档 prompt 内容相同 → 不是对「chunk 内路由分组不变性」的直接单测（需控制某 expert 的 run 长 1–2 对 ≥3，现成探针/引擎没有构造）。§183 的旧门 hash E7E46DAD1DEA982B 在「有/无 !MAP」两臂相同 → 老门不敏感，「`!MAP` 的因果必要性」仍未独立证明（也不建议回退：它已随 0.4.4 在树内）。
 
 **判级**：**PASS（现役 build）**。无代码改动、无重启；prod 未受影响。建议不再排期 3-b（若将来要证因果，用合成 run 长对照的 kernel 级探针，属研究性工作）。
+
+
+## 503. 2027-01-01 11:00 候补池两探针：row-four 867 GB/s 复核 → 不复现；hc_read normdec 强制多 block（F15①）→ 拆块更慢，负
+
+**来源**：`docs/audit-rounds.md` 候补池（s3 §201 L11083；s2 F15）。`read_patterns.hip` 旧探针的存疑点：TPR=1 只有 384/768 warps 在干活、24MiB 可全进 96MiB Infinity Cache、各模式固定顺序串跑且只跑了一次（12-14 旧值 coalesced 818 / one-lane-row 553 / row-pair 519 / row-four 867 / row-eight 686 / row-sixteen 903）。
+
+### ① row-four 867 GB/s 复核
+
+- 旧 `read_patterns.exe` 复跑 4 次：coalesced **661 / 494 / 982 / 995**（极不稳）、one-lane ~563–584、row-pair 558–580、row-four 753/776/754、row-eight 747–769、row-sixteen 820–835。→ 「row-four > coalesced」只在 coalesced 低采样的那几把里出现。
+- 新独立探针 **`deploy/windows-launchers/probe/read_patterns2.hip`**：24MiB（12288 行）与 576MiB（294912 行）两档；每 rep 打乱 6 模式顺序；每 rep = 5 个事件样本（各 20 launch）的中位，共 5 rep，报 med 与 min–max。hipcc --offload-arch=gfx1100 -O2。
+
+| 模式 | 24MiB med (min–max) GB/s | 576MiB med (min–max) GB/s |
+|---|---|---|
+| coalesced | **1057** (979–1209) | **935** (930–935) |
+| one-lane-row | 607 | 697 |
+| row-pair | 575 | 847 |
+| row-four | 810 (780–853) | 889 (887–890) |
+| row-eight | 781 | 869 |
+| row-sixteen | 857 | 895 |
+
+- 结论：干净采样下 coalesced（1057/935）高于 row-four（810/889）→ 原「row-four 867 比 coalesced 818 还高」**不复现**，该线索撤回。row-four 相对 one-lane-row 仍 +33%（607→810 @24MiB）/+28%（697→889 @576MiB）→「多条交错行比单行好」方向仍成立，但**不能超过 coalesced**。
+- 判级：原线索 NEGATIVE（作废）。无源码改动。
+
+### ② hc_read normdec 强制多 block（F15 ①）
+
+- 代码：`libr3d/r3dh_hc_read.hip` `hcf_normdec_kernel_body`（L560–680）**1 block 一行**，blockDim = HC×256 = 1024（HC=4 条流 × 256 线程）；每行 N=2048（8 个 8 宽组）→ 规约 warp 内 `__shfl_xor` → `__shared__ red[HC][8]`/`ired[HC][HC][8]` 8 槽顺序和。rows=8 → 8 blocks ≈ 4.2% CU（§134）。F15 假设：强制 grid=rows×k + 块内并行度降，可以压降单 kernel 时间（§135/§136 归因 L2 / gemm 争用）。
+- 新独立探针 **`deploy/windows-launchers/probe/hc_normdec_probe.hip`**：原文复制 normdec body（`body_orig<HC,BF>`），另写 `hc_split_stats<HC,K>`（grid=rows×K，blockDim=HC×(256/K)，K=1/2/4/8；把各 warp 的 8 槽部分和写全局 `wsum[rows][HC][8]`）→ `hc_split_norm<HC>`（grid=rows，1024 线程，按原顺序 Σ8 槽求 sm，再走原归一/注入代码）。验证 sc/Nf/inj 与 base **逐位相同**（K=1/2/4/8 全 0 diff）。
+- 结果（rows=8, N=2048, HC=4, wadd=1.0, eps=1e-6；20 launch/event 样本中位，7 样本；两次独立运行）：
+
+| 变体 | 第一次 µs | 第二次 µs |
+|---|---|---|
+| base (grid=rows, 1024 thr) | 9.24 | 8.48 |
+| split k=1 (2 launches) | 14.01 (0.66×) | 12.04 |
+| split k=2 | 11.37 | 11.31 |
+| split k=4 | 11.30 | 11.66 |
+| split k=8 | 11.20 | 11.21 |
+| base again (at end) | 8.43 | 8.34 |
+
+- 结论：**拆块反而更慢**（~11–12 µs vs base ~8.4–9.2 µs，0.66–0.76×）→ F15 的「并行度」假说在 normdec 上不成立；normdec 本体仅 ~8–9 µs（§134 的 24–104 µs 是整个 hc_read op 的 profile 数，含 down/up 等其它 kernel）。F15 ②（把 hc_read 与 gemm_nt_q 错开 stream / 串行化干预）**未做**（要引擎级 stream 改写）。
+- 判级：**F15 ① 判负**；② 未测。
+
+**产物**：`deploy/windows-launchers/probe/read_patterns2.hip`、`deploy/windows-launchers/probe/hc_normdec_probe.hip`（exe 被 .gitignore，不入库）；可调用复跑。
+

@@ -50,8 +50,8 @@ probe-results **§489**（清单索引）与 **§490**（收口记录）。
 ## 候补池（成本极低，随批附送）
 
 §315 阶梯 v2 decode 档（s5 O1）；i8 WMMA NT=2/M=7（前置 profile §393 L22799：M=1 882 vs M=7 318 GB/s，s6 F-10）；
-row-four 867 GB/s 独立复核（§201 L11083，s3）；§320 M=4 行占比实测补账；`--adaptive-vram-mib` 启用（s5 O14）；
-hc_read 强制多 block + 错开 gemm 的离线干预（s2 F15）。
+~~row-four 867 GB/s 独立复核~~ **DONE 2027-01-01 11:00 → 不复现（§503）**：独立探针 read_patterns2（24MiB/576MiB 两档、5 rep×5 样本、模式乱序）coalesced 1057/935 > row-four 810/889 → 「row-four > coalesced」撤回（row-four > one-lane-row 仍成立 +33%/+28%）；§320 M=4 行占比实测补账；`--adaptive-vram-mib` 启用（s5 O14）；
+~~hc_read 强制多 block~~ **DONE 2027-01-01 11:00 → 判负（§503）**：normdec 拆成 stats(grid rows×K)+norm 两 kernel（K=1/2/4/8）逐位同结果但更慢 ~11–12 µs vs base 8.4–9.2 µs；**F15 ② 错开 gemm 干预未做**。
 
 ## 八种系统性失效模式（一句话版，全文 AUDIT-final §一）
 
