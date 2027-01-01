@@ -25426,3 +25426,31 @@ VRAM #8 = 22.62/22.55 GiB；Goitex 复测（帖 #4/#6）：c=1 549、c=4 714/797
 - 教训：两条臂共用同一个 stderr 文件名会丢失败臂证据 → run2 起 r2 臂用 `hwq1b.stderr.log` / `hwq-baseb.stderr.log` 独立名。
 
 **产物**：`E:\software\radiance-qwen4\hwq-ab.ps1`（BOM，4 臂 schedule）、`hwq-base-arm.bat` / `hwq1-arm.bat` / `hwq-baseb-arm.bat` / `hwq1b-arm.bat`、`qwen4-unc.hwq.yaml`、`hwq-ab.log`；日志存档 `E:\software\tmp-scratch\hwq-run1\`、`E:\software\tmp-scratch\hwq-run2\`；生成脚本 `E:\software\tmp-scratch\make_hwq.py`、`hwq_round2.py`。**状态**：prod 8099 已恢复 PID 58296（12:48:21 起）health `{"status":"ok","models":{"qwen4-unc":"resident"}}`；无源码改动（git main 212dfa5a，无新分支）。
+
+## 508. 2027-01-01 22:50 第 11 轮外部扫描归口（文档轮，零代码）→ 7 lane 全回收，8 个 Tier-1 候选
+
+用户令（2027-01-01）「开启新一轮 github 重点仓库扫描，和社区扫描。寻找新优化方案」。7 scout 子代理并行
+（upstream / kernels / spec / attn-hc / platform / community / papers），共享 brief = `E:\software\docs\round11-brief.md`
+（本机事实含 §497/§500/§504/§505/§507 地板 + law4/min-match-8 已落地 + caldera 已内化；判级 ≥3% 线；黑名单）。
+各 lane 全文 `E:\software\docs\intel-round11-<lane>.md`，归口 = `E:\software\docs\intel-round11-summary.md`。
+
+**Tier-1（按证据强度×落点贴合）**：
+1. **Strata-rdna3 PR #69**（merged 12-31，同卡同模型同 drafter 家族、100% bit-exact、+9.85%/+10.28%）= 七子系统机制与我方 profile 四大份额逐一对应（own_dispatch / GDN 单 barrier+QSA 换序 / hc 缓存 / DF2 融合 / MoE NT+占用 / dequant_wide+hipBLASLt N=2048）。拆 env-gated 探针分批移植，优先级 moe NT/占用 > hc > GDN+QSA > dequant_wide。**移植(M×L 分批)**。
+2. **lcz 4387**（双 7900 XTX，与我们**同一份 `r3dh_moe_gemm_iqr.hip`**）：xrow/xsr 迁 LDS + kMapTiles→16（0 spill）+ NT=12 + s_tr 复用 s_red（LDS −78%），prefill 331→2866。**P4 从「查因」升级为「对读补丁」**。判级 A。
+3. **KyokoTanaami/Universal-Qwen4-35B-A3B-DFlash2**（HF，12-26，Apache-2.0）= P5 闭环：EAL_T8 3.09 vs Dari 2.80（+10.4%，6/6 域），tap [19,23,27,31,35] 确认，safetensors→`rad-convert --replace-draft` 兼容（tokspur 先例）。**移植(S)**，门限 acc≥45% 且 ≥225 tok/s；风险=跨血统分布匹配（incoai −2.7pp 教训）。
+4. **DStretch（arXiv 2612.47706）**：training-free mask 把 block drafter draft 7→14，acc +9.6–16%、native prefix 不变=纯增量；本轮唯一直接命中「acc 最大杠杆」的零权重改动。**移植(M)**。
+5. **FlyDSL PR #1404**（gfx1100 bf16 MoE）= P4 的设计答案：expert-padded tile（tile 不跨 expert）+ `tile_m_for` 按 rows/expert 选 tile 高 + ≤2 行寄存器 GEMV 短路径；W7900 decode 1.28×。**移植(M)**；run 直方图本体仍需本机 dump `off[]`。
+6. **P3 hc census**（attn-hc C1）：68 µs/call 是 profile-ops 口径（×2.4 膨胀），ms/step 推导仅 **21.6 µs/call**、地板 21–31 µs →「6–7× 差距」可能大半是口径伪影。五步 census + 预写判据（down+upmix ≥40 µs 且欠订阅证实 ⇒ 重判移植；否则 hc 线终局关闭）。**probe（0.5–1 天）**。
+7. **lcz 4345 Basalt-ROCm**（同模型 Qwen4-35B-A3B）：NVFP4 原生 f16 WMMA prefill 2.58×、gdn_rec 软模拟→WMMA 1212→50ms、91KB round3 补丁在手；正对 prefill 反量化 VALU 病根。只移植 kernel 手法。判级 A（第二波）。
+8. **lcz 4390**（radiance 2.14.0 单卡）：host 侧三修（ct_poll 自旋抢核 / arena 归还冷却 2s→50ms / 关 expert prefetch −6.2% 负结果），87K decode +45.8%；对 CPU 串行 2–3 ms/step 痛点。判级 A（先 diff 我方树）。
+
+**Tier-2 / watch（摘要）**：staggered-K GEMV（devcommunity #11343，§500 黑名单未覆盖的正交杠杆，B+）；
+llama.cpp #36323（J=1 MMVQ 96/64 线程，m=2048,k=512 恰我方 down 几何）；DSparse/LEND（drafter 远-context 读取，二选一）；
+rocm-systems 信号系列（RetiringSignalTracker，仅 nightly，10.3 GA 复评）；loom PLE type147（待核我方 GGUF 是否带 PLE 表）；
+vLLM #69877 / Tree-16 convergence / SoloKV / #34997 / Pyroclast gemm_roles / ponzles drafter 量化 / Strata #12891 / MXpand / BaseQuant / ReCast / C3P / HyBridge。
+
+**第 10 轮遗留队列全部闭环**：P3→census 设计（6）；P4→FlyDSL+lcz4387（2/5，直方图仍需本机 dump）；P5→KyokoTanaami 升级移植(S)（3）；
+Codeberg StillDeadcode#719→关闭（账号整站 404，Lemmy 引文还原）；ubunatic/lmcoder→N-A（Go 工具链）；vLLM #69877→已读全文；loom v1.0.1→深读完成。
+
+**状态**：文档轮，无源码改动、无分支、prod 8099 未动。下一步候选（lead 优先级）= ① lcz4387 补丁对读 + `off[]` 直方图（P4 闭环）
+② KyokoTanaami A/B（半天）③ Strata#69 拆 moe NT/占用探针 ④ P3 census ⑤ DStretch mask A/B。

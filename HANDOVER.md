@@ -12,7 +12,9 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2027-01-01 12:55，§481–§507 后）
+## 0. 当前接手点（2027-01-01 22:50，§481–§508 后）
+
+**§508（2027-01-01 22:50）第 11 轮外部扫描归口（文档轮，零代码）→ 7 lane 全回收，8 个 Tier-1 候选**：共享 brief `docs/round11-brief.md`，各 lane 全文 `E:\software\docs\intel-round11-<lane>.md`，归口 `E:\software\docs\intel-round11-summary.md`。Tier-1：① Strata-rdna3 #69（同卡同模型 bit-exact 七子系统包，+9.85%/+10.28%，拆 env-gated 探针分批移植，优先级 moe NT/占用 > hc > GDN+QSA > dequant_wide）② lcz 4387（同一份 `r3dh_moe_gemm_iqr.hip`：xrow/xsr 迁 LDS + kMapTiles=16 + NT=12 + 0 spill → **P4 升级为对读补丁**）③ KyokoTanaami Universal-DFlash2（P5 闭环，EAL +10.4% 6/6 域，`rad-convert --replace-draft` 兼容，移植(S)，门限 acc≥45% 且 ≥225 tok/s）④ DStretch 2612.47706（training-free mask draft 7→14，acc +9.6–16% 纯增量）⑤ FlyDSL #1404（P4 设计答案：expert-padded tile + ≤2 行寄存器 GEMV 短路径）⑥ P3 hc census（68µs 是 profile-ops 口径，ms/step 推导仅 21.6µs vs 地板 21–31µs → 可能口径伪影；预写判据）⑦ lcz 4345 Basalt-ROCm（同模型，NVFP4 f16 WMMA，第二波）⑧ lcz 4390（radiance 2.14.0 host 侧三修，87K decode +45.8%）。第 10 轮遗留队列全闭环（P3/P4/P5/Codeberg×2/vLLM#69877/loom）。详 §508。**下一步候选（lead 优先级）= ① lcz4387 补丁对读 + `off[]` 直方图（P4 闭环）② KyokoTanaami A/B（半天）③ Strata#69 拆 moe NT/占用探针 ④ P3 census ⑤ DStretch mask A/B。**
 
 **§507（2027-01-01 12:55）§506 零代码候选 `GPU_MAX_HW_QUEUES=1` 400K 两轮镜像 A/B → INCONCLUSIVE（0.992 / 1.005，0/2 胜）→ 不采纳，生产不变**：同 binary（main 212dfa5a）/同 yaml（prod 副本 + port 8097 + checkpoint-slots auto），唯一差别 = 臂 bat `set GPU_MAX_HW_QUEUES=1`。r1-base 259.5 → r1-hwq1 257.3（0.992），r2-hwq1 259.9 vs r2-base 258.7（1.005）；每发 signature 完全相同（draft_n 154/acc_n 101、tok/step 4.13、acc 65.6%）→ 只改队列分配不改 decode 数值；未过 3% 门、0/2 胜，候选关闭。签名：stderr L4 `GPU_MAX_HW_QUEUES=1` vs `(unset)` 每臂已验。前一轮 r1-hwq1 在 warm prefill 处 HTTP 500（stderr 被后一臂同名覆盖丢失；r1 缺臂 N/A）；同段 host 内存紧（7.9–8.9 GiB）时还碰过一次 400K prefill OOM（§501 同款，换 checkpoint-slots auto 后可起）。产物 E:\software\radiance-qwen4\hwq-ab.ps1 + hwq*-arm.bat + qwen4-unc.hwq.yaml；存档 E:\software\tmp-scratch\hwq-run1\、hwq-run2\。prod 8099 已恢复 PID 58296（12:48:21 起）health ok；无源码改动、无新分支。详 §507。**
 
