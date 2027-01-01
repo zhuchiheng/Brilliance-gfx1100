@@ -1,4 +1,4 @@
-# caldera → radiance 移植候选 triage（2027-01-01，进行中）
+# caldera → radiance 移植候选 triage（2027-01-01，完结）
 
 目标：9 项候选逐个用**最小系统试验**定去留，不跑 400K E2E；通过者才落地，落地后才做 400K E2E 确认。
 来源：memory `mem_20270101_cc1376407cc5` / caldera-port-scan workflow；`E:\video\caldera-port.md`（11 万+，勿整读）。
@@ -13,7 +13,7 @@
 | 6 | expert profile（Q2/Q3 混装省 VRAM） | 4–7 GiB → 0 tok/s | 容量纯算术 | **不适用：专家 100% 驻留，无冷尾；只买 VRAM** |
 | 7 | solo window 路径（无 segment/padding，单请求专用） | 0.4–0.8 ms/窗 | host profile（scheduler/batch/sampler 占总 1/6） | **不过 triage（「4.3 ms host 侧」无证据：host-site op 只 embed 0.4%）** |
 | 8 | DraftCumAdapt（每 token 接受率自适应 depth） | ? | 8K 语料生成环 A/B | **不移植：radiance 已有 `--draft-min-accept` + `draft-depth adaptive`** |
-| 9 | suffix drafter 增强（dflash2） | ? | 同 #8 | **初筛过：suffix 贡献 25.3% 已接受 draft（1828/7217）；增强待试** |
+| 9 | suffix drafter 增强（dflash2） | ? | 同 #8 | **落地 knob：min-match 8（+0.5–1%）；代码移植不做（索引要重写）；400K E2E 确认 suffix 正常** |
 
 ## T3 startup warm — 通过 triage（8K）
 
@@ -244,3 +244,15 @@ min-match 6 均值 149.17 tok/s，8 均值 158.33（+6%，n=2）；v1 两次的 
 生产保持 `draft-suffix-min-match: 8`，已重启恢复（PID 26056，health ok，21:53）。
 脚本/日志：`E:\rt1\ladder\t9-sweep\e2e400k-mm6-v1.json` … `e2e400k-mm8-v2.json`；`E:\rt1\ladder\t9-400k-run.py`；
 `mk400k-variants.py`、`tailcheck.py`。
+
+
+## 最终 400K E2E 确认（T3 + T9 落地后，2027-01-01 21:36 / 21:43–21:56）
+
+生产 8099（start bat 已含 T3 startup warm 与 `draft-suffix-min-match: 8`），`tokens2-399000.txt` = 405434 ids，
+`max_tokens 64, temperature 0, ignore_eos, reasoning_effort none`：
+**prompt_ms 66547.7（6092 tok/s prefill）、ttft 66590.5、predicted 106.68 tok/s（590.5 ms）、
+draft_n 120 / accepted 35（29.2%）/ draft_steps 30 → 19.7 ms/step、wall 67.3 s**；
+/metrics delta：suffix_steps 0（该 prompt 尾 8-gram 0 命中，见上）、engine_steps_decode 30、draft_tokens 120 / accepted 35。
+T3 warm 的 E2E 口径：restart 后 8K 首请求 prompt_ms 1245（冷 2368）→ 已确认；400K 大 prompt 本身 ~66 s，
+全部 prefill（warm 的 8K/64K 证据按上面 T3 的 A/B）；本次 400K 请求只作落地后 smoke，不与未落地基线 A/B。
+去掉 post 的 400K 重复尾 prompt 上 suffix 4–6 steps / 28–42 rows / 10–32 accepted 已实测（见上「T9 — 400K E2E 确认」）。
