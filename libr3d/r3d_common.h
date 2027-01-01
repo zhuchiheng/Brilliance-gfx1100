@@ -252,10 +252,12 @@ __device__ __forceinline__ v16short wmma_bf16acc(const v16short& a, const v16sho
 
 /* ================================================================== the geometry constants
  *
- * A gfx11 GPU's wave slots: a CU has 4 SIMDs and a SIMD holds 16 wave32s, so 64 slots a CU. HIP's
- * multiProcessorCount reports CUs on gfx11 (WGPs on gfx12, hence libr4d's different constant). A
- * grid with more than 64 * multiProcessorCount waves runs its tail waves only after others retire,
- * so for a one-wave row-per-block kernel that row count is a performance cliff.
+ * A gfx11 WGP's wave slots: the WGP has 4 SIMD32 and a SIMD32 holds 16 wave32s, so 64 slots a WGP
+ * (32 a CU). HIP's multiProcessorCount reports WGP-level units on gfx11 (48 on a 96-CU 7900 XTX
+ * with maxThreadsPerMultiProcessor 2048 = 64 wave32; docs/probe-results.md §504 measured 192
+ * blocks of 1024 threads in one round). A grid with more than 64 * multiProcessorCount waves
+ * runs its tail waves only after others retire, so for a one-wave row-per-block kernel that row
+ * count is a performance cliff.
  *
  * Host only: HIP declares no device-side hipGetDevice or hipDeviceGetAttribute. */
 static inline int wave_slot_count() {

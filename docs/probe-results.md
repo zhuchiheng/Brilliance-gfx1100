@@ -20812,7 +20812,7 @@ rebuild-verify.log。用户指令原话：停+编+起应全在一个脚本。踩
 
 ### 八、收口含义
 
-三条 kernel 线（moe/launch/prefill）+ drafter + 四引擎生态 = **软件面到头**。生产 2.12+66d77f6 无回退。剩余杠杆全在硬件（第二张卡 TP2 / +32GB RAM 的 u2·u3 档 / 认 225）与选料（§264 语料带、ngram 任务侧）。
+三条 kernel 线（moe/launch/prefill）+ drafter + 四引擎生态 = **软件面到头**。生产 2.12+66d77f6 无回退。剩余杠杆全在硬件（第二张卡 ~~TP2~~→**pool 模式**（每卡全专家副本、保 DFlash2，§506 更正） / +32GB RAM 的 u2·u3 档 / 认 225）与选料（§264 语料带、ngram 任务侧）。
 ---
 
 ## 343. fragW2 fix 落地 + 三门验证 + Tier-0 三探针定案（2026-12-23 晚）
@@ -25359,3 +25359,45 @@ warm TTFT（每次起引擎的冷 prefill，非解码指标）：base r1 86.5 s 
 - **正确性**：ROCm/llvm-project#5318（2026-11-08 开，open）是 gfx11 VOPD interlock hazard 修复（llvm/llvm-project#220348 2026-09-15 合入，#225880 收窄到 gfx11.0/11.5）的 backport 请求；它说 ROCm 随带编译器（含 10.1.0 的 AMD clang 24.0.0git）没有这个修复，gfx1100 上可静默出错误结果。本机 clang.exe 里查不到 hazard feature 串 → 按未修对待。**现工具链开 VOPD 不安全。**
 - **decode 预期收益小**：§337-Q2 实测发射 ~52G instr/s = 单发射屋顶 442G/s（96 CU×2 SIMD32×2.3GHz）的 12%，dot 路 ~99G/s = 22% → decode 是延迟/gather 受限，不是发射墙。§488 的 `moe_vopd.s`：410,978 指令行、v_dual 28,779 行 → 静态最多省 ~7% 指令字（2×28,779/410,978）；动态占比没测。round-10 情报也因反量化串行依赖把 VOPD 标 N-A。
 - **判**：能开（有开关）；现在不建议开（编译器 hazard 未修 + 构建不可重复）。要实测收益需先换带 #220348/#225880 的 LLVM 24（或自己打补丁）再 det-check + 400K exp29 A/B；预计 ≤ 1–3% 量级（未必过 3% 门）。未重编、未停 prod（PID 63200 healthy）。
+
+## 506. 2027-01-01 12:10 外帖核查：lcz topic 4367「双 RX 7900 XTX 跑 Qwen4-35B-A3B 冲到 576 tok/s（4 并发/256K）」——五条经验对到 gfx1100 仓；§342「第二张卡 TP2」更正为 **pool 模式**
+
+用户 m21391 给帖：https://lcz.me/topic/4367/1（enigma，2026-12-31 09:44，11 帖）。同模型 Qwen4-35B-A3B、同卡 gfx1100，但**不同引擎**：`dardeaw/basalt-rocm`（RDNA4 手搓 ROCm 移植，热路径用 gfx12 专属 fp8/WMMA 内建，不能直接编 gfx1100）+ `yassinsolim/caldera`（RDNA3 底座，commit `b704b7a`）。模型 = `jesdga/Qwen4-35B-A3B-Basalt / Qwen4-35B-A3B-NVFP4.basalt`（GPTQ 误差反馈校准 NVFP4，内置 DFlash2 + MTP；KLD 0.0144 / top1 97.63%），**与我们的 IQ4R-V4 量化不同**。环境 2×7900 XTX + Ryzen 9 5950X + 125 GiB RAM + ROCm 7.2.3；4 道独立 Python 编程题、每路 ~6.9K 唯一上下文、temp=0、reasoning none。
+
+### 一、原帖成绩（4 并发 / 256K）
+
+| # | 配置 | c=1 decode | c=4 聚合 | c=4@6.9K 含 PP | 每卡专家 |
+|---|---|---:|---:|---:|---|
+| #1 | split 基线 128K（kv=int8, k=32, MTP dl≈2.2） | 120.6 | 230.9 | 112.9 (9.07s) | 跨卡分片 |
+| #2 | #1 + GPU_MAX_HW_QUEUES=1 | 113.3 | 233.1 | 117.3 (8.73s) | 分片 |
+| #3 | #2 + kCommitBlocks=192 | 117.4 | 233.2 | 115.0 (8.91s) | 分片 |
+| #4 | peer + DFlash2（kv=int8） | 295.0 | 109.7（溢出） | 61.9 (16.54s) | GPU0 缺槽 |
+| #5 | pool(2×2)+Q=1+k=192，kv=nvfp4 128K | 279.1 | 582.3（均 160.0） | 206.9 (4.95s) | 10,240/10,240 |
+| #6 | #5 + CALDERA_SINGLE_STREAM=1 | 276.6 | 533.4 | 207.8 (4.93s) | 10,240/10,240 |
+| #7 | #5 256K 纯显存 KV | 266.5 | 532.5（−8.5%） | — | 9,800/10,240 |
+| #8 | #5 + 256K + --kv-resident 131072 | **302.0** | **576.0**（均 165.7） | **205.5 (4.98s)** | 10,240/10,240 |
+
+VRAM #8 = 22.62/22.55 GiB；Goitex 复测（帖 #4/#6）：c=1 549、c=4 714/797、c=1@256K 327/386、c=4@256K 整窗 110.7 s。
+
+### 二、帖子的五条经验，逐条对到我们仓
+
+1. **kCommitBlocks 没按 AMD CU 数缩放**（他们 +14.3%）：caldera `src/models/qwen4exp/decode/verify/common.hpp:65` 硬编码 `constexpr int kCommitBlocks = 32;`，在 96 CU 上 2/3 空转；dardeaw 的 RX 9070（56 CU）改 224（=56×4）后 gdn_commit_layers_dyn_kernel 67.3→30.3 ms；XTX 改 192 → 1 路掉速 33–35 tok/s 的抖动消失、4 路稳 61–63 tok/s、平均 decode +14.3%。
+   → 我们**没有这个硬编码**：热 decode kernel 的 grid 都按 work 定——`libr3d/r3dh_gdn_recurrent_update.hip:135` `dim3 grid(N, H, vs)`；`libr3d/r3dh_moe_gemm_iqr.hip:628-650` `dim3(g.gx, g.N/(16u*rtb_*tpw_))`；gemm i8 rows 按 row-tile。全仓 grep 无 kCommitBlocks/gdn_commit_layers_dyn。
+2. **GPU_MAX_HW_QUEUES=1**（零代码）：ROCm 多硬件队列偶尔 300–450 ms 抖动；dardeaw 设 1 + 低优先级 copy 流后 16K prefill 6,717→7,591 tok/s；Caldera 上只设 =1 得 c=4@6.9K +3.9%（112.9→117.3）。**我们 prod 没设**：`E:\software\radiance-qwen4\start-radiance-qwen4.bat` 无此 set；只有 `libr3d/r3d_selftest.cpp:16941` 在 selftest 里设 16。→ 已立项 §507 A/B（单流 decode 的 EV 比他们 4 并发低，但免费）。
+3. **单流 hipGraph（flags=0）**：basalt-rocm 侧流收拢 → verify wait for rings 36.6→10.0 ms/round、单流 TG 2.83×；**在 Caldera pool 上没用**（#6 533.4 < #5 582.3；pool 已 flags=0 + 全专家常驻 + Q=1）。→ 印证我们 C1 关闭（§286：graph replay 每 pass 上限 4.2 µs、graph floor 1.23 µs ≈ launch floor 1.30 µs；§342 二）。我们 `core/runtime/ctx.cpp:99` 主 stream 单条，无侧流收拢空间。
+4. **WGP vs CU 陷阱**：RX 9070 报 28（实 56 CU）、7900 XTX 报 48（实 96 CU）→ 按 `mpc * k` 算 grid 的 kernel 常只跑一半。→ 我们 §504 实测一致（48=WGP）；引擎 `core/device/hip.cpp:217 out->n_cu = p.multiProcessorCount` 把 48 当 WGP 数用：`core/runtime/ctx.cpp:84 wgp_count_ = props.n_cu`，`abi/rad_abi.h:143` 注记「HIP multiProcessorCount on RDNA」。**`libr3d/r3d_common.h:256` 原注释写「multiProcessorCount reports CUs on gfx11 (WGPs on gfx12)」是错的 → 已改为「multiProcessorCount 在 gfx11 报 WGP 级单位（48 = WGP）；一个 WGP 有 4 SIMD32、每 SIMD32 16 个 wave32 槽 = 64 槽/WGP（32/CU），64×mpc=3072 的总槽数不变」**（`wave_slot_count()`=64×mpc 全仓无调用方 → 潜在债，非活 bug；`r3d_rmsnorm_had_quant_i8g.hip:290` 注释已正确写 48=WGP；`r3d_gemm_mxfp4a8.hip:552` 的 s_cus 只用于 `four` 阈值，不是 grid 大小）。`r3dh_attn_rel.hip:1810-1846` 的 rel_decode_splits/rel_verify_splits 用 `a->wgp_count` × `kRelBlocksPerWgp`，语义按 WGP 计，一致。
+5. **ROCm 7.2 驱动 bug 清单**：VMM remap 后脏 TLB（20 次 3 次算错）、`hipMemSetAccess` 非零偏移 partial tail 报 InvalidValue、跨两个 VMM mapping 边界拷贝/fill 报错。→ 我们 Windows brt-hip 路径，不沾；留档。
+
+### 三、机制判读（接 §342/§503/§504 的「延迟/gather 受限」）
+
+- 帖子**没有给延迟/gather 新杠杆**：它的提速来自 CU-fill（kCommitBlocks）与队列抖动（HW_QUEUES）——这两样不是我们瓶颈（grid 按 work 定；decode 单流）。
+- 他们能靠填 CU 提速 = 跑到 4 并发（有效 M 更大）；我们 M=1 单流下每 token 的 work 太小填不满 96 CU —— 解法仍是 §342 Q5「moe 的均摊杠杆在接受率不在 kernel」：加大 M（接受率 / 多序列 / plasm b8 对表 §392）。
+- 互相印证的收口：单流 graph 在专家常驻时不提速（我们 C1 关闭）；kv-resident 131072 释放 1.39 GiB/卡 → 重新 100% 装满专家（= 我们 §260「KV 全驻留 + embedding→ram 腾 970 MiB」）；256K 纯显存 KV 挤掉 440 专家 → −8.5%（= 我们 VRAM 墙）。
+
+### 四、硬件杠杆更正：第二张卡 = **pool 模式**（保 DFlash2），不是 TP2
+
+§342 八、收口含义那句「第二张卡 TP2」已就地加注更正。依据（帖 #4/#5/#8）：
+- `split` 模式**禁用 DFlash2**，退回 MTP（dl≈2.2 vs DFlash2 的 6–7+）→ #1 c=4 230.9；
+- `peer` + kv=int8 4 并发把 GPU0 专家挤出槽 → 跨 PCIe 换专家 → 109.7；
+- **`pool(2×2)` 每卡独立装下 100% 全部 10,240 专家 + DFlash2 + 2 路 KV、零跨卡通信 → 582.3**；256K 再加 `--kv-resident 131072` 才 576.0。
+⇒ 我们 hardware lever 从「第二张卡 TP2」改为「**第二张卡 pool 模式**（每卡全专家副本、分流并发、保 DFlash2；TP/split 会丢 DFlash2）」。我们单卡 400K 最接近的对照 = 多序列 A 线（§399：8 路 decode 聚合 ~1114 vs t4072 1598）。

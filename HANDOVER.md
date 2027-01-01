@@ -12,7 +12,7 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2027-01-01 11:00，§481–§503 后）
+## 0. 当前接手点（2027-01-01 12:15，§481–§506 后）
 
 **§489/§490（2026-12-31 22:55）全档审计收口：§1–§488 逐节 8 段并行审计完成，台账 + AUDIT-final.md 在 `docs/audit-2026-12/`，可疑度排序清单的开工入口 = `docs/audit-rounds.md`（三批：文档→起服务→改代码，均已写死最小协议）（已入库）**。八种系统性失效模式（AUDIT-final §一）。**下一轮从 AUDIT-final §二 的 16 条 P0 队列开工**：第 1 批零风险（§441–§456 加 E2 build 归属注记、历史「1–5% 噪声内」判负跑形态过滤器降级 UNVERIFIED、§三 8 条判词改写）；第 2 批起服务（**tree9 400K 同 nonce 双发可重复性**——tree9 一切数字的存在前提 1 h、`--thinking-temperature` 原生未测 30 min、⛔C11 开工前 launch-floor 门后复测；~~c6 复测~~已被 §458 干净 build 证伪 0.893×/0-4，第 0 层复审抓到，不再排期）；第 3 批改代码（**lawless 准入长度门**——§459 law4 +3.2~5.5% 从未被实测否掉，§460 L24408「不能用上下文长度」是一句未测 desk 断言，§461 测的生成中 latch 是另一物且其机制反而支持准入期门）。新判级一律按「判负三问 + 验证四步（400K 为第 4 步）+ 生效签名」执行（§346 no-op 签名、§436 det-check 对 mask 零鉴别力教训）。
 **§491（2026-12-31 23:20）审计第 1 批纯文档项：1-f / 1-c / 1-b 已落**：1-f = §453/§454/§457 头部加「c6 正向已被 §458 干净 build 证伪（206.1 vs 230.7 = 0.893×，轮胜 0/4）」前向注记（§454 标题从 §453 行尾拆出）；1-c = §三 8 组判词就地改 UNVERIFIED-CLOSED（§213 / §299 C9 / §374 / §293 D09 / §四十 / §460 / §146 / §166 / §358→§386→§388）；1-b = 历史「噪声内」61 行 / 48 节分类（`docs/audit-2026-12/batch1-noiseband.md`）→ **B 25 行 / 20 节节头加 ⚠️ UNVERIFIED-CLOSED**（12-14 双峰期无逐 run 形态数据），C 18 行原判保留，A 17 行不适用。**第 1 批剩 1-d（跨段冲突裁决落地）、1-e（AGENTS.md 铁律负二叙事改写）**；§492（23:25）：1-d 冲突裁决 8 处节头注 + AGENTS.md 铁律零/负二改写落地 → **第 1 批 6 项（1-a…1-f）全 DONE，下一站第 2 批起服务（先 tree9 400K 同 nonce 双发可重复性）**。**
@@ -30,6 +30,12 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 **§502（2027-01-01 10:55）第 3 批 3-b：prefix-cache KV 精确性单臂复测 → PASS（现役 build）**：prod 8099（main 0fbe7529，PID 63580，未重启未改配置）上跑 `det-check.ps1` 双臂（fixed 同 prompt 3 发：run1 冷、runs2–3 命中 cache；nonce 全冷）。8K/800：fixed 3/3 同 hash **782BD37FD282D7C7**（官方门禁，3821 字符），r2/r3 prompt_n 3995/cache_n 4096；nonce 3/3 同 hash。33K/64：fixed 3/3 同 **C7E63EC7C37E381C**（293 字符），r2/r3 prompt_n 2295/cache_n 30720；nonce 3/3 同 hash。→ 现役 build（含 !MAP）prefix-cache 还原后逐位复现冷跑，未见缺陷。局限：只比贪心输出哈希、两档同文案 → 不是 chunk 路由分组不变性的直接单测；§183 老门对 !MAP 不敏感 → 因果必要性仍未独立证明。日志 `tmp-scratch\3b-det-check-1050.log`、`3b-det-check-33k.log`。无代码改动、无重启。
 
 **§503（2027-01-01 11:00）候补池两探针：① row-four 867 GB/s 复核 → 不复现**（新探针 read_patterns2：24MiB/576MiB、5 rep×5 样本、模式乱序；coalesced 1057/935 > row-four 810/889，原「row-four>coalesced」撤回；row-four>one-lane-row 仍 +33%/+28%）；**② hc_read normdec 强制多 block（s2 F15①）→ 判负；② 离线并发干涉 +59% 但引擎 decode 同 stream 串行 → N/A，F15 收口**（新探针 hc_normdec_probe：normdec 拆成 stats(grid rows×K)+norm 两 kernel，K=1/2/4/8 输出逐位相同但 11–12 µs vs base 8.4–9.2 µs；HC_GEMM_LIB + r3dh_rad_gemm_i8a8_m16 M=8 N=12288 K=2048 在第二 stream 忙时 hc 9.76→15.51 µs；ctx.cpp:99 主 stream 单条，qwen4 lane1 只用于 prefill 流水）。两 probe .hip 在 deploy/windows-launchers/probe/（未入库的 exe 忽略）。
+
+**§506（2027-01-01 12:10）外帖核查 lcz topic 4367「双 7900 XTX 4 并发/256K 576 tok/s」→ 帖子的提速来自 CU-fill（kCommitBlocks 硬编码 32→192）与队列抖动（GPU_MAX_HW_QUEUES=1），这两样本仓都没有对应物（热解码 grid 按 work 定、decode 单流）；**§342「第二张卡 TP2」已就地更正为「第二张卡 pool 模式」（保 DFlash2）**；`libr3d/r3d_common.h:256` 的 WGP/CU 错注释已改。详 §506。**
+
+**§505（2027-01-01 11:52）VOPD 双发射（2）：编译开关默认关（clang≥24 且未设 RAD_HIP_VOPD_REPEATABLE → `-mllvm=-amdgpu-enable-vopd=false`；CMakeCache `RAD_HIP_VOPD_REPEATABLE:BOOL=OFF`）；为什么默认关 = LLVM 24 VOPD 配对 pass 缓存 bug（配对随堆地址变、两次编译 .text 不同，只有打补丁的 Docker LLVM 才确定）；ROCm/llvm-project#5318（open）= gfx11 VOPD interlock hazard backport 请求，llvm/llvm-project#220348（已合入）/ #225880（收窄 gfx11）本机 clang 24.0.0git（ROCm/llvm-project bdc35841, 10-13）没含 → 按未修对待；decode 预期 ≤1–3%（§337-Q2 发射 12% 屋顶，延迟/gather 受限；§488 moe_vopd.s v_dual 28,779 行 / 410,978 指令行 = 静态 ~7%）→ **现在不建议开；要实测须换带修复的 LLVM 24 + det-check + 400K A/B**。未重编未停 prod。**
+
+**§504（2027-01-01 11:40）CU 数 48 vs 96 与 VOPD（1）：HIP multiProcessorCount=48 = WGP（实测并发 192×1024 线程 = 96 CU），HIP 报的 48 是 WGP 数（WGP=2 CU），96 CU / 6144 SP 正确；引擎默认无 `v_dual_`（moe_base.s 0 条，moe_vopd.s 28,779 条）；发射率 52G/s = 442G/s 屋顶的 12%，不是发射墙。**
 
 **§501（2027-01-01 10:50）第 3 批 3-e：DFlash2 时代投机参数重算（ngram8 / hm4 / hmax7，400K 两轮镜像 A/B）→ 未过采纳门：hm4 REJECT（0.856/0.846）；ngram8 INCONCLUSIVE（1.041/1.006）；hmax7 INCONCLUSIVE（1.001/1.008，且签名与 base 逐发相同 = no-op）；词表裁剪 N-A 未做**：`3e-ab.ps1`（prod yaml 副本 8097；vision-tower-placement vram、checkpoint-slots auto；exp29 400K pinned tail-1200 gen128×5；r1 base→ngram8→hm4→hmax7，r2 逆序）。hm4 = draft-hybrid-match 8→4：draft_n 154→181、acc 65.6→53.0% → 0.856/0.846 REJECT（默认 8 保持）。ngram8 = spec-ngram-max 4→8：272.7 / 263.3 vs base 262.0 / 261.6 → 1.041/1.006，r1 过线 r2 未过 → INCONCLUSIVE。hmax7 = draft-hybrid-max 0→7：262.3 / 263.7 → 1.001/1.008、签名完全相同 → no-op INCONCLUSIVE（默认 0）。词表裁剪：DFlash2 头是另一颗（n_vocab 131072 / n_embd 2048）、需 vocab_map+抽行+topk 反查三处新结构、无本代数据 → N-A。首轮 10:14–10:25 四臂 warm prefill 全 OOM（host 只剩 6.2–7.2 GiB）→ 4 份 yaml 的 vision-tower-placement ram→vram 后 10:28 重跑 8 臂全过；prod 8099 已恢复（10:43:42，PID 63580 health ok）。无源码改动、无分支。
 
@@ -216,6 +222,7 @@ B 线唯一没解释的桶 = §342「其余 23s@43%」；C 线 = C1 soak / C2 ho
 
 - **卡**：RX 7900 XTX 24 GiB over **USB4**（实测有效带宽 3.86 GB/s，墙在 dock 的 ASM246x 桥）。
   Host RAM 28 GB（生产引擎 RSS ~26.9 GiB）。CPU 侧 2129 个 op 走 `libavx`（host 串行，吃电源计划）。
+- **硬件杠杆 · 第二张卡 = pool 模式（§506 更正，原写 TP2）**：Caldera 帖子实测 — split 模式禁用 DFlash2（退回 MTP dl≈2.2），peer 把 GPU0 专家挤出槽 → 跨 PCIe 换专家 109.7 tok/s；**pool(2×2) 每卡独立装全部 10,240 专家 + DFlash2 + 2 路 KV、零跨卡通信 → 576.0（c=4）/302.0（c=1）**。单卡 400K 最接近对照 = 多序列 A 线（§399：8 路 decode 聚合 ~1114 vs t4072 1598）。
 - **生产引擎**：端口 **8099**，`/health` = `{"qwen4-unc":"resident"}`。
   截至 2026-12-27 = **PID 25216、v2.12.0**（12-27 00:52 Crimson e2e 测毕自动重拉，详见 §0），max_model_len 409600、`max_num_seqs=1`；
   历史门禁（12-25 晚）= 2.12（337a2e4）+ kbench 417 门，det-check `782BD37FD282D7C7`/3821（§326 官方门禁；902A475F/8859 是 exp 臂实例值）；
