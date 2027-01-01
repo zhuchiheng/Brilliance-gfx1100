@@ -12,8 +12,8 @@
 | 5 | decode PLE prefetch during draft（rowprefetch 延长到 draft 段） | ? | prefetch 探针 | 待 |
 | 6 | expert profile（Q2/Q3 混装省 VRAM） | 4–7 GiB → 0 tok/s | 容量纯算术 | **不适用：专家 100% 驻留，无冷尾；只买 VRAM** |
 | 7 | solo window 路径（无 segment/padding，单请求专用） | 0.4–0.8 ms/窗 | host profile（scheduler/batch/sampler 占总 1/6） | 待 |
-| 8 | DraftCumAdapt（每 token 接受率自适应 depth） | ? | 8K 语料生成环 A/B | 取证：radiance 已有 `--draft-min-accept` + `draft-depth adaptive`，差在 per-request ramp |
-| 9 | suffix drafter 增强（dflash2） | ? | 同 #8 | 待 |
+| 8 | DraftCumAdapt（每 token 接受率自适应 depth） | ? | 8K 语料生成环 A/B | **不移植：radiance 已有 `--draft-min-accept` + `draft-depth adaptive`** |
+| 9 | suffix drafter 增强（dflash2） | ? | 同 #8 | **初筛过：suffix 贡献 25.3% 已接受 draft（1828/7217）；增强待试** |
 
 ## T3 startup warm — 通过 triage（8K）
 
@@ -112,3 +112,33 @@ caldera 的 expert profile = 按录制热度把冷尾专家降到 1.5–4.0 bpw�
 - caldera suffix 增强 = dual tables(trigram→WAYS=8 + 8-gram 长表) + aux 视图(去行号 / JSON-escape) +
   propose_series/propose_fields + lookup_rows 仅 greedy。radiance 只有单 NgramIndex 链。
 - 待做：从 radiance 8K 档（conv/code/struct/prose 同 fixture）看 suffix 命中/接受占多少 tok/s；再定要不要移植。
+## T8 判决 — 不移植（radiance 已有等价 + 更强机制）
+
+- radiance 自己的两个自适应已经覆盖 caldera DraftCumAdapt 的用途：`--draft-min-accept X`
+  （per-sequence 平滑 tokens/verify 的准入/退出，指标 `draft_acc_gated_steps_total`、`draft_spec_off_sequences`）
+  与 `--draft-depth adaptive`（概率律 stop，生产已开）+ DraftDepthOnline 在线标定。
+  caldera 版额外只多一层「阈值按 obs/exp 接受比在 0.25↔0.35 ramp、decay 0.97」。
+- 生产 yaml 目前未设 `draft-min-accept`（默认 0=off）。若想试接受率准入，直接用 radiance 的开关即可，
+  不需要移植 caldera 代码。**T8 判不移植。**
+
+## T9 实测 — suffix 现贡献 25.3% 的接受 draft（初筛通过）
+
+2027-01-01 20:57 在运行中的 8099（law4 on / draft-depth adaptive / draft-suffix on / num-spec 7）上跑
+`radiance_aligned.py fixtures 1`（conv 38→1118 tok stop、struct 98→7230 stop、prose 19→1200 length），
+/metrics 清零后增量（engine_steps_decode 2332）：
+
+| 计数 | 值 | 占比 |
+|---|---:|---:|
+| draft_tokens / accepted | 9465 / 7217 | acc 76.2% |
+| suffix_steps / decode steps | 542 / 2332 | 23.2% 的步带 suffix 链 |
+| suffix_rows / accepted | 2456 / 1828 | 74.4% 的 suffix 行被接受 |
+| **suffix accepted / 全部 accepted** | 1828 / 7217 | **25.3%** |
+| draft_hybrid_lookup / head / unahead | 128 / 519 / 375 | — |
+
+位置接受率：pos0 75.8%, pos1 93.3%, pos2 97.2%, pos3 97.6%, pos4 99.3%, pos5 96.1%, pos6 95.6%
+（到达数 2332→1246→1024→924→863→819→780）。
+
+⇒ suffix 是实打实的 1/4 接受量（conv 这类代码/重复文本尤其）。radiance 目前只有单 NgramIndex 链；
+caldera 的双表（trigram→WAYS=8 + 8-gram 长表）+ aux 视图 + series/fields 提议还有空间。
+**初筛通过（机制价值已被量化证实），下一步做增强的最小移植试验。**
+本次 3 条 fixture 的实测 tok/s：conv 172.7、struct 371.3、prose 146.3。
