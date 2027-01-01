@@ -12,7 +12,10 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2027-01-01 22:50，§481–§508 后）
+## 0. 当前接手点（2027-01-01 23:52，§481–§509 后）
+
+**§509（2027-01-01 23:52）第 11 轮 E2 = KyokoTanaami Universal DFlash2 drafter 换装 400K A/B（单轮 base→kyoko）→ 负，不采纳**：acc 36.8→28.5%（−8.3pp）、tok/step 3.37→2.91（0.864×）、tok/s 209.5→178.2（0.851×）、ms/step 16.08→16.33（+1.6%）；ADOPT GATE False。base 两轮复现 210.1 / 209.5；kyoko df2-kyoko.rad 43.17 GB（ad-convert --replace-draft，零源码）。首轮 kyoko 起不来 = 新容器→新 ngram 缓存 key 首填 19 GiB 表 OOM，缓存生成后重跑整轮两臂正常。产物 E:\software\radiance-qwen4\kyoko-ab.log + 四日志；prod finally 恢复 8099 PID 28188（23:52:28 healthy），无源码改动、无 build。详情 §509。
+
 
 **§508（2027-01-01 22:50）第 11 轮外部扫描归口（文档轮，零代码）→ 7 lane 全回收，8 个 Tier-1 候选**：共享 brief `docs/round11-brief.md`，各 lane 全文 `E:\software\docs\intel-round11-<lane>.md`，归口 `E:\software\docs\intel-round11-summary.md`。Tier-1：① Strata-rdna3 #69（同卡同模型 bit-exact 七子系统包，+9.85%/+10.28%，拆 env-gated 探针分批移植，优先级 moe NT/占用 > hc > GDN+QSA > dequant_wide）② lcz 4387（同一份 `r3dh_moe_gemm_iqr.hip`：xrow/xsr 迁 LDS + kMapTiles=16 + NT=12 + 0 spill → **P4 升级为对读补丁**）③ KyokoTanaami Universal-DFlash2（P5 闭环，EAL +10.4% 6/6 域，`rad-convert --replace-draft` 兼容，移植(S)，门限 acc≥45% 且 ≥225 tok/s）④ DStretch 2612.47706（training-free mask draft 7→14，acc +9.6–16% 纯增量）⑤ FlyDSL #1404（P4 设计答案：expert-padded tile + ≤2 行寄存器 GEMV 短路径）⑥ P3 hc census（68µs 是 profile-ops 口径，ms/step 推导仅 21.6µs vs 地板 21–31µs → 可能口径伪影；预写判据）⑦ lcz 4345 Basalt-ROCm（同模型，NVFP4 f16 WMMA，第二波）⑧ lcz 4390（radiance 2.14.0 host 侧三修，87K decode +45.8%）。第 10 轮遗留队列全闭环（P3/P4/P5/Codeberg×2/vLLM#69877/loom）。详 §508。**下一步候选（lead 优先级）= ① lcz4387 补丁对读 + `off[]` 直方图（P4 闭环）② KyokoTanaami A/B（半天）③ Strata#69 拆 moe NT/占用探针 ④ P3 census ⑤ DStretch mask A/B。**
 
