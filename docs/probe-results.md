@@ -25619,3 +25619,21 @@ park 项机制来源）、_t7_gdn.cu（10176B）；patch gfx1100-round3-20261231
 **第 11 轮收官**：Tier-1 = E2 §509 ✗ / P-α §510 ✗ / E5 §512 parked / E4 §513 ✗ / E3 §514 ✗ / T7 §515 ✗；Tier-2 = 本节全 N-A/watch。**新靶产出 0 个 GO、park 2 个**（E5 位置感知 draft-mask 3.1-5.0%；prefill iqr shuffle 直递 TTFT −2~4%）。战绩与方法论教训（整包候选先 30 分钟 N-A 核，勿先测后算）已在 §514/§515/§516 + memory（mem_20270102_e1436dd387bd / mem_20270102_79529946d865）。
 
 **现场**：prod 8099 PID 13296 healthy（02:43:47 起，LAW4_ADMIT 在位）未动；本节点纯文档；main HEAD fc661719（origin 同步）。下一轮扫描建议方向：① radiance 2.14.0 官方镜像变化（lcz 4390 三修的后继）；② DFlash 论文族（Round11 papers 的 PASTree 2612.38485 树形化 block drafter——accept 线重开的唯一钥匙）；③ TTFT 专项（park 项 2 的 2h stall 探针）。
+
+### §517 第 12 轮外部扫描归口（2027-01-02 10:10）— Tier-A 0 条；s8 DFlash2 头 = 同一个头（死）；四条 Tier-B
+
+7 lane 并行（community / kernels / papers / platform / attn-hc / spec / upstream），窗口 2026-12-31 → 2027-01-02。全文：`E:\software\docs\intel-round12-{lane}.md` + 归口 `intel-round12-summary.md`。判级线照旧：decode ms/step（或 acc / tok-per-step）≥3% 才上机 A/B。
+
+**总判**
+
+- **Tier-A（直接移植源码可上机）= 0**。唯一 A 级是**范围修正**：lcz 4387 P4 的 8 项里 4 项已有/判负、2 项上界归零 → 只剩 **2 项**：`r3dh_gemm_iqr.hip:238/239` s_tr/s_red LDS 复用（−78%）+ `r3dh_moe_gemm_iqr.hip:598` kMapTiles 4→16（prefill 侧）。
+- **s8 DFlash2 头 = 死**：所谓 spec 8 就是 **8-token 验证窗 = 1 anchor + 7 draft，depth 7**，即 RadixArk/Qwen4-35B-A3B-Dflash2 原头（block_size 8，5 taps [19,23,27,31,35]，395.2M）——**和我们容器里的 drafter 是同一个**。E5 parked 不变。
+- **accept 线仍无钥匙**：DLeap 的 Qwen4-35B-A3B ckpt 未发（只有 Qwen3.8-27B / Qwen3-8B 已 Release，且 DLeap 属 MTP 系）；LEND 的 Qwen4 LendMTP/LendSpine2 权重/代码未发（TUDa-HWAI org 404、models 搜索无果）。
+- 新 **Tier-B 四条**（详见归口文件）：① Strata **PR #463** AMD attn_scan read-ahead 1552→2535 GB/s（merged 01-01T19:30Z，.patch 未读）；② RadianceTP4-Lab 的 **v2.14.0 上游回灌目录**（#1858 sample_topk 591→107µs、#1954/#1956 moe_iqr COMPACT/HAS_SKIP 去 216 B spill、#1955 hc、#1902 xprefetch、#1877 +1.44 GiB/卡）；③ platform **CLR queue-signal 泄漏**（每带 start-event 的 launch 漏 ~32 KB 设备内存；20 万次空 launch 探针，可与 §497 launch-floor 未决矛盾合并）；④ TTFT 轴：sglang **#51197** prefill score×top-k 融合（1.6 GB 分数平面不落 HBM，TTFT −2.0~3.1%，落点 gen_qsa_score.hip:34/66 + gen_qsa_select_bf16.hip:324-351）、flashinfer **#11705** 不占寄存器的 L2 预取（正对 halo_attn_prefill_h256_gqa6.hip:103「240 VGPR 下 K prefetch 必 spill」）。
+- **确定的小行动**：rdna-boosts r732 → 补 **Qwen4exp PLE gather 越界修复**进我们的 r718 等价移植（真仓 stew675/llama-cpp-rdna-boosts；任务书里的 llama.cpp-glimmer 不存在）；Adrenalin 26.12.1 的 RDNA3 视频硬解回环病理 → 测量窗口关浏览器；qsa radix 早停自查。
+
+**判 N-A / 关闭（摘要）**：Q4_K 16-row strips（prefill 稠密均匀 Q4_K 才吃）；#36172 MXFP4 配表（我方无对应表）；trellis×LUT 结构性不适用；Strata #449 pinned-cache 驱逐（单流 0）；#461 统一 AMD kernel 树（prefill 轴/块尺寸）；#69 后续 upmix_d32 上游自关（−14%，证 §514 parked）；Brilliance v2026.12.31 = Radiance 2.14.0 窗内无新 kernel；caldera v0.9.61-gfx12 两条；origin 窗内零 commit；platform 其余（occupancy uint32 递归崩溃全树零调用等）；papers 其余（PASTree 无官方实现、DASH/Tikhonov watch、DStretch 无后续）。
+
+**watch 钩子**：DLeap / LEND Qwen4 权重一旦发 → 重开 accept 线；llama #36131 / vLLM #78331（verify 侧只登记）；lcz 4396 MTP n=3 89% acc 仍是 7 行头不解锁 E5；llama #35400 RDNA3 kv_rows FA；vLLM #77921 Qwen4Exp monokernel；TP4-Lab / syhu-cell gfx1100-port。
+
+**现场**：prod 8099 未动（13:xx 起 PID 23528 healthy）；本节点纯文档，未改任何代码/分支；main HEAD = 本节 commit（§516 为前一条 accf92af）。**下一轮建议**：TTFT 专项（score 平面写量 probe → #51197；#11705；P4 剩 2 项）→ #463 read-ahead → CLR 泄漏探针 → PLE gather 越界修复 → accept 线等钩子。

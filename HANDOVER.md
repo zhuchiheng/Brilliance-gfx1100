@@ -12,7 +12,9 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2027-01-02 08:07，§481–§516 后）
+## 0. 当前接手点（2027-01-02 10:10，§481–§517 后）
+
+**§517（2027-01-02 10:10）第 12 轮外部扫描归口 → Tier-A 0 条；s8 DFlash2 头 = 同一个头（死）**：7 lane 全文 `E:\software\docs\intel-round12-*.md` + 归口 `intel-round12-summary.md`。s8 spec 8 = 8-token 窗 = 1 anchor + 7 draft = RadixArk 原头（block_size 8、5 taps [19,23,27,31,35]）→ 同容器里的 drafter，E5 parked 不变；accept 钩子未发（DLeap 只有 27B/8B，LEND org 404）。Tier-B：①Strata #463 attn_scan read-ahead 1552→2535 GB/s（.patch 未读）②RadianceTP4-Lab v2.14.0 上游回灌目录（#1858 sample_topk 591→107µs / #1954 #1956 moe_iqr 去 216B spill / #1955 / #1902 xprefetch / #1877 +1.44GiB）③CLR queue-signal 泄漏 ~32KB/launch（20 万空 launch 探针，可并 §497）④TTFT：sglang #51197 分数平面不落 HBM（−2~3.1%）、flashinfer #11705 L2 预取、lcz4387 P4 剩 2 项。小行动：rdna-boosts r732 → PLE gather 越界修复补进 r718 移植；窗口关浏览器视频（Adrenalin 26.12.1 回环）。现场：prod 8099 PID 23528 healthy 未动；纯文档 main=§517 commit。
 
 **§516（2027-01-02 08:06）Tier-2 快速核收口 → 第 11 轮全队列关闭，0 GO 新靶**：staggered-K GEMV N-A——`libr3d/r3dh_moe_gemm_q.hip:215-217 moeq_rot=(e+cb)%nkb`（expert 错位 K 起点，:703-707 消费）+ `r3dh_moe_gemm_iqr.hip:388 kph=wave%KW`（wave 级交错）两条腿我方已有，8x-unroll 腿 §336-337 spill 判负史；parallel_blocks N-A（全树无 occupancy-sourced launch sizing，max_blocks=KV page 表）；MMVQ block-size N-A/watch（kDotRows=2 dot 分档 + MTP/WGN 模板位已在，C4 还改 numerics）；DSparse/LEND watch（accept 线 §371/§374 关闭无落点）；P4 off[] 直方图随 moe 线一并归档。**park 存量 = 2**：E5 位置感知 draft-mask（§512，3.1-5.0%，需改 kernel）+ prefill iqr shuffle 直递（§515，TTFT −2~4%，需 2h stall 探针）。下轮扫描方向：radiance 2.14.0 镜像后继、PASTree 2612.38485（accept 线唯一钥匙）、TTFT 专项。
 
