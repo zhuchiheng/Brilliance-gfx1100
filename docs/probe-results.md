@@ -25639,3 +25639,21 @@ park 项机制来源）、_t7_gdn.cu（10176B）；patch gfx1100-round3-20261231
 - 撤回：原 A2/A3（#461/#463）、原 A1 的编号/判定、A4 的全部加速比与「本树已有 r718 等价件」、C10 整行、C9 的 caldera tag/文件行号判据、C4 的「全仓无 hipGraph*」、FFmpeg/184 commits/MIXI3 等。上游 lane 报告已按取证重写（`docs/intel-round12-upstream.md` ← `lcz-cache/_r12up_tier.md`，顶部有「⚠️ 更正」）。
 - 教训/纪律：**每个 Tier-A/B 候选必须带可复现的 URL + 保存下来的 API 响应原文（不是摘要）**；「只凭记忆写数字」零容忍。lead 在引用前必须至少打一条 URL 或读一条本地 git 记录核实——#463 只凭「标题 + 数字」就进了 §517，是漏检。今后 Tier 表每个新候选加一列「证据文件/URL」。
 - 成本：10:18–10:30 按假线索找 #463 约 12 分钟（未改任何代码）；第 12 轮其余 lane 的结论不受影响（sglang #51197、flashinfer #11705、rocm-systems #18388 均已由 lead 调 API 核过存在）。
+### §519 第 12 轮 Tier-B ②：CLR queue-signal 泄漏探针 → 本机 N-A（200k 发 0 增长）（2027-01-02 10:43）
+
+- 来源：rocm-systems **#18388** / PR **#18911**（10.4 BKC 修复；Linux MI300X 301,500 发 → 9326 MB → 修后 2 MB；「带 start event 的 launch 每发漏 ~32 KB」，对照开关 DEBUG_CLR_DEV_SIGNALS=0）。平台 lane P3 怀疑我们 launch_floor 的 start-event 模式受影响（20000 发理论 ~640 MB）→ 探针 `deploy/windows-launchers/probe/clr_signal_leak.hip`（新增，156,672 B exe，hipcc -lpsapi）。
+- 口径：`hipMemGetInfo` 的 free（24397 MiB / total 24560 MiB）前后差，每 512 发采样；host commit 用 GetProcessMemoryInfo PrivateUsage。每个 launch 之后 `hipStreamSynchronize`。warm 256 发后计基线。
+- 五臂（upstream 回归测试同型 + 控制）：
+
+| 臂 | 机制 | 发数 | device growth | host commit growth | 耗时 ms |
+|---|---|---|---|---|---|
+| 16p | hipExtLaunchKernelGGL，16 对 start/stop event 轮换 | 200,000（另 4,096 复测）| **0 B**（0.0 B/launch）| 0 B（4096 发时 +4096 B）| 41,544 |
+| 1p | 同，1 对 event | 50,000 | **0 B** | +24,576 B | 9,991 |
+| startonly | start event，stop=nullptr | 50,000 | **0 B** | +4,096 B | 9,874 |
+| record | hipEventRecord 对 + `<<<>>>` 普通 launch（launch_floor 的模式）| 50,000 | **0 B** | +8,192 B | 6,693 |
+| plain | 无 event 对照 | 50,000 | **0 B** | +8,192 B | 5,231 |
+
+- 所有 512-发采样点 free 都是 24397 MiB 不变；DEBUG_CLR_DEV_SIGNALS=(unset)。
+- 运行期：`C:\Windows\System32\amdhip64_7.dll` FileVersion **10.0.3686.0**（17,352,192 B，12/10/2026；build-win\hip\bin 同版本）。HIP runtime 未到 10.4 BKC，若 #18388 适用（32 KB/发）200k 发应漏 ~6.4 GB（24 GB 卡早 OOM / free 变）→ 实测 0 ⇒ **本机（Windows + 10.0.3686.0）不复现**。
+- **判：N-A（本机）**。不能解释 §497 的 4.7µs（§272 空核）vs 1.30µs（§287a 门后 b2b）差异；launch floor 计时口径仍按 §497 结论（门后 1.30–1.35µs b2b / 2.26–3.46µs bracketed；empty kernel 默认流 event 计时 3.95–4.1µs）。探针标定无需考虑泄漏因素。
+- 现场：8099 自 10:25 停（用户让出 GPU）；本探针跑完时 8099 仍停；powercfg 高性能 AC min 100（测完回 5）。
