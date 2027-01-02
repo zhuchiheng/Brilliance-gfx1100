@@ -25657,3 +25657,16 @@ park 项机制来源）、_t7_gdn.cu（10176B）；patch gfx1100-round3-20261231
 - 运行期：`C:\Windows\System32\amdhip64_7.dll` FileVersion **10.0.3686.0**（17,352,192 B，12/10/2026；build-win\hip\bin 同版本）。HIP runtime 未到 10.4 BKC，若 #18388 适用（32 KB/发）200k 发应漏 ~6.4 GB（24 GB 卡早 OOM / free 变）→ 实测 0 ⇒ **本机（Windows + 10.0.3686.0）不复现**。
 - **判：N-A（本机）**。不能解释 §497 的 4.7µs（§272 空核）vs 1.30µs（§287a 门后 b2b）差异；launch floor 计时口径仍按 §497 结论（门后 1.30–1.35µs b2b / 2.26–3.46µs bracketed；empty kernel 默认流 event 计时 3.95–4.1µs）。探针标定无需考虑泄漏因素。
 - 现场：8099 自 10:25 停（用户让出 GPU）；本探针跑完时 8099 仍停；powercfg 高性能 AC min 100（测完回 5）。
+
+### §520 2027-01-02 11:20 第 12 轮 P4 余 2 项实测：① moe_iqr kMapTiles 4→16/8 无收益（16 −14%）→ 弃；② gemm_iqr tile kernel s_tr/s_red 复用 LDS → 400K prefill −1.0% 采纳
+
+- 出处：`docs/intel-round12-summary.md` §四 P4 剩 2 项（lcz 4387）。两项都只动 libr3d 的 iqr tile / prefill 内核 → 停 8099（libr3d.dll 被占）→ ninja → `restart-prod-law4admit.ps1` → 用现成 400K prompt 跑 `t9-400k-run.py`（`tokens2-399000-nopost-v1.txt` / `-v2.txt`，prompt_n 405415，cache_n 0）。powercfg 高性能 AC PROCTHROTTLEMIN=100（start bat 设的）。
+- ① `libr3d/r3dh_moe_gemm_iqr.hip:598 constexpr uint32_t kMapTiles = 4`（run-map 网格每 block 的 token tile 数；一个 run 至多 kMapTiles×16 行只解一次权重）→ 8 / 16（「4→16」= 上游建议）。400K prefill prompt_ms：
+  - 4 (base): v1 66695.4 / v2 66544.5（6078.6 / 6092.4 tok/s）
+  - 8: v1 67081.7 / v2 67135.9（6043.6 / 6038.7 tok/s）
+  - 16: v2 78918.0（5137.2 tok/s）
+  - 4→8 与 4 同（−0.6%，无收益）；4→16 −14%（寄存器压力：out[16]×v8f_t = 128 个累加 VGPR + corr[16]）。输出 text_head 同（v1、v2 均与 base 同）。**判负，不采纳**；分支 `exp/r12-p4-maptiles-20270102`（c281fe82，停在 16 的状态）未 merge。
+- ② `libr3d/r3dh_gemm_iqr.hip:238-239`（lcz 4387 指名的 238/239）：`s_tr[KW*kTrBytes]`（kTrBytes=2304 B）与 `s_red[KW][NT][8*kWave]`（NT=4 → 4096 B×KW）分开声明；s_red 只在 K 循环结束后写（:329-333），s_tr 那时不再用 → 合成一块 `s_l[max]`，并在写 partial 前加一个 `__syncthreads()`（否则先到的 wave 写 partial 会盖掉还在读 s_tr 的 wave 的转置 tile）。KW=8 时 LDS：2304×8 + 4096×8 = 51200 B → max(18432, 32768) = 32768 B（s_tab 另计）。
+  - 400K prefill prompt_ms（ABBA）：base v1 66695.4 / 66656.9，lds v1 65952.6；base v2 66544.5，lds v2 65934.4 → 每对 −1.0 %（−743 / −610 ms）；prefill 6146 vs 6086 tok/s（+1.0 %）。
+  - 正确性：`det-check.ps1` 6/6 同哈希 **782BD37FD282D7C7**，3821 字符（fixed 3 + nonce 3，decode ~525 tok/s）；400K text_head 与 base 同。
+  - **采纳**：merge commit `909691d0`（分支 exp/r12-p4-iqrlds-20270102）。判后 8099 从该 build 重启，health ok。

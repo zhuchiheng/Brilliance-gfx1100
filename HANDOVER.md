@@ -12,7 +12,9 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2027-01-02 10:10，§481–§517 后）
+## 0. 当前接手点（2027-01-02 11:20，§481–§520 后）
+
+**§520（2027-01-02 11:20）第 12 轮 P4 余 2 项归零**：① `r3dh_moe_gemm_iqr.hip:598` kMapTiles 4→8/16 —— 400K prefill 4→8 同（−0.6%）、4→16 −14%（5137 vs 6080 tok/s），判负；② `r3dh_gemm_iqr.hip:238-239` s_tr/s_red 复用 LDS（+一个 syncthreads）→ 400K prefill 66620→65944 ms（−1.0%，ABBA 一致）+ det-check 6/6 782BD37FD282D7C7 → **采纳**（merge 909691d0）。P4 余 2 项清零。下一候选：Tier-B #51197 qsa score+topk 融合（先测分数平面写量）/ #11705 L2 预取。
 
 **§519（2027-01-02 10:43）第 12 轮 Tier-B ② CLR queue-signal 泄漏探针 → 本机 N-A**：Windows + amdhip64 10.0.3686.0，五臂（16p hipExtLaunchKernelGGL 16 对 event **200,000 发**；1p/startonly/record/plain 各 50,000 发）hipMemGetInfo free 全程 24397 MiB 不变，devgrowth **0 B（0.0 B/launch）**；上游 32KB/发 → 200k 应 ~6.4GB → 本机不复现，不能解释 launch floor 4.7 vs 1.30 矛盾；N-A 归档。探针 deploy/windows-launchers/probe/clr_signal_leak.hip（新增）。现场：8099 自 10:25 停；powercfg AC min 100（测中）。
 
