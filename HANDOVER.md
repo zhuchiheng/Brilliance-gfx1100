@@ -12,7 +12,9 @@ SmallTide / nefon PHOTON，逐文件读毕；克隆在 E:\software\{rdna3-fusion
 
 ---
 
-## 0. 当前接手点（2027-01-02 07:58，§481–§515 后）
+## 0. 当前接手点（2027-01-02 08:07，§481–§516 后）
+
+**§516（2027-01-02 08:06）Tier-2 快速核收口 → 第 11 轮全队列关闭，0 GO 新靶**：staggered-K GEMV N-A——`libr3d/r3dh_moe_gemm_q.hip:215-217 moeq_rot=(e+cb)%nkb`（expert 错位 K 起点，:703-707 消费）+ `r3dh_moe_gemm_iqr.hip:388 kph=wave%KW`（wave 级交错）两条腿我方已有，8x-unroll 腿 §336-337 spill 判负史；parallel_blocks N-A（全树无 occupancy-sourced launch sizing，max_blocks=KV page 表）；MMVQ block-size N-A/watch（kDotRows=2 dot 分档 + MTP/WGN 模板位已在，C4 还改 numerics）；DSparse/LEND watch（accept 线 §371/§374 关闭无落点）；P4 off[] 直方图随 moe 线一并归档。**park 存量 = 2**：E5 位置感知 draft-mask（§512，3.1-5.0%，需改 kernel）+ prefill iqr shuffle 直递（§515，TTFT −2~4%，需 2h stall 探针）。下轮扫描方向：radiance 2.14.0 镜像后继、PASTree 2612.38485（accept 线唯一钥匙）、TTFT 专项。
 
 **§515（2027-01-02 07:58）T7 = lcz 4345 Basalt-ROCm 侦察归口 → 六手法全 N-A，0 GO**：该帖全部提速 = Basalt（CUDA-first 移植 ROCm）的移植债（先软模拟再换原生 WMMA），**我方树写时即 gfx11-native**：`kernelcommon/rad_gpu_wmma_gfx11.h:66` 原生 bf16_w32（§214 实测 136.7 TFLOPS）、`libr3d/r3dh_gemm_iqr.hip:302` 原生 i8 wmma、`libhalo/halo_gdn_chunk_scan.hip:368+` 六处 mma；上游 gdn.cu decode recurrence 同为 per-column-thread 无矩阵指令；NVFP4 被 IQ4R 容器锁死且结构红利（权重 register-direct）我方 `r3d_gemm_i8a8.hip:188` 已有；accept +2.2pp = 换路径数值副作用（撞 782BD37F 门禁 + §264 语料噪声带）；mid_chain 99KiB>64KiB 上游 CHANGELOG:142 自弃。**唯一留门 = prefill `r3dh_gemm_iqr.hip:278-288` 权重 LDS 转置改 shuffle 直递**（bit-exact 可保、TTFT −2~4%、decode ms/step=0；park 原因 = §44 已结「必要流量」，翻案需 2h stall 探针先证 LDS转置+barrier ≥50% stall，属 TTFT 专项非本轮）。侦察产物归档 E:\software\tmp-scratch\t7-20270102\（CHANGELOG 24771B + 3 个 .cuh/.cu；91KB round3 patch 作者未上 GitHub 拿不到 diff）。**第 11 轮 Tier-1 队列全闭**（E2 §509 / P-α §510 / E5 §512 / E4 §513 / E3 §514 / T7 §515）；剩余 = Tier-2：staggered-K GEMV（B+，§500 黑名单未覆盖的唯一正交杠杆）→ MMVQ block-size → DSparse/LEND → device-memory 信号 watch。
 

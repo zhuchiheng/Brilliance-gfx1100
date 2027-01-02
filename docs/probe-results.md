@@ -25597,3 +25597,25 @@ E3 整包 ✗（§514）、**T7 ✗（本节）**。剩余 = Tier-2 一行判级
 _t7_tree.json（3539 entries）、_t7_nvfp4_f16_rdna3.cuh（11343B）、_t7_q8_gemm_f16_gfx11.cuh（5774B，
 park 项机制来源）、_t7_gdn.cu（10176B）；patch gfx1100-round3-20261231.patch 91KB / basalt-fastest.patch
 40KB 作者未上 GitHub 拿不到 diff，以 .cuh 源为准。
+
+## 516. 2027-01-02 08:06 Tier-2 快速核收口 → staggered-K/parallel_blocks/MMVQ 全 N-A，第 11 轮全队列关闭（0 GO 新靶）
+
+**方法**：按 §514 纪律，Tier-2 三件先做 N-A 快速核（机制是否已在我方树 / 落点是否存在），不排 A/B。
+
+**① staggered-K GEMV（community C1，devcommunity #11343）→ N-A，两条腿都已有**：
+- `libr3d/r3dh_moe_gemm_q.hip:215-217` `moeq_rot(e, cb, nkb, pairs) = (e+cb)%nkb`（pairs 时 2*((e+cb)%(nkb/2))）——**K 循环起点按 expert 错位**，:703-707 消费（`rot = moeq_rot(...)` → 起始 kb 重排）；这正是 #11343 的 StaggerU 机制。
+- `libr3d/r3dh_moe_gemm_iqr.hip:388/486` wave 级 K 交错（`kph = wave%KW`，`for(kb=kph; kb<nkb; kb+=KW)`）已在生产；:195 dot 路径同款 + PD-deep shift register（:176-193，bit-identical 多深度预取）。
+- 「8x K-step unroll」腿 = §336-§337 已判负史（unroll>1 spill，修复方式是降到 unroll 1；r3dh_moe_gemm_q.hip:1168 现存 unroll 2 是修复后形态）。
+- caldera 对照：`src/models/qwen4exp/kernels/dense_sk_q8.cu:89` `for(b0=2*warp; b0<nb; b0+=2*NW)` 同款交错——姊妹引擎也已内建，无新信息。
+- **parallel_blocks 病理 N-A**：radiance 全树无 `hipOccupancyMaxActiveBlocks` 类 launch sizing（r3dh_attn_rel.hip 的 max_blocks 是 KV page 表容量非 grid 填充）；我方 grid 由 N/nkb 直算，不存在 llama.cpp 那台按 Windows occupancy 报数撑 blocks 的机器。
+
+**② MMVQ block-size（kernels C3 #36323 / C4 #34997）→ N-A / watch**：
+- 机制 = 少行矩阵别开满 workgroup。我方等价物已在：`r3dh_moe_gemm_iqr.hip:157 kDotRows=2`（nrows<=2 走 dot 路径 :400-417/:438-461，不开 WMMA tile）、`r3dh_moe_gemm_q.hip:361-369` MTP/WGN 模板位 + :1077 `amdgpu_waves_per_eu` 属性按 MTP>=4 调节——workgroup 尺寸已是按行数分档的模板参数，#36323 的「J=1 用 96/64 线程」是 llama.cpp 固定 256 线程 MMVQ 的补丁，对我方不适用。
+- C4 4-warp +1.7%（gfx1151 APU 数字）且**改求和次序动 numerics**（撞位门禁）——维持 watch。
+- **空转 wave 假设无本机实证**：AGENTS 铁律一表已否的是 block 级（空转 block 只写零）；wave 级空转从未 dump。P4 遗留 `off[]`/run-length 直方图仍无人跑——但 §500/§510/§514 已把 moe 调度线整体关闭，直方图落点消失，随队归档不再排。
+
+**③ DSparse/LEND（papers C2/C3）→ watch**：都是给 drafter 加远文 KV 读取通路；我方 DFlash2 是容器定死的 7 行 block head（§371/§374 深度打满收口），accept 线关闭后无落点。paper 侧第 11 轮无 GO 项。
+
+**第 11 轮收官**：Tier-1 = E2 §509 ✗ / P-α §510 ✗ / E5 §512 parked / E4 §513 ✗ / E3 §514 ✗ / T7 §515 ✗；Tier-2 = 本节全 N-A/watch。**新靶产出 0 个 GO、park 2 个**（E5 位置感知 draft-mask 3.1-5.0%；prefill iqr shuffle 直递 TTFT −2~4%）。战绩与方法论教训（整包候选先 30 分钟 N-A 核，勿先测后算）已在 §514/§515/§516 + memory（mem_20270102_e1436dd387bd / mem_20270102_79529946d865）。
+
+**现场**：prod 8099 PID 13296 healthy（02:43:47 起，LAW4_ADMIT 在位）未动；本节点纯文档；main HEAD fc661719（origin 同步）。下一轮扫描建议方向：① radiance 2.14.0 官方镜像变化（lcz 4390 三修的后继）；② DFlash 论文族（Round11 papers 的 PASTree 2612.38485 树形化 block drafter——accept 线重开的唯一钥匙）；③ TTFT 专项（park 项 2 的 2h stall 探针）。
