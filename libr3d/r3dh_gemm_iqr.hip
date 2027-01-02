@@ -235,8 +235,13 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
      * scale a (row, 128) folds each converted sum with its row's scale. */
     constexpr bool BIAS = F::SC == kRowF32;
     __shared__ __attribute__((aligned(16))) int8_t s_tab[D::kTab];
-    __shared__ __attribute__((aligned(16))) uint8_t s_tr[KW * kTrBytes];
-    __shared__ float s_red[KW][NT][8u * kWave];
+    /* The transpose tile and the waves' partials do not live at the same time: the partials are
+     * written only after the K loop, so both share one buffer (the partials are the larger). */
+    constexpr uint32_t kTrTotal = KW * kTrBytes;
+    constexpr uint32_t kRedTotal = KW * NT * 8u * kWave * (uint32_t)sizeof(float);
+    __shared__ __attribute__((aligned(16))) uint8_t s_l[kTrTotal > kRedTotal ? kTrTotal : kRedTotal];
+    uint8_t* const s_tr = s_l;
+    float (*const s_red)[NT][8u * kWave] = (float (*)[NT][8u * kWave])(void*)s_l;
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
     Ctx c = c0;
@@ -326,6 +331,7 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
         }
         cur = nxt;
     }
+    __syncthreads();   /* the partials overwrite the transpose tile's buffer */
 #pragma unroll
     for (uint32_t j = 0; j < NT; ++j)
 #pragma unroll
